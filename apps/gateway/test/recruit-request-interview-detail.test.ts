@@ -36,8 +36,8 @@ test("REQINTDET_SHOW detail renders escaped request interview fields and its exa
   const { service, calls } = setup({ internal: true });
   const shown = await call(service, `/recruit/requests/${REQUEST}/interviews/${INTERVIEW.toUpperCase()}`, { html: true, cookie: STAFF });
   assert.equal(shown.status, 200);
-  for (const value of ["<h1>Noor &lt;lead&gt;</h1>", "Cook &lt;one&gt;", "Co &amp; Sons", "Store &lt;west&gt;", "2026-11-18 10:30 (Kuwait)", "45 min", "Video", "Room &lt;5&gt;", "Completed", "Passed · 4/5 · corrected (version 2)", "Shared &lt;note&gt;", `href="/recruit/requests/${REQUEST}/interviews"`]) assert.ok(shown.page!.body.includes(value), `REQINTDET_SHOW renders ${value}`);
   assert.ok(!shown.page!.body.includes("Shared <note>"), "REQINTDET_SHOW the shared note is escaped");
+  for (const value of ["<h1>Noor &lt;lead&gt;</h1>", "Cook &lt;one&gt;", "Co &amp; Sons", "Store &lt;west&gt;", "2026-11-18 10:30 (Kuwait)", "45 min", "Video", "Room &lt;5&gt;", "Completed", "Passed · 4/5 · corrected (version 2)", "Shared &lt;note&gt;", `href="/recruit/requests/${REQUEST}/interviews"`]) assert.ok(shown.page!.body.includes(value), `REQINTDET_SHOW renders ${value}`);
   const json = await call(service, `/recruit/requests/${REQUEST}/interviews/${INTERVIEW}`, { cookie: STAFF });
   assert.deepEqual(Object.keys(json.json).sort(), ["interview", "request"], "REQINTDET_SHOW JSON has only request and interview");
   assert.deepEqual(json.json.request, { requestId: REQUEST, positionTitle: "Cook <one>", company: "Co & Sons", store: "Store <west>" });
