@@ -13,11 +13,20 @@ const ORIGIN = "https://studenthub.test.invalid";
 const COOKIE = "__Host-studenthub_session";
 const key = Buffer.alloc(32, 87).toString("base64");
 let pool: pg.Pool;
+let operatorAdmin: string;
 
 before(async () => {
   if (!DATABASE_URL) throw new Error("DATABASE_URL is required to run the db suite");
   pool = new pg.Pool({ connectionString: DATABASE_URL });
   await runMigrations(pool);
+  const operator = DEFAULT_OPERATOR_ORG_IDS[0]!;
+  await pool.query("INSERT INTO organizations(id,name,parent_org_id) VALUES($1,'StudentHub operator',NULL) ON CONFLICT (id) DO NOTHING", [operator]);
+  const candidate = `amac-admin-${randomUUID()}`;
+  await pool.query("INSERT INTO principals(id,display_name) VALUES($1,$2)", [candidate, `Synthetic Operator ${candidate}`]);
+  await pool.query("INSERT INTO grants(principal_id,org_id,role,scope) VALUES($1,$2,'admin','subtree') ON CONFLICT DO NOTHING", [candidate, operator]);
+  operatorAdmin = (await pool.query<{ principal_id: string }>("SELECT principal_id FROM grants WHERE org_id=$1 AND role='admin' LIMIT 1", [operator])).rows[0]!.principal_id;
+  assert.deepEqual((await pool.query("SELECT org_id,role,scope FROM grants WHERE principal_id=$1 ORDER BY org_id,role,scope", [operatorAdmin])).rows,
+    [{ org_id: operator, role: "admin", scope: "subtree" }], "the operator principal has only the production-shaped operator grant");
 });
 after(async () => pool?.end());
 
@@ -29,22 +38,20 @@ async function fixture(t: TestContext) {
   const operator = DEFAULT_OPERATOR_ORG_IDS[0]!;
   const company = `amac-company-${suffix}`;
   const otherCompany = `amac-other-${randomUUID()}`;
-  const admin = `amac-admin-${randomUUID()}`;
+  const admin = operatorAdmin;
   const staff = `amac-staff-${randomUUID()}`;
   const secondStaff = `amac-staff-${randomUUID()}`;
   const outsider = `amac-outsider-${randomUUID()}`;
   const names = {
     company: `Synthetic Company ${suffix}`,
-    staff: `Synthetic Manager ${suffix}`,
-    secondStaff: `Synthetic Colleague ${suffix}`,
+    staff: `! AMACCEPT Manager ${suffix}`,
+    secondStaff: `! AMACCEPT Colleague ${suffix}`,
   };
-  await pool.query("INSERT INTO organizations(id,name,parent_org_id) VALUES($1,'StudentHub operator',NULL) ON CONFLICT (id) DO NOTHING", [operator]);
   await pool.query("INSERT INTO organizations(id,name,parent_org_id) VALUES($1,$2,$3),($4,$5,NULL)", [company, names.company, operator, otherCompany, `Synthetic Other ${suffix}`]);
-  await pool.query("INSERT INTO principals(id,display_name) VALUES($1,$2),($3,$4),($5,$6),($7,$8)", [
-    admin, `Synthetic Operator ${suffix}`, staff, names.staff, secondStaff, names.secondStaff, outsider, `Synthetic Outsider ${suffix}`,
+  await pool.query("INSERT INTO principals(id,display_name) VALUES($1,$2),($3,$4),($5,$6)", [
+    staff, names.staff, secondStaff, names.secondStaff, outsider, `Synthetic Outsider ${suffix}`,
   ]);
-  // The operator administrator has exactly the production-shaped grant named by the contract.
-  await pool.query("INSERT INTO grants(principal_id,org_id,role,scope) VALUES($1,$2,'admin','subtree'),($3,$5,'staff','subtree'),($4,$5,'staff','subtree'),($3,$2,'staff','self'),($4,$2,'staff','self')", [admin, operator, staff, secondStaff, company]);
+  await pool.query("INSERT INTO grants(principal_id,org_id,role,scope) VALUES($1,$3,'staff','subtree'),($2,$3,'staff','subtree'),($1,$4,'staff','self'),($2,$4,'staff','self')", [staff, secondStaff, company, operator]);
 
   const sessions = new PostgresLoginStore({ connectionString: DATABASE_URL });
   const session = async (principal: string) => {
@@ -191,15 +198,15 @@ test("AMACCEPT_DENIED_SCOPE out-of-scope admin and signed-out writes are refused
   for (const session of [deniedSession, undefined]) {
     const beforePreview = await stored(f.company);
     const refusedPreview = await post(f, "/workspace/account-manager/preview", session, new URLSearchParams({ orgId: f.company, value: f.staff }));
-    assert.notEqual(refusedPreview.status, 200);
+    assert.equal(refusedPreview.status, session ? 403 : 401);
     assert.match(refusedPreview.headers.get("content-type") ?? "", /text\/html/);
-    await refusedPreview.text();
+    assert.match(await refusedPreview.text(), session ? /wasn’t changed/ : /get you signed in/);
     assert.deepEqual(await stored(f.company), beforePreview);
     const beforeConfirm = await stored(f.company);
     const refusedConfirm = await post(f, "/workspace/account-manager/confirm", session, validConfirm);
-    assert.notEqual(refusedConfirm.status, 200);
+    assert.equal(refusedConfirm.status, session ? 403 : 401);
     assert.match(refusedConfirm.headers.get("content-type") ?? "", /text\/html/);
-    await refusedConfirm.text();
+    assert.match(await refusedConfirm.text(), session ? /wasn’t changed/ : /get you signed in/);
     assert.deepEqual(await stored(f.company), beforeConfirm);
   }
   assert.equal((await preview(f)).status, 200, "the unchanged operator administrator remains allowed");
