@@ -97,7 +97,7 @@ test("FINLINEDET_DENY authentication and transfer authorization reveal neither t
 test("FINLINEDET_UNAVAILABLE transfer failures and missing service use the transfer unavailable response", async (t) => {
   const thrown = await rig(t, { transfer: async () => { throw new Error("secret stack"); } });
   const response = await thrown.call("/finance/transfers/t%3Aoct.1/lines/L-1", FIN);
-  assert.equal(response.status, 503);
+  assert.equal(response.status, 503, "FINLINEDET_UNAVAILABLE thrown reads are 503");
   assert.deepEqual(await response.json(), { error: "transfers_unavailable" }, "FINLINEDET_UNAVAILABLE thrown reads are 503");
   const absent = await rig(t, { configured: false });
   const absentResponse = await absent.call("/finance/transfers/t%3Aoct.1/lines/L-1", FIN);
