@@ -83,10 +83,10 @@ function render(v: PlatformOperationsView): string {
   const status = v.needsAttention === 0
     ? `<p class="status-ok" role="status">Everything is running.</p>`
     : `<p class="status-warn" role="status">${e(plural(v.needsAttention, "thing needs", "things need"))} attention.</p>`;
-  const jobRows = v.jobs.map(j => `<tr><th scope="row">${e(JOB_LABELS[j.name])}</th><td>${j.lastRun ? e(kuwait(j.lastRun.startedAt)) : "Never run"}</td><td>${!j.lastRun ? "None" : j.lastRun.outcome === "failed" ? `<strong>${e(OUTCOME_LABELS.failed)}</strong>` : e(OUTCOME_LABELS[j.lastRun.outcome])}</td><td>${j.late ? "<strong>Late</strong>" : "On time"}</td></tr>`).join("");
+  const jobRows = v.jobs.map(j => `<tr><th scope="row">${e(JOB_LABELS[j.name])}</th><td>${j.lastRun ? e(kuwait(j.lastRun.startedAt)) : "Never run"}</td><td>${!j.lastRun ? "None" : j.lastRun.outcome === "failed" ? `<strong>${e(OUTCOME_LABELS.failed)}</strong>` : e(OUTCOME_LABELS[j.lastRun.outcome])}</td><td>${j.late ? "<strong>Late</strong>" : "On time"}</td><td><a class="text-link" href="${PLATFORM_OPERATIONS_PATH}/jobs/${e(j.name)}">View job</a></td></tr>`).join("");
   const m = v.email, a = m.last24Hours;
   return `<main id="main" class="profile-main"><h1>Operations</h1>${status}<p class="field-meta">Checked ${e(kuwait(v.checkedAt))}.</p>
-    <h2>Scheduled jobs</h2><table><caption>Each job's last run</caption><thead><tr><th scope="col">Job</th><th scope="col">Last run</th><th scope="col">Outcome</th><th scope="col">Schedule</th></tr></thead><tbody>${jobRows}</tbody></table>
+    <h2>Scheduled jobs</h2><table><caption>Each job's last run</caption><thead><tr><th scope="col">Job</th><th scope="col">Last run</th><th scope="col">Outcome</th><th scope="col">Schedule</th><th scope="col">Details</th></tr></thead><tbody>${jobRows}</tbody></table>
     <p>A job is late when it has not succeeded for one and a half of its intervals. A job whose latest run failed needs attention even when it is on schedule. <a class="text-link" href="/admin/jobs">Job details</a></p>
     <h2>Email delivery</h2><dl class="profile-fields">
       <div><dt>Waiting to send</dt><dd>${e(String(m.waiting))}${m.oldestWaitingSince ? `, the oldest queued ${e(kuwait(m.oldestWaitingSince))}` : ""}</dd></div>
@@ -98,6 +98,18 @@ function render(v: PlatformOperationsView): string {
     <p><a class="text-link" href="/platform/integrations">Integrations</a></p></main>`;
 }
 
+const latenessRule = "A job is late when it has not succeeded for one and a half of its intervals. A job whose latest run failed needs attention even when it is on schedule.";
+
+function renderJob(v: PlatformOperationsView, job: OperationsJob): string {
+  const e = escapeHtml;
+  const lastRun = job.lastRun
+    ? `<div><dt>Last run started</dt><dd>${e(kuwait(job.lastRun.startedAt))}</dd></div><div><dt>Duration</dt><dd>${e(`${job.lastRun.durationMs} ms`)}</dd></div><div><dt>Outcome</dt><dd>${e(OUTCOME_LABELS[job.lastRun.outcome])}</dd></div>`
+    : `<div><dt>Last run</dt><dd>Never run</dd></div>`;
+  return `<main id="main" class="profile-main"><h1>${e(JOB_LABELS[job.name])}</h1><p class="field-meta">Checked ${e(kuwait(v.checkedAt))}.</p>
+    <dl class="profile-fields">${lastRun}<div><dt>Schedule</dt><dd>${job.late ? "Late" : "On time"}</dd></div></dl>
+    <p>${latenessRule}</p><p><a class="text-link" href="${PLATFORM_OPERATIONS_PATH}">Back to operations</a></p></main>`;
+}
+
 const sessionCookie = (header: string | undefined) => {
   for (const item of header?.split(";") ?? []) {
     const [key, ...value] = item.trim().split("=");
@@ -107,16 +119,31 @@ const sessionCookie = (header: string | undefined) => {
   return undefined;
 };
 
-/** Handles GET and HEAD /platform/operations; false (the unknown-path answer) for anything else and for anyone but an operator admin. */
+/** Handles the operations page and its job detail pages; false for unknown paths and refused callers. */
 export async function handlePlatformOperations(ctx: GatewayRouteContext): Promise<boolean> {
   const { request, response } = ctx;
   if (request.method !== "GET" && request.method !== "HEAD") return false;
   const url = new URL(request.url ?? "/", "http://gateway.invalid");
-  if (url.pathname !== PLATFORM_OPERATIONS_PATH) return false;
+  const isIndex = url.pathname === PLATFORM_OPERATIONS_PATH;
+  let askedName: string | undefined;
+  if (!isIndex) {
+    const match = url.pathname.match(/^\/platform\/operations\/jobs\/([^/]+)$/);
+    if (!match || url.search) return false;
+    try { askedName = decodeURIComponent(match[1]!); } catch { return false; }
+    if (!/^[a-z][a-z_]{0,63}$/.test(askedName)) return false;
+  }
   const service = ctx.login?.platformOperations;
   if (!service) return false;
   const view = await service.open(sessionCookie(request.headers.cookie));
   if (!view) return false;
+  const job = askedName === undefined ? undefined : view.jobs.find(candidate => candidate.name === askedName);
+  if (askedName !== undefined && !job) return false;
+  if (job) {
+    if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(JOB_LABELS[job.name], renderJob(view, job)), { "cache-control": "no-store", vary: "Accept" }); return true; }
+    response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
+    response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", checkedAt: view.checkedAt, job }));
+    return true;
+  }
   if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument("Operations", render(view)), { "cache-control": "no-store", vary: "Accept" }); return true; }
   response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
   response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", ...view }));
