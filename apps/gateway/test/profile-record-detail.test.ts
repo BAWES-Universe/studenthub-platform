@@ -58,9 +58,9 @@ test("RECORDDET_SHOW active and removed records render escaped labelled fields a
     assert.equal(calls.options, 0); assert.equal(calls.writes, 0);
     if (kind === "link") {
       assert.match(html, /Web address<\/dt><dd>https:\/\/example\.test\/a\?x=1&amp;y=2/);
-      assert.doesNotMatch(html, /href="https:\/\/example\.test/, "RECORDDET_SHOW URL stays text");
+      assert.ok(!/href="https:\/\/example\.test/.test(html), "RECORDDET_SHOW URL stays text");
     }
-    assert.doesNotMatch(html, /<script>|<Uni|<lead>/, "RECORDDET_SHOW field text is escaped");
+    assert.ok(!/<script>|<Uni|<lead>/.test(html), "RECORDDET_SHOW field text is escaped");
   }
   const removed = await service.create("person-detail", "skill", { name: "Removed & safe" });
   await service.remove("person-detail", "skill", removed.id);
