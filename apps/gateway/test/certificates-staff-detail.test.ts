@@ -17,7 +17,7 @@ async function rig(t: TestContext, options: { staff?: (id: string) => Promise<bo
   const certificates = options.configured === false ? undefined : { own: async () => ({ name: null, rows: [] }), pdf: async (_v: string, id: string) => { calls.pdf.push(id); return undefined; },
     staffList: async (viewer: string, person: string) => { calls.list.push(`${viewer}:${person}`); return options.list ? options.list() : { name: "Alia <Badr>", rows: [row] }; } };
   const service = { async isStaff(id: string) { calls.staff.push(id); return isStaff(id); }, certificates } as unknown as IdCardsHttpService;
-  const server = createServer(async (req, res) => { if (!await handleIdCards(req, res, service, undefined, async s => ({ good: "staff", holder: "alia" })[s])) { res.writeHead(418); res.end("fallthrough"); } });
+  const server = createServer(async (req, res) => { if (!await handleIdCards(req, res, service, undefined, async s => ({ good: "staff", holder: "alia" } as Record<string, string>)[s])) { res.writeHead(418); res.end("fallthrough"); } });
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r)); t.after(() => new Promise<void>(r => server.close(() => r())));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const call = (path: string, session = "good", accept = "application/json", method = "GET") => fetch(base + path, { method, headers: { accept, ...(session ? { cookie: `__Host-studenthub_session=${session}` } : {}) } });
@@ -37,14 +37,26 @@ test("STAFFCERT_SHOW staff see the selected escaped certificate in HTML and exac
 test("STAFFCERT_READONLY detail is GET-only after the staff authorization check", async t => {
   const x = await rig(t); const post = await x.call(`/workspace/certificates/${A}?person=alia`, "good", "application/json", "POST");
   assert.equal(post.status, 405); assert.equal(post.headers.get("allow"), "GET"); assert.deepEqual(x.calls.list, []);
-  const denied = await x.call(`/workspace/certificates/${A}?person=alia`, "holder", "application/json", "POST"); assert.equal(denied.status, 404); assert.deepEqual(x.calls.list, []);
+  for (const accept of ["application/json", "text/html"]) {
+    const denied = await x.call(`/workspace/certificates/${A}?person=alia`, "holder", accept, "POST");
+    const unknown = await x.call("/workspace/certificates/not-a-row?person=alia", "holder", accept, "GET");
+    assert.equal(denied.status, 404); assert.equal(denied.headers.get("content-type"), unknown.headers.get("content-type")); assert.equal(await denied.text(), await unknown.text());
+  }
+  assert.deepEqual(x.calls.list, []);
 });
 
 test("STAFFCERT_INHERITS selects only from one exact staff list read and rejects invalid requests", async t => {
   const x = await rig(t); const missing = await x.call(`/workspace/certificates/${B}?person=alia`); assert.equal(missing.status, 404, "STAFFCERT_INHERITS another assignment is not selected");
   assert.deepEqual(x.calls.list, ["staff:alia"]);
-  for (const suffix of [`bad?person=alia`, `${A}`, `${A}?person=`, `${A}?person=a&person=b`, `${A}?person=a&x=1`]) assert.equal((await x.call(`/workspace/certificates/${suffix}`)).status, 404);
-  assert.deepEqual(x.calls.list, ["staff:alia"], "STAFFCERT_INHERITS malformed ids and queries do not read staffList");
+  for (const accept of ["application/json", "text/html"]) {
+    const reference = await x.call(`/workspace/certificates/${B}?person=alia`, "good", accept); const referenceBody = await reference.text();
+    for (const suffix of [`bad?person=alia`, `${A}`, `${A}?person=`, `${A}?person=a&person=b`, `${A}?person=a&x=1`]) {
+      const rejected = await x.call(`/workspace/certificates/${suffix}`, "good", accept);
+      assert.equal(rejected.status, 404, "STAFFCERT_INHERITS malformed ids and queries do not read staffList");
+      assert.equal(rejected.headers.get("content-type"), reference.headers.get("content-type")); assert.equal(await rejected.text(), referenceBody);
+    }
+  }
+  assert.deepEqual(x.calls.list, ["staff:alia", "staff:alia", "staff:alia"], "STAFFCERT_INHERITS malformed ids and queries do not read staffList");
   const absent = await rig(t, { list: async () => undefined }); assert.equal((await absent.call(`/workspace/certificates/${A}?person=alia`)).status, 404); assert.deepEqual(absent.calls.list, ["staff:alia"]);
 });
 
@@ -69,5 +81,8 @@ test("STAFFCERT_UNAVAILABLE detail and list share the real gateway error boundar
   const server = createGatewayServer(undefined, undefined, undefined, login); await new Promise<void>(r => server.listen(0, "127.0.0.1", r)); t.after(() => { server.closeAllConnections(); server.close(); });
   const address = server.address(); assert(address && typeof address !== "string"); const base = `http://127.0.0.1:${address.port}`, cookie = `__Host-studenthub_session=${"s".repeat(43)}`;
   for (const accept of ["application/json", "text/html"]) { const headers = { accept, cookie }; const detail = await fetch(`${base}/workspace/certificates/${A}?person=alia`, { headers }), list = await fetch(`${base}/workspace/certificates?person=alia`, { headers });
-    assert.equal(detail.status, list.status); assert.equal(detail.headers.get("content-type"), list.headers.get("content-type")); assert.equal(await detail.text(), await list.text(), `STAFFCERT_UNAVAILABLE ${accept} uses the shared error response`); }
+    assert.equal(detail.status, 503); assert.equal(detail.status, list.status); assert.equal(detail.headers.get("content-type"), list.headers.get("content-type"));
+    const detailBody = await detail.text(), listBody = await list.text(); assert.equal(detailBody, listBody, `STAFFCERT_UNAVAILABLE ${accept} uses the shared error response`);
+    assert.doesNotMatch(detailBody, /private stack|\bat\s+\S+|11111111-1111/); if (accept === "application/json") assert.deepEqual(JSON.parse(detailBody), { ok: false, error: "service_unavailable" }); else assert.match(detailBody, /StudentHub isn.t responding right now/);
+  }
 });
