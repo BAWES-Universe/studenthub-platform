@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
-import { FINANCE_TRANSFER_STATUSES, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferPage } from "@studenthub/db/billing";
+import { FINANCE_TRANSFER_STATUSES, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage } from "@studenthub/db/billing";
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { sessionCookie } from "../recruit/http-common.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
@@ -49,6 +49,7 @@ export function filterOf(query: URLSearchParams): { status?: CompanyTransferStat
 }
 
 const DETAIL = /^\/finance\/transfers\/([^/]+)$/;
+const LINE_DETAIL = /^\/finance\/transfers\/([^/]+)\/lines\/([^/]+)$/;
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const detailHref = (id: string) => `${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(id)}`;
 const listHref = (filter: { status?: CompanyTransferStatus; page: number }) => {
@@ -82,6 +83,21 @@ function detailHtml(t: FinanceTransferDetail): string {
     + `<p><a href="${FINANCE_TRANSFERS_PATH}">All transfers</a></p></main>`;
 }
 
+function lineIdOf(segment: string): string | undefined {
+  let id: string;
+  try { id = decodeURIComponent(segment); } catch { return undefined; }
+  return /^[A-Za-z0-9._:-]{1,256}$/.test(id) ? id : undefined;
+}
+
+function lineDetailHtml(t: FinanceTransferDetail, line: FinanceTransferLine): string {
+  const transfer = detailHref(t.transferId);
+  const bankPayments = `${BANK_RESULTS_PATH}/transfers/${encodeURIComponent(t.transferId)}`;
+  return `<main><h1>${esc(line.personName)}</h1><p>${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}.</p>`
+    + `<dl><dt>Store</dt><dd>${esc(line.storeName)}</dd><dt>Salary</dt><dd>${esc(t.currencyCode)} ${esc(line.candidateTotal)}</dd>`
+    + `<dt>Billed to the company</dt><dd>${esc(t.currencyCode)} ${esc(line.companyTotal)}</dd><dt>Payment</dt><dd>${line.paid ? "Paid" : "Not paid yet"}</dd></dl>`
+    + `<p><a href="${esc(transfer)}">Back to transfer</a> · <a href="${esc(bankPayments)}">Bank payments for this transfer</a></p></main>`;
+}
+
 function json(res: ServerResponse, status: number, body: unknown): true {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
   res.end(JSON.stringify(body)); return true;
@@ -95,11 +111,12 @@ const notFound = (req: IncomingMessage, res: ServerResponse) => reply(req, res, 
 export async function handleFinanceTransfers(req: IncomingMessage, res: ServerResponse, service: FinanceTransfersHttp | undefined): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://gateway.invalid"), path = url.pathname;
   const list = path === FINANCE_TRANSFERS_PATH, detail = list ? null : DETAIL.exec(path);
-  if (!list && !detail && !path.startsWith(`${FINANCE_TRANSFERS_PATH}/`)) return false;
+  const lineDetail = list || detail ? null : LINE_DETAIL.exec(path);
+  if (!list && !detail && !lineDetail && !path.startsWith(`${FINANCE_TRANSFERS_PATH}/`)) return false;
   req.resume();
   try {
     if (!service) return reply(req, res, 503, "transfers_unavailable", "Transfers unavailable", "Transfers are not available right now.");
-    if (!list && !detail) return notFound(req, res);
+    if (!list && !detail && !lineDetail) return notFound(req, res);
     if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
     const viewer = await service.viewer(sessionCookie(req.headers.cookie));
     if (!viewer) return reply(req, res, 401, "unauthorized", "Sign in", "Sign in to see transfers.");
@@ -111,12 +128,26 @@ export async function handleFinanceTransfers(req: IncomingMessage, res: ServerRe
       if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
       writeHtml(res, 200, pageDocument("Transfers", listHtml(result, filter.status)), { "cache-control": "no-store" }); return true;
     }
-    const id = transferIdOf(detail![1]!);
-    if (id === undefined) return notFound(req, res);
+    if (detail) {
+      const id = transferIdOf(detail[1]!);
+      if (id === undefined) return notFound(req, res);
+      const result = await service.transfer(viewer, id);
+      if (!result) return notFound(req, res);
+      if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
+      writeHtml(res, 200, pageDocument("Transfer", detailHtml(result)), { "cache-control": "no-store" }); return true;
+    }
+    const id = transferIdOf(lineDetail![1]!);
+    const lineId = lineIdOf(lineDetail![2]!);
+    if (id === undefined || lineId === undefined) return notFound(req, res);
     const result = await service.transfer(viewer, id);
     if (!result) return notFound(req, res);
-    if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
-    writeHtml(res, 200, pageDocument("Transfer", detailHtml(result)), { "cache-control": "no-store" }); return true;
+    const line = result.lines.find((candidate) => candidate.lineId === lineId);
+    if (!line) return notFound(req, res);
+    if (!wantsHtml(req.headers.accept)) return json(res, 200, { transfer: {
+      transferId: result.transferId, orgId: result.orgId, companyName: result.companyName,
+      periodStart: result.periodStart, periodEnd: result.periodEnd, currencyCode: result.currencyCode, status: result.status,
+    }, line });
+    writeHtml(res, 200, pageDocument(line.personName, lineDetailHtml(result, line)), { "cache-control": "no-store" }); return true;
   } catch {
     if (!res.headersSent) return reply(req, res, 503, "transfers_unavailable", "Transfers unavailable", "Transfers are not available right now.");
     res.destroy(); return true;
