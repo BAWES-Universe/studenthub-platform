@@ -19,6 +19,7 @@ import { escapeHtml, readForm, sessionCookie, type AccessPageWriter } from "./ad
  *
  * GET  /workspace/companies/{orgId}/contacts              list (owners, recruiters, finance, staff, admin)
  * POST /workspace/companies/{orgId}/contacts              add (owners, staff, admin)
+ * GET  /workspace/companies/{orgId}/contacts/{id}         read one contact
  * GET  /workspace/companies/{orgId}/contacts/{id}/edit    the edit form
  * POST /workspace/companies/{orgId}/contacts/{id}         save changes
  * POST /workspace/companies/{orgId}/contacts/{id}/remove  remove (kept with removed_at, never listed)
@@ -90,6 +91,12 @@ export function renderContactEdit(view: ContactsView, contact: CompanyContact): 
   return layout(`<div class="profile-heading"><h1>Edit ${e(contact.name)}<span class="accent">.</span></h1></div>${contactForm(contactsHref(view.orgId, `/${contact.id}`), contact, "Save contact")}<p><a class="text-link" href="${e(contactsHref(view.orgId))}">Cancel</a></p>`);
 }
 
+function renderContact(view: ContactsView, contact: CompanyContact): string {
+  const channels = (heading: string, values: readonly { value: string; label: string | null }[]) =>
+    `<section><h2>${heading}</h2>${values.length ? `<p>${values.map(channelText).join("<br>")}</p>` : "<p>—</p>"}</section>`;
+  return layout(`<div class="profile-heading"><h1>${e(contact.name)}<span class="accent">.</span></h1></div><p><strong>Role title</strong><br>${contact.roleTitle ? e(contact.roleTitle) : "—"}</p>${channels("Phone numbers", contact.phones)}${channels("Email addresses", contact.emails)}<p><a class="text-link" href="${e(contactsHref(view.orgId))}">Back to the contacts</a></p>`);
+}
+
 function page(message: string, orgId: string): string {
   return layout(`<div class="profile-heading"><h1>Contacts<span class="accent">.</span></h1></div><p role="alert">${e(message)}</p><p><a class="text-link" href="${e(contactsHref(orgId))}">Back to the contacts</a></p>`);
 }
@@ -108,8 +115,12 @@ export async function handleCompanyContacts(
   try { orgId = decodeURIComponent(match[1]!); } catch { return false; }
   const contactId = match[2];
   const suffix = match[3];
-  const expected = contactId === undefined ? (req.method === "POST" ? "POST" : "GET") : suffix === "/edit" ? "GET" : "POST";
-  if (req.method !== expected) return false;
+  const methodAllowed = contactId === undefined
+    ? req.method === "GET" || req.method === "POST"
+    : suffix === "/edit" ? req.method === "GET"
+      : suffix === "/remove" ? req.method === "POST"
+        : req.method === "GET" || req.method === "POST";
+  if (!methodAllowed) return false;
   const session = sessionCookie(req.headers.cookie);
   const caller = session ? (await ports.sessions.get(session))?.personId : undefined;
   if (!caller) return false;
@@ -123,13 +134,17 @@ export async function handleCompanyContacts(
       write(200, `${view.orgName} contacts`, renderContacts(view));
       return true;
     }
-    if (!view.writable) return false;
+    if (suffix === "/edit" && !view.writable) return false;
     const contact = view.contacts.find((item) => item.id === contactId);
     if (!contact) {
       write(404, "Contacts", page(REFUSAL_TEXT.not_found, view.orgId));
       return true;
     }
-    write(200, `Edit ${contact.name}`, renderContactEdit(view, contact));
+    if (suffix === "/edit") {
+      write(200, `Edit ${contact.name}`, renderContactEdit(view, contact));
+      return true;
+    }
+    write(200, contact.name, renderContact(view, contact));
     return true;
   }
   if (!view.writable) {
