@@ -57,12 +57,15 @@ const COMPANY_PAGE=/^\/organization\/([^/]+)\/contracts$/;
 const COMPANY_DETAIL_PAGE=/^\/organization\/([^/]+)\/contracts\/([^/]+)$/;
 const BODY_LIMIT=8192;
 const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,(character)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[character]!);
+function companyAmount(terms:Record<string,unknown>):string {
+  return terms.payModel==="hourly"?`${String(terms.companyHourlyRate??"")} per hour`:terms.payModel==="fixed_price"?`${String(terms.companyTotal??"")} (${String(terms.completionPercentage??"")}% complete)`:terms.payModel==="monthly_salary"?`${String(terms.companyTotal??"")} (salary day ${String(terms.salaryDay??"")})`:"";
+}
 function companyContractsPage(orgId:string,body:unknown):string {
   const contracts=object(body)&&Array.isArray(body.contracts)?body.contracts:[];
   const rows=contracts.map((raw)=>{
     const contract=object(raw)?raw:{},terms=object(contract.terms)?contract.terms:{};
     const payModel=terms.payModel==="hourly"?"Hourly":terms.payModel==="fixed_price"?"Fixed price":terms.payModel==="monthly_salary"?"Monthly salary":"";
-    const amount=terms.payModel==="hourly"?`${String(terms.companyHourlyRate??"")} per hour`:terms.payModel==="fixed_price"?`${String(terms.companyTotal??"")} (${String(terms.completionPercentage??"")}% complete)`:terms.payModel==="monthly_salary"?`${String(terms.companyTotal??"")} (salary day ${String(terms.salaryDay??"")})`:"";
+    const amount=companyAmount(terms);
     const status=contract.status==="active"?"Active":contract.status==="inactive"?"Inactive":"";
     return `<tr><td>${escapeHtml(String(contract.startDate??""))}</td><td>${escapeHtml(contract.endDate===undefined?"Open-ended":String(contract.endDate))}</td><td>${escapeHtml(status)}</td><td>${escapeHtml(payModel)}</td><td>${escapeHtml(amount)}</td></tr>`;
   }).join("");
@@ -82,7 +85,7 @@ function companyContractBody(raw:unknown):Readonly<Record<string,unknown>>|undef
 function companyContractPage(orgId:string,raw:unknown):string {
   const contract=object(raw)?raw:{},terms=object(contract.terms)?contract.terms:{};
   const payModel=terms.payModel==="hourly"?"Hourly":terms.payModel==="fixed_price"?"Fixed price":terms.payModel==="monthly_salary"?"Monthly salary":"";
-  const amount=terms.payModel==="hourly"?`${String(terms.companyHourlyRate??"")} per hour`:terms.payModel==="fixed_price"?`${String(terms.companyTotal??"")} (${String(terms.completionPercentage??"")}% complete)`:terms.payModel==="monthly_salary"?`${String(terms.companyTotal??"")} (salary day ${String(terms.salaryDay??"")})`:"";
+  const amount=companyAmount(terms);
   const status=contract.status==="active"?"Active":contract.status==="inactive"?"Inactive":"";
   return pageDocument("Contract",`<main><nav aria-label="Breadcrumb"><a href="/organization/${escapeHtml(orgId)}">Organization</a> / <a href="/organization/${escapeHtml(orgId)}/contracts">Contracts</a></nav><h1>Contract</h1><dl><dt>Start date</dt><dd>${escapeHtml(String(contract.startDate??""))}</dd><dt>End date</dt><dd>${escapeHtml(contract.endDate===undefined?"Open-ended":String(contract.endDate))}</dd><dt>Status</dt><dd>${escapeHtml(status)}</dd><dt>Pay model</dt><dd>${escapeHtml(payModel)}</dd><dt>Company pays</dt><dd>${escapeHtml(amount)}</dd></dl></main>`);
 }
@@ -122,5 +125,5 @@ export async function handlePayContracts(req:IncomingMessage,res:ServerResponse,
     if(match||changeMatch){if(req.method!=="GET"){send({status:404,body:{error:"not_found"}});return true;}if(changeMatch){send(await service.changeReceipt(session,changeMatch[1]!,changeMatch[2]!));return true;}let orgId:string;try{orgId=decodeURIComponent(match![1]!);}catch{send({status:400,body:{error:"invalid_request"}});return true;}send(await service.receipt(session,orgId,match![2]!));return true;}
     if(req.method!=="POST"){send({status:404,body:{error:"not_found"}});return true;}if(req.headers.origin!==origin||req.headers["sec-fetch-site"]==="cross-site"){req.resume();send({status:403,body:{error:"origin_rejected"}});return true;}
     if(req.headers["content-type"]!=="application/json"){req.resume();send({status:400,body:{error:"invalid_request"}});return true;}const body=await json(req);if(!body.ok){send({status:400,body:{error:"invalid_request"}});return true;}send(path===PREVIEW?await service.preview(session,body.value):path===CONFIRM?await service.confirm(session,body.value):path===CHANGE_PREVIEW?await service.changePreview(session,body.value):await service.changeConfirm(session,body.value));
-  } catch {if(!res.headersSent){if(pageMatch||detailMatch)companyPageError(req,res,503,"Contracts are unavailable right now.");else send({status:503,body:{error:"safe_write_unavailable"}});}else res.destroy();}return true;
+  } catch {if(!res.headersSent){if(pageMatch)companyPageError(req,res,503,"Contracts are unavailable right now.");else if(detailMatch)companyPageError(req,res,503,"Contracts are unavailable right now.");else send({status:503,body:{error:"safe_write_unavailable"}});}else res.destroy();}return true;
 }
