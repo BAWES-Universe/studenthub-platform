@@ -191,7 +191,7 @@ test("REFDATA_ACCEPT_CHANGE_REMOVE operator staff changes and softly removes its
   const changedPage = await (await http.get(staff, `/reference-data/tag/${current.id}`)).text();
   const removeForm = actionForm(changedPage, "remove");
   const removeReview = await http.post(staff, "/reference-data/tag/preview", removeForm); const removePage = await removeReview.text();
-  assert.equal(removeReview.status, 200); assert.match(removePage, new RegExp(`Remove <strong>${change.name}</strong> \(code ${change.code.toUpperCase()}\) from Tags\.`));
+  assert.equal(removeReview.status, 200); assert.match(removePage, new RegExp(`Remove <strong>${change.name}</strong> \\(code ${change.code.toUpperCase()}\\) from Tags\\.`));
   const countBefore = (await rows([current.id])).length; const removed = await http.post(staff, "/reference-data/tag/confirm", hidden(removePage));
   assert.equal(removed.status, 303); assert.equal(removed.headers.get("location"), "/reference-data/tag"); current = (await rows([current.id]))[0]!;
   assert.equal(current.status, "deleted"); assert.ok(current.deleted_at); assert.equal((await rows([current.id])).length, countBefore);
