@@ -18,8 +18,8 @@ const cases = [
   ["add request-page fields to JSON", "REQINTDET_SHOW", "REQINTDET_SHOW JSON has only request and interview",
     'store: r.body.store }, interview } });', 'store: r.body.store }, interview, canWrite: r.body.canWrite, cards: r.body.cards } });'],
   ["turn a thrown read into 404", "REQINTDET_UNAVAILABLE", "REQINTDET_UNAVAILABLE thrown reads are 503",
-    'if (!res.headersSent) wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } });\n    else res.destroy();\n  }\n  return true;\n}\n\nasync function handleStaffInterviews',
-    'if (!res.headersSent) wantsHtml ? errorPage(write, 404, back) : sendJson(res, { status: 404, body: { error: "not_found" } });\n    else res.destroy();\n  }\n  return true;\n}\n\nasync function handleStaffInterviews'],
+    'if (!res.headersSent)\n            wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } });\n        else\n            res.destroy();\n    }\n    return true;\n}\nasync function handleStaffInterviews',
+    'if (!res.headersSent)\n            wantsHtml ? errorPage(write, 404, back) : sendJson(res, { status: 404, body: { error: "not_found" } });\n        else\n            res.destroy();\n    }\n    return true;\n}\nasync function handleStaffInterviews'],
 ];
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
