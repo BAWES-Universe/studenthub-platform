@@ -55,7 +55,7 @@ test("RECORDDET_SHOW renders each owned record read-only with escaped labelled v
   for (const name of ["university catalogue name", "degree catalogue name", "major catalogue name"]) assert.match(educationHtml, new RegExp(name), "RECORDDET_SHOW catalogue name");
   const customResponse = await fetch(`${origin}/profile/background/education/${custom.id}`, { headers: cookie() }); assert.equal(customResponse.status, 200);
   const customHtml = await customResponse.text();
-  assert.ok(customHtml.includes("Custom &lt;school&gt;") && customHtml.includes("Art &amp; Design"), "RECORDDET_SHOW typed education escaped");
+  assert.ok(customHtml.includes("Custom &lt;school&gt;") && customHtml.includes("Art &amp; Design"), "RECORDDET_SHOW field escaped");
   const removedResponse = await fetch(`${origin}/profile/background/experience/${removed.id}`, { headers: cookie() }); assert.equal(removedResponse.status, 200);
   const removedHtml = await removedResponse.text();
   assert.match(removedHtml, /<dt>State<\/dt><dd>Removed<\/dd>/); assert.match(removedHtml, /<dt>Removed<\/dt><dd>2026-11-20T10:11:12.000Z<\/dd>/, "RECORDDET_SHOW removed date");
