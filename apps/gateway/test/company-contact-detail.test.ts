@@ -68,7 +68,7 @@ test("CONTACTDET_INHERITS selects only from one view and gives indistinguishable
 test("CONTACTDET_DENY and CONTACTDET_PASSTHROUGH preserve sessions, methods, list, edit and deeper paths", async (t) => {
   const { ports } = fixture(); const request = await serve(t, ports);
   await same(await request(`/workspace/companies/acme/contacts/${ID}`), await request("/unknown"), "CONTACTDET_DENY no session falls through");
-  await same(await request(`/workspace/companies/acme/contacts/${ID}`, "owner", "HEAD"), await request("/unknown", "owner"), "CONTACTDET_DENY HEAD falls through");
+  await same(await request(`/workspace/companies/acme/contacts/${ID}`, "owner", "HEAD"), await request("/unknown", "owner", "HEAD"), "CONTACTDET_DENY HEAD falls through");
   assert.equal((await request("/workspace/companies/acme/contacts", "reader")).status, 200);
   assert.equal((await request(`/workspace/companies/acme/contacts/${ID}/edit`, "owner")).status, 200);
   await same(await request(`/workspace/companies/acme/contacts/${ID}/x`, "owner"), await request("/unknown", "owner"), "CONTACTDET_PASSTHROUGH deeper path falls through");

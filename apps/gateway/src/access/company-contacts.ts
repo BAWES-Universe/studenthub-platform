@@ -57,8 +57,8 @@ const REFUSAL_STATUS: Readonly<Record<keyof typeof REFUSAL_TEXT, number>> = Obje
   not_allowed: 403, unknown_organization: 404, not_found: 404, too_many_contacts: 409, invalid_request: 400, unavailable: 503,
 });
 
-function layout(main: string): string {
-  return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace"><a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/profile/access">Your access</a><a class="nav-item active" href="/workspace" aria-current="page">Workspaces</a></nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
+function layout(main: string, signOut = true): string {
+  return `<header class="topbar">${brand}${signOut ? `<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form>` : ""}</header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace"><a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/profile/access">Your access</a><a class="nav-item active" href="/workspace" aria-current="page">Workspaces</a></nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
 }
 
 const channelText = (channel: { value: string; label: string | null }): string =>
@@ -94,7 +94,7 @@ export function renderContactEdit(view: ContactsView, contact: CompanyContact): 
 function renderContact(view: ContactsView, contact: CompanyContact): string {
   const channels = (heading: string, values: readonly { value: string; label: string | null }[]) =>
     `<section><h2>${heading}</h2>${values.length ? `<p>${values.map(channelText).join("<br>")}</p>` : "<p>—</p>"}</section>`;
-  return layout(`<div class="profile-heading"><h1>${e(contact.name)}<span class="accent">.</span></h1></div><p><strong>Role title</strong><br>${contact.roleTitle ? e(contact.roleTitle) : "—"}</p>${channels("Phone numbers", contact.phones)}${channels("Email addresses", contact.emails)}<p><a class="text-link" href="${e(contactsHref(view.orgId))}">Back to the contacts</a></p>`);
+  return layout(`<div class="profile-heading"><h1>${e(contact.name)}<span class="accent">.</span></h1></div><p><strong>Role title</strong><br>${contact.roleTitle ? e(contact.roleTitle) : "—"}</p>${channels("Phone numbers", contact.phones)}${channels("Email addresses", contact.emails)}<p><a class="text-link" href="${e(contactsHref(view.orgId))}">Back to the contacts</a></p>`, false);
 }
 
 function page(message: string, orgId: string): string {
