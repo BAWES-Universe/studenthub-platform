@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { organizationAuditRef, PostgresAuthzStore, PostgresLoginStore, runMigrations } from "@studenthub/db";
+import { ORGANIZATION_ACCOUNT_MANAGER_OPERATION, organizationAuditRef, PostgresAuthzStore, PostgresLoginStore, runMigrations } from "@studenthub/db";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
@@ -60,7 +60,7 @@ async function state(orgId: string) {
   const [managers, events, audit] = await Promise.all([
     pool.query("SELECT org_id,principal_id FROM organization_account_managers WHERE org_id=$1 ORDER BY org_id", [orgId]),
     pool.query("SELECT org_id,receipt_ref,from_principal_id,to_principal_id FROM organization_account_manager_events WHERE org_id=$1 ORDER BY id", [orgId]),
-    pool.query("SELECT request_ref,actor_principal_ref,operation,target_org_refs,before_summary,after_summary FROM authorization_mutation_audit WHERE $1=ANY(target_org_refs) ORDER BY id", [organizationAuditRef(orgId)]),
+    pool.query("SELECT request_ref,actor_principal_ref,operation,target_org_refs,before_summary,after_summary FROM authorization_mutation_audit WHERE operation=$1 AND target_org_refs=$2::text[] ORDER BY id", [ORGANIZATION_ACCOUNT_MANAGER_OPERATION, [organizationAuditRef(orgId)]]),
   ]);
   return { managers: managers.rows, events: events.rows, audit: audit.rows };
 }
