@@ -80,9 +80,15 @@ function decode(value: string) {
   return value.replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 
+function campaignRow(page: string, campaign: string): string {
+  const rows = [...page.matchAll(/<tr[^>]*>[^]*?<\/tr>/g)].map(match => match[0]);
+  const matches = rows.filter(row => row.includes(campaign));
+  assert.equal(matches.length, 1, `one row for ${campaign} is rendered`);
+  return matches[0]!;
+}
+
 function form(page: string, action: "create" | "update" | "retire", campaign?: string): URLSearchParams {
-  const scope = campaign ? page.match(new RegExp(`<tr[^>]*>[^]*?${campaign.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^]*?<\\/tr>`))?.[0] : page;
-  assert.ok(scope, `row for ${campaign} is rendered`);
+  const scope = campaign ? campaignRow(page, campaign) : page;
   const forms = [...scope.matchAll(/<form method="post" action="\/communications\/campaigns">([^]*?)<\/form>/g)];
   const markup = forms.map(m => m[1]!).find(m => new RegExp(`name="action" value="${action}"`).test(m));
   assert.ok(markup, `${action} form is rendered`);
@@ -149,7 +155,7 @@ test("CAMPAIGN_ACCEPT_CREATE operator staff creates a campaign through the real 
   assert.equal(first.status, 200); assert.match(firstPage, /Marketing campaigns/); assert.match(firstPage, /New campaign/);
   const values = fresh("create"); const made = await http.post(operator, type(form(firstPage, "create"), values));
   assert.equal(made.status, 303); assert.equal(made.headers.get("location"), PATH);
-  const shown = await page(http, operator); assert.equal((shown.match(new RegExp(values.utmCampaign, "g")) ?? []).length, 1); form(shown, "update", values.utmCampaign); assert.match(shown, /12\.500/);
+  const shown = await page(http, operator); const shownRow = campaignRow(shown, values.utmCampaign); form(shown, "update", values.utmCampaign); assert.match(shownRow, /12\.500/);
   const id = await idFor(values.utmCampaign); const rows = await state([id]);
   assert.deepEqual(rows.map(({ created_at: _c, updated_at: _u, ...row }) => row), [{ id, utm_source: values.utmSource, utm_medium: values.utmMedium,
     utm_campaign: values.utmCampaign, utm_content: values.utmContent, utm_term: values.utmTerm, investment: "12.500",
@@ -164,12 +170,13 @@ test("CAMPAIGN_ACCEPT_EDIT_RETIRE root admin edits and retires a staff-created c
   const operator = await staff("edit"); const http = await browser(t, [operator, rootAdmin]); const values = fresh("edit");
   assert.equal((await create(http, operator, values)).response.status, 303); const id = await idFor(values.utmCampaign); const original = (await state([id]))[0]!;
   const adminPage = await page(http, rootAdmin); const oldEdit = form(adminPage, "update", values.utmCampaign); const changed = fresh("edited");
+  await new Promise(resolve => setTimeout(resolve, 10));
   const edited = await http.post(rootAdmin, type(new URLSearchParams(oldEdit), changed)); assert.equal(edited.status, 303);
   const afterEdit = (await state([id]))[0]!; assert.equal(afterEdit.created_by_principal_id, original.created_by_principal_id); assert.deepEqual(afterEdit.created_at, original.created_at);
   assert.ok(afterEdit.updated_at > original.updated_at); assert.equal(afterEdit.utm_campaign, changed.utmCampaign);
   const editedPage = await page(http, rootAdmin); const retired = await http.post(rootAdmin, form(editedPage, "retire", changed.utmCampaign)); assert.equal(retired.status, 303);
   const afterRetire = (await state([id]))[0]!; assert.ok(afterRetire.retired_at); const finalPage = await page(http, rootAdmin);
-  const row = finalPage.match(new RegExp(`<tr[^>]*>[^]*?${changed.utmCampaign}[^]*?<\\/tr>`))?.[0] ?? ""; assert.match(row, /Retired/); assert.doesNotMatch(row, /<summary>Edit/);
+  const row = campaignRow(finalPage, changed.utmCampaign); assert.match(row, /Retired/); assert.doesNotMatch(row, /<summary>Edit/);
   const beforeReplay = await state([id]); const replay = await http.post(rootAdmin, type(oldEdit, changed)); const replayPage = await replay.text();
   assert.equal(replay.status, 400); assert.match(replayPage, /That campaign has been retired and cannot change\./); assert.deepEqual(await state([id]), beforeReplay);
 });
