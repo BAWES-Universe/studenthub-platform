@@ -16,7 +16,6 @@ const HTML = { accept: "text/html" };
 let pool: pg.Pool;
 let authz: PostgresAuthzStore;
 let rootAdmin: string;
-const createdOrganizationIds: string[] = [];
 
 before(async () => {
   if (!DATABASE_URL) throw new Error("DATABASE_URL is required to run the db suite");
@@ -33,10 +32,6 @@ before(async () => {
 
 after(async () => {
   if (!pool) return;
-  if (createdOrganizationIds.length) {
-    await pool.query("DELETE FROM grants WHERE org_id=ANY($1::text[])", [createdOrganizationIds]);
-    await pool.query("DELETE FROM organizations WHERE id=ANY($1::text[])", [createdOrganizationIds]);
-  }
   await pool.end();
 });
 
@@ -51,7 +46,6 @@ async function company(prefix: string) {
   const id = `coadmin-${prefix}-${randomUUID()}`;
   const name = `Synthetic ${prefix} ${id.slice(-8)}`;
   await authz.upsertOrganization(createOrganization({ id, name, parentOrgId: OPERATOR_ORG }));
-  createdOrganizationIds.push(id);
   return { id, name };
 }
 async function state(orgId: string) {
