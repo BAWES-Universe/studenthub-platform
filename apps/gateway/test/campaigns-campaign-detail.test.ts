@@ -101,7 +101,8 @@ test("CAMPAIGNDET_DENY every unavailable or unauthorized caller gets not found w
 });
 
 test("CAMPAIGNDET_PASSTHROUGH list links to details and deeper paths remain unclaimed", async t => {
-  const x = await rig(t);
+  // Use a live campaign here: retired rows intentionally have no retire control.
+  const x = await rig(t, { page: { ...page, campaigns: [{ ...campaign, retired: false }] } });
   const html = await (await x.request("/communications/campaigns", { headers: { accept: "text/html" } })).text();
   assert.match(html, /href="\/communications\/campaigns\/chosen-id">View<\/a>/, "CAMPAIGNDET_PASSTHROUGH list has detail link");
   assert.match(html, /name="action" value="create"/); assert.match(html, /name="action" value="retire"/);
