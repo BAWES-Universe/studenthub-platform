@@ -77,6 +77,6 @@ test("SETTLEDCO_PASSTHROUGH deeper and unrelated paths retain dispatch", async (
 });
 
 test("SETTLEDCO_UNAVAILABLE thrown and missing services use settled unavailable", async (t) => {
-  const thrown = await rig(t, { throws: true }); const a = await thrown.call("/finance/settled/c%3A1", FIN); assert.equal(a.status, 503); assert.deepEqual(await a.json(), { error: "settled_unavailable" }, "SETTLEDCO_UNAVAILABLE throw is 503");
+  const thrown = await rig(t, { throws: true }); const a = await thrown.call("/finance/settled/c%3A1", FIN); assert.equal(a.status, 503, "SETTLEDCO_UNAVAILABLE throw is 503"); assert.deepEqual(await a.json(), { error: "settled_unavailable" }, "SETTLEDCO_UNAVAILABLE throw is 503");
   const missing = await rig(t, { configured: false }); const b = await missing.call("/finance/settled/c%3A1", FIN); assert.equal(b.status, 503); assert.deepEqual(await b.json(), { error: "settled_unavailable" });
 });
