@@ -105,7 +105,10 @@ test("CAMPAIGNDET_PASSTHROUGH list links to details and deeper paths remain uncl
   const html = await (await x.request("/communications/campaigns", { headers: { accept: "text/html" } })).text();
   assert.match(html, /href="\/communications\/campaigns\/chosen-id">View<\/a>/, "CAMPAIGNDET_PASSTHROUGH list has detail link");
   assert.match(html, /name="action" value="create"/); assert.match(html, /name="action" value="retire"/);
-  assert.equal((await x.request("/communications/campaigns/chosen-id/x")).status, 418);
+  for (const method of ["GET", "POST"]) {
+    const response = await x.request("/communications/campaigns/chosen-id/x", { method });
+    assert.deepEqual([response.status, await response.text()], [418, "passthrough"], `CAMPAIGNDET_PASSTHROUGH ${method} deeper path is unclaimed`);
+  }
 });
 
 test("CAMPAIGNDET_UNAVAILABLE detail fails exactly like the list when campaignsPage throws", async t => {

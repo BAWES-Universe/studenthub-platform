@@ -59,7 +59,7 @@ function campaignsHtml(page: CampaignsPage, alert?: string): string {
       + `<input type="hidden" name="action" value="update"><input type="hidden" name="id" value="${esc(c.id)}">`
       + fields(c, c.investment) + ` <button type="submit">Save</button></form>`
       + `<form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="${esc(c.id)}"><button type="submit">Retire</button></form></details>`;
-    const view = `<a href="${CAMPAIGNS_PATH}/${encodeURIComponent(c.id)}">View</a>`;
+    const view = `<a href="${CAMPAIGNS_PATH}/${esc(encodeURIComponent(c.id))}">View</a>`;
     return `<tr${c.retired ? ` class="retired"` : ""}>${cells}<td>${esc(c.investment)}</td><td>${c.clicks.recent}</td><td>${c.clicks.total}</td><td>${view} ${edit}</td></tr>`;
   }).join("");
   return `<main><h1>Marketing campaigns</h1><p>UTM campaigns staff tag links with, as of ${esc(page.day)} (Kuwait time). `
