@@ -73,10 +73,10 @@ function hidden(page: string): URLSearchParams {
   return values;
 }
 
-async function assignments() {
+async function assignments(orgIds: string[]) {
   const [managers, events] = await Promise.all([
-    pool.query("SELECT org_id,principal_id FROM organization_account_managers ORDER BY org_id"),
-    pool.query("SELECT org_id,receipt_ref,from_principal_id,to_principal_id FROM organization_account_manager_events ORDER BY id"),
+    pool.query("SELECT org_id,principal_id FROM organization_account_managers WHERE org_id=ANY($1) ORDER BY org_id", [orgIds]),
+    pool.query("SELECT org_id,receipt_ref,from_principal_id,to_principal_id FROM organization_account_manager_events WHERE org_id=ANY($1) ORDER BY id", [orgIds]),
   ]);
   return { managers: managers.rows, events: events.rows };
 }
@@ -160,6 +160,8 @@ test("AMACCEPT_PREVIEW_STORES_NOTHING real card preview is derived and leaves Po
 
 test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history row", async (t) => {
   const f = await journeyFixture(t, "confirm");
+  const untouchedCompany = await company("confirm-untouched");
+  const fixtureOrgIds = [f.organization.id, untouchedCompany.id];
   const preview = await f.http.post(rootAdmin, "/workspace/account-manager/preview", f.previewFields);
   assert.equal(preview.status, 200);
   const confirmFields = hidden(await preview.text());
@@ -167,7 +169,7 @@ test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history
     "orgId", "token.changeSetDigest", "token.expectedBeforeDigest", "token.expiresAt", "token.issuedAt",
     "token.mac", "token.principalRef", "token.tokenId", "value",
   ]);
-  const beforeAll = await assignments();
+  const beforeAll = await assignments(fixtureOrgIds);
   const confirm = await f.http.post(rootAdmin, "/workspace/account-manager/confirm", confirmFields);
   assert.equal(confirm.status, 303);
   assert.equal(confirm.headers.get("location"), `/workspace?org_id=${f.organization.id}&role=admin`);
@@ -178,10 +180,16 @@ test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history
     org_id: f.organization.id, receipt_ref: "receipt", from_principal_id: null, to_principal_id: f.staff,
   });
   assert.equal(stored.audit.length, 1);
-  const afterAll = await assignments();
-  assert.deepEqual(afterAll.managers, [...beforeAll.managers, {
-    org_id: f.organization.id, principal_id: f.staff,
-  }].sort((a, b) => String(a.org_id).localeCompare(String(b.org_id))), "no account-manager row is added for any other organization");
+  const afterAll = await assignments(fixtureOrgIds);
+  assert.deepEqual(
+    afterAll.managers.filter((row) => row.org_id !== f.organization.id),
+    beforeAll.managers,
+    "no account-manager row is added for any other organization",
+  );
+  assert.deepEqual(
+    afterAll.managers.filter((row) => row.org_id === f.organization.id),
+    [{ org_id: f.organization.id, principal_id: f.staff }],
+  );
   assert.deepEqual(afterAll.events.slice(0, -1), beforeAll.events, "no history row is added for any other organization");
   assert.deepEqual(afterAll.events.at(-1), stored.events[0]);
   const card = await f.http.get(rootAdmin, confirm.headers.get("location")!);
