@@ -49,6 +49,8 @@ async function principal(prefix: string) {
 async function fixture(prefix: string) {
   const id = `civil-accept-org-${prefix}-${randomUUID()}`;
   await authz.upsertOrganization(createOrganization({ id, name: `Synthetic ${prefix} ${randomUUID()}`, parentOrgId: OPERATOR_ORG }));
+  const organization = (await pool.query<{ parent_org_id: string }>("SELECT parent_org_id FROM organizations WHERE id=$1", [id])).rows[0];
+  assert.deepEqual(organization, { parent_org_id: OPERATOR_ORG });
   return principal(prefix);
 }
 
@@ -72,7 +74,7 @@ function form(page: string) {
 }
 function assertBlankNumber(page: string) { assert.match(page, /name="number"[^>]*value=""/); }
 function number() { return randomUUID().replace(/[^0-9]/g, "").padEnd(12, "7").slice(0, 12); }
-function future(years = 1) { const today = kuwaitDate(new Date()); return `${Number(today.slice(0, 4)) + years}${today.slice(4)}`; }
+function future(years = 1) { const date = new Date(`${kuwaitDate(new Date())}T00:00:00Z`); date.setUTCFullYear(date.getUTCFullYear() + years); return date.toISOString().slice(0, 10); }
 
 async function browser(t: TestContext, people: string[]) {
   const sessions = new PostgresLoginStore({ connectionString: DATABASE_URL }); const cookies = new Map<string, string>();
@@ -102,7 +104,7 @@ test("CIVIL_ACCEPT_CHANGE_ONCE expiry-only change, replay, stale and empty chang
   const person = await fixture("change"), http = await browser(t, [person]), civilNumber = number(); await add(http, person, civilNumber, future(1)); const before = await state(person), hash = Buffer.from(before.rows[0]!.number_hash); const page = await rendered(http, person), change = page.fields; const expiry = future(2); change.set("expiry", expiry);
   const done = await http.post(person, change); assert.equal(done.status, 303); assert.equal(done.headers.get("location"), "/profile#field-civilId"); const changed = await state(person); assert.equal(changed.rows[0]!.revision, 2); assert.equal(changed.rows[0]!.expiry_date, expiry); assert.deepEqual(changed.rows[0]!.number_hash, hash); assert.equal(changed.events.length, before.events.length + 1); assert.deepEqual(changed.events.at(-1)!.changed, ["expiry"]);
   const replay = await http.post(person, change); assert.equal(replay.status, 303); assert.equal(replay.headers.get("location"), "/profile#field-civilId"); assert.deepEqual(await state(person), changed);
-  const stale = new URLSearchParams(change); stale.set("submissionId", randomUUID()); stale.set("expiry", future(3)); await unchanged([person], changed, () => http.post(person, stale), 409, /Your civil ID details changed\. Review them and try again\./); const currentPage = await rendered(http, person); assert.equal(currentPage.fields.get("revision"), "2");
+  const stale = new URLSearchParams(change); stale.set("submissionId", randomUUID()); stale.set("expiry", future(3)); const staleResponse = await http.post(person, stale); const stalePage = await staleResponse.text(); assert.equal(staleResponse.status, 409); assert.match(stalePage, /Your civil ID details changed\. Review them and try again\./); assert.equal(form(stalePage).get("revision"), "2"); assert.deepEqual(await state(person), changed); const currentPage = await rendered(http, person); assert.equal(currentPage.fields.get("revision"), "2");
   await unchanged([person], changed, () => http.post(person, currentPage.fields), 400, /Nothing to save/); const country = new URLSearchParams(currentPage.fields); country.set("country", "BH"); await unchanged([person], changed, () => http.post(person, country), 400, /Enter the civil ID number again when changing country/);
 });
 
@@ -122,7 +124,7 @@ test("CIVIL_ACCEPT_DENIED signed-out, unknown-session, wrong-method and other pr
   const person = await fixture("denied-owner"), zero = await fixture("denied-zero"), other = await fixture("denied-other"), http = await browser(t, [person, zero, other]), civilNumber = number(); await add(http, person, civilNumber); const ownPage = await rendered(http, person), stored = await state(person); const signedOutGet = await http.get(); assert.equal(signedOutGet.status, 401); assert.match(await signedOutGet.text(), /Sign in again to continue safely\./); await unchanged([person], stored, () => http.post(undefined, ownPage.fields), 401, /Sign in again to continue safely\./);
   const unknown = { cookie: `__Host-studenthub_session=${"z".repeat(43)}` }; for (const request of [() => http.get(undefined, unknown), () => http.post(undefined, ownPage.fields, unknown)]) { const response = await request(); assert.equal(response.status, 401); assert.match(await response.text(), /Sign in again to continue safely\./); assert.deepEqual(await state(person), stored); }
   const put = await http.request(person, "PUT"); assert.equal(put.status, 405); assert.equal(put.headers.get("allow"), "GET, POST"); assert.deepEqual(await state(person), stored);
-  for (const id of [zero, other]) { const page = await rendered(http, id); assert.equal(page.fields.get("revision"), "0"); assert.equal(page.fields.get("expiry"), ""); assert.doesNotMatch(page.page, new RegExp(civilNumber)); assert.deepEqual(await state(person), stored); }
+  for (const id of [zero, other]) { const page = await rendered(http, id); assert.equal(page.fields.get("revision"), "0"); assert.equal(page.fields.get("expiry"), ""); assert.doesNotMatch(page.page, new RegExp(stored.rows[0]!.expiry_date)); assert.doesNotMatch(page.page, new RegExp(civilNumber.slice(-4))); assert.doesNotMatch(page.page, new RegExp(civilNumber)); assert.deepEqual(await state(person), stored); }
 });
 
 test("CIVIL_ACCEPT_ORIGIN refused origins do not consume the submission", async t => {
