@@ -20,7 +20,7 @@ const cases = [
   ["write an own 404 for an unknown role", "GRANTROLE_INHERITS", "GRANTROLE_INHERITS unknown role body",
     "if (!view.roles.some((role) => role === catalogueRole))\n            return false;",
     'if (!view.roles.some((role) => role === catalogueRole)) { write(404, "Unknown role", "Unknown role"); return true; }'],
-  ["serve before the access-admin check", "GRANTROLE_DENY", "GRANTROLE_DENY unauthorized caller status",
+  ["serve before the access-admin check", "GRANTROLE_DENY", "GRANTROLE_DENY candidate status",
     "if (!mayOpenAccessAdmin(callerGrants, ports.operatorOrgIds))",
     "if (catalogueRole === undefined && !mayOpenAccessAdmin(callerGrants, ports.operatorOrgIds))"],
 ];
