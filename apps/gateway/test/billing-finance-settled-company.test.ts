@@ -43,8 +43,8 @@ test("SETTLEDCO_SHOW one company is rendered and serialized without invoice data
   const deletedPage = { ...PAGE, deletedOrgIds: ["c:1"] };
   const deleted = await rig(t, { page: deletedPage });
   const deletedHtml = await (await deleted.call("/finance/settled/c%3A1", FIN, "text/html")).text();
-  assert.ok(deletedHtml.includes("Sultan &lt;&amp;&gt; (deleted company)"), "SETTLEDCO_SHOW deleted label renders");
   assert.doesNotMatch(deletedHtml, /href="\/organization\/invoices\//, "SETTLEDCO_SHOW a deleted company has no invoice link");
+  assert.ok(deletedHtml.includes("Sultan &lt;&amp;&gt; (deleted company)"), "SETTLEDCO_SHOW deleted label renders");
 });
 
 test("SETTLEDCO_READONLY detail permits GET only and contains no form", async (t) => {
