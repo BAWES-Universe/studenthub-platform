@@ -55,13 +55,18 @@ test("RECORDDET_SHOW renders each owned record read-only with escaped labelled v
 
 test("RECORDDET_INHERITS selects exact owned kind and id from one background read", async (context) => {
   const { origin, service, runtime, calls } = await rig(context);
-  const first = await service.create("mine", "skill", { name: "First" });
-  const wanted = await service.create("mine", "skill", { name: "Wanted" });
+  await service.create("mine", "skill", { name: "First" });
+  await service.create("mine", "skill", { name: "Wanted" });
+  // background() has an id tie-breaker when records share a timestamp. Select
+  // the second returned row so the first-record mutant is deterministic.
+  const ordered = (await service.background("mine")).skill;
+  const first = ordered[0]!;
+  const wanted = ordered[1]!;
   const foreign = await service.create("other", "skill", { name: "Foreign" });
   const original = service.background.bind(service); let reads = 0;
   service.background = async (owner) => { reads++; return original(owner); };
   const ok = await fetch(`${origin}/profile/background/skill/${wanted.id}`, { headers: cookie() });
-  assert.match(await ok.text(), /Wanted/, "RECORDDET_INHERITS requested record"); assert.equal(reads, 1, "RECORDDET_INHERITS one background read");
+  assert.match(await ok.text(), new RegExp(String(wanted.fields.name)), "RECORDDET_INHERITS requested record"); assert.equal(reads, 1, "RECORDDET_INHERITS one background read");
   assert.deepEqual(calls, [], "RECORDDET_INHERITS no options for skill");
   const baseline = await fetch(`${origin}/profile/background/nope/${first.id}`, { headers: cookie() }); const denied = await baseline.text();
   assert.equal(reads, 1, "RECORDDET_INHERITS unknown kind does not read");
