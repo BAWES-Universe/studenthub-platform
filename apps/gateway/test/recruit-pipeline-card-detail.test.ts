@@ -54,8 +54,8 @@ test("PIPECARD_SHOW the selected full-timer card renders as HTML and JSON", asyn
   const shown = await call(path, { html: true });
   assert.equal(shown.status, 200);
   assert.ok(shown.page?.body.includes("<h1><a"), "PIPECARD_SHOW the person's escaped name is the heading");
-  for (const value of ["Aisha &lt;script&gt;", "(full-timer)", `/recruit/staff/fulltimers/${FULLTIMER}`, "Contacted", "Cook &gt; Lead", "Co &lt;org&gt;", "Store &amp; Sons", `/recruit/staff/requests/${REQUEST}`, "Recruiter &amp; One"]) assert.ok(shown.page?.body.includes(value), `shows ${value}`);
   assert.equal(shown.page?.body.includes("Aisha <script>"), false, "PIPECARD_SHOW the person's name stays escaped");
+  for (const value of ["Aisha &lt;script&gt;", "(full-timer)", `/recruit/staff/fulltimers/${FULLTIMER}`, "Contacted", "Cook &gt; Lead", "Co &lt;org&gt;", "Store &amp; Sons", `/recruit/staff/requests/${REQUEST}`, "Recruiter &amp; One"]) assert.ok(shown.page?.body.includes(value), `shows ${value}`);
   const first = shown.page!.body.indexOf("2026-02-01 10:15"), second = shown.page!.body.indexOf("2026-02-02 12:30");
   assert.ok(first >= 0 && second > first, "history is oldest first");
   assert.ok(shown.page?.body.includes('datetime="2026-02-01T10:15:00.000Z"'));
