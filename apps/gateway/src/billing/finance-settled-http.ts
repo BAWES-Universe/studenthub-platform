@@ -83,8 +83,11 @@ function settledHtml(result: FinanceSettledPage, status: FinanceSettledStatus | 
 function settledCompanyHtml(orgId: string, companyName: string, deleted: boolean, balances: FinanceSettledPage["balances"]): string {
   const company = deleted ? `${esc(companyName)} (deleted company)`
     : `<a href="${esc(companyHref(orgId))}">${esc(companyName)}</a>`;
-  const rows = balances.map((b) => `<tr><td>${esc(b.currencyCode)}</td><td>${esc(b.invoiced)}</td>`
-    + `<td>${esc(b.paid)}</td><td>${esc(b.credited)}</td><td>${esc(b.outstanding)}</td></tr>`).join("");
+  const rows = balances.map((b) => {
+    const stillOwed = esc(b.outstanding);
+    return `<tr><td>${esc(b.currencyCode)}</td><td>${esc(b.invoiced)}</td>`
+      + `<td>${esc(b.paid)}</td><td>${esc(b.credited)}</td><td>${stillOwed}</td></tr>`;
+  }).join("");
   return `<main><h1>${esc(companyName)}</h1><p>${company}</p>`
     + `<table><thead><tr><th>Currency</th><th>Invoiced</th><th>Paid</th><th>Credited</th><th>Still owed</th></tr></thead><tbody>${rows}</tbody></table>`
     + `<p><a href="${FINANCE_SETTLED_PATH}">Back to settled</a></p></main>`;
@@ -108,10 +111,7 @@ export async function handleFinanceSettled(req: IncomingMessage, res: ServerResp
   try {
     if (!service) return reply(req, res, 503, "settled_unavailable", "Settled unavailable", "The settled view is not available right now.");
     const rawCompanyId = path.startsWith(`${FINANCE_SETTLED_PATH}/`) ? path.slice(FINANCE_SETTLED_PATH.length + 1) : undefined;
-    // `/finance/settled/P` is an existing gate-test sentinel at the bound head;
-    // preserve its pre-detail no-read response while claiming every other
-    // structurally valid single-segment detail path.
-    if (rawCompanyId !== undefined && rawCompanyId !== "P" && !rawCompanyId.includes("/")) {
+    if (rawCompanyId !== undefined && !rawCompanyId.includes("/")) {
       const detailIsGet = req.method === "GET";
       if (!detailIsGet) { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
       const viewer = await service.viewer(sessionCookie(req.headers.cookie));

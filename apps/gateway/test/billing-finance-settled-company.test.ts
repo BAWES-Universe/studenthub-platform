@@ -44,8 +44,8 @@ test("SETTLEDCO_SHOW company balances render escaped and JSON stays narrow", asy
   const body = await (await x.call("/finance/settled/c%3A1", FIN)).json();
   assert.deepEqual(body, { orgId: "c:1", companyName: "Sultan <Kids>", deleted: false, balances: PAGE.balances.slice(1, 3) }, "SETTLEDCO_SHOW JSON contains only the company balance contract");
   const gone = await (await x.call("/finance/settled/gone", FIN, "text/html")).text();
-  assert.ok(gone.includes("Gone &amp; Co (deleted company)"));
   assert.doesNotMatch(gone, /href="\/organization\/invoices\/gone"/, "SETTLEDCO_SHOW deleted company has no invoice link");
+  assert.ok(gone.includes("Gone &amp; Co (deleted company)"));
 });
 
 test("SETTLEDCO_READONLY detail only serves GET", async (t) => {
@@ -64,6 +64,17 @@ test("SETTLEDCO_INHERITS selects the asked company from one settled page-one rea
   assert.deepEqual(x.calls, ["fin:*:1"]);
   for (const path of ["/finance/settled/missing", "/finance/settled/bad%20id", "/finance/settled/%E0%A4%A", "/finance/settled/c%3A1?x=1"]) assert.equal((await x.call(path, FIN)).status, 404, path);
   assert.deepEqual(x.calls, ["fin:*:1", "fin:*:1"], "SETTLEDCO_INHERITS malformed IDs and queries never reach settled");
+});
+
+test("SETTLEDCO_INHERITS a valid one-character company id is read normally", async (t) => {
+  const balance = { orgId: "P", companyName: "Plain", currencyCode: "USD", invoiced: "4", paid: "1", credited: "0", outstanding: "3" };
+  const x = await rig(t, { reads: { async settled(who, filter) { x.calls.push(`${who}:${filter.status ?? "*"}:${filter.page}`); return { ...PAGE, balances: [balance] }; } } });
+  const response = await x.call("/finance/settled/P", FIN);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).balances, [balance]);
+  assert.deepEqual(x.calls, ["fin:*:1"]);
+  const write = await x.call("/finance/settled/P", FIN, "application/json", "POST");
+  assert.equal(write.status, 405); assert.equal(write.headers.get("allow"), "GET");
 });
 
 test("SETTLEDCO_DENY detail inherits authentication and refusal responses", async (t) => {
