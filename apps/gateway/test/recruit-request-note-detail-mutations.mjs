@@ -21,7 +21,7 @@ const cases = [
   ["add checklist to JSON", "REQNOTEDET_SHOW detail", "REQNOTEDET_SHOW JSON contains only requestId, title and unchanged note",
     "const detail = { requestId: r.body.requestId, title: r.body.title, note: selected };", "const detail = { requestId: r.body.requestId, title: r.body.title, note: selected, checklist: r.body.checklist };"],
   ["turn thrown reads into 404", "REQNOTEDET_UNAVAILABLE thrown", "REQNOTEDET_UNAVAILABLE a thrown notes read is 503",
-    "if (!res.headersSent) wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: \"recruit_unavailable\" } });", "if (!res.headersSent) wantsHtml ? errorPage(write, 404, back) : sendJson(res, { status: 404, body: { error: \"not_found\" } });"],
+    "if (!res.headersSent)\n            wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: \"recruit_unavailable\" } });", "if (!res.headersSent)\n            wantsHtml ? errorPage(write, 404, back) : sendJson(res, { status: 404, body: { error: \"not_found\" } });"],
 ];
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
