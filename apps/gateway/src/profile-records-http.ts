@@ -184,6 +184,15 @@ export async function handleProfileRecords(
       renderPage(200, backgroundPage(background, { universities, degrees, majors }, url.searchParams));
       return true;
     }
+    if (request.method === "GET" && parts.length === 2 && isProfileRecordKind(parts[0]) && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(parts[1])) {
+      const kind = parts[0];
+      const background = await runtime.service.background(ownerId);
+      const record = [...background[kind], ...background.removed.filter((item) => item.kind === kind)]
+        .find((item) => item.id === parts[1]);
+      if (!record) throw new ProfileRecordError("profile_record_not_found", 404);
+      renderPage(200, recordPage(record));
+      return true;
+    }
     if (request.method === "POST" && parts.length === 1 && isProfileRecordKind(parts[0])) {
       const kind = parts[0];
       const parsed = await formBody(request, FORM_FIELDS[kind]);
@@ -288,6 +297,10 @@ function shell(main: string): string {
   return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out <span aria-hidden="true">↗</span></button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace"><a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/background" aria-current="page">Education and experience</a><a class="nav-item" href="/workspace">Workspaces</a></nav><p class="sidebar-note">One Universe account.<br>Your StudentHub space.</p></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
 }
 
+function readonlyShell(main: string): string {
+  return `<header class="topbar">${brand}</header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace"><a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/background" aria-current="page">Education and experience</a><a class="nav-item" href="/workspace">Workspaces</a></nav><p class="sidebar-note">One Universe account.<br>Your StudentHub space.</p></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
+}
+
 function message(params: URLSearchParams, kind: ProfileRecordKind): string {
   const error = params.get("error");
   if (error && params.get("on") === kind) {
@@ -332,6 +345,35 @@ function describe(record: ProfileRecord, options: Options): { title: string; det
     case "link":
       return { title: String(f.title), detail: String(f.url) };
   }
+}
+
+function detailRow(label: string, value: unknown): string {
+  if (value === undefined) return "";
+  return `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}</dd>`;
+}
+
+function recordFields(record: ProfileRecord): string {
+  const fields = record.fields as unknown as Record<string, unknown>;
+  switch (record.kind) {
+    case "education":
+      return detailRow("University", fields.institutionName ?? fields.universityId)
+        + detailRow("Degree", fields.degreeId)
+        + detailRow("Major", fields.customMajor ?? fields.majorId)
+        + detailRow("Graduation year", fields.graduationYear)
+        + detailRow("Currently studying", fields.currentlyStudying ? "Yes" : "No");
+    case "experience":
+      return detailRow("Role", fields.title) + detailRow("Employer", fields.employer)
+        + detailRow("Start year", fields.startYear) + detailRow("End year", fields.endYear ?? "Present");
+    case "skill":
+      return detailRow("Skill", fields.name);
+    case "link":
+      return detailRow("Title", fields.title) + detailRow("Web address", fields.url);
+  }
+}
+
+function recordPage(record: ProfileRecord): string {
+  const removed = record.status === "deleted";
+  return readonlyShell(`<div class="profile-heading"><div><div class="eyebrow">${KIND_TITLES[record.kind]}</div><h1>Background record<span class="accent">.</span></h1></div></div><section class="record-section"><dl class="record-detail">${recordFields(record)}${detailRow("State", removed ? "Removed" : "Active")}${detailRow("Created", record.createdAt)}${detailRow("Updated", record.updatedAt)}${removed ? detailRow("Removed", record.deletedAt) : ""}</dl><a class="text-link" href="/profile/background#${record.kind}">Back to ${KIND_TITLES[record.kind].toLowerCase()}</a></section>`);
 }
 
 function list(records: readonly ProfileRecord[], options: Options, empty: string): string {
