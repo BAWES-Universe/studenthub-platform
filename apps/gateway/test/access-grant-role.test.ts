@@ -54,7 +54,7 @@ test("GRANTROLE_SHOW renders the selected role from both catalogue places", asyn
     assert.match(html, /<h2>On StudentHub<\/h2>[\s\S]*<h2>On a company<\/h2>/, "GRANTROLE_SHOW place order");
     assert.match(html, /<caption>[^<]+ on StudentHub itself<\/caption>/, "GRANTROLE_SHOW operator rows stay under operator heading");
     assert.match(html, /<caption>[^<]+ on a company<\/caption>/, "GRANTROLE_SHOW company rows stay under company heading");
-    if (role === "finance") assert.match(html, /<h2>On a company<\/h2>[\s\S]*<th scope="row">This organization and its sub-companies<\/th><td>StudentHub administrators<\/td><td><ul><li>Finance reports<\/li><li>See company contacts<\/li>/, "GRANTROLE_SHOW finance company row");
+    if (role === "finance") assert.match(html, /<h2>On a company<\/h2>[\s\S]*<th scope="row">This organization and its sub-companies<\/th><td>StudentHub administrators<\/td><td><ul><li>See company contacts<\/li>/, "GRANTROLE_SHOW finance company row");
     if (role === "recruiter") assert.match(html, /<h2>On a company<\/h2>[\s\S]*<th scope="row">This organization only<\/th><td>StudentHub staff and administrators<\/td><td><ul><li>See company contacts<\/li>/, "GRANTROLE_SHOW recruiter company row");
     assert.match(html, /This organization and its sub-companies/, "GRANTROLE_SHOW subtree scope");
     for (const value of assertions) assert.ok(html.includes(value), `GRANTROLE_SHOW shows ${value}`);
