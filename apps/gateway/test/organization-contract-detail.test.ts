@@ -10,13 +10,14 @@ const base={id:ID,candidateId:"candidate-secret",companyId:ORG,storeId:"store-se
 const contracts:PayContract[]=[
   {...base,terms:{payModel:"hourly",candidateHourlyRate:"candidate-hourly-secret",companyHourlyRate:"20.000"}},
   {...base,id:"20000000-0000-4000-8000-000000000002",endDate:"2026-12-31",status:"inactive",terms:{payModel:"fixed_price",candidateTotal:"candidate-total-secret",companyTotal:"900.000",completionPercentage:40}},
+  {...base,id:"30000000-0000-4000-8000-000000000003",terms:{payModel:"monthly_salary",candidateTotal:"candidate-salary-secret",companyTotal:"1200.000",salaryDay:25}},
 ];
-type Options={signedOut?:boolean;denied?:boolean;thrown?:boolean;result503?:boolean;configured?:boolean;web?:boolean;contracts?:readonly PayContract[]};
+type Options={signedOut?:boolean;denied?:boolean;thrown?:boolean;result503?:boolean;configured?:boolean;web?:boolean;contracts?:readonly PayContract[];view?:PayContractView};
 async function fixture(t:TestContext,options:Options={}){
   const rig=createSyntheticLoginRig(createLoginApplication);await rig.sessions.put({id:SESSION,personId:"staff"});
   const calls={access:0,company:0,methods:[] as string[]};
   const store={forCompany(){calls.methods.push("forCompany");throw new Error("write forbidden");},readReceipt:async()=>null,
-    readAccess:async(_person:string,orgId:string):Promise<PayContractView|null>=>{calls.access++;if(options.thrown)throw new Error("private stack");return options.denied||orgId!==ORG?null:"full";},
+    readAccess:async(_person:string,orgId:string):Promise<PayContractView|null>=>{calls.access++;if(options.thrown)throw new Error("private stack");return options.denied||orgId!==ORG?null:options.view??"full";},
     isCandidate:async()=>{calls.methods.push("listMine");return false;}};
   const reads={listForCompany:async()=>{calls.company++;return options.contracts??contracts;},listForCandidate:async()=>[]};
   const created=createPayContracts({sessions:rig.sessions,store,contracts:reads});
@@ -40,7 +41,9 @@ test("ORGCONDET_SHOW detail renders the selected contract and allow-listed JSON"
   assert.deepEqual(await json.json(),{contract:{id:ID,startDate:unsafe,status:"active",terms:{payModel:"hourly",companyHourlyRate:"20.000"}}},"ORGCONDET_SHOW JSON is the explicit company allow-list");
   const unsafeStatus=await fixture(t,{contracts:[{...contracts[0]!,status:"<script>alert(1)</script>" as PayContract["status"]}]});const unsafeHtml=await(await unsafeStatus.request(`/organization/${ORG}/contracts/${ID}`)).text();assert.doesNotMatch(unsafeHtml,/<script>alert\(1\)<\/script>/,"ORGCONDET_SHOW status and pay model text are escaped");
   const second=await fixture(t),fixed=await second.request(`/organization/${ORG}/contracts/${contracts[1]!.id}`);for(const value of ["2026-12-31","Inactive","Fixed price","900.000 (40% complete)"])assert.ok((await fixed.clone().text()).includes(value),`ORGCONDET_SHOW renders ${value}`);
-  const head=await second.request(`/organization/${ORG}/contracts/${ID}`,{method:"HEAD"});assert.equal(head.status,200);assert.equal(await head.text(),"");
+  const company=await fixture(t,{view:"company"}),monthly=await company.request(`/organization/${ORG}/contracts/${contracts[2]!.id}`,{headers:{accept:"application/json"}});assert.deepEqual(await monthly.json(),{contract:{id:contracts[2]!.id,startDate:base.startDate,status:"active",terms:{payModel:"monthly_salary",companyTotal:"1200.000",salaryDay:25}}},"ORGCONDET_SHOW company projection preserves monthly company terms");
+  const monthlyHtml=await(await company.request(`/organization/${ORG}/contracts/${contracts[2]!.id}`)).text();for(const value of ["Monthly salary","1200.000 (salary day 25)"])assert.ok(monthlyHtml.includes(value),`ORGCONDET_SHOW renders ${value}`);
+  const head=await second.request(`/organization/${ORG}/contracts/${ID}`,{method:"HEAD"});assert.equal(head.status,200);assert.match(head.headers.get("content-type")!,/^text\/html/);assert.equal(head.headers.get("cache-control"),"no-store");assert.equal(await head.text(),"");
 });
 
 test("ORGCONDET_READONLY full projections expose no candidate-side field or control",async t=>{
@@ -48,7 +51,7 @@ test("ORGCONDET_READONLY full projections expose no candidate-side field or cont
   assert.doesNotMatch(html,/<form|<input|<button|candidate-secret|candidate-hourly-secret|77\.777/,"ORGCONDET_READONLY HTML hides controls and candidate terms");
   assert.deepEqual(Object.keys(json),["contract"]);const contract=json.contract as Record<string,unknown>;assert.deepEqual(Object.keys(contract),["id","startDate","status","terms"],"ORGCONDET_READONLY JSON keys are exactly allow-listed");assert.deepEqual(Object.keys(contract.terms as object),["payModel","companyHourlyRate"],"ORGCONDET_READONLY JSON keys are exactly allow-listed");
   const text=JSON.stringify(json);for(const secret of ["candidate-secret","candidate-hourly-secret","77.777","store-secret"])assert.ok(!text.includes(secret),"ORGCONDET_READONLY candidate and transfer values stay hidden");
-  for(const method of ["POST","PUT","DELETE"]){const detail=await f.request(`/organization/${ORG}/contracts/${ID}`,{method}),unknown=await f.request("/not-a-route",{method});assert.equal(await detail.text(),await unknown.text());}
+  for(const method of ["POST","PUT","DELETE"]){const detail=await f.request(`/organization/${ORG}/contracts/${ID}`,{method}),unknown=await f.request("/not-a-route",{method});assert.equal(detail.status,unknown.status);assert.equal(await detail.text(),await unknown.text());}
 });
 
 test("ORGCONDET_INHERITS selects in memory once and hides missing or malformed ids",async t=>{
