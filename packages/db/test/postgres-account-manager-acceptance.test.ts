@@ -68,9 +68,17 @@ async function state(orgId: string) {
 function hidden(page: string): URLSearchParams {
   const values = new URLSearchParams();
   for (const match of page.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)) {
-    values.set(match[1]!, match[2]!.replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
+    values.set(match[1]!, match[2]!.replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
   }
   return values;
+}
+
+async function assignments() {
+  const [managers, events] = await Promise.all([
+    pool.query("SELECT org_id,principal_id FROM organization_account_managers ORDER BY org_id"),
+    pool.query("SELECT org_id,receipt_ref,from_principal_id,to_principal_id FROM organization_account_manager_events ORDER BY id"),
+  ]);
+  return { managers: managers.rows, events: events.rows };
 }
 
 async function browser(t: TestContext, people: string[]) {
@@ -152,7 +160,6 @@ test("AMACCEPT_PREVIEW_STORES_NOTHING real card preview is derived and leaves Po
 
 test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history row", async (t) => {
   const f = await journeyFixture(t, "confirm");
-  const untouchedCompany = await company("confirm-untouched");
   const preview = await f.http.post(rootAdmin, "/workspace/account-manager/preview", f.previewFields);
   assert.equal(preview.status, 200);
   const confirmFields = hidden(await preview.text());
@@ -160,7 +167,7 @@ test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history
     "orgId", "token.changeSetDigest", "token.expectedBeforeDigest", "token.expiresAt", "token.issuedAt",
     "token.mac", "token.principalRef", "token.tokenId", "value",
   ]);
-  const beforeOther = await state(untouchedCompany.id);
+  const beforeAll = await assignments();
   const confirm = await f.http.post(rootAdmin, "/workspace/account-manager/confirm", confirmFields);
   assert.equal(confirm.status, 303);
   assert.equal(confirm.headers.get("location"), `/workspace?org_id=${f.organization.id}&role=admin`);
@@ -171,7 +178,12 @@ test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history
     org_id: f.organization.id, receipt_ref: "receipt", from_principal_id: null, to_principal_id: f.staff,
   });
   assert.equal(stored.audit.length, 1);
-  assert.deepEqual(await state(untouchedCompany.id), beforeOther, "no account-manager row is added for the other fixture organization");
+  const afterAll = await assignments();
+  assert.deepEqual(afterAll.managers, [...beforeAll.managers, {
+    org_id: f.organization.id, principal_id: f.staff,
+  }].sort((a, b) => String(a.org_id).localeCompare(String(b.org_id))), "no account-manager row is added for any other organization");
+  assert.deepEqual(afterAll.events.slice(0, -1), beforeAll.events, "no history row is added for any other organization");
+  assert.deepEqual(afterAll.events.at(-1), stored.events[0]);
   const card = await f.http.get(rootAdmin, confirm.headers.get("location")!);
   const page = await card.text();
   assert.equal(card.status, 200);
