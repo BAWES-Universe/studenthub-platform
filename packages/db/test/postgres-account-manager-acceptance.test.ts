@@ -163,8 +163,8 @@ test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and event and t
   assert.deepEqual((await pool.query("SELECT org_id FROM organization_account_manager_events WHERE org_id=ANY($1::text[]) ORDER BY org_id", [[f.company, f.otherCompany]])).rows, [{ org_id: f.company }]);
   const page = await card(f);
   assert.match(page, new RegExp(f.names.staff));
-  assert.match(page, /No account manager →/);
-  assert.equal((page.match(/No account manager →/g) ?? []).length, 1);
+  assert.match(page, new RegExp(`None → ${f.names.staff}`));
+  assert.equal((page.match(new RegExp(`None → ${f.names.staff}`, "g")) ?? []).length, 1);
 });
 
 test("AMACCEPT_DIRECTORY_ME assigned manager sees the company and eligible unassigned colleague does not", async (t) => {
@@ -190,7 +190,7 @@ test("AMACCEPT_DENIED_SCOPE out-of-scope admin and signed-out writes are refused
   const validConfirm = (await previewForm(f)).form;
   for (const session of [deniedSession, undefined]) {
     const beforePreview = await stored(f.company);
-    const refusedPreview = await preview(f, session);
+    const refusedPreview = await post(f, "/workspace/account-manager/preview", session, new URLSearchParams({ orgId: f.company, value: f.staff }));
     assert.notEqual(refusedPreview.status, 200);
     assert.match(refusedPreview.headers.get("content-type") ?? "", /text\/html/);
     await refusedPreview.text();
