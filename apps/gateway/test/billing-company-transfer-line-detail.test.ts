@@ -95,7 +95,8 @@ test("ORGLINEDET_DENY line authorization and not-found responses exactly inherit
 test("ORGLINEDET_UNAVAILABLE transfer failures and missing configuration use the existing invoices-unavailable response", async t => {
   const broken = await serve(t, { transfer: async () => { throw new Error("secret stack"); } });
   const response = await broken.call(PATH, FIN);
-  assert.equal(response.status, 503); assert.deepEqual(await response.json(), { error: "invoices_unavailable" }, "ORGLINEDET_UNAVAILABLE a thrown transfer read is 503 without leakage");
+  assert.equal(response.status, 503, "ORGLINEDET_UNAVAILABLE a thrown transfer read is 503 without leakage");
+  assert.deepEqual(await response.json(), { error: "invoices_unavailable" }, "ORGLINEDET_UNAVAILABLE a thrown transfer read is 503 without leakage");
   const absent = await serve(t, { configured: false });
   const unavailable = await absent.call(PATH, FIN);
   assert.equal(unavailable.status, 503); assert.deepEqual(await unavailable.json(), { error: "invoices_unavailable" });
