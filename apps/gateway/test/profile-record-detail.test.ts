@@ -81,15 +81,17 @@ test("RECORDDET_READONLY detail is GET-only and leaves JSON detail behavior unch
 
 test("RECORDDET_INHERITS selects the exact owned kind and id in memory", async (context) => {
   const { origin, service, calls } = await rig(context);
-  const first = await service.create("person-detail", "skill", { name: "FIRST_RECORD_CANARY" });
-  const wanted = await service.create("person-detail", "skill", { name: "WANTED_RECORD_CANARY" });
+  await service.create("person-detail", "skill", { name: "SKILL_RECORD_CANARY_A" });
+  await service.create("person-detail", "skill", { name: "SKILL_RECORD_CANARY_B" });
+  const [first, wanted] = (await service.background("person-detail")).skill;
+  assert.ok(first && wanted);
   const otherKind = await service.create("person-detail", "link", { title: "Other", url: "https://example.test/" });
   await service.create("other-person", "skill", { name: "OTHER_PERSON_CANARY" });
   calls.background.length = 0; calls.writes = 0;
   const response = await fetch(`${origin}/profile/background/skill/${wanted.id}`, { headers: auth });
   const html = await response.text();
-  assert.match(html, /WANTED_RECORD_CANARY/, "RECORDDET_INHERITS requested id renders");
-  assert.doesNotMatch(html, /FIRST_RECORD_CANARY|OTHER_PERSON_CANARY/);
+  assert.match(html, new RegExp(wanted.fields.name), "RECORDDET_INHERITS requested id renders");
+  assert.doesNotMatch(html, new RegExp(`${first.fields.name}|OTHER_PERSON_CANARY`));
   assert.deepEqual(calls.background, ["person-detail"]); assert.equal(calls.writes, 0);
   const baseline = await (await fetch(`${origin}/profile/background/nope`, { headers: auth })).text();
   for (const path of [`skill/${first.id}x`, `skill/${otherKind.id}`, `skill/00000000-0000-0000-0000-000000000000`, `skill/${wanted.id}/x`]) {
