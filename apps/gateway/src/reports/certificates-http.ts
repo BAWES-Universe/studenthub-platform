@@ -54,7 +54,8 @@ function detailHtml(row: CertificateEntry): string {
 }
 
 function staffDetailHtml(name: string | null, personId: string, row: CertificateEntry): string {
-  return `<main><h1>Experience certificate</h1><p>Certificate of appreciation for ${esc(name ?? "this person")}.</p><dl><dt>Company</dt><dd>${esc(row.company)}</dd><dt>Store</dt><dd>${esc(row.store)}</dd><dt>From</dt><dd>${esc(longDate(row.startDate))}</dd><dt>To</dt><dd>${esc(row.ongoing ? "Still working" : longDate(row.until))}</dd></dl><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}/${row.assignmentId}.pdf`)}">Certificate (PDF)</a></p><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}?person=${encodeURIComponent(personId)}`)}">Back to this person's experience certificates</a></p></main>`;
+  const company = esc(row.company);
+  return `<main><h1>Experience certificate</h1><p>Certificate of appreciation for ${esc(name ?? "this person")}.</p><dl><dt>Company</dt><dd>${company}</dd><dt>Store</dt><dd>${esc(row.store)}</dd><dt>From</dt><dd>${esc(longDate(row.startDate))}</dd><dt>To</dt><dd>${esc(row.ongoing ? "Still working" : longDate(row.until))}</dd></dl><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}/${row.assignmentId}.pdf`)}">Certificate (PDF)</a></p><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}?person=${encodeURIComponent(personId)}`)}">Back to this person's experience certificates</a></p></main>`;
 }
 
 /** Handles the certificate paths; false for any other path. `viewer` is the signed-in person, if any. */

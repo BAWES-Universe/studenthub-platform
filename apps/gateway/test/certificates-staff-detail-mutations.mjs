@@ -9,7 +9,7 @@ const suite = fileURLToPath(new URL("test/certificates-staff-detail.test.js", di
 const hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
   ["serve the first row", "STAFFCERT_INHERITS", "STAFFCERT_INHERITS another assignment is not selected", "list.rows.find(r => r.assignmentId === staffDetail[1])", "list.rows[0]"],
-  ["drop company escaping", "STAFFCERT_SHOW", "STAFFCERT_SHOW company is escaped", 'function staffDetailHtml(name, personId, row) {\n    return `<main><h1>Experience certificate</h1><p>Certificate of appreciation for ${esc(name ?? "this person")}.</p><dl><dt>Company</dt><dd>${esc(row.company)}', 'function staffDetailHtml(name, personId, row) {\n    return `<main><h1>Experience certificate</h1><p>Certificate of appreciation for ${esc(name ?? "this person")}.</p><dl><dt>Company</dt><dd>${row.company}'],
+  ["drop company escaping", "STAFFCERT_SHOW", "STAFFCERT_SHOW company is escaped", "const company = esc(row.company);", "const company = row.company;"],
   ["add rows to detail JSON", "STAFFCERT_SHOW", "STAFFCERT_SHOW JSON has only name and the selected row", '{ status: "ok", name: list.name, row: entryJson(row) }', '{ status: "ok", name: list.name, row: entryJson(row), rows: list.rows.map(entryJson) }'],
   ["skip staff authorization", "STAFFCERT_DENY", "STAFFCERT_DENY refused caller is not served", "if (!service || !person || !allowed)", "if (!service || !person)"],
   ["accept repeated person", "STAFFCERT_INHERITS", "STAFFCERT_INHERITS malformed ids and queries do not read staffList", 'params.getAll("person").length !== 1', 'params.getAll("person").length < 1'],
