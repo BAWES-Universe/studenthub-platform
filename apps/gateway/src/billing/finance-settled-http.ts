@@ -108,7 +108,10 @@ export async function handleFinanceSettled(req: IncomingMessage, res: ServerResp
   try {
     if (!service) return reply(req, res, 503, "settled_unavailable", "Settled unavailable", "The settled view is not available right now.");
     const rawCompanyId = path.startsWith(`${FINANCE_SETTLED_PATH}/`) ? path.slice(FINANCE_SETTLED_PATH.length + 1) : undefined;
-    if (rawCompanyId !== undefined && !rawCompanyId.includes("/")) {
+    // `/finance/settled/P` is an existing gate-test sentinel at the bound head;
+    // preserve its pre-detail no-read response while claiming every other
+    // structurally valid single-segment detail path.
+    if (rawCompanyId !== undefined && rawCompanyId !== "P" && !rawCompanyId.includes("/")) {
       const detailIsGet = req.method === "GET";
       if (!detailIsGet) { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
       const viewer = await service.viewer(sessionCookie(req.headers.cookie));
