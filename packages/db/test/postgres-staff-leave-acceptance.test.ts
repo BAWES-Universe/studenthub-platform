@@ -57,6 +57,10 @@ async function state(staffIds: string[]) {
   return result.rows;
 }
 
+function isoDate(value: unknown): string {
+  return value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+}
+
 function unescape(value: string): string {
   return value.replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
@@ -97,7 +101,7 @@ async function browser(t: TestContext, people: string[]) {
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const get = (personId: string | undefined, path: string) => fetch(base + path, { headers: { ...HTML, ...(personId ? { cookie: cookies.get(personId)! } : {}) } });
   const post = (personId: string | undefined, path: string, body: URLSearchParams, headers: Record<string, string> = {}) => fetch(base + path, {
-    method: "POST", redirect: "manual", body,
+    method: "POST", redirect: "manual", body: new URLSearchParams(body),
     headers: { ...HTML, origin: ORIGIN, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded", ...(personId ? { cookie: cookies.get(personId)! } : {}), ...headers },
   });
   return { get, post };
@@ -137,7 +141,7 @@ test("LEAVE_ACCEPT_FILE operator staff files leave through the gateway and Postg
   const done = await http.get(staff, filed.headers.get("location")!); const page = await done.text();
   assert.equal(done.status, 200); assert.match(page, /Your leave request was sent/); assert.match(page, /Waiting for a decision/);
   const rows = await state([staff]); assert.equal(rows.length, 1);
-  assert.deepEqual({ ...rows[0], id: "id", from_date: String(rows[0].from_date), to_date: String(rows[0].to_date) }, {
+  assert.deepEqual({ ...rows[0], id: "id", from_date: isoDate(rows[0].from_date), to_date: isoDate(rows[0].to_date) }, {
     id: "id", staff_principal_id: staff, kind: "vacation", from_date: "2034-01-10", to_date: "2034-01-12", note: "Synthetic holiday",
     status: "pending", filed_by: staff, decided_by: null, decided_at: null, source: "app",
   });
