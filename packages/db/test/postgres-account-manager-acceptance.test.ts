@@ -44,7 +44,7 @@ async function fixture(t: TestContext) {
     admin, `Synthetic Operator ${suffix}`, staff, names.staff, secondStaff, names.secondStaff, outsider, `Synthetic Outsider ${suffix}`,
   ]);
   // The operator administrator has exactly the production-shaped grant named by the contract.
-  await pool.query("INSERT INTO grants(principal_id,org_id,role,scope) VALUES($1,$2,'admin','subtree'),($3,$5,'staff','subtree'),($4,$5,'staff','subtree')", [admin, operator, staff, secondStaff, company]);
+  await pool.query("INSERT INTO grants(principal_id,org_id,role,scope) VALUES($1,$2,'admin','subtree'),($3,$5,'staff','subtree'),($4,$5,'staff','subtree'),($3,$2,'staff','self'),($4,$2,'staff','self')", [admin, operator, staff, secondStaff, company]);
 
   const sessions = new PostgresLoginStore({ connectionString: DATABASE_URL });
   const session = async (principal: string) => {
@@ -171,7 +171,7 @@ test("AMACCEPT_DIRECTORY_ME assigned manager sees the company and eligible unass
   const f = await fixture(t);
   const rendered = await previewForm(f);
   assert.equal((await post(f, "/workspace/account-manager/confirm", f.adminSession, rendered.form)).status, 303);
-  const path = `/workspace/companies?${new URLSearchParams({ org_id: f.company, role: "staff", manager: "me" })}`;
+  const path = `/workspace/companies?${new URLSearchParams({ org_id: f.operator, role: "staff", manager: "me" })}`;
   const mine = await get(f, path, f.staffSession);
   assert.equal(mine.status, 200);
   assert.match(await mine.text(), new RegExp(`<tbody>[\\s\\S]*>${f.names.company}</a>`));
