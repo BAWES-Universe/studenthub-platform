@@ -5,6 +5,7 @@ import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, isObject,
 
 // Recruit R2b: checklist administration and request notes.
 //   GET  /recruit/admin/checklist                 items (JSON or HTML with forms)
+//   GET  /recruit/admin/checklist/<id>            one read-only item
 //   POST /recruit/admin/checklist/create          {nameEn, nameAr?, required?, sortOrder?}
 //   POST /recruit/admin/checklist/<id>/update     same fields
 //   POST /recruit/admin/checklist/<id>/remove
@@ -131,8 +132,12 @@ const TYPE_LABEL: Readonly<Record<NoteType, string>> = { internal_note: "Interna
 
 export function renderChecklistAdmin(items: readonly ChecklistItemView[]): string {
   const fields = (item?: ChecklistItemView) => `<label>Name <input name="nameEn" required maxlength="100" value="${html(item?.nameEn ?? "")}"></label> <label>Arabic name <input name="nameAr" maxlength="100" dir="rtl" value="${html(item?.nameAr ?? "")}"></label> <label><input type="checkbox" name="required"${item?.required ? " checked" : ""}> Required</label> <label>Order <input name="sortOrder" type="number" min="0" max="1000" value="${item?.sortOrder ?? 0}"></label>`;
-  const rows = items.map((item) => `<li><form method="post" action="/recruit/admin/checklist/${html(item.itemId)}/update">${fields(item)} <button class="button" type="submit">Save</button></form><form method="post" action="/recruit/admin/checklist/${html(item.itemId)}/remove"><button class="button" type="submit">Remove</button></form></li>`).join("");
+  const rows = items.map((item) => `<li><p><a class="text-link" href="/recruit/admin/checklist/${html(item.itemId)}">View step</a></p><form method="post" action="/recruit/admin/checklist/${html(item.itemId)}/update">${fields(item)} <button class="button" type="submit">Save</button></form><form method="post" action="/recruit/admin/checklist/${html(item.itemId)}/remove"><button class="button" type="submit">Remove</button></form></li>`).join("");
   return `<main id="main" class="profile-main"><h1>Request checklist<span class="accent">.</span></h1>${rows ? `<ol>${rows}</ol>` : "<p>No steps yet.</p>"}<h2>Add a step</h2><form method="post" action="/recruit/admin/checklist/create">${fields()} <button class="button primary" type="submit">Add</button></form></main>`;
+}
+
+function renderChecklistItem(item: ChecklistItemView): string {
+  return `<main id="main" class="profile-main"><h1>${html(item.nameEn)}<span class="accent">.</span></h1>${item.nameAr ? `<p><span dir="rtl" lang="ar">${html(item.nameAr)}</span></p>` : ""}<p>${item.required ? "Required" : "Optional"}</p><p>Order: ${item.sortOrder}</p><p><a class="text-link" href="/recruit/admin/checklist">Back to the checklist</a></p></main>`;
 }
 
 export function renderRequestNotes(body: RequestNotesBody): string {
@@ -153,21 +158,29 @@ function renderRequestNote(body: RequestNotesBody, note: NoteView): string {
 }
 
 const ADMIN = "/recruit/admin/checklist", CREATE = "/recruit/admin/checklist/create";
-const ITEM = /^\/recruit\/admin\/checklist\/([^/]+)\/(update|remove)$/, NOTES = /^\/recruit\/staff\/requests\/([^/]+)\/notes$/, NOTE_DETAIL = /^\/recruit\/staff\/requests\/([^/]+)\/notes\/([^/]+)$/, NOTE_DETAIL_ID = /^\/recruit\/staff\/requests\/[^/]+\/notes\/([^/]+)$/, NOTE = /^\/recruit\/staff\/notes\/([^/]+)\/(edit|remove)$/;
+const ITEM_DETAIL = /^\/recruit\/admin\/checklist\/([^/]+)$/, ITEM = /^\/recruit\/admin\/checklist\/([^/]+)\/(update|remove)$/, NOTES = /^\/recruit\/staff\/requests\/([^/]+)\/notes$/, NOTE_DETAIL = /^\/recruit\/staff\/requests\/([^/]+)\/notes\/([^/]+)$/, NOTE_DETAIL_ID = /^\/recruit\/staff\/requests\/[^/]+\/notes\/([^/]+)$/, NOTE = /^\/recruit\/staff\/notes\/([^/]+)\/(edit|remove)$/;
 
 export async function handleRecruitChecklist(req: IncomingMessage, res: ServerResponse, s: RecruitChecklist | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const path = new URL(req.url ?? "/", "http://x").pathname;
-  const item = ITEM.exec(path), notes = NOTES.exec(path), noteDetail = NOTE_DETAIL.exec(path), note = NOTE.exec(path);
-  if (path !== ADMIN && path !== CREATE && !item && !notes && !note && !(noteDetail && req.method === "GET")) return false;
+  const itemDetail = path === CREATE ? null : ITEM_DETAIL.exec(path), item = ITEM.exec(path), notes = NOTES.exec(path), noteDetail = NOTE_DETAIL.exec(path), note = NOTE.exec(path);
+  if (path !== ADMIN && path !== CREATE && !item && !notes && !note && !(itemDetail && req.method === "GET") && !(noteDetail && req.method === "GET")) return false;
   const requestMatch = notes ?? noteDetail;
   const back = requestMatch ? { href: `/recruit/staff/requests/${encodeURIComponent(decodeSegment(requestMatch))}`, label: "Back to the pipeline" } : { href: "/workspace", label: "Back to your workspace" };
   try {
     if (!s || !origin) { wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } }); return true; }
     const session = sessionCookie(req.headers.cookie);
-    if (req.method === "GET" && (path === ADMIN || notes || noteDetail)) {
+    if (req.method === "GET" && (path === ADMIN || itemDetail || notes || noteDetail)) {
       if (path === ADMIN) {
         const r = await s.items(session);
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Request checklist", renderChecklistAdmin(r.body.items)); else errorPage(write, r.status, back);
+      } else if (itemDetail) {
+        const itemId = decodeSegment(itemDetail);
+        if (!isRecruitId(itemId)) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+        const r = await s.items(session);
+        if (r.status !== 200) { wantsHtml ? errorPage(write, r.status, back) : sendJson(res, r); return true; }
+        const selected = r.body.items.find((candidate) => candidate.itemId === itemId.toLowerCase());
+        if (!selected) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+        if (!wantsHtml) sendJson(res, { status: 200, body: { item: selected } }); else write(200, selected.nameEn, renderChecklistItem(selected));
       } else if (notes) {
         const r = await s.notes(session, decodeSegment(notes!));
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, `${r.body.title}: notes`, renderRequestNotes(r.body)); else errorPage(write, r.status, back);
