@@ -173,7 +173,11 @@ test("CAMPAIGN_ACCEPT_EDIT_RETIRE root admin edits and retires a staff-created c
   await new Promise(resolve => setTimeout(resolve, 10));
   const edited = await http.post(rootAdmin, type(new URLSearchParams(oldEdit), changed)); assert.equal(edited.status, 303);
   const afterEdit = (await state([id]))[0]!; assert.equal(afterEdit.created_by_principal_id, original.created_by_principal_id); assert.deepEqual(afterEdit.created_at, original.created_at);
-  assert.ok(afterEdit.updated_at > original.updated_at); assert.equal(afterEdit.utm_campaign, changed.utmCampaign);
+  assert.ok(afterEdit.updated_at > original.updated_at);
+  assert.deepEqual({ ...afterEdit, created_at: original.created_at, updated_at: original.updated_at }, {
+    ...original, utm_source: changed.utmSource, utm_medium: changed.utmMedium, utm_campaign: changed.utmCampaign,
+    utm_content: changed.utmContent, utm_term: changed.utmTerm, investment: "12.500",
+  });
   const editedPage = await page(http, rootAdmin); const retired = await http.post(rootAdmin, form(editedPage, "retire", changed.utmCampaign)); assert.equal(retired.status, 303);
   const afterRetire = (await state([id]))[0]!; assert.ok(afterRetire.retired_at); const finalPage = await page(http, rootAdmin);
   const row = campaignRow(finalPage, changed.utmCampaign); assert.match(row, /Retired/); assert.doesNotMatch(row, /<summary>Edit/);
@@ -203,9 +207,9 @@ test("CAMPAIGN_ACCEPT_INVALID invalid campaign forms are refused without stored 
   const ownCampaigns = [base.utmCampaign, `${base.utmCampaign}-negative`];
   for (const [body, message] of cases) { const before = await stateForCampaigns(ownCampaigns); const response = await http.post(operator, body); assert.equal(response.status, 400); assert.match(await response.text(), message); assert.deepEqual(await stateForCampaigns(ownCampaigns), before); }
   const unknown = type(form(rendered, "create"), base); unknown.set("action", "update"); unknown.set("id", randomUUID());
-  let response = await http.post(operator, unknown); assert.equal(response.status, 400); assert.match(await response.text(), /That campaign no longer exists\./); assert.deepEqual(await stateForCampaigns(ownCampaigns), []);
-  const extra = type(form(rendered, "create"), base); extra.set("extra", "synthetic"); response = await http.post(operator, extra);
-  assert.equal(response.status, 400); assert.deepEqual(await response.json(), { status: "invalid", field: "form" }); assert.deepEqual(await stateForCampaigns(ownCampaigns), []);
+  let before = await stateForCampaigns(ownCampaigns); let response = await http.post(operator, unknown); assert.equal(response.status, 400); assert.match(await response.text(), /That campaign no longer exists\./); assert.deepEqual(await stateForCampaigns(ownCampaigns), before);
+  const extra = type(form(rendered, "create"), base); extra.set("extra", "synthetic"); before = await stateForCampaigns(ownCampaigns); response = await http.post(operator, extra);
+  assert.equal(response.status, 400); assert.deepEqual(await response.json(), { status: "invalid", field: "form" }); assert.deepEqual(await stateForCampaigns(ownCampaigns), before);
 });
 
 test("CAMPAIGN_ACCEPT_DENIED non-operator callers get not found before every campaign operation", async t => {
