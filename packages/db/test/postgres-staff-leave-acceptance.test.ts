@@ -237,6 +237,6 @@ test("LEAVE_ACCEPT_ORIGIN foreign and cross-site form posts are refused without 
   const review = await http.get(rootAdmin, `/work/staff-leave?staff=${encodeURIComponent(staff)}`); const approve = renderedForm(await review.text(), `/work/staff-leave/${id}/approve`);
   for (const headers of hostileHeaders) {
     let before = await state([staff]); const deniedWithdraw = await http.post(staff, `/me/work/leave/${id}/withdraw`, withdraw, headers); assert.equal(deniedWithdraw.status, 403); assert.match(await deniedWithdraw.text(), /Only StudentHub staff ask for leave and claim expenses here/); assert.deepEqual(await state([staff]), before);
-    before = await state([staff]); const deniedApprove = await http.post(rootAdmin, `/work/staff-leave/${id}/approve`, approve, headers); assert.equal(deniedApprove.status, 403); assert.match(await deniedApprove.text(), /Couldn't read the form/); assert.deepEqual(await state([staff]), before);
+    before = await state([staff]); const deniedApprove = await http.post(rootAdmin, `/work/staff-leave/${id}/approve`, approve, headers); assert.equal(deniedApprove.status, 403); assert.match(await deniedApprove.text(), /Couldn&#39;t read the form/); assert.deepEqual(await state([staff]), before);
   }
 });
