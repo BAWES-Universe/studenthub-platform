@@ -33,6 +33,7 @@ test("ORGCONDET_SHOW detail renders the selected contract and allow-listed JSON"
   const unsafe="<b>& unsafe</b>",f=await fixture(t,{contracts:[{...contracts[0]!,startDate:unsafe as PayContract["startDate"]}]});
   const response=await f.request(`/organization/${ORG}/contracts/${ID}`),html=await response.text();
   assert.equal(response.status,200);assert.match(response.headers.get("content-type")!,/^text\/html/);assert.equal(response.headers.get("cache-control"),"no-store");
+  assert.ok(html.includes("Active")&&html.includes("Hourly"),"ORGCONDET_SHOW status and pay model text are escaped");
   for(const value of ["&lt;b&gt;&amp; unsafe&lt;/b&gt;","Open-ended","Active","Hourly","20.000 per hour",`href="/organization/${ORG}"`,`href="/organization/${ORG}/contracts"`])assert.ok(html.includes(value),`ORGCONDET_SHOW renders and escapes ${value}`);
   assert.doesNotMatch(html,/<b>|candidate-hourly-secret/);
   const json=await f.request(`/organization/${ORG}/contracts/${ID}`,{headers:{accept:"application/json"}});assert.equal(json.status,200);assert.equal(json.headers.get("content-type"),"application/json");
