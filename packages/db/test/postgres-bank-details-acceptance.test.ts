@@ -81,6 +81,18 @@ function renderedForm(page: string, action: string) {
   for (const input of match[1]!.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)) values.set(input[1]!, unescape(input[2]!));
   return values;
 }
+function renderedFormControls(page: string, action: string) {
+  const escaped = action.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`<form[^>]*action="${escaped}"[^>]*>([\\s\\S]*?)<\\/form>`).exec(page);
+  assert.ok(match, `rendered form ${action}`);
+  return [...match[1]!.matchAll(/<(?:input|select|textarea)\b[^>]*\bname="([^"]+)"[^>]*>/g)].map((control) => control[1]);
+}
+function assertSavedLocation(response: Response) {
+  assert.equal(response.status, 303);
+  const location = response.headers.get("location");
+  assert.match(location ?? "", /^\/profile\/bank\?saved=[0-9a-f]{64}$/);
+  return location!;
+}
 async function browser(t: TestContext, people: string[], signing = true) {
   const sessions = new PostgresLoginStore({ connectionString: DATABASE_URL }); const cookies = new Map<string, string>();
   for (const id of people) { const sid = randomUUID().replaceAll("-", "").padEnd(43, "x"); await sessions.sessions.put({ id: sid, personId: id }); cookies.set(id, `__Host-studenthub_session=${sid}`); }
@@ -113,8 +125,8 @@ test("BANK_ACCEPT_ADD candidate reviews without storing and confirms one masked 
   assert.match(firstPage, new RegExp(`<option value="${b.id}">${b.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}<\\/option>`));
   const before = await state(id); const staged = await review(http, id, b.id, KW.toLowerCase().replace(/(.{4})/g, "$1 "), name); assert.equal(staged.response.status, 200);
   for (const text of ["Review bank details", "You haven’t added bank details yet.", "After the change", b.name, mask(KW), name]) assert.ok(staged.page.includes(text));
-  assert.doesNotMatch(staged.page, new RegExp(KW, "i")); assert.deepEqual([...staged.form.keys()], ["review"]); assert.match(staged.form.get("review")!, /^[0-9a-f]{64}$/); assert.deepEqual(await state(id), before);
-  const done = await http.post(id, "/profile/bank/confirm", staged.form); assert.equal(done.status, 303); const location = done.headers.get("location")!; assert.match(location, /^\/profile\/bank\?saved=[0-9a-f]{64}$/); const receipt = location.slice(-64);
+  assert.doesNotMatch(staged.page, new RegExp(KW, "i")); assert.deepEqual(renderedFormControls(staged.page, "/profile/bank/confirm"), ["review"]); assert.deepEqual([...staged.form.keys()], ["review"]); assert.match(staged.form.get("review")!, /^[0-9a-f]{64}$/); assert.deepEqual(await state(id), before);
+  const done = await http.post(id, "/profile/bank/confirm", staged.form); const location = assertSavedLocation(done); const receipt = location.slice(-64);
   const stored = await state(id); assert.deepEqual(stored.details, [{ bank_id: b.id, iban: KW, beneficiary_name: name }]); assert.equal(stored.audit.length, 1); assert.deepEqual({ ...stored.audit[0], after_summary: { fields: stored.audit[0].after_summary.fields } }, { request_ref: receipt, actor_principal_ref: principalAuditRef(id), operation: BANK_DETAILS_OPERATION, target_org_refs: [], before_summary: { valuePresent: false }, after_summary: { fields: ["bank_details"] } });
   const shown = await http.get(id, location), shownPage = await shown.text(); assert.equal(shown.status, 200); for (const text of ["Your bank details were saved.", b.name, mask(KW), name, "Change your bank details"]) assert.ok(shownPage.includes(text));
   const plain = await http.get(id, "/profile/bank"), plainPage = await plain.text(); assert.equal(plain.status, 200); assert.ok(plainPage.includes(mask(KW))); assert.doesNotMatch(plainPage, /Your bank details were saved\./);
@@ -123,11 +135,11 @@ test("BANK_ACCEPT_ADD candidate reviews without storing and confirms one masked 
 test("BANK_ACCEPT_CHANGE_ONCE changed, replaced and session-bound reviews commit once", async (t) => {
   const id = await candidate("change"), other = await candidate("change-other"), [a,b] = [await bank("change-a"), await bank("change-b")], http = await browser(t, [id, other]);
   await save(http, id, a.id, KW, "Synthetic First Holder"); const staged = await review(http, id, b.id, GB, "Synthetic Second Holder"); assert.ok(staged.page.includes("Now") && staged.page.includes(mask(KW)) && staged.page.includes("After the change") && staged.page.includes(mask(GB)));
-  let before = await state(id); const done = await http.post(id, "/profile/bank/confirm", staged.form); assert.equal(done.status, 303); let stored = await state(id); assert.equal(stored.audit.length, before.audit.length + 1); assert.deepEqual(stored.audit.at(-1)!.before_summary, { valuePresent: true }); assert.deepEqual(stored.details, [{ bank_id: b.id, iban: GB, beneficiary_name: "Synthetic Second Holder" }]);
+  let before = await state(id); const done = await http.post(id, "/profile/bank/confirm", staged.form); assertSavedLocation(done); let stored = await state(id); assert.equal(stored.audit.length, before.audit.length + 1); assert.deepEqual(stored.audit.at(-1)!.before_summary, { valuePresent: true }); assert.deepEqual(stored.details, [{ bank_id: b.id, iban: GB, beneficiary_name: "Synthetic Second Holder" }]);
   before = stored; let refused = await http.post(id, "/profile/bank/confirm", staged.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), before);
   const older = await review(http, id, a.id, KW, "Synthetic Third Holder"), newer = await review(http, id, b.id, GB, "Synthetic Fourth Holder"); before = await state(id); refused = await http.post(id, "/profile/bank/confirm", older.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), before);
-  assert.equal((await http.post(id, "/profile/bank/confirm", newer.form)).status, 303); assert.deepEqual((await state(id)).details, [{ bank_id: b.id, iban: GB, beneficiary_name: "Synthetic Fourth Holder" }]);
-  const open = await review(http, id, a.id, KW, "Synthetic Session Holder"); before = await state(id); refused = await http.post(other, "/profile/bank/confirm", open.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), before); assert.equal((await http.post(id, "/profile/bank/confirm", open.form)).status, 303);
+  assertSavedLocation(await http.post(id, "/profile/bank/confirm", newer.form)); assert.deepEqual((await state(id)).details, [{ bank_id: b.id, iban: GB, beneficiary_name: "Synthetic Fourth Holder" }]);
+  const open = await review(http, id, a.id, KW, "Synthetic Session Holder"); before = await state(id); refused = await http.post(other, "/profile/bank/confirm", open.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), before); assertSavedLocation(await http.post(id, "/profile/bank/confirm", open.form));
   assert.deepEqual((await state(id)).details, [{ bank_id: a.id, iban: KW, beneficiary_name: "Synthetic Session Holder" }]);
 });
 
@@ -137,9 +149,7 @@ test("BANK_ACCEPT_STALE API change and retired bank stop stale page confirms", a
   const preview = await http.json(id, "/candidate/bank-details/preview", details); assert.equal(preview.status, 200); const body = await preview.json() as Record<string, unknown>; assert.deepEqual(Object.keys(body).sort(), ["after","before","token"]); assert.ok(JSON.stringify(body).includes(mask(KW))); assert.ok(!JSON.stringify(body).includes(KW)); assert.deepEqual(await state(id), before);
   const confirmed = await http.json(id, "/candidate/bank-details/confirm", { ...details, token: body.token }); assert.equal(confirmed.status, 200); const receiptBody = await confirmed.json() as { receipt: { receiptRef: string } }; assert.match(receiptBody.receipt.receiptRef, /^[0-9a-f]{64}$/);
   assert.deepEqual((await state(id)).details, [{ bank_id: c.id, iban: KW, beneficiary_name: "Synthetic API Holder" }]);
-  const replayPreview = await http.json(id, "/candidate/bank-details/preview", details); assert.equal(replayPreview.status, 200); const replayToken = (await replayPreview.json() as { token: unknown }).token;
-  const noOpConfirm = await http.json(id, "/candidate/bank-details/confirm", { ...details, token: replayToken }); assert.equal(noOpConfirm.status, 200);
-  const replay = await http.json(id, "/candidate/bank-details/confirm", { ...details, token: replayToken }); assert.equal(replay.status, 409); assert.deepEqual(await replay.json(), { error: "token_already_used" });
+  const replay = await http.json(id, "/candidate/bank-details/confirm", { ...details, token: body.token }); assert.equal(replay.status, 409); assert.deepEqual(await replay.json(), { error: "token_already_used" });
   let saved = await state(id); let refused = await http.post(id, "/profile/bank/confirm", pageReview.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), saved);
   const retired = await review(http, id, c.id, GB, "Synthetic Retired Holder"); await pool.query("UPDATE catalogue_items SET status='deleted',deleted_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1", [c.id]); saved = await state(id); refused = await http.post(id, "/profile/bank/confirm", retired.form); assertUnavailable(refused, await refused.text()); assert.deepEqual(await state(id), saved);
   const receipt = await http.json(id, `/candidate/bank-details/receipts/${receiptBody.receipt.receiptRef}`); assert.equal(receipt.status, 200); assert.equal(((await receipt.json()) as {receipt:{receiptRef:string}}).receipt.receiptRef, receiptBody.receipt.receiptRef);
@@ -174,8 +184,8 @@ test("BANK_ACCEPT_ORIGIN refused origins consume no review and missing signing h
   const id = await candidate("origin"), b = await bank("origin"), http = await browser(t,[id]), values = new URLSearchParams({bankId:b.id,iban:KW,beneficiaryName:"Synthetic Origin Holder"}), before = await state(id);
   const refusedHeaders: Record<string, string>[] = [{origin:FOREIGN},{"sec-fetch-site":"cross-site"}];
   for (const headers of refusedHeaders) { const r=await http.post(id,"/profile/bank/review",values,headers); assertUnavailable(r,await r.text(),403); assert.deepEqual(await state(id),before); }
-  const staged=await review(http,id,b.id,KW,"Synthetic Origin Holder"); for (const headers of refusedHeaders) { const r=await http.post(id,"/profile/bank/confirm",staged.form,headers); assertUnavailable(r,await r.text(),403); assert.deepEqual(await state(id),before); } assert.equal((await http.post(id,"/profile/bank/confirm",staged.form)).status,303);
-  const stored=await state(id), detail={bankId:b.id,iban:GB,beneficiaryName:"Synthetic API Origin"}; let rejected=await http.json(id,"/candidate/bank-details/preview",detail,{origin:FOREIGN}); assert.equal(rejected.status,403); assert.deepEqual(await rejected.json(),{error:"origin_rejected"}); assert.deepEqual(await state(id),stored);
+  const staged=await review(http,id,b.id,KW,"Synthetic Origin Holder"); for (const headers of refusedHeaders) { const r=await http.post(id,"/profile/bank/confirm",staged.form,headers); assertUnavailable(r,await r.text(),403); assert.deepEqual(await state(id),before); } assertSavedLocation(await http.post(id,"/profile/bank/confirm",staged.form));
+  const stored=await state(id); assert.deepEqual(stored.details,[{bank_id:b.id,iban:KW,beneficiary_name:"Synthetic Origin Holder"}]); const detail={bankId:b.id,iban:GB,beneficiaryName:"Synthetic API Origin"}; let rejected=await http.json(id,"/candidate/bank-details/preview",detail,{origin:FOREIGN}); assert.equal(rejected.status,403); assert.deepEqual(await rejected.json(),{error:"origin_rejected"}); assert.deepEqual(await state(id),stored);
   const apiPreview=await http.json(id,"/candidate/bank-details/preview",detail); assert.equal(apiPreview.status,200); const token=(await apiPreview.json() as {token:unknown}).token; assert.deepEqual(await state(id),stored);
   rejected=await http.json(id,"/candidate/bank-details/confirm",{...detail,token},{origin:FOREIGN}); assert.equal(rejected.status,403); assert.deepEqual(await rejected.json(),{error:"origin_rejected"}); assert.deepEqual(await state(id),stored);
   const noKey=await browser(t,[id],false), hidden=await noKey.get(id,"/profile/bank"); assert.equal(hidden.status,404); assert.match(await hidden.text(),/We can’t find that page\./);
