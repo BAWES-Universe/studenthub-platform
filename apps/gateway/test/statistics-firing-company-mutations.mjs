@@ -16,8 +16,8 @@ const cases = [
     "months: map.months, company });", "months: map.months, company, companies: map.companies });"],
   ["put the spike form on detail", "FIRINGDET_READONLY", "FIRINGDET_READONLY detail has no form or control",
     "<main><h1>${esc(company.name)}</h1>", "<main><h1>${esc(company.name)}</h1><form><button name=\"email\">email</button></form>"],
-  ["skip staff on detail", "FIRINGDET_DENY", "FIRINGDET_DENY non-staff cannot open detail",
-    "allowed = await isStaff(person);", "allowed = firingDetail || await isStaff(person);"],
+  ["skip detail isStaff", "FIRINGDET_DENY", "FIRINGDET_DENY non-staff cannot open detail",
+    "await isStaff(person)", "firingDetail || await isStaff(person)"],
 ];
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function run(prefix, swaps) {
