@@ -77,8 +77,8 @@ test("REGDET_READONLY a pending detail has no review controls and POST remains t
 test("REGDET_INHERITS selects only the requested queued registration and unknown ids do not write", async (t) => {
   const w = setup(), http = await serve(t, w.ports);
   const html = await (await http(`/admin/access/registrations/${ID2}`, { headers: cookie(STAFF) })).text();
-  assert.match(html, /Decided &amp; Company/, "REGDET_INHERITS requested registration is rendered");
   assert.doesNotMatch(html, /First &lt;Company&gt;/, "REGDET_INHERITS another registration is not rendered");
+  assert.match(html, /Decided &amp; Company/, "REGDET_INHERITS requested registration is rendered");
   assert.equal(w.calls.queue, 1, "REGDET_INHERITS queue is called once");
   assert.deepEqual([w.calls.mine, w.calls.submit, w.calls.review], [0, 0, 0], "REGDET_INHERITS no other registration method is called");
   const missing = await http("/admin/access/registrations/30000000-0000-4000-8000-000000000003?x=1", { headers: cookie(STAFF) });
