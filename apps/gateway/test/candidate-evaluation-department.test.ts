@@ -13,7 +13,7 @@ const BANK: EvaluationQuestionRecord[] = [
 ];
 
 async function rig(t: TestContext, options: { questions?: EvaluationQuestionRecord[]; service?: boolean; throws?: boolean } = {}) {
-  let reads = 0;
+  let reads = 0, bankCalls = 0;
   const store: EvaluationBankStore = {
     async questions() { reads++; if (options.throws) throw new Error("private store failure"); return options.questions ?? BANK; },
     async create() { throw new Error("create called"); }, async update() { throw new Error("update called"); }, async retire() { throw new Error("retire called"); },
@@ -21,7 +21,7 @@ async function rig(t: TestContext, options: { questions?: EvaluationQuestionReco
   const isStaff = async (id: string) => id === "staff" || id === "admin" || id === "admin2";
   const bank = new EvaluationBankService(store, { isStaff, isAdmin: async id => id === "admin" || id === "admin2" });
   const forbidden = async () => { throw new Error("unrelated service method called"); };
-  const candidateEvaluations = { bank: (v: string) => bank.page(v), mayManage: forbidden, create: forbidden, update: forbidden, retire: forbidden,
+  const candidateEvaluations = { bank: (v: string) => { bankCalls++; return bank.page(v); }, mayManage: forbidden, create: forbidden, update: forbidden, retire: forbidden,
     forPerson: forbidden, form: forbidden, evaluation: forbidden, createEvaluation: forbidden, reports: forbidden };
   const service = options.service === false ? ({ isStaff } as IdCardsHttpService) : ({ isStaff, candidateEvaluations } as unknown as IdCardsHttpService);
   const server = createServer(async (req, res) => {
@@ -33,7 +33,7 @@ async function rig(t: TestContext, options: { questions?: EvaluationQuestionReco
   t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/candidate-evaluations`;
   const call = (path: string, session?: string, accept = "application/json", method = "GET") => fetch(base + path, { method, headers: { accept, ...(session ? { cookie: `__Host-studenthub_session=${session}` } : {}) } });
-  return { call, reads: () => reads };
+  return { call, reads: () => reads, bankCalls: () => bankCalls };
 }
 
 test("EVALDEPT_SHOW serves the selected department alone as escaped HTML and unchanged JSON", async (t) => {
@@ -100,6 +100,7 @@ test("EVALDEPT_DENY inherits the bank authorization and missing-service not-foun
       assert.equal(detail.headers.get("content-type"), bank.headers.get("content-type"), "EVALDEPT_DENY same content type");
       assert.equal(await detail.text(), await bank.text(), "EVALDEPT_DENY byte-identical body");
     }
+    assert.equal(x.bankCalls(), 0, "EVALDEPT_DENY same status");
     assert.equal(x.reads(), 0, "EVALDEPT_DENY nothing read");
   }
 });
