@@ -46,9 +46,9 @@ test("REQAPPDET_SHOW the detail page and JSON show only the selected escaped app
   calls.length = 0; who = "company";
   const shown = await call(detail(), { html: true });
   assert.equal(shown.status, 200);
+  assert.equal(shown.page!.body.includes("Noor <N> & Co"), false, "REQAPPDET_SHOW escapes the person's name");
   for (const text of ["<h1>Noor &lt;N&gt; &amp; Co", "<span class=\"badge\">Applied</span>", '<time datetime="2026-11-17T09:00:00.000Z">2026-11-17 09:00</time>', `href="/recruit/requests/${REQ}/applications">Back to applicants`])
     assert.ok(shown.page!.body.includes(text), `REQAPPDET_SHOW page contains ${text}`);
-  assert.equal(shown.page!.body.includes("Noor <N> & Co"), false, "REQAPPDET_SHOW escapes the person's name");
   const accepted = (await call(detail(ACCEPTED), { html: true })).page!.body;
   assert.ok(accepted.includes('<time datetime="2026-11-19T11:30:00.000Z">2026-11-19 11:30</time>'), "REQAPPDET_SHOW renders the decided time");
   assert.ok(accepted.includes(`href="/recruit/requests/${REQ}/interviews">Interviews`), "REQAPPDET_SHOW accepted card links to interviews");
