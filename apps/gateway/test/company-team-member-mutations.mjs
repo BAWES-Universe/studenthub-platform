@@ -35,6 +35,13 @@ function run(prefix, swaps) {
   return { ...result, output: result.stdout + result.stderr };
 }
 
+function namedFailure(output, prefix) {
+  const start = output.search(new RegExp(`\\nnot ok \\d+ - ${escape(prefix)}`));
+  assert.notEqual(start, -1, `${prefix}: its named test fails`);
+  const next = output.indexOf("\n# Subtest:", start + 1);
+  return output.slice(start, next === -1 ? undefined : next);
+}
+
 for (const [item, prefix, message, from, to] of cases) {
   const original = await readFile(source, "utf8");
   assert.equal(original.split(from).length - 1, 1, `${item}: the needle binds exactly once in ${fileURLToPath(source)}`);
@@ -46,10 +53,10 @@ for (const [item, prefix, message, from, to] of cases) {
     await writeFile(target, original.replace(from, to));
     const mutant = run(prefix, { [source.href]: target.href });
     assert.notEqual(mutant.status, 0, `${item}: the mutant survived\n${mutant.output}`);
-    assert.match(mutant.output, new RegExp(`\\nnot ok \\d+ - ${escape(prefix)}`), `${item}: its named test fails`);
-    assert.match(mutant.output, /name: 'AssertionError'/, `${item}: it dies by an assertion\n${mutant.output}`);
-    assert.match(mutant.output, new RegExp(`error: (?:['"]|\\|-\\n\\s+)${escape(message)}`), `${item}: it dies on its own assertion`);
-    assert.doesNotMatch(mutant.output, /SyntaxError|ERR_MODULE_NOT_FOUND/, `${item}: the mutant loads`);
+    const failure = namedFailure(mutant.output, prefix);
+    assert.match(failure, /name: ['"]AssertionError['"]/, `${item}: it dies by an assertion\n${failure}`);
+    assert.match(failure, new RegExp(escape(message)), `${item}: it dies on its own assertion\n${failure}`);
+    assert.doesNotMatch(failure, /SyntaxError|ERR_MODULE_NOT_FOUND/, `${item}: the mutant loads`);
     console.log(`KILLED ${item} -> ${message}`);
   } finally {
     await unlink(target).catch((error) => { if (error.code !== "ENOENT") throw error; });
