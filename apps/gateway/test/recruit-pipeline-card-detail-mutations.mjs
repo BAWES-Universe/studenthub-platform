@@ -44,7 +44,7 @@ for (const [mutantName, testName, message, from, to] of cases) {
     assert.notEqual(result.status, 0, `${mutantName}: mutant survived\n${result.output}`);
     assert.match(result.output, new RegExp(`\\nnot ok \\d+ - ${escape(testName)}`), `${mutantName}: named test fails`);
     assert.match(result.output, /name: 'AssertionError'/, `${mutantName}: dies by AssertionError\n${result.output}`);
-    assert.match(result.output, new RegExp(`error: (?:'|\\|-\\n\\s+)${escape(message)}`), `${mutantName}: dies on its own assertion message\n${result.output}`);
+    assert.match(result.output, new RegExp(`error: (?:[\"']|\\|-\\r?\\n\\s+)${escape(message)}`), `${mutantName}: dies on its own assertion message\n${result.output}`);
     assert.doesNotMatch(result.output, /SyntaxError|ERR_MODULE_NOT_FOUND/, `${mutantName}: mutant loads`);
     console.log(`KILLED ${mutantName}`);
   } finally {
