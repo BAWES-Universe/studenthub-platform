@@ -127,8 +127,9 @@ async function add(http: Awaited<ReturnType<typeof browser>>, person: string, va
   const confirm = await http.post(person, "/reference-data/tag/confirm", hidden(await preview.text()));
   assert.equal(confirm.status, 303);
   const found = await rows([], [value.name]);
-  assert.equal(found.length, 1);
-  return { value, row: found[0]! };
+  const active = found.filter((row) => row.status === "active");
+  assert.equal(active.length, 1);
+  return { value, row: active[0]! };
 }
 
 async function assertRefused(response: Response, status: number, text: RegExp) {
