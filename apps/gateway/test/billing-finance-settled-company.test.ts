@@ -72,7 +72,12 @@ test("SETTLEDCO_DENY detail inherits authentication and refusal responses", asyn
 
 test("SETTLEDCO_PASSTHROUGH deeper and unrelated paths retain dispatch", async (t) => {
   const x = await rig(t);
-  assert.equal((await x.call("/finance/settled/c%3A1/x", FIN)).status, 404);
+  for (const [session, method] of [[undefined, "GET"], ["x", "GET"], [FIN, "GET"], [FIN, "POST"], [undefined, "PUT"]] as const) {
+    const response = await x.call("/finance/settled/c%3A1/x", session, "application/json", method);
+    assert.equal(response.status, 404, `SETTLEDCO_PASSTHROUGH deeper ${method} path is not found`);
+    assert.deepEqual(await response.json(), { error: "not_found" });
+  }
+  assert.equal(x.calls.length, 0, "SETTLEDCO_PASSTHROUGH deeper paths never reach reads");
   for (const path of ["/finance/transfers", "/finance/bank-results"]) assert.equal((await x.call(path, FIN)).status, 418, `SETTLEDCO_PASSTHROUGH ${path}`);
 });
 
