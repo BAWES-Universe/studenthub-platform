@@ -13,7 +13,7 @@ const cases = [
   ["serve the first record whatever id was asked", "RECORDDET_INHERITS selects", "RECORDDET_INHERITS refused skill/", ".find((item) => item.id === parts[1])", ".find((_item) => true)"],
   ["drop escaping on a record field", "RECORDDET_SHOW each", "RECORDDET_SHOW record fields are escaped", "escapeHtml(String(value))", "String(value)"],
   ["render a link URL as an anchor", "RECORDDET_SHOW each", "RECORDDET_SHOW URL is text, not a link", 'return detailRow("Title", fields.title) + detailRow("Web address", fields.url);', 'return detailRow("Title", fields.title) + `<dt>Web address</dt><dd><a href="${escapeHtml(String(fields.url))}">${escapeHtml(String(fields.url))}</a></dd>`;'],
-  ["map a thrown background read to 404", "RECORDDET_UNAVAILABLE detail", "RECORDDET_UNAVAILABLE thrown background is 503", 'else renderPage(status === 404 ? 404 : 503, status === 404 ? deniedPage() : unavailablePage());', 'else renderPage(404, deniedPage());'],
+  ["map a thrown background read to 404", "RECORDDET_UNAVAILABLE detail", "RECORDDET_UNAVAILABLE thrown background is 503", 'renderPage(status === 404 ? 404 : 503, status === 404 ? deniedPage() : unavailablePage());', 'renderPage(404, deniedPage());'],
 ];
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function run(prefix, swaps) {
