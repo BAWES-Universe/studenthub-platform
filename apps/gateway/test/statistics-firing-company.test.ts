@@ -71,7 +71,8 @@ test("FIRINGDET_INHERITS detail selects in memory once and rejects absent or mal
 test("FIRINGDET_DENY refused callers and missing services never read the map", async t => {
   for (const [session, throwsStaff] of [["", false], ["other", false], ["unknown", false], ["staff", true]] as const) {
     const x = await rig(t, { throwsStaff });
-    for (const accept of ["application/json", "text/html"]) assert.equal((await x.call("/workspace/statistics/firings/alpha%3A1", session, accept)).status, 404, `${session} ${accept}`);
+    for (const accept of ["application/json", "text/html"]) assert.equal((await x.call("/workspace/statistics/firings/alpha%3A1", session, accept)).status, 404,
+      "FIRINGDET_DENY nonstaff detail is not found");
     assert.deepEqual(x.reads, [], "FIRINGDET_DENY nonstaff detail is not found");
   }
   const x = await rig(t, { configured: false }); assert.equal((await x.call("/workspace/statistics/firings/alpha%3A1")).status, 404); assert.deepEqual(x.reads, []);
