@@ -116,6 +116,7 @@ test("REQAPPDET_UNAVAILABLE detail uses the applicants-page unavailable response
   who = "company"; throwRead = true;
   try {
     const listJson = await call(`/recruit/requests/${REQ}/applications`), detailJson = await call(detail());
+    assert.deepEqual([detailJson.status, detailJson.json], [503, { error: "recruit_unavailable" }], "REQAPPDET_UNAVAILABLE thrown JSON matches applicants 503");
     assert.deepEqual([detailJson.status, detailJson.json], [listJson.status, listJson.json], "REQAPPDET_UNAVAILABLE thrown JSON matches applicants 503");
     const listHtml = await call(`/recruit/requests/${REQ}/applications`, { html: true }), detailHtml = await call(detail(), { html: true });
     assert.deepEqual(detailHtml.page, listHtml.page, "REQAPPDET_UNAVAILABLE thrown HTML matches applicants 503");
