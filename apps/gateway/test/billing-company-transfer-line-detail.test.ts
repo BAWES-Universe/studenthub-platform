@@ -45,8 +45,9 @@ test("ORGLINEDET_SHOW a company transfer line is the escaped HTML page or the na
   const page = await x.call(PATH, SESSION, "text/html");
   assert.equal(page.status, 200); assert.equal(page.headers.get("cache-control"), "no-store");
   const html = await page.text();
-  for (const value of ["<h1>Amal &lt;Synthetic&gt;</h1>", "Acme &lt;Company&gt;, 1 October 2026 to 31 October 2026", "Shop &lt;One&gt;", "5 h 15 min",
+  for (const value of ["<h1>Amal &lt;Synthetic&gt;</h1>", "Acme &lt;Company&gt;, 1 October 2026 to 31 October 2026", "5 h 15 min",
     "KWD 10.500", "Not paid yet", 'href="/organization/org%3A1/transfers/transfer%3A1"']) assert.ok(html.includes(value), `ORGLINEDET_SHOW page contains ${value}`);
+  assert.ok(html.includes("Shop &lt;One&gt;"), "ORGLINEDET_SHOW every text value is escaped");
   assert.doesNotMatch(html, /<Company>|<Synthetic>|<One>/, "ORGLINEDET_SHOW every text value is escaped");
   assert.doesNotMatch(html, /salary|12\.250|22\.750/i, "ORGLINEDET_SHOW the person's salary and transfer totals stay hidden");
   const response = await x.call(PATH, SESSION);
