@@ -190,13 +190,13 @@ const personHref = (principalId: string, extra: Record<string, string> = {}): st
 
 const brand = `<a class="brand" href="/" aria-label="StudentHub home"><span class="brand-mark" aria-hidden="true">s</span>studenthub<span class="brand-dot" aria-hidden="true">.</span></a>`;
 
-function layout(main: string, current: "access" | "own" | "account"): string {
+function layout(main: string, current: "access" | "own" | "account", controls = true): string {
   const nav = current === "own"
     ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/access" aria-current="page">Your access</a><a class="nav-item" href="/account">Account</a><a class="nav-item" href="/workspace">Workspaces</a>`
     : current === "account"
     ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/profile/access">Your access</a><a class="nav-item active" href="/account" aria-current="page">Account</a><a class="nav-item" href="/workspace">Workspaces</a>`
     : `<a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/workspace">Workspaces</a><a class="nav-item" href="/workspace/people">People</a><a class="nav-item active" href="/admin/access" aria-current="page">Access</a>`;
-  return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace">${nav}</nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
+  return `<header class="topbar">${brand}${controls ? `<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form>` : ""}</header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace">${nav}</nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
 }
 
 // --- Rendering -----------------------------------------------------------------
@@ -237,7 +237,7 @@ export function renderGrantRole(view: GrantCatalogueView, role: string): string 
     `<div class="directory-table"><table><caption>${e(caption)}</caption><thead><tr><th>Scope</th><th>Given by</th><th>Opens</th></tr></thead><tbody>${rows.filter((row) => row.place === place).map((row) =>
       `<tr><th scope="row">${e(SCOPE_NAMES[row.scope] ?? row.scope)}</th><td>${e(GIVER_TEXT[row.givenBy])}</td><td>${row.opens.length ? `<ul>${row.opens.map((capability) => `<li>${e(CAPABILITY_TEXT[capability])}</li>`).join("")}</ul>` : "Nothing on these pages"}</td></tr>`).join("")}</tbody></table></div>`;
   const name = ROLE_NAMES[role] ?? role;
-  return layout(`<p><a class="text-link" href="/admin/access/catalogue">← Grant catalogue</a></p><div class="profile-heading"><div><div class="eyebrow">CATALOGUE VERSION ${e(String(view.version))}</div><h1>${e(name)}<span class="accent">.</span></h1><p>Every scope of this role: who can give it here, and what it opens.</p></div><span class="badge">Read-only</span></div><section><h2>On StudentHub</h2>${table("operator", `${name} on StudentHub itself`)}</section><section><h2>On a company</h2>${table("company", `${name} on a company`)}</section>`, "access");
+  return layout(`<p><a class="text-link" href="/admin/access/catalogue">← Grant catalogue</a></p><div class="profile-heading"><div><div class="eyebrow">CATALOGUE VERSION ${e(String(view.version))}</div><h1>${e(name)}<span class="accent">.</span></h1><p>Every scope of this role: who can give it here, and what it opens.</p></div><span class="badge">Read-only</span></div><section><h2>On StudentHub</h2>${table("operator", `${name} on StudentHub itself`)}</section><section><h2>On a company</h2>${table("company", `${name} on a company`)}</section>`, "access", false);
 }
 
 export function renderAccessSearch(query: string, people: readonly AccessPerson[] | undefined): string {
