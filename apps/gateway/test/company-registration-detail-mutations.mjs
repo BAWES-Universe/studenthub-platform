@@ -17,7 +17,7 @@ const cases = [
     '<h1>${e(row.companyName)}<span class="accent">', '<h1>${row.companyName}<span class="accent">'],
   ["render review controls", "REGDET_READONLY", "REGDET_READONLY has no review controls",
     '<dl><dt>Status</dt>', '<form><button>Approve</button><button>Reject</button><input name="reason"></form><dl><dt>Status</dt>'],
-  ["serve a denied caller", "REGDET_DENY", "REGDET_DENY matches the queue's unknown-path page",
+  ["serve a denied caller", "REGDET_DENY", "REGDET_DENY matches the unknown-path page of the queue",
     "if (!caller || !mayReviewRegistrations(await ports.reads.callerGrants(caller), ports.operatorOrgIds))\n        return false;",
     "if (!caller)\n        return false;"],
   ["map a failed detail read to 404", "REGDET_UNAVAILABLE", "REGDET_UNAVAILABLE answers 503",

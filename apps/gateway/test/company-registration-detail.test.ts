@@ -92,7 +92,7 @@ test("REGDET_DENY detail inherits the queue's concealed authorization", async (t
   for (const headers of [{}, cookie(UNKNOWN), cookie(DENIED)]) {
     const response = await http(`/admin/access/registrations/${ID}`, { headers });
     assert.equal(response.status, 404);
-    assert.equal(await response.text(), baseline, "REGDET_DENY matches the queue's unknown-path page");
+    assert.equal(await response.text(), baseline, "REGDET_DENY matches the unknown-path page of the queue");
   }
   assert.equal(w.calls.queue, 0, "REGDET_DENY never reads the queue");
 });
