@@ -57,7 +57,11 @@ test("RECORDDET_SHOW active and removed records render escaped labelled fields a
     assert.deepEqual(calls.background, ["person-detail"]);
     assert.equal(calls.options, 0); assert.equal(calls.writes, 0);
     if (kind === "link") {
-      assert.match(html, /Web address<\/dt><dd>https:\/\/example\.test\/a\?x=1&amp;y=2/);
+      assert.match(
+        html,
+        /Web address<\/dt><dd>https:\/\/example\.test\/a\?x=1&amp;y=2/,
+        "RECORDDET_SHOW URL stays text",
+      );
       assert.ok(!/href="https:\/\/example\.test/.test(html), "RECORDDET_SHOW URL stays text");
     }
     assert.ok(!/<script>|<Uni|<lead>/.test(html), "RECORDDET_SHOW field text is escaped");
