@@ -109,7 +109,8 @@ export async function handleFinanceSettled(req: IncomingMessage, res: ServerResp
     if (!service) return reply(req, res, 503, "settled_unavailable", "Settled unavailable", "The settled view is not available right now.");
     const rawCompanyId = path.startsWith(`${FINANCE_SETTLED_PATH}/`) ? path.slice(FINANCE_SETTLED_PATH.length + 1) : undefined;
     if (rawCompanyId !== undefined && !rawCompanyId.includes("/")) {
-      if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
+      const detailIsGet = req.method === "GET";
+      if (!detailIsGet) { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
       const viewer = await service.viewer(sessionCookie(req.headers.cookie));
       if (!viewer) return reply(req, res, 401, "unauthorized", "Sign in", "Sign in to see the settled view.");
       let orgId: string;
