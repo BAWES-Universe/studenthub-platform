@@ -82,7 +82,8 @@ test("REVENUEMONTH_PASSTHROUGH keeps the revenue page and other paths while addi
   const html = await (await x.call("/reports/revenue", "text/html")).text();
   assert.match(html, /<th scope="row">October 2026<\/th><td>9<\/td><td>900\.000<\/td>/, "existing revenue row markup stays intact");
   assert.match(html, /href="\/reports\/revenue\/KWD\/2026-10"/, "operator admin revenue page links to the month");
-  for (const path of ["/reports/operations", "/reports/revenue/KWD", "/reports/revenue/KWD/2026-10/x"]) assert.equal((await x.call(path)).status, 418);
+  assert.equal((await x.call("/reports/operations")).status, 404, "the earlier statistics handler keeps its operations response");
+  for (const path of ["/reports/revenue/KWD", "/reports/revenue/KWD/2026-10/x"]) assert.equal((await x.call(path)).status, 418);
 });
 
 test("REVENUEMONTH_UNAVAILABLE detail and revenue throws reach the same gateway error boundary", async t => {
