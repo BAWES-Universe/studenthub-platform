@@ -80,6 +80,16 @@ function settledHtml(result: FinanceSettledPage, status: FinanceSettledStatus | 
     + `<p><a href="${FINANCE_TRANSFERS_PATH}">Transfers</a> · <a href="${BANK_RESULTS_PATH}">Bank result files</a></p></main>`;
 }
 
+function settledCompanyHtml(orgId: string, companyName: string, deleted: boolean, balances: FinanceSettledPage["balances"]): string {
+  const company = deleted ? `${esc(companyName)} (deleted company)`
+    : `<a href="${esc(companyHref(orgId))}">${esc(companyName)}</a>`;
+  const rows = balances.map((b) => `<tr><td>${esc(b.currencyCode)}</td><td>${esc(b.invoiced)}</td>`
+    + `<td>${esc(b.paid)}</td><td>${esc(b.credited)}</td><td>${esc(b.outstanding)}</td></tr>`).join("");
+  return `<main><h1>${esc(companyName)}</h1><p>${company}</p>`
+    + `<table><thead><tr><th>Currency</th><th>Invoiced</th><th>Paid</th><th>Credited</th><th>Still owed</th></tr></thead><tbody>${rows}</tbody></table>`
+    + `<p><a href="${FINANCE_SETTLED_PATH}">Back to settled</a></p></main>`;
+}
+
 function json(res: ServerResponse, status: number, body: unknown): true {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
   res.end(JSON.stringify(body)); return true;
@@ -97,6 +107,22 @@ export async function handleFinanceSettled(req: IncomingMessage, res: ServerResp
   req.resume();
   try {
     if (!service) return reply(req, res, 503, "settled_unavailable", "Settled unavailable", "The settled view is not available right now.");
+    const rawCompanyId = path.startsWith(`${FINANCE_SETTLED_PATH}/`) ? path.slice(FINANCE_SETTLED_PATH.length + 1) : undefined;
+    if (rawCompanyId !== undefined && !rawCompanyId.includes("/")) {
+      if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
+      const viewer = await service.viewer(sessionCookie(req.headers.cookie));
+      if (!viewer) return reply(req, res, 401, "unauthorized", "Sign in", "Sign in to see the settled view.");
+      let orgId: string;
+      try { orgId = decodeURIComponent(rawCompanyId); } catch { return notFound(req, res); }
+      if ((req.url ?? "").includes("?") || !/^[A-Za-z0-9._:-]{1,256}$/.test(orgId)) return notFound(req, res);
+      const result = await service.settled(viewer, { page: 1 });
+      if (!result) return notFound(req, res);
+      const balances = result.balances.filter((balance) => balance.orgId === orgId);
+      if (!balances.length) return notFound(req, res);
+      const companyName = balances[0]!.companyName, deleted = result.deletedOrgIds.includes(orgId);
+      if (!wantsHtml(req.headers.accept)) return json(res, 200, { orgId, companyName, deleted, balances });
+      writeHtml(res, 200, pageDocument(companyName, settledCompanyHtml(orgId, companyName, deleted, balances)), { "cache-control": "no-store" }); return true;
+    }
     if (!page) return notFound(req, res);
     if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
     const viewer = await service.viewer(sessionCookie(req.headers.cookie));
