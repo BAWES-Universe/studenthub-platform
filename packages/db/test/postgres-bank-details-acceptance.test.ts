@@ -109,7 +109,8 @@ function assertUnavailable(response: Response, page: string, status = 400) { ass
 test("BANK_ACCEPT_ADD candidate reviews without storing and confirms one masked add", async (t) => {
   const id = await candidate("add"), b = await bank("add"), name = `Synthetic Holder ${randomUUID()}`, http = await browser(t, [id]);
   const first = await http.get(id, "/profile/bank"), firstPage = await first.text(); assert.equal(first.status, 200);
-  for (const text of ["Bank details", "Your pay is sent to this account. Only you can see or change it here.", "You haven’t added bank details yet.", "Add your bank details", b.name]) assert.match(firstPage, new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  for (const text of ["Bank details", "Your pay is sent to this account. Only you can see or change it here.", "You haven’t added bank details yet.", "Add your bank details"]) assert.match(firstPage, new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(firstPage, new RegExp(`<option value="${b.id}">${b.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}<\\/option>`));
   const before = await state(id); const staged = await review(http, id, b.id, KW.toLowerCase().replace(/(.{4})/g, "$1 "), name); assert.equal(staged.response.status, 200);
   for (const text of ["Review bank details", "You haven’t added bank details yet.", "After the change", b.name, mask(KW), name]) assert.ok(staged.page.includes(text));
   assert.doesNotMatch(staged.page, new RegExp(KW, "i")); assert.deepEqual([...staged.form.keys()], ["review"]); assert.match(staged.form.get("review")!, /^[0-9a-f]{64}$/); assert.deepEqual(await state(id), before);
@@ -125,8 +126,9 @@ test("BANK_ACCEPT_CHANGE_ONCE changed, replaced and session-bound reviews commit
   let before = await state(id); const done = await http.post(id, "/profile/bank/confirm", staged.form); assert.equal(done.status, 303); let stored = await state(id); assert.equal(stored.audit.length, before.audit.length + 1); assert.deepEqual(stored.audit.at(-1)!.before_summary, { valuePresent: true }); assert.deepEqual(stored.details, [{ bank_id: b.id, iban: GB, beneficiary_name: "Synthetic Second Holder" }]);
   before = stored; let refused = await http.post(id, "/profile/bank/confirm", staged.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), before);
   const older = await review(http, id, a.id, KW, "Synthetic Third Holder"), newer = await review(http, id, b.id, GB, "Synthetic Fourth Holder"); before = await state(id); refused = await http.post(id, "/profile/bank/confirm", older.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), before);
-  assert.equal((await http.post(id, "/profile/bank/confirm", newer.form)).status, 303);
+  assert.equal((await http.post(id, "/profile/bank/confirm", newer.form)).status, 303); assert.deepEqual((await state(id)).details, [{ bank_id: b.id, iban: GB, beneficiary_name: "Synthetic Fourth Holder" }]);
   const open = await review(http, id, a.id, KW, "Synthetic Session Holder"); before = await state(id); refused = await http.post(other, "/profile/bank/confirm", open.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), before); assert.equal((await http.post(id, "/profile/bank/confirm", open.form)).status, 303);
+  assert.deepEqual((await state(id)).details, [{ bank_id: a.id, iban: KW, beneficiary_name: "Synthetic Session Holder" }]);
 });
 
 test("BANK_ACCEPT_STALE API change and retired bank stop stale page confirms", async (t) => {
@@ -137,7 +139,7 @@ test("BANK_ACCEPT_STALE API change and retired bank stop stale page confirms", a
   assert.deepEqual((await state(id)).details, [{ bank_id: c.id, iban: KW, beneficiary_name: "Synthetic API Holder" }]);
   const replay = await http.json(id, "/candidate/bank-details/confirm", { ...details, token: body.token }); assert.equal(replay.status, 409); assert.deepEqual(await replay.json(), { error: "token_already_used" });
   let saved = await state(id); let refused = await http.post(id, "/profile/bank/confirm", pageReview.form); assertConflict(refused, await refused.text()); assert.deepEqual(await state(id), saved);
-  const retired = await review(http, id, b.id, GB, "Synthetic Retired Holder"); await pool.query("UPDATE catalogue_items SET status='deleted',deleted_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1", [b.id]); saved = await state(id); refused = await http.post(id, "/profile/bank/confirm", retired.form); assertUnavailable(refused, await refused.text()); assert.deepEqual(await state(id), saved);
+  const retired = await review(http, id, c.id, GB, "Synthetic Retired Holder"); await pool.query("UPDATE catalogue_items SET status='deleted',deleted_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1", [c.id]); saved = await state(id); refused = await http.post(id, "/profile/bank/confirm", retired.form); assertUnavailable(refused, await refused.text()); assert.deepEqual(await state(id), saved);
   const receipt = await http.json(id, `/candidate/bank-details/receipts/${receiptBody.receipt.receiptRef}`); assert.equal(receipt.status, 200); assert.equal(((await receipt.json()) as {receipt:{receiptRef:string}}).receipt.receiptRef, receiptBody.receipt.receiptRef);
 });
 
@@ -149,11 +151,11 @@ test("BANK_ACCEPT_INVALID invalid forms name errors without echoing values or st
   cases.push([new URLSearchParams({ bankId:b.id,iban:`KW00${KW.slice(4)}`,beneficiaryName:"Synthetic Hidden Name" }), ["Enter a valid IBAN. A Kuwaiti IBAN starts with KW and has 30 characters."]]);
   cases.push([new URLSearchParams({ bankId:b.id,iban:KW,beneficiaryName:"A" }), ["Enter the account holder&#39;s name as the bank has it, between 2 and 70 characters."]]);
   cases.push([new URLSearchParams({ bankId:randomUUID(),iban:KW,beneficiaryName:"Synthetic Hidden Name" }), ["Choose your bank from the list."]]);
-  for (const [form, texts] of cases) { const response = await http.post(id, "/profile/bank/review", form), page = await response.text(); assert.equal(response.status, 400); for (const text of texts) assert.ok(page.includes(text)); assert.ok(page.includes(`value=\"${b.id}\" selected`) || form.get("bankId") !== b.id); assert.ok(!page.includes(form.get("iban") || "impossible")); assert.ok(!page.includes(form.get("beneficiaryName") || "impossible")); assert.deepEqual(await state(id), before); }
+  for (const [form, texts] of cases) { const response = await http.post(id, "/profile/bank/review", form), page = await response.text(); assert.equal(response.status, 400); for (const text of texts) assert.ok(page.includes(text)); assert.ok(page.includes(`value=\"${b.id}\" selected`) || form.get("bankId") !== b.id); assert.ok(!page.includes(form.get("iban") || "impossible")); const typedName = form.get("beneficiaryName"); if (typedName === "A") { assert.ok(!page.includes('value="A"')); assert.ok(!page.includes(">A<")); } else assert.ok(!page.includes(typedName || "impossible")); assert.deepEqual(await state(id), before); assert.equal((await state(id)).details.length, 0); }
   const valid = new URLSearchParams(base); valid.set("bankId", b.id); valid.set("iban", KW); valid.set("beneficiaryName", "Synthetic Valid Holder");
   const malformed = [new URLSearchParams([...valid, ["extra","x"]]), new URLSearchParams([...valid, ["iban",KW]])];
   for (const form of malformed) { const response = await http.post(id, "/profile/bank/review", form); assertUnavailable(response, await response.text()); assert.deepEqual(await state(id), before); }
-  let response = await http.post(id, "/profile/bank/review", valid, { "content-type":"text/plain" }); assertUnavailable(response, await response.text());
+  let response = await http.post(id, "/profile/bank/review", valid, { "content-type":"text/plain" }); assertUnavailable(response, await response.text()); assert.deepEqual(await state(id), before); assert.equal((await state(id)).details.length, 0);
   response = await http.json(id, "/candidate/bank-details/preview", { bankId:b.id,iban:KW,beneficiaryName:"Synthetic Valid Holder",extra:"x" }); assert.equal(response.status, 400); assert.deepEqual(await response.json(), { error:"invalid_request" }); assert.deepEqual(await state(id), before);
 });
 
