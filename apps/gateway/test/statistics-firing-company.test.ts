@@ -10,7 +10,8 @@ import type { BrowserLoginApplication } from "../src/web-ui.js";
 
 const ORIGIN = "https://studenthub.example";
 const companies = [{ orgId: "alpha:1", name: "Alpha <&> Co" }, { orgId: "beta.two", name: "Beta" }];
-const counts = [{ orgId: "alpha:1", month: "2026-11", total: 3 }, { orgId: "alpha:1", month: "2026-10", total: 1 }];
+const counts = [{ orgId: "alpha:1", month: "2026-11", total: 3 }, { orgId: "alpha:1", month: "2026-10", total: 1 },
+  { orgId: "alpha:1", month: "2026-09", total: 3 }];
 
 async function rig(t: TestContext, options: { configured?: boolean; map?: "missing"; staffThrows?: boolean } = {}) {
   const reads: string[] = [], staffChecks: string[] = [];
@@ -39,7 +40,7 @@ test("FIRINGDET_SHOW a company detail renders all its values and the exact JSON 
   assert.match(html, /records as of 2026-11-20/); assert.match(html, /<th scope="row">2026-11<\/th><td>3 <small>\(more than twice the average\)<\/small>/);
   assert.match(html, /<th scope="row">2026-10<\/th><td>1 <small>\(more than the average\)<\/small>/);
   assert.equal((html.match(/<tbody><tr>|<\/tr><tr>/g) ?? []).length, 12);
-  assert.match(html, /<dt>12-month total<\/dt><dd>4<\/dd><dt>Average a month<\/dt><dd>0\.33<\/dd>/);
+  assert.match(html, /<dt>12-month total<\/dt><dd>7<\/dd><dt>Average a month<\/dt><dd>0\.58<\/dd>/);
   assert.match(html, /href="\/workspace\/statistics\/firings">Back to placements ended per company<\/a>/);
   const json = await x.call("/workspace/statistics/firings/alpha%3A1");
   assert.equal(json.headers.get("content-type"), "application/json");
