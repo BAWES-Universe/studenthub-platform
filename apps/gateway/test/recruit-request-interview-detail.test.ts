@@ -48,7 +48,15 @@ test("REQINTDET_SHOW detail renders escaped request interview fields and its exa
 
 test("REQINTDET_READONLY detail has no controls and hides internal notes exactly with seesInternal", async () => {
   const company = setup();
-  const body = (await call(company.service, `/recruit/requests/${REQUEST}/interviews/${INTERVIEW}`, { html: true })).page!.body;
+  const guardedService = {
+    ...company.service,
+    async forRequest(session: string | undefined, requestId: string) {
+      const result = await company.service.forRequest(session, requestId);
+      if (result.status !== 200) return result;
+      return { ...result, body: { ...result.body, interviews: result.body.interviews.map((interview) => ({ ...interview, internalNote: "Must stay private" })) } };
+    },
+  };
+  const body = (await call(guardedService, `/recruit/requests/${REQUEST}/interviews/${INTERVIEW}`, { html: true })).page!.body;
   assert.equal(/<form|<button|<input|<select|<textarea/i.test(body), false, "REQINTDET_READONLY the detail has no form or control");
   assert.equal(body.includes("Internal"), false, "REQINTDET_READONLY internal note is hidden without seesInternal");
   assert.equal("internalNote" in (await call(company.service, `/recruit/requests/${REQUEST}/interviews/${INTERVIEW}`)).json.interview, false);
