@@ -67,6 +67,8 @@ function delivery(ctx: GatewayRouteContext): StoreDocuments | undefined {
   const work = ctx.login?.work, audit: StoreDocumentAuditPort | undefined = ctx.login?.storeDocumentViews;
   return ctx.documents && work && audit ? new StoreDocuments({ documents: ctx.documents, sight: storeSight(work), audit }) : undefined;
 }
+/** True when the cookie maps to a live session, like the sibling work pages; a stale cookie gets the sign-in 401. */
+const signedIn = async (ctx: GatewayRouteContext, session: string) => Boolean(await ctx.login?.work?.personFor(session));
 const refused = (error: unknown) => error instanceof LifecycleError && error.status === 403;
 
 export async function handleStoreDocumentsPage(ctx: GatewayRouteContext): Promise<boolean> {
@@ -79,6 +81,7 @@ export async function handleStoreDocumentsPage(ctx: GatewayRouteContext): Promis
     if (!session) { ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
     const service = delivery(ctx);
     if (!service) return unavailable(ctx);
+    if (!await signedIn(ctx, session)) { ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
     try {
       const out = await service.deliver(session, ctx.request.url!);
       ctx.response.writeHead(200, out.headers);
@@ -106,6 +109,7 @@ export async function handleStoreDocumentsPage(ctx: GatewayRouteContext): Promis
   if (!session) { ctx.request.resume(); ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
   const service = delivery(ctx);
   if (!service) { ctx.request.resume(); return unavailable(ctx); }
+  if (!await signedIn(ctx, session)) { ctx.request.resume(); ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
 
   if (open) {
     if (!await emptyBody(ctx)) { ctx.response.setHeader("connection", "close"); return notFound(ctx); }

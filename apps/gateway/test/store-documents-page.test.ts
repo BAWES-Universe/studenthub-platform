@@ -10,7 +10,7 @@ import { createGatewayServer, createLoginApplication } from "../src/index.js";
 // M-05: a store manager opens the photo or CV of a person placed at their store. Synthetic people and stores only.
 const ORIGIN = "https://studenthub.example.invalid";
 const KEY = Buffer.alloc(32, 9);
-const sessions = { manager: "a".repeat(43), coManager: "f".repeat(43), otherManager: "b".repeat(43), owner: "c".repeat(43), staff: "d".repeat(43), candidate: "g".repeat(43) };
+const sessions = { manager: "a".repeat(43), coManager: "f".repeat(43), otherManager: "b".repeat(43), owner: "c".repeat(43), staff: "d".repeat(43), candidate: "g".repeat(43), stale: "h".repeat(43) };
 type Who = keyof typeof sessions;
 const S = { a: "123e4567-e89b-42d3-a456-426614174001", second: "123e4567-e89b-42d3-a456-426614174002" };
 const GRANTS: Record<string, WorkGrant[]> = {
@@ -26,7 +26,7 @@ const photo = Buffer.from("photo-bytes"), resume = Buffer.from("%PDF-cv".padEnd(
 
 async function fixture(t: TestContext, option: { audit?: boolean; auditFails?: boolean } = {}) {
   const rig = createSyntheticLoginRig(createLoginApplication);
-  for (const [personId, id] of Object.entries(sessions)) await rig.sessions.put({ id, personId });
+  for (const [personId, id] of Object.entries(sessions)) if (personId !== "stale") await rig.sessions.put({ id, personId });
   const managed: Record<string, { orgId: string; storeId: string }[]> = { manager: [{ orgId: "org-a", storeId: S.a }], coManager: [{ orgId: "org-a", storeId: S.a }], otherManager: [{ orgId: "org-a", storeId: S.second }] };
   const assignments = [placed("amal", S.a, "2021-01-01", null), placed("zaid", S.a, "2999-01-01", null), placed("badr", S.a, "2020-01-01", "2020-06-30"), placed("amal", S.second, "2019-01-01", "2019-06-30")];
   const calls: string[] = [];
@@ -48,7 +48,7 @@ async function fixture(t: TestContext, option: { audit?: boolean; auditFails?: b
     scope: { orgId: "candidate-documents", personId }, acl: "private", data: bytes.toString("base64") });
   const state = { format: 1 as const, retired: [] as never[], documents: [doc("amal", "personal-photo", "image/png", photo), doc("amal", "resume", "application/pdf", resume),
     doc("amal", "civil-id-front", "image/jpeg", civil), doc("zaid", "resume", "application/pdf", resume), doc("badr", "personal-photo", "image/png", photo)] };
-  const bySession = new Map(Object.entries(sessions).map(([who, id]) => [id, who]));
+  const bySession = new Map(Object.entries(sessions).filter(([who]) => who !== "stale").map(([who, id]) => [id, who]));
   const documents = new CandidateDocuments({ store: { transaction: async (fn) => fn(state as never) }, authz, orgId: "candidate-documents", origin: ORIGIN, signingKey: KEY,
     authenticate: async (c) => typeof c === "string" && bySession.has(c) ? { kind: "principal", principalId: bySession.get(c)! } : null });
   const views: Record<string, unknown>[] = [];
@@ -135,6 +135,9 @@ test("STOREDOC_ACCESS only the manager of the store, for a person placed there n
   await same(await f.get(`${page("amal")}?x=1`, "manager"), "STOREDOC_ACCESS a query");
   assert.equal((await f.get(page("amal"))).status, 401, "STOREDOC_ACCESS no session is 401");
   assert.equal((await f.get("/workspace/stores/documents/delivery?t=x.y")).status, 401, "STOREDOC_ACCESS delivery without a session is 401");
+  assert.equal((await f.get(page("amal"), "stale")).status, 401, "STOREDOC_ACCESS a stale session is 401 on the list");
+  assert.equal((await f.open(`${page("amal")}/resume/open`, "stale")).status, 401, "STOREDOC_ACCESS a stale session is 401 on open");
+  assert.equal((await f.get("/workspace/stores/documents/delivery?t=x.y", "stale")).status, 401, "STOREDOC_ACCESS a stale session is 401 on delivery");
   assert.deepEqual(f.views, [], "STOREDOC_ACCESS refusals record nothing");
 });
 
