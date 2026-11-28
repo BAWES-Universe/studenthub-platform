@@ -775,6 +775,13 @@
     "O-09": {
       "lane": "recruit",
       "subject": "`/requests/:id/matches` \u2014 suggestions/invitations",
+      "served": [
+        {
+          "route": "/recruit/requests/:requestId/matches",
+          "test": "apps/gateway/test/recruit-request-matches.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",

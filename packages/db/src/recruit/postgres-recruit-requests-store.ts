@@ -69,7 +69,14 @@ export interface RecruitRequestsStoreOptions {
   /** The request's pipeline authority (its assigned recruiter while still eligible, or a lead), as the pipeline decides it. */
   readonly pipelineAuthority: (principalId: string, assignedRecruiterId: string | null, rows: readonly Grant[]) => boolean;
   readonly transitionAllowed: (from: Status, to: Status) => boolean;
+  /** The company side of a request: readers through the company's own grants, operator grants not counted. Without it the matches page refuses everyone. */
+  readonly companyDecision?: Decision;
 }
+
+/** One suggestion or invitation on a request, as the company sees it (matches page). */
+export type RecruitRequestMatchRecord = { readonly kind: "suggested" | "invited"; readonly person_principal_id: string; readonly person_name: string | null; readonly status: string; readonly at: string | Date };
+/** How many matches one request's matches page lists, newest first. */
+export const RECRUIT_REQUEST_MATCHES_LIMIT = 200;
 
 const COLUMNS = `r.id, r.org_id, o.name AS org_name, r.store_id, s.name AS store_name, r.position_title, r.description, r.compensation_text,
  r.position_type, r.headcount, to_char(r.period_start,'YYYY-MM-DD') AS period_start, to_char(r.period_end,'YYYY-MM-DD') AS period_end,
@@ -253,6 +260,31 @@ export class PostgresRecruitRequestsStore {
     ]);
     if (!person.rows[0]) return null;
     return { person: person.rows[0], records: records.rows, link, staff: Boolean(staff) };
+  }
+
+  /**
+   * A request's suggestions and invitations as its company sees them, newest first: pipeline cards still at
+   * "suggested", and every invitation except a withdrawn one. Null unless the caller reads the request through
+   * the company's own grants. Paused people are left out, as everywhere a company looks. Read only.
+   */
+  async matches(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: Status }; rows: RecruitRequestMatchRecord[]; more: boolean } | null> {
+    const company = this.options.companyDecision;
+    if (!company) return null;
+    const request = (await this.#pool.query<{ id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: Status }>(
+      `SELECT r.id, r.position_title, r.org_id, o.name AS org_name, s.name AS store_name, r.status FROM ${FROM} WHERE r.id = $1::uuid`, [requestId])).rows[0];
+    if (!request) return null;
+    const [allowed] = await this.#allowed(this.#pool, principalId, request.org_id, [company]);
+    if (!allowed) return null;
+    const rows = (await this.#pool.query<RecruitRequestMatchRecord & { id: string }>(
+      `SELECT m.kind, m.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, m.status, m.at, m.id
+       FROM (SELECT 'suggested'::text AS kind, c.id, c.person_principal_id, c.stage AS status, c.created_at AS at FROM recruit_pipeline_cards c WHERE c.request_id = $1::uuid AND c.stage = 'suggested' AND c.person_principal_id IS NOT NULL
+             UNION ALL
+             SELECT 'invited'::text, i.id, i.person_principal_id, i.status, i.created_at FROM recruit_invitations i WHERE i.request_id = $1::uuid AND i.status <> 'withdrawn') m
+       JOIN principals p ON p.id = m.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = m.person_principal_id
+       ORDER BY m.at DESC, m.id`, [requestId])).rows;
+    const hidden = await this.options.paused([...new Set(rows.map((r) => r.person_principal_id))]);
+    const visible = rows.filter((r) => !hidden.has(r.person_principal_id));
+    return { request, rows: visible.slice(0, RECRUIT_REQUEST_MATCHES_LIMIT).map(({ id: _id, ...row }) => row), more: visible.length > RECRUIT_REQUEST_MATCHES_LIMIT };
   }
 
   /** Records one employer document link issued or opened (R5); append-only. */

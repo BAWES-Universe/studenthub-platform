@@ -7,7 +7,7 @@ import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { organizationStoreReadDecision, organizationStoreWriteDecision } from "@studenthub/organizations";
 import { PostgresAuthzStore, PostgresOrganizationStoresStore, PostgresRecruitInvitationsStore, PostgresRecruitPipelineStore, PostgresRecruitRequestsStore, runMigrations } from "@studenthub/db";
 import {
-  jobCandidateDecision, acceptCardEffect, invitationOutbox, invitationTransitionAllowed, pipelineAssignDecision, pipelineAuthority, pipelineLeadDecision, pipelineRecruiterEligible, pipelineTransitionAllowed,
+  interviewCompanyDecision, jobCandidateDecision, acceptCardEffect, invitationOutbox, invitationTransitionAllowed, pipelineAssignDecision, pipelineAuthority, pipelineLeadDecision, pipelineRecruiterEligible, pipelineTransitionAllowed,
   recruitNotesDecision, recruitStaffDecision, requestAcceptsCards, requestCreateDecision, requestReadDecision, requestStatusAfterPipeline, requestTransitionAllowed, requestTransitionDecision,
 } from "../../recruit/src/index.js";
 
@@ -26,6 +26,7 @@ before(async () => {
   requests = new PostgresRecruitRequestsStore({
     pool, createDecision: (r, o, a) => requestCreateDecision(r, o, a, OPS), readDecision: (r, o, a) => requestReadDecision(r, o, a, OPS),
     transitionDecision: (r, o, a) => requestTransitionDecision(r, o, a, OPS), staffDecision: (r) => recruitStaffDecision(r, OPS), transitionAllowed: requestTransitionAllowed, managedStores: (id) => new PostgresAccessStoreManagersStore({ pool }).managedStores(id), paused: (ids: readonly string[]) => new PostgresAccessPausesStore({ pool }).paused(ids), pipelineAuthority: (p, a, r) => pipelineAuthority(p, a, pipelineLeadDecision(r, OPS), pipelineRecruiterEligible(r, OPS)),
+    companyDecision: (r, o, a) => interviewCompanyDecision(r, o, a, OPS),
   });
   pipeline = new PostgresRecruitPipelineStore({
     pool, assignDecision: (r) => pipelineAssignDecision(r, OPS), leadDecision: (r) => pipelineLeadDecision(r, OPS), recruiterEligible: (r) => pipelineRecruiterEligible(r, OPS), candidateDecision: jobCandidateDecision,
@@ -137,4 +138,30 @@ test("REC5_PAUSED a paused person is hidden from the company and store managers,
   assert.equal(await requests.person(s.other, s.requestId, noor), null);
   assert.equal((await change("resume")).kind, "resumed");
   assert.equal((await requests.person(s.owner, s.requestId, noor))!.person.name, "Noor Sabah");
+});
+
+test("REC5_MATCHES a request's matches page: its own company only, suggestions and live invitations newest first, paused people and withdrawn invitations left out", async () => {
+  const s = await setup(), noor = await person([], "Noor"), sara = await person([], "Sara"), huda = await person([], "Huda"), moved = await person([], "Moved");
+  const empty = (await requests.matches(s.owner, s.requestId))!;
+  assert.deepEqual(empty.request, { id: s.requestId, position_title: "Cashier", org_id: s.orgId, org_name: "Sultan Co", store_name: "Avenues", status: "open" });
+  assert.deepEqual(empty.rows, []); assert.equal(empty.more, false);
+  await pipeline.addCard(s.recruiter, s.requestId, noor);
+  const movedCard = ((await pipeline.addCard(s.recruiter, s.requestId, moved)) as { cardId: string }).cardId;
+  await pipeline.move(s.recruiter, movedCard, "contacted");
+  const saraInvite = (await invitations.invite(s.recruiter, s.requestId, sara)) as { invitationId: string };
+  const hudaInvite = (await invitations.invite(s.recruiter, s.requestId, huda)) as { invitationId: string };
+  await invitations.withdraw(s.recruiter, hudaInvite.invitationId);
+  await pool.query("UPDATE recruit_pipeline_cards SET created_at = now() - interval '2 hours' WHERE request_id = $1 AND person_principal_id = $2", [s.requestId, noor]);
+  const seen = (await requests.matches(s.owner, s.requestId))!;
+  assert.deepEqual(seen.rows.map((r) => [r.kind, r.person_principal_id, r.person_name, r.status]), [["invited", sara, "Sara", "sent"], ["suggested", noor, "Noor", "suggested"]], "REC5_MATCHES rows");
+  assert.ok(saraInvite.invitationId);
+  // Anyone outside the company: another company's owner, operator staff, the assigned recruiter, the person themself.
+  const other = await setup();
+  for (const who of [other.owner, s.staff, s.recruiter, noor]) assert.equal(await requests.matches(who, s.requestId), null, "REC5_MATCHES outsiders refused");
+  assert.equal(await requests.matches(s.owner, randomUUID()), null);
+  const pauses = new PostgresAccessPausesStore({ pool });
+  assert.equal((await pauses.apply({ callerId: s.staff, request: { targetPrincipalId: noor, action: "pause", reason: "test pause" }, decide: () => ({ kind: "apply" }) })).kind, "paused");
+  assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.map((r) => r.person_principal_id), [sara], "REC5_MATCHES paused hidden");
+  const unwired = new PostgresRecruitRequestsStore({ ...requests.options, companyDecision: undefined });
+  assert.equal(await unwired.matches(s.owner, s.requestId), null, "without the company rule nobody is let in");
 });

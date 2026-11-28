@@ -6,6 +6,7 @@ import {
   type CloseReason, type RequestCursor, type RequestEventRow, type RequestFields, type RequestRow, type RequestStatus,
   type RequestEventView, type RequestSummaryView, type RequestView,
 } from "../../../../packages/recruit/src/index.js";
+import { writeNotFound } from "../shell/error-pages.js";
 
 // Recruit R1: HTTP surface and pages for requests.
 //   GET  /recruit/requests?org=<orgId>[&status=][&cursor=]   company list (JSON, or HTML for a browser)
@@ -14,6 +15,7 @@ import {
 //   POST /recruit/requests/create                             JSON {orgId, request} or the form
 //   GET  /recruit/requests/<id>                               one request with its activity (JSON or HTML)
 //   POST /recruit/requests/<id>/transition                    JSON {to, closeReason?} or the form
+//   GET  /recruit/requests/<id>/matches                       the request's suggestions and invitations (matrix O-09), its company only
 // A refused caller, an unknown id and another company's request all answer the same 404.
 
 export interface RecruitRequestsStore {
@@ -23,7 +25,12 @@ export interface RecruitRequestsStore {
   get(principalId: string, requestId: string): Promise<{ request: RequestRow; events: readonly RequestEventRow[]; canTransition: boolean; people?: readonly { person_principal_id: string | null; person_name: string | null; stage: string }[] } | null>;
   listCompany(principalId: string, orgId: string, query: { status?: RequestStatus; cursor?: RequestCursor; limit: number }): Promise<readonly RequestRow[] | null>;
   listStaff(principalId: string, query: { status?: RequestStatus; cursor?: RequestCursor; limit: number }): Promise<readonly RequestRow[] | null>;
+  /** A request's suggestions and invitations for its own company, newest first; null when refused. */
+  matches?(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: RequestStatus }; rows: readonly RequestMatchRow[]; more: boolean } | null>;
 }
+export interface RequestMatchRow { readonly kind: "suggested" | "invited"; readonly person_principal_id: string; readonly person_name: string | null; readonly status: string; readonly at: string | Date }
+export interface RequestMatchView { readonly kind: "suggested" | "invited"; readonly personId: string; readonly personName: string | null; readonly status: string; readonly at: string }
+export interface RequestMatches { readonly requestId: string; readonly positionTitle: string; readonly orgId: string; readonly company: string; readonly store: string; readonly status: RequestStatus; readonly matches: readonly RequestMatchView[]; readonly more: boolean }
 
 export type RecruitPage = { readonly requests: readonly RequestSummaryView[]; readonly nextCursor: string | null; readonly status: RequestStatus | null };
 export type RecruitResult<T> = { status: 200; body: T } | { status: 400 | 401 | 404 | 409 | 503; body: { error: string; status?: RequestStatus } };
@@ -35,6 +42,8 @@ export interface RecruitRequests {
   get(session: string | undefined, requestId: string): Promise<RecruitResult<{ request: RequestView; activity: readonly RequestEventView[]; people: readonly { personId: string | null; name: string | null; stage: string }[] }>>;
   listCompany(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<RecruitPage & { orgId: string }>>;
   listStaff(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<RecruitPage>>;
+  /** Members of the company that owns the request only; anyone else is not found. */
+  matches(session: string | undefined, requestId: string): Promise<RecruitResult<RequestMatches>>;
 }
 
 const ORG = /^[A-Za-z0-9._:-]{1,256}$/;
@@ -105,6 +114,18 @@ export function createRecruitRequests(p: { sessions: Pick<SessionStore, "get">; 
       const r = await p.store.get(id, requestId.toLowerCase());
       return r ? { status: 200, body: { request: requestView(r.request, r.canTransition), activity: r.events.map(requestEventView), people: (r.people ?? []).map((x) => ({ personId: x.person_principal_id, name: x.person_name, stage: x.stage })) } } : NOT_FOUND;
     },
+    async matches(s, requestId) {
+      const id = await principal(s);
+      if (!id) return UNAUTHORIZED;
+      if (!p.store.matches) return { status: 503, body: { error: "recruit_unavailable" } };
+      if (!isRecruitId(requestId)) return NOT_FOUND;
+      const r = await p.store.matches(id, requestId.toLowerCase());
+      if (!r) return NOT_FOUND;
+      return { status: 200, body: {
+        requestId: r.request.id, positionTitle: r.request.position_title, orgId: r.request.org_id, company: r.request.org_name, store: r.request.store_name, status: r.request.status, more: r.more,
+        matches: r.rows.map((m) => ({ kind: m.kind, personId: m.person_principal_id, personName: m.person_name, status: m.status, at: (m.at instanceof Date ? m.at : new Date(m.at)).toISOString() })),
+      } };
+    },
     async listCompany(s, params) {
       const id = await principal(s);
       if (!id) return UNAUTHORIZED;
@@ -167,7 +188,19 @@ export function renderRequestPage(body: { request: RequestView; activity: readon
     ? ["fulfilled", "cancelled"].map((reason) => `<form method="post" action="/recruit/requests/${html(r.requestId)}/transition"><input type="hidden" name="to" value="closed"><input type="hidden" name="closeReason" value="${reason}"><button class="button" type="submit">Close as ${reason}</button></form>`).join("")
     : `<form method="post" action="/recruit/requests/${html(r.requestId)}/transition"><input type="hidden" name="to" value="${to}"><button class="button" type="submit">Move to ${STATUS_LABEL[to]}</button></form>`).join("");
   const activity = body.activity.map((e) => `<li><time datetime="${html(e.at)}">${html(when(e.at))}</time>: ${e.from ? `${html(STATUS_LABEL[e.from])} → ` : "Created as "}${html(statusText(e.to, e.closeReason))}${e.actor ? ` by ${html(e.actor)}` : ""}</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><dl>${facts}</dl>${actions ? `<section aria-label="Change status">${actions}</section>` : ""}<section><h2>People</h2>${body.people?.length ? `<ul>${body.people.map((x) => `<li>${x.personId ? `<a class="text-link" href="/recruit/requests/${html(r.requestId)}/people/${html(encodeURIComponent(x.personId))}">${html(x.name ?? "Unnamed person")}</a>` : `${html(x.name ?? "Unnamed person")} (full-timer)`} · ${html(STAGE_LABEL[x.stage] ?? x.stage)}</li>`).join("")}</ul>` : "<p>No one has been suggested yet.</p>"}<p><a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a></p></section><section><h2>Activity</h2><ol>${activity}</ol></section><p><a class="text-link" href="/recruit/requests?${html(new URLSearchParams({ org: r.orgId }).toString())}">All requests of this company</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><dl>${facts}</dl>${actions ? `<section aria-label="Change status">${actions}</section>` : ""}<section><h2>People</h2>${body.people?.length ? `<ul>${body.people.map((x) => `<li>${x.personId ? `<a class="text-link" href="/recruit/requests/${html(r.requestId)}/people/${html(encodeURIComponent(x.personId))}">${html(x.name ?? "Unnamed person")}</a>` : `${html(x.name ?? "Unnamed person")} (full-timer)`} · ${html(STAGE_LABEL[x.stage] ?? x.stage)}</li>`).join("")}</ul>` : "<p>No one has been suggested yet.</p>"}<p><a class="text-link" href="/recruit/requests/${html(r.requestId)}/matches">Matches</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a></p></section><section><h2>Activity</h2><ol>${activity}</ol></section><p><a class="text-link" href="/recruit/requests?${html(new URLSearchParams({ org: r.orgId }).toString())}">All requests of this company</a></p></main>`;
+}
+
+const MATCH_LABEL: Readonly<Record<string, string>> = { suggested: "Suggested", sent: "Invited, not seen yet", seen: "Invited, seen", accepted: "Invited, accepted", declined: "Invited, declined" };
+
+export function renderRequestMatches(b: RequestMatches): string {
+  const rows = b.matches.map((m) => `<tr><th scope="row"><a class="text-link" href="/recruit/requests/${html(b.requestId)}/people/${html(encodeURIComponent(m.personId))}">${html(m.personName ?? "Unnamed person")}</a></th>`
+    + `<td>${html(MATCH_LABEL[m.kind === "suggested" ? "suggested" : m.status] ?? m.status)}</td><td><time datetime="${html(m.at)}">${html(when(m.at))}</time></td></tr>`).join("");
+  return `<main id="main" class="profile-main"><h1>Matches<span class="accent">.</span></h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(b.store)} · ${html(STATUS_LABEL[b.status])}</p>`
+    + `<p>People suggested for this request, and people invited to it, newest first.</p>`
+    + (b.more ? `<p role="status">Only the ${b.matches.length} newest matches are shown.</p>` : "")
+    + (rows ? `<table><thead><tr><th scope="col">Person</th><th scope="col">Match</th><th scope="col">Since</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No one has been suggested or invited yet.</p>")
+    + `<p><a class="text-link" href="/recruit/requests/${html(b.requestId)}">Back to the request</a></p></main>`;
 }
 
 export function renderRequestForm(orgId: string, stores: readonly { storeId: string; name: string }[], error?: string): string {
@@ -194,6 +227,7 @@ ${field("description", "Description", '<textarea id="description" name="descript
 // ---- Handler ------------------------------------------------------------
 
 const LIST = "/recruit/requests", STAFF = "/recruit/staff/requests", NEW = "/recruit/requests/new", CREATE = "/recruit/requests/create";
+const MATCHES = /^\/recruit\/requests\/([^/]+)\/matches$/;
 const ONE = /^\/recruit\/requests\/([^/]+)$/, TRANSITION = /^\/recruit\/requests\/([^/]+)\/transition$/, LIMIT = 16384;
 const FORM_FIELDS = ["orgId", "storeId", "positionTitle", "description", "compensationText", "positionType", "headcount", "periodStart", "periodEnd", "payModel", "gender", "location", "priority", "draft"];
 
@@ -237,6 +271,8 @@ export async function handleRecruitRequests(
   write: RecruitPageWriter, wantsHtml: boolean,
 ): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://x"), path = url.pathname;
+  const matches = MATCHES.exec(path);
+  if (matches) return handleMatches(req, res, s, write, wantsHtml, matches[1]!);
   const one = path === NEW || path === CREATE ? null : ONE.exec(path), transition = TRANSITION.exec(path);
   if (path !== LIST && path !== STAFF && path !== NEW && path !== CREATE && !one && !transition) return false;
   const send = (r: { status: number; body: unknown }) => {
@@ -303,6 +339,34 @@ export async function handleRecruitRequests(
     isForm ? pageError(r.status) : send(r);
   } catch {
     if (!res.headersSent) wantsHtml ? pageError(503) : send({ status: 503, body: { error: "recruit_unavailable" } });
+    else res.destroy();
+  }
+  return true;
+}
+
+async function handleMatches(req: IncomingMessage, res: ServerResponse, s: RecruitRequests | undefined, write: RecruitPageWriter, wantsHtml: boolean, segment: string): Promise<boolean> {
+  const send = (r: { status: number; body: unknown }) => {
+    res.writeHead(r.status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", vary: "Accept" });
+    res.end(JSON.stringify(r.body));
+  };
+  const unavailable = () => wantsHtml
+    ? write(503, "Matches", '<main id="main" class="error-page"><h1>Matches are unavailable. Please try again in a moment.</h1><p><a class="text-link" href="/workspace">Back to your workspace</a></p></main>')
+    : send({ status: 503, body: { error: "recruit_unavailable" } });
+  if (req.method !== "GET" && req.method !== "HEAD") { req.resume(); writeNotFound(req, res); return true; }
+  try {
+    let id: string;
+    try { id = decodeURIComponent(segment); } catch { writeNotFound(req, res); return true; }
+    if (!s) { unavailable(); return true; }
+    const r = await s.matches(cookie(req.headers.cookie), id);
+    // Anyone outside the request's company, another company included, gets the shared unknown-path answer, byte for byte.
+    if (r.status === 404) writeNotFound(req, res);
+    else if (r.status === 401) wantsHtml ? write(401, "Matches", "") : send(r);
+    else if (r.status === 503) unavailable();
+    else if (!wantsHtml) send(r);
+    else if (r.status === 200) write(200, "Matches", renderRequestMatches(r.body));
+    else unavailable();
+  } catch {
+    if (!res.headersSent) unavailable();
     else res.destroy();
   }
   return true;
