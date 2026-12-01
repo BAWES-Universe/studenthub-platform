@@ -230,3 +230,21 @@ test("an id that cannot be a reference is counted, never prefixed into one; an i
   assert.deepEqual([out.tables.work_staff_sessions.unaccounted, out.tables.work_staff_sessions.clean, out.complete], [3, false, false]);
   assert.ok(!JSON.stringify(out.tables).includes("bad id"), "no raw id in the counts");
 });
+
+test("hours rows use the canonical staff id: a malformed id is counted, a shared id is held for both, and the run is not complete", async () => {
+  const { match } = matcher([{ id: "p1", email: "staff1@example.invalid" }, { id: "p3", email: "staff3@example.invalid" }]);
+  // "x", 0, null and "1.5" are no staff id at all.
+  const src = sources({
+    staff: [staffRow(1), staffRow(3), staffRow(3, { staff_email: "staff3@example.invalid" }), { ...staffRow(9), staff_id: "x" }, { ...staffRow(9), staff_id: 0 },
+      { ...staffRow(9), staff_id: null }, { ...staffRow(9), staff_id: "1.5" }],
+    staff_work_session: [], daily_standup_answer: [],
+  });
+  const plan = planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, match, OPERATOR));
+  assert.equal(plan.unaccounted.work_staff_hours_per_day, 4);
+  assert.deepEqual(plan.legacyRefs.work_staff_hours_per_day, ["staff:1", "staff:3", "staff:3"]);
+  assert.deepEqual(plan.hours, [{ legacyRef: "staff:1", staffPrincipalId: "p1", hours: 8 }]);
+  assert.deepEqual(plan.issues.work_staff_hours_per_day, [{ legacyRef: "staff:3", code: "duplicate_ref" }, { legacyRef: "staff:3", code: "duplicate_ref" }]);
+  assert.ok(!plan.legacyRefs.work_staff_hours_per_day.some((r) => /staff:(x|0|null|1\.5)$/.test(r)), "no generic fallback reference");
+  const out = await runStaffWork(store(), plan);
+  assert.deepEqual([out.tables.work_staff_hours_per_day.unaccounted, out.tables.work_staff_hours_per_day.clean, out.complete], [4, false, false]);
+});

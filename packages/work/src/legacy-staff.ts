@@ -97,7 +97,8 @@ export interface ImportedStaffHours {
 }
 
 const kuwaitDay = (d: Date): IsoDate => new Date(d.getTime() + 3 * 3600_000).toISOString().slice(0, 10);
-const staffId = (v: unknown): string | undefined => {
+/** The canonical legacy staff id: a positive integer, as a string (a number or its digits); anything else is no id. */
+export const legacyStaffId = (v: unknown): string | undefined => {
   const s = typeof v === "number" ? String(v) : typeof v === "string" ? v.trim() : "";
   return /^[1-9][0-9]{0,18}$/.test(s) ? s : undefined;
 };
@@ -116,7 +117,7 @@ const hasNul = (s: string): boolean => s.includes("\u0000");
 export function mapLegacyStaffSession(row: LegacyStaffSessionRow): { readonly session?: ImportedStaffSession; readonly issues: readonly StaffImportIssue[] } {
   const id = String(row.work_session_uuid);
   const issue = (code: StaffImportIssueCode, detail?: string): StaffImportIssue => ({ table: "staff_work_session", legacyId: id, code, ...(detail ? { detail } : {}) });
-  const staff = staffId(row.staff_id);
+  const staff = legacyStaffId(row.staff_id);
   if (!staff) return { issues: [issue("no_staff")] };
   const startedAt = legacyInstant(row.created_at);
   if (!startedAt) return { issues: [issue("bad_time", "created_at")] };
@@ -156,7 +157,7 @@ export function mapLegacyStandupQuestion(row: LegacyStandupQuestionRow): { reado
 export function mapLegacyStandupAnswer(row: LegacyStandupAnswerRow): { readonly answer?: ImportedStandupAnswer; readonly issues: readonly StaffImportIssue[] } {
   const id = String(row.answer_uuid);
   const issue = (code: StaffImportIssueCode, detail?: string): StaffImportIssue => ({ table: "daily_standup_answer", legacyId: id, code, ...(detail ? { detail } : {}) });
-  const staff = staffId(row.staff_id);
+  const staff = legacyStaffId(row.staff_id);
   if (!staff) return { issues: [issue("no_staff")] };
   const questionRef = typeof row.question_uuid === "string" ? row.question_uuid.trim() : "";
   if (questionRef === "") return { issues: [issue("no_question")] };
@@ -181,7 +182,7 @@ export function mapLegacyStandupAnswer(row: LegacyStandupAnswerRow): { readonly 
  * the detail).
  */
 export function mapLegacyStaffHours(row: LegacyStaffHoursRow): { readonly hours?: ImportedStaffHours; readonly issues: readonly StaffImportIssue[] } {
-  const staff = staffId(row.staff_id);
+  const staff = legacyStaffId(row.staff_id);
   const legacyId = staff ?? String(row.staff_id);
   const issue = (code: StaffImportIssueCode, detail?: string): StaffImportIssue => ({ table: "staff", legacyId, code, ...(detail ? { detail } : {}) });
   if (!staff) return { issues: [issue("no_staff")] };
