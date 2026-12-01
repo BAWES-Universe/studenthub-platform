@@ -570,19 +570,31 @@ export const RUN_OUTCOME_TEXT = Object.freeze({
 // installed revision runs the card again; a crashed run's lock is cleared by hand.
 export const MERGE_HOLD_RECOVERY = "A merge-attempt HOLD is terminal for its attempt: a new installed revision re-arms the card, and a stale /run/lock/shu-card-run.lock is cleared by hand.";
 
-// GPT #393: one bounded line of what a timed-out landing wait was waiting on.
-function landingWaitLine(wait) {
-  if (!wait || typeof wait !== "object") return null;
+// GPT #393: what a timed-out landing wait was waiting on, bounded. One line
+// for the wait, then one line for each of the first few pending check runs
+// and statuses, each field cut to its own budget so the workflow run id and
+// the count left out always survive.
+export const REPORT_WAIT_ITEMS = 3;
+const cut = (value, max) => {
+  const text = plainReason(value ?? "?");
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+function landingWaitLines(wait) {
+  if (!wait || typeof wait !== "object") return [];
   const minutes = (s) => (Number.isFinite(s) ? `${Math.round(s / 60)} min` : "?");
-  const pending = wait.pending;
-  const checks = (pending?.checks ?? []).map((c) => `${c.app ?? "?"}/${c.name ?? "?"} ${c.status ?? "?"}${c.run_id ? ` run ${c.run_id}` : ""}`);
-  const statuses = (pending?.statuses ?? []).map((s) => `${s.context ?? "?"} ${s.state ?? "?"}`);
-  const more = (shown, total) => (Number.isInteger(total) && total > shown ? ` (+${total - shown} more)` : "");
-  const parts = [`head ${wait.head ?? "?"}`, `round ${wait.round ?? "?"}`, `${minutes(wait.elapsed_s)} of ${minutes(wait.allowed_s)}`,
-    `this head ${minutes(wait.round_elapsed_s)} of ${minutes(wait.round_allowance_s)}`];
-  if (checks.length) parts.push(`pending checks: ${checks.join(", ")}${more(checks.length, pending.checks_total)}`);
-  if (statuses.length) parts.push(`pending statuses: ${statuses.join(", ")}${more(statuses.length, pending.statuses_total)}`);
-  return `Landing wait: ${plainReason(parts.join("; "))}`;
+  const lines = [`Landing wait: head ${cut(wait.head, 40)}; round ${cut(wait.round, 4)}; ${minutes(wait.elapsed_s)} of ${minutes(wait.allowed_s)}; `
+    + `this head ${minutes(wait.round_elapsed_s)} of ${minutes(wait.round_allowance_s)}`];
+  const pending = wait.pending ?? {};
+  const listed = (items, total, label, plural, render) => {
+    const shown = (Array.isArray(items) ? items : []).slice(0, REPORT_WAIT_ITEMS);
+    for (const item of shown) lines.push(`Landing wait ${label}: ${render(item)}`);
+    const all = Number.isInteger(total) ? total : shown.length;
+    if (all > shown.length) lines.push(`Landing wait ${plural} not listed: ${all - shown.length}`);
+  };
+  listed(pending.checks, pending.checks_total, "pending check", "pending checks", (c) =>
+    `${cut(c.app, 40)}/${cut(c.name, 120)} ${cut(c.status, 20)}${Number.isInteger(c.run_id) ? ` run ${c.run_id}` : ""}`);
+  listed(pending.statuses, pending.statuses_total, "pending status", "pending statuses", (st) => `${cut(st.context, 120)} ${cut(st.state, 20)}`);
+  return lines;
 }
 
 function landingLines(land) {
@@ -597,8 +609,7 @@ function landingLines(land) {
   // merged, and only a MERGED outcome is a confirmed merge.
   if (where.length) lines.push(land.outcome === "MERGED" ? `Landed: ${where.join("; ")}.` : `Merge not confirmed: ${where.join("; ")}; this landing did not confirm a merge.`);
   if (land.reason) lines.push(`Landing reason: ${plainReason(land.reason)}`);
-  const wait = landingWaitLine(land.wait);
-  if (wait) lines.push(wait);
+  lines.push(...landingWaitLines(land.wait));
   for (const thread of land.threads?.settled ?? []) {
     lines.push(`Settled review thread: ${plainReason(`${thread.bot} ${thread.severity} ${thread.url}`)}`);
   }

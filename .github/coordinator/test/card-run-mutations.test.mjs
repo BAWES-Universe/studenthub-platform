@@ -2125,8 +2125,8 @@ const CASES = [
   {
     name: "M358 report a timed-out wait by what was left of it, with no evidence",
     file: "service/card-land.mjs",
-    from: "    if (checks.outcome === \"CI_TIMEOUT\" && \"last\" in checks) return timedOut(checks.last, checks.pending);\n",
-    to: "    // SHU86-M358\n",
+    from: "    if (checks.outcome === \"CI_TIMEOUT\" && \"last\" in checks) {",
+    to: "    if (false) { // SHU86-M358",
     pattern: "Landing wait: without a ceiling the wait is the one wait it always was",
   },
   {
@@ -2151,11 +2151,46 @@ const CASES = [
     pattern: "Landing wait: a landing carried forward past the watch's staleMs",
   },
   {
-    name: "M362 let the review lane's extension pass the landing's ceiling",
+    name: "M363 let a late landing's one wait enlarge the caller's ceiling",
     file: "service/card-land.mjs",
-    from: "Number.isFinite(limits.ceilingAt) ? Math.min(limits.ceilingAt, extended) : extended",
-    to: "extended /* SHU86-M362 */",
-    pattern: "Landing wait: a review lane that resolves threads at the ceiling",
+    from: "    const waitCeiling = Number.isFinite(limits.waitCeilingAt) ? limits.waitCeilingAt : landStart + limits.waitMs;\n    let waitUntil = Math.min(landStart + limits.waitMs, waitCeiling);",
+    to: "    let waitUntil = landStart + limits.waitMs;\n    const waitCeiling = Math.max(waitUntil, Number.isFinite(limits.waitCeilingAt) ? limits.waitCeilingAt : waitUntil); // SHU86-M363",
+    pattern: "Landing wait: a landing that starts late gets only what is left before the caller's ceiling",
+  },
+  {
+    name: "M364 pause a whole poll past the ceiling",
+    file: "service/card-land.mjs",
+    from: "    io.sleep(Math.min(limits.pollMs, Math.max(0, ceiling - io.now().getTime())));",
+    to: "    io.sleep(limits.pollMs); // SHU86-M364",
+    pattern: "Landing wait: a landing that starts late gets only what is left before the caller's ceiling",
+  },
+  {
+    name: "M365 start a read at or past the ceiling",
+    file: "service/card-land.mjs",
+    from: "    if (io.now().getTime() >= ceiling) return timeout();\n    let state;",
+    to: "    let state; // SHU86-M365",
+    pattern: "Landing wait: a landing that starts late gets only what is left before the caller's ceiling",
+  },
+  {
+    name: "M366 take a green read that came back past the ceiling",
+    file: "service/card-land.mjs",
+    from: "    if (state.green && io.now().getTime() >= ceiling) return timeout(\"a green read came back only after the landing's ceiling\");\n",
+    to: "    // SHU86-M366\n",
+    pattern: "Landing wait: a green read that comes back only after the ceiling",
+  },
+  {
+    name: "M367 report a review-extended wait by its stale allowance",
+    file: "service/card-land.mjs",
+    from: "      if (Number.isFinite(checks.deadline) && checks.deadline > waitUntil) {",
+    to: "      if (false) { // SHU86-M367",
+    pattern: "Landing wait: a timeout after the review lane's extension",
+  },
+  {
+    name: "M368 list every pending item in the report with no count left out",
+    file: "service/card-prepare.mjs",
+    from: "const shown = (Array.isArray(items) ? items : []).slice(0, REPORT_WAIT_ITEMS);",
+    to: "const shown = (Array.isArray(items) ? items : []).slice(0); // SHU86-M368",
+    pattern: "Landing wait: the report gives each field its own budget",
   },
 ];
 

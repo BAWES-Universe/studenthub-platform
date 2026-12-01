@@ -7089,7 +7089,10 @@ test("Landing wait: without a ceiling the wait is the one wait it always was, an
     "the push copy is named by its run; the green pull request copy is not pending");
   assert.deepEqual(wait.pending.statuses.map((s) => [s.context, s.state]), [["sentry", "pending"]], "statuses are named apart");
   const report = renderRunReport({ activation_id: "shu-301-1", card: "SHU-301", kind: "card", outcome: "PASS", trigger: "timer", revision: REV, land: result });
-  assert.match(report, new RegExp(`^Landing wait: head ${updatedHead(1)}; round 2; \\d+ min of 20 min; this head \\d+ min of \\d+ min; pending checks: github-actions/application-checks in_progress run ${PUSH_RUN}; pending statuses: sentry pending$`, "m"));
+  assert.match(report, new RegExp(`^Landing wait: head ${updatedHead(1)}; round 2; \\d+ min of 20 min; this head \\d+ min of \\d+ min$`, "m"));
+  assert.match(report, new RegExp(`^Landing wait pending check: github-actions/application-checks in_progress run ${PUSH_RUN}$`, "m"));
+  assert.match(report, /^Landing wait pending status: sentry pending$/m);
+  assert.doesNotMatch(report, /not listed/);
 });
 
 test("Landing wait: the carried wait never passes its ceiling, and a timeout at the ceiling says so", async () => {
@@ -7163,13 +7166,84 @@ test("Landing wait: a review lane that resolves threads at the ceiling gets no e
   const capped = await land(0);
   assert.equal(capped.result.outcome, "CI_TIMEOUT", JSON.stringify(capped.result));
   assert.equal(capped.host.land.merges, 0, "nothing is merged after the ceiling");
-  assert.deepEqual(requestsFrom(capped.host, capped.ceiling + LAND_LIMITS.pollMs), [], "no read starts a poll past the ceiling");
+  assert.deepEqual(requestsFrom(capped.host, capped.ceiling), [], "no read starts at or past the ceiling");
   assert.match(capped.result.reason, /green must hold again/, capped.result.reason);
   assert.ok(threadWrites(capped.host).includes("github thread resolve"), "the lane resolved the thread before the ceiling");
   // With room before the ceiling, the extension for green to hold again is kept.
   const room = await land(waitMs);
   assert.equal(room.result.outcome, "MERGED", JSON.stringify(room.result));
   assert.ok(threadWrites(room.host).includes("github thread resolve"));
+});
+
+test("Landing wait: a landing that starts late gets only what is left before the caller's ceiling, and no read or pause runs past it", async () => {
+  // The one wait would run 20 polls, but the run's ceiling is 5.5 polls
+  // away. Checks go green on the sixth read, at 5 polls; the second green
+  // read would come at 6 polls, past the ceiling.
+  const host = landingHost({ checks: [...Array(5).fill("pending"), "green"] });
+  const started = host.clock;
+  const ceiling = started + 5.5 * LAND_LIMITS.pollMs;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: ceiling } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.equal(host.land.merges, 0, "nothing is merged after the ceiling");
+  noLandingWrites(host);
+  assert.deepEqual(requestsFrom(host, ceiling), [], "no read starts at or past the ceiling");
+  assert.ok(host.clock <= ceiling, `the landing ran ${(host.clock - ceiling) / 1000}s past the ceiling`);
+  assert.equal(result.wait.allowed_s, (ceiling - started) / 1000, "the wait given is what was left before the ceiling");
+  assert.equal(result.wait.ceiling_s, (ceiling - started) / 1000);
+  assert.equal(result.reason, "not green within 6 minutes: checks are still running");
+  // A ceiling already past reads nothing at all.
+  const past = landingHost({ checks: ["green"] });
+  const gone = await oneWorkerLand(past, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: past.clock - 1 } });
+  assert.equal(gone.outcome, "CI_TIMEOUT", JSON.stringify(gone));
+  assert.equal(past.land.checkReads, 0, "no check is read once the ceiling has passed");
+  assert.equal(past.land.merges, 0);
+});
+
+test("Landing wait: a green read that comes back only after the ceiling is not taken as green", async () => {
+  // Green from the first read; the second read is answered past the ceiling.
+  const ceilingIn = 3 * LAND_LIMITS.pollMs;
+  let ceiling = null;
+  const host = landingHost({ checks: ["green"], onChecks: (h, reads) => { if (reads === 2) h.clock = ceiling + 1000; } });
+  ceiling = host.clock + ceilingIn;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: ceiling } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /a green read came back only after the landing's ceiling/);
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Landing wait: a timeout after the review lane's extension reports the wait it really gave", async () => {
+  // The lane resolves the thread 10 s before the one wait's end, the checks
+  // then stay pending, and the wait ends at its extension, far inside the ceiling.
+  const waitMs = 30 * 60 * 1000;
+  const checks = ["green"];
+  const host = m10Host({ botThreads: [SENTRY_THREAD], checks });
+  const started = host.clock;
+  const adjudicate = async ({ prompt }) => { host.clock = started + waitMs - 10 * 1000; checks.splice(0, checks.length, "pending"); return allNotApplicable(prompt); };
+  const result = await oneWorkerLand(host, { adjudicate,
+    plan: { ...W4_PLAN, record: { ...W4_PLAN.record, writer_lane: "codex-builder", reviewer_lane: "claude-verifier" } },
+    limits: { ...LAND_LIMITS, waitMs, waitCeilingAt: started + 3 * waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  const extended = waitMs - 10 * 1000 + (LAND_LIMITS.greenReads + 1) * LAND_LIMITS.pollMs;
+  assert.equal(result.wait.allowed_s, extended / 1000, JSON.stringify(result.wait));
+  assert.equal(result.wait.round_allowance_s, extended / 1000);
+  assert.ok(result.wait.elapsed_s <= result.wait.allowed_s + LAND_LIMITS.pollMs / 1000, JSON.stringify(result.wait));
+  assert.match(result.reason, new RegExp(`^not green within ${Math.round(extended / 60000)} minutes: checks are still running$`));
+});
+
+test("Landing wait: the report gives each field its own budget, so the run id and the count left out always survive", () => {
+  const long = (n) => "x".repeat(n);
+  const checks = Array.from({ length: 8 }, (_, i) => ({ app: long(60), name: long(120), status: "in_progress", run_id: 900000000 + i, url: null }));
+  const statuses = Array.from({ length: 5 }, (_, i) => ({ context: `${long(120)}${i}`, state: "pending", url: null }));
+  const wait = { head: PASSED, round: 3, elapsed_s: 9000, allowed_s: 9000, round_elapsed_s: 4500, round_allowance_s: 4500,
+    pending: { checks, checks_total: 12, statuses, statuses_total: 5 } };
+  const report = renderRunReport({ activation_id: "shu-301-1", card: "SHU-301", kind: "card", outcome: "PASS", trigger: "timer", revision: REV,
+    land: { outcome: "CI_TIMEOUT", pr: 77, reason: "not green within 150 minutes: checks are still running", wait } });
+  for (let i = 0; i < 3; i += 1) assert.match(report, new RegExp(`^Landing wait pending check: x+…/x+…? in_progress run ${900000000 + i}$`, "m"));
+  assert.match(report, /^Landing wait pending checks not listed: 9$/m);
+  assert.match(report, /^Landing wait pending statuses not listed: 2$/m);
+  assert.equal((report.match(/^Landing wait pending status: /gm) ?? []).length, 3);
+  assert.ok(report.split("\n").filter((line) => line.startsWith("Landing wait")).every((line) => line.length <= 320), "every line is bounded");
 });
 
 test("Landing wait: the run gives the landing a ceiling where its own bound already ends one full wait", async () => {

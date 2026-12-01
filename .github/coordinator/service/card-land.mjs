@@ -705,7 +705,16 @@ async function waitForGreen(io, gh, target, limits, settle, review, carry = fals
   let last = "no read yet";
   // What the last read that was not green found still running, if anything.
   let pending = null;
+  // The landing's absolute ceiling, when it has one: no read starts at or
+  // past it, no pause runs past it, and no read that comes back past it is
+  // taken as green. Without one the wait is as before.
+  const ceiling = Number.isFinite(limits.ceilingAt) ? limits.ceilingAt : Infinity;
+  // The timeout says which deadline it ended at, so the landing reports the
+  // wait it really gave (a review extension included).
+  const timeout = (why = last) => ({ outcome: "CI_TIMEOUT", reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${why}`,
+    last: why, pending, deadline: Math.min(deadline, ceiling) });
   for (;;) {
+    if (io.now().getTime() >= ceiling) return timeout();
     let state;
     try { state = await checkState(gh, target); } catch (error) {
       if (error.landOutcome) throw error;
@@ -715,6 +724,7 @@ async function waitForGreen(io, gh, target, limits, settle, review, carry = fals
     if (state.moved) stop("LAND_HEAD_MISMATCH", `the pull request head moved to ${state.sha} after the review passed ${target.head}`);
     if (state.red) return { outcome: "PR_OPENED_CI_RED", reason: `red: ${state.red.join(", ")}` };
     if (state.behind && carry) return { outcome: "BEHIND", reason: state.note };
+    if (state.green && io.now().getTime() >= ceiling) return timeout("a green read came back only after the landing's ceiling");
     streak = state.green ? streak + 1 : 0;
     if (streak >= limits.greenReads) return { outcome: "GREEN", ...(state.advisory ? { advisory: state.advisory } : {}) };
     if (!state.green) { last = state.note; pending = state.pending ?? null; }
@@ -734,8 +744,8 @@ async function waitForGreen(io, gh, target, limits, settle, review, carry = fals
         deadline = Math.max(deadline, Number.isFinite(limits.ceilingAt) ? Math.min(limits.ceilingAt, extended) : extended);
       }
     }
-    if (io.now().getTime() >= deadline) return { outcome: "CI_TIMEOUT", reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${last}`, last, pending };
-    io.sleep(limits.pollMs);
+    if (io.now().getTime() >= deadline) return timeout();
+    io.sleep(Math.min(limits.pollMs, Math.max(0, ceiling - io.now().getTime())));
   }
 }
 
@@ -1198,11 +1208,13 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     // and baseRounds keep the landing bounded; without a ceiling the wait
     // is the one wait it always was.
     const target = { repo, number: pr.number, head, branch, settled, policy, external, reviewed };
+    // A ceiling the caller gives is the hard bound: a landing that starts
+    // late gets only what is left before it, never more.
     const landStart = io.now().getTime();
-    let waitUntil = landStart + limits.waitMs;
-    const waitCeiling = Math.max(waitUntil, Number.isFinite(limits.waitCeilingAt) ? limits.waitCeilingAt : waitUntil);
+    const waitCeiling = Number.isFinite(limits.waitCeilingAt) ? limits.waitCeilingAt : landStart + limits.waitMs;
+    let waitUntil = Math.min(landStart + limits.waitMs, waitCeiling);
     let roundStart = landStart;
-    let roundAllowance = limits.waitMs;
+    let roundAllowance = waitUntil - landStart;
     // The lock's bound counts from the first time it is wanted, not from
     // before the wait for green.
     let lockUntil = null;
@@ -1281,7 +1293,15 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
       round += 1;
       carry = true;
     }
-    if (checks.outcome === "CI_TIMEOUT" && "last" in checks) return timedOut(checks.last, checks.pending);
+    if (checks.outcome === "CI_TIMEOUT" && "last" in checks) {
+      // A review extension may have run the wait past waitUntil (never past
+      // the ceiling): report the wait it really gave.
+      if (Number.isFinite(checks.deadline) && checks.deadline > waitUntil) {
+        waitUntil = checks.deadline;
+        roundAllowance = waitUntil - roundStart;
+      }
+      return timedOut(checks.last, checks.pending);
+    }
     if (checks.outcome !== "GREEN") return result(checks.outcome, { ...landed(), reason: checks.reason });
     audit.blocking = [];
 
