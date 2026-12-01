@@ -85,7 +85,9 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
     assert.deepEqual([again.tables.work_sessions.inserted, again.tables.work_sessions.conflicts], [0, 0]);
 
     // Legacy later changed hour 1 and added new feedback on it: the session is held, and neither its old
-    // decision nor the new feedback is attached to the stored (older) session.
+    // decision nor the new feedback is attached to the stored (older) session. Its link is cleared first: a decision
+    // still names it, so only a relink bound to the batch's accepted decisions (d2 here) leaves it unlinked.
+    await pool.query("UPDATE work_sessions SET decision_id = NULL WHERE legacy_ref = $1", [`cwh:${tag}-1`]);
     const before = (await pool.query("SELECT s.ended_at, s.decision_id, (SELECT count(*)::int FROM work_decisions d WHERE s.id = ANY(d.session_ids)) AS decisions FROM work_sessions s WHERE legacy_ref = $1", [`cwh:${tag}-1`])).rows[0];
     const changed = { ...sources,
       candidate_working_hour: sources.candidate_working_hour.map((h) => (h as { candidate_working_hour_uuid: string }).candidate_working_hour_uuid === `${tag}-1` ? { ...h, end_time: "2026-11-01 11:00:00", total_time: 7200 } : h),

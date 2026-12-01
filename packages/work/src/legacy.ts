@@ -81,6 +81,12 @@ function coordinate(lat: unknown, long: unknown): { latitude: number; longitude:
 }
 const kuwaitDay = (d: Date): IsoDate => new Date(d.getTime() + 3 * 3600_000).toISOString().slice(0, 10);
 
+/** The Kuwait day a working-hour row started on, whatever else about the row is wrong; undefined only for an unreadable start. */
+export function legacyStartDay(row: Pick<LegacyWorkingHourRow, "start_time">): IsoDate | undefined {
+  const startedAt = legacyInstant(row.start_time);
+  return startedAt ? kuwaitDay(startedAt) : undefined;
+}
+
 /**
  * Maps one `candidate_working_hour` row. Open sessions are not imported (the
  * final sync runs with clocks stopped; an open row is reported). The work date

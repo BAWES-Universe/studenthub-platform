@@ -25,7 +25,7 @@
 
 import type { LegacyReader } from "./twin/journey.js";
 import {
-  derivePlacements, mapLegacyFeedback, mapLegacyWorkingHour, type ImportIssueCode, type IsoDate,
+  derivePlacements, legacyStartDay, mapLegacyFeedback, mapLegacyWorkingHour, type ImportIssueCode, type IsoDate,
 } from "../../../packages/work/src/index.js";
 import type {
   CandidateImportReconciliation, CandidateImportTable, PostgresWorkImportStore, WorkImportDecision, WorkImportPlacement,
@@ -253,16 +253,15 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
     if (placed) people.add(cid);
   }
 
-  // Every legacy hour row by candidate, store and day: under the session's own day and the row's date column,
-  // so a row the mapper refuses (or whose id is unusable) still makes its day partial.
+  // Every legacy hour row by candidate, store and day: under its start's Kuwait day (read whether or not the mapper
+  // accepts the row) and its raw date column, so a row the mapper refuses (or whose id is unusable) still makes its day partial.
   const dayKey = (cid: string, sid: string, day: string) => `${cid}|${sid}|${day}`;
   const dayRows = new Map<string, Set<string | null>>();
   for (const [k, row] of sources.candidate_working_hour.entries()) {
     const cid = legacyId(row.candidate_id), sid = legacyId(row.store_id);
     if (!cid || !sid) continue;
-    const m = mapLegacyWorkingHour({ ...row, appeal_uuid: null } as never);
     const ref = hourIds.ids[k] && !hourIds.shared.has(hourIds.ids[k]!) ? hourIds.ids[k]! : null;
-    for (const day of new Set([m.session?.workDate, typeof row.date === "string" ? row.date.slice(0, 10) : undefined])) {
+    for (const day of new Set([legacyStartDay(row as never), typeof row.date === "string" ? row.date.slice(0, 10) : undefined])) {
       if (day) dayRows.set(dayKey(cid, sid, day), (dayRows.get(dayKey(cid, sid, day)) ?? new Set()).add(ref));
     }
   }

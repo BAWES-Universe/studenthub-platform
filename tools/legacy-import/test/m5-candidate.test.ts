@@ -223,3 +223,22 @@ test("an id that cannot be a reference is counted, never prefixed; an id two row
   assert.deepEqual(plan.unplacedUnlinked, ["candidate:2"], "a deleted candidate is not at a store now");
   assert.ok(!JSON.stringify(plan.issues).includes("bad id"));
 });
+
+test("a day decision waits for every hour row that started that day, even one the mapper refuses whose date column says another day", () => {
+  const links = new Map([["1", "p1"], ["2", "p2"]]);
+  // h-bad started on 3 November but ends before it starts, and its date column says 4 November.
+  const rows = sources({
+    candidate_working_hour: [hour("h-ok", 1, 10, "2026-11-03"),
+      hour("h-bad", 1, 10, "2026-11-03", { date: "2026-11-04", end_time: "2026-11-03 08:00:00" })],
+    candidate_work_log_feedback: [feedback("d-3", 1, 10, "2026-11-03", null)],
+  });
+  const plan = planCandidateWork(rows, links, STORES);
+  assert.deepEqual(plan.dayGroups.get("cwlf:d-3"), ["cwh:h-bad", "cwh:h-ok"], "the refused sibling is in its start day's group");
+  assert.deepEqual(plan.sessions.map((s) => s.legacyRef), ["cwh:h-ok"]);
+  // A start that cannot be read still counts under its raw date column.
+  const unreadable = planCandidateWork(sources({
+    candidate_working_hour: [hour("h-ok", 1, 10, "2026-11-03"), hour("h-x", 1, 10, "2026-11-03", { start_time: "never" })],
+    candidate_work_log_feedback: [feedback("d-3", 1, 10, "2026-11-03", null)],
+  }), links, STORES);
+  assert.deepEqual(unreadable.dayGroups.get("cwlf:d-3"), ["cwh:h-ok", "cwh:h-x"]);
+});

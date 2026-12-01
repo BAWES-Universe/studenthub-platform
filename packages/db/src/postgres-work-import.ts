@@ -179,10 +179,18 @@ export class PostgresWorkImportStore {
    * latest decision naming it with its own legacy status.
    */
   async importDecisions(rows: readonly WorkImportDecision[]): Promise<WorkImportResult> {
+    // The sessions named by the decisions this batch accepted (written, or stored with the same content): the relink
+    // below touches only these, so a session outside the batch's accepted decisions (one a run held) never changes.
+    const named = new Set<string>();
     const result = await this.#batch("work_decisions", rows, async (client, row, tally) => {
       const digest = workImportDigest(row);
-      const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM work_decisions WHERE legacy_ref = $1", [row.legacyRef]);
-      if (held[0]) { this.#same(tally, row.legacyRef, held[0].legacy_digest, digest); return; }
+      const { rows: held } = await client.query<{ legacy_digest: string; session_ids: string[] }>(
+        "SELECT legacy_digest, session_ids::text[] AS session_ids FROM work_decisions WHERE legacy_ref = $1", [row.legacyRef]);
+      if (held[0]) {
+        this.#same(tally, row.legacyRef, held[0].legacy_digest, digest);
+        if (held[0].legacy_digest === digest) for (const id of held[0].session_ids) named.add(id);
+        return;
+      }
       // The decision's company must own its store, or a day decision could name another company's sessions.
       const { rows: owned } = await client.query("SELECT 1 FROM organization_stores WHERE id = $1::uuid AND org_id = $2", [row.storeId, row.orgId]);
       if (owned.length === 0) { tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" }); return; }
@@ -203,18 +211,20 @@ export class PostgresWorkImportStore {
         VALUES($1,$2,$3,$4,$5::date,$6,$7,$8::uuid[],$9,$10,$11,$12,$13,coalesce($14::timestamptz, clock_timestamp()),$15,$16,$17)`,
       [randomUUID(), row.orgId, row.storeId, row.personId, row.workDate, row.scope, row.outcome, sessions.map((s) => s.id), row.reason, row.note, row.rating,
         row.notePublic, row.decidedBy, row.decidedAt, row.legacyRef, digest, row.legacyDecidedBy]));
+      for (const x of sessions) named.add(x.id);
       tally.inserted++;
     }, async (client) => {
+      if (named.size === 0) return;
       await client.query(`WITH pick AS (
           SELECT DISTINCT ON (s.id) s.id AS session_id, d.id AS decision_id FROM work_sessions s
           JOIN work_decisions d ON s.id = ANY(d.session_ids) AND d.outcome = s.status AND d.legacy_ref IS NOT NULL
             -- Only a decision on the session's own day: one stored for another company, store or person is never linked.
             AND d.org_id = s.org_id AND d.store_id = s.store_id AND d.person_principal_id = s.person_principal_id AND d.work_date = s.work_date
           -- Only sessions in force: a replaced original keeps its history and is never relinked.
-          WHERE s.source = 'import' AND s.status <> 'pending' AND s.deleted_at IS NULL AND work_session_in_force(s.id)
+          WHERE s.source = 'import' AND s.id = ANY($1::uuid[]) AND s.status <> 'pending' AND s.deleted_at IS NULL AND work_session_in_force(s.id)
           ORDER BY s.id, d.decided_at DESC, d.id DESC)
         UPDATE work_sessions s SET decision_id = p.decision_id FROM pick p WHERE s.id = p.session_id AND s.decision_id IS DISTINCT FROM p.decision_id
-          AND (s.decision_id IS NULL OR EXISTS (SELECT 1 FROM work_decisions cur WHERE cur.id = s.decision_id AND cur.legacy_ref IS NOT NULL))`);
+          AND (s.decision_id IS NULL OR EXISTS (SELECT 1 FROM work_decisions cur WHERE cur.id = s.decision_id AND cur.legacy_ref IS NOT NULL))`, [[...named]]);
     });
     return result;
   }
