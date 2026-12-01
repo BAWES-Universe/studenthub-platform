@@ -167,7 +167,9 @@ export async function resolveStaff(candidates: readonly StaffCandidate[], match:
  * neither is written) and `open_twice` (two open sessions for one person and Kuwait day: which one
  * a store keeps would depend on read order, so the whole group is held for disposition).
  */
-export type StaffWorkIssueCode = StaffImportIssueCode | "duplicate_ref" | "open_twice";
+export type StaffWorkIssueCode = StaffImportIssueCode | "duplicate_ref" | "open_twice"
+  /** An answer whose question this run planned but did not accept (refused or held): never attached to the older stored question. */
+  | "question_not_accepted";
 /** Codes that are imported anyway; every other code means the row is not written this run. */
 const NONBLOCKING: ReadonlySet<StaffWorkIssueCode> = new Set(["minutes_mismatch"]);
 /** A legacy id usable as a reference: anything else (null, blank, malformed) is counted, never prefixed. */
@@ -352,33 +354,45 @@ const group = <K extends string>(items: readonly { readonly code: K; readonly le
 
 /** Writes the plan in dependency order, then reconciles every table. */
 export async function runStaffWork(store: ImportStore, plan: StaffWorkPlan): Promise<StaffWorkOutcome> {
+  const work_standup_questions = await batched(plan.questions, (r) => store.importStandupQuestions(r));
+  // Every close before any open, across batches: a session legacy opened after closing an imported one is
+  // never refused as open_twice because the close sat in a later batch.
+  const work_staff_sessions = await batched([...plan.sessions.filter((x) => x.endedAt !== null), ...plan.sessions.filter((x) => x.endedAt === null)],
+    (r) => store.importStaffSessions(r));
+  // An answer goes only with a question this run accepted (written or unchanged). The store matches any stored
+  // question with the ref, so an answer to a question this run held would attach to the older stored row.
+  const notAccepted = new Set([...work_standup_questions.conflicts, ...work_standup_questions.refused].map((x) => x.legacyRef));
+  const answers = plan.answers.filter((a) => !notAccepted.has(a.questionLegacyRef));
+  const sentAnswers = new Set(answers.map((a) => a.legacyRef));
+  const issues: Record<StaffImportTable, readonly { legacyRef: string; code: StaffWorkIssueCode }[]> = {
+    ...plan.issues,
+    work_standup_answers: [...plan.issues.work_standup_answers, ...plan.answers.filter((a) => !sentAnswers.has(a.legacyRef))
+      .map((a) => ({ legacyRef: a.legacyRef, code: "question_not_accepted" as const }))]
+      .sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0),
+  };
   const results: Record<StaffImportTable, WorkImportResult> = {
-    work_standup_questions: await batched(plan.questions, (r) => store.importStandupQuestions(r)),
-    // Every close before any open, across batches: a session legacy opened after closing an imported one is
-    // never refused as open_twice because the close sat in a later batch.
-    work_staff_sessions: await batched([...plan.sessions.filter((x) => x.endedAt !== null), ...plan.sessions.filter((x) => x.endedAt === null)],
-      (r) => store.importStaffSessions(r)),
-    work_standup_answers: await batched(plan.answers, (r) => store.importStandupAnswers(r)),
+    work_standup_questions, work_staff_sessions,
+    work_standup_answers: await batched(answers, (r) => store.importStandupAnswers(r)),
     work_staff_hours_per_day: await batched(plan.hours, (r) => store.importStaffHours(r)),
   };
   const tables = {} as Record<StaffImportTable, StaffTableCounts>;
   const refs = {} as Record<StaffImportTable, StaffWorkOutcome["refs"][StaffImportTable]>;
   for (const table of TABLES) {
     const r = results[table];
-    const reported = [...plan.issues[table].map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
+    const reported = [...issues[table].map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
     // A row not written this run that already has a target (it imported before and has since lost
     // its staff member, its question or its shape) is held: the old row stays, and it never verifies.
-    const blocking = [...plan.issues[table].filter((i) => !NONBLOCKING.has(i.code)).map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
+    const blocking = [...issues[table].filter((i) => !NONBLOCKING.has(i.code)).map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
     const held = [...new Set([...r.conflicts.map((c) => c.legacyRef), ...blocking])];
     const rec: StaffImportReconciliation = await store.reconcileStaffImport(table, plan.legacyRefs[table], reported, held);
     tables[table] = {
       legacy: rec.legacy, inserted: r.inserted, unchanged: r.unchanged, updated: r.updated, conflicts: r.conflicts.length,
-      refused: tally(r.refused), issues: tally(plan.issues[table]),
+      refused: tally(r.refused), issues: tally(issues[table]),
       imported: rec.imported, covered: rec.covered, verified: rec.verified,
       missing: rec.missing.length, skipped: rec.skipped.length, extra: rec.extra.length, held: rec.held.length,
       unaccounted: plan.unaccounted[table], clean: rec.clean && plan.unaccounted[table] === 0,
     };
-    refs[table] = { issues: group(plan.issues[table]), refused: group(r.refused), conflicts: r.conflicts.map((c) => c.legacyRef).sort(),
+    refs[table] = { issues: group(issues[table]), refused: group(r.refused), conflicts: r.conflicts.map((c) => c.legacyRef).sort(),
       missing: rec.missing, skipped: rec.skipped, extra: rec.extra, held: rec.held };
   }
   return { tables, refs, clean: TABLES.every((t) => tables[t].clean),
