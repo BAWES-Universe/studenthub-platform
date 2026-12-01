@@ -80,5 +80,22 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
     const again = await runCandidateWork(store, plan);
     assert.deepEqual([again.tables.work_assignments.unchanged, again.tables.work_sessions.unchanged, again.tables.work_decisions.unchanged], [1, 2, 1]);
     assert.deepEqual([again.tables.work_sessions.inserted, again.tables.work_sessions.conflicts], [0, 0]);
+
+    // Legacy later changed hour 1 and added new feedback on it: the session is held, and neither its old
+    // decision nor the new feedback is attached to the stored (older) session.
+    const before = (await pool.query("SELECT s.ended_at, s.decision_id, (SELECT count(*)::int FROM work_decisions d WHERE s.id = ANY(d.session_ids)) AS decisions FROM work_sessions s WHERE legacy_ref = $1", [`cwh:${tag}-1`])).rows[0];
+    const changed = { ...sources,
+      candidate_working_hour: sources.candidate_working_hour.map((h) => (h as { candidate_working_hour_uuid: string }).candidate_working_hour_uuid === `${tag}-1` ? { ...h, end_time: "2026-11-01 11:00:00", total_time: 7200 } : h),
+      candidate_work_log_feedback: [...sources.candidate_work_log_feedback, { ...sources.candidate_work_log_feedback[0], cwlf_uuid: `${tag}-g`, status: 2, created_at: "2026-11-01 13:00:00" }],
+    } as unknown as M5CandidateSources;
+    const held = await runCandidateWork(store, planCandidateWork(changed, links, stores));
+    assert.equal(held.tables.work_sessions.conflicts, 1);
+    assert.deepEqual(held.refs.work_decisions.issues, { session_not_accepted: [`cwlf:${tag}-f`, `cwlf:${tag}-g`] });
+    assert.deepEqual([held.tables.work_decisions.inserted, held.tables.work_decisions.unchanged], [0, 0]);
+    assert.deepEqual(held.refs.work_decisions.held, [`cwlf:${tag}-f`], "the earlier decision stays held, never verified");
+    assert.equal(held.complete, false);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM work_decisions WHERE legacy_ref = $1", [`cwlf:${tag}-g`])).rows[0].n, 0);
+    assert.deepEqual((await pool.query("SELECT s.ended_at, s.decision_id, (SELECT count(*)::int FROM work_decisions d WHERE s.id = ANY(d.session_ids)) AS decisions FROM work_sessions s WHERE legacy_ref = $1", [`cwh:${tag}-1`])).rows[0],
+      before, "the held session and its decisions are unchanged");
   } finally { await target.close(); }
 });

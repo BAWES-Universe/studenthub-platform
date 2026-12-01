@@ -123,7 +123,9 @@ export function candidateLookupIds(sources: M5CandidateSources): { readonly cand
 
 /** What the importer reports instead of importing, on top of the mapper's own codes. */
 export type CandidateWorkIssueCode = ImportIssueCode
-  | "no_person" | "no_store" | "two_stores_one_day" | "pending_feedback" | "duplicate_ref";
+  | "no_person" | "no_store" | "two_stores_one_day" | "pending_feedback" | "duplicate_ref"
+  /** Session feedback whose session this run did not accept (not sent, refused or held): never attached to an older stored row. */
+  | "session_not_accepted";
 export interface CandidateWorkIssue { readonly legacyRef: string; readonly code: CandidateWorkIssueCode }
 
 export interface CandidateWorkPlan {
@@ -330,30 +332,43 @@ const group = <K extends string>(items: readonly { readonly code: K; readonly le
 
 /** Writes the plan in dependency order, then reconciles every table. */
 export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPlan): Promise<CandidateWorkOutcome> {
+  const work_assignments = await batched(plan.placements, (r) => store.importPlacements(r));
+  const work_sessions = await batched(plan.sessions, (r) => store.importSessions(r));
+  // Session feedback goes only with a session this run accepted (written or unchanged). The store checks
+  // only that a session with the ref is stored, so feedback on a session this run held (or did not send)
+  // would attach to the older stored row; it is reported instead, and an earlier decision row stays held.
+  const notAccepted = new Set([...work_sessions.conflicts, ...work_sessions.refused].map((x) => x.legacyRef));
+  const sentSessions = new Set(plan.sessions.map((x) => x.legacyRef));
+  const accepted = (ref: string | null) => ref !== null && sentSessions.has(ref) && !notAccepted.has(ref);
+  const decisions = plan.decisions.filter((d) => d.scope !== "session" || accepted(d.sessionLegacyRef));
+  const issues: Record<CandidateImportTable, readonly CandidateWorkIssue[]> = {
+    ...plan.issues,
+    work_decisions: [...plan.issues.work_decisions, ...plan.decisions.filter((d) => !decisions.includes(d)).map((d) => ({ legacyRef: d.legacyRef, code: "session_not_accepted" as const }))]
+      .sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0),
+  };
   const results: Record<CandidateImportTable, WorkImportResult> = {
-    work_assignments: await batched(plan.placements, (r) => store.importPlacements(r)),
-    work_sessions: await batched(plan.sessions, (r) => store.importSessions(r)),
-    work_decisions: await batched(plan.decisions, (r) => store.importDecisions(r)),
+    work_assignments, work_sessions,
+    work_decisions: await batched(decisions, (r) => store.importDecisions(r)),
   };
   const tables = {} as Record<CandidateImportTable, CandidateTableCounts>;
   const refs = {} as Record<CandidateImportTable, CandidateWorkOutcome["refs"][CandidateImportTable]>;
   for (const table of TABLES) {
     const r = results[table];
-    const reported = [...plan.issues[table].map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
+    const reported = [...issues[table].map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
     // Every legacy ref this run did not write (reported or refused) whose target exists from an
     // earlier run is held: the old row stays untouched and never verifies.
-    const sent = new Set((table === "work_assignments" ? plan.placements : table === "work_sessions" ? plan.sessions : plan.decisions).map((x) => x.legacyRef));
+    const sent = new Set((table === "work_assignments" ? plan.placements : table === "work_sessions" ? plan.sessions : decisions).map((x) => x.legacyRef));
     const refused = new Set(r.refused.map((x) => x.legacyRef));
     const held = [...new Set([...r.conflicts.map((c) => c.legacyRef), ...plan.legacyRefs[table].filter((ref) => !sent.has(ref) || refused.has(ref))])];
     const rec: CandidateImportReconciliation = await store.reconcileCandidateImport(table, plan.legacyRefs[table], reported, held);
     tables[table] = {
       legacy: rec.legacy, inserted: r.inserted, unchanged: r.unchanged, updated: r.updated, conflicts: r.conflicts.length,
-      refused: tally(r.refused), issues: tally(plan.issues[table]),
+      refused: tally(r.refused), issues: tally(issues[table]),
       imported: rec.imported, covered: rec.covered, verified: rec.verified,
       missing: rec.missing.length, skipped: rec.skipped.length, extra: rec.extra.length, held: rec.held.length,
       unaccounted: plan.unaccounted[table], clean: rec.clean && plan.unaccounted[table] === 0,
     };
-    refs[table] = { issues: group(plan.issues[table]), refused: group(r.refused), conflicts: r.conflicts.map((c) => c.legacyRef).sort(),
+    refs[table] = { issues: group(issues[table]), refused: group(r.refused), conflicts: r.conflicts.map((c) => c.legacyRef).sort(),
       missing: rec.missing, skipped: rec.skipped, extra: rec.extra, held: rec.held };
   }
   return { tables, refs, clean: TABLES.every((t) => tables[t].clean),
