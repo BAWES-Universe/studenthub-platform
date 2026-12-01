@@ -9,7 +9,7 @@ const suite = fileURLToPath(new URL("test/reference-data-page.test.js", dist));
 const hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
   ["accept staff at any organization", "REF_STAFF only", "REF_STAFF non-operator context is hidden", "&& DEFAULT_OPERATOR_ORG_IDS.includes(context.orgId)", "&& true"],
-  ["drop the entry-name escape", "REF_LIST lists", "REF_LIST entry names are escaped", "escapeHtml(item.name)", "String(item.name)"],
+  ["drop the entry-name escape", "REF_LIST lists", "REF_LIST entry names are escaped", "}\">${escapeHtml(item.name)}</a></th>", "}\">${String(item.name)}</a></th>"],
   ["ignore the supplied cursor", "REF_LIST lists", "REF_LIST following the cursor does not repeat first-page entries", "cursor: cursors[0]", "cursor: undefined"],
   ["allow a second query key", "REF_QUERY rejects", "REF_QUERY a second query key is rejected", 'if (url.searchParams.size > 1 || [...url.searchParams.keys()].some((key) => key !== "cursor")', "if (false"],
   ["answer 200 without a catalogue", "REF_UNAVAILABLE missing", "REF_UNAVAILABLE dependency failure is 503", 'ctx.writeHtml(ctx.response, 503, ctx.pageDocument("Reference data unavailable"', 'ctx.writeHtml(ctx.response, 200, ctx.pageDocument("Reference data unavailable"'],

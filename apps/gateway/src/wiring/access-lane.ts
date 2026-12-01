@@ -1,3 +1,4 @@
+import type { ReferenceDataWrites } from "../reference-data-page.js";
 import { PostgresAccessAbuseStore, PostgresAccessContactsStore, PostgresAccessGrantsStore, PostgresAccessInvitationsStore, PostgresAccessPausesStore, PostgresAccessRegistrationsStore, PostgresAccessSessionsStore, PostgresAccessStaffViewsStore, PostgresAccessStoreManagersStore } from "@studenthub/db/access";
 import { blockListOf, createAccessGrantService, createStoreGrantService, createAccountPauseService, parseTrustedProxies, createCompanyContactsService, createCompanyRegistrationService, createCompanyTeamService } from "../../../../packages/access/src/index.js";
 import type { AccessPorts } from "../access/admin-access.js";
@@ -29,7 +30,7 @@ import type { Wired, WiringSettings } from "./context.js";
  * write's transaction, so they run with or without the key.
  */
 export function wireAccessLane(settings: WiringSettings, access: ReturnType<typeof wireAccess>["services"], env: NodeJS.ProcessEnv = {}): Wired<{
-  readonly application: { readonly access: AccessPorts; readonly team: CompanyTeamPorts; readonly contacts: CompanyContactsPorts; readonly storeManager: StoreManagerPorts; readonly abuse: AbuseGatePorts; readonly staffView: StaffViewPorts; readonly registrations: CompanyRegistrationPorts };
+  readonly application: { readonly access: AccessPorts; readonly team: CompanyTeamPorts; readonly contacts: CompanyContactsPorts; readonly storeManager: StoreManagerPorts; readonly abuse: AbuseGatePorts; readonly staffView: StaffViewPorts; readonly registrations: CompanyRegistrationPorts; readonly referenceData: ReferenceDataWrites };
   readonly pauses: PostgresAccessPausesStore;
 }> {
   const store = new PostgresAccessGrantsStore({ connectionString: settings.databaseUrl });
@@ -56,6 +57,8 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
       abuse: { sessions: access.loginStore.sessions, store: abuse, reads: store, trustedProxies },
       staffView: { sessions: access.loginStore.sessions, reads: store, views },
       registrations: { sessions: access.loginStore.sessions, reads: store, registrations, service: createCompanyRegistrationService({ store: registrations }) },
+      // A-07: who writes reference data from the browser pages; the catalogue decides what may be written.
+      referenceData: { sessions: access.loginStore.sessions },
     }, pauses },
     async close() { await Promise.all([store.close(), invitations.close(), contactStore.close(), storeManagers.close(), pauses.close(), abuse.close(), views.close(), registrations.close(), accountSessions.close()]); },
   };

@@ -1092,7 +1092,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "backend only (audit 2026-11-20): catalogue API, no page"
+          "note": "built in review: /reference-data lists and entry pages plus add, change and remove with preview, review and confirm for operator staff and admin; bank payment details and currency details stay API-only"
         },
         "verified": {
           "state": "open"
