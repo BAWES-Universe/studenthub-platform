@@ -23,7 +23,8 @@ export interface WorkImportResult {
   readonly refused: readonly { readonly legacyRef: string; readonly code: WorkImportRefusal }[];
 }
 /** `unknown_digest`: the row was imported before digests were kept (0508), so it is held, never compared or overwritten. */
-export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest";
+/** `paused`: a new current or future placement for a person whose account is paused (or merged away); nothing is written. */
+export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest" | "paused";
 export interface WorkImportPlacement {
   readonly legacyRef: string; readonly personId: string; readonly orgId: string; readonly storeId: string;
   readonly startDate: IsoDate; readonly endDate: IsoDate | null; readonly payContractId: string | null;
@@ -109,6 +110,9 @@ class Tally {
   }
 }
 
+/** The per-principal advisory lock key PostgresAuthzStore, placements, pauses and merges take. */
+const PRINCIPAL_LOCK_KEY = 5959;
+
 const STAFF_IMPORT_TABLES: readonly StaffImportTable[] = ["work_staff_sessions", "work_standup_questions", "work_standup_answers", "work_staff_hours_per_day"];
 
 export class PostgresWorkImportStore {
@@ -116,6 +120,10 @@ export class PostgresWorkImportStore {
   constructor(poolOrConfig: PgPool | PoolConfig) { this.#db = new PoolOwner(poolOrConfig); }
   async close(): Promise<void> { await this.#db.close(); }
 
+  /**
+   * Each person's principal lock (the one placements, pauses and merges take) is held to commit: a pause
+   * or merge that won it is seen by the `paused` check, and one that comes later sees the inserted row.
+   */
   async importPlacements(rows: readonly WorkImportPlacement[]): Promise<WorkImportResult> {
     return this.#batch("work_assignments", rows, async (client, row, tally) => {
       const digest = workImportDigest({ ...row, endDate: null });
@@ -134,13 +142,17 @@ export class PostgresWorkImportStore {
         tally.updated++;
         return;
       }
+      // A paused (or merged) person gets no current or future placement; a past one is history and is kept.
+      const { rowCount: paused } = await client.query(`SELECT 1 FROM account_pauses WHERE principal_id = $1 AND resumed_at IS NULL
+        AND ($2::date IS NULL OR $2::date >= (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)`, [row.personId, row.endDate]);
+      if (paused) { tally.refused.push({ legacyRef: row.legacyRef, code: "paused" }); return; }
       await guarded(client, () => client.query(`INSERT INTO work_assignments(id, person_principal_id, org_id, store_id, pay_contract_id, contract_resolution,
         start_date, end_date, source, legacy_ref, legacy_digest) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::date,$8::date,'import',$9,$10)`,
       [randomUUID(), row.personId, row.orgId, row.storeId, row.payContractId,
         JSON.stringify({ version: "studenthub.pay-rate-resolution.v1", steps: ["imported_from_legacy"], matchedContractIds: row.payContractId ? [row.payContractId] : [], contractId: row.payContractId }),
         row.startDate, row.endDate, row.legacyRef, digest]));
       tally.inserted++;
-    });
+    }, undefined, [], rows.map((r) => r.personId));
   }
 
   async importSessions(rows: readonly WorkImportSession[]): Promise<WorkImportResult> {
@@ -359,7 +371,7 @@ export class PostgresWorkImportStore {
   }
 
   async #batch<R extends { readonly legacyRef: string }>(table: string, rows: readonly R[], each: (client: PoolClient, row: R, tally: Tally) => Promise<void>,
-    after?: (client: PoolClient) => Promise<void>, extraLocks: readonly string[] = []): Promise<WorkImportResult> {
+    after?: (client: PoolClient) => Promise<void>, extraLocks: readonly string[] = [], principals: readonly string[] = []): Promise<WorkImportResult> {
     // A ref the tables could never hold (the legacy_ref rule; a NUL can't even be sent) is refused
     // before any query touches it.
     const refused = rows.filter((r) => !LEGACY_REF.test(r.legacyRef));
@@ -371,6 +383,11 @@ export class PostgresWorkImportStore {
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended($1 || ':' || r, 0) AS k FROM unnest($2::text[]) r) t ORDER BY k`,
         // Extra keys contain a space, which no legacy_ref may, so they never share a lock with a ref.
         [table, [...rows.map((r) => r.legacyRef), ...extraLocks]]);
+      // Then the principal locks, also in one global order, after the ref locks so every batch takes them the same way.
+      if (principals.length > 0) {
+        await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended(p, $1) AS k FROM unnest($2::text[]) p) t ORDER BY k`,
+          [PRINCIPAL_LOCK_KEY, principals]);
+      }
       const tally = new Tally();
       for (const row of refused) tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" });
       for (const row of rows) {

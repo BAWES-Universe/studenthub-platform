@@ -634,6 +634,31 @@ test("W6_PG a staff correction replaces the original in totals and in pay input;
   await assert.rejects(source.lineage(["nope"]), RangeError);
 });
 
+test("LEGACY_PG import takes the person's principal lock and gives a paused person no current placement", async () => {
+  const w = await world();
+  const imports = new PostgresWorkImportStore(pool);
+  const tag = randomUUID().slice(0, 8);
+  const placement = { legacyRef: `cand:${tag}:L`, personId: w.person, orgId: w.company, storeId: w.store, startDate: "2026-01-01", endDate: null, payContractId: null };
+  // A pause (or merge) holding the person's lock: the import waits for it, then sees the pause and writes nothing.
+  const holder = await pool.connect();
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5959))", [w.person]);
+    let settled = false;
+    const pending = imports.importPlacements([placement]).finally(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(settled, false, "the import waits on the person's lock");
+    await holder.query("INSERT INTO account_pauses (id, principal_id, paused_by, reason, suspended_grants, suspended_stores) VALUES ($1, $2, $3, 'Merged', '[]', '[]')",
+      [randomUUID(), w.person, w.staff]);
+    await holder.query("COMMIT");
+    assert.deepEqual(await pending, { inserted: 0, unchanged: 0, updated: 0, conflicts: [], refused: [{ legacyRef: placement.legacyRef, code: "paused" }] });
+  } finally { holder.release(); }
+  // A future end is refused too; a placement that ended in the past is history and is written.
+  assert.equal((await imports.importPlacements([{ ...placement, legacyRef: `cand:${tag}:F`, endDate: "2099-01-01" }])).refused[0]?.code, "paused");
+  assert.equal((await imports.importPlacements([{ ...placement, legacyRef: `cand:${tag}:P`, endDate: "2026-02-01" }])).inserted, 1);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM work_assignments WHERE person_principal_id = $1", [w.person])).rows[0].n, 1);
+});
+
 test("LEGACY_PG import is keyed by legacy ref: re-runs write nothing, changes are conflicts, rule breaks are reported", async () => {
   const w = await world();
   const imports = new PostgresWorkImportStore(pool);
