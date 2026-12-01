@@ -114,9 +114,9 @@ import { legacyBucketReader } from "./m2-bucket.js";
 import { checkLegacyDocuments, documentCheckCounts, documentSetDigest, M2_DOCUMENT_CHECK_REVISION, type CheckedDocument, type DocumentCheckRule, type LegacyObjectReader } from "./m2-document-check.js";
 import { M2_DOCUMENT_MAPPER_REVISION, type DocumentIssueRule } from "./m2-documents.js";
 import { M2InputError, planM2, readM2Sources } from "./m2-run.js";
-import { M5_STAFF_REVISION, M5InputError, planStaffWork, readM5StaffSources, resolveStaff, runStaffWork, staffCandidates, STAFF_MATCH_SQL,
+import { M5_STAFF_REVISION, M5_STAFF_TABLES, M5InputError, planStaffWork, readM5StaffSources, resolveStaff, runStaffWork, staffCandidates, STAFF_MATCH_SQL,
   type StaffMatcher, type StaffUnresolved, type StaffWorkOutcome } from "./m5-staff.js";
-import { CANDIDATE_LINK_SQL, M5_CANDIDATE_REVISION, M5CandidateInputError, STORE_MAP_SQL, candidateLookupIds, planCandidateWork, readM5CandidateSources,
+import { CANDIDATE_LINK_SQL, M5_CANDIDATE_REVISION, M5_CANDIDATE_TABLES, M5CandidateInputError, STORE_MAP_SQL, candidateLookupIds, planCandidateWork, readM5CandidateSources,
   runCandidateWork, type CandidateLinkLookup, type CandidateWorkOutcome, type MappedStore, type StoreLookup } from "./m5-candidate.js";
 import { PostgresWorkImportStore } from "@studenthub/db/work";
 import { DocumentPromotionError, LegacyDocumentPromotion, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
@@ -921,10 +921,10 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       return await docPromote(deps, revision, publish, (b, c) => { bound = b; docPromotion = c; }, (t) => { target = t; });
     }
     if (mode === "staffwork") {
-      return await staffWorkRun(deps, revision, targetId, publish, reportPath, (b, w) => { bound = b; staffWork = w; }, (l) => { lock = l; }, (t) => { target = t; });
+      return await staffWorkRun(deps, revision, targetId, publish, reportPath, (b, w) => { bound = b; staffWork = w; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
     }
     if (mode === "candidatework") {
-      return await candidateWorkRun(deps, revision, targetId, publish, reportPath, (b, w) => { bound = b; candidateWork = w; }, (l) => { lock = l; }, (t) => { target = t; });
+      return await candidateWorkRun(deps, revision, targetId, publish, reportPath, (b, w) => { bound = b; candidateWork = w; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
     }
     if (mode === "promote") return await promote(deps, revision, targetId, publish, (b) => { bound = b; }, (t) => { target = t; });
     const operator = env.M4_OPERATOR_ORG_ID ?? "";
@@ -1476,7 +1476,9 @@ const cOrder = (a: { principalId: string; kind: string }, b: { principalId: stri
  * Legacy staff resolve to principals by the one rule in m5-staff.ts (verified address key and an
  * operator staff or admin grant, one to one); everything else is reported. The writes are keyed by
  * legacy reference with a digest, so a re-run writes nothing new and a changed row is held, never
- * overwritten; nothing sends a notice. The private report (mode 600, on the staging host only)
+ * overwritten; the one update is ending an imported open session once legacy gives its end (counted as
+ * `updated`). Nothing sends a notice. A failed write leaves the receipt listing the tables, in write
+ * order, as unconfirmed: any of them may hold rows this run committed. The private report (mode 600, on the staging host only)
  * holds legacy staff ids by reason and legacy refs per table by code; the receipt holds counts.
  * Exit 0 when nothing is unexplained (no missing, extra or held row in any table), 3 when something
  * is, 2 refused, 1 failed.
@@ -1484,7 +1486,7 @@ const cOrder = (a: { principalId: string; kind: string }, b: { principalId: stri
 async function staffWorkRun(deps: CliDeps, revision: string, targetId: string,
   publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
   bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, staffWork?: StaffWorkCounts) => void,
-  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void): Promise<number> {
+  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void, trackOrder: (order: readonly string[]) => void): Promise<number> {
   const { env } = deps;
   const refuse = (code: string): number => {
     deps.error(`m4: refused.${code}`);
@@ -1536,6 +1538,8 @@ async function staffWorkRun(deps: CliDeps, revision: string, targetId: string,
   let resolution;
   try { resolution = await resolveStaff(candidates, target.staffMatcher(), operator); } catch { return fail("m5.staff.resolve"); }
   const plan = planStaffWork(sources, resolution);
+  // Recorded before the first write: a failure from here lists every table as unconfirmed.
+  trackOrder(M5_STAFF_TABLES);
   let outcome: StaffWorkOutcome;
   try { outcome = await runStaffWork(target.workImport(), plan); } catch { return fail(await target.stillHeld() ? "m5.staff.write" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");
@@ -1568,7 +1572,8 @@ async function staffWorkRun(deps: CliDeps, revision: string, targetId: string,
  * `candidate_working_date` whole (`m5.inputIncomplete`). A candidate imports only through the link
  * its person made (`legacy_account_links`) and a store only through the M-4 id map; everything else
  * is reported. The writes are keyed by legacy reference with a digest, so a re-run writes nothing
- * new and a changed row is held, never overwritten; nothing sends a notice. The private report
+ * new and a changed row is held, never overwritten (ending an imported open placement is the one update);
+ * nothing sends a notice. A failed write lists every table, in write order, as unconfirmed. The private report
  * (mode 600, on the staging host only) holds legacy refs per table by code and the candidates whose
  * current store could not be placed; the receipt holds counts. Exit 0 when nothing is unexplained,
  * 3 when something is, 2 refused, 1 failed.
@@ -1576,7 +1581,7 @@ async function staffWorkRun(deps: CliDeps, revision: string, targetId: string,
 async function candidateWorkRun(deps: CliDeps, revision: string, targetId: string,
   publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
   bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, candidateWork?: CandidateWorkCounts) => void,
-  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void): Promise<number> {
+  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void, trackOrder: (order: readonly string[]) => void): Promise<number> {
   const { env } = deps;
   const refuse = (code: string): number => {
     deps.error(`m4: refused.${code}`);
@@ -1628,6 +1633,8 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   let links: ReadonlyMap<string, string>, stores: ReadonlyMap<string, MappedStore>;
   try { links = await target.candidateLinks()(ids.candidates); stores = await target.storeMap()(ids.stores); } catch { return fail("m5.candidate.resolve"); }
   const plan = planCandidateWork(sources, links, stores);
+  // Recorded before the first write: a failure from here lists every table as unconfirmed.
+  trackOrder(M5_CANDIDATE_TABLES);
   let outcome: CandidateWorkOutcome;
   try { outcome = await runCandidateWork(target.workImport(), plan); } catch { return fail(await target.stillHeld() ? "m5.candidate.write" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");

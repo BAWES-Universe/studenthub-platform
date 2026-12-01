@@ -134,8 +134,9 @@ test("the run writes questions before answers, in batches, and is complete only 
         const here = held.get(table) ?? new Set<string>();
         const missing = refs.filter((r) => !here.has(r) && !reported.includes(r)), skipped = refs.filter((r) => !here.has(r) && reported.includes(r));
         const h = refs.filter((r) => here.has(r) && heldRefs.includes(r));
-        return { table: table as never, legacy: refs.length, imported: here.size, missing, skipped, extra: [], covered: refs.length - missing.length - skipped.length,
-          held: h, verified: refs.length - missing.length - skipped.length - h.length, clean: !missing.length && !skipped.length && !h.length };
+        const extra = [...here].filter((r) => !refs.includes(r));
+        return { table: table as never, legacy: refs.length, imported: here.size, missing, skipped, extra, covered: refs.length - missing.length - skipped.length,
+          held: h, verified: refs.length - missing.length - skipped.length - h.length, clean: !missing.length && !skipped.length && !extra.length && !h.length };
       },
     };
   };
@@ -171,8 +172,9 @@ function store(held = new Map<string, Set<string>>()) {
       const here = held.get(table) ?? new Set<string>();
       const missing = refs.filter((r) => !here.has(r) && !reported.includes(r)), skipped = refs.filter((r) => !here.has(r) && reported.includes(r));
       const h = refs.filter((r) => here.has(r) && heldRefs.includes(r)), covered = refs.filter((r) => here.has(r)).length;
-      return { table: table as never, legacy: refs.length, imported: here.size, missing, skipped, extra: [...here].filter((r) => !refs.includes(r)),
-        covered, held: h, verified: covered - h.length, clean: !missing.length && !skipped.length && !h.length };
+      const extra = [...here].filter((r) => !refs.includes(r));
+      return { table: table as never, legacy: refs.length, imported: here.size, missing, skipped, extra,
+        covered, held: h, verified: covered - h.length, clean: !missing.length && !skipped.length && !extra.length && !h.length };
     },
   };
 }
@@ -247,4 +249,55 @@ test("hours rows use the canonical staff id: a malformed id is counted, a shared
   assert.ok(!plan.legacyRefs.work_staff_hours_per_day.some((r) => /staff:(x|0|null|1\.5)$/.test(r)), "no generic fallback reference");
   const out = await runStaffWork(store(), plan);
   assert.deepEqual([out.tables.work_staff_hours_per_day.unaccounted, out.tables.work_staff_hours_per_day.clean, out.complete], [4, false, false]);
+});
+
+test("a target row legacy no longer has is extra: the table is not clean and the run is not complete", async () => {
+  const both = matcher([{ id: "p1", email: "staff1@example.invalid" }, { id: "p2", email: "staff2@example.invalid" }]).match;
+  const src = sources({ staff_work_session: [] });
+  const db = store(new Map([["work_staff_sessions", new Set(["gone-1"])]]));
+  const out = await runStaffWork(db, planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, both, OPERATOR)));
+  assert.deepEqual([out.tables.work_staff_sessions.legacy, out.tables.work_staff_sessions.extra, out.tables.work_staff_sessions.clean, out.clean, out.complete], [0, 1, false, false, false]);
+});
+
+test("an unresolved staff member is reported next to a rule the row breaks; an answer goes only with a question planned this run", async () => {
+  const { match } = matcher([{ id: "p1", email: "staff1@example.invalid" }]);
+  const src = sources({
+    staff_work_session: [session("s-1", 1), session("s-2", 2, { total_minutes: -5 })],
+    daily_standup_question: [question("q-1"), question("q-dup"), question("q-dup")],
+    daily_standup_answer: [answer("a-1", 1, "q-1"), answer("a-2", 2, "q-1"), { ...answer("a-3", 2, "q-1"), answer: "" }, answer("a-gone", 1, "q-deleted"), answer("a-dup", 1, "q-dup")],
+    staff: [staffRow(1), staffRow(2, { hours_per_day: 99 })],
+  });
+  const plan = planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, match, OPERATOR));
+  assert.deepEqual(plan.issues.work_staff_sessions, [{ legacyRef: "s-2", code: "bad_minutes" }, { legacyRef: "s-2", code: "no_staff" }]);
+  assert.deepEqual(plan.issues.work_staff_hours_per_day, [{ legacyRef: "staff:2", code: "bad_hours" }, { legacyRef: "staff:2", code: "no_staff" }]);
+  // A question legacy deleted, or one held as a duplicate, takes no answer: the same on a fresh target and an old one.
+  assert.deepEqual(plan.answers.map((a) => a.legacyRef), ["a-1"]);
+  assert.deepEqual(plan.issues.work_standup_answers.filter((i) => i.code === "no_question"), [{ legacyRef: "a-dup", code: "no_question" }, { legacyRef: "a-gone", code: "no_question" }]);
+  assert.ok(plan.issues.work_standup_answers.some((i) => i.legacyRef === "a-3" && i.code === "no_staff"));
+  assert.equal(plan.issues.work_standup_answers.filter((i) => i.legacyRef === "a-2" && i.code === "no_staff").length, 1, "no_staff once per row");
+});
+
+test("an open session whose ref another row repeats still counts: neither open session that day is written", async () => {
+  const { match } = matcher([{ id: "p1", email: "staff1@example.invalid" }]);
+  const open = (uuid: string, at: string) => session(uuid, 1, { total_minutes: null, created_at: `2026-11-01 ${at}` });
+  const src = sources({ staff_work_session: [open("o-1", "09:00:00"), open("d-1", "13:00:00"), session("d-1", 1, { created_at: "2026-10-30 09:00:00" })], daily_standup_answer: [] });
+  const plan = planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, match, OPERATOR));
+  assert.deepEqual(plan.sessions, []);
+  assert.deepEqual(plan.issues.work_staff_sessions, [{ legacyRef: "d-1", code: "duplicate_ref" }, { legacyRef: "d-1", code: "duplicate_ref" }, { legacyRef: "o-1", code: "open_twice" }]);
+});
+
+test("every closed session is written before any open one, across batches", async () => {
+  const { match } = matcher([{ id: "p1", email: "staff1@example.invalid" }]);
+  const open = session("o-1", 1, { total_minutes: null, created_at: "2026-11-02 09:00:00" });
+  const closed = Array.from({ length: 501 }, (_, i) => session(`c-${i}`, 1, { created_at: `2026-0${1 + (i % 9)}-${String(1 + (i % 28)).padStart(2, "0")} ${String(i % 24).padStart(2, "0")}:00:00`, updated_at: null }));
+  const src = sources({ staff_work_session: [open, ...closed], daily_standup_answer: [] });
+  const plan = planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, match, OPERATOR));
+  assert.equal(plan.sessions[0]?.endedAt, null, "the plan lists the open session first");
+  const db = store();
+  const batches: (string | null)[][] = [];
+  const write = db.importStaffSessions;
+  await runStaffWork({ ...db, importStaffSessions: async (rows) => { batches.push(rows.map((r) => r.endedAt)); return write(rows); } }, plan);
+  assert.ok(batches.length >= 2, "more than one batch");
+  assert.ok(batches.slice(0, -1).every((b) => b.every((e) => e !== null)), "no open session before the last batch");
+  assert.equal(batches.at(-1)!.at(-1), null, "the open session comes last");
 });

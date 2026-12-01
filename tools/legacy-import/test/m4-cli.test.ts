@@ -91,6 +91,8 @@ interface FakeDb {
   staffWorkReady: boolean;
   staffPeople: { id: string; email: string; verified: boolean; operator: boolean }[];
   staffImported: Map<string, Set<string>>;
+  /** A work import table whose write throws (a database error mid-run). */
+  staffFailOn?: string;
   /** Whether the M-5 candidate migrations are applied; legacy candidate id to linked principal; legacy store id to platform store. */
   candidateWorkReady: boolean;
   candidateLinks: Map<string, string>;
@@ -274,6 +276,7 @@ function harness(opts: HarnessOptions = {}): Harness {
       assert.equal(db.writer, me, "the work store is used only by the lock holder");
       const write = (table: string, step = "staffwork") => async (rows: readonly { legacyRef: string }[]) => {
         if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
+        if (db.staffFailOn === table) throw new Error("synthetic write failure");
         calls.push(`${step}.${table}:${rows.length}`);
         const set = db.staffImported.get(table) ?? new Set<string>(); db.staffImported.set(table, set);
         let inserted = 0, unchanged = 0;
@@ -1642,6 +1645,19 @@ test("staffwork imports the staff a verified address and operator grant resolve,
   } finally { cleanup(h); }
 });
 
+test("a staffwork write that fails after some tables committed lists every table as unconfirmed", async () => {
+  const db = { ...staffDb(), staffFailOn: "work_staff_sessions" };
+  const h = harness({ dir: provenancedDir(), db, rows: staffSources(), env: staffEnv });
+  try {
+    assert.equal(await main(["staffwork"], h.deps), 1);
+    const r = h.receipt("staffwork");
+    assert.deepEqual([r.status, r.code, r.staffWork], ["failed", "m5.staff.write", undefined]);
+    assert.deepEqual(r.unconfirmed, ["work_standup_questions", "work_staff_sessions", "work_standup_answers", "work_staff_hours_per_day"]);
+    assert.equal(db.staffImported.get("work_standup_questions")?.size, 1, "the questions had committed");
+    assert.equal(db.writer, null, "the writer lock is released");
+  } finally { cleanup(h); }
+});
+
 test("staffwork is refused before any mirror read or write without its build, operator, target, schema, writer lock, refresh provenance or a whole read", async () => {
   const run = async (code: string, opts: HarnessOptions = {}, exit = 2) => {
     const db = opts.db ?? staffDb();
@@ -1715,6 +1731,19 @@ test("candidatework imports linked candidates' hours at mapped stores, reports t
     const t = again.receipt("candidatework").candidateWork!.tables;
     assert.deepEqual([t.work_sessions.inserted, t.work_sessions.unchanged, t.work_assignments.unchanged], [0, 1, 1], "a re-run writes nothing new");
     cleanup(again);
+  } finally { cleanup(h); }
+});
+
+test("a candidatework write that fails after some tables committed lists every table as unconfirmed", async () => {
+  const db = { ...candidateDb(), staffFailOn: "work_sessions" };
+  const h = harness({ dir: provenancedDir(), db, rows: candidateSources(), env: staffEnv });
+  try {
+    assert.equal(await main(["candidatework"], h.deps), 1);
+    const r = h.receipt("candidatework");
+    assert.deepEqual([r.status, r.code, r.candidateWork], ["failed", "m5.candidate.write", undefined]);
+    assert.deepEqual(r.unconfirmed, ["work_assignments", "work_sessions", "work_decisions"]);
+    assert.equal(db.staffImported.get("work_assignments")?.size, 1, "the placements had committed");
+    assert.equal(db.writer, null, "the writer lock is released");
   } finally { cleanup(h); }
 });
 

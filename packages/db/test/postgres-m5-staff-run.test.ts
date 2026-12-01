@@ -79,7 +79,8 @@ test("STAFF_M5_PG_RUN the run writes through the real store: questions before an
     const first = await runStaffWork(store, plan);
     assert.deepEqual([first.tables.work_standup_questions.inserted, first.tables.work_staff_sessions.inserted, first.tables.work_standup_answers.inserted, first.tables.work_staff_hours_per_day.inserted], [1, 1, 1, 1]);
     assert.deepEqual(first.refs.work_staff_sessions.skipped, [s2], "the unresolved member's session is skipped and explained");
-    assert.deepEqual(first.refs.work_standup_answers.refused, { no_question: [a2] }, "an answer to a question legacy deleted is refused by the store");
+    // An answer to a question legacy deleted is reported by the plan (the same on any target), never sent.
+    assert.deepEqual([first.refs.work_standup_answers.issues, first.refs.work_standup_answers.refused, first.refs.work_standup_answers.skipped], [{ no_question: [a2] }, {}, [a2]]);
     assert.ok(![s1, s2].some((r) => first.refs.work_staff_sessions.missing.includes(r)));
     const row = (await pool.query("SELECT staff_principal_id, work_date::text, source FROM work_staff_sessions WHERE legacy_ref = $1", [s1])).rows[0];
     assert.deepEqual(row, { staff_principal_id: staff.id, work_date: "2026-11-01", source: "import" });

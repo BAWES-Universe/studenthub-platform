@@ -145,7 +145,9 @@ export interface CandidateWorkPlan {
   /** Linked candidates (by legacy id) the plan imported anything for. */
   readonly people: number;
 }
-const TABLES: readonly CandidateImportTable[] = ["work_assignments", "work_sessions", "work_decisions"];
+/** The tables in the order the run writes them. */
+export const M5_CANDIDATE_TABLES: readonly CandidateImportTable[] = ["work_assignments", "work_sessions", "work_decisions"];
+const TABLES = M5_CANDIDATE_TABLES;
 /** The id of a derived placement: stable while the stretch starts on the same day. */
 export const placementRef = (legacyCandidateId: string, legacyStoreId: string, startDate: IsoDate) => `place:${legacyCandidateId}:${legacyStoreId}:${startDate}`;
 /** A legacy id usable inside a reference: anything else (null, blank, malformed) is counted, never prefixed. */
