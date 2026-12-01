@@ -15,17 +15,17 @@ const W1 = "11111111-1111-4111-8111-111111111111", T1 = "22222222-2222-4222-8222
 
 type Call = readonly [string, ...unknown[]];
 
-async function setup(t: TestContext, options: { staff?: boolean } = {}) {
+async function setup(t: TestContext, options: { staff?: boolean; verified?: boolean } = {}) {
   const calls: Call[] = [];
   let next = 0;
-  const warnings: PersonWarningRecord[] = [{ id: W1, title: "Late <again>", message: "Missed the 9 & 10 shifts", created_by_name: "Staff \"One\"", created_at: "2026-11-20T06:30:00.000Z", version: 1, updated_by_name: null, updated_at: null }];
+  const warnings: PersonWarningRecord[] = [{ id: W1, title: "Late <again>", message: "Missed the 9 & 10 shifts", created_by_name: "Staff \"One\"", created_at: "2026-11-20T06:30:00.000Z", version: 1, updated_by_name: null, updated_at: null, notice: "sent" }];
   const tags: PersonTagRecord[] = [{ id: T1, tag: "No show", reason: "Two missed interviews", created_by_name: null, created_at: "2026-11-21T07:00:00.000Z" }];
   let authzRef: { listGrantsForPrincipal(id: string): Promise<readonly { role: string; scope: string; orgId: string }[]> } | undefined;
   /** As the Postgres store: the caller's grants and the person are checked again inside the call. */
   const allowed = async (actor: string, principal: string) => principal === REAL_PROFILE_OTHER_PERSON && hasOperatorStaffGrant(await authzRef!.listGrantsForPrincipal(actor));
   const store: PersonLifecycleHttp["store"] = {
     async read(actor, principal) { calls.push(["read", actor, principal]); return await allowed(actor, principal) ? { warnings: [...warnings], tags: [...tags] } satisfies PersonLifecycle : null; },
-    async warn(actor, principal, input) { calls.push(["warn", actor, principal, input]); if (!await allowed(actor, principal)) return { kind: "not_found" }; const id = `00000000-0000-4000-8000-00000000000${next++}`; warnings.unshift({ id, ...input, created_by_name: "Me", created_at: "2026-11-28T09:00:00.000Z", version: 1, updated_by_name: null, updated_at: null }); return { kind: "warned", warningId: id }; },
+    async warn(actor, principal, input) { calls.push(["warn", actor, principal, input]); if (!await allowed(actor, principal)) return { kind: "not_found" }; const id = `00000000-0000-4000-8000-00000000000${next++}`; const notice = options.verified === false ? "none" as const : "queued" as const; warnings.unshift({ id, ...input, created_by_name: "Me", created_at: "2026-11-28T09:00:00.000Z", version: 1, updated_by_name: null, updated_at: null, notice }); return { kind: "warned", warningId: id, notice }; },
     async correctWarning(actor, principal, id, input) { calls.push(["correct", actor, principal, id, input]); if (!await allowed(actor, principal)) return { kind: "not_found" }; const w = warnings.find((x) => x.id === id); if (!w) return { kind: "not_found" }; if (w.version !== input.expectedVersion) return { kind: "stale", version: w.version }; Object.assign(w, { title: input.title, message: input.message, version: w.version + 1, updated_by_name: "Me", updated_at: "2026-11-28T09:30:00.000Z" }); return { kind: "corrected", version: w.version }; },
     async addTag(actor, principal, input) { calls.push(["tag", actor, principal, input]); if (!await allowed(actor, principal)) return { kind: "not_found" }; if (tags.some((x) => x.tag.toLowerCase() === input.tag.toLowerCase())) return { kind: "duplicate" }; const id = `33333333-3333-4333-8333-33333333333${next++}`; tags.unshift({ id, tag: input.tag, reason: input.reason, created_by_name: "Me", created_at: "2026-11-28T09:00:00.000Z" }); return { kind: "tagged", tagId: id }; },
     async removeTag(actor, principal, id) { calls.push(["untag", actor, principal, id]); if (!await allowed(actor, principal)) return { kind: "not_found" }; const at = tags.findIndex((x) => x.id === id); if (at < 0) return { kind: "not_found" }; tags.splice(at, 1); return { kind: "removed" }; },
@@ -56,7 +56,8 @@ test("A02_PAGE staff see the warnings and live tags with who and when, escaped, 
   assert.ok(html.includes("<strong>No show</strong><p>Two missed interviews</p><p class=\"field-meta\">By Unknown, 21 Nov 2026, 10:00 Kuwait time</p>"), "A02_PAGE tag with reason, unknown author");
   assert.ok(html.includes(`<form method="post" action="${base}/tags/${T1}/remove"><button class="text-link" type="submit">Remove tag</button></form>`), "A02_PAGE remove form");
   assert.ok(html.includes(`<form method="post" action="${base}/warnings"><h3>Warn this person</h3><label>Title<input name="title" required maxlength="100" value="Not appearing for interview">`), "A02_PAGE legacy default title");
-  assert.match(html, /The person is emailed this title and message\./, "A02_PAGE says a warning is emailed");
+  assert.match(html, /If the person has a verified email address, a notice email with this title and message is queued for it\./, "A02_PAGE says the notice goes only to a verified address");
+  assert.ok(html.includes('<p class="field-meta warning-notice" data-notice="sent">Notice email: delivered</p>'), "A02_PAGE a delivered notice reads as delivered");
   assert.ok(html.includes(`<form method="post" action="${base}/tags"><h3>Add a tag</h3><label>Tag<input name="tag" required maxlength="128"></label><label>Reason<textarea name="reason" required maxlength="1000">`), "A02_PAGE tag form needs a reason");
   assert.match(html, /Companies and the person do not\./, "A02_PAGE says who does not see it");
   assert.deepEqual(x.calls, [["read", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON]], "A02_PAGE one store read as the session's person");
@@ -119,14 +120,15 @@ test("A02_WARN a warning is saved as trimmed text by the session's person; inval
   assert.equal(response.headers.get("location"), `${page}?done=warned`, "A02_WARN back to the page with a notice");
   assert.deepEqual(writes(x), [["warn", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, { title: "Late", message: "Missed shift" }]], "A02_WARN one write, trimmed, as the session's person");
   const after = await (await x.server.get(`${page}?done=warned`)).text();
-  assert.match(after, /<section class="notice" role="status"><p>Warning saved\. The person is emailed its title and message\.<\/p><\/section>/, "A02_WARN notice");
+  assert.match(after, /<section class="notice" role="status"><p>Warning saved\. A notice email is queued for the person&#39;s verified address\. Queued is not delivered: the notice state below shows when it is\.<\/p><\/section>/, "A02_WARN saved and queued, not delivered");
+  assert.ok(after.includes('<p class="field-meta warning-notice" data-notice="queued">Notice email: queued, not yet delivered</p>'), "A02_WARN the new warning shows its notice as queued");
   assert.match(after, /<h3>Late<\/h3>/, "A02_WARN shown newest first");
 
   x.calls.length = 0;
   for (const [body, why] of [
     ["title=&message=b", "blank title"], ["title=a&message=+", "blank message"], ["title=a", "missing message"],
     [`title=${"x".repeat(101)}&message=b`, "title over 100"], [`title=a&message=${"x".repeat(5001)}`, "message over 5000"],
-    ["title=a&message=b&extra=1", "unknown field"], ["title=a&title=b&message=c", "repeated field"],
+    ["title=a&message=b&extra=1", "unknown field"], ["title=two%0Alines&message=b", "title with a line break"], ["title=a&message=bell%07", "message with a control character"], ["title=a&title=b&message=c", "repeated field"],
   ] as const) {
     const refused = await post(x, `${base}/warnings`, body);
     assert.equal(refused.status, 400, `A02_WARN ${why} is 400`);
@@ -193,4 +195,15 @@ test("A02_TAGS a tag needs a reason, is unique whatever its case, and is removed
   const html = await (await x.server.get(`${page}?done=removed`)).text();
   assert.doesNotMatch(html, /No show/, "A02_TAGS a removed tag is not shown");
   assert.match(html, /Tag removed\./);
+});
+
+test("A02_NOTICE a person without a verified address is warned, and the page says no notice was queued", async (t) => {
+  const x = await setup(t, { verified: false });
+  const response = await post(x, `${base}/warnings`, "title=Late&message=Line+one%0D%0ALine+two");
+  assert.equal(response.status, 303, "A02_NOTICE the warning is saved");
+  assert.equal(response.headers.get("location"), `${page}?done=warned_no_notice`, "A02_NOTICE a different notice when none was queued");
+  assert.deepEqual(writes(x), [["warn", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, { title: "Late", message: "Line one\nLine two" }]], "A02_NOTICE line breaks kept as LF");
+  const html = await (await x.server.get(`${page}?done=warned_no_notice`)).text();
+  assert.match(html, /Warning saved\. No notice email was queued, because the person has no verified email address\./, "A02_NOTICE says no email was queued");
+  assert.ok(html.includes('data-notice="none">Notice email: none queued (no verified address)</p>'), "A02_NOTICE the warning shows no notice");
 });

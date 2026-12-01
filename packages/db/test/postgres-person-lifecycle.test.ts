@@ -5,6 +5,8 @@ import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { PostgresAuthzStore, runMigrations } from "@studenthub/db";
 import { PostgresAccessPausesStore, PostgresPersonLifecycleStore } from "@studenthub/db/access";
+import { PostgresEmailOutboxStore } from "@studenthub/db/notifications";
+import { EmailOutboxService, FakeEmailPort } from "../../notifications/src/index.js";
 
 // A-02 slice 1: staff warn and tag a person. Synthetic people only.
 const URL = process.env.DATABASE_URL ?? "";
@@ -21,9 +23,9 @@ before(async () => {
 });
 after(async () => pool.end());
 
-async function person(grants: { orgId: string; role: string; scope: "self" | "subtree" }[], displayName?: string) {
+async function person(grants: { orgId: string; role: string; scope: "self" | "subtree" }[], displayName?: string, withEmail = true) {
   const id = `a02-person-${randomUUID()}`;
-  await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid`, ...(displayName ? { displayName } : {}) }));
+  await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], ...(withEmail ? { email: `${id}@example.invalid` } : {}), ...(displayName ? { displayName } : {}) }));
   await authz.grantMany(id, grants);
   return id;
 }
@@ -35,8 +37,12 @@ async function setup() {
   const recruiter = await person([{ orgId: OPS_ORG, role: "recruiter", scope: "subtree" }]);
   const owner = await person([{ orgId: company, role: "org-owner", scope: "self" }]);
   const noor = await person([{ orgId: OPS_ORG, role: "candidate", scope: "self" }], "Noor");
+  await verify(noor);
   return { staff, admin, recruiter, owner, noor };
 }
+/** Records the person's current address as verified (or not), as sign-in does. */
+const verify = (id: string, verified = true) => pool.query(
+  "INSERT INTO principal_email_verifications (principal_id, email, verified, source) SELECT id, principal_email_key(email), $2, 'oidc' FROM principals WHERE id = $1", [id, verified]);
 const outbox = async (key: string) => (await pool.query<{ class: string; recipient_principal_id: string; template_parameters: unknown }>(
   "SELECT class, recipient_principal_id, template_parameters FROM email_outbox WHERE idempotency_key = $1", [key])).rows;
 
@@ -44,11 +50,12 @@ test("A02_WARN staff warn a person; the person is emailed the title and message;
   const s = await setup();
   const first = await store.warn(s.staff, s.noor, { title: "Not appearing for interview", message: "You missed the Avenues interview." });
   assert.equal(first.kind, "warned");
+  assert.equal((first as { notice: string }).notice, "queued", "a verified address gets the notice");
   const id = (first as { warningId: string }).warningId;
-  assert.deepEqual(await outbox(`person.warning:${id}`), [{ class: "account.notice", recipient_principal_id: s.noor, template_parameters: { heading: "Not appearing for interview", message: "You missed the Avenues interview." } }], "one warning email to the person");
+  assert.deepEqual(await outbox(`person.warning:${id}`), [{ class: "person.warning", recipient_principal_id: s.noor, template_parameters: { title: "Not appearing for interview", message: "You missed the Avenues interview." } }], "one warning notice, its own class");
   const second = (await store.warn(s.admin, s.noor, { title: "Late twice", message: "Please arrive on time." }) as { warningId: string }).warningId;
   const read = (await store.read(s.staff, s.noor))!;
-  assert.deepEqual(read.warnings.map((w) => [w.id, w.title, w.created_by_name, w.version, w.updated_at]), [[second, "Late twice", "Adel Admin", 1, null], [id, "Not appearing for interview", "Sara Staff", 1, null]], "newest first, with who warned");
+  assert.deepEqual(read.warnings.map((w) => [w.id, w.title, w.created_by_name, w.version, w.updated_at, w.notice]), [[second, "Late twice", "Adel Admin", 1, null, "queued"], [id, "Not appearing for interview", "Sara Staff", 1, null, "queued"]], "newest first, with who warned and the notice queued");
   assert.deepEqual(read.tags, []);
 });
 
@@ -115,6 +122,67 @@ test("A02_LOCK a revocation in flight is waited for: the warning is refused once
     await revoke.query("ROLLBACK").catch(() => undefined);
     revoke.release();
   }
+});
+
+/** Delivers every due email through the real claim, after parking other suites' rows (as the comms reminder tests do). */
+async function deliver(port: FakeEmailPort, now = new Date()) {
+  await new EmailOutboxService(new PostgresEmailOutboxStore({ pool }), port, true, true).processDue(500, now);
+}
+const state = async (id: string) => (await pool.query<{ state: string }>("SELECT state FROM email_outbox WHERE idempotency_key = $1", [`person.warning:${id}`])).rows[0]?.state;
+
+test("A02_NOTICE no address, or an address not recorded as verified: the warning is saved and no notice is queued", async () => {
+  const s = await setup();
+  const noEmail = await person([{ orgId: OPS_ORG, role: "candidate", scope: "self" }], "No Email", false);
+  const unverified = await person([{ orgId: OPS_ORG, role: "candidate", scope: "self" }], "Unverified");
+  const refused = await person([{ orgId: OPS_ORG, role: "candidate", scope: "self" }], "Refused");
+  await verify(refused, false);
+  for (const who of [noEmail, unverified, refused]) {
+    const result = await store.warn(s.staff, who, { title: "Late", message: "M" });
+    assert.equal(result.kind, "warned", "the warning is saved whatever the email state");
+    const id = (result as { warningId: string; notice: string }).warningId;
+    assert.equal((result as { notice: string }).notice, "none", "no notice is queued");
+    assert.deepEqual(await outbox(`person.warning:${id}`), [], "no outbox row");
+    assert.equal((await pool.query("SELECT 1 FROM person_warning_notices WHERE warning_id = $1", [id])).rowCount, 0);
+    assert.deepEqual((await store.read(s.staff, who))!.warnings.map((w) => [w.title, w.notice]), [["Late", "none"]], "the page reads no notice");
+  }
+});
+
+test("A02_NOTICE_ADDRESS a notice queued for one address is suppressed at the claim once the address changed, even to a verified one", async () => {
+  const s = await setup();
+  const id = (await store.warn(s.staff, s.noor, { title: "Late", message: "M" }) as { warningId: string }).warningId;
+  await pool.query("UPDATE principals SET email = $2 WHERE id = $1", [s.noor, `${s.noor}-new@example.invalid`]);
+  await verify(s.noor);
+  await pool.query("UPDATE email_outbox SET state='suppressed' WHERE state IN ('pending','sending') AND idempotency_key <> $1", [`person.warning:${id}`]);
+  const port = new FakeEmailPort();
+  await deliver(port);
+  assert.equal(await state(id), "suppressed", "suppressed, never sent");
+  assert.equal(port.sent.filter((m) => m.to.startsWith(s.noor)).length, 0, "nothing sent to either address");
+  assert.equal((await store.read(s.staff, s.noor))!.warnings[0]!.notice, "not_sent", "the page says not delivered");
+
+  const other = await setup();
+  const kept = (await store.warn(other.staff, other.noor, { title: "Late", message: "M" }) as { warningId: string }).warningId;
+  await pool.query("DELETE FROM principal_email_verifications WHERE principal_id = $1", [other.noor]);
+  await verify(other.noor, false);
+  await pool.query("UPDATE email_outbox SET state='suppressed' WHERE state IN ('pending','sending') AND idempotency_key <> $1", [`person.warning:${kept}`]);
+  await deliver(port);
+  assert.equal(await state(kept), "suppressed", "the same address, no longer verified, is suppressed too");
+});
+
+test("A02_NOTICE_ONCE a verified current address gets the notice once, subject the title and body the message", async () => {
+  const s = await setup();
+  const id = (await store.warn(s.staff, s.noor, { title: "Late arrival", message: "Please arrive on time." }) as { warningId: string }).warningId;
+  await pool.query("UPDATE email_outbox SET state='suppressed' WHERE state IN ('pending','sending') AND idempotency_key <> $1", [`person.warning:${id}`]);
+  const port = new FakeEmailPort();
+  await deliver(port);
+  await deliver(port, new Date(Date.now() + 3_600_000));
+  assert.deepEqual(port.sent.filter((m) => m.to === `${s.noor}@example.invalid`).map((m) => [m.subject, m.body]), [["Late arrival", "Please arrive on time."]], "sent once");
+  assert.equal(await state(id), "sent");
+  assert.equal((await store.read(s.staff, s.noor))!.warnings[0]!.notice, "sent", "the page says delivered");
+  await store.correctWarning(s.staff, s.noor, id, { title: "Corrected", message: "x", expectedVersion: 1 });
+  await deliver(port, new Date(Date.now() + 7_200_000));
+  assert.equal(port.sent.filter((m) => m.to === `${s.noor}@example.invalid`).length, 1, "a correction sends nothing more");
+  await assert.rejects(pool.query("UPDATE person_warning_notices SET email_key = 'x' WHERE warning_id = $1", [id]), /recorded once/);
+  await assert.rejects(pool.query("DELETE FROM person_warning_notices WHERE warning_id = $1", [id]), /recorded once/);
 });
 
 test("A02_CASCADE deleting the person's principal removes their warnings, edits and tags with it", async () => {

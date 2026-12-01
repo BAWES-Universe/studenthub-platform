@@ -94,3 +94,26 @@ CREATE TRIGGER person_tags_guard BEFORE UPDATE ON person_tags
   FOR EACH ROW EXECUTE FUNCTION person_tags_guard();
 CREATE TRIGGER person_tags_no_delete BEFORE DELETE ON person_tags
   FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION person_tags_guard();
+
+-- The warning notice email (legacy CandidateWarning::afterSave emails the person only when their
+-- address is verified). Its own class, so no other account.notice traffic changes. A notice is
+-- queued only for a verified current address, and this row records which address that was: the
+-- outbox claim sends it only while that same address is still the person's current one and still
+-- verified, else the notice is suppressed. Warnings and their edits never depend on mail.
+INSERT INTO email_classes(class, transactional) VALUES ('person.warning', false);
+
+CREATE TABLE person_warning_notices (
+  warning_id  UUID PRIMARY KEY REFERENCES person_warnings (id) ON DELETE CASCADE,
+  email_key   TEXT NOT NULL CHECK (email_key <> ''),
+  queued_at   TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE FUNCTION person_warning_notices_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'a warning notice is recorded once, as queued' USING ERRCODE = '55000';
+END;
+$$;
+CREATE TRIGGER person_warning_notices_guard BEFORE UPDATE ON person_warning_notices
+  FOR EACH ROW EXECUTE FUNCTION person_warning_notices_guard();
+CREATE TRIGGER person_warning_notices_no_delete BEFORE DELETE ON person_warning_notices
+  FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION person_warning_notices_guard();

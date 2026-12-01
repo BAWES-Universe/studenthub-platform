@@ -30,6 +30,9 @@ try {
     ["report a duplicate tag as not found", page, "result.kind === \"duplicate\" ?", "false ?", "A02_TAGS"],
     ["remove a tag from a form with fields", page, "if (!body)\n            return refuse(ctx, service, g, 400, \"Fill in every field.\");", "", "A02_TAGS"],
     ["show the warning message unescaped", page, "warning-message\">${esc(w.message)}", "warning-message\">${w.message}", "A02_PAGE"],
+    ["say queued when no notice was queued", page, 'redirect(result.notice === "queued" ? "warned" : "warned_no_notice")', 'redirect("warned")', "A02_NOTICE"],
+    ["show a queued notice as delivered", page, 'queued: "Notice email: queued, not yet delivered"', 'queued: "Notice email: delivered"', "A02_WARN"],
+    ["take a multi-line title", page, "line(body.title, LIFECYCLE_LIMITS.title)", "text(body.title, LIFECYCLE_LIMITS.title)", "A02_WARN"],
     ["leave the page unlinked from the person page", ui, "login.lifecycle !== undefined ?", "false ?", "A02_PAGE"],
   ];
   for (const pattern of new Set(mutants.map((mutant) => mutant[4]))) assert.equal(run(pattern).status, 0, `baseline ${pattern}`);

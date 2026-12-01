@@ -4,8 +4,8 @@ import { EMAIL_CLASSES, EMAIL_TEMPLATES, EMAIL_VOLUME_THRESHOLD, EmailOutboxServ
   type ClaimedEmail, type EmailFailureCode, type EmailOutboxStore, type EmailVolumeCrossing, type EmailVolumeStore } from "../src/index.js";
 
 test("COMMS_EMAIL_CLASSES the class table says which classes are transactional", () => {
-  assert.deepEqual([...EMAIL_CLASSES], ["account.notice", "civil_id.result", "staff.morning_summary", "staff.firing_spike", "recruit.invitation", "person.birthday", "person.civil_id_expired", "person.civil_id_expiring", "person.bank_details_missing"]);
-  assert.deepEqual(EMAIL_CLASSES.map(c => [c, EMAIL_TEMPLATES[c].required]), [["account.notice", false], ["civil_id.result", true], ["staff.morning_summary", false], ["staff.firing_spike", false], ["recruit.invitation", false], ["person.birthday", false], ["person.civil_id_expired", false], ["person.civil_id_expiring", false], ["person.bank_details_missing", false]]);
+  assert.deepEqual([...EMAIL_CLASSES], ["account.notice", "civil_id.result", "staff.morning_summary", "staff.firing_spike", "recruit.invitation", "person.birthday", "person.civil_id_expired", "person.civil_id_expiring", "person.bank_details_missing", "person.warning"]);
+  assert.deepEqual(EMAIL_CLASSES.map(c => [c, EMAIL_TEMPLATES[c].required]), [["account.notice", false], ["civil_id.result", true], ["staff.morning_summary", false], ["staff.firing_spike", false], ["recruit.invitation", false], ["person.birthday", false], ["person.civil_id_expired", false], ["person.civil_id_expiring", false], ["person.bank_details_missing", false], ["person.warning", false]]);
 });
 
 test("COMMS_EMAIL_CIVIL_ID_RESULT parameters are closed and follow the staff decision rule", () => {
@@ -168,4 +168,13 @@ test("COMMS_EMAIL_PERSON_REMINDERS parameters are closed, and the emails greet b
   assert.equal(bank.subject, "Bank information is missing");
   assert.match(bank.body, /^Dear Sara,\n\nYour StudentHub account has no bank details on file\. Please add your bank details from your profile/);
   assert.doesNotMatch(bank.body, /IBAN|account number/i, "the email carries no bank value");
+});
+
+test("COMMS_EMAIL_PERSON_WARNING parameters are closed: a one-line title and a message, as person_warnings holds them", () => {
+  assert.deepEqual(validateTemplateParameters("person.warning", { title: "Late", message: "Line one\nLine two\twith a tab" }), { title: "Late", message: "Line one\nLine two\twith a tab" });
+  assert.deepEqual(validateTemplateParameters("person.warning", { title: "😀".repeat(100), message: "m".repeat(5000) }), { title: "😀".repeat(100), message: "m".repeat(5000) });
+  for (const bad of [{ title: "", message: "m" }, { title: " ", message: "m" }, { title: "t", message: " " }, { title: "a".repeat(101), message: "m" }, { title: "t", message: "m".repeat(5001) },
+    { title: "two\nlines", message: "m" }, { title: "t", message: "bell\u0007" }, { title: "t" }, { title: "t", message: "m", extra: "x" }, { heading: "t", message: "m" }, null])
+    assert.throws(() => validateTemplateParameters("person.warning", bad), /closed/, JSON.stringify(bad));
+  assert.deepEqual(EMAIL_TEMPLATES["person.warning"].render({ title: "Late arrival", message: "Please arrive on time." }), { subject: "Late arrival", body: "Please arrive on time." });
 });

@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
+import { emailVerifiedSql } from "./email-verification.js";
 
 /**
  * A-02 slice 1 (migration 0595): staff warn and tag a person, as legacy candidate_warning and candidate_tag.
  *
  * Legacy benchmark, BAWES-Universe/studenthub@55119d3: staff/modules/v1/controllers/CandidateController.php
  * (actionWarnCandidate, actionUpdateWarning, actionCandidateWarnings, actionAddTag, actionUpdateTags),
- * common/models/CandidateWarning.php (a new warning emails the person: subject the title, body the message),
+ * common/models/CandidateWarning.php (a new warning emails the person, subject the title and body the message, only when
+ * their email is verified),
  * common/models/CandidateTag.php and staff/models/Candidate.php updateTags.
  *
  * Every read and write re-reads the caller's grants inside its own transaction, locked FOR SHARE as the other
@@ -27,7 +29,10 @@ export interface PersonWarningRecord {
   readonly id: string; readonly title: string; readonly message: string;
   readonly created_by_name: string | null; readonly created_at: string;
   readonly version: number; readonly updated_by_name: string | null; readonly updated_at: string | null;
+  /** The notice email: none queued (no verified address then), queued and not yet delivered, delivered, or not delivered. */
+  readonly notice: PersonWarningNotice;
 }
+export type PersonWarningNotice = "none" | "queued" | "sent" | "not_sent";
 export interface PersonTagRecord {
   readonly id: string; readonly tag: string; readonly reason: string | null; readonly created_by_name: string | null; readonly created_at: string;
 }
@@ -36,7 +41,7 @@ export interface PersonLifecycle { readonly warnings: readonly PersonWarningReco
 export interface PersonWarningInput { readonly title: string; readonly message: string }
 export interface PersonTagInput { readonly tag: string; readonly reason: string }
 
-export type PersonWarnResult = { kind: "warned"; warningId: string } | { kind: "not_found" };
+export type PersonWarnResult = { kind: "warned"; warningId: string; notice: "queued" | "none" } | { kind: "not_found" };
 export type PersonWarningCorrectResult = { kind: "corrected"; version: number } | { kind: "not_found" } | { kind: "stale"; version: number };
 export type PersonTagResult = { kind: "tagged"; tagId: string } | { kind: "not_found" } | { kind: "duplicate" };
 export type PersonTagRemoveResult = { kind: "removed" } | { kind: "not_found" };
@@ -75,8 +80,10 @@ export class PostgresPersonLifecycleStore {
   async read(actorId: string, principalId: string): Promise<PersonLifecycle | null> {
     return this.#staffTransaction(actorId, principalId, async (c) => {
       const warnings = (await c.query<PersonWarningRecord>(
-        `SELECT id, title, message, ${NAME("w.created_by")} AS created_by_name, created_at, version, ${NAME("w.updated_by")} AS updated_by_name, updated_at
-         FROM person_warnings w WHERE principal_id = $1::text ORDER BY created_at DESC, id`, [principalId])).rows;
+        `SELECT w.id, w.title, w.message, ${NAME("w.created_by")} AS created_by_name, w.created_at, w.version, ${NAME("w.updated_by")} AS updated_by_name, w.updated_at,
+           CASE WHEN o.id IS NULL THEN 'none' WHEN o.state IN ('pending', 'sending') THEN 'queued' WHEN o.state = 'sent' THEN 'sent' ELSE 'not_sent' END AS notice
+         FROM person_warnings w LEFT JOIN email_outbox o ON o.class = 'person.warning' AND o.idempotency_key = 'person.warning:' || w.id::text AND o.recipient_principal_id = w.principal_id
+         WHERE w.principal_id = $1::text ORDER BY w.created_at DESC, w.id`, [principalId])).rows;
       const tags = (await c.query<PersonTagRecord>(
         `SELECT id, tag, reason, ${NAME("t.created_by")} AS created_by_name, created_at
          FROM person_tags t WHERE principal_id = $1::text AND removed_at IS NULL ORDER BY created_at DESC, id`, [principalId])).rows;
@@ -87,17 +94,25 @@ export class PostgresPersonLifecycleStore {
     });
   }
 
-  /** A new warning, and in the same transaction the person's warning email (legacy CandidateWarning::afterSave). */
+  /**
+   * A new warning. The warning is saved whatever the person's email state. In the same transaction, and only when the
+   * person's current address is recorded as verified (legacy CandidateWarning::afterSave), a person.warning notice is
+   * queued with the address it was queued for; the outbox claim sends it only while that address is still current and verified.
+   */
   async warn(actorId: string, principalId: string, input: PersonWarningInput): Promise<PersonWarnResult> {
     const id = (this.options.newId ?? randomUUID)();
-    const done = await this.#staffTransaction(actorId, principalId, async (c) => {
+    const done = await this.#staffTransaction(actorId, principalId, async (c): Promise<"queued" | "none"> => {
       await c.query("INSERT INTO person_warnings (id, principal_id, title, message, created_by) VALUES ($1::uuid, $2, $3, $4, $5)", [id, principalId, input.title, input.message, actorId]);
+      const address = (await c.query<{ key: string | null }>(
+        `SELECT principal_email_key(p.email) AS key FROM principals p WHERE p.id = $1::text AND ${emailVerifiedSql("p.id")}`, [principalId])).rows[0];
+      if (!address?.key) return "none";
+      await c.query("INSERT INTO person_warning_notices (warning_id, email_key) VALUES ($1::uuid, $2)", [id, address.key]);
       await c.query(`INSERT INTO email_outbox (class, recipient_principal_id, template_parameters, idempotency_key)
-        VALUES ('account.notice', $1, $2::jsonb, $3) ON CONFLICT (idempotency_key) DO NOTHING`,
-        [principalId, JSON.stringify({ heading: input.title, message: input.message }), `person.warning:${id}`]);
-      return true;
+        VALUES ('person.warning', $1, $2::jsonb, $3) ON CONFLICT (idempotency_key) DO NOTHING`,
+        [principalId, JSON.stringify({ title: input.title, message: input.message }), `person.warning:${id}`]);
+      return "queued";
     });
-    return done ? { kind: "warned", warningId: id } : { kind: "not_found" };
+    return done ? { kind: "warned", warningId: id, notice: done } : { kind: "not_found" };
   }
 
   /** A correction of the person's own warning; the replaced wording is kept. No email, as in legacy. */
