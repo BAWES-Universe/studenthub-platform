@@ -119,7 +119,14 @@ export function renderPipelinePage(body: PipelinePageBody): string {
   return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><p>${html(r.organizationName)} · ${html(r.storeName)} · ${r.headcount} needed · ${html(r.status)}</p><p>Recruiter: ${recruiter}${r.assignedAt ? ` (first assigned ${html(when(r.assignedAt))})` : ""}</p>${assign}${add}${columns}<p><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/notes">Notes and checklist</a> · <a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/invitations">Invitations</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a> · <a class="text-link" href="/recruit/staff/jobs?request=${html(r.requestId)}">Jobs</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}">Request details and activity</a> · <a class="text-link" href="/recruit/staff/requests">All requests</a></p></main>`;
 }
 
-const VIEW = /^\/recruit\/staff\/requests\/([^/]+)$/, ASSIGN = /^\/recruit\/staff\/requests\/([^/]+)\/assign$/, CARDS = /^\/recruit\/staff\/requests\/([^/]+)\/cards$/, MOVE = /^\/recruit\/staff\/cards\/([^/]+)\/move$/, LIMIT = 4096;
+function renderPipelineCardPage(request: PipelinePageBody["request"], card: PipelineCardView): string {
+  const name = html(card.personName === null ? "Unnamed person" : card.personName);
+  const person = card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name;
+  const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
+  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p><dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(request.storeName)}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
+}
+
+const VIEW = /^\/recruit\/staff\/requests\/([^/]+)$/, CARD_VIEW = /^\/recruit\/staff\/requests\/([^/]+)\/cards\/([^/]+)$/, ASSIGN = /^\/recruit\/staff\/requests\/([^/]+)\/assign$/, CARDS = /^\/recruit\/staff\/requests\/([^/]+)\/cards$/, MOVE = /^\/recruit\/staff\/cards\/([^/]+)\/move$/, LIMIT = 4096;
 
 function cookie(header: string | undefined) {
   for (const item of header?.split(";") ?? []) {
@@ -148,14 +155,14 @@ async function readBody(req: IncomingMessage): Promise<{ form: boolean; value: u
 
 export async function handleRecruitPipeline(req: IncomingMessage, res: ServerResponse, s: RecruitPipeline | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const path = new URL(req.url ?? "/", "http://x").pathname;
-  const view = VIEW.exec(path), assign = ASSIGN.exec(path), cards = CARDS.exec(path), move = MOVE.exec(path);
-  if (!view && !assign && !cards && !move) return false;
+  const view = VIEW.exec(path), cardView = CARD_VIEW.exec(path), assign = ASSIGN.exec(path), cards = CARDS.exec(path), move = MOVE.exec(path);
+  if (!view && !cardView && !assign && !cards && !move) return false;
   const send = (r: { status: number; body: unknown }) => {
     res.writeHead(r.status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", vary: "Accept" });
     res.end(JSON.stringify(r.body));
   };
   const pageError = (status: number) => write(status, "Pipeline", status === 401 ? "" : `<main id="main" class="error-page"><h1>${status === 404 ? "This request isn’t available to you." : status === 409 ? "That change isn’t allowed any more." : status === 400 ? "Some details were missing or not valid." : "The pipeline is unavailable. Please try again in a moment."}</h1><p><a class="text-link" href="/recruit/staff/requests">All requests</a></p></main>`);
-  const id = (m: RegExpExecArray) => { try { return decodeURIComponent(m[1]!); } catch { return ""; } };
+  const id = (m: RegExpExecArray, index = 1) => { try { return decodeURIComponent(m[index]!); } catch { return ""; } };
   try {
     if (!s || !origin) { wantsHtml ? pageError(503) : send({ status: 503, body: { error: "recruit_unavailable" } }); return true; }
     const session = cookie(req.headers.cookie);
@@ -165,6 +172,18 @@ export async function handleRecruitPipeline(req: IncomingMessage, res: ServerRes
       if (!wantsHtml) send(r);
       else if (r.status === 200) write(200, r.body.request.positionTitle, renderPipelinePage(r.body));
       else pageError(r.status);
+      return true;
+    }
+    if (cardView) {
+      if (req.method !== "GET") { send(NOT_FOUND); return true; }
+      const cardId = id(cardView, 2);
+      if (!isRecruitId(cardId)) { wantsHtml ? pageError(404) : send(NOT_FOUND); return true; }
+      const r = await s.view(session, id(cardView));
+      if (r.status !== 200) { wantsHtml ? pageError(r.status) : send(r); return true; }
+      const card = PIPELINE_STAGES.flatMap((stage) => r.body.stages[stage]).find((candidate) => candidate.cardId === cardId.toLowerCase());
+      if (!card) { wantsHtml ? pageError(404) : send(NOT_FOUND); return true; }
+      if (wantsHtml) write(200, card.personName ?? "Unnamed person", renderPipelineCardPage(r.body.request, card));
+      else send({ status: 200, body: { request: r.body.request, card } });
       return true;
     }
     if (req.method !== "POST") { send(NOT_FOUND); return true; }
