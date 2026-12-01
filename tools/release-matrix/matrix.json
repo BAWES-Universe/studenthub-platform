@@ -1150,7 +1150,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page. /recruiting/jobs is served by the existing /recruit/staff/jobs page; /recruiting/matches by the new /recruit/staff/matches page"
+          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page. /recruiting/jobs is served by the existing /recruit/staff/jobs page; /recruiting/matches by the new /recruit/staff/matches page. Built: PR #796 at ee64ac5c8972cf5da7c25a622ddd5aede27f9629"
         },
         "verified": {
           "state": "open"
