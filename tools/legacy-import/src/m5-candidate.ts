@@ -125,7 +125,9 @@ export function candidateLookupIds(sources: M5CandidateSources): { readonly cand
 export type CandidateWorkIssueCode = ImportIssueCode
   | "no_person" | "no_store" | "two_stores_one_day" | "pending_feedback" | "duplicate_ref"
   /** Session feedback whose session this run did not accept (not sent, refused or held): never attached to an older stored row. */
-  | "session_not_accepted";
+  | "session_not_accepted"
+  /** Day feedback whose day this run did not accept whole (a session not sent, refused or held, or an unusable row). */
+  | "day_not_accepted";
 export interface CandidateWorkIssue { readonly legacyRef: string; readonly code: CandidateWorkIssueCode }
 
 export interface CandidateWorkPlan {
@@ -142,6 +144,12 @@ export interface CandidateWorkPlan {
   readonly unplacedUnlinked: readonly string[];
   /** Per table, legacy rows whose id is not a usable reference: counted only, they can never reconcile. */
   readonly unaccounted: Readonly<Record<CandidateImportTable, number>>;
+  /**
+   * Per day decision (by its legacy ref), every legacy hour row of that candidate, store and day: its session
+   * ref, or null for a row whose id is not usable. The run writes the decision only when this run accepted
+   * every one, and the store then checks the day holds exactly these imported sessions.
+   */
+  readonly dayGroups: ReadonlyMap<string, readonly (string | null)[]>;
   /** Linked candidates (by legacy id) the plan imported anything for. */
   readonly people: number;
 }
@@ -245,6 +253,21 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
     if (placed) people.add(cid);
   }
 
+  // Every legacy hour row by candidate, store and day: under the session's own day and the row's date column,
+  // so a row the mapper refuses (or whose id is unusable) still makes its day partial.
+  const dayKey = (cid: string, sid: string, day: string) => `${cid}|${sid}|${day}`;
+  const dayRows = new Map<string, Set<string | null>>();
+  for (const [k, row] of sources.candidate_working_hour.entries()) {
+    const cid = legacyId(row.candidate_id), sid = legacyId(row.store_id);
+    if (!cid || !sid) continue;
+    const m = mapLegacyWorkingHour({ ...row, appeal_uuid: null } as never);
+    const ref = hourIds.ids[k] && !hourIds.shared.has(hourIds.ids[k]!) ? hourIds.ids[k]! : null;
+    for (const day of new Set([m.session?.workDate, typeof row.date === "string" ? row.date.slice(0, 10) : undefined])) {
+      if (day) dayRows.set(dayKey(cid, sid, day), (dayRows.get(dayKey(cid, sid, day)) ?? new Set()).add(ref));
+    }
+  }
+  const dayGroups = new Map<string, readonly (string | null)[]>();
+
   const decisions: WorkImportDecision[] = [];
   const feedbackIds = idsOf(sources.candidate_work_log_feedback, "cwlf_uuid", "cwlf:");
   for (const [k, row] of sources.candidate_work_log_feedback.entries()) {
@@ -264,6 +287,7 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
     if (!cid || !links.has(cid)) { issues.work_decisions.push({ legacyRef: ref, code: "no_person" }); continue; }
     const store = sid ? stores.get(sid) : undefined;
     if (!store) { issues.work_decisions.push({ legacyRef: ref, code: "no_store" }); continue; }
+    if (d.scope === "day") dayGroups.set(d.legacyRef, [...(dayRows.get(dayKey(cid, sid!, d.workDate)) ?? [])].sort((a, b) => (a ?? "") < (b ?? "") ? -1 : 1));
     decisions.push({
       legacyRef: d.legacyRef, personId: links.get(cid)!, orgId: store.orgId, storeId: store.storeId, workDate: d.workDate, scope: d.scope,
       sessionLegacyRef: d.legacySessionRef, outcome: d.outcome, reason: d.reason, note: d.note, rating: d.rating, notePublic: d.notePublic,
@@ -274,7 +298,7 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
     refs[t].sort();
     issues[t].sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0);
   }
-  return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), unplacedUnlinked, unaccounted, people: people.size };
+  return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), unplacedUnlinked, unaccounted, people: people.size, dayGroups };
 }
 
 // --- Run ---------------------------------------------------------------------------------------
@@ -342,10 +366,18 @@ export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPl
   const notAccepted = new Set([...work_sessions.conflicts, ...work_sessions.refused].map((x) => x.legacyRef));
   const sentSessions = new Set(plan.sessions.map((x) => x.legacyRef));
   const accepted = (ref: string | null) => ref !== null && sentSessions.has(ref) && !notAccepted.has(ref);
-  const decisions = plan.decisions.filter((d) => d.scope !== "session" || accepted(d.sessionLegacyRef));
+  // Day feedback goes only when this run accepted every legacy session of that day; the store then names
+  // exactly those sessions and refuses the decision if the day holds any other imported session.
+  const dayOf = (d: WorkImportDecision) => plan.dayGroups.get(d.legacyRef) ?? [];
+  const dayAccepted = (d: WorkImportDecision) => dayOf(d).every((r) => r !== null && accepted(r));
+  const decisions = plan.decisions
+    .filter((d) => d.scope === "session" ? accepted(d.sessionLegacyRef) : dayAccepted(d))
+    .map((d) => d.scope === "day" ? { ...d, daySessionLegacyRefs: dayOf(d) as readonly string[] } : d);
+  const sentDecisions = new Set(decisions.map((d) => d.legacyRef));
   const issues: Record<CandidateImportTable, readonly CandidateWorkIssue[]> = {
     ...plan.issues,
-    work_decisions: [...plan.issues.work_decisions, ...plan.decisions.filter((d) => !decisions.includes(d)).map((d) => ({ legacyRef: d.legacyRef, code: "session_not_accepted" as const }))]
+    work_decisions: [...plan.issues.work_decisions, ...plan.decisions.filter((d) => !sentDecisions.has(d.legacyRef))
+      .map((d) => ({ legacyRef: d.legacyRef, code: d.scope === "session" ? "session_not_accepted" as const : "day_not_accepted" as const }))]
       .sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0),
   };
   const results: Record<CandidateImportTable, WorkImportResult> = {

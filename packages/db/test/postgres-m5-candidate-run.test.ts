@@ -54,7 +54,10 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
       candidate_working_hour: [hour(`${tag}-1`, cand, legacyStore, "2026-11-01", 1), hour(`${tag}-2`, cand, legacyStore, "2026-11-02", 2),
         hour(`${tag}-3`, ghost, legacyStore, "2026-11-01", 1), hour(`${tag}-4`, cand, unmapped, "2026-10-20", 1)],
       candidate_work_log_feedback: [{ cwlf_uuid: `${tag}-f`, candidate_id: cand, store_id: legacyStore, date: "2026-11-01", candidate_working_hour_uuid: `${tag}-1`,
-        status: 1, note: null, reason: null, is_public: 0, rating: 4, created_by: 9, created_at: "2026-11-01 12:00:00" }],
+        status: 1, note: null, reason: null, is_public: 0, rating: 4, created_by: 9, created_at: "2026-11-01 12:00:00" },
+        // Day feedback on 2 November: its one session is accepted, so it is written naming exactly that session.
+        { cwlf_uuid: `${tag}-d2`, candidate_id: cand, store_id: legacyStore, date: "2026-11-02", candidate_working_hour_uuid: null,
+          status: 2, note: null, reason: "late", is_public: 0, rating: null, created_by: 9, created_at: "2026-11-02 12:00:00" }],
       candidate_working_date: [],
     } as unknown as M5CandidateSources;
 
@@ -66,7 +69,7 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
 
     const plan = planCandidateWork(sources, links, stores);
     const first = await runCandidateWork(store, plan);
-    assert.deepEqual([first.tables.work_assignments.inserted, first.tables.work_sessions.inserted, first.tables.work_decisions.inserted], [1, 2, 1]);
+    assert.deepEqual([first.tables.work_assignments.inserted, first.tables.work_sessions.inserted, first.tables.work_decisions.inserted], [1, 2, 2]);
     assert.deepEqual(first.refs.work_sessions.issues, { no_person: [`cwh:${tag}-3`], no_store: [`cwh:${tag}-4`] });
     assert.ok(![`cwh:${tag}-3`, `cwh:${tag}-4`].some((r) => first.refs.work_sessions.missing.includes(r)), "reported rows are skipped, not missing");
 
@@ -78,7 +81,7 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
     assert.deepEqual(session, { status: "approved", decided: true }, "the imported decision is linked to its session");
 
     const again = await runCandidateWork(store, plan);
-    assert.deepEqual([again.tables.work_assignments.unchanged, again.tables.work_sessions.unchanged, again.tables.work_decisions.unchanged], [1, 2, 1]);
+    assert.deepEqual([again.tables.work_assignments.unchanged, again.tables.work_sessions.unchanged, again.tables.work_decisions.unchanged], [1, 2, 2]);
     assert.deepEqual([again.tables.work_sessions.inserted, again.tables.work_sessions.conflicts], [0, 0]);
 
     // Legacy later changed hour 1 and added new feedback on it: the session is held, and neither its old
@@ -86,16 +89,27 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
     const before = (await pool.query("SELECT s.ended_at, s.decision_id, (SELECT count(*)::int FROM work_decisions d WHERE s.id = ANY(d.session_ids)) AS decisions FROM work_sessions s WHERE legacy_ref = $1", [`cwh:${tag}-1`])).rows[0];
     const changed = { ...sources,
       candidate_working_hour: sources.candidate_working_hour.map((h) => (h as { candidate_working_hour_uuid: string }).candidate_working_hour_uuid === `${tag}-1` ? { ...h, end_time: "2026-11-01 11:00:00", total_time: 7200 } : h),
-      candidate_work_log_feedback: [...sources.candidate_work_log_feedback, { ...sources.candidate_work_log_feedback[0], cwlf_uuid: `${tag}-g`, status: 2, created_at: "2026-11-01 13:00:00" }],
+      candidate_work_log_feedback: [...sources.candidate_work_log_feedback, { ...sources.candidate_work_log_feedback[0], cwlf_uuid: `${tag}-g`, status: 2, created_at: "2026-11-01 13:00:00" },
+        { ...sources.candidate_work_log_feedback[0], cwlf_uuid: `${tag}-d1`, candidate_working_hour_uuid: null, status: 1, created_at: "2026-11-01 14:00:00" }],
     } as unknown as M5CandidateSources;
     const held = await runCandidateWork(store, planCandidateWork(changed, links, stores));
     assert.equal(held.tables.work_sessions.conflicts, 1);
-    assert.deepEqual(held.refs.work_decisions.issues, { session_not_accepted: [`cwlf:${tag}-f`, `cwlf:${tag}-g`] });
-    assert.deepEqual([held.tables.work_decisions.inserted, held.tables.work_decisions.unchanged], [0, 0]);
+    // Day feedback on the held session's day is held too; the other day's decision is unchanged.
+    assert.deepEqual(held.refs.work_decisions.issues, { day_not_accepted: [`cwlf:${tag}-d1`], session_not_accepted: [`cwlf:${tag}-f`, `cwlf:${tag}-g`] });
+    assert.deepEqual([held.tables.work_decisions.inserted, held.tables.work_decisions.unchanged], [0, 1]);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM work_decisions WHERE legacy_ref = $1", [`cwlf:${tag}-d1`])).rows[0].n, 0, "no new day decision");
     assert.deepEqual(held.refs.work_decisions.held, [`cwlf:${tag}-f`], "the earlier decision stays held, never verified");
     assert.equal(held.complete, false);
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM work_decisions WHERE legacy_ref = $1", [`cwlf:${tag}-g`])).rows[0].n, 0);
     assert.deepEqual((await pool.query("SELECT s.ended_at, s.decision_id, (SELECT count(*)::int FROM work_decisions d WHERE s.id = ANY(d.session_ids)) AS decisions FROM work_sessions s WHERE legacy_ref = $1", [`cwh:${tag}-1`])).rows[0],
-      before, "the held session and its decisions are unchanged");
+      before, "the held session and its decisions are unchanged: no new decision names it and it is not relinked");
+    const named = (await pool.query("SELECT array_length(session_ids, 1) AS n FROM work_decisions WHERE legacy_ref = $1", [`cwlf:${tag}-d2`])).rows[0];
+    assert.equal(named.n, 1, "the day decision names exactly its day's session");
+
+    // The store refuses a day decision whose day holds other imported sessions than the run named.
+    const plan2 = planCandidateWork(changed, links, stores);
+    const d2 = plan2.decisions.find((d) => d.legacyRef === `cwlf:${tag}-d2`)!;
+    const wrong = await store.importDecisions([{ ...d2, legacyRef: `cwlf:${tag}-dx`, daySessionLegacyRefs: [] }]);
+    assert.deepEqual(wrong.refused, [{ legacyRef: `cwlf:${tag}-dx`, code: "day_mismatch" }]);
   } finally { await target.close(); }
 });

@@ -23,7 +23,8 @@ export interface WorkImportResult {
   readonly refused: readonly { readonly legacyRef: string; readonly code: WorkImportRefusal }[];
 }
 /** `unknown_digest`: the row was imported before digests were kept (0508), so it is held, never compared or overwritten. */
-export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest";
+/** `day_mismatch`: a day decision whose day holds other imported sessions than the run named. */
+export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest" | "day_mismatch";
 export interface WorkImportPlacement {
   readonly legacyRef: string; readonly personId: string; readonly orgId: string; readonly storeId: string;
   readonly startDate: IsoDate; readonly endDate: IsoDate | null; readonly payContractId: string | null;
@@ -40,6 +41,11 @@ export interface WorkImportDecision {
   readonly scope: "session" | "day";
   /** The session a session-scope decision names; day decisions name the day's imported sessions. */
   readonly sessionLegacyRef: string | null;
+  /**
+   * For a day decision, the legacy refs of exactly the imported sessions the day must hold; when given, a day
+   * holding any other imported session (or missing one) is refused `day_mismatch` and nothing is written.
+   */
+  readonly daySessionLegacyRefs?: readonly string[];
   readonly outcome: "approved" | "rejected"; readonly reason: string | null; readonly note: string | null; readonly rating: number | null;
   readonly notePublic: boolean; readonly decidedBy: string | null; readonly legacyDecidedBy: string | null; readonly decidedAt: string | null;
 }
@@ -187,6 +193,11 @@ export class PostgresWorkImportStore {
         : await client.query<{ id: string }>(`SELECT id FROM work_sessions WHERE source = 'import' AND person_principal_id = $1 AND org_id = $4 AND store_id = $2
             AND work_date = $3::date AND deleted_at IS NULL ORDER BY started_at, id`, [row.personId, row.storeId, row.workDate, row.orgId]);
       if (row.scope === "session" && sessions.length === 0) { tally.refused.push({ legacyRef: row.legacyRef, code: "no_session" }); return; }
+      if (row.scope === "day" && row.daySessionLegacyRefs !== undefined) {
+        const { rows: day } = await client.query<{ legacy_ref: string | null }>("SELECT legacy_ref FROM work_sessions WHERE id = ANY($1::uuid[])", [sessions.map((x) => x.id)]);
+        const held = day.map((x) => x.legacy_ref ?? "").sort().join("\n"), named = [...new Set(row.daySessionLegacyRefs)].sort().join("\n");
+        if (held !== named) { tally.refused.push({ legacyRef: row.legacyRef, code: "day_mismatch" }); return; }
+      }
       await guarded(client, () => client.query(`INSERT INTO work_decisions(id, org_id, store_id, person_principal_id, work_date, scope, outcome, session_ids, reason, note, rating,
         note_public, decided_by, decided_at, legacy_ref, legacy_digest, legacy_decided_by)
         VALUES($1,$2,$3,$4,$5::date,$6,$7,$8::uuid[],$9,$10,$11,$12,$13,coalesce($14::timestamptz, clock_timestamp()),$15,$16,$17)`,
