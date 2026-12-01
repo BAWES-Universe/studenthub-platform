@@ -570,6 +570,21 @@ export const RUN_OUTCOME_TEXT = Object.freeze({
 // installed revision runs the card again; a crashed run's lock is cleared by hand.
 export const MERGE_HOLD_RECOVERY = "A merge-attempt HOLD is terminal for its attempt: a new installed revision re-arms the card, and a stale /run/lock/shu-card-run.lock is cleared by hand.";
 
+// GPT #393: one bounded line of what a timed-out landing wait was waiting on.
+function landingWaitLine(wait) {
+  if (!wait || typeof wait !== "object") return null;
+  const minutes = (s) => (Number.isFinite(s) ? `${Math.round(s / 60)} min` : "?");
+  const pending = wait.pending;
+  const checks = (pending?.checks ?? []).map((c) => `${c.app ?? "?"}/${c.name ?? "?"} ${c.status ?? "?"}${c.run_id ? ` run ${c.run_id}` : ""}`);
+  const statuses = (pending?.statuses ?? []).map((s) => `${s.context ?? "?"} ${s.state ?? "?"}`);
+  const more = (shown, total) => (Number.isInteger(total) && total > shown ? ` (+${total - shown} more)` : "");
+  const parts = [`head ${wait.head ?? "?"}`, `round ${wait.round ?? "?"}`, `${minutes(wait.elapsed_s)} of ${minutes(wait.allowed_s)}`,
+    `this head ${minutes(wait.round_elapsed_s)} of ${minutes(wait.round_allowance_s)}`];
+  if (checks.length) parts.push(`pending checks: ${checks.join(", ")}${more(checks.length, pending.checks_total)}`);
+  if (statuses.length) parts.push(`pending statuses: ${statuses.join(", ")}${more(statuses.length, pending.statuses_total)}`);
+  return `Landing wait: ${plainReason(parts.join("; "))}`;
+}
+
 function landingLines(land) {
   const code = land.outcome === "MERGE_HOLD" && land.hold_code ? `MERGE_HOLD ${plainReason(land.hold_code)}` : land.outcome;
   const lines = [`Landing: ${code}, ${RUN_OUTCOME_TEXT[land.outcome] ?? "an outcome this runner does not know"}.`];
@@ -582,6 +597,8 @@ function landingLines(land) {
   // merged, and only a MERGED outcome is a confirmed merge.
   if (where.length) lines.push(land.outcome === "MERGED" ? `Landed: ${where.join("; ")}.` : `Merge not confirmed: ${where.join("; ")}; this landing did not confirm a merge.`);
   if (land.reason) lines.push(`Landing reason: ${plainReason(land.reason)}`);
+  const wait = landingWaitLine(land.wait);
+  if (wait) lines.push(wait);
   for (const thread of land.threads?.settled ?? []) {
     lines.push(`Settled review thread: ${plainReason(`${thread.bot} ${thread.severity} ${thread.url}`)}`);
   }
