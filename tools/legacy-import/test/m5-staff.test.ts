@@ -154,3 +154,79 @@ test("the run writes questions before answers, in batches, and is complete only 
   const partial = await runStaffWork(fake(), one);
   assert.deepEqual([partial.clean, partial.complete, partial.tables.work_staff_sessions.skipped, partial.tables.work_staff_sessions.issues], [false, true, 1, { no_staff: 1 }]);
 });
+
+/** A fake work store over a map of legacy refs per table, as the store holds them. */
+function store(held = new Map<string, Set<string>>()) {
+  const write = (table: string) => async (rows: readonly { legacyRef: string }[]) => {
+    const set = held.get(table) ?? new Set<string>(); held.set(table, set);
+    let inserted = 0, unchanged = 0;
+    for (const r of rows) { if (set.has(r.legacyRef)) unchanged++; else { set.add(r.legacyRef); inserted++; } }
+    return { inserted, unchanged, updated: 0, conflicts: [], refused: [] };
+  };
+  return {
+    held,
+    importStandupQuestions: write("work_standup_questions"), importStaffSessions: write("work_staff_sessions"),
+    importStandupAnswers: write("work_standup_answers"), importStaffHours: write("work_staff_hours_per_day"),
+    reconcileStaffImport: async (table: string, refs: readonly string[], reported: readonly string[] = [], heldRefs: readonly string[] = []) => {
+      const here = held.get(table) ?? new Set<string>();
+      const missing = refs.filter((r) => !here.has(r) && !reported.includes(r)), skipped = refs.filter((r) => !here.has(r) && reported.includes(r));
+      const h = refs.filter((r) => here.has(r) && heldRefs.includes(r)), covered = refs.filter((r) => here.has(r)).length;
+      return { table: table as never, legacy: refs.length, imported: here.size, missing, skipped, extra: [...here].filter((r) => !refs.includes(r)),
+        covered, held: h, verified: covered - h.length, clean: !missing.length && !skipped.length && !h.length };
+    },
+  };
+}
+
+test("a row imported before that no longer qualifies is held, never verified: the old row stays and the run is not complete", async () => {
+  const src = sources();
+  const both = matcher([{ id: "p1", email: "staff1@example.invalid" }, { id: "p2", email: "staff2@example.invalid" }]).match;
+  const db = store();
+  const first = await runStaffWork(db, planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, both, OPERATOR)));
+  assert.equal(first.complete, true);
+  // Staff 2 has since lost the operator grant: their rows are no longer written, but the earlier ones remain.
+  const one = matcher([{ id: "p1", email: "staff1@example.invalid" }, { id: "p2", email: "staff2@example.invalid", operator: false }]).match;
+  const again = await runStaffWork(db, planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, one, OPERATOR)));
+  assert.deepEqual([again.clean, again.complete], [false, false]);
+  for (const [table, ref] of [["work_staff_sessions", "s-2"], ["work_standup_answers", "a-2"], ["work_staff_hours_per_day", "staff:2"]] as const) {
+    assert.deepEqual(again.refs[table].held, [ref], table);
+    assert.equal(again.tables[table].verified, 1, `${table}: only the still-qualifying row verifies`);
+  }
+  assert.ok(db.held.get("work_staff_sessions")!.has("s-2"), "nothing is deleted");
+  // A non-blocking rule (imported anyway) is never held.
+  const mismatch = sources({ staff_work_session: [session("s-1", 1, { total_minutes: 90 }), session("s-2", 2)] });
+  const m = await runStaffWork(store(), planStaffWork(mismatch, await resolveStaff(staffCandidates(mismatch.staff).candidates, both, OPERATOR)));
+  assert.deepEqual([m.tables.work_staff_sessions.held, m.tables.work_staff_sessions.issues, m.complete], [0, { minutes_mismatch: 1 }, true]);
+});
+
+test("two open sessions for one person and day are both held for disposition, whatever order legacy returns them in", async () => {
+  const { match } = matcher([{ id: "p1", email: "staff1@example.invalid" }]);
+  const open = (uuid: string, at: string) => session(uuid, 1, { total_minutes: null, created_at: `2026-11-01 ${at}` });
+  const outcome = async (rows: Record<string, unknown>[]) => {
+    const src = sources({ staff: [staffRow(1)], staff_work_session: rows, daily_standup_answer: [] });
+    const plan = planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, match, OPERATOR));
+    return { written: plan.sessions.map((s) => s.legacyRef), issues: plan.issues.work_staff_sessions };
+  };
+  const forward = await outcome([open("o-1", "09:00:00"), open("o-2", "13:00:00"), session("c-1", 1)]);
+  const backward = await outcome([session("c-1", 1), open("o-2", "13:00:00"), open("o-1", "09:00:00")]);
+  assert.deepEqual(forward, backward);
+  assert.deepEqual(forward, { written: ["c-1"], issues: [{ legacyRef: "o-1", code: "open_twice" }, { legacyRef: "o-2", code: "open_twice" }] });
+  // One open session on a day is imported open, as legacy showed it.
+  assert.deepEqual((await outcome([open("o-1", "09:00:00")])).written, ["o-1"]);
+});
+
+test("an id that cannot be a reference is counted, never prefixed into one; an id two rows share is held for both", async () => {
+  const { match } = matcher([{ id: "p1", email: "staff1@example.invalid" }]);
+  const src = sources({
+    staff: [staffRow(1)],
+    staff_work_session: [session("s-1", 1), session("", 1), { ...session("x", 1), work_session_uuid: null }, session("bad id", 1), session("d-1", 1), session("d-1", 1, { created_at: "2026-11-02 09:00:00" })],
+    daily_standup_answer: [],
+  });
+  const plan = planStaffWork(src, await resolveStaff(staffCandidates(src.staff).candidates, match, OPERATOR));
+  assert.equal(plan.unaccounted.work_staff_sessions, 3);
+  assert.deepEqual(plan.legacyRefs.work_staff_sessions, ["s-1", "d-1", "d-1"]);
+  assert.deepEqual(plan.sessions.map((s) => s.legacyRef), ["s-1"]);
+  assert.deepEqual(plan.issues.work_staff_sessions, [{ legacyRef: "d-1", code: "duplicate_ref" }, { legacyRef: "d-1", code: "duplicate_ref" }]);
+  const out = await runStaffWork(store(), plan);
+  assert.deepEqual([out.tables.work_staff_sessions.unaccounted, out.tables.work_staff_sessions.clean, out.complete], [3, false, false]);
+  assert.ok(!JSON.stringify(out.tables).includes("bad id"), "no raw id in the counts");
+});
