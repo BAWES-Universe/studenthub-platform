@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import { Readable } from "node:stream";
+import { test } from "node:test";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createRecruitPipeline, handleRecruitPipeline, type RecruitPipeline, type RecruitPipelineStore } from "../src/recruit/pipeline-http.js";
+
+const ORIGIN = "https://studenthub.example.invalid", SESSION = "s".repeat(43);
+const REQUEST = "123e4567-e89b-42d3-a456-426614174000", CARD = "223e4567-e89b-42d3-a456-426614174000";
+const OTHER_CARD = "323e4567-e89b-42d3-a456-426614174000", FULLTIMER = "423e4567-e89b-42d3-a456-426614174000";
+const calls: string[] = [];
+
+const row = {
+  request: { id: REQUEST, org_name: "Co <org>", store_name: "Store & Sons", position_title: "Cook > Lead", headcount: 1, status: "filling" as const, assigned_recruiter_principal_id: null, recruiter_name: null, assigned_at: null },
+  cards: [
+    { id: OTHER_CARD, person_principal_id: "other", person_name: "Other", stage: "suggested" as const, updated_at: "2026-01-01T00:00:00.000Z" },
+    { id: CARD, person_principal_id: null, fulltimer_id: FULLTIMER, person_name: "Aisha <script>", stage: "contacted" as const, updated_at: "2026-02-01T00:00:00.000Z" },
+  ],
+  events: [
+    { card_id: CARD, from_stage: "suggested" as const, to_stage: "contacted" as const, actor_name: "Recruiter & One", at: "2026-02-02T12:30:00.000Z" },
+    { card_id: CARD, from_stage: null, to_stage: "suggested" as const, actor_name: null, at: "2026-02-01T10:15:00.000Z" },
+  ],
+  canAssign: true, canMove: true, canPlacePeople: true, recruiters: [],
+};
+
+function makeStore(view: RecruitPipelineStore["view"] = async (_principal, requestId) => {
+  calls.push(`view:${requestId}`);
+  return requestId === REQUEST ? row : null;
+}): RecruitPipelineStore {
+  return {
+    view,
+    assign: async () => { calls.push("assign"); return { kind: "not_found" }; },
+    addCard: async () => { calls.push("addCard"); return { kind: "not_found" }; },
+    addFulltimerCard: async () => { calls.push("addFulltimerCard"); return { kind: "not_found" }; },
+    move: async () => { calls.push("move"); return { kind: "not_found" }; },
+  };
+}
+
+const service = (store = makeStore()) => createRecruitPipeline({ sessions: { get: async (id) => id === SESSION ? { id, personId: "staff" } : undefined }, store });
+
+async function call(path: string, options: { method?: string; html?: boolean; cookie?: string; service?: RecruitPipeline | null; origin?: string } = {}) {
+  const req = Readable.from([]) as IncomingMessage;
+  req.url = path; req.method = options.method ?? "GET";
+  req.headers = { cookie: options.cookie === undefined ? `__Host-studenthub_session=${SESSION}` : options.cookie, accept: options.html ? "text/html" : "application/json" };
+  let status = 0, payload = "", headers: Record<string, string> = {}, page: { status: number; title: string; body: string } | undefined;
+  const fake = { headersSent: false, writeHead(code: number, value: Record<string, string>) { status = code; headers = value; fake.headersSent = true; return fake; }, end(chunk?: string) { payload = chunk ?? ""; return fake; }, destroy() { return fake; } };
+  const selectedService = options.service === null ? undefined : options.service ?? service();
+  const handled = await handleRecruitPipeline(req, fake as unknown as ServerResponse, selectedService, options.origin === undefined ? ORIGIN : options.origin, (s, title, body) => { page = { status: s, title, body }; }, options.html ?? false);
+  return { handled, status: page?.status ?? status, headers, payload, json: payload ? JSON.parse(payload) as unknown : undefined, page };
+}
+
+test("PIPECARD_SHOW the selected full-timer card renders as HTML and JSON", async () => {
+  calls.length = 0;
+  const path = `/recruit/staff/requests/${REQUEST}/cards/${CARD.toUpperCase()}`;
+  const shown = await call(path, { html: true });
+  assert.equal(shown.status, 200);
+  assert.ok(shown.page?.body.includes("<h1><a"), "PIPECARD_SHOW the person's escaped name is the heading");
+  assert.equal(shown.page?.body.includes("Aisha <script>"), false, "PIPECARD_SHOW the person's name stays escaped");
+  for (const value of ["Aisha &lt;script&gt;", "(full-timer)", `/recruit/staff/fulltimers/${FULLTIMER}`, "Contacted", "Cook &gt; Lead", "Co &lt;org&gt;", "Store &amp; Sons", `/recruit/staff/requests/${REQUEST}`, "Recruiter &amp; One"]) assert.ok(shown.page?.body.includes(value), `shows ${value}`);
+  const first = shown.page!.body.indexOf("2026-02-01 10:15"), second = shown.page!.body.indexOf("2026-02-02 12:30");
+  assert.ok(first >= 0 && second > first, "history is oldest first");
+  assert.ok(shown.page?.body.includes('datetime="2026-02-01T10:15:00.000Z"'));
+  assert.ok(shown.page?.body.includes("Suggested → Contacted"));
+  const unnamedStore = makeStore(async () => ({ ...row, cards: [{ ...row.cards[1]!, person_name: null }] }));
+  const unnamed = await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { html: true, service: service(unnamedStore) });
+  assert.ok(unnamed.page?.body.includes(">Unnamed person</a> (full-timer)</h1>"));
+  const json = await call(path);
+  assert.equal(json.status, 200);
+  assert.deepEqual(json.json, { request: { requestId: REQUEST, organizationName: row.request.org_name, storeName: row.request.store_name, positionTitle: row.request.position_title, headcount: 1, status: "filling", recruiter: null, assignedAt: null }, card: { cardId: CARD, personId: null, fulltimerId: FULLTIMER, personName: row.cards[1]!.person_name, stage: "contacted", allowedMoves: ["interviewing", "offered", "withdrawn"], history: [{ from: null, to: "suggested", actor: null, at: "2026-02-01T10:15:00.000Z" }, { from: "suggested", to: "contacted", actor: "Recruiter & One", at: "2026-02-02T12:30:00.000Z" }] } });
+});
+
+test("PIPECARD_READONLY the card detail has no forms or pipeline controls", async () => {
+  const body = (await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { html: true })).page!.body;
+  assert.equal(/<form\b|<button\b|\/move\b|\/assign\b|Suggest a full-timer|Add a person/.test(body), false, "PIPECARD_READONLY no move forms render on detail");
+  for (const method of ["HEAD", "POST", "PUT", "DELETE"]) assert.deepEqual((await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { method })).json, { error: "not_found" });
+});
+
+test("PIPECARD_INHERITS selects only the requested card from one authorized view", async () => {
+  calls.length = 0;
+  const selected = await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`);
+  assert.equal((selected.json as { card: { cardId: string } }).card.cardId, CARD, "PIPECARD_INHERITS the requested card is selected");
+  assert.deepEqual(calls, [`view:${REQUEST}`], "only view is called once");
+  for (const id of ["not-a-recruit-id", "523e4567-e89b-42d3-a456-426614174000"]) {
+    calls.length = 0;
+    const missing = await call(`/recruit/staff/requests/${REQUEST}/cards/${id}`);
+    assert.deepEqual(missing.json, { error: "not_found" });
+    assert.deepEqual(calls, id.startsWith("not-") ? [] : [`view:${REQUEST}`]);
+  }
+  const otherRequest = "623e4567-e89b-42d3-a456-426614174000";
+  assert.deepEqual((await call(`/recruit/staff/requests/${otherRequest}/cards/${CARD}`)).json, { error: "not_found" });
+  const pipeline404 = await call(`/recruit/staff/requests/${otherRequest}`, { html: true });
+  const detail404 = await call(`/recruit/staff/requests/${otherRequest}/cards/${CARD}`, { html: true });
+  assert.equal(detail404.page?.body, pipeline404.page?.body);
+});
+
+test("PIPECARD_DENY card detail inherits pipeline authentication responses", async () => {
+  for (const html of [false, true]) {
+    const pipeline = await call(`/recruit/staff/requests/${REQUEST}`, { html, cookie: "" });
+    const detail = await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { html, cookie: "" });
+    assert.deepEqual(html ? detail.page : { status: detail.status, payload: detail.payload }, html ? pipeline.page : { status: pipeline.status, payload: pipeline.payload });
+  }
+});
+
+test("PIPECARD_PASSTHROUGH existing and deeper pipeline paths retain their dispatch", async () => {
+  assert.equal((await call(`/recruit/staff/requests/${REQUEST}`)).status, 200);
+  assert.equal((await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}/x`)).handled, false);
+  assert.equal((await call(`/recruit/staff/requests/${REQUEST}/assign`, { method: "GET" })).status, 404);
+  assert.equal((await call(`/recruit/staff/requests/${REQUEST}/cards`, { method: "GET" })).status, 404);
+  assert.equal((await call(`/recruit/staff/cards/${CARD}/move`, { method: "GET" })).status, 404);
+});
+
+test("PIPECARD_UNAVAILABLE detail reports view and configuration failures as unavailable", async () => {
+  const throwing = service(makeStore(async () => { throw new Error("private stack marker"); }));
+  for (const html of [false, true]) {
+    const result = await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { html, service: throwing });
+    assert.equal(result.status, 503, "PIPECARD_UNAVAILABLE a thrown view remains 503");
+    assert.equal((result.page?.body ?? result.payload).includes("private stack marker"), false);
+    const absentService = await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { html, service: null });
+    assert.equal(absentService.status, 503);
+    const absentOrigin = await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { html, origin: "" });
+    assert.equal(absentOrigin.status, 503);
+  }
+});
