@@ -45,6 +45,7 @@ export type GatewayRouteLogin = BrowserLoginApplication & {
   readonly civilIdReview?: CivilIdReviewHttpService;
   readonly area?: AreaHttp;
   readonly people?: PeopleDirectoryPage;
+  readonly lifecycle?: import("../person-lifecycle.js").PersonLifecycleHttp;
   readonly organizationProfile?: OrganizationProfile;
   readonly organizationStatus?: OrganizationStatus;
   readonly organizationCommercialTerms?: OrganizationCommercialTerms;
@@ -82,6 +83,7 @@ export type GatewayRouteLogin = BrowserLoginApplication & {
   readonly financeSettled?: import("../billing/finance-settled-http.js").FinanceSettledHttp;
   readonly financeContracts?: import("../billing/finance-contracts-http.js").FinanceContractsHttp;
   readonly platformOperations?: import("../platform/operations-page.js").PlatformOperations;
+  readonly storeDocumentViews?: import("../../../../packages/private-documents/src/store-delivery.js").StoreDocumentAuditPort;
   readonly platformIntegrations?: import("../platform/integrations-page.js").PlatformIntegrations;
 };
 
