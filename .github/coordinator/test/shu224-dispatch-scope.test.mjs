@@ -1279,7 +1279,22 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   // link/<id>) are cut the same way as SHU-796 and SHU-797, and stay off every
   // file an open lane pull request owns at the time of cutting.
   for (const id of ["SHU-802", "SHU-803", "SHU-804"]) assert.ok(!contracts[id].initial_build_paths.some((path) => ["apps/gateway/src/recruit/pipeline-http.ts", "apps/gateway/src/work/store-documents-page.ts", "apps/gateway/src/person-merge.ts", "apps/gateway/src/web-ui.ts"].includes(path) || path.startsWith("apps/gateway/src/work/") || path.startsWith("apps/gateway/src/universe/")), `SHU-224: ${id} stays off files open lane pull requests own`);
-  assert.match(contracts["SHU-802"].acceptance, /shows the company's terms only: no candidate rate, no candidate total, no transfer cost and no candidate id/, "SHU-224: SHU-802 shows only the company's terms");
+  // SHU-802's JSON is sanitized to the company-side allow-list the HTML shows,
+  // never the listed projection (whose full form carries the candidate's id,
+  // rates and the transfer cost), and its test must prove the absence for a
+  // caller who gets the full projection.
+  const orgcon = contracts["SHU-802"].brief;
+  assert.doesNotMatch(orgcon, /listed projection of that contract|\{ view, contract \}|projection (as it is|unchanged) (is|as) (the )?(JSON|answer)/, "SHU-224: SHU-802 never returns the listed projection as its JSON");
+  assert.match(contracts["SHU-802"].acceptance, /application\/json with \{ contract: \{ id, startDate, endDate \(only when present\), status, terms \} \}, built field by field from an explicit allow-list and never by copying or spreading the listed projection/, "SHU-224: SHU-802's JSON is an explicit allow-list");
+  const forbidden = contracts["SHU-802"].acceptance.split("no other key appears at any level (")[1]?.split(")")[0].replace(/^no /, "") ?? "";
+  for (const leak of ["view", "candidateId", "transferCost", "candidateHourlyRate", "candidateTotal"]) assert.ok(forbidden.split(/, | or /).includes(leak), `SHU-224: SHU-802's allow-list excludes ${leak}`);
+  assert.match(contracts["SHU-802"].acceptance, /for a caller whose listCompany\(\) answers the full projection \(operator staff\), the test asserts that the JSON body's keys, at every level, are exactly the allow-list's/, "SHU-224: SHU-802's tests prove the full projection does not leak through JSON");
+  assert.match(contracts["SHU-802"].acceptance, /answer JSON with the listed projection as it is instead of the allow-listed body \(ORGCONDET_READONLY\)/, "SHU-224: a mutant that leaks the projection through JSON must die");
+  // SHU-803's JSON is the caller's already-filtered InterviewView and a fixed
+  // request shape; SHU-804 has no JSON form.
+  assert.match(contracts["SHU-803"].acceptance, /\{ request: \{ requestId, positionTitle, company, store \}, interview \} where interview is, unchanged, the InterviewView this caller's request interviews page body already carries/, "SHU-224: SHU-803 names its exact JSON shape");
+  assert.match(contracts["SHU-803"].acceptance, /holds internalNote only when seesInternal is true\), and no other key \(no cards, canWrite or seesInternal\)/, "SHU-224: SHU-803's JSON follows the internal-note rule");
+  assert.match(contracts["SHU-804"].acceptance, /the detail path is an HTML page only and has no JSON form/, "SHU-224: SHU-804 has no JSON detail");
   assert.match(contracts["SHU-803"].acceptance, /the internal note is shown only when the request page body's seesInternal is true/, "SHU-224: SHU-803 keeps the internal-note rule");
   assert.match(contracts["SHU-804"].acceptance, /no path segment ever names an owner/, "SHU-224: SHU-804 reads only the session's own records");
   assert.deepEqual(queued, ["SHU-802", "SHU-803", "SHU-804"]);
