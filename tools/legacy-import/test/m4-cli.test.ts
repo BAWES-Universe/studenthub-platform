@@ -91,6 +91,8 @@ interface FakeDb {
   staffWorkReady: boolean;
   staffPeople: { id: string; email: string; verified: boolean; operator: boolean }[];
   staffImported: Map<string, Set<string>>;
+  /** A work import table whose write throws (a database error mid-run). */
+  staffFailOn?: string;
   /** The promotion destination recorded on the staging marker row (0662). */
   promotionDestination: { account: string; bucket: string; org: string } | null;
   /** What the promotion was handed: principal, kind, sha256 of the bytes. */
@@ -263,6 +265,7 @@ function harness(opts: HarnessOptions = {}): Harness {
       assert.equal(db.writer, me, "the work store is used only by the lock holder");
       const write = (table: string) => async (rows: readonly { legacyRef: string }[]) => {
         if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
+        if (db.staffFailOn === table) throw new Error("synthetic write failure");
         calls.push(`staffwork.${table}:${rows.length}`);
         const set = db.staffImported.get(table) ?? new Set<string>(); db.staffImported.set(table, set);
         let inserted = 0, unchanged = 0;
@@ -1624,6 +1627,19 @@ test("staffwork imports the staff a verified address and operator grant resolve,
     assert.equal(await main(["staffwork"], again.deps), 0, again.err.join(" "));
     assert.deepEqual([again.receipt("staffwork").staffWork!.tables.work_staff_sessions.inserted, again.receipt("staffwork").staffWork!.tables.work_staff_sessions.unchanged], [0, 1]);
     cleanup(again);
+  } finally { cleanup(h); }
+});
+
+test("a staffwork write that fails after some tables committed lists every table as unconfirmed", async () => {
+  const db = { ...staffDb(), staffFailOn: "work_staff_sessions" };
+  const h = harness({ dir: provenancedDir(), db, rows: staffSources(), env: staffEnv });
+  try {
+    assert.equal(await main(["staffwork"], h.deps), 1);
+    const r = h.receipt("staffwork");
+    assert.deepEqual([r.status, r.code, r.staffWork], ["failed", "m5.staff.write", undefined]);
+    assert.deepEqual(r.unconfirmed, ["work_standup_questions", "work_staff_sessions", "work_standup_answers", "work_staff_hours_per_day"]);
+    assert.equal(db.staffImported.get("work_standup_questions")?.size, 1, "the questions had committed");
+    assert.equal(db.writer, null, "the writer lock is released");
   } finally { cleanup(h); }
 });
 

@@ -186,7 +186,9 @@ export interface StaffWorkPlan {
   /** Per table, legacy rows whose id is not a usable reference: counted only, they can never reconcile. */
   readonly unaccounted: Readonly<Record<StaffImportTable, number>>;
 }
-const TABLES: readonly StaffImportTable[] = ["work_standup_questions", "work_staff_sessions", "work_standup_answers", "work_staff_hours_per_day"];
+/** The tables in the order the run writes them. */
+export const M5_STAFF_TABLES: readonly StaffImportTable[] = ["work_standup_questions", "work_staff_sessions", "work_standup_answers", "work_staff_hours_per_day"];
+const TABLES = M5_STAFF_TABLES;
 const iso = (d: Date) => d.toISOString();
 
 /** Maps every row through the work lane's mapper, then puts the resolved principal on each staff row. */
@@ -197,9 +199,13 @@ export function planStaffWork(sources: M5StaffSources, resolution: StaffResoluti
   const principal = (staffId: string) => resolution.principals.get(staffId);
   const unaccounted = Object.fromEntries(TABLES.map((t) => [t, 0])) as Record<StaffImportTable, number>;
   // Each table's ids, checked before any is used: a bad id is counted; an id two rows share is reported for both.
-  const usable = (table: StaffImportTable, raw: unknown, prefix = ""): string | undefined => {
+  const refOf = (raw: unknown): string | undefined => {
     const id = typeof raw === "number" && Number.isSafeInteger(raw) ? String(raw) : typeof raw === "string" ? raw : "";
-    if (!RAW_REF.test(id)) { unaccounted[table]++; return undefined; }
+    return RAW_REF.test(id) ? id : undefined;
+  };
+  const usable = (table: StaffImportTable, raw: unknown, prefix = ""): string | undefined => {
+    const id = refOf(raw);
+    if (!id) { unaccounted[table]++; return undefined; }
     return prefix + id;
   };
   const dupes = (table: StaffImportTable, rows: readonly Row[], key: string, prefix = "") => {
@@ -221,6 +227,18 @@ export function planStaffWork(sources: M5StaffSources, resolution: StaffResoluti
     for (const i of m.issues) issues.work_standup_questions.push({ legacyRef: ref, code: i.code });
     if (m.question) questions.push({ legacyRef: m.question.legacyRef, question: m.question.question, createdAt: iso(m.question.createdAt), updatedAt: iso(m.question.updatedAt) });
   }
+  // A row's staff member, read from its canonical staff id whether or not the mapper accepts the row, so an
+  // unresolved staff member is reported as no_staff next to any rule the row breaks.
+  const staffOf = (row: Row) => { const id = staffIdOf(row.staff_id); return id ? principal(id) : undefined; };
+  // Two open sessions for one person and day: the store would keep whichever it met first. Counted over every
+  // open row with a usable ref, duplicates included, so a repeated ref never lets the other open session through.
+  const openKey = (p: string, day: string) => `${p}|${day}`;
+  const opens = new Map<string, number>();
+  for (const row of sources.staff_work_session) {
+    if (!refOf(row.work_session_uuid)) continue;
+    const m = mapLegacyStaffSession(row as never), p = staffOf(row);
+    if (m.session && m.session.endedAt === null && p) opens.set(openKey(p, m.session.workDate), (opens.get(openKey(p, m.session.workDate)) ?? 0) + 1);
+  }
   for (const row of sources.staff_work_session) {
     const ref = usable("work_staff_sessions", row.work_session_uuid);
     if (!ref) continue;
@@ -228,19 +246,15 @@ export function planStaffWork(sources: M5StaffSources, resolution: StaffResoluti
     if (dupS.has(ref)) { issues.work_staff_sessions.push({ legacyRef: ref, code: "duplicate_ref" }); continue; }
     const m = mapLegacyStaffSession(row as never);
     for (const i of m.issues) issues.work_staff_sessions.push({ legacyRef: ref, code: i.code });
-    if (!m.session) continue;
-    const p = principal(m.session.legacyStaffId);
-    if (!p) { issues.work_staff_sessions.push({ legacyRef: ref, code: "no_staff" }); continue; }
+    const p = staffOf(row);
+    if (!p && !m.issues.some((i) => i.code === "no_staff")) issues.work_staff_sessions.push({ legacyRef: ref, code: "no_staff" });
+    if (!m.session || !p) continue;
+    if (m.session.endedAt === null && opens.get(openKey(p, m.session.workDate))! > 1) { issues.work_staff_sessions.push({ legacyRef: ref, code: "open_twice" }); continue; }
     sessions.push({ legacyRef: m.session.legacyRef, staffPrincipalId: p, workDate: m.session.workDate, startedAt: iso(m.session.startedAt), endedAt: m.session.endedAt ? iso(m.session.endedAt) : null });
   }
-  // Two open sessions for one person and day: the store would keep whichever it met first.
-  const openKey = (s: WorkImportStaffSession) => `${s.staffPrincipalId}|${s.workDate}`;
-  const opens = new Map<string, number>();
-  for (const s of sessions) if (s.endedAt === null) opens.set(openKey(s), (opens.get(openKey(s)) ?? 0) + 1);
-  for (let i = sessions.length - 1; i >= 0; i--) {
-    const s = sessions[i]!;
-    if (s.endedAt === null && opens.get(openKey(s))! > 1) { sessions.splice(i, 1); issues.work_staff_sessions.push({ legacyRef: s.legacyRef, code: "open_twice" }); }
-  }
+  // An answer goes only with a question this run plans from the current mirror; the store would find any
+  // stored question with the ref, so an answer to a question legacy since deleted would depend on the target.
+  const plannedQuestions = new Set(questions.map((q) => q.legacyRef));
   for (const row of sources.daily_standup_answer) {
     const ref = usable("work_standup_answers", row.answer_uuid);
     if (!ref) continue;
@@ -248,9 +262,10 @@ export function planStaffWork(sources: M5StaffSources, resolution: StaffResoluti
     if (dupA.has(ref)) { issues.work_standup_answers.push({ legacyRef: ref, code: "duplicate_ref" }); continue; }
     const m = mapLegacyStandupAnswer(row as never);
     for (const i of m.issues) issues.work_standup_answers.push({ legacyRef: ref, code: i.code });
-    if (!m.answer) continue;
-    const p = principal(m.answer.legacyStaffId);
-    if (!p) { issues.work_standup_answers.push({ legacyRef: ref, code: "no_staff" }); continue; }
+    const p = staffOf(row);
+    if (!p && !m.issues.some((i) => i.code === "no_staff")) issues.work_standup_answers.push({ legacyRef: ref, code: "no_staff" });
+    if (!m.answer || !p) continue;
+    if (!plannedQuestions.has(m.answer.questionLegacyRef)) { issues.work_standup_answers.push({ legacyRef: ref, code: "no_question" }); continue; }
     answers.push({ legacyRef: m.answer.legacyRef, staffPrincipalId: p, questionLegacyRef: m.answer.questionLegacyRef, question: m.answer.question,
       answer: m.answer.answer, workDate: m.answer.workDate, createdAt: iso(m.answer.createdAt) });
   }
@@ -266,10 +281,10 @@ export function planStaffWork(sources: M5StaffSources, resolution: StaffResoluti
     if (hoursSeen.get(ref)! > 1) { issues.work_staff_hours_per_day.push({ legacyRef: ref, code: "duplicate_ref" }); continue; }
     const m = mapLegacyStaffHours(row as never);
     for (const i of m.issues) issues.work_staff_hours_per_day.push({ legacyRef: ref, code: i.code });
-    if (!m.hours) continue;
-    const p = principal(m.hours.legacyStaffId);
     // A deleted or unresolved staff row has no hours here: reported, like its sessions.
-    if (!p) { issues.work_staff_hours_per_day.push({ legacyRef: ref, code: "no_staff" }); continue; }
+    const p = staffOf(row);
+    if (!p && !m.issues.some((i) => i.code === "no_staff")) issues.work_staff_hours_per_day.push({ legacyRef: ref, code: "no_staff" });
+    if (!m.hours || !p) continue;
     hours.push({ legacyRef: m.hours.legacyRef, staffPrincipalId: p, hours: m.hours.hours });
   }
   for (const t of TABLES) issues[t].sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0);
@@ -339,7 +354,10 @@ const group = <K extends string>(items: readonly { readonly code: K; readonly le
 export async function runStaffWork(store: ImportStore, plan: StaffWorkPlan): Promise<StaffWorkOutcome> {
   const results: Record<StaffImportTable, WorkImportResult> = {
     work_standup_questions: await batched(plan.questions, (r) => store.importStandupQuestions(r)),
-    work_staff_sessions: await batched(plan.sessions, (r) => store.importStaffSessions(r)),
+    // Every close before any open, across batches: a session legacy opened after closing an imported one is
+    // never refused as open_twice because the close sat in a later batch.
+    work_staff_sessions: await batched([...plan.sessions.filter((x) => x.endedAt !== null), ...plan.sessions.filter((x) => x.endedAt === null)],
+      (r) => store.importStaffSessions(r)),
     work_standup_answers: await batched(plan.answers, (r) => store.importStandupAnswers(r)),
     work_staff_hours_per_day: await batched(plan.hours, (r) => store.importStaffHours(r)),
   };
