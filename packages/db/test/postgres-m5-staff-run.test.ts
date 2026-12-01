@@ -88,5 +88,23 @@ test("STAFF_M5_PG_RUN the run writes through the real store: questions before an
     const again = await runStaffWork(store, plan);
     assert.deepEqual([again.tables.work_standup_questions.unchanged, again.tables.work_staff_sessions.unchanged, again.tables.work_standup_answers.unchanged, again.tables.work_staff_hours_per_day.unchanged], [1, 1, 1, 1]);
     assert.deepEqual([again.tables.work_staff_sessions.inserted, again.tables.work_staff_sessions.conflicts], [0, 0]);
+
+    // The same missing parent on a populated target: legacy has since deleted q1, and a new answer names it.
+    // It is no_question, as on a fresh target, though q1 is still stored; the earlier answer is held.
+    const a3 = ref("a"), a4 = ref("a");
+    const answerTo = (id: string, q: string, at: string) => ({ answer_uuid: id, staff_id: id1, question_uuid: q, question: "What did you finish?", answer: "Synthetic", created_at: at });
+    const gone = { ...sources, daily_standup_question: [], daily_standup_answer: [answerTo(a1, q1, "2026-11-01 09:30:00"), answerTo(a3, q1, "2026-11-02 09:30:00")] } as unknown as M5StaffSources;
+    const missing = await runStaffWork(store, planStaffWork(gone, resolution));
+    assert.deepEqual(missing.refs.work_standup_answers.issues, { no_question: [a1, a3].sort() });
+    assert.deepEqual(missing.refs.work_standup_answers.held, [a1], "the earlier answer stays, held");
+    assert.equal(missing.complete, false);
+    // Legacy edited q1 instead: the question is held as a conflict, and a new answer to it is not attached to the stored one.
+    const edited = { ...sources, daily_standup_question: [{ ...sources.daily_standup_question[0], question: "Edited in legacy" }],
+      daily_standup_answer: [answerTo(a1, q1, "2026-11-01 09:30:00"), answerTo(a4, q1, "2026-11-03 09:30:00")] } as unknown as M5StaffSources;
+    const heldQ = await runStaffWork(store, planStaffWork(edited, resolution));
+    assert.equal(heldQ.tables.work_standup_questions.conflicts, 1);
+    assert.deepEqual(heldQ.refs.work_standup_answers.issues, { question_not_accepted: [a1, a4].sort() });
+    assert.deepEqual(heldQ.refs.work_standup_answers.held, [a1]);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM work_standup_answers WHERE legacy_ref = ANY($1)", [[a3, a4]])).rows[0].n, 0, "no new answer to a missing or held question");
   } finally { await target.close(); }
 });
