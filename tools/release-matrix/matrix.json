@@ -1008,12 +1008,17 @@
           "route": "/workspace/people/:personId/lifecycle",
           "test": "apps/gateway/test/person-lifecycle.test.ts",
           "via": "handler"
+        },
+        {
+          "route": "/workspace/people/:personId/merge",
+          "test": "apps/gateway/test/person-merge.test.ts",
+          "via": "handler"
         }
       ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built: pause and resume (audit 2026-11-20); warnings and tags in review, PR #795 at a502e1c1, served at /workspace/people/:personId/lifecycle (the subject's /people/candidates/:id/lifecycle is not served and not aliased) for operator staff and admin: a warning is always saved and its notice email is queued and sent only for a verified current address (shown as none, queued, delivered or not delivered), corrections keep the earlier wording, tags need a reason and are removed once with the row kept; merge and restore pending (slice 2)"
+          "note": "partly built: pause and resume (audit 2026-11-20); warnings and tags landed in PR #795 at eac4769b, served at /workspace/people/:personId/lifecycle; merge and restore in review (slice 2), served at /workspace/people/:personId/merge for operator staff and admin: the duplicate is paused through the access pause (signed out, sign-in refused, hidden from companies) and linked to the destination both ways, pay, work and recruit history stay on each account (no legacy row moves, agreed by GPT), a destination that is missing or paused, a chain and a source with a current or future assignment are refused, restore resumes only the pause the merge made (the subject's /people/candidates/:id/lifecycle is not served and not aliased)"
         },
         "verified": {
           "state": "open"
