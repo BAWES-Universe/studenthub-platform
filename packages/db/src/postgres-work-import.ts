@@ -383,10 +383,10 @@ export class PostgresWorkImportStore {
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended($1 || ':' || r, 0) AS k FROM unnest($2::text[]) r) t ORDER BY k`,
         // Extra keys contain a space, which no legacy_ref may, so they never share a lock with a ref.
         [table, [...rows.map((r) => r.legacyRef), ...extraLocks]]);
-      // Then the principal locks, also in one global order, after the ref locks so every batch takes them the same way.
-      if (principals.length > 0) {
-        await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended(p, $1) AS k FROM unnest($2::text[]) p) t ORDER BY k`,
-          [PRINCIPAL_LOCK_KEY, principals]);
+      // Then the principal locks, in the order every other multi-principal lock site takes them
+      // (sorted by principal id, one at a time), so no grant, invitation or merge can form a cycle with a batch.
+      for (const principal of [...new Set(principals)].sort()) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", [principal, PRINCIPAL_LOCK_KEY]);
       }
       const tally = new Tally();
       for (const row of refused) tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" });
