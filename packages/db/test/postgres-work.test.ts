@@ -653,6 +653,21 @@ test("LEGACY_PG import takes the person's principal lock and gives a paused pers
     await holder.query("COMMIT");
     assert.deepEqual(await pending, { inserted: 0, unchanged: 0, updated: 0, conflicts: [], refused: [{ legacyRef: placement.legacyRef, code: "paused" }] });
   } finally { holder.release(); }
+  // A mixed batch: a row the batch refuses before its savepoint (a bad legacy ref) never takes its person's lock,
+  // and a row whose person id cannot be locked is refused alone; the valid sibling is written without waiting.
+  const other = await principal("other");
+  const blocker = await pool.connect();
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5959))", [other]);
+    const mixed = await Promise.race([
+      imports.importPlacements([{ ...placement, legacyRef: "bad ref", personId: other }, { ...placement, legacyRef: `cand:${tag}:N`, personId: "nul\u0000id" },
+        { ...placement, legacyRef: `cand:${tag}:O`, personId: w.owner }]),
+      new Promise<"waited">((r) => setTimeout(() => r("waited"), 3000)),
+    ]);
+    assert.deepEqual(mixed, { inserted: 1, unchanged: 0, updated: 0, conflicts: [],
+      refused: [{ legacyRef: "bad ref", code: "invalid" }, { legacyRef: `cand:${tag}:N`, code: "invalid" }] });
+  } finally { await blocker.query("ROLLBACK"); blocker.release(); }
   // A future end is refused too; a placement that ended in the past is history and is written.
   assert.equal((await imports.importPlacements([{ ...placement, legacyRef: `cand:${tag}:F`, endDate: "2099-01-01" }])).refused[0]?.code, "paused");
   assert.equal((await imports.importPlacements([{ ...placement, legacyRef: `cand:${tag}:P`, endDate: "2026-02-01" }])).inserted, 1);

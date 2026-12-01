@@ -112,6 +112,8 @@ class Tally {
 
 /** The per-principal advisory lock key PostgresAuthzStore, placements, pauses and merges take. */
 const PRINCIPAL_LOCK_KEY = 5959;
+/** A principal id the lock query can be sent (Postgres text holds no NUL). */
+const lockablePrincipal = (v: unknown): v is string => typeof v === "string" && v !== "" && !v.includes("\u0000");
 
 const STAFF_IMPORT_TABLES: readonly StaffImportTable[] = ["work_staff_sessions", "work_standup_questions", "work_standup_answers", "work_staff_hours_per_day"];
 
@@ -126,6 +128,8 @@ export class PostgresWorkImportStore {
    */
   async importPlacements(rows: readonly WorkImportPlacement[]): Promise<WorkImportResult> {
     return this.#batch("work_assignments", rows, async (client, row, tally) => {
+      // A person id the principal lock could not take (so none was taken) is refused before any query.
+      if (!lockablePrincipal(row.personId)) { tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" }); return; }
       const digest = workImportDigest({ ...row, endDate: null });
       const { rows: held } = await client.query<{ id: string; legacy_digest: string; end_date: string | null }>(
         "SELECT id, legacy_digest, to_char(end_date,'YYYY-MM-DD') AS end_date FROM work_assignments WHERE legacy_ref = $1 FOR UPDATE", [row.legacyRef]);
@@ -152,7 +156,7 @@ export class PostgresWorkImportStore {
         JSON.stringify({ version: "studenthub.pay-rate-resolution.v1", steps: ["imported_from_legacy"], matchedContractIds: row.payContractId ? [row.payContractId] : [], contractId: row.payContractId }),
         row.startDate, row.endDate, row.legacyRef, digest]));
       tally.inserted++;
-    }, undefined, [], rows.map((r) => r.personId));
+    }, undefined, [], (r) => r.personId);
   }
 
   async importSessions(rows: readonly WorkImportSession[]): Promise<WorkImportResult> {
@@ -371,7 +375,7 @@ export class PostgresWorkImportStore {
   }
 
   async #batch<R extends { readonly legacyRef: string }>(table: string, rows: readonly R[], each: (client: PoolClient, row: R, tally: Tally) => Promise<void>,
-    after?: (client: PoolClient) => Promise<void>, extraLocks: readonly string[] = [], principals: readonly string[] = []): Promise<WorkImportResult> {
+    after?: (client: PoolClient) => Promise<void>, extraLocks: readonly string[] = [], principalOf?: (row: R) => unknown): Promise<WorkImportResult> {
     // A ref the tables could never hold (the legacy_ref rule; a NUL can't even be sent) is refused
     // before any query touches it.
     const refused = rows.filter((r) => !LEGACY_REF.test(r.legacyRef));
@@ -383,8 +387,14 @@ export class PostgresWorkImportStore {
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended($1 || ':' || r, 0) AS k FROM unnest($2::text[]) r) t ORDER BY k`,
         // Extra keys contain a space, which no legacy_ref may, so they never share a lock with a ref.
         [table, [...rows.map((r) => r.legacyRef), ...extraLocks]]);
-      // Then the principal locks, in the order every other multi-principal lock site takes them
-      // (sorted by principal id, one at a time), so no grant, invitation or merge can form a cycle with a batch.
+      // Then the principal locks, only for the rows admitted above and only for an id the lock query can take
+      // (a row with any other id is refused by `each` before it touches the database), so a rejected row never
+      // locks a person or fails the batch. They are taken sorted by principal id, one at a time, as the grant
+      // and invitation stores take theirs. A caller that locks two principals in another order (a merge locks
+      // source, then destination) can still meet a batch in a cycle; Postgres then aborts one transaction with a
+      // deadlock error (40P01), nothing of it is written, and the import is re-run (each row is keyed by its
+      // legacy ref, so a re-run writes only what is missing).
+      const principals = principalOf ? rows.map(principalOf).filter(lockablePrincipal) : [];
       for (const principal of [...new Set(principals)].sort()) {
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", [principal, PRINCIPAL_LOCK_KEY]);
       }
