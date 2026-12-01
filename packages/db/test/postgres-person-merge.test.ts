@@ -44,6 +44,7 @@ async function setup() {
   const keeper = await person([], "Noor");
   return { company, staff, admin, owner, duplicate, keeper };
 }
+const mergeId = async (result: Promise<{ kind: string; mergeId?: string }>) => { const r = await result; assert.equal(r.kind, "merged"); return r.mergeId!; };
 const live = async (id: string) => (await pool.query("SELECT 1 FROM account_pauses WHERE principal_id = $1 AND resumed_at IS NULL", [id])).rowCount === 1;
 const merges = async (id: string) => (await pool.query("SELECT count(*)::int AS n FROM person_merges WHERE source_principal_id = $1", [id])).rows[0]!.n as number;
 
@@ -98,22 +99,22 @@ test("A02M_REFUSE only operator staff or admin merge; never the same person, an 
 test("A02M_RESTORE restore resumes the merge pause and closes the merge; a pause no merge made is not resumed here", async () => {
   const s = await setup();
   await authz.grantMany(s.duplicate, [{ orgId: s.company, role: "recruiter", scope: "self" }]);
-  assert.equal((await store.merge(s.staff, s.duplicate, s.keeper)).kind, "merged");
+  const merged = await mergeId(store.merge(s.staff, s.duplicate, s.keeper));
   assert.equal((await pool.query("SELECT 1 FROM grants WHERE principal_id = $1", [s.duplicate])).rowCount, 0, "grants suspended while merged");
-  assert.deepEqual(await store.restore(s.owner, s.duplicate), { kind: "refused", reason: "not_allowed" }, "only staff restore");
-  assert.deepEqual(await store.restore(s.admin, s.duplicate), { kind: "restored", restored: 1, leftOut: 0 });
+  assert.deepEqual(await store.restore(s.owner, s.duplicate, merged), { kind: "refused", reason: "not_allowed" }, "only staff restore");
+  assert.deepEqual(await store.restore(s.admin, s.duplicate, merged), { kind: "restored", restored: 1, leftOut: 0 });
   assert.equal(await live(s.duplicate), false, "the source is active again");
   assert.equal((await pool.query("SELECT 1 FROM grants WHERE principal_id = $1 AND org_id = $2", [s.duplicate, s.company])).rowCount, 1, "its grants are back");
   const read = (await store.read(s.staff, s.duplicate))!;
   assert.deepEqual(read.into.map((m) => [m.state, m.undoneByName]), [["undone", "Adel Admin"]], "the merge reads as undone, with who");
-  assert.deepEqual(await store.restore(s.admin, s.duplicate), { kind: "refused", reason: "not_paused" }, "restored once");
+  assert.deepEqual(await store.restore(s.admin, s.duplicate, merged), { kind: "refused", reason: "not_paused" }, "restored once");
   await assert.rejects(pool.query("UPDATE person_merges SET undone_at = clock_timestamp() WHERE source_principal_id = $1", [s.duplicate]), /undone, once/);
   await assert.rejects(pool.query("DELETE FROM person_merges WHERE source_principal_id = $1", [s.duplicate]), /never deleted/);
 
   const held = await setup();
   assert.equal((await pauses.apply({ callerId: held.staff, request: { targetPrincipalId: held.duplicate, action: "pause", reason: "Held for review" },
     decide: (snap) => decidePause(held.staff, { targetPrincipalId: held.duplicate, action: "pause", reason: "Held for review" }, snap, [OPS]) })).kind, "paused");
-  assert.deepEqual(await store.restore(held.staff, held.duplicate), { kind: "refused", reason: "not_merged" }, "an ordinary pause is not a merge");
+  assert.deepEqual(await store.restore(held.staff, held.duplicate, randomUUID()), { kind: "refused", reason: "not_merged" }, "an ordinary pause is not a merge");
   assert.equal(await live(held.duplicate), true, "and it stays paused");
 
   const again = await setup();
@@ -141,11 +142,11 @@ test("A02M_CROSS two merges crossing each other cannot both commit", async () =>
 test("A02M_CHAIN an account others are merged into is not merged on, so no chain; a cycle is refused as a paused destination", async () => {
   const s = await setup();
   const third = await person([], "Noor Third");
-  assert.equal((await store.merge(s.staff, s.duplicate, s.keeper)).kind, "merged");
+  const merged = await mergeId(store.merge(s.staff, s.duplicate, s.keeper));
   assert.deepEqual(await store.merge(s.staff, s.keeper, third), { kind: "refused", reason: "source_is_destination" }, "no chain");
   assert.deepEqual(await store.merge(s.staff, s.keeper, s.duplicate), { kind: "refused", reason: "destination_paused" }, "no cycle");
   assert.equal(await live(s.keeper), false, "the refused source stays unpaused");
-  assert.equal((await store.restore(s.staff, s.duplicate)).kind, "restored");
+  assert.equal((await store.restore(s.staff, s.duplicate, merged)).kind, "restored");
   assert.equal((await store.merge(s.staff, s.keeper, third)).kind, "merged", "once restored, the account can be merged");
 });
 
@@ -178,11 +179,24 @@ test("A02M_HISTORY merge and restore leave the source's work and pay history on 
   for (const ref of ["work_assignments.person_principal_id#0", "pay_contracts.candidate_principal_id#0", "pay_transfer_lines.person_id#0"]) assert.ok(ref in before.counts, `the scan covers ${ref}`);
   assert.equal(before.counts["work_assignments.person_principal_id#0"], 1, "the source owns an assignment");
   assert.equal(before.counts["pay_contracts.candidate_principal_id#0"], 1, "and a pay contract");
-  assert.equal((await store.merge(s.staff, s.duplicate, s.keeper)).kind, "merged");
+  const merged = await mergeId(store.merge(s.staff, s.duplicate, s.keeper));
   assert.deepEqual(await owned([s.duplicate, s.keeper]), before, "merging moves no row between the accounts");
   assert.equal((await pool.query("SELECT person_principal_id FROM work_assignments WHERE id = $1", [assignment])).rows[0]!.person_principal_id, s.duplicate);
   assert.equal((await pool.query("SELECT candidate_principal_id FROM pay_contracts WHERE id = $1", [contract])).rows[0]!.candidate_principal_id, s.duplicate);
-  assert.equal((await store.restore(s.staff, s.duplicate)).kind, "restored");
+  assert.equal((await store.restore(s.staff, s.duplicate, merged)).kind, "restored");
   assert.deepEqual(await owned([s.duplicate, s.keeper]), before, "restoring moves none either");
   assert.equal((await pool.query("SELECT 1 FROM login_sessions WHERE person_id = $1", [s.duplicate])).rowCount, 0, "restore re-creates no session");
+});
+
+test("A02M_STALE a restore form left open from an earlier merge cannot undo a later merge", async () => {
+  const s = await setup();
+  const first = await mergeId(store.merge(s.staff, s.duplicate, s.keeper));
+  // Sara opens the page and sees merge 1; Adel restores it and merges the account again.
+  assert.equal((await store.restore(s.admin, s.duplicate, first)).kind, "restored");
+  const second = await mergeId(store.merge(s.admin, s.duplicate, s.keeper));
+  assert.deepEqual(await store.restore(s.staff, s.duplicate, first), { kind: "refused", reason: "stale_merge" }, "Sara's stale form is refused");
+  assert.equal(await live(s.duplicate), true, "the account stays paused");
+  assert.deepEqual((await store.read(s.staff, s.duplicate))!.into.map((m) => [m.mergeId, m.state]), [[second, "live"], [first, "undone"]], "the newer merge stays live");
+  assert.deepEqual(await store.restore(s.staff, s.duplicate, randomUUID()), { kind: "refused", reason: "stale_merge" }, "an unknown id is refused the same way");
+  assert.equal((await store.restore(s.staff, s.duplicate, second)).kind, "restored", "the merge on the page now restores");
 });

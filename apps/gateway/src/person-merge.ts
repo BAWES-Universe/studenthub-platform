@@ -15,7 +15,7 @@ import { writeNotFound } from "./shell/error-pages.js";
  *
  * GET  /workspace/people/<person>/merge            the person's merges both ways, and the merge or restore form
  * POST /workspace/people/<person>/merge            merge this person into `destination` (a person id)
- * POST /workspace/people/<person>/merge/restore    undo this person's live merge
+ * POST /workspace/people/<person>/merge/restore    undo this person's live merge `merge` (the one the page showed)
  *
  * Operator staff and admin only, through the People gate and again in the store (the access lane's pause decision).
  * Anyone else, a bad id or no such person gets the unknown-path 404.
@@ -26,6 +26,7 @@ export interface PersonMergeHttp { readonly sessions: Pick<SessionStore, "get">;
 
 const PAGE = /^\/workspace\/people\/([^/]+)\/merge$/, RESTORE = /^\/workspace\/people\/([^/]+)\/merge\/restore$/;
 const FORM_LIMIT = 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DONE: Readonly<Record<string, string>> = {
   merged: "Account merged. It is paused: it cannot sign in and companies do not see it.",
   restored: "Account restored. It can sign in again, and its access is given back where it still can be.",
@@ -40,6 +41,7 @@ const REFUSED: Readonly<Record<string, readonly [400 | 409, string]>> = {
   source_assigned: [409, "This account has a current or future work assignment. End it before merging."],
   already_paused: [409, "This account is already paused or merged."],
   not_paused: [409, "This account is not merged."],
+  stale_merge: [409, "This account was merged again since you opened this page. Check the merge below before restoring."],
   not_merged: [409, "This account is paused, but not by a merge. Resume it on its Access page."],
   unknown_person: [409, "This account no longer exists."],
 };
@@ -77,7 +79,7 @@ export function renderPersonMerge(ctx: GatewayRouteContext, person: Person, merg
   const action = live
     ? `<section aria-labelledby="restore"><h2 id="restore">Merged into <a href="${esc(href(live.principalId))}">${esc(live.name ?? "Unnamed")}</a></h2>`
       + `<p>This account is paused: it cannot sign in and companies do not see it. Its pay and work history stay on this account.</p>`
-      + `<form method="post" action="${esc(`${base}/merge/restore`)}"><button type="submit">Restore this account</button></form>`
+      + `<form method="post" action="${esc(`${base}/merge/restore`)}"><input type="hidden" name="merge" value="${esc(live.mergeId)}"><button type="submit">Restore this account</button></form>`
       + `<p class="field-meta">Restoring lets it sign in again and gives back its access where that can still be given.</p></section>`
     : `<form method="post" action="${esc(`${base}/merge`)}"><h2>Merge this account into another</h2>`
       + `<label>The other person's ID<input name="destination" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._:\\-]{0,127}" autocomplete="off"></label>`
@@ -139,9 +141,9 @@ export const personMergeRoute: GatewayRoute = { name: "person-merge", handle: as
   const g = await gate(ctx.login?.people, service, session, decoded(post![1]!));
   if (g.kind !== "ok") { ctx.request.resume(); return status(ctx, g.status); }
   const restore = RESTORE.test(path), source = g.person.principalId;
-  const body = await form(ctx.request, restore ? [] : ["destination"]);
-  if (!body) return refuse(ctx, service!, g, 400, restore ? "Restore takes no fields." : "Enter the other person's ID.");
-  const result = restore ? await service!.store.restore(g.actorId, source) : (() => {
+  const body = await form(ctx.request, restore ? ["merge"] : ["destination"]);
+  if (!body || (restore && !UUID.test(body.merge ?? ""))) return refuse(ctx, service!, g, 400, restore ? "Open this page again, then restore." : "Enter the other person's ID.");
+  const result = restore ? await service!.store.restore(g.actorId, source, body.merge!) : (() => {
     const destination = body.destination?.trim();
     return destination && PERSON_ID.test(destination) ? service!.store.merge(g.actorId, source, destination) : undefined;
   })();

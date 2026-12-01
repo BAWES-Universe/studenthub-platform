@@ -15,7 +15,8 @@ import type { AccountPauseSnapshotRow, PostgresAccessPausesStore } from "./postg
  * Stricter than legacy: the destination must exist and not be paused (so no cycle), an account others are merged into
  * is not merged itself (so no chain), and a source with a current or future work
  * assignment is refused (legacy actionMarkDuplicate's filterNotAssigned). No pay, work or other row changes owner.
- * Restoring resumes that same pause and marks the merge undone; a pause that no merge made is never resumed here.
+ * Restoring resumes that same pause and marks the merge undone, only for the merge the staff member saw; a pause that
+ * no merge made, or that a later merge made, is never resumed here.
  */
 
 type Grant = { readonly org_id: string; readonly role: string; readonly scope: string };
@@ -32,7 +33,7 @@ export interface PersonMergeStoreOptions {
   readonly newId?: () => string;
 }
 
-export type PersonMergeRefusal = "same_person" | "unknown_destination" | "destination_paused" | "source_is_destination" | "source_assigned" | "not_merged" | string;
+export type PersonMergeRefusal = "same_person" | "unknown_destination" | "destination_paused" | "source_is_destination" | "source_assigned" | "not_merged" | "stale_merge" | string;
 export type PersonMergeResult = { readonly kind: "merged"; readonly mergeId: string } | { readonly kind: "refused"; readonly reason: PersonMergeRefusal };
 export type PersonRestoreResult = { readonly kind: "restored"; readonly restored: number; readonly leftOut: number } | { readonly kind: "refused"; readonly reason: PersonMergeRefusal };
 
@@ -84,15 +85,21 @@ export class PostgresPersonMergeStore {
     return outcome.kind === "paused" ? { kind: "merged", mergeId: id } : outcome.kind === "refused" ? outcome : { kind: "refused", reason: "not_allowed" };
   }
 
-  /** Undo the source's live merge: resume its merge pause and mark the merge undone, in one transaction. */
-  async restore(actorId: string, sourceId: string): Promise<PersonRestoreResult> {
+  /**
+   * Undo the source's live merge `mergeId` (the one the staff member saw): resume its merge pause and mark the merge
+   * undone, in one transaction. If the live pause belongs to another merge (a stale form), nothing changes.
+   */
+  async restore(actorId: string, sourceId: string, mergeId: string): Promise<PersonRestoreResult> {
     const outcome = await this.options.pauses.apply<string>({
       callerId: actorId,
       request: { targetPrincipalId: sourceId, action: "resume", reason: "Merge undone" },
       decide: (snapshot) => this.options.decide(actorId, { targetPrincipalId: sourceId, action: "resume", reason: "Merge undone" }, snapshot),
       within: async (c, pauseId) => {
-        const undone = await c.query("UPDATE person_merges SET undone_by = $2, undone_at = clock_timestamp() WHERE pause_id = $1::uuid AND undone_at IS NULL", [pauseId, actorId]);
-        return undone.rowCount === 1 ? undefined : "not_merged";
+        const owner = (await c.query<{ id: string }>("SELECT id FROM person_merges WHERE pause_id = $1::uuid AND undone_at IS NULL FOR UPDATE", [pauseId])).rows[0];
+        if (!owner) return "not_merged";
+        if (owner.id !== mergeId) return "stale_merge";
+        await c.query("UPDATE person_merges SET undone_by = $2, undone_at = clock_timestamp() WHERE id = $1::uuid", [owner.id, actorId]);
+        return undefined;
       },
     });
     return outcome.kind === "resumed" ? { kind: "restored", restored: outcome.restored, leftOut: outcome.leftOut }

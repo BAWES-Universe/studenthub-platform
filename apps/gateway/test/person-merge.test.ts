@@ -11,6 +11,7 @@ import { REAL_PROFILE_ORIGIN, REAL_PROFILE_OTHER_PERSON, REAL_PROFILE_OTHER_SESS
 const person: PeopleDirectoryRow = { principalId: REAL_PROFILE_OTHER_PERSON, name: "Dup <Noor>", universeName: null, arabicName: null, workStatus: null,
   nationality: null, detailsMissing: 0, civilState: "recorded", imported: false, employeeId: null, phoneLast4: null };
 const KEEPER = "person-keeper";
+const MERGE_IDS = ["0b8e5f0c-1111-4a6b-9c1d-000000000001", "0b8e5f0c-2222-4a6b-9c1d-000000000002"];
 const base = `/workspace/people/${REAL_PROFILE_OTHER_PERSON}`, page = `${base}/merge`;
 
 type Call = readonly [string, ...unknown[]];
@@ -26,13 +27,15 @@ async function setup(t: TestContext, options: { staff?: boolean; refuse?: string
       calls.push(["merge", actor, source, destination]);
       if (options.refuse) return { kind: "refused", reason: options.refuse };
       if (into.some((m) => m.state === "live")) return { kind: "refused", reason: "already_paused" };
-      into.unshift({ mergeId: "m-new", principalId: destination, name: "Noor", mergedByName: "Me", mergedAt: "2026-12-01T09:00:00.000Z", state: "live", undoneByName: null, undoneAt: null });
-      return { kind: "merged", mergeId: "m-new" };
+      const mergeId = MERGE_IDS[into.length]!;
+      into.unshift({ mergeId, principalId: destination, name: "Noor", mergedByName: "Me", mergedAt: "2026-12-01T09:00:00.000Z", state: "live", undoneByName: null, undoneAt: null });
+      return { kind: "merged", mergeId };
     },
-    async restore(actor, source) {
-      calls.push(["restore", actor, source]);
+    async restore(actor, source, mergeId) {
+      calls.push(["restore", actor, source, mergeId]);
       const live = into.findIndex((m) => m.state === "live");
       if (live < 0) return { kind: "refused", reason: "not_paused" };
+      if (into[live]!.mergeId !== mergeId) return { kind: "refused", reason: "stale_merge" };
       into[live] = { ...into[live]!, state: "undone", undoneByName: "Me", undoneAt: "2026-12-01T10:00:00.000Z" };
       return { kind: "restored", restored: 1, leftOut: 0 };
     },
@@ -76,7 +79,7 @@ test("A02M_DENY non-staff, the person, no session, a bad id or a stray query get
     assert.equal(response.status, 404, `A02M_DENY ${path}`);
     assert.equal(await response.text(), unknown);
   }
-  for (const [path, body] of [[page, `destination=${KEEPER}`], [`${page}/restore`, ""]] as const) {
+  for (const [path, body] of [[page, `destination=${KEEPER}`], [`${page}/restore`, `merge=${MERGE_IDS[0]}`]] as const) {
     const response = await post(x, path, body);
     assert.equal(response.status, 404, `A02M_DENY non-staff POST ${path}`);
     assert.equal(await response.text(), unknown);
@@ -110,7 +113,7 @@ test("A02M_MERGE a merge needs a valid person id; it is made as the session's pe
   const html = await (await x.server.get(`${page}?done=merged`)).text();
   assert.match(html, /Account merged\. It is paused: it cannot sign in and companies do not see it\./, "A02M_MERGE notice");
   assert.ok(html.includes(`<h2 id="restore">Merged into <a href="/workspace/people/${KEEPER}">Noor</a></h2>`), "A02M_MERGE where it went");
-  assert.ok(html.includes(`<form method="post" action="${page}/restore"><button type="submit">Restore this account</button></form>`), "A02M_MERGE restore offered");
+  assert.ok(html.includes(`<form method="post" action="${page}/restore"><input type="hidden" name="merge" value="${MERGE_IDS[0]}"><button type="submit">Restore this account</button></form>`), "A02M_MERGE restore offered");
   assert.doesNotMatch(html, /Merge this account into another/, "A02M_MERGE no second merge form");
   const again = await post(x, page, `destination=${KEEPER}`);
   assert.equal(again.status, 409, "A02M_MERGE twice is 409");
@@ -128,19 +131,36 @@ test("A02M_REFUSED each store refusal is shown in words", async (t) => {
   }
 });
 
-test("A02M_RESTORE restore takes no fields and undoes the live merge once", async (t) => {
+test("A02M_RESTORE restore needs the merge the page showed and undoes it once", async (t) => {
   const x = await setup(t);
   assert.equal((await post(x, page, `destination=${KEEPER}`)).status, 303);
-  assert.equal((await post(x, `${page}/restore`, "x=1")).status, 400, "A02M_RESTORE fields are refused");
-  assert.equal(writes(x).filter((c) => c[0] === "restore").length, 0);
-  const response = await post(x, `${page}/restore`, "");
+  for (const [body, why] of [["", "no merge id"], ["merge=nope", "a bad merge id"], [`merge=${MERGE_IDS[0]}&x=1`, "an unknown field"]] as const) {
+    const refused = await post(x, `${page}/restore`, body);
+    assert.equal(refused.status, 400, `A02M_RESTORE ${why} is 400`);
+    assert.match(await refused.text(), /Open this page again, then restore\./, `A02M_RESTORE ${why} refusal`);
+  }
+  assert.equal(writes(x).filter((c) => c[0] === "restore").length, 0, "A02M_RESTORE invalid forms never reach the store");
+  const response = await post(x, `${page}/restore`, `merge=${MERGE_IDS[0]}`);
   assert.equal(response.status, 303, "A02M_RESTORE 303");
   assert.equal(response.headers.get("location"), `${page}?done=restored`);
-  assert.deepEqual(writes(x).at(-1), ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON], "A02M_RESTORE as the session's person");
+  assert.deepEqual(writes(x).at(-1), ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, MERGE_IDS[0]], "A02M_RESTORE as the session's person, for the merge shown");
   const html = await (await x.server.get(`${page}?done=restored`)).text();
   assert.match(html, /Account restored\. It can sign in again/, "A02M_RESTORE notice");
   assert.ok(html.includes(`<li data-state="undone"><strong>Restored</strong>: this account into <a href="/workspace/people/${KEEPER}">Noor</a>`), "A02M_RESTORE history shows it restored");
-  const again = await post(x, `${page}/restore`, "");
+  const again = await post(x, `${page}/restore`, `merge=${MERGE_IDS[0]}`);
   assert.equal(again.status, 409, "A02M_RESTORE twice is 409");
   assert.match(await again.text(), /This account is not merged\./);
+});
+
+test("A02M_STALE a restore form from an earlier merge is refused and the page shows the newer merge", async (t) => {
+  const x = await setup(t);
+  assert.equal((await post(x, page, `destination=${KEEPER}`)).status, 303);
+  assert.equal((await post(x, `${page}/restore`, `merge=${MERGE_IDS[0]}`)).status, 303);
+  assert.equal((await post(x, page, `destination=${KEEPER}`)).status, 303, "merged again: a second merge");
+  const stale = await post(x, `${page}/restore`, `merge=${MERGE_IDS[0]}`);
+  assert.equal(stale.status, 409, "A02M_STALE the old form is 409");
+  const html = await stale.text();
+  assert.match(html, /This account was merged again since you opened this page\./, "A02M_STALE says why");
+  assert.ok(html.includes(`<input type="hidden" name="merge" value="${MERGE_IDS[1]}">`), "A02M_STALE shows the current merge to restore");
+  assert.equal(x.into.find((m) => m.state === "live")?.mergeId, MERGE_IDS[1], "A02M_STALE the newer merge stays live");
 });
