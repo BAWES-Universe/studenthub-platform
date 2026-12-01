@@ -2150,6 +2150,13 @@ const CASES = [
     to: "        // SHU86-M361",
     pattern: "Landing wait: a landing carried forward past the watch's staleMs",
   },
+  {
+    name: "M362 let the review lane's extension pass the landing's ceiling",
+    file: "service/card-land.mjs",
+    from: "Number.isFinite(limits.ceilingAt) ? Math.min(limits.ceilingAt, extended) : extended",
+    to: "extended /* SHU86-M362 */",
+    pattern: "Landing wait: a review lane that resolves threads at the ceiling",
+  },
 ];
 
 for (const mutation of CASES) {

@@ -727,7 +727,12 @@ async function waitForGreen(io, gh, target, limits, settle, review, carry = fals
       const step = await review(state.unresolved, deadline - io.now().getTime());
       if (step.outcome) return step;
       if (step.note) last = step.note;
-      if (step.resolved) deadline = Math.max(deadline, io.now().getTime() + (limits.greenReads + 1) * limits.pollMs);
+      // The extension for green to hold again never passes the landing's
+      // absolute ceiling, when the landing has one (ceilingAt).
+      if (step.resolved) {
+        const extended = io.now().getTime() + (limits.greenReads + 1) * limits.pollMs;
+        deadline = Math.max(deadline, Number.isFinite(limits.ceilingAt) ? Math.min(limits.ceilingAt, extended) : extended);
+      }
     }
     if (io.now().getTime() >= deadline) return { outcome: "CI_TIMEOUT", reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${last}`, last, pending };
     io.sleep(limits.pollMs);
@@ -1240,7 +1245,10 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
         // Best effort: a failed write never changes the landing.
         try { onProgress?.({ round, head: landHead }); } catch { /* the landing goes on */ }
       }
-      const wait = { ...limits, waitMs: Math.max(0, waitUntil - io.now().getTime()) };
+      // A caller's ceiling also bounds the wait's own extension after the
+      // review lane resolved threads; without one the wait is as before.
+      const wait = { ...limits, waitMs: Math.max(0, waitUntil - io.now().getTime()),
+        ...(Number.isFinite(limits.waitCeilingAt) ? { ceilingAt: waitCeiling } : {}) };
       // A wait with nothing left reads nothing and settles nothing: a stale
       // behind read paced past the one wait's end stops here.
       if (checks && wait.waitMs <= 0) return timedOut(checks.reason);

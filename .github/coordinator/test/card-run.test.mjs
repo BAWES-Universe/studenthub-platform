@@ -7145,6 +7145,33 @@ test("Landing wait: a landing carried forward past the watch's staleMs writes th
   }
 });
 
+test("Landing wait: a review lane that resolves threads at the ceiling gets no extension past it; with room left it still lands", async () => {
+  // The review lane judges the bot thread not applicable and resolves it
+  // 10 s before the wait's end. Green must then hold on two reads, which
+  // takes the wait's own extension past its end.
+  const waitMs = 30 * 60 * 1000;
+  const land = async (ceilingAfterWait) => {
+    const host = m10Host({ botThreads: [SENTRY_THREAD] });
+    const started = host.clock;
+    const adjudicate = async ({ prompt }) => { host.clock = started + waitMs - 10 * 1000; return allNotApplicable(prompt); };
+    const result = await oneWorkerLand(host, { adjudicate,
+      plan: { ...W4_PLAN, record: { ...W4_PLAN.record, writer_lane: "codex-builder", reviewer_lane: "claude-verifier" } },
+      limits: { ...LAND_LIMITS, waitMs, waitCeilingAt: started + waitMs + ceilingAfterWait } });
+    return { host, result, ceiling: started + waitMs + ceilingAfterWait };
+  };
+  // The ceiling is the wait's end: the extension stops there, nothing is merged.
+  const capped = await land(0);
+  assert.equal(capped.result.outcome, "CI_TIMEOUT", JSON.stringify(capped.result));
+  assert.equal(capped.host.land.merges, 0, "nothing is merged after the ceiling");
+  assert.deepEqual(requestsFrom(capped.host, capped.ceiling + LAND_LIMITS.pollMs), [], "no read starts a poll past the ceiling");
+  assert.match(capped.result.reason, /green must hold again/, capped.result.reason);
+  assert.ok(threadWrites(capped.host).includes("github thread resolve"), "the lane resolved the thread before the ceiling");
+  // With room before the ceiling, the extension for green to hold again is kept.
+  const room = await land(waitMs);
+  assert.equal(room.result.outcome, "MERGED", JSON.stringify(room.result));
+  assert.ok(threadWrites(room.host).includes("github thread resolve"));
+});
+
 test("Landing wait: the run gives the landing a ceiling where its own bound already ends one full wait", async () => {
   const { landWaitCeiling } = await import("../service/card-run.mjs");
   const start = Date.parse("2026-11-28T10:00:00Z");
