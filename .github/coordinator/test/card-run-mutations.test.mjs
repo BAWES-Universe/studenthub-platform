@@ -2143,6 +2143,13 @@ const CASES = [
     to: "  return startedAt + 0 * (limits.runMs ?? CARD_RUN_LIMITS.runMs)",
     pattern: "Landing wait: the run gives the landing a ceiling",
   },
+  {
+    name: "M361 leave the run's status unwritten at a carry",
+    file: "service/card-land.mjs",
+    from: "        try { onProgress?.({ round, head: landHead }); } catch { /* the landing goes on */ }",
+    to: "        // SHU86-M361",
+    pattern: "Landing wait: a landing carried forward past the watch's staleMs",
+  },
 ];
 
 for (const mutation of CASES) {

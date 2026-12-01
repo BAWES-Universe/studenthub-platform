@@ -1002,7 +1002,7 @@ function takeLandLock(io, file, until, limits) {
 // M15 W4: `parallel` (more than one card worker) updates the pull request
 // from main and takes `landLock` around the merge step; see above.
 export async function landCard({ io, plan, config, credentials, landToken, pausePath, limits = LAND_LIMITS, adjudicate = null,
-  parallel = false, landLock = LAND_LOCK }) {
+  parallel = false, landLock = LAND_LOCK, onProgress = null }) {
   // M15 W4: a caller's limits from before W4 keep its bounds.
   limits = { ...LAND_LIMITS, ...limits };
   // SHU-310: what settling did, on every outcome, when it is on.
@@ -1233,6 +1233,12 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
         roundStart = io.now().getTime();
         waitUntil = Math.max(waitUntil, Math.min(waitCeiling, roundStart + limits.waitMs));
         roundAllowance = waitUntil - roundStart;
+        // The caller's run status is written again here, so the outside watch
+        // (card-watchdog.mjs, staleMs: one landing wait and half an hour)
+        // never reads a landing carried forward as a stuck run: from here no
+        // more than one wait (and the merge step) passes before it ends.
+        // Best effort: a failed write never changes the landing.
+        try { onProgress?.({ round, head: landHead }); } catch { /* the landing goes on */ }
       }
       const wait = { ...limits, waitMs: Math.max(0, waitUntil - io.now().getTime()) };
       // A wait with nothing left reads nothing and settles nothing: a stale

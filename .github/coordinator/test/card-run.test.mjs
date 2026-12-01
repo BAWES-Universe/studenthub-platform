@@ -7121,6 +7121,30 @@ test("Landing wait: a carried head whose push copy goes red stops red at once, w
   noLandingWrites(host);
 });
 
+test("Landing wait: a landing carried forward past the watch's staleMs writes the run's status at each carry, so the watch never reads it stuck", async () => {
+  // The passed head is pending for 70 minutes, then green and behind main;
+  // the carried head's push copy runs for 60 minutes more. The landing as a
+  // whole outlasts staleMs; no gap between two status writes does.
+  const minute = 60 * 1000;
+  const host = lateCopyHost(60 * minute, { checks: [...Array(70).fill("pending"), "green"] });
+  const log = statusLog(host);
+  const result = await landRun(host);
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(host.land.updates, 1);
+  const landing = log.filter((status) => status.step === "landing");
+  assert.equal(landing.length, 2, "one write as the landing starts and one at its carry");
+  const times = [...landing, log.find((status) => status.step === "finished")].map((status) => Date.parse(status.updated_at));
+  assert.ok(times.at(-1) - times[0] > WATCH_LIMITS.staleMs, `the landing ran ${(times.at(-1) - times[0]) / minute} min`);
+  for (let i = 1; i < times.length; i += 1) {
+    assert.ok(times[i] - times[i - 1] <= WATCH_LIMITS.staleMs, `${(times[i] - times[i - 1]) / minute} min without a status write`);
+  }
+  // As the watch reads it: at the latest moment before each next write, the run is not stuck.
+  const unit = { running: true, since: times[0] - minute, start: "1" };
+  for (let i = 1; i < times.length; i += 1) {
+    assert.equal(stuckRun({ unit, status: landing[Math.min(i - 1, landing.length - 1)], now: times[i] - 1 }), null);
+  }
+});
+
 test("Landing wait: the run gives the landing a ceiling where its own bound already ends one full wait", async () => {
   const { landWaitCeiling } = await import("../service/card-run.mjs");
   const start = Date.parse("2026-11-28T10:00:00Z");

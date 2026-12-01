@@ -1269,8 +1269,9 @@ export async function runCard({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
     // once the revert has put the host back to dispatch off.
     let land = null;
     if (plan.kind === "card" && result.outcome === "PASS" && reverted.reverted === true) {
-      status.write({ step: "landing", ...progress(), outcome: result.outcome });
-      land = await landRun({ io, paths, limits, plan, config, credentials, startedAt });
+      const landing = () => status.write({ step: "landing", ...progress(), outcome: result.outcome });
+      landing();
+      land = await landRun({ io, paths, limits, plan, config, credentials, startedAt, onProgress: landing });
     }
     // Velocity: the merge time, taken as the landing returns, before the report.
     const landedAt = land?.outcome === "MERGED" ? io.now().toISOString() : null;
@@ -1386,7 +1387,7 @@ async function finishReview({ io, paths, limits, summary, credentials, plan, con
 
 // The landing token is read here, by root, from its own file; a run without
 // one is exactly the run it was before, reported as LAND_SKIPPED_NO_TOKEN.
-async function landRun({ io, paths, limits, plan, config, credentials, startedAt }) {
+async function landRun({ io, paths, limits, plan, config, credentials, startedAt, onProgress = null }) {
   let custody;
   try { custody = readLandToken(io, paths.landEnv); } catch { custody = { token: null, refused: "the landing token file cannot be read" }; }
   if (custody.refused) return { outcome: "LAND_ERROR", reason: custody.refused };
@@ -1397,7 +1398,7 @@ async function landRun({ io, paths, limits, plan, config, credentials, startedAt
   // M15 W4: with more than one worker the landing updates its pull request
   // from main and merges under the host-wide landing lock.
   return landCard({ io, plan, config, credentials, landToken: custody.token, pausePath: paths.pause, adjudicate,
-    parallel: cardWorkers(config) > 1, landLock: paths.landLock ?? LAND_LOCK,
+    parallel: cardWorkers(config) > 1, landLock: paths.landLock ?? LAND_LOCK, onProgress,
     limits: { ...LAND_LIMITS, waitMs: limits.landWaitMs ?? LAND_LIMITS.waitMs, pollMs: limits.landPollMs ?? LAND_LIMITS.pollMs,
       requestTimeoutMs: limits.landRequestTimeoutMs ?? LAND_LIMITS.requestTimeoutMs, waitCeilingAt: landWaitCeiling(startedAt, limits) } });
 }
@@ -1888,10 +1889,12 @@ async function autoRecover({ io, paths, limits, config, revision, next, skip }) 
       status = createStatus({ io, paths, run: { run_id: claimed.round.record.activation_id,
         invocation: /^[0-9a-f]{32}$/.test(invocation ?? "") ? invocation : null, card: id, kind: "card", trigger: "timer", revision,
         recovery_record: path.basename(claimed.round.file), ...(await statusQueue(io, paths, config)) } });
-      status.write({ step: "landing", ticks: 0, last_tick_at: null, armed_at: null, outcome: "LANDING_RECOVERY" });
+      const landing = () => status.write({ step: "landing", ticks: 0, last_tick_at: null, armed_at: null, outcome: "LANDING_RECOVERY" });
+      landing();
       const plan = { id, kind: "card", branch: `coordinator/${id}`, record: { activation_id: next.recover.activation_id },
         recover: { pr: next.recover.pr, head: claimed.head } };
       land = await landCard({ io, plan, config, credentials, landToken: custody.token, pausePath: paths.pause, landLock: paths.landLock ?? LAND_LOCK,
+        onProgress: landing,
         limits: { ...LAND_LIMITS, waitMs: limits.landWaitMs ?? LAND_LIMITS.waitMs, pollMs: limits.landPollMs ?? LAND_LIMITS.pollMs, requestTimeoutMs: timeoutMs,
           waitCeilingAt: landWaitCeiling(startedAt, limits) } });
       // A pause that came after the proof and stopped the landing before any
