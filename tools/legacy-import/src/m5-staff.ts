@@ -24,7 +24,7 @@
 
 import type { LegacyReader } from "./twin/journey.js";
 import {
-  mapLegacyStaffHours, mapLegacyStaffSession, mapLegacyStandupAnswer, mapLegacyStandupQuestion,
+  legacyStaffId, mapLegacyStaffHours, mapLegacyStaffSession, mapLegacyStandupAnswer, mapLegacyStandupQuestion,
   type StaffImportIssueCode,
 } from "../../../packages/work/src/index.js";
 import type {
@@ -98,11 +98,7 @@ export interface StaffMatch { readonly staffId: string; readonly principalId: st
 /** Runs the match query; the address goes in as a parameter and only ids come back. */
 export type StaffMatcher = (candidates: readonly { readonly staffId: string; readonly email: string }[], operatorOrgId: string) => Promise<readonly StaffMatch[]>;
 
-const STAFF_ID = /^[1-9][0-9]{0,18}$/;
-const staffIdOf = (v: unknown): string | undefined => {
-  const s = typeof v === "number" ? String(v) : typeof v === "string" ? v.trim() : "";
-  return STAFF_ID.test(s) ? s : undefined;
-};
+const staffIdOf = legacyStaffId;
 /** Legacy soft delete: anything other than an explicit 0 (or false) counts as deleted, failing closed. */
 const isDeleted = (v: unknown): boolean => !(v === 0 || v === "0" || v === false);
 
@@ -258,11 +254,17 @@ export function planStaffWork(sources: M5StaffSources, resolution: StaffResoluti
     answers.push({ legacyRef: m.answer.legacyRef, staffPrincipalId: p, questionLegacyRef: m.answer.questionLegacyRef, question: m.answer.question,
       answer: m.answer.answer, workDate: m.answer.workDate, createdAt: iso(m.answer.createdAt) });
   }
+  // Hours are keyed by the canonical staff id, the one resolution uses: a row with no such id is counted, never
+  // given a reference; an id two staff rows share is held for both.
+  const hoursRef = (row: Row) => { const id = staffIdOf(row.staff_id); return id ? `staff:${id}` : undefined; };
+  const hoursSeen = new Map<string, number>();
+  for (const row of sources.staff) { const ref = hoursRef(row); if (ref) hoursSeen.set(ref, (hoursSeen.get(ref) ?? 0) + 1); }
   for (const row of sources.staff) {
-    const m = mapLegacyStaffHours(row as never);
-    const ref = m.hours?.legacyRef ?? usable("work_staff_hours_per_day", row.staff_id, "staff:");
-    if (!ref) continue;
+    const ref = hoursRef(row);
+    if (!ref) { unaccounted.work_staff_hours_per_day++; continue; }
     refs.work_staff_hours_per_day.push(ref);
+    if (hoursSeen.get(ref)! > 1) { issues.work_staff_hours_per_day.push({ legacyRef: ref, code: "duplicate_ref" }); continue; }
+    const m = mapLegacyStaffHours(row as never);
     for (const i of m.issues) issues.work_staff_hours_per_day.push({ legacyRef: ref, code: i.code });
     if (!m.hours) continue;
     const p = principal(m.hours.legacyStaffId);
