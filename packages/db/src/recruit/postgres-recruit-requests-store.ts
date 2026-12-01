@@ -263,8 +263,9 @@ export class PostgresRecruitRequestsStore {
   }
 
   /**
-   * A request's suggestions and invitations as its company sees them, newest first: pipeline cards still at
-   * "suggested", and every invitation except a withdrawn one. Null unless the caller reads the request through
+   * A request's suggestions and invitations as its company sees them, newest first, one row per person: pipeline
+   * cards still at "suggested" (unless the person also has a live invitation, which then stands for them), and every
+   * invitation except a withdrawn one. Null unless the caller reads the request through
    * the company's own grants. Paused people are left out, as everywhere a company looks. Read only.
    */
   async matches(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: Status }; rows: RecruitRequestMatchRecord[]; more: boolean } | null> {
@@ -278,6 +279,7 @@ export class PostgresRecruitRequestsStore {
     const rows = (await this.#pool.query<RecruitRequestMatchRecord & { id: string }>(
       `SELECT m.kind, m.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, m.status, m.at, m.id
        FROM (SELECT 'suggested'::text AS kind, c.id, c.person_principal_id, c.stage AS status, c.created_at AS at FROM recruit_pipeline_cards c WHERE c.request_id = $1::uuid AND c.stage = 'suggested' AND c.person_principal_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM recruit_invitations x WHERE x.request_id = c.request_id AND x.person_principal_id = c.person_principal_id AND x.status <> 'withdrawn')
              UNION ALL
              SELECT 'invited'::text, i.id, i.person_principal_id, i.status, i.created_at FROM recruit_invitations i WHERE i.request_id = $1::uuid AND i.status <> 'withdrawn') m
        JOIN principals p ON p.id = m.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = m.person_principal_id

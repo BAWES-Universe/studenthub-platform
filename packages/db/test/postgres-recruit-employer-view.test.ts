@@ -155,13 +155,18 @@ test("REC5_MATCHES a request's matches page: its own company only, suggestions a
   const seen = (await requests.matches(s.owner, s.requestId))!;
   assert.deepEqual(seen.rows.map((r) => [r.kind, r.person_principal_id, r.person_name, r.status]), [["invited", sara, "Sara", "sent"], ["suggested", noor, "Noor", "suggested"]], "REC5_MATCHES rows");
   assert.ok(saraInvite.invitationId);
+  // A suggested person who is then invited shows once, as invited.
+  const both = await person([], "Both");
+  await pipeline.addCard(s.recruiter, s.requestId, both);
+  await invitations.invite(s.recruiter, s.requestId, both);
+  assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.filter((r) => r.person_principal_id === both).map((r) => r.kind), ["invited"], "REC5_MATCHES one row per person");
   // Anyone outside the company: another company's owner, operator staff, the assigned recruiter, the person themself.
   const other = await setup();
   for (const who of [other.owner, s.staff, s.recruiter, noor]) assert.equal(await requests.matches(who, s.requestId), null, "REC5_MATCHES outsiders refused");
   assert.equal(await requests.matches(s.owner, randomUUID()), null);
   const pauses = new PostgresAccessPausesStore({ pool });
   assert.equal((await pauses.apply({ callerId: s.staff, request: { targetPrincipalId: noor, action: "pause", reason: "test pause" }, decide: () => ({ kind: "apply" }) })).kind, "paused");
-  assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.map((r) => r.person_principal_id), [sara], "REC5_MATCHES paused hidden");
+  assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.map((r) => r.person_principal_id), [both, sara], "REC5_MATCHES paused hidden");
   const unwired = new PostgresRecruitRequestsStore({ ...requests.options, companyDecision: undefined });
   assert.equal(await unwired.matches(s.owner, s.requestId), null, "without the company rule nobody is let in");
 });
