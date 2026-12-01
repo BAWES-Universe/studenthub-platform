@@ -248,7 +248,7 @@ export interface M4Receipt {
 
 /** What `candidatework` publishes: counts only, never a legacy ref, principal, time or place. */
 export interface CandidateWorkCounts {
-  readonly candidates: { readonly looked: number; readonly linked: number; readonly people: number; readonly unplaced: number };
+  readonly candidates: { readonly looked: number; readonly linked: number; readonly people: number; readonly unplaced: number; readonly unplacedUnlinked: number };
   readonly stores: { readonly looked: number; readonly mapped: number };
   readonly tables: CandidateWorkOutcome["tables"];
   readonly clean: boolean;
@@ -1633,12 +1633,12 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   if (!await target.stillHeld()) return fail("m4.writerLost");
 
   const counts: CandidateWorkCounts = {
-    candidates: { looked: ids.candidates.length, linked: links.size, people: plan.people, unplaced: plan.unplaced.length },
+    candidates: { looked: ids.candidates.length, linked: links.size, people: plan.people, unplaced: plan.unplaced.length, unplacedUnlinked: plan.unplacedUnlinked.length },
     stores: { looked: ids.stores.length, mapped: stores.size },
     tables: outcome.tables, clean: outcome.clean, complete: outcome.complete,
   };
   writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "candidatework", at: deps.now().toISOString(), ...bound,
-    revisions: { candidate: M5_CANDIDATE_REVISION }, unplaced: plan.unplaced, tables: outcome.refs });
+    revisions: { candidate: M5_CANDIDATE_REVISION }, unplaced: plan.unplaced, unplacedUnlinked: plan.unplacedUnlinked, tables: outcome.refs });
   bind(bound, counts);
   publish(outcome.complete ? "ok" : "incomplete");
   for (const [table, t] of Object.entries(outcome.tables)) {

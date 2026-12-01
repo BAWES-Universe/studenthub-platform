@@ -68,7 +68,7 @@ test("only a linked candidate and a mapped store import; everything else is repo
   const plan = planCandidateWork(src, new Map([["1", "p1"]]), STORES);
   assert.deepEqual(plan.sessions.map((s) => s.legacyRef), ["cwh:h-1"]);
   assert.deepEqual(plan.issues.work_sessions, [
-    { legacyRef: "cwh:h-2", code: "no_person" }, { legacyRef: "cwh:h-4", code: "open_session" }, { legacyRef: "cwh:h-3", code: "no_store" }]);
+    { legacyRef: "cwh:h-2", code: "no_person" }, { legacyRef: "cwh:h-3", code: "no_store" }, { legacyRef: "cwh:h-4", code: "open_session" }]);
   assert.deepEqual(plan.decisions.map((d) => [d.legacyRef, d.personId, d.orgId, d.storeId, d.decidedBy, d.legacyDecidedBy]),
     [["cwlf:f-1", "p1", "co-10", "s-uuid-10", null, "contact:55"]]);
   assert.deepEqual(plan.issues.work_decisions, [
@@ -155,4 +155,71 @@ test("a session at an unmapped store still ends the stretch before it, so mappin
   const keep = (plan: typeof before) => plan.placements.filter((p) => p.storeId === "s-uuid-10").map((p) => [p.legacyRef, p.startDate, p.endDate]);
   assert.deepEqual(keep(after), keep(before), "the mapped store's placements are unchanged");
   assert.deepEqual(after.issues.work_sessions, []);
+});
+
+test("a day with hours at two stores keeps the store that continues the day before, or is held; source order and store ids never decide", () => {
+  const plan = (rows: Record<string, unknown>[], stores = STORES) => {
+    const p = planCandidateWork(sources({ candidate: [{ candidate_id: 1, store_id: 10, deleted: 0 }], candidate_working_hour: rows, candidate_work_log_feedback: [] }),
+      new Map([["1", "p1"]]), stores);
+    return { placements: p.placements.map((x) => [x.storeId, x.startDate, x.endDate]), written: p.sessions.map((x) => x.legacyRef).sort(), issues: p.issues.work_sessions };
+  };
+  // A continuing stretch at the higher-sorting store 20, with a competing session at 10 on day 5.
+  const rows = [hour("a", 1, 20, "2026-10-01"), hour("b", 1, 20, "2026-10-05"), hour("c", 1, 10, "2026-10-05", { start_time: "2026-10-05 15:00:00", end_time: "2026-10-05 16:00:00" }),
+    hour("d", 1, 10, "2026-10-08")];
+  const forward = plan(rows), backward = plan([...rows].reverse());
+  assert.deepEqual(forward, backward, "source order does not decide");
+  assert.deepEqual(forward.placements, [["s-uuid-20", "2026-10-01", "2026-10-07"], ["s-uuid-10", "2026-10-08", null]]);
+  assert.deepEqual(forward.written, ["cwh:a", "cwh:b", "cwh:d"], "the continuing stretch keeps its session");
+  assert.deepEqual(forward.issues, [{ legacyRef: "cwh:c", code: "two_stores_one_day" }]);
+  // The same shape with the store ids swapped keeps the continuing store too.
+  const swapped = new Map([["20", STORES.get("10")!], ["10", STORES.get("20")!]]);
+  assert.deepEqual(plan(rows, swapped).written, ["cwh:a", "cwh:b", "cwh:d"]);
+  // A first day with two stores has nothing to continue: it is held, splits the stretches, and credits no store.
+  const held = plan([hour("x", 1, 10, "2026-10-01"), hour("y", 1, 20, "2026-10-01", { start_time: "2026-10-01 15:00:00", end_time: "2026-10-01 16:00:00" }), hour("z", 1, 10, "2026-10-03")]);
+  assert.deepEqual(held.placements, [["s-uuid-10", "2026-10-03", null]]);
+  assert.deepEqual(held.issues, [{ legacyRef: "cwh:x", code: "two_stores_one_day" }, { legacyRef: "cwh:y", code: "two_stores_one_day" }]);
+});
+
+test("a row this run does not write is held where its target exists: a decision that became pending never verifies", async () => {
+  const links = new Map([["1", "p1"], ["2", "p2"]]);
+  const held = new Map<string, Set<string>>();
+  const db = {
+    ...Object.fromEntries((["importPlacements:work_assignments", "importSessions:work_sessions", "importDecisions:work_decisions"] as const).map((k) => {
+      const [method, table] = k.split(":") as [string, string];
+      return [method, async (rows: readonly { legacyRef: string }[]) => {
+        const set = held.get(table) ?? new Set<string>(); held.set(table, set);
+        let inserted = 0, unchanged = 0;
+        for (const r of rows) { if (set.has(r.legacyRef)) unchanged++; else { set.add(r.legacyRef); inserted++; } }
+        return { inserted, unchanged, updated: 0, conflicts: [], refused: [] };
+      }];
+    })),
+    reconcileCandidateImport: async (table: string, refs: readonly string[], reported: readonly string[] = [], heldRefs: readonly string[] = []) => {
+      const here = held.get(table) ?? new Set<string>();
+      const missing = refs.filter((r) => !here.has(r) && !reported.includes(r)), skipped = refs.filter((r) => !here.has(r) && reported.includes(r));
+      const h = refs.filter((r) => here.has(r) && heldRefs.includes(r)), covered = refs.filter((r) => here.has(r)).length;
+      return { table: table as never, legacy: refs.length, imported: here.size, missing, skipped, extra: [...here].filter((r) => !refs.includes(r)),
+        covered, held: h, verified: covered - h.length, clean: !missing.length && !skipped.length && !h.length };
+    },
+  } as unknown as Parameters<typeof runCandidateWork>[0];
+  const first = await runCandidateWork(db, planCandidateWork(sources(), links, STORES));
+  assert.equal(first.complete, true);
+  const pending = sources({ candidate_work_log_feedback: [feedback("f-1", 1, 10, "2026-11-01", "h-1", 0)] });
+  const again = await runCandidateWork(db, planCandidateWork(pending, links, STORES));
+  assert.deepEqual([again.refs.work_decisions.held, again.tables.work_decisions.verified, again.complete], [["cwlf:f-1"], 0, false]);
+  assert.ok(held.get("work_decisions")!.has("cwlf:f-1"), "nothing is deleted");
+});
+
+test("an id that cannot be a reference is counted, never prefixed; an id two rows share is reported for both; unlinked people at a store are counted", () => {
+  const src = sources({
+    candidate: [{ candidate_id: 1, store_id: 10, deleted: 0 }, { candidate_id: 2, store_id: 10, deleted: 0 }, { candidate_id: 3, store_id: 10, deleted: 1 }],
+    candidate_working_hour: [hour("h-1", 1, 10, "2026-11-01"), hour("", 1, 10, "2026-11-02"), { ...hour("n", 1, 10, "2026-11-03"), candidate_working_hour_uuid: null },
+      hour("bad id", 1, 10, "2026-11-04"), hour("cwh:x", 1, 10, "2026-11-05"), hour("d", 1, 10, "2026-11-06"), hour("d", 1, 10, "2026-11-07")],
+    candidate_work_log_feedback: [feedback("", 1, 10, "2026-11-01", "h-1")],
+  });
+  const plan = planCandidateWork(src, new Map([["1", "p1"]]), STORES);
+  assert.deepEqual(plan.unaccounted, { work_assignments: 0, work_sessions: 4, work_decisions: 1 });
+  assert.deepEqual(plan.legacyRefs.work_sessions, ["cwh:d", "cwh:d", "cwh:h-1"]);
+  assert.deepEqual(plan.issues.work_sessions, [{ legacyRef: "cwh:d", code: "duplicate_ref" }, { legacyRef: "cwh:d", code: "duplicate_ref" }]);
+  assert.deepEqual(plan.unplacedUnlinked, ["candidate:2"], "a deleted candidate is not at a store now");
+  assert.ok(!JSON.stringify(plan.issues).includes("bad id"));
 });

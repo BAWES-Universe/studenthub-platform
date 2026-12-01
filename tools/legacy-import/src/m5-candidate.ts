@@ -123,7 +123,7 @@ export function candidateLookupIds(sources: M5CandidateSources): { readonly cand
 
 /** What the importer reports instead of importing, on top of the mapper's own codes. */
 export type CandidateWorkIssueCode = ImportIssueCode
-  | "no_person" | "no_store" | "two_stores_one_day" | "pending_feedback" | "bad_ref" | "current_store_unplaced";
+  | "no_person" | "no_store" | "two_stores_one_day" | "pending_feedback" | "duplicate_ref";
 export interface CandidateWorkIssue { readonly legacyRef: string; readonly code: CandidateWorkIssueCode }
 
 export interface CandidateWorkPlan {
@@ -134,29 +134,45 @@ export interface CandidateWorkPlan {
   readonly legacyRefs: Readonly<Record<CandidateImportTable, readonly string[]>>;
   /** Per table, references the plan reported, with the rule; some mapper codes are imported too. */
   readonly issues: Readonly<Record<CandidateImportTable, readonly CandidateWorkIssue[]>>;
-  /** Legacy candidates whose current store could not be placed, by `candidate:<id>`. */
+  /** Linked candidates whose current store could not be placed, by `candidate:<id>`. */
   readonly unplaced: readonly string[];
+  /** Unlinked candidates legacy has at a store now, by `candidate:<id>`: also for operator disposition before cutover. */
+  readonly unplacedUnlinked: readonly string[];
+  /** Per table, legacy rows whose id is not a usable reference: counted only, they can never reconcile. */
+  readonly unaccounted: Readonly<Record<CandidateImportTable, number>>;
   /** Linked candidates (by legacy id) the plan imported anything for. */
   readonly people: number;
 }
 const TABLES: readonly CandidateImportTable[] = ["work_assignments", "work_sessions", "work_decisions"];
 /** The id of a derived placement: stable while the stretch starts on the same day. */
 export const placementRef = (legacyCandidateId: string, legacyStoreId: string, startDate: IsoDate) => `place:${legacyCandidateId}:${legacyStoreId}:${startDate}`;
-const LEGACY_REF = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+/** A legacy id usable inside a reference: anything else (null, blank, malformed) is counted, never prefixed. */
+const RAW_REF = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,119}$/;
+/** Stands for a day held because hours at two stores leave the store open: it splits stretches and is never written. */
+const HELD_DAY = "held";
 
 /** Maps every row through the work lane's mapper, then puts the linked person and mapped store on it. */
 export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMap<string, string>, stores: ReadonlyMap<string, MappedStore>): CandidateWorkPlan {
   const issues = Object.fromEntries(TABLES.map((t) => [t, [] as CandidateWorkIssue[]])) as Record<CandidateImportTable, CandidateWorkIssue[]>;
   const refs = Object.fromEntries(TABLES.map((t) => [t, [] as string[]])) as Record<CandidateImportTable, string[]>;
+  const unaccounted = Object.fromEntries(TABLES.map((t) => [t, 0])) as Record<CandidateImportTable, number>;
+  // Ids are checked before any is used: a bad one is counted, and one two rows share is reported for both.
+  const idsOf = (rows: readonly Row[], key: string, prefix: string) => {
+    const ids = rows.map((r) => typeof r[key] === "string" && RAW_REF.test(r[key] as string) ? `${prefix}${r[key] as string}` : undefined);
+    const n = new Map<string, number>();
+    for (const id of ids) if (id) n.set(id, (n.get(id) ?? 0) + 1);
+    return { ids, shared: new Set([...n].filter(([, k]) => k > 1).map(([id]) => id)) };
+  };
 
   // Sessions first: they decide the placements.
   type Mapped = NonNullable<ReturnType<typeof mapLegacyWorkingHour>["session"]>;
   const byPerson = new Map<string, Mapped[]>();
-  for (const row of sources.candidate_working_hour) {
-    const raw = String(row.candidate_working_hour_uuid ?? "");
-    const ref = `cwh:${raw}`;
-    if (!LEGACY_REF.test(ref)) { issues.work_sessions.push({ legacyRef: "cwh:?", code: "bad_ref" }); continue; }
+  const hourIds = idsOf(sources.candidate_working_hour, "candidate_working_hour_uuid", "cwh:");
+  for (const [k, row] of sources.candidate_working_hour.entries()) {
+    const ref = hourIds.ids[k];
+    if (!ref) { unaccounted.work_sessions++; continue; }
     refs.work_sessions.push(ref);
+    if (hourIds.shared.has(ref)) { issues.work_sessions.push({ legacyRef: ref, code: "duplicate_ref" }); continue; }
     const m = mapLegacyWorkingHour({ ...row, appeal_uuid: null } as never);
     for (const i of m.issues) issues.work_sessions.push({ legacyRef: ref, code: i.code });
     if (!m.session) continue;
@@ -173,13 +189,26 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
     const cid = legacyId(row.candidate_id), sid = legacyId(row.store_id);
     if (cid && sid && !isDeleted(row.deleted)) current.set(cid, sid);
   }
+  const unplacedUnlinked = [...current.keys()].filter((c) => !links.has(c)).sort().map((c) => `candidate:${c}`);
 
   const placements: WorkImportPlacement[] = [], sessions: WorkImportSession[] = [], unplaced: string[] = [];
   const people = new Set<string>();
   for (const cid of [...new Set([...byPerson.keys(), ...[...current.keys()].filter((c) => links.has(c))])].sort()) {
     const mine = (byPerson.get(cid) ?? []).slice().sort((a, b) => a.workDate.localeCompare(b.workDate) || a.legacyRef.localeCompare(b.legacyRef));
     const personId = links.get(cid)!;
-    const days = mine.map((s) => ({ legacyStoreId: s.legacyStoreId, workDate: s.workDate }));
+    // One store per day. A day with hours at two stores keeps the store that continues the day
+    // before; with no such store the day is held: its sessions are reported and it still ends the
+    // stretch before it, so no store is credited with it. Read order and store ids never decide.
+    const storesOn = new Map<IsoDate, Set<string>>();
+    for (const s of mine) storesOn.set(s.workDate, (storesOn.get(s.workDate) ?? new Set()).add(s.legacyStoreId));
+    const keptOn = new Map<IsoDate, string>();
+    let prev: string | undefined;
+    for (const [day, set] of [...storesOn].sort(([a], [b]) => a.localeCompare(b))) {
+      const kept = set.size === 1 ? [...set][0]! : prev !== undefined && set.has(prev) ? prev : HELD_DAY;
+      keptOn.set(day, kept);
+      prev = kept;
+    }
+    const days = [...keptOn].map(([workDate, legacyStoreId]) => ({ legacyStoreId, workDate }));
     const base = derivePlacements(cid, days, null);
     // The current store stays open only where the person's hours end; legacy has no start date otherwise.
     const cur = current.get(cid);
@@ -199,8 +228,8 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
       placements.push({ legacyRef: ref, personId, orgId: store.orgId, storeId: store.storeId, startDate: p.startDate, endDate: p.endDate, payContractId: null });
     }
     for (const s of mine) {
+      if (keptOn.get(s.workDate) !== s.legacyStoreId) { issues.work_sessions.push({ legacyRef: s.legacyRef, code: "two_stores_one_day" }); continue; }
       const p = derived.find((x) => x.legacyStoreId === s.legacyStoreId && x.startDate <= s.workDate && (x.endDate === null || s.workDate <= x.endDate));
-      // Two stores on one day: the earlier stretch keeps the day, and this row is reported.
       if (!p) { issues.work_sessions.push({ legacyRef: s.legacyRef, code: "two_stores_one_day" }); continue; }
       if (!stores.has(p.legacyStoreId)) { issues.work_sessions.push({ legacyRef: s.legacyRef, code: "no_store" }); continue; }
       sessions.push({
@@ -213,10 +242,12 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
   }
 
   const decisions: WorkImportDecision[] = [];
-  for (const row of sources.candidate_work_log_feedback) {
-    const ref = `cwlf:${String(row.cwlf_uuid ?? "")}`;
-    if (!LEGACY_REF.test(ref)) { issues.work_decisions.push({ legacyRef: "cwlf:?", code: "bad_ref" }); continue; }
+  const feedbackIds = idsOf(sources.candidate_work_log_feedback, "cwlf_uuid", "cwlf:");
+  for (const [k, row] of sources.candidate_work_log_feedback.entries()) {
+    const ref = feedbackIds.ids[k];
+    if (!ref) { unaccounted.work_decisions++; continue; }
     refs.work_decisions.push(ref);
+    if (feedbackIds.shared.has(ref)) { issues.work_decisions.push({ legacyRef: ref, code: "duplicate_ref" }); continue; }
     const m = mapLegacyFeedback(row as never);
     for (const i of m.issues) issues.work_decisions.push({ legacyRef: ref, code: i.code });
     if (!m.decision) {
@@ -235,8 +266,11 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
       decidedBy: null, legacyDecidedBy: d.legacyDecidedBy, decidedAt: d.decidedAt ? d.decidedAt.toISOString() : null,
     });
   }
-  for (const t of TABLES) refs[t].sort();
-  return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), people: people.size };
+  for (const t of TABLES) {
+    refs[t].sort();
+    issues[t].sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0);
+  }
+  return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), unplacedUnlinked, unaccounted, people: people.size };
 }
 
 // --- Run ---------------------------------------------------------------------------------------
@@ -252,6 +286,8 @@ export interface CandidateTableCounts {
   readonly issues: Readonly<Partial<Record<CandidateWorkIssueCode, number>>>;
   readonly imported: number; readonly covered: number; readonly verified: number;
   readonly missing: number; readonly skipped: number; readonly extra: number; readonly held: number;
+  /** Legacy rows whose id could not be a reference: they can never reconcile, so the table is neither clean nor complete. */
+  readonly unaccounted: number;
   readonly clean: boolean;
 }
 export interface CandidateWorkOutcome {
@@ -304,17 +340,22 @@ export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPl
   for (const table of TABLES) {
     const r = results[table];
     const reported = [...plan.issues[table].map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
-    const held = [...r.conflicts.map((c) => c.legacyRef), ...r.refused.filter((x) => x.code === "unknown_digest").map((x) => x.legacyRef)];
+    // Every legacy ref this run did not write (reported or refused) whose target exists from an
+    // earlier run is held: the old row stays untouched and never verifies.
+    const sent = new Set((table === "work_assignments" ? plan.placements : table === "work_sessions" ? plan.sessions : plan.decisions).map((x) => x.legacyRef));
+    const refused = new Set(r.refused.map((x) => x.legacyRef));
+    const held = [...new Set([...r.conflicts.map((c) => c.legacyRef), ...plan.legacyRefs[table].filter((ref) => !sent.has(ref) || refused.has(ref))])];
     const rec: CandidateImportReconciliation = await store.reconcileCandidateImport(table, plan.legacyRefs[table], reported, held);
     tables[table] = {
       legacy: rec.legacy, inserted: r.inserted, unchanged: r.unchanged, updated: r.updated, conflicts: r.conflicts.length,
       refused: tally(r.refused), issues: tally(plan.issues[table]),
       imported: rec.imported, covered: rec.covered, verified: rec.verified,
-      missing: rec.missing.length, skipped: rec.skipped.length, extra: rec.extra.length, held: rec.held.length, clean: rec.clean,
+      missing: rec.missing.length, skipped: rec.skipped.length, extra: rec.extra.length, held: rec.held.length,
+      unaccounted: plan.unaccounted[table], clean: rec.clean && plan.unaccounted[table] === 0,
     };
     refs[table] = { issues: group(plan.issues[table]), refused: group(r.refused), conflicts: r.conflicts.map((c) => c.legacyRef).sort(),
       missing: rec.missing, skipped: rec.skipped, extra: rec.extra, held: rec.held };
   }
   return { tables, refs, clean: TABLES.every((t) => tables[t].clean),
-    complete: TABLES.every((t) => tables[t].missing === 0 && tables[t].extra === 0 && tables[t].held === 0) };
+    complete: TABLES.every((t) => tables[t].missing === 0 && tables[t].extra === 0 && tables[t].held === 0 && tables[t].unaccounted === 0) };
 }

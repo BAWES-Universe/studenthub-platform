@@ -1693,7 +1693,7 @@ test("candidatework imports linked candidates' hours at mapped stores, reports t
     assert.equal(await main(["candidatework"], h.deps), 0, h.err.join(" "));
     const r = h.receipt("candidatework");
     assert.deepEqual([r.status, r.target, r.operator, r.mirror], ["ok", TARGET, OPERATOR, { generation: GENERATION_ID }]);
-    assert.deepEqual(r.candidateWork!.candidates, { looked: 2, linked: 1, people: 1, unplaced: 0 });
+    assert.deepEqual(r.candidateWork!.candidates, { looked: 2, linked: 1, people: 1, unplaced: 0, unplacedUnlinked: 1 });
     assert.deepEqual(r.candidateWork!.stores, { looked: 1, mapped: 1 });
     const sessions = r.candidateWork!.tables.work_sessions;
     assert.deepEqual([sessions.legacy, sessions.inserted, sessions.skipped, sessions.missing, sessions.issues], [2, 1, 1, 0, { no_person: 1 }]);
