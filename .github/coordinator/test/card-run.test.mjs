@@ -2088,10 +2088,14 @@ function landingHost(options = {}) {
       const parents = land.parents.get(route.slice("/commits/".length));
       if (parents) options.onCommitRead?.(land, host);
       if (parents) return respond(200, { sha: route.slice("/commits/".length), parents: parents.map((sha) => ({ sha })), commit: { tree: { sha: TREE } } });
-      if (land.parents.has(land.pr.head) && route === `/commits/${land.pr.head}/status?per_page=100`) return respond(200, { state: "success", statuses: [] });
+      if (land.parents.has(land.pr.head) && route === `/commits/${land.pr.head}/status?per_page=100`) {
+        return respond(200, { state: "success", statuses: options.carriedStatuses?.(land, host) ?? [] });
+      }
       if (land.parents.has(land.pr.head) && route === `/commits/${land.pr.head}/check-runs?filter=latest&per_page=100`) {
         land.checkedHeads.add(land.pr.head);
-        return respond(200, { total_count: 1, check_runs: [{ name: "fast-checks", app: { id: 15368 }, status: "completed", conclusion: "success" }] });
+        const runs = options.carriedRuns?.(land, host)
+          ?? [{ name: "fast-checks", app: { id: 15368 }, status: "completed", conclusion: "success" }];
+        return respond(200, { total_count: runs.length, check_runs: runs });
       }
     }
     if (route === `/commits/${PASSED}/check-runs?filter=latest&per_page=100`) {
@@ -6997,6 +7001,184 @@ test("Re-carry: a stale behind read paced past the one wait's end reads and sett
   assert.deepEqual(settleWrites(host), [], "nothing is settled after the wait's end");
   assert.equal(host.land.updates, 0);
   noLandingWrites(host);
+});
+
+// Landing wait carry-forward (GPT #393). A carry moves the pull request to a
+// new exact head, where every required run starts again. The same job runs
+// twice on that head: once for the push (run 111) and once for the pull
+// request (run 222). Here the pull request copy is green at once, and the push
+// copy runs for `runFor` after the carry, with an outside status pending as
+// long. Both must be green before the landing goes on.
+const PUSH_RUN = 111;
+// The branch protection's own required check, green on the carried head.
+const FAST_GREEN = Object.freeze({ name: "fast-checks", app: { id: 15368 }, status: "completed", conclusion: "success" });
+const PR_RUN = 222;
+const actionsRun = (runId, job, status) => ({ name: "application-checks", app: { id: 15368, slug: "github-actions" }, status,
+  conclusion: status === "completed" ? "success" : null, details_url: `https://github.com/${REPO}/actions/runs/${runId}/job/${job}` });
+function lateCopyHost(runFor, extra = {}) {
+  let carriedAt = null;
+  const running = (h) => carriedAt === null || h.clock < carriedAt + runFor;
+  return landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, ...extra,
+    onUpdate: (land, h) => { carriedAt ??= h.clock; },
+    carriedRuns: (land, h) => [FAST_GREEN, actionsRun(PR_RUN, 2, "completed"), actionsRun(PUSH_RUN, 1, running(h) ? "in_progress" : "completed")],
+    carriedStatuses: (land, h) => [{ context: "sentry", state: running(h) ? "pending" : "success", target_url: "https://example.test/sentry" }] });
+}
+// The passed head reads pending for most of the one wait, then green and
+// behind main, so the carry comes with little of the one wait left.
+const LATE_WAIT_MS = 20 * LAND_LIMITS.pollMs;
+const LATE_CHECKS = [...Array(14).fill("pending"), "green"];
+
+test("Landing wait: the pull request copy green and the same-head push copy still running is not green, and the evidence tells the two apart", () => {
+  const ok = { ok: true };
+  const runs = { total_count: 2, check_runs: [actionsRun(PR_RUN, 2, "completed"), actionsRun(PUSH_RUN, 1, "in_progress")] };
+  const status = { statuses: [{ context: "deploy/preview", state: "pending", target_url: "https://example.test/preview" },
+    { context: "lint", state: "success" }] };
+  const judged = judgeChecks(ok, runs, ok, status);
+  assert.equal(judged.green, false, "a green pull request copy never stands in for the push copy");
+  assert.equal(judged.note, "checks are still running", "the judgement is as before");
+  assert.deepEqual(judged.pending, {
+    checks: [{ app: "github-actions", name: "application-checks", status: "in_progress", run_id: PUSH_RUN,
+      url: `https://github.com/${REPO}/actions/runs/${PUSH_RUN}/job/1` }],
+    checks_total: 1,
+    statuses: [{ context: "deploy/preview", state: "pending", url: "https://example.test/preview" }],
+    statuses_total: 1,
+  });
+  // Green, red and nothing reported are judged and shaped exactly as before.
+  const green = { total_count: 1, check_runs: [actionsRun(PR_RUN, 2, "completed")] };
+  assert.deepEqual(judgeChecks(ok, green, ok, { statuses: [] }), { green: true });
+  assert.deepEqual(judgeChecks(ok, { total_count: 0, check_runs: [] }, ok, { statuses: [] }), { green: false, note: "no check has reported yet" });
+  // The evidence is bounded: at most evidenceItems of each, every text cut short, the totals whole.
+  const many = Array.from({ length: 30 }, (_, i) => ({ ...actionsRun(1000 + i, i, "queued"), name: `job-${i}-${"x".repeat(400)}` }));
+  const bounded = judgeChecks(ok, { total_count: 30, check_runs: many }, ok, { statuses: [] }).pending;
+  assert.equal(bounded.checks.length, LAND_LIMITS.evidenceItems);
+  assert.equal(bounded.checks_total, 30);
+  assert.ok(bounded.checks.every((c) => c.name.length <= 120 && c.run_id >= 1000), JSON.stringify(bounded.checks[0]));
+  assert.ok(JSON.stringify(bounded).length < 4000);
+});
+
+test("Landing wait: a carry late in the one wait carries the wait forward, and the new head lands once both copies are green", async () => {
+  const runFor = 10 * LAND_LIMITS.pollMs;
+  const host = lateCopyHost(runFor, { checks: LATE_CHECKS });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: host.clock + 3 * LATE_WAIT_MS } });
+  assert.equal(result.outcome, "MERGED", JSON.stringify(result));
+  assert.equal(host.land.updates, 1);
+  assert.equal(result.updated_head, updatedHead(1));
+  assert.equal(host.land.mergedHead, updatedHead(1), "the merge is of the exact carried head");
+  assert.equal(result.reviewed_head, PASSED, "the reviewed head is still the one reported");
+});
+
+test("Landing wait: without a ceiling the wait is the one wait it always was, and its timeout names the head, round and pending push copy", async () => {
+  const runFor = 10 * LAND_LIMITS.pollMs;
+  const host = lateCopyHost(runFor, { checks: LATE_CHECKS });
+  const before = host.clock;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+  assert.ok(host.clock - before <= LATE_WAIT_MS + 3 * LAND_LIMITS.pollMs, `waited ${host.clock - before}`);
+  assert.equal(result.reason, `not green within ${LATE_WAIT_MS / 60000} minutes: checks are still running`,
+    "the reason names the landing's whole wait, not what was left of it");
+  const { wait } = result;
+  assert.equal(wait.head, updatedHead(1), "the exact head the wait timed out on");
+  assert.equal(wait.round, 2);
+  assert.equal(wait.carried, true);
+  assert.equal(wait.allowed_s, LATE_WAIT_MS / 1000);
+  assert.ok(wait.round_allowance_s < LATE_WAIT_MS / 1000 / 2, `the carried head had only ${wait.round_allowance_s}s`);
+  assert.ok(wait.elapsed_s >= wait.allowed_s && wait.round_elapsed_s <= wait.elapsed_s, JSON.stringify(wait));
+  assert.deepEqual(wait.pending.checks.map((c) => [c.name, c.status, c.run_id]), [["application-checks", "in_progress", PUSH_RUN]],
+    "the push copy is named by its run; the green pull request copy is not pending");
+  assert.deepEqual(wait.pending.statuses.map((s) => [s.context, s.state]), [["sentry", "pending"]], "statuses are named apart");
+  const report = renderRunReport({ activation_id: "shu-301-1", card: "SHU-301", kind: "card", outcome: "PASS", trigger: "timer", revision: REV, land: result });
+  assert.match(report, new RegExp(`^Landing wait: head ${updatedHead(1)}; round 2; \\d+ min of 20 min; this head \\d+ min of \\d+ min; pending checks: github-actions/application-checks in_progress run ${PUSH_RUN}; pending statuses: sentry pending$`, "m"));
+});
+
+test("Landing wait: the carried wait never passes its ceiling, and a timeout at the ceiling says so", async () => {
+  const runFor = 30 * LAND_LIMITS.pollMs;
+  const host = lateCopyHost(runFor, { checks: LATE_CHECKS });
+  const before = host.clock;
+  const ceiling = before + LATE_WAIT_MS + 8 * LAND_LIMITS.pollMs;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: ceiling } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+  assert.ok(host.clock <= ceiling + 3 * LAND_LIMITS.pollMs, `ran ${(host.clock - ceiling) / 1000}s past the ceiling`);
+  assert.ok(host.clock > before + LATE_WAIT_MS, "the wait was carried forward past the one wait");
+  assert.equal(result.wait.head, updatedHead(1));
+  assert.ok(result.wait.allowed_s <= result.wait.ceiling_s && result.wait.ceiling_s <= (ceiling - before) / 1000, JSON.stringify(result.wait));
+  assert.equal(result.wait.pending.checks[0].run_id, PUSH_RUN);
+});
+
+test("Landing wait: a carried head whose push copy goes red stops red at once, with nothing handed off or merged", async () => {
+  let carriedAt = null;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, checks: LATE_CHECKS,
+    onUpdate: (land, h) => { carriedAt ??= h.clock; },
+    carriedRuns: (land, h) => [FAST_GREEN, actionsRun(PR_RUN, 2, "completed"),
+      h.clock < carriedAt + 2 * LAND_LIMITS.pollMs ? actionsRun(PUSH_RUN, 1, "in_progress") : { ...actionsRun(PUSH_RUN, 1, "completed"), conclusion: "failure" }] });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: host.clock + 3 * LATE_WAIT_MS } });
+  assert.equal(result.outcome, "PR_OPENED_CI_RED", JSON.stringify(result));
+  assert.match(result.reason, /application-checks: failure/);
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Landing wait: a landing carried forward past the watch's staleMs writes the run's status at each carry, so the watch never reads it stuck", async () => {
+  // The passed head is pending for 70 minutes, then green and behind main;
+  // the carried head's push copy runs for 60 minutes more. The landing as a
+  // whole outlasts staleMs; no gap between two status writes does.
+  const minute = 60 * 1000;
+  const host = lateCopyHost(60 * minute, { checks: [...Array(70).fill("pending"), "green"] });
+  const log = statusLog(host);
+  const result = await landRun(host);
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(host.land.updates, 1);
+  const landing = log.filter((status) => status.step === "landing");
+  assert.equal(landing.length, 2, "one write as the landing starts and one at its carry");
+  const times = [...landing, log.find((status) => status.step === "finished")].map((status) => Date.parse(status.updated_at));
+  assert.ok(times.at(-1) - times[0] > WATCH_LIMITS.staleMs, `the landing ran ${(times.at(-1) - times[0]) / minute} min`);
+  for (let i = 1; i < times.length; i += 1) {
+    assert.ok(times[i] - times[i - 1] <= WATCH_LIMITS.staleMs, `${(times[i] - times[i - 1]) / minute} min without a status write`);
+  }
+  // As the watch reads it: at the latest moment before each next write, the run is not stuck.
+  const unit = { running: true, since: times[0] - minute, start: "1" };
+  for (let i = 1; i < times.length; i += 1) {
+    assert.equal(stuckRun({ unit, status: landing[Math.min(i - 1, landing.length - 1)], now: times[i] - 1 }), null);
+  }
+});
+
+test("Landing wait: a review lane that resolves threads at the ceiling gets no extension past it; with room left it still lands", async () => {
+  // The review lane judges the bot thread not applicable and resolves it
+  // 10 s before the wait's end. Green must then hold on two reads, which
+  // takes the wait's own extension past its end.
+  const waitMs = 30 * 60 * 1000;
+  const land = async (ceilingAfterWait) => {
+    const host = m10Host({ botThreads: [SENTRY_THREAD] });
+    const started = host.clock;
+    const adjudicate = async ({ prompt }) => { host.clock = started + waitMs - 10 * 1000; return allNotApplicable(prompt); };
+    const result = await oneWorkerLand(host, { adjudicate,
+      plan: { ...W4_PLAN, record: { ...W4_PLAN.record, writer_lane: "codex-builder", reviewer_lane: "claude-verifier" } },
+      limits: { ...LAND_LIMITS, waitMs, waitCeilingAt: started + waitMs + ceilingAfterWait } });
+    return { host, result, ceiling: started + waitMs + ceilingAfterWait };
+  };
+  // The ceiling is the wait's end: the extension stops there, nothing is merged.
+  const capped = await land(0);
+  assert.equal(capped.result.outcome, "CI_TIMEOUT", JSON.stringify(capped.result));
+  assert.equal(capped.host.land.merges, 0, "nothing is merged after the ceiling");
+  assert.deepEqual(requestsFrom(capped.host, capped.ceiling + LAND_LIMITS.pollMs), [], "no read starts a poll past the ceiling");
+  assert.match(capped.result.reason, /green must hold again/, capped.result.reason);
+  assert.ok(threadWrites(capped.host).includes("github thread resolve"), "the lane resolved the thread before the ceiling");
+  // With room before the ceiling, the extension for green to hold again is kept.
+  const room = await land(waitMs);
+  assert.equal(room.result.outcome, "MERGED", JSON.stringify(room.result));
+  assert.ok(threadWrites(room.host).includes("github thread resolve"));
+});
+
+test("Landing wait: the run gives the landing a ceiling where its own bound already ends one full wait", async () => {
+  const { landWaitCeiling } = await import("../service/card-run.mjs");
+  const start = Date.parse("2026-11-28T10:00:00Z");
+  assert.equal(landWaitCeiling(start), start + CARD_RUN_LIMITS.runMs + CARD_RUN_LIMITS.workerGraceMs + CARD_RUN_LIMITS.landWaitMs);
+  // A run whose landing starts as late as its bound allows gets no carry-forward.
+  const lateLanding = start + CARD_RUN_LIMITS.runMs + CARD_RUN_LIMITS.workerGraceMs;
+  assert.equal(landWaitCeiling(start) - lateLanding, CARD_RUN_LIMITS.landWaitMs);
 });
 
 test("Re-carry: a carry that changes the pull request's own blobs, or conflicts, stops as before with nothing merged", async () => {

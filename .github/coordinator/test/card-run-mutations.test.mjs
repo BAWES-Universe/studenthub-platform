@@ -2108,6 +2108,55 @@ const CASES = [
     to: "true ? `Landed:",
     pattern: "Report: \"Landed:\" is written only for a merge",
   },
+  {
+    name: "M356 keep the one wait after a carry to a new head",
+    file: "service/card-land.mjs",
+    from: "        waitUntil = Math.max(waitUntil, Math.min(waitCeiling, roundStart + limits.waitMs));",
+    to: "        // SHU86-M356",
+    pattern: "Landing wait: a carry late in the one wait carries the wait forward",
+  },
+  {
+    name: "M357 carry the wait forward past its ceiling",
+    file: "service/card-land.mjs",
+    from: "Math.min(waitCeiling, roundStart + limits.waitMs)",
+    to: "(roundStart + limits.waitMs) /* SHU86-M357 */",
+    pattern: "Landing wait: the carried wait never passes its ceiling",
+  },
+  {
+    name: "M358 report a timed-out wait by what was left of it, with no evidence",
+    file: "service/card-land.mjs",
+    from: "    if (checks.outcome === \"CI_TIMEOUT\" && \"last\" in checks) return timedOut(checks.last, checks.pending);\n",
+    to: "    // SHU86-M358\n",
+    pattern: "Landing wait: without a ceiling the wait is the one wait it always was",
+  },
+  {
+    name: "M359 leave the workflow run out of a pending check's evidence",
+    file: "service/card-land.mjs",
+    from: "run_id: workflowRunId(run?.details_url) ?? workflowRunId(run?.html_url)",
+    to: "run_id: null /* SHU86-M359 */",
+    pattern: "Landing wait: the pull request copy green and the same-head push copy still running",
+  },
+  {
+    name: "M360 give the landing no ceiling from the run",
+    file: "service/card-run.mjs",
+    from: "  return startedAt + (limits.runMs ?? CARD_RUN_LIMITS.runMs)",
+    to: "  return startedAt + 0 * (limits.runMs ?? CARD_RUN_LIMITS.runMs)",
+    pattern: "Landing wait: the run gives the landing a ceiling",
+  },
+  {
+    name: "M361 leave the run's status unwritten at a carry",
+    file: "service/card-land.mjs",
+    from: "        try { onProgress?.({ round, head: landHead }); } catch { /* the landing goes on */ }",
+    to: "        // SHU86-M361",
+    pattern: "Landing wait: a landing carried forward past the watch's staleMs",
+  },
+  {
+    name: "M362 let the review lane's extension pass the landing's ceiling",
+    file: "service/card-land.mjs",
+    from: "Number.isFinite(limits.ceilingAt) ? Math.min(limits.ceilingAt, extended) : extended",
+    to: "extended /* SHU86-M362 */",
+    pattern: "Landing wait: a review lane that resolves threads at the ceiling",
+  },
 ];
 
 for (const mutation of CASES) {
