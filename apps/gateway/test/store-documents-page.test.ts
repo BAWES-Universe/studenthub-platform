@@ -24,7 +24,7 @@ const placed = (personId: string, storeId: string, startDate: string, endDate: s
 } as unknown as Assignment);
 const photo = Buffer.from("photo-bytes"), resume = Buffer.from("%PDF-cv".padEnd(3000, ".")), civil = Buffer.from("civil-front");
 
-async function fixture(t: TestContext, option: { audit?: boolean; auditFails?: boolean } = {}) {
+async function fixture(t: TestContext, option: { audit?: boolean; auditFails?: boolean; sessionsFail?: boolean } = {}) {
   const rig = createSyntheticLoginRig(createLoginApplication);
   for (const [personId, id] of Object.entries(sessions)) if (personId !== "stale") await rig.sessions.put({ id, personId });
   const managed: Record<string, { orgId: string; storeId: string }[]> = { manager: [{ orgId: "org-a", storeId: S.a }], coManager: [{ orgId: "org-a", storeId: S.a }], otherManager: [{ orgId: "org-a", storeId: S.second }] };
@@ -39,7 +39,7 @@ async function fixture(t: TestContext, option: { audit?: boolean; auditFails?: b
   };
   const placements = new PlacementService({ store: store as never, grants: { listGrantsForPrincipal: async (id) => GRANTS[id] ?? [] }, newId: () => "unused", managedStores: async (id) => managed[id] ?? [] });
   const work = {
-    personFor: async (s: string) => (await rig.sessions.get(s))?.personId, placements,
+    personFor: async (s: string) => { if (option.sessionsFail) throw new Error("private session detail"); return (await rig.sessions.get(s))?.personId; }, placements,
     personNames: async (ids: readonly string[]) => new Map(ids.map((id) => [id, id === "amal" ? "Amal <Synthetic>" : id] as const)),
     storeNames: async (ids: readonly string[]) => new Map(ids.map((id) => [id, id === S.a ? "A <Store>" : "Second"] as const)),
   };
@@ -159,4 +159,14 @@ test("STOREDOC_GUARDS open is same-origin with an empty body; unwired or failing
   assert.equal(response.status, 503, "STOREDOC_GUARDS a failing audit gives no link");
   assert.equal(response.headers.get("location"), null);
   assert.doesNotMatch(await response.text(), /private/, "STOREDOC_GUARDS no internal detail");
+  const down = await fixture(t, { sessionsFail: true });
+  for (const [what, sent] of [["list", down.get(page("amal"), "manager")], ["open", down.open(`${page("amal")}/resume/open`, "manager")],
+    ["open with a body", down.open(`${page("amal")}/resume/open`, "manager", { body: "x=" + "y".repeat(65_536) })], ["delivery", down.get("/workspace/stores/documents/delivery?t=x.y", "manager")]] as const) {
+    const answer = await sent;
+    assert.equal(answer.status, 503, `STOREDOC_GUARDS a failing session store is 503 on ${what}`);
+    const text = await answer.text();
+    assert.match(text, /<h1>Documents unavailable<\/h1>/, `STOREDOC_GUARDS the documents 503 page on ${what}`);
+    assert.doesNotMatch(text, /private/, `STOREDOC_GUARDS no session detail on ${what}`);
+  }
+  assert.deepEqual(down.views, [], "STOREDOC_GUARDS a failing session store records nothing");
 });
