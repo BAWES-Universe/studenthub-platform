@@ -1142,10 +1142,22 @@
     "A-10": {
       "lane": "recruit",
       "subject": "`/recruiting/matches`, `/recruiting/jobs`",
+      "served": [
+        {
+          "route": "/recruit/staff/matches",
+          "test": "apps/gateway/test/recruit-matches.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/recruit/staff/jobs",
+          "test": "apps/gateway/test/recruit-matches.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page"
+          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page. /recruiting/jobs is served by the existing /recruit/staff/jobs page; /recruiting/matches by the new /recruit/staff/matches page. Built: PR #796 at ee64ac5c8972cf5da7c25a622ddd5aede27f9629"
         },
         "verified": {
           "state": "open"
