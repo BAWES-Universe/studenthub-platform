@@ -18,6 +18,8 @@ try {
   const candidates = "dist/apps/gateway/src/work/store-candidates-page.js";
   const mutants = [
     ["skip the sight check", delivery, "if (!await this.options.sight.maySee(viewer, subject, storeId))", "if (false)", "STOREDOC_ACCESS"],
+    ["send a stale session to the unknown path", page, "return Boolean(await ctx.login?.work?.personFor(session));", "return true;", "STOREDOC_ACCESS"],
+    ["let a failing session store throw", page, "catch {\n        return undefined;\n    }\n}\nconst refused", "catch (error) {\n        throw error;\n    }\n}\nconst refused", "STOREDOC_GUARDS"],
     ["let a person whose placement ended be seen", page, "(a.endDate === null || a.endDate >= today)));", "true));", "STOREDOC_ACCESS"],
     ["offer a civil ID image", delivery, "export const STORE_DOCUMENT_TYPES = ['personal-photo', 'resume'];", "export const STORE_DOCUMENT_TYPES = ['personal-photo', 'resume', 'civil-id-front'];", "STOREDOC_PAGE"],
     ["accept another viewer's link", delivery, "if (claim.viewer !== viewer)", "if (false)", "STOREDOC_OPEN"],

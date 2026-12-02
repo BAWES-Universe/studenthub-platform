@@ -31,6 +31,12 @@ interface PauseApplyInput<R extends string> {
   readonly request: { readonly targetPrincipalId: string; readonly action: "pause" | "resume"; readonly reason: string };
   readonly decide: (snapshot: AccountPauseSnapshotRow) => { readonly kind: "apply" } | { readonly kind: "refused"; readonly reason: R };
   readonly requestId?: string;
+  /**
+   * Optional: runs in the same transaction after the pause row is written (or resumed), with that row's id.
+   * A returned reason rolls the whole change back and is the outcome. A-02 merge and restore use it to
+   * record the merge with the pause; without it nothing changes.
+   */
+  readonly within?: (client: pg.PoolClient, pauseId: string) => Promise<R | undefined>;
 }
 
 const RETRY = Symbol("retry");
@@ -132,10 +138,16 @@ export class PostgresAccessPausesStore {
         }
         await this.#events(client, target, callerId, `Access paused: ${request.reason}`, "revoke", grants, stores);
         await client.query("DELETE FROM login_sessions WHERE person_id = $1", [target]);
+        const pauseId = randomUUID();
         await client.query(
           `INSERT INTO account_pauses (id, principal_id, paused_by, reason, suspended_grants, suspended_stores)
            VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb)`,
-          [randomUUID(), target, callerId, request.reason, JSON.stringify(grants), JSON.stringify(stores)]);
+          [pauseId, target, callerId, request.reason, JSON.stringify(grants), JSON.stringify(stores)]);
+        const refusedWithin = await input.within?.(client, pauseId);
+        if (refusedWithin !== undefined) {
+          await client.query("ROLLBACK");
+          return { kind: "refused", reason: refusedWithin };
+        }
         await client.query("COMMIT");
         return { kind: "paused", grants: grants.length, storeGrants: stores.length };
       }
@@ -183,6 +195,11 @@ export class PostgresAccessPausesStore {
       await client.query(
         `UPDATE account_pauses SET resumed_at = clock_timestamp(), resumed_by = $2, resume_reason = $3, restored_grants = $4::jsonb WHERE id = $1`,
         [pause!.id, callerId, request.reason, JSON.stringify({ grants, stores })]);
+      const refusedWithin = await input.within?.(client, pause!.id);
+      if (refusedWithin !== undefined) {
+        await client.query("ROLLBACK");
+        return { kind: "refused", reason: refusedWithin };
+      }
       await client.query("COMMIT");
       const total = suspended.length + pause!.suspended_stores.length;
       return { kind: "resumed", restored: grants.length + stores.length, leftOut: total - grants.length - stores.length };
