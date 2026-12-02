@@ -70,8 +70,9 @@
 // attempt's record, runs under one short host-wide lock (LAND_LOCK), never the
 // wait, so two workers never merge at once; main that moved again by then
 // sends the landing round once more, at most LAND_LIMITS.baseRounds times in
-// one landing wait. With one worker none of this runs: the landing is as
-// before.
+// one landing wait. A carry to a new head carries that wait forward so the new
+// head's own runs have a full wait, up to the caller's ceiling. With one
+// worker none of this runs: the landing is as before.
 //
 // The landing token is the only credential that can open and merge a pull
 // request. It lives in its own root-only file that card-run alone reads; it is
@@ -102,12 +103,16 @@ export const LAND_LIMITS = Object.freeze({
   // M15 W4, more than one worker only: how long a landing waits, in all, for
   // another worker's merge step; how long GitHub may take to update the pull
   // request from main; and how often main may move under one landing. The
-  // rounds share the one wait for green above.
+  // rounds share the one wait for green above, carried forward by a carry to a
+  // new head, never past the caller's waitCeilingAt (see landCard).
   lockWaitMs: 10 * 60 * 1000,
   lockPollMs: 15 * 1000,
   updateWaitMs: 2 * 60 * 1000,
   updatePollMs: 10 * 1000,
   baseRounds: 3,
+  // How many pending check runs and pending statuses a timed-out wait names,
+  // each, in its evidence (the totals are always given).
+  evidenceItems: 8,
 });
 export const LAND_OUTCOMES = Object.freeze([
   "MERGED", "PR_OPENED_CI_RED", "CI_TIMEOUT", "MERGE_HOLD", "LAND_PAUSED", "LAND_SKIPPED_NO_TOKEN",
@@ -532,8 +537,34 @@ export function judgeChecks(runsResponse, runs, statusResponse, status, external
   if (red.length) return { red };
   const pending = checkRuns.some((run) => run?.status !== "completed") || statuses.some((item) => item?.state !== "success");
   if (checkRuns.length + statuses.length === 0) return { green: false, note: "no check has reported yet" };
-  if (pending) return { green: false, note: "checks are still running" };
+  if (pending) return { green: false, note: "checks are still running", pending: pendingEvidence(checkRuns, statuses) };
   return { green: true, ...(advisory ? { advisory } : {}) };
+}
+
+// What is still running, compact and bounded, for a timed-out wait's evidence:
+// each pending check run's app, name, status and workflow run (a push run and
+// a pull_request run of the same job share a name, and only the run tells them
+// apart), and, separately, each pending commit status. It never decides
+// anything: judgeChecks has already judged the same lists.
+const shortText = (value, max = 200) => {
+  if (value === null || value === undefined) return null;
+  const text = String(value).replace(/[\x00-\x1f\x7f]+/g, " ");
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+const workflowRunId = (url) => {
+  const id = /\/actions\/runs\/(\d+)(?:\/|$|\?)/.exec(String(url ?? ""))?.[1];
+  return id ? Number(id) : null;
+};
+export function pendingEvidence(checkRuns, statuses, max = LAND_LIMITS.evidenceItems) {
+  const runs = checkRuns.filter((run) => run?.status !== "completed");
+  const waiting = statuses.filter((item) => item?.state !== "success");
+  return {
+    checks: runs.slice(0, max).map((run) => ({ app: shortText(run?.app?.slug, 60), name: shortText(run?.name, 120), status: shortText(run?.status, 30),
+      run_id: workflowRunId(run?.details_url) ?? workflowRunId(run?.html_url), url: shortText(run?.details_url ?? run?.html_url) })),
+    checks_total: runs.length,
+    statuses: waiting.slice(0, max).map((item) => ({ context: shortText(item?.context, 120), state: shortText(item?.state, 30), url: shortText(item?.target_url) })),
+    statuses_total: waiting.length,
+  };
 }
 
 // SHU-442: the coordinator workflow's reconcile job is a dry-run read of the
@@ -672,7 +703,18 @@ async function waitForGreen(io, gh, target, limits, settle, review, carry = fals
   let deadline = io.now().getTime() + limits.waitMs;
   let streak = 0;
   let last = "no read yet";
+  // What the last read that was not green found still running, if anything.
+  let pending = null;
+  // The landing's absolute ceiling, when it has one: no read starts at or
+  // past it, no pause runs past it, and no read that comes back past it is
+  // taken as green. Without one the wait is as before.
+  const ceiling = Number.isFinite(limits.ceilingAt) ? limits.ceilingAt : Infinity;
+  // The timeout says which deadline it ended at, so the landing reports the
+  // wait it really gave (a review extension included).
+  const timeout = (why = last) => ({ outcome: "CI_TIMEOUT", reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${why}`,
+    last: why, pending, deadline: Math.min(deadline, ceiling) });
   for (;;) {
+    if (io.now().getTime() >= ceiling) return timeout();
     let state;
     try { state = await checkState(gh, target); } catch (error) {
       if (error.landOutcome) throw error;
@@ -682,9 +724,10 @@ async function waitForGreen(io, gh, target, limits, settle, review, carry = fals
     if (state.moved) stop("LAND_HEAD_MISMATCH", `the pull request head moved to ${state.sha} after the review passed ${target.head}`);
     if (state.red) return { outcome: "PR_OPENED_CI_RED", reason: `red: ${state.red.join(", ")}` };
     if (state.behind && carry) return { outcome: "BEHIND", reason: state.note };
+    if (state.green && io.now().getTime() >= ceiling) return timeout("a green read came back only after the landing's ceiling");
     streak = state.green ? streak + 1 : 0;
     if (streak >= limits.greenReads) return { outcome: "GREEN", ...(state.advisory ? { advisory: state.advisory } : {}) };
-    if (!state.green) last = state.note;
+    if (!state.green) { last = state.note; pending = state.pending ?? null; }
     if (state.open && settle) {
       const step = await settle(state.open, state.viewer);
       if (step.outcome) return step;
@@ -694,10 +737,15 @@ async function waitForGreen(io, gh, target, limits, settle, review, carry = fals
       const step = await review(state.unresolved, deadline - io.now().getTime());
       if (step.outcome) return step;
       if (step.note) last = step.note;
-      if (step.resolved) deadline = Math.max(deadline, io.now().getTime() + (limits.greenReads + 1) * limits.pollMs);
+      // The extension for green to hold again never passes the landing's
+      // absolute ceiling, when the landing has one (ceilingAt).
+      if (step.resolved) {
+        const extended = io.now().getTime() + (limits.greenReads + 1) * limits.pollMs;
+        deadline = Math.max(deadline, Number.isFinite(limits.ceilingAt) ? Math.min(limits.ceilingAt, extended) : extended);
+      }
     }
-    if (io.now().getTime() >= deadline) return { outcome: "CI_TIMEOUT", reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${last}` };
-    io.sleep(limits.pollMs);
+    if (io.now().getTime() >= deadline) return timeout();
+    io.sleep(Math.min(limits.pollMs, Math.max(0, ceiling - io.now().getTime())));
   }
 }
 
@@ -969,7 +1017,7 @@ function takeLandLock(io, file, until, limits) {
 // M15 W4: `parallel` (more than one card worker) updates the pull request
 // from main and takes `landLock` around the merge step; see above.
 export async function landCard({ io, plan, config, credentials, landToken, pausePath, limits = LAND_LIMITS, adjudicate = null,
-  parallel = false, landLock = LAND_LOCK }) {
+  parallel = false, landLock = LAND_LOCK, onProgress = null }) {
   // M15 W4: a caller's limits from before W4 keep its bounds.
   limits = { ...LAND_LIMITS, ...limits };
   // SHU-310: what settling did, on every outcome, when it is on.
@@ -1150,8 +1198,23 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     // (main is strict, and moved during the wait) carries main again the same
     // way, by the exact-blobs rule and under the landing lock, one worker or
     // more: a round of its own, inside the one wait and the baseRounds bound.
+    // The one wait is carried forward, never past its ceiling: a carry that
+    // moved the pull request to a new exact head restarts every required run
+    // there, so the new head is given a full wait of its own (limits.waitMs)
+    // from the moment it was read, when that ends later than what was left.
+    // A carry only follows checks that were green, and the new head must go
+    // green again, every check as before. The ceiling (waitCeilingAt, from
+    // the caller, where its own run's bound already allows one full wait)
+    // and baseRounds keep the landing bounded; without a ceiling the wait
+    // is the one wait it always was.
     const target = { repo, number: pr.number, head, branch, settled, policy, external, reviewed };
-    const waitUntil = io.now().getTime() + limits.waitMs;
+    // A ceiling the caller gives is the hard bound: a landing that starts
+    // late gets only what is left before it, never more.
+    const landStart = io.now().getTime();
+    const waitCeiling = Number.isFinite(limits.waitCeilingAt) ? limits.waitCeilingAt : landStart + limits.waitMs;
+    let waitUntil = Math.min(landStart + limits.waitMs, waitCeiling);
+    let roundStart = landStart;
+    let roundAllowance = waitUntil - landStart;
     // The lock's bound counts from the first time it is wanted, not from
     // before the wait for green.
     let lockUntil = null;
@@ -1163,7 +1226,16 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     let round = 1;
     let carry = parallel;
     const moving = () => result("LAND_BASE_MOVING", { ...landed(), reason: `main moved under pull request #${pr.number} in each of ${round} rounds; nothing was handed off or merged` });
-    const timedOut = (why) => result("CI_TIMEOUT", { ...landed(), reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${why}` });
+    // GPT #393: a timed-out wait says what it was waiting on, compactly.
+    const seconds = (ms) => Math.max(0, Math.round(ms / 1000));
+    const waitEvidence = (why, pending) => {
+      const now = io.now().getTime();
+      return { head: target.head, round, carried: round > 1 || parallel, elapsed_s: seconds(now - landStart), allowed_s: seconds(waitUntil - landStart),
+        ceiling_s: seconds(waitCeiling - landStart), round_elapsed_s: seconds(now - roundStart), round_allowance_s: seconds(roundAllowance),
+        last: String(why ?? "").slice(0, 200), ...(pending ? { pending } : {}) };
+    };
+    const timedOut = (why, pending = null) => result("CI_TIMEOUT", { ...landed(),
+      reason: `not green within ${Math.round((waitUntil - landStart) / 60000)} minutes: ${why}`, wait: waitEvidence(why, pending) });
     for (;;) {
       if (carry) {
         // The carry sends no update once the one wait has ended, and its own
@@ -1174,8 +1246,21 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
         if (io.now().getTime() >= waitUntil) return timedOut("the pull request moved to main's tip only after the one wait had ended");
         target.head = landHead;
         carry = false;
+        // The new exact head's own runs start now: carry the wait forward.
+        roundStart = io.now().getTime();
+        waitUntil = Math.max(waitUntil, Math.min(waitCeiling, roundStart + limits.waitMs));
+        roundAllowance = waitUntil - roundStart;
+        // The caller's run status is written again here, so the outside watch
+        // (card-watchdog.mjs, staleMs: one landing wait and half an hour)
+        // never reads a landing carried forward as a stuck run: from here no
+        // more than one wait (and the merge step) passes before it ends.
+        // Best effort: a failed write never changes the landing.
+        try { onProgress?.({ round, head: landHead }); } catch { /* the landing goes on */ }
       }
-      const wait = { ...limits, waitMs: Math.max(0, waitUntil - io.now().getTime()) };
+      // A caller's ceiling also bounds the wait's own extension after the
+      // review lane resolved threads; without one the wait is as before.
+      const wait = { ...limits, waitMs: Math.max(0, waitUntil - io.now().getTime()),
+        ...(Number.isFinite(limits.waitCeilingAt) ? { ceilingAt: waitCeiling } : {}) };
       // A wait with nothing left reads nothing and settles nothing: a stale
       // behind read paced past the one wait's end stops here.
       if (checks && wait.waitMs <= 0) return timedOut(checks.reason);
@@ -1207,6 +1292,15 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
       if (io.now().getTime() >= waitUntil) return timedOut("main moved under the pull request after its checks were green");
       round += 1;
       carry = true;
+    }
+    if (checks.outcome === "CI_TIMEOUT" && "last" in checks) {
+      // A review extension may have run the wait past waitUntil (never past
+      // the ceiling): report the wait it really gave.
+      if (Number.isFinite(checks.deadline) && checks.deadline > waitUntil) {
+        waitUntil = checks.deadline;
+        roundAllowance = waitUntil - roundStart;
+      }
+      return timedOut(checks.last, checks.pending);
     }
     if (checks.outcome !== "GREEN") return result(checks.outcome, { ...landed(), reason: checks.reason });
     audit.blocking = [];
