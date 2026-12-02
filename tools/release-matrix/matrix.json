@@ -1023,10 +1023,32 @@
     "A-01": {
       "lane": "people",
       "subject": "`/people/candidates`, `/:id`",
+      "served": [
+        {
+          "route": "/workspace/people",
+          "test": "apps/gateway/test/people-directory.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/workspace/people/:personId",
+          "test": "apps/gateway/test/people-detail.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/staff/fulltimers",
+          "test": "apps/gateway/test/recruit-fulltimers-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/staff/fulltimers/:fulltimerId",
+          "test": "apps/gateway/test/recruit-fulltimers-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built: /workspace/people list (audit 2026-11-22) and /workspace/people/:id detail (PR #781 at c3d54fa5bb0bb75981f66ab6c502e35fe06042cc); no full-timer view; re-audit 2026-12-02: still open, full-timer view planned for a future refill"
+          "state": "done",
+          "evidence": "pages and tests on main, proven by checkServed (2026-12-02): candidate list /workspace/people PR #493 at efe4a3fdd2d19761d4398bfc2c55c8861dc2ddc0 and detail /workspace/people/:personId PR #781 at c3d54fa5bb0bb75981f66ab6c502e35fe06042cc; full-timer list and view (legacy ADM-B041..042) /recruit/staff/fulltimers and /:fulltimerId PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3"
         },
         "verified": {
           "state": "open"
@@ -1161,10 +1183,22 @@
     "A-08": {
       "lane": "recruit",
       "subject": "`/recruiting/requests`, `/recruiting/requests/:id`, `/stories/:id`",
+      "served": [
+        {
+          "route": "/recruit/staff/requests",
+          "test": "apps/gateway/test/recruit-requests-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/staff/requests/:requestId",
+          "test": "apps/gateway/test/recruit-pipeline-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (re-audit 2026-12-02): /recruit/staff/requests list and pipeline on main; no stories/:id page; planned for a future refill"
+          "note": "partly built (2026-12-02): request list /recruit/staff/requests (recruit-requests-http.test.ts) and the story view's pipeline (recruit-pipeline-http.test.ts) (assignment, cards, invitations, notes) at /recruit/staff/requests/:requestId are on main, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; legacy story status and a recruiter's active story (/story/change-story-status, /story/active-story, my-work) have no page or test on main and go to the recruit lane"
         },
         "verified": {
           "state": "open"
