@@ -11,6 +11,7 @@ import { handleCandidateStatistics, type CandidateStatisticsHttpService } from "
 import { handleStatistics, type StatisticsHttpService } from "./statistics-http.js";
 import { handleCampaigns, type CampaignsHttpService } from "./campaigns-http.js";
 import { handleRevenue, type RevenueHttpService } from "./revenue-http.js";
+import { handleCandidateEvaluations, type CandidateEvaluationsHttpService } from "./candidate-evaluations-http.js";
 
 /**
  * S8 ID cards on the web.
@@ -55,6 +56,8 @@ export interface IdCardsHttpService {
   campaigns?: CampaignsHttpService;
   /** A-31 revenue, for operator admins only. */
   revenue?: RevenueHttpService;
+  /** A-30 candidate evaluation question bank, sharing this service's staff check. */
+  candidateEvaluations?: CandidateEvaluationsHttpService;
   /** The per-address brake on the public check; absent means no limit (tests, no key). */
   publicLimit?: PublicCheckLimit;
 }
@@ -273,6 +276,7 @@ export async function handleIdCards(req: IncomingMessage, res: ServerResponse, s
   if (await handleStatistics(req, res, service?.statistics, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (await handleCampaigns(req, res, service?.campaigns, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (await handleRevenue(req, res, service?.revenue, path, signedIn, viewer => service!.isStaff(viewer))) return true;
+  if (await handleCandidateEvaluations(req, res, service?.candidateEvaluations, path, signedIn, viewer => service!.isStaff(viewer))) return true;
   if (path !== ID_CARDS_PATH && path !== PRINT_PATH && path !== OWN_ID_CARD_PATH && path !== OWN_PDF_PATH) return false;
   const session = cookie(req.headers.cookie), viewer = service && session ? await authorize(session).catch(() => undefined) : undefined;
   if (path === OWN_ID_CARD_PATH || path === OWN_PDF_PATH) { if (!service) { req.resume(); return notFound(req, res); } return path === OWN_PDF_PATH ? ownPdf(req, res, service, viewer, origin) : ownPage(req, res, service, viewer); }

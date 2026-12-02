@@ -160,12 +160,18 @@ export function renderStaffJob(v: StaffJobView, applications: readonly Applicati
   return `<main id="main" class="profile-main"><h1>${html(v.position)}<span class="accent">.</span></h1><p>${html(v.company)} · ${html(v.store)} · ${STATUS[v.status]} · <a class="text-link" href="/recruit/staff/requests/${html(v.requestId)}">Pipeline</a></p><h2>Applications</h2>${rows ? `<ol>${rows}</ol>` : "<p>No one has applied yet.</p>"}<h2>Edit</h2>${jobForm(`/recruit/staff/jobs/${html(v.jobId)}`, v, null)}<p><a class="text-link" href="/recruit/staff/jobs">All jobs</a></p></main>`;
 }
 
-const BOARD = "/recruit/jobs", JOB = /^\/recruit\/jobs\/([^/]+)$/, APPLY = /^\/recruit\/jobs\/([^/]+)\/apply$/, STAFF = "/recruit/staff/jobs", STAFF_JOB = /^\/recruit\/staff\/jobs\/([^/]+)$/, DECIDE = /^\/recruit\/staff\/applications\/([^/]+)\/(shortlist|reject)$/;
+function renderJobApplication(v: StaffJobView, application: ApplicationView): string {
+  const decided = application.decidedAt ? `<div><dt>Decided</dt><dd><time datetime="${html(application.decidedAt)}">${html(when(application.decidedAt))}</time></dd></div>` : "";
+  const note = application.note ? `<h2>Note</h2><p style="white-space:pre-wrap">${html(application.note)}</p>` : "";
+  return `<main id="main" class="profile-main"><h1>${html(application.personName ?? "Unnamed person")}<span class="accent">.</span></h1><dl><div><dt>Job</dt><dd>${html(v.position)}</dd></div><div><dt>Company</dt><dd>${html(v.company)}</dd></div><div><dt>Store</dt><dd>${html(v.store)}</dd></div><div><dt>Status</dt><dd>${APPLICATION[application.status]}</dd></div><div><dt>Applied</dt><dd><time datetime="${html(application.appliedAt)}">${html(when(application.appliedAt))}</time></dd></div>${decided}</dl>${note}<p><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">Back to job</a></p></main>`;
+}
+
+const BOARD = "/recruit/jobs", JOB = /^\/recruit\/jobs\/([^/]+)$/, APPLY = /^\/recruit\/jobs\/([^/]+)\/apply$/, STAFF = "/recruit/staff/jobs", STAFF_JOB = /^\/recruit\/staff\/jobs\/([^/]+)$/, STAFF_JOB_APPLICATION = /^\/recruit\/staff\/jobs\/([^/]+)\/applications\/([^/]+)$/, DECIDE = /^\/recruit\/staff\/applications\/([^/]+)\/(shortlist|reject)$/;
 
 export async function handleRecruitJobs(req: IncomingMessage, res: ServerResponse, s: RecruitJobs | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://x"), path = url.pathname;
-  const job = JOB.exec(path), apply = APPLY.exec(path), staffJob = STAFF_JOB.exec(path), decide = DECIDE.exec(path);
-  if (path !== BOARD && path !== STAFF && !job && !apply && !staffJob && !decide) return false;
+  const job = JOB.exec(path), apply = APPLY.exec(path), staffJob = STAFF_JOB.exec(path), staffJobApplication = req.method === "GET" ? STAFF_JOB_APPLICATION.exec(path) : null, decide = DECIDE.exec(path);
+  if (path !== BOARD && path !== STAFF && !job && !apply && !staffJob && !staffJobApplication && !decide) return false;
   const back = path.startsWith("/recruit/staff/") ? { href: STAFF, label: "Back to jobs" } : { href: BOARD, label: "Back to jobs" };
   try {
     if (!s || !origin) { wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } }); return true; }
@@ -180,6 +186,21 @@ export async function handleRecruitJobs(req: IncomingMessage, res: ServerRespons
       } else if (path === STAFF) {
         const r = await s.staffList(session, url.searchParams);
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Jobs", renderStaffJobs(r.body.jobs, r.body.requestId)); else errorPage(write, r.status, back);
+      } else if (staffJobApplication) {
+        const applicationId = decodeSegment({ ...staffJobApplication, 1: staffJobApplication[2] } as RegExpExecArray).toLowerCase();
+        if (!isRecruitId(applicationId)) {
+          wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND);
+        } else {
+          const r = await s.staffJob(session, decodeSegment(staffJobApplication));
+          if (r.status !== 200) {
+            wantsHtml ? errorPage(write, r.status, back) : sendJson(res, r);
+          } else {
+            const application = r.body.applications.find((a) => a.applicationId === applicationId);
+            if (!application) wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND);
+            else if (!wantsHtml) sendJson(res, { status: 200, body: { job: { jobId: r.body.job.jobId, position: r.body.job.position, company: r.body.job.company, store: r.body.job.store }, application } });
+            else write(200, application.personName ?? "Unnamed person", renderJobApplication(r.body.job, application));
+          }
+        }
       } else {
         const r = await s.staffJob(session, decodeSegment(staffJob!));
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, r.body.job.position, renderStaffJob(r.body.job, r.body.applications)); else errorPage(write, r.status, back);

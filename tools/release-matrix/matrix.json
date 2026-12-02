@@ -1623,10 +1623,17 @@
     "A-30": {
       "lane": "recruit",
       "subject": "`/candidate-evaluations`",
+      "served": [
+        {
+          "route": "/candidate-evaluations",
+          "test": "apps/gateway/test/candidate-evaluations-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (re-audit 2026-12-02): candidate evaluations; planned for a future refill"
+          "note": "slice 1 of 5 (comms and reports lane, 2026-12-02): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, read-only. Still open: managing the bank (admin create, edit, assign departments, retire), writing an evaluation for a candidate, the department reports list with staff, candidate and department filters, and the evaluation PDF."
         },
         "verified": {
           "state": "open"
