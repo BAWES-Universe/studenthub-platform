@@ -54,9 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-802",
-      "SHU-803",
-      "SHU-804"
+      "SHU-807",
+      "SHU-808",
+      "SHU-809"
     ]
   },
   "adapter_pause_map": {},
@@ -10543,6 +10543,57 @@
         "apps/gateway/src/profile-records-http.ts",
         "apps/gateway/test/profile-record-detail.test.ts",
         "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-807",
+      "authorization_ref": "SHU-807",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane, release matrix O-01 companion (staff detail half): the read-only company sign-up page at /admin/access/registrations/:registrationId over the existing registrations queue(), inheriting the queue authorization (mayReviewRegistrations, unknown-path 404 for everyone else); legacy staff GET v1/companies/<id>; no form, the review POST unchanged; edits only company-registration.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-808 or SHU-809.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-808",
+      "authorization_ref": "SHU-808",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), release matrix A-08 request sub-slice: the read-only request note page at /recruit/staff/requests/:requestId/notes/:noteId over the existing checklist notes(), inheriting the request notes page authorization; legacy staff GET v1/notes/<id>; no form; edits only checklist-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-807 or SHU-809.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/checklist-http.ts",
+        "apps/gateway/test/recruit-request-note-detail.test.ts",
+        "apps/gateway/test/recruit-request-note-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/checklist-http.ts",
+        "apps/gateway/test/recruit-request-note-detail.test.ts",
+        "apps/gateway/test/recruit-request-note-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-809",
+      "authorization_ref": "SHU-809",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), staff job application detail half: the read-only application page at /recruit/staff/jobs/:jobId/applications/:applicationId over the existing jobs staffJob(), inheriting the staff job page authorization; legacy staff GET v1/jobs/interests/<id>; no form; edits only jobs-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-807 or SHU-808.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/jobs-http.ts",
+        "apps/gateway/test/recruit-job-application-detail.test.ts",
+        "apps/gateway/test/recruit-job-application-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/jobs-http.ts",
+        "apps/gateway/test/recruit-job-application-detail.test.ts",
+        "apps/gateway/test/recruit-job-application-detail-mutations.mjs"
       ]
     }
   ],
