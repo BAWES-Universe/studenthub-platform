@@ -134,7 +134,10 @@ test("A02M_CROSS two merges crossing each other cannot both commit", async () =>
     within: async (c, pauseId) => { if (++arrived === 2) release(); await bothIn; return input.within!(c, pauseId); } }) } });
   const results = await Promise.allSettled([crossing.merge(s.staff, s.duplicate, s.keeper), crossing.merge(s.admin, s.keeper, s.duplicate)]);
   assert.equal(arrived, 2, "both merges reached the destination check");
-  const merged = results.filter((r) => r.status === "fulfilled" && r.value.kind === "merged").length;
+  assert.deepEqual(results.map((r) => r.status), ["fulfilled", "fulfilled"], "neither request fails with a raw error");
+  const outcomes = results.map((r) => (r as PromiseFulfilledResult<{ kind: string; reason?: string }>).value);
+  assert.ok(outcomes.every((o) => o.kind === "merged" || (o.kind === "refused" && (o.reason === "busy" || o.reason === "destination_paused"))), JSON.stringify(outcomes));
+  const merged = outcomes.filter((o) => o.kind === "merged").length;
   assert.equal(merged, 1, "exactly one merge commits");
   assert.equal(Number(await live(s.duplicate)) + Number(await live(s.keeper)), 1, "one account paused, never both");
 });

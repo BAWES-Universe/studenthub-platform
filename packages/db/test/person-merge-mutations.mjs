@@ -22,6 +22,7 @@ const mutations = [
   ["keep a restored merge blocking", "A02M_CHAIN", "WHERE m.destination_principal_id = $1::text AND a.resumed_at IS NULL LIMIT 1", "WHERE m.destination_principal_id = $1::text LIMIT 1"],
   ["move the source's history onto the destination", "A02M_HISTORY", "await c.query(\"INSERT INTO person_merges", "await c.query(\"UPDATE pay_contracts SET candidate_principal_id = $2 WHERE candidate_principal_id = $1\", [sourceId, destinationId]);\n                await c.query(\"INSERT INTO person_merges"],
   ["leave the destination unlocked", "A02M_CROSS", "await c.query(\"SELECT pg_advisory_xact_lock(hashtextextended($1, $2))\", [destinationId, PRINCIPAL_LOCK_KEY]);", ""],
+  ["let a deadlock reach the caller as an error", "A02M_CROSS", "?.code === \"40P01\")", "?.code === \"never\")"],
   ["restore whichever merge owns the pause", "A02M_STALE", "if (owner.id !== mergeId)\n                    return \"stale_merge\";", ""],
   ["restore a pause no merge made", "A02M_RESTORE", "if (!owner)\n                    return \"not_merged\";", "if (!owner)\n                    return undefined;"],
   ["read a resumed merge as live", "A02M_RESTORE", "r.resumed ? \"resumed\"", "false ? \"resumed\""],
