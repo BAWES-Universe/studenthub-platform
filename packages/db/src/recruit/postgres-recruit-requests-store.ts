@@ -85,7 +85,7 @@ export interface RecruitAssignedQuery { readonly recruiterId: string; readonly s
 /** Non-withdrawn pipeline cards of a request, per stage. */
 export interface RecruitAssignedCardCounts { readonly suggested: number; readonly contacted: number; readonly interviewing: number; readonly offered: number; readonly placed: number }
 export type RecruitAssignedRecord = RecruitRequestRecord & { readonly assigned_at: string; readonly cards: RecruitAssignedCardCounts };
-export interface RecruitAssignedPage { readonly recruiter: { readonly id: string; readonly name: string | null }; readonly rows: readonly RecruitAssignedRecord[] }
+export interface RecruitAssignedPage { readonly recruiter: { readonly id: string; readonly name: string | null }; readonly rows: readonly RecruitAssignedRecord[]; /** whether the caller may also open the all-staff request queue */ readonly seesAllRequests: boolean }
 
 /** One suggestion or invitation on a request, as the company sees it (matches page). */
 export type RecruitRequestMatchRecord = { readonly kind: "suggested" | "invited"; readonly person_principal_id: string | null; readonly person_name: string | null; readonly status: string; readonly at: string | Date };
@@ -333,10 +333,16 @@ export class PostgresRecruitRequestsStore {
     if (!leadDecision || !recruiterEligible) return null;
     const grants = await this.#grants(this.#pool, principalId);
     if (!leadDecision(grants) && !(query.recruiterId === principalId && recruiterEligible(grants))) return null;
-    const recruiter = (await this.#pool.query<{ id: string; name: string | null }>(
-      "SELECT p.id, COALESCE(pp.display_name, p.display_name) AS name FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = $1::text",
+    const target = (await this.#pool.query<{ id: string; name: string | null; assigned: boolean }>(
+      `SELECT p.id, COALESCE(pp.display_name, p.display_name) AS name,
+         EXISTS (SELECT 1 FROM recruit_requests a WHERE a.assigned_recruiter_principal_id = p.id) AS assigned
+       FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = $1::text`,
       [query.recruiterId])).rows[0];
-    if (!recruiter) return null;
+    if (!target) return null;
+    // A lead names another person: only a current recruiter, or a former one who still holds assignments, has a list.
+    // The check does not depend on the tab or cursor, so any other principal is the same not found.
+    if (query.recruiterId !== principalId && !target.assigned && !recruiterEligible(await this.#grants(this.#pool, query.recruiterId))) return null;
+    const recruiter = { id: target.id, name: target.name };
     const statuses = query.state === "active" ? ["open", "filling"] : ["filled", "closed"];
     const rows = (await this.#pool.query<RecruitRequestRecord & { assigned_at: string; suggested: number; contacted: number; interviewing: number; offered: number; placed: number }>(
       `SELECT ${COLUMNS}, r.assigned_at,
@@ -350,7 +356,7 @@ export class PostgresRecruitRequestsStore {
        ORDER BY r.created_at DESC, r.id DESC LIMIT $5::int`,
       [query.recruiterId, statuses, query.cursor?.createdAt ?? null, query.cursor?.id ?? null, query.limit],
     )).rows;
-    return { recruiter, rows: rows.map(({ suggested, contacted, interviewing, offered, placed, ...row }) => ({ ...row, cards: { suggested, contacted, interviewing, offered, placed } })) };
+    return { recruiter, seesAllRequests: this.options.staffDecision(grants), rows: rows.map(({ suggested, contacted, interviewing, offered, placed, ...row }) => ({ ...row, cards: { suggested, contacted, interviewing, offered, placed } })) };
   }
 
   /** Every company's requests for staff, drafts excluded, newest first; null when the caller is not staff. */

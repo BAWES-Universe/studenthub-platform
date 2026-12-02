@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 // A-08 My requests (store): only a lead reads another recruiter's list, a recruiter reads their own only while
 // they may recruit, the two states split open/filling from filled/closed, withdrawn cards are not counted, and
-// the cursor pages without repeats. Each mutation rewrites the built store in place, the named test must fail by
+// the cursor pages without repeats; a lead names only a current or former recruiter. Each mutation rewrites the built store in place, the named test must fail by
 // assertion, and the store is restored.
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the A-08 My requests mutations");
 const store = new URL("../dist/recruit/postgres-recruit-requests-store.js", import.meta.url);
@@ -13,7 +13,10 @@ const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-rec
 const mutations = [
   ["let a recruiter read a peer's list", "MYREQ_PG_ACCESS", "!(query.recruiterId === principalId && recruiterEligible(grants))", "!recruiterEligible(grants)"],
   ["let a revoked recruiter read their own list", "MYREQ_PG_ACCESS", "&& recruiterEligible(grants)))", "))"],
-  ["answer an unknown recruiter with an empty list", "MYREQ_PG_ACCESS", "if (!recruiter)\n            return null;", "if (!recruiter)\n            return { recruiter: { id: query.recruiterId, name: null }, rows: [] };"],
+  ["answer an unknown recruiter with an empty list", "MYREQ_PG_ACCESS", "if (!target)\n            return null;", "if (!target)\n            return { recruiter: { id: query.recruiterId, name: null }, rows: [], seesAllRequests: false };"],
+  ["let a lead name any principal", "MYREQ_PG_TARGET", "if (query.recruiterId !== principalId && !target.assigned && !recruiterEligible(", "if (false && !recruiterEligible("],
+  ["forget a former recruiter's assignments", "MYREQ_PG_TARGET", "!target.assigned && ", ""],
+  ["show the all-staff queue to a recruiter", "MYREQ_PG_TARGET", "seesAllRequests: this.options.staffDecision(grants)", "seesAllRequests: true"],
   ["list every recruiter's requests", "MYREQ_PG_OWN", "WHERE r.assigned_recruiter_principal_id = $1::text AND", "WHERE $1::text IS NOT NULL AND r.assigned_recruiter_principal_id IS NOT NULL AND"],
   ["put filled requests among the active ones", "MYREQ_PG_OWN", "? [\"open\", \"filling\"]", "? [\"open\", \"filling\", \"filled\"]"],
   ["count withdrawn cards as suggested", "MYREQ_PG_CARDS", "FILTER (WHERE c.stage = 'suggested')", "FILTER (WHERE c.stage IN ('suggested', 'withdrawn'))"],

@@ -29,13 +29,13 @@ export interface RecruitRequestsStore {
   /** A request's suggestions and invitations for its own company, newest first; null when refused. */
   matches?(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: RequestStatus }; rows: readonly RequestMatchRow[]; more: boolean } | null>;
   /** One recruiter's assigned requests, newest first: the caller's own while they may recruit, anyone's for a lead; null when refused or unknown. */
-  listAssigned?(principalId: string, query: { recruiterId: string; state: AssignedState; cursor?: RequestCursor; limit: number }): Promise<{ recruiter: { id: string; name: string | null }; rows: readonly AssignedRow[] } | null>;
+  listAssigned?(principalId: string, query: { recruiterId: string; state: AssignedState; cursor?: RequestCursor; limit: number }): Promise<{ recruiter: { id: string; name: string | null }; rows: readonly AssignedRow[]; seesAllRequests: boolean } | null>;
 }
 export type AssignedState = "active" | "past";
 export type CardCounts = { readonly suggested: number; readonly contacted: number; readonly interviewing: number; readonly offered: number; readonly placed: number };
 export type AssignedRow = RequestRow & { readonly assigned_at: string | Date; readonly cards: CardCounts };
 export type AssignedRequestView = RequestSummaryView & { readonly assignedAt: string; readonly cards: CardCounts };
-export type AssignedPage = { readonly recruiterId: string; readonly recruiterName: string | null; readonly mine: boolean; readonly state: AssignedState; readonly requests: readonly AssignedRequestView[]; readonly nextCursor: string | null };
+export type AssignedPage = { readonly recruiterId: string; readonly recruiterName: string | null; readonly mine: boolean; readonly state: AssignedState; readonly requests: readonly AssignedRequestView[]; readonly nextCursor: string | null; readonly seesAllRequests: boolean };
 export interface RequestMatchRow { readonly kind: "suggested" | "invited"; readonly person_principal_id: string | null; readonly person_name: string | null; readonly status: string; readonly at: string | Date }
 export interface RequestMatchView { readonly kind: "suggested" | "invited"; readonly personId: string | null; readonly personName: string | null; readonly status: string; readonly at: string }
 export interface RequestMatches { readonly requestId: string; readonly positionTitle: string; readonly orgId: string; readonly company: string; readonly store: string; readonly status: RequestStatus; readonly matches: readonly RequestMatchView[]; readonly more: boolean }
@@ -168,6 +168,7 @@ export function createRecruitRequests(p: { sessions: Pick<SessionStore, "get">; 
         recruiterId: assigned.recruiter.id, recruiterName: assigned.recruiter.name, mine: assigned.recruiter.id === id, state,
         requests: shown.map((row) => ({ ...requestSummaryView(row), assignedAt: (row.assigned_at instanceof Date ? row.assigned_at : new Date(row.assigned_at)).toISOString(), cards: { ...row.cards } })),
         nextCursor: assigned.rows.length > REQUEST_PAGE_SIZE && last ? encodeRequestCursor({ createdAt: last.cursor_at, id: last.id }) : null,
+        seesAllRequests: assigned.seesAllRequests === true,
       } };
     },
   };
@@ -210,7 +211,7 @@ export function renderAssignedRequests(b: AssignedPage): string {
   return `<main id="main" class="profile-main"><h1>${html(title)}<span class="accent">.</span></h1><nav aria-label="Working on or finished"><p>${tabs}</p></nav>`
     + (rows ? `<table><thead><tr><th scope="col">Role</th><th scope="col">Company</th><th scope="col">Store</th><th scope="col">Status</th><th scope="col">People</th><th scope="col">Assigned</th></tr></thead><tbody>${rows}</tbody></table>`
       : `<p>${b.state === "active" ? "No requests are assigned right now." : "No finished requests yet."}</p>`)
-    + `${next}<p><a class="text-link" href="${STAFF}">All requests</a></p></main>`;
+    + `${next}<p><a class="text-link" href="/workspace">Workspaces</a>${b.seesAllRequests ? ` · <a class="text-link" href="${STAFF}">All requests</a>` : ""}</p></main>`;
 }
 
 const POSITION_LABEL = { full_time: "Full time", part_time: "Part time" } as const;

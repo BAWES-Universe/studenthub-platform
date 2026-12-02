@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 // load-bearing. Each mutant rewrites the built handler, the named test must fail by assertion, and it is restored.
 const handler = new URL("../../../dist/apps/gateway/src/recruit/requests-http.js", import.meta.url);
 const suite = fileURLToPath(new URL("../../../dist/apps/gateway/test/recruit-my-requests-http.test.js", import.meta.url));
+const web = new URL("../../../dist/apps/gateway/src/web-ui.js", import.meta.url), pipeline = new URL("../../../dist/apps/gateway/src/recruit/pipeline-http.js", import.meta.url);
 const mutations = [
   ["accept an unknown query parameter", "MYREQ_REFUSED", '!["state", "recruiter", "cursor"].includes(key) || ', ""],
   ["accept any state", "MYREQ_REFUSED", '(state !== "active" && state !== "past") || ', ""],
@@ -15,15 +16,21 @@ const mutations = [
   ["print a role title unescaped", "MYREQ_OWN", '">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText', '">${r.positionTitle}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText'],
   ["drop the recruiter from a lead's links", "MYREQ_LEAD", "...(b.mine ? {} : { recruiter: b.recruiterId })", "...{}"],
   ["show the extra row a page reads ahead", "MYREQ_PAST", "const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];\n            return { status: 200, body: {\n                    recruiterId", "const shown = assigned.rows, last = assigned.rows[REQUEST_PAGE_SIZE - 1];\n            return { status: 200, body: {\n                    recruiterId"],
+  ["send a recruiter-only caller to the all-staff queue", "MYREQ_OWN", "${b.seesAllRequests ? ` · <a", "${true ? ` · <a"],
+  ["drop My requests from the workspace", "MYREQ_PATH", "return \"\"; return `<a class=\"nav-item\" href=\"/recruit/staff/my-requests\">My requests</a>`;", "return \"\"; return \"\";", web],
+  ["show My requests in a company's workspace", "MYREQ_PATH", "|| !DEFAULT_OPERATOR_ORG_IDS.includes(active.orgId))\n    return \"\"; return `<a class=\"nav-item\" href=\"/recruit/staff/my-requests\"", ")\n    return \"\"; return `<a class=\"nav-item\" href=\"/recruit/staff/my-requests\"", web],
+  ["drop the way back from a pipeline", "MYREQ_PATH", " · <a class=\"text-link\" href=\"/recruit/staff/my-requests\">My requests</a></p></main>`;", "</p></main>`;", pipeline],
 ];
-const original = await readFile(handler, "utf8");
+const originals = new Map(await Promise.all([handler, web, pipeline].map(async (file) => [file.href, await readFile(file, "utf8")])));
+const restore = () => Promise.all([...originals].map(([href, text]) => writeFile(new URL(href), text)));
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 120_000 });
 try {
   assert.equal(run().status, 0, "the unmutated suite passes");
-  for (const [name, pattern, from, to] of mutations) {
+  for (const [name, pattern, from, to, file = handler] of mutations) {
+    const original = originals.get(file.href);
     assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${name}`);
-    await writeFile(handler, original.replace(from, () => to));
+    await writeFile(file, original.replace(from, () => to));
     const result = run(pattern);
     const output = result.stdout + result.stderr;
     assert.equal(result.error, undefined, `${name}: runner error`);
@@ -32,8 +39,8 @@ try {
     assert.doesNotMatch(output, /SyntaxError|ERR_MODULE_NOT_FOUND/, `${name}: infrastructure failure\n${output}`);
     assert.match(output, /AssertionError|ERR_ASSERTION/, `${name}: did not die by assertion\n${output}`);
     process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
-    await writeFile(handler, original);
+    await restore();
   }
-} finally { await writeFile(handler, original); }
+} finally { await restore(); }
 assert.equal(run().status, 0, "the restored suite passes");
 process.stdout.write(`${mutations.length}/${mutations.length} A-08 My requests page mutations killed\n`);

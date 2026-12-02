@@ -118,3 +118,21 @@ test("MYREQ_PG_PAGES the cursor pages newest first without repeats", async () =>
   const second = await requests.listAssigned(recruiter, { recruiterId: recruiter, state: "active", limit: 3, cursor: { createdAt: last.cursor_at, id: last.id } });
   assert.deepEqual(ids(second), [made[1], made[0]]);
 });
+
+test("MYREQ_PG_TARGET a lead names only a recruiter or a former one who still holds assignments; any other principal is not found on every tab", async () => {
+  const c = await company(), lead = await principal(OPS_ORG, "admin", "subtree"), recruiter = await principal(OPS_ORG, "recruiter", "subtree");
+  const companyRecruiter = await principal(c.orgId, "recruiter"), former = await principal(OPS_ORG, "recruiter", "subtree");
+  const finished = await request(c, former);
+  await move(c, finished, ["filling"], ["filled"]);
+  await authz.revokeMany(former, [{ orgId: OPS_ORG, role: "recruiter" }]);
+  for (const state of ["active", "past"] as const) {
+    assert.equal(await requests.listAssigned(lead, { recruiterId: c.owner, state, limit: 50 }), null, `${state}: a company owner has no list`);
+    assert.equal(await requests.listAssigned(lead, { recruiterId: companyRecruiter, state, limit: 50 }), null, `${state}: a company's own recruiter has no list`);
+    assert.deepEqual(ids(await requests.listAssigned(lead, { recruiterId: recruiter, state, limit: 50 })), [], `${state}: a current recruiter with nothing assigned has an empty list`);
+    assert.ok(await requests.listAssigned(lead, { recruiterId: former, state, limit: 50 }), `${state}: a former recruiter with an assignment still has a list`);
+    assert.ok(await requests.listAssigned(lead, { recruiterId: lead, state, limit: 50 }), `${state}: a lead opens their own list`);
+  }
+  assert.deepEqual(ids(await requests.listAssigned(lead, { recruiterId: former, state: "past", limit: 50 })), [finished]);
+  assert.equal((await requests.listAssigned(lead, { recruiterId: recruiter, state: "active", limit: 50 }))?.seesAllRequests, true, "a lead also sees the all-staff queue");
+  assert.equal((await requests.listAssigned(recruiter, { recruiterId: recruiter, state: "active", limit: 50 }))?.seesAllRequests, false, "a recruiter-only operator does not");
+});
