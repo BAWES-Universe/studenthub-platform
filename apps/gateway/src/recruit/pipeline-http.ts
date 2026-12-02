@@ -5,6 +5,7 @@ import { html, type RecruitPageWriter } from "./requests-http.js";
 
 // Recruit R2: the staff pipeline.
 //   GET  /recruit/staff/requests/<id>          pipeline page (JSON or HTML)
+//   GET  /recruit/staff/requests/<id>/cards/<card>  one card's page (JSON or HTML)
 //   POST /recruit/staff/requests/<id>/assign   {recruiterId}
 //   POST /recruit/staff/requests/<id>/cards    {personId} or {fulltimerId}
 //   POST /recruit/staff/cards/<id>/move        {to}
@@ -112,7 +113,8 @@ export function renderPipelinePage(body: PipelinePageBody): string {
       const moves = card.allowedMoves.map((to) => `<form method="post" action="/recruit/staff/cards/${html(card.cardId)}/move"><input type="hidden" name="requestId" value="${html(r.requestId)}"><input type="hidden" name="to" value="${to}"><button class="button" type="submit">${html(STAGE_LABEL[to])}</button></form>`).join("");
       const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
       const name = html(card.personName ?? "Unnamed person");
-      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
+      const detail = isRecruitId(card.cardId) ? ` <a class="text-link" href="/recruit/staff/requests/${html(encodeURIComponent(r.requestId))}/cards/${html(encodeURIComponent(card.cardId))}">Details</a>` : "";
+      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${detail}${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
     }).join("");
     return `<section><h2>${html(STAGE_LABEL[stage])} (${body.stages[stage].length})</h2>${cards ? `<ul>${cards}</ul>` : "<p>None.</p>"}</section>`;
   }).join("");

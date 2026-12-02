@@ -68,6 +68,22 @@ test("PIPECARD_SHOW the selected full-timer card renders as HTML and JSON", asyn
   assert.deepEqual(json.json, { request: { requestId: REQUEST, organizationName: row.request.org_name, storeName: row.request.store_name, positionTitle: row.request.position_title, headcount: 1, status: "filling", recruiter: null, assignedAt: null }, card: { cardId: CARD, personId: null, fulltimerId: FULLTIMER, personName: row.cards[1]!.person_name, stage: "contacted", allowedMoves: ["interviewing", "offered", "withdrawn"], history: [{ from: null, to: "suggested", actor: null, at: "2026-02-01T10:15:00.000Z" }, { from: "suggested", to: "contacted", actor: "Recruiter & One", at: "2026-02-02T12:30:00.000Z" }] } });
 });
 
+test("PIPECARD_LINK each pipeline card links to a detail page that opens", async () => {
+  const pipeline = await call(`/recruit/staff/requests/${REQUEST}`, { html: true });
+  assert.equal(pipeline.status, 200);
+  for (const [cardId, heading] of [[CARD, "Aisha &lt;script&gt;"], [OTHER_CARD, "Other"]] as const) {
+    const href = `/recruit/staff/requests/${REQUEST}/cards/${cardId}`;
+    assert.ok(pipeline.page!.body.includes(`href="${href}">Details</a>`), "PIPECARD_LINK each pipeline card links to its detail page");
+    const followed = await call(href, { html: true });
+    assert.equal(followed.status, 200, `${href} opens`);
+    assert.ok(followed.page!.body.includes(heading), `${href} shows ${heading}`);
+  }
+  const odd = makeStore(async () => ({ ...row, cards: [{ ...row.cards[0]!, id: "not-a-recruit-id" }], events: [] }));
+  const oddPage = await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(odd) });
+  assert.equal(oddPage.status, 200);
+  assert.equal(oddPage.page!.body.includes(`/requests/${REQUEST}/cards/not-a-recruit-id`), false, "PIPECARD_LINK no link for an id the detail route refuses");
+});
+
 test("PIPECARD_READONLY the card detail has no forms or pipeline controls", async () => {
   const body = (await call(`/recruit/staff/requests/${REQUEST}/cards/${CARD}`, { html: true })).page!.body;
   assert.equal(/<form\b|<button\b|\/move\b|\/assign\b|Suggest a full-timer|Add a person/.test(body), false, "PIPECARD_READONLY no move forms render on detail");
