@@ -200,6 +200,14 @@ export class PostgresWorkImportStore {
     const named = new Set<string>();
     const result = await this.#batch("work_decisions", rows, async (client, row, tally) => {
       const digest = workImportDigest(row);
+      // A day decision names exactly the imported sessions its day holds now, checked before anything else: a stored
+      // decision with the same content is not accepted either while its day holds another imported session.
+      if (row.scope === "day" && row.daySessionLegacyRefs !== undefined) {
+        const { rows: day } = await client.query<{ legacy_ref: string | null }>(`SELECT legacy_ref FROM work_sessions WHERE source = 'import' AND person_principal_id = $1
+            AND org_id = $4 AND store_id = $2 AND work_date = $3::date AND deleted_at IS NULL`, [row.personId, row.storeId, row.workDate, row.orgId]);
+        const stored = day.map((x) => x.legacy_ref ?? "").sort().join("\n"), expected = [...new Set(row.daySessionLegacyRefs)].sort().join("\n");
+        if (stored !== expected) { tally.refused.push({ legacyRef: row.legacyRef, code: "day_mismatch" }); return; }
+      }
       const { rows: held } = await client.query<{ legacy_digest: string; session_ids: string[] }>(
         "SELECT legacy_digest, session_ids::text[] AS session_ids FROM work_decisions WHERE legacy_ref = $1", [row.legacyRef]);
       if (held[0]) {
@@ -217,11 +225,6 @@ export class PostgresWorkImportStore {
         : await client.query<{ id: string }>(`SELECT id FROM work_sessions WHERE source = 'import' AND person_principal_id = $1 AND org_id = $4 AND store_id = $2
             AND work_date = $3::date AND deleted_at IS NULL ORDER BY started_at, id`, [row.personId, row.storeId, row.workDate, row.orgId]);
       if (row.scope === "session" && sessions.length === 0) { tally.refused.push({ legacyRef: row.legacyRef, code: "no_session" }); return; }
-      if (row.scope === "day" && row.daySessionLegacyRefs !== undefined) {
-        const { rows: day } = await client.query<{ legacy_ref: string | null }>("SELECT legacy_ref FROM work_sessions WHERE id = ANY($1::uuid[])", [sessions.map((x) => x.id)]);
-        const held = day.map((x) => x.legacy_ref ?? "").sort().join("\n"), named = [...new Set(row.daySessionLegacyRefs)].sort().join("\n");
-        if (held !== named) { tally.refused.push({ legacyRef: row.legacyRef, code: "day_mismatch" }); return; }
-      }
       await guarded(client, () => client.query(`INSERT INTO work_decisions(id, org_id, store_id, person_principal_id, work_date, scope, outcome, session_ids, reason, note, rating,
         note_public, decided_by, decided_at, legacy_ref, legacy_digest, legacy_decided_by)
         VALUES($1,$2,$3,$4,$5::date,$6,$7,$8::uuid[],$9,$10,$11,$12,$13,coalesce($14::timestamptz, clock_timestamp()),$15,$16,$17)`,

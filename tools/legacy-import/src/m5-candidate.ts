@@ -126,6 +126,8 @@ export type CandidateWorkIssueCode = ImportIssueCode
   | "no_person" | "no_store" | "two_stores_one_day" | "pending_feedback" | "duplicate_ref"
   /** Session feedback whose session this run did not accept (not sent, refused or held): never attached to an older stored row. */
   | "session_not_accepted"
+  /** A session whose placement this run did not accept (held or refused): never written under an older stored placement. */
+  | "placement_not_accepted"
   /** Day feedback whose day this run did not accept whole (a session not sent, refused or held, or an unusable row). */
   | "day_not_accepted";
 export interface CandidateWorkIssue { readonly legacyRef: string; readonly code: CandidateWorkIssueCode }
@@ -319,6 +321,8 @@ export interface CandidateTableCounts {
 }
 export interface CandidateWorkOutcome {
   readonly tables: Readonly<Record<CandidateImportTable, CandidateTableCounts>>;
+  /** People with at least one placement this run accepted (written, ended or unchanged). */
+  readonly people: number;
   /** Legacy refs per table and rule, for the private report only. */
   readonly refs: Readonly<Record<CandidateImportTable, {
     readonly issues: Readonly<Partial<Record<CandidateWorkIssueCode, readonly string[]>>>;
@@ -358,12 +362,18 @@ const group = <K extends string>(items: readonly { readonly code: K; readonly le
 /** Writes the plan in dependency order, then reconciles every table. */
 export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPlan): Promise<CandidateWorkOutcome> {
   const work_assignments = await batched(plan.placements, (r) => store.importPlacements(r));
-  const work_sessions = await batched(plan.sessions, (r) => store.importSessions(r));
+  // A session goes only under a placement this run accepted (written, ended or unchanged). The store writes a session
+  // with its stored placement's person, company and store, so a session under a held placement (one an unlink and
+  // relink moved to another person) would land on the older person; it is reported instead.
+  const placementHeld = new Set([...work_assignments.conflicts, ...work_assignments.refused].map((x) => x.legacyRef));
+  const placementsSent = new Set(plan.placements.map((x) => x.legacyRef));
+  const sessionsToSend = plan.sessions.filter((x) => placementsSent.has(x.placementLegacyRef) && !placementHeld.has(x.placementLegacyRef));
+  const work_sessions = await batched(sessionsToSend, (r) => store.importSessions(r));
   // Session feedback goes only with a session this run accepted (written or unchanged). The store checks
   // only that a session with the ref is stored, so feedback on a session this run held (or did not send)
   // would attach to the older stored row; it is reported instead, and an earlier decision row stays held.
   const notAccepted = new Set([...work_sessions.conflicts, ...work_sessions.refused].map((x) => x.legacyRef));
-  const sentSessions = new Set(plan.sessions.map((x) => x.legacyRef));
+  const sentSessions = new Set(sessionsToSend.map((x) => x.legacyRef));
   const accepted = (ref: string | null) => ref !== null && sentSessions.has(ref) && !notAccepted.has(ref);
   // Day feedback goes only when this run accepted every legacy session of that day; the store then names
   // exactly those sessions and refuses the decision if the day holds any other imported session.
@@ -373,8 +383,11 @@ export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPl
     .filter((d) => d.scope === "session" ? accepted(d.sessionLegacyRef) : dayAccepted(d))
     .map((d) => d.scope === "day" ? { ...d, daySessionLegacyRefs: dayOf(d) as readonly string[] } : d);
   const sentDecisions = new Set(decisions.map((d) => d.legacyRef));
+  const byRef = (a: CandidateWorkIssue, b: CandidateWorkIssue) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0;
   const issues: Record<CandidateImportTable, readonly CandidateWorkIssue[]> = {
     ...plan.issues,
+    work_sessions: [...plan.issues.work_sessions, ...plan.sessions.filter((x) => !sentSessions.has(x.legacyRef))
+      .map((x) => ({ legacyRef: x.legacyRef, code: "placement_not_accepted" as const }))].sort(byRef),
     work_decisions: [...plan.issues.work_decisions, ...plan.decisions.filter((d) => !sentDecisions.has(d.legacyRef))
       .map((d) => ({ legacyRef: d.legacyRef, code: d.scope === "session" ? "session_not_accepted" as const : "day_not_accepted" as const }))]
       .sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0),
@@ -390,7 +403,7 @@ export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPl
     const reported = [...issues[table].map((i) => i.legacyRef), ...r.refused.map((x) => x.legacyRef)];
     // Every legacy ref this run did not write (reported or refused) whose target exists from an
     // earlier run is held: the old row stays untouched and never verifies.
-    const sent = new Set((table === "work_assignments" ? plan.placements : table === "work_sessions" ? plan.sessions : decisions).map((x) => x.legacyRef));
+    const sent = new Set((table === "work_assignments" ? plan.placements : table === "work_sessions" ? sessionsToSend : decisions).map((x) => x.legacyRef));
     const refused = new Set(r.refused.map((x) => x.legacyRef));
     const held = [...new Set([...r.conflicts.map((c) => c.legacyRef), ...plan.legacyRefs[table].filter((ref) => !sent.has(ref) || refused.has(ref))])];
     const rec: CandidateImportReconciliation = await store.reconcileCandidateImport(table, plan.legacyRefs[table], reported, held);
@@ -404,6 +417,9 @@ export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPl
     refs[table] = { issues: group(issues[table]), refused: group(r.refused), conflicts: r.conflicts.map((c) => c.legacyRef).sort(),
       missing: rec.missing, skipped: rec.skipped, extra: rec.extra, held: rec.held };
   }
-  return { tables, refs, clean: TABLES.every((t) => tables[t].clean),
+  // People this run placed: a person with at least one placement written, ended or unchanged; one whose every
+  // placement was refused or held is not counted.
+  const people = new Set(plan.placements.filter((x) => !placementHeld.has(x.legacyRef)).map((x) => x.personId)).size;
+  return { tables, refs, people, clean: TABLES.every((t) => tables[t].clean),
     complete: TABLES.every((t) => tables[t].missing === 0 && tables[t].extra === 0 && tables[t].held === 0 && tables[t].unaccounted === 0) };
 }

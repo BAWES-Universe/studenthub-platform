@@ -242,3 +242,35 @@ test("a day decision waits for every hour row that started that day, even one th
   }), links, STORES);
   assert.deepEqual(unreadable.dayGroups.get("cwlf:d-3"), ["cwh:h-ok", "cwh:h-x"]);
 });
+
+test("a session goes only under a placement this run accepted; a held placement's sessions are reported and its person is not counted", async () => {
+  const plan = planCandidateWork(sources(), new Map([["1", "p1"], ["2", "p2"]]), STORES);
+  const heldPlacement = plan.placements.find((p) => p.personId === "p1")!.legacyRef;
+  const stored = new Map<string, Set<string>>([["work_sessions", new Set(["cwh:h-1"])]]);
+  const sent: Record<string, string[]> = {};
+  const write = (table: string) => async (rows: readonly { legacyRef: string }[]) => {
+    (sent[table] ??= []).push(...rows.map((r) => r.legacyRef));
+    const set = stored.get(table) ?? new Set<string>(); stored.set(table, set);
+    const conflicts = rows.filter((r) => r.legacyRef === heldPlacement).map((r) => ({ legacyRef: r.legacyRef, existingDigest: "a".repeat(64), incomingDigest: "b".repeat(64) }));
+    for (const r of rows) if (r.legacyRef !== heldPlacement) set.add(r.legacyRef);
+    return { inserted: rows.length - conflicts.length, unchanged: 0, updated: 0, conflicts, refused: [] };
+  };
+  const db = {
+    importPlacements: write("work_assignments"), importSessions: write("work_sessions"), importDecisions: write("work_decisions"),
+    reconcileCandidateImport: async (table: string, refs: readonly string[], reported: readonly string[] = [], heldRefs: readonly string[] = []) => {
+      const here = stored.get(table) ?? new Set<string>();
+      const missing = refs.filter((r) => !here.has(r) && !reported.includes(r)), skipped = refs.filter((r) => !here.has(r) && reported.includes(r));
+      const h = refs.filter((r) => here.has(r) && heldRefs.includes(r)), covered = refs.filter((r) => here.has(r)).length;
+      return { table: table as never, legacy: refs.length, imported: here.size, missing, skipped, extra: [], covered, held: h, verified: covered - h.length,
+        clean: !missing.length && !skipped.length && !h.length };
+    },
+  } as unknown as Parameters<typeof runCandidateWork>[0];
+  const out = await runCandidateWork(db, plan);
+  assert.deepEqual(sent.work_sessions, ["cwh:h-2"], "h-1 is not written under the held placement");
+  assert.deepEqual(out.refs.work_sessions.issues, { placement_not_accepted: ["cwh:h-1"] });
+  assert.deepEqual(out.refs.work_sessions.held, ["cwh:h-1"], "the session an earlier run wrote is held, never verified");
+  assert.equal(out.tables.work_sessions.missing, 0, "a held session is not counted missing");
+  assert.deepEqual(out.refs.work_decisions.issues, { session_not_accepted: ["cwlf:f-1"] });
+  assert.equal(out.people, 1, "only the person whose placement was accepted is counted");
+  assert.equal(out.complete, false);
+});

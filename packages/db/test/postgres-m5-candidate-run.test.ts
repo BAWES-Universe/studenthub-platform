@@ -113,5 +113,15 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
     const d2 = plan2.decisions.find((d) => d.legacyRef === `cwlf:${tag}-d2`)!;
     const wrong = await store.importDecisions([{ ...d2, legacyRef: `cwlf:${tag}-dx`, daySessionLegacyRefs: [] }]);
     assert.deepEqual(wrong.refused, [{ legacyRef: `cwlf:${tag}-dx`, code: "day_mismatch" }]);
+
+    // A stored day decision with the same content is not accepted while its day holds another imported session:
+    // an extra session lands on 2 November (as an intermediate mirror could leave it), and d2 is refused, not unchanged.
+    const s2 = plan2.sessions.find((x) => x.legacyRef === `cwh:${tag}-2`)!;
+    const asSent = { ...d2, daySessionLegacyRefs: [`cwh:${tag}-2`] };
+    assert.equal((await store.importDecisions([asSent])).unchanged, 1, "as the run sends it, d2 is unchanged before the extra session");
+    const extra = await store.importSessions([{ ...s2, legacyRef: `cwh:${tag}-9`, startedAt: "2026-11-02T08:00:00.000Z", endedAt: "2026-11-02T08:30:00.000Z" }]);
+    assert.equal(extra.inserted, 1);
+    const again2 = await store.importDecisions([asSent]);
+    assert.deepEqual([again2.unchanged, again2.refused], [0, [{ legacyRef: `cwlf:${tag}-d2`, code: "day_mismatch" }]]);
   } finally { await target.close(); }
 });

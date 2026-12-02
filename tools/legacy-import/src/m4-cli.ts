@@ -1640,7 +1640,7 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   if (!await target.stillHeld()) return fail("m4.writerLost");
 
   const counts: CandidateWorkCounts = {
-    candidates: { looked: ids.candidates.length, linked: links.size, people: plan.people, unplaced: plan.unplaced.length, unplacedUnlinked: plan.unplacedUnlinked.length },
+    candidates: { looked: ids.candidates.length, linked: links.size, people: outcome.people, unplaced: plan.unplaced.length, unplacedUnlinked: plan.unplacedUnlinked.length },
     stores: { looked: ids.stores.length, mapped: stores.size },
     tables: outcome.tables, clean: outcome.clean, complete: outcome.complete,
   };
@@ -1651,7 +1651,7 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   for (const [table, t] of Object.entries(outcome.tables)) {
     deps.log(`candidatework ${table} legacy=${t.legacy} inserted=${t.inserted} unchanged=${t.unchanged} updated=${t.updated} conflicts=${t.conflicts} skipped=${t.skipped} missing=${t.missing} extra=${t.extra} held=${t.held} clean=${t.clean}`);
   }
-  deps.log(`m4 candidatework ${outcome.complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} linked=${links.size} people=${plan.people} unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
+  deps.log(`m4 candidatework ${outcome.complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} linked=${links.size} people=${outcome.people} unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
   return outcome.complete ? 0 : 3;
 }
 
