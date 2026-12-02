@@ -159,7 +159,9 @@ export function renderRequestInterviews(b: RequestInterviewsBody): string {
 <p><label for="n-${html(v.interviewId)}">Note for the company</label><br><textarea id="n-${html(v.interviewId)}" name="sharedNote" maxlength="5000" rows="3">${html(v.sharedNote ?? "")}</textarea></p>
 ${b.seesInternal ? `<p><label for="i-${html(v.interviewId)}">Internal note (staff only)</label><br><textarea id="i-${html(v.interviewId)}" name="internalNote" maxlength="5000" rows="3">${html(v.internalNote ?? "")}</textarea></p>` : ""}
 <button class="button primary" type="submit">Save evaluation</button></form></details>${v.status === "scheduled" ? `<form method="post" action="/recruit/interviews/${html(v.interviewId)}/cancel">${hidden}<button class="button" type="submit">Cancel the interview</button></form>` : ""}`;
-    return `<li><h2>${html(v.personName ?? "Unnamed person")} <span class="badge">${STATUS[v.status]}</span></h2><p>${facts}</p>${v.scheduledBy ? `<p class="muted">Scheduled by ${html(v.scheduledBy)}</p>` : ""}${evaluation}${actions}</li>`;
+    // Only an id the detail route serves gets a link, so every link opens.
+    const detail = isRecruitId(v.interviewId) ? ` <a class="text-link" href="/recruit/requests/${html(encodeURIComponent(b.requestId))}/interviews/${html(encodeURIComponent(v.interviewId))}">Details</a>` : "";
+    return `<li><h2>${html(v.personName ?? "Unnamed person")} <span class="badge">${STATUS[v.status]}</span>${detail}</h2><p>${facts}</p>${v.scheduledBy ? `<p class="muted">Scheduled by ${html(v.scheduledBy)}</p>` : ""}${evaluation}${actions}</li>`;
   };
   const schedule = b.canWrite && b.cards.length ? `<h2>Schedule an interview</h2><form method="post" action="/recruit/requests/${html(b.requestId)}/interviews">${hidden}
 <p><label for="cardId">Person</label> <select id="cardId" name="cardId" required>${b.cards.map((c) => `<option value="${html(c.cardId)}">${html(c.personName ?? "Unnamed person")}</option>`).join("")}</select></p>
