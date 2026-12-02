@@ -8,10 +8,10 @@ const ORIGIN = "https://studenthub.example.invalid", SESSION = "q".repeat(43), S
 const REQUEST = "223e4567-e89b-42d3-a456-426614174000", INTERVIEW = "923e4567-e89b-42d3-a456-426614174000", OTHER = "823e4567-e89b-42d3-a456-426614174000", CARD = "323e4567-e89b-42d3-a456-426614174000";
 const row = { id: INTERVIEW, card_id: CARD, person_name: "Noor <lead>", scheduled_at: "2026-11-18T07:30:00.000Z", duration_minutes: 45, mode: "video" as const, location: "Room <5>", status: "completed" as const, outcome: "passed" as const, rating: 4, shared_note: "Shared <note>", internal_note: "Internal <note>", scheduled_by_name: "Sara <staff>", evaluation_version: 2 };
 
-function setup(options: { internal?: boolean; refused?: boolean; throws?: boolean } = {}) {
+function setup(options: { internal?: boolean; refused?: boolean; throws?: boolean; rows?: (typeof row)[] } = {}) {
   const calls: string[] = [];
   const store: RecruitInterviewsStore = {
-    forRequest: async (principal, id) => { calls.push(`forRequest:${principal}:${id}`); if (options.throws) throw new Error("private stack"); if (options.refused || id !== REQUEST) return null; return { request: { id: REQUEST, position_title: "Cook <one>", org_name: "Co & Sons", store_name: "Store <west>" }, interviews: [row], cards: [{ id: CARD, person_name: "Noor", stage: "interviewing" }], canWrite: true, seesInternal: options.internal ?? false }; },
+    forRequest: async (principal, id) => { calls.push(`forRequest:${principal}:${id}`); if (options.throws) throw new Error("private stack"); if (options.refused || id !== REQUEST) return null; return { request: { id: REQUEST, position_title: "Cook <one>", org_name: "Co & Sons", store_name: "Store <west>" }, interviews: options.rows ?? [row], cards: [{ id: CARD, person_name: "Noor", stage: "interviewing" }], canWrite: true, seesInternal: options.internal ?? false }; },
     schedule: async () => { calls.push("schedule"); return { kind: "scheduled", interviewId: INTERVIEW }; },
     cancel: async () => { calls.push("cancel"); return { kind: "cancelled" }; },
     evaluate: async () => { calls.push("evaluate"); return { kind: "evaluated", version: 3 }; },
@@ -101,4 +101,22 @@ test("REQINTDET_UNAVAILABLE failures and missing configuration are generic 503 a
 test("REQINTDET_PASSTHROUGH unrelated and deeper paths remain unhandled", async () => {
   const { service } = setup();
   for (const path of [`/recruit/requests/${REQUEST}`, `/recruit/requests/${REQUEST}/interviews/${INTERVIEW}/x`, `/organization/org/interviews`]) assert.equal((await call(service, path)).handled, false, `REQINTDET_PASSTHROUGH ${path}`);
+});
+
+test("REQINTDET_LINK each interview on the request's list links to a detail page that opens", async () => {
+  const second = { ...row, id: OTHER, person_name: "Huda" };
+  const { service } = setup({ rows: [row, second] });
+  const list = await call(service, `/recruit/requests/${REQUEST}/interviews`, { html: true });
+  assert.equal(list.status, 200);
+  for (const [interviewId, heading] of [[INTERVIEW, "<h1>Noor &lt;lead&gt;</h1>"], [OTHER, "<h1>Huda</h1>"]] as const) {
+    const href = `/recruit/requests/${REQUEST}/interviews/${interviewId}`;
+    assert.ok(list.page!.body.includes(`href="${href}">Details</a>`), "REQINTDET_LINK each interview links to its detail page");
+    const followed = await call(service, href, { html: true });
+    assert.equal(followed.status, 200, `${href} opens`);
+    assert.ok(followed.page!.body.includes(heading), `${href} shows ${heading}`);
+  }
+  const odd = setup({ rows: [{ ...row, id: "not-a-recruit-id" }] });
+  const oddList = await call(odd.service, `/recruit/requests/${REQUEST}/interviews`, { html: true });
+  assert.equal(oddList.status, 200);
+  assert.equal(oddList.page!.body.includes(`/recruit/requests/${REQUEST}/interviews/not-a-recruit-id`), false, "REQINTDET_LINK no link for an id the detail route refuses");
 });
