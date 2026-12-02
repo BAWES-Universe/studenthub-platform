@@ -12,6 +12,11 @@ function afterKey(row: { readonly name?: string; readonly submittedAt?: string; 
   return key > after.sortKey || (key === after.sortKey && row.id > after.id);
 }
 
+/** Every write moves the version on, even within one clock millisecond, so an expected version names one state only. */
+function laterVersion(now: string, replaced: string): string {
+  return new Date(Math.max(Date.parse(now), Date.parse(replaced) + 1)).toISOString();
+}
+
 export class InMemoryCatalogueStore implements CatalogueStore {
   readonly #items = new Map<string, CatalogueItem>();
   readonly #submissions = new Map<string, CatalogueSubmission>();
@@ -46,7 +51,7 @@ export class InMemoryCatalogueStore implements CatalogueStore {
     if ([...this.#items.values()].some((item) => item.id !== id && item.type === type && item.status === "active" && catalogueSortKey(item.name) === catalogueSortKey(input.name))) {
       throw new CatalogueError("catalogue_conflict", 409);
     }
-    const next = Object.freeze({ ...current, name: input.name, ...(input.code === undefined ? { code: undefined } : { code: input.code }), updatedAt: input.now });
+    const next = Object.freeze({ ...current, name: input.name, ...(input.code === undefined ? { code: undefined } : { code: input.code }), updatedAt: laterVersion(input.now, current.updatedAt) });
     this.#items.set(id, next);
     return next;
   }
@@ -55,7 +60,7 @@ export class InMemoryCatalogueStore implements CatalogueStore {
     const current = this.#items.get(id);
     if (!current || current.type !== type || current.status !== "active") return undefined;
     if (expectedUpdatedAt !== undefined && current.updatedAt !== expectedUpdatedAt) return undefined;
-    const next = Object.freeze({ ...current, status: "deleted" as const, deletedAt: now, updatedAt: now });
+    const next = Object.freeze({ ...current, status: "deleted" as const, deletedAt: now, updatedAt: laterVersion(now, current.updatedAt) });
     this.#items.set(id, next);
     return next;
   }

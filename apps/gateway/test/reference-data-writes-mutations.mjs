@@ -30,6 +30,7 @@ try {
     ["accept a review for another catalogue", "intent.type === type && ", "", "REFW_BINDING"],
     ["accept an expired review", "intent.exp > now", "intent.exp > 0", "REFW_BINDING"],
     ["accept client fields beside the review", 'return keys.length === 1 && keys[0] === "intent"', 'return keys[0] === "intent"', "REFW_GUARDS"],
+    ["decode each body chunk on its own", 'Buffer.concat(chunks).toString("utf8")', 'chunks.map(String).join("")', "REFW_GUARDS"],
     ["accept a repeated field", "if (keys.length !== new Set(keys).size || keys.some", "if (keys.some", "REFW_GUARDS"],
     ["accept another origin", "ctx.request.headers.origin !== origin ||", "", "REFW_GUARDS"],
     ["keep an empty code", "...(code ? { code } : {})", "code", "REFW_FLOW"],

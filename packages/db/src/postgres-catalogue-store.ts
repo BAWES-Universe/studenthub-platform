@@ -63,9 +63,11 @@ export class PostgresCatalogueStore implements CatalogueStore {
   }
 
   async updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string; readonly expectedUpdatedAt?: string }): Promise<CatalogueItem | undefined> {
-    // The expected version is compared in the UPDATE itself, at the millisecond the item's updatedAt reports.
+    // The expected version is compared in the UPDATE itself, at the millisecond the item's updatedAt reports,
+    // and every write moves the version on by at least a millisecond, so one version names one state.
     const { rows } = await this.#pool.query<ItemRow>(
-      `UPDATE catalogue_items SET name=$3, normalized_name=$4, code=$5, updated_by_ref=$6, updated_at=$7
+      `UPDATE catalogue_items SET name=$3, normalized_name=$4, code=$5, updated_by_ref=$6,
+         updated_at=GREATEST($7::timestamptz, date_trunc('milliseconds', updated_at) + interval '1 millisecond')
        WHERE catalogue_type=$1 AND id=$2 AND status='active'
          AND ($8::timestamptz IS NULL OR date_trunc('milliseconds', updated_at) = $8::timestamptz)
        RETURNING id, catalogue_type, name, code, status, created_at, updated_at, deleted_at`,
@@ -75,7 +77,8 @@ export class PostgresCatalogueStore implements CatalogueStore {
 
   async softDeleteItem(type: CatalogueType, id: string, actorRef: string, now: string, expectedUpdatedAt?: string): Promise<CatalogueItem | undefined> {
     const { rows } = await this.#pool.query<ItemRow>(
-      `UPDATE catalogue_items SET status='deleted', deleted_at=$4, updated_at=$4, updated_by_ref=$3
+      `UPDATE catalogue_items SET status='deleted', deleted_at=$4, updated_by_ref=$3,
+         updated_at=GREATEST($4::timestamptz, date_trunc('milliseconds', updated_at) + interval '1 millisecond')
        WHERE catalogue_type=$1 AND id=$2 AND status='active'
          AND ($5::timestamptz IS NULL OR date_trunc('milliseconds', updated_at) = $5::timestamptz)
        RETURNING id, catalogue_type, name, code, status, created_at, updated_at, deleted_at`,

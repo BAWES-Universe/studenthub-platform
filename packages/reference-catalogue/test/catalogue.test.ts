@@ -135,3 +135,17 @@ test("CATALOGUE_ONCE_ID a create under a caller's id happens once; the second is
   assert.equal((await catalogue.resolveHistorical("bank", id))?.name, "Once", "CATALOGUE_ONCE_ID the first entry is kept");
   await assert.rejects(() => catalogue.create(staff, "bank", { name: "Bad" }, { id: "not-a-uuid" }), CatalogueError);
 });
+
+test("CATALOGUE_VERSION_MOVES two writes in one clock millisecond leave two versions, so the first review cannot overwrite the second", async () => {
+  const catalogue = service("2026-12-02T09:00:00.000Z");
+  const item = await catalogue.create(staff, "bank", { name: "Same tick" });
+  const first = await catalogue.update(staff, "bank", item.id, { name: "First" });
+  const second = await catalogue.update(admin, "bank", item.id, { name: "Second" });
+  assert.notEqual(first.updatedAt, item.updatedAt, "CATALOGUE_VERSION_MOVES the first write moves the version");
+  assert.notEqual(second.updatedAt, first.updatedAt, "CATALOGUE_VERSION_MOVES the second write in the same millisecond moves it again");
+  await assert.rejects(() => catalogue.update(staff, "bank", item.id, { name: "Reviewed first" }, { expectedUpdatedAt: first.updatedAt }),
+    (error) => { assert.ok(error instanceof CatalogueError && error.code === "catalogue_item_changed", "CATALOGUE_VERSION_MOVES a review of the first state is stale"); return true; });
+  const removed = await catalogue.remove(staff, "bank", item.id, { expectedUpdatedAt: second.updatedAt });
+  assert.notEqual(removed.updatedAt, second.updatedAt, "CATALOGUE_VERSION_MOVES a removal in the same millisecond moves it too");
+  assert.equal((await catalogue.resolveHistorical("bank", item.id))?.name, "Second");
+});

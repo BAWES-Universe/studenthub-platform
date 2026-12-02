@@ -97,12 +97,16 @@ async function actor(writes: ReferenceDataWrites, session: string, operator: Ope
 async function form(ctx: GatewayRouteContext): Promise<URLSearchParams | undefined> {
   const type = ctx.request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
   if (type !== "application/x-www-form-urlencoded") { ctx.request.resume(); return undefined; }
-  let raw = "";
+  // Bytes first, decoded once: a character split across chunks stays whole, and the limit counts real bytes.
+  const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of ctx.request) {
-    raw += String(chunk);
-    if (Buffer.byteLength(raw) > FORM_LIMIT) { ctx.request.resume(); return undefined; }
+    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    size += part.length;
+    if (size > FORM_LIMIT) { ctx.request.resume(); return undefined; }
+    chunks.push(part);
   }
-  return new URLSearchParams(raw);
+  return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
 }
 
 /** A preview's form: exact keys for the action, each once; the name and code are normalized by the catalogue's own rule. */

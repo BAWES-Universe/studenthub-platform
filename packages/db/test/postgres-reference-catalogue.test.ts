@@ -118,3 +118,16 @@ test("PostgreSQL catalogue enforces an expected version inside the write, also u
   await assert.rejects(() => writer().create(actor, "bank", { name: "Once only again" }, { id }),
     (error) => error instanceof CatalogueError && error.status === 409);
 });
+
+test("PostgreSQL catalogue moves the version on every write, even within one clock millisecond", async () => {
+  const fixed = catalogue();
+  const item = await fixed.create(actor, "bank", { name: "Same tick" });
+  const first = await fixed.update(actor, "bank", item.id, { name: "First" });
+  const second = await fixed.update(actor, "bank", item.id, { name: "Second" });
+  assert.notEqual(first.updatedAt, item.updatedAt);
+  assert.notEqual(second.updatedAt, first.updatedAt, "a second write in the same millisecond still moves the version");
+  await assert.rejects(() => fixed.update(actor, "bank", item.id, { name: "Reviewed first" }, { expectedUpdatedAt: first.updatedAt }),
+    (error) => error instanceof CatalogueError && error.code === "catalogue_item_changed");
+  const removed = await fixed.remove(actor, "bank", item.id, { expectedUpdatedAt: second.updatedAt });
+  assert.notEqual(removed.updatedAt, second.updatedAt);
+});

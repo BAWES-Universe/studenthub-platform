@@ -209,6 +209,14 @@ test("REFW_GUARDS same origin first, exact form keys, the catalogue's own rules,
   await invalid({ ...confirmForm(reviewed), name: "Y" }, "confirm");
   await invalid(`intent=${confirmForm(reviewed).intent}&intent=${confirmForm(reviewed).intent}`, "confirm");
   await invalid(confirmForm(reviewed), "confirm", { "content-type": "text/plain" });
+  // A character split across two body chunks is read whole.
+  const raw = Buffer.from("action=add&code=&name=بنك الخليج", "utf8");
+  const mid = raw.indexOf(Buffer.from("ب", "utf8")) + 1;
+  const chunked = await fetch(`${f.base}/reference-data/bank/preview`, { method: "POST", duplex: "half", redirect: "manual",
+    headers: { accept: "text/html", origin: ORIGIN, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded", cookie: `__Host-studenthub_session=${sessions.staff}` },
+    body: new ReadableStream({ async start(controller) { controller.enqueue(raw.subarray(0, mid)); await new Promise((r) => setTimeout(r, 20)); controller.enqueue(raw.subarray(mid)); controller.close(); } }) } as RequestInit);
+  assert.equal(chunked.status, 200, "REFW_GUARDS a body split inside a character is read");
+  assert.ok((await chunked.text()).includes("<td>بنك الخليج</td>"), "REFW_GUARDS the split character is read whole");
   const name = await f.post("/reference-data/bank/preview", "staff", { action: "add", name: "   ", code: "" });
   assert.equal(name.status, 400, "REFW_GUARDS an empty name is refused");
   assert.match(await name.text(), /A name is 1 to 160 characters/);
