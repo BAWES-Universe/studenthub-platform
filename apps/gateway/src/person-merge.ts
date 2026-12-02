@@ -41,6 +41,7 @@ const REFUSED: Readonly<Record<string, readonly [400 | 409, string]>> = {
   source_assigned: [409, "This account has a current or future work assignment. End it before merging."],
   already_paused: [409, "This account is already paused or merged."],
   not_paused: [409, "This account is not merged."],
+  busy: [409, "Another change to these accounts happened at the same moment. Try again."],
   stale_merge: [409, "This account was merged again since you opened this page. Check the merge below before restoring."],
   not_merged: [409, "This account is paused, but not by a merge. Resume it on its Access page."],
   unknown_person: [409, "This account no longer exists."],
