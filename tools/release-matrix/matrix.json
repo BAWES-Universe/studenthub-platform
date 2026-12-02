@@ -775,10 +775,17 @@
     "O-09": {
       "lane": "recruit",
       "subject": "`/requests/:id/matches` \u2014 suggestions/invitations",
+      "served": [
+        {
+          "route": "/recruit/requests/:requestId/matches",
+          "test": "apps/gateway/test/recruit-request-matches.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-20): request people view; no suggestions page"
+          "note": "partly built (audit 2026-11-20): request people view; no suggestions page. Built: PR #806 at 2a8915d1c0b9de4a38935e0783f0175e3b01fac3"
         },
         "verified": {
           "state": "open"
@@ -1008,12 +1015,17 @@
           "route": "/workspace/people/:personId/lifecycle",
           "test": "apps/gateway/test/person-lifecycle.test.ts",
           "via": "handler"
+        },
+        {
+          "route": "/workspace/people/:personId/merge",
+          "test": "apps/gateway/test/person-merge.test.ts",
+          "via": "handler"
         }
       ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built: pause and resume (audit 2026-11-20); warnings and tags in review, PR #795 at a502e1c1, served at /workspace/people/:personId/lifecycle (the subject's /people/candidates/:id/lifecycle is not served and not aliased) for operator staff and admin: a warning is always saved and its notice email is queued and sent only for a verified current address (shown as none, queued, delivered or not delivered), corrections keep the earlier wording, tags need a reason and are removed once with the row kept; merge and restore pending (slice 2)"
+          "state": "done",
+          "evidence": "pause and resume (audit 2026-11-20); warnings and tags PR #795 at eac4769b; merge and restore PR #800 at a377a830 (history linked, not moved, agreed by GPT on #393 7318303318; the subject's /people/candidates/:id/lifecycle is served at /workspace/people/:personId/lifecycle and /merge, not aliased)"
         },
         "verified": {
           "state": "open"
@@ -1099,7 +1111,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "backend only (audit 2026-11-20): catalogue API, no page"
+          "note": "built in review: /reference-data lists and entry pages plus add, change and remove with preview, review and confirm for operator staff and admin; bank payment details and currency details stay API-only"
         },
         "verified": {
           "state": "open"
