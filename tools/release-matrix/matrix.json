@@ -1026,7 +1026,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built: /workspace/people list (audit 2026-11-22) and /workspace/people/:id detail (PR #781 at c3d54fa5bb0bb75981f66ab6c502e35fe06042cc); no full-timer view; re-audit 2026-12-02: still open, full-timer view passed to the box refill"
+          "note": "partly built: /workspace/people list (audit 2026-11-22) and /workspace/people/:id detail (PR #781 at c3d54fa5bb0bb75981f66ab6c502e35fe06042cc); no full-timer view; re-audit 2026-12-02: still open, full-timer view planned for a future refill"
         },
         "verified": {
           "state": "open"
@@ -1164,7 +1164,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (re-audit 2026-12-02): /recruit/staff/requests list and pipeline on main; no stories/:id page; passed to the box refill 2026-12-02"
+          "note": "partly built (re-audit 2026-12-02): /recruit/staff/requests list and pipeline on main; no stories/:id page; planned for a future refill"
         },
         "verified": {
           "state": "open"
@@ -1587,7 +1587,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (re-audit 2026-12-02): candidate evaluations; passed to the box refill 2026-12-02"
+          "note": "not started (re-audit 2026-12-02): candidate evaluations; planned for a future refill"
         },
         "verified": {
           "state": "open"
