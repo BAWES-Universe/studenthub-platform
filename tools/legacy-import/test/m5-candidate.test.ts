@@ -311,3 +311,17 @@ test("day totals compare legacy days of linked candidates at mapped stores with 
     "1 November matches across statuses; a legacy day with nothing here and a day here legacy lacks are both listed");
   assert.deepEqual(counts, { compared: 3, notCompared: 10, drift: { missing_here: 2, missing_in_legacy: 1 }, clean: false });
 });
+
+test("a session day whose legacy row is held out for its id is not reported missing in legacy", async () => {
+  const day = (uuid: string, date: string) =>
+    ({ cwd_uuid: uuid, candidate_id: 1, store_id: 10, date, total_time: 3600, total_approved: 1, total_pending: 0, total_rejected: 0 });
+  const plan = planCandidateWork(sources({
+    candidate_working_hour: [hour("h-a", 1, 10, "2026-11-01"), hour("h-b", 1, 10, "2026-11-02"), hour("h-c", 1, 10, "2026-11-03")],
+    candidate_working_date: [day("", "2026-11-01"), day("w-s", "2026-11-02"), day("w-s", "2026-11-02")],
+  }), new Map([["1", "p1"]]), STORES);
+  const back = (r: string) => ({ legacyRef: r, workDate: `2026-11-0${{ "cwh:h-a": 1, "cwh:h-b": 2, "cwh:h-c": 3 }[r]}`, status: "approved" as const, seconds: 3600 });
+  const { counts, drift } = await checkCandidateDays({ candidateSessionTotals: async (refs) => refs.map(back) }, plan, ["cwh:h-a", "cwh:h-b", "cwh:h-c"]);
+  assert.deepEqual(drift.map((d) => [d.workDate, d.field]), [["2026-11-03", "missing_in_legacy"]],
+    "blank and shared ids hold their days out without calling them absent; a day legacy really lacks is still listed");
+  assert.deepEqual([counts.compared, counts.notCompared], [0, 3]);
+});

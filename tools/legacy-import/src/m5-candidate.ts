@@ -167,6 +167,11 @@ export interface CandidateWorkPlan {
   readonly days: readonly LegacyDayRow[];
   /** `candidate_working_date` rows not compared: an unlinked candidate, an unmapped store or an unusable id. */
   readonly daysNotCompared: number;
+  /**
+   * `candidate|store|date` of linked, mapped day rows held out of the comparison for their id (blank, unusable or
+   * shared): legacy has the day, so a day here at that key is not reported `missing_in_legacy`.
+   */
+  readonly daysHeldOut: ReadonlySet<string>;
 }
 /** The tables in the order the run writes them. */
 export const M5_CANDIDATE_TABLES: readonly CandidateImportTable[] = ["work_assignments", "work_sessions", "work_decisions"];
@@ -319,15 +324,20 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
   // id no other day row shares, and a real calendar date: anything else is counted as not compared.
   const days: LegacyDayRow[] = [];
   let daysNotCompared = 0;
+  const daysHeldOut = new Set<string>();
   const dayIds = idsOf(sources.candidate_working_date, "cwd_uuid", "cwd:");
   for (const [k, row] of sources.candidate_working_date.entries()) {
     const cid = legacyId(row.candidate_id), sid = legacyId(row.store_id), date = typeof row.date === "string" ? row.date.slice(0, 10) : "";
     const id = dayIds.ids[k];
-    if (!id || dayIds.shared.has(id) || !cid || !sid || !links.has(cid) || !stores.has(sid) || !realDay(date)) { daysNotCompared++; continue; }
+    if (!id || dayIds.shared.has(id) || !cid || !sid || !links.has(cid) || !stores.has(sid) || !realDay(date)) {
+      daysNotCompared++;
+      if (cid && sid && links.has(cid) && stores.has(sid) && realDay(date)) daysHeldOut.add(`${cid}|${sid}|${date}`);
+      continue;
+    }
     days.push({ ...(row as unknown as LegacyDayRow), candidate_id: cid, store_id: sid, date });
   }
   return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), unplacedUnlinked, unaccounted, people: people.size, dayGroups,
-    sessionOwners, days, daysNotCompared };
+    sessionOwners, days, daysNotCompared, daysHeldOut };
 }
 
 // --- Run ---------------------------------------------------------------------------------------
@@ -397,7 +407,9 @@ export async function checkCandidateDays(store: Pick<PostgresWorkImportStore, "c
     d[`${t.status}Seconds`] += t.seconds; d[`${t.status}Count`] += 1;
     days.set(k, d);
   }
-  const drift = reconcileDays(plan.days, [...days.values()]);
+  // A day legacy has but the comparison held out (its id is unusable or shared) is not absent from legacy.
+  const drift = reconcileDays(plan.days, [...days.values()])
+    .filter((d) => !(d.field === "missing_in_legacy" && plan.daysHeldOut.has(`${d.legacyCandidateId}|${d.legacyStoreId}|${d.workDate}`)));
   return { counts: { compared: plan.days.length, notCompared: plan.daysNotCompared, drift: tally(drift.map((x) => ({ code: x.field }))), clean: drift.length === 0 }, drift };
 }
 
