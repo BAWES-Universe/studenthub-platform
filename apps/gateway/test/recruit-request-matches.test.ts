@@ -12,6 +12,7 @@ const ROWS: RequestMatchRow[] = [
   { kind: "invited", person_principal_id: "id/with space", person_name: null, status: "sent", at: "2026-11-20T10:00:00.000Z" },
   { kind: "invited", person_principal_id: "dana", person_name: "Dana", status: "declined", at: "2026-11-19T10:00:00.000Z" },
   { kind: "suggested", person_principal_id: "amal", person_name: "Amal", status: "suggested", at: "2026-11-18T10:00:00.000Z" },
+  { kind: "suggested", person_principal_id: null, person_name: "Fahad <Full-timer>", status: "suggested", at: "2026-11-17T10:00:00.000Z" },
 ];
 
 async function fixture(t: TestContext, option: { failing?: boolean; more?: boolean; unwired?: boolean; configured?: boolean } = {}) {
@@ -37,7 +38,7 @@ async function fixture(t: TestContext, option: { failing?: boolean; more?: boole
 
 const rowsOf = (html: string) => [...html.matchAll(/<tr><th scope="row">(.*?)<\/tr>/g)].map((m) => m[1]!.replace(/<td><time.*$/, ""));
 
-test("REQMATCH_LIST the company sees its request's suggestions and invitations, newest first, escaped, each linked to the person", async (t) => {
+test("REQMATCH_LIST the company sees its request's suggestions and invitations, newest first, escaped, each person linked, a full-timer by name only", async (t) => {
   const f = await fixture(t);
   const response = await f.request(`/recruit/requests/${REQ.toUpperCase()}/matches`, "owner"), body = await response.text();
   assert.equal(response.status, 200); assert.equal(response.headers.get("cache-control"), "no-store");
@@ -47,21 +48,24 @@ test("REQMATCH_LIST the company sees its request's suggestions and invitations, 
     `<a class="text-link" href="/recruit/requests/${REQ}/people/id%2Fwith%20space">Unnamed person</a></th><td>Invited, not seen yet</td>`,
     `<a class="text-link" href="/recruit/requests/${REQ}/people/dana">Dana</a></th><td>Invited, declined</td>`,
     `<a class="text-link" href="/recruit/requests/${REQ}/people/amal">Amal</a></th><td>Suggested</td>`,
+    `Fahad &lt;Full-timer&gt; (full-timer)</th><td>Suggested</td>`,
   ], "REQMATCH_LIST rows");
+  assert.equal(body.includes("/people/null"), false, "REQMATCH_LIST a full-timer has no profile link");
   assert.match(body, /<time datetime="2026-11-21T10:00:00.000Z">/);
   assert.ok(body.includes(`<a class="text-link" href="/recruit/requests/${REQ}">Back to the request</a>`));
   assert.equal(body.includes("newest matches are shown"), false);
   assert.deepEqual(f.calls, [`owner:${REQ}`], "the id is read lower-cased");
   const json = await f.request(`/recruit/requests/${REQ}/matches`, "owner", {}, "application/json");
   assert.equal(json.status, 200);
-  const parsed = await json.json() as { requestId: string; matches: { personId: string; kind: string; status: string }[]; more: boolean };
-  assert.equal(parsed.requestId, REQ); assert.equal(parsed.matches.length, 4); assert.equal(parsed.more, false);
+  const parsed = await json.json() as { requestId: string; matches: { personId: string | null; kind: string; status: string }[]; more: boolean };
+  assert.equal(parsed.requestId, REQ); assert.equal(parsed.matches.length, 5); assert.equal(parsed.more, false);
   assert.deepEqual(parsed.matches[3], { kind: "suggested", personId: "amal", personName: "Amal", status: "suggested", at: "2026-11-18T10:00:00.000Z" });
+  assert.deepEqual(parsed.matches[4], { kind: "suggested", personId: null, personName: "Fahad <Full-timer>", status: "suggested", at: "2026-11-17T10:00:00.000Z" }, "REQMATCH_LIST a full-timer is name only");
 });
 
 test("REQMATCH_MORE a capped list says only the newest are shown", async (t) => {
   const f = await fixture(t, { more: true });
-  assert.match(await (await f.request(`/recruit/requests/${REQ}/matches`, "owner")).text(), /Only the 4 newest matches are shown\./, "REQMATCH_MORE the cap is shown");
+  assert.match(await (await f.request(`/recruit/requests/${REQ}/matches`, "owner")).text(), /Only the 5 newest matches are shown\./, "REQMATCH_MORE the cap is shown");
 });
 
 test("REQMATCH_HIDDEN another company, staff, a bad id, an unknown request and any write all get the byte-identical unknown-path answer", async (t) => {

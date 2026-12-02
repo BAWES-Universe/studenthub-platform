@@ -74,7 +74,7 @@ export interface RecruitRequestsStoreOptions {
 }
 
 /** One suggestion or invitation on a request, as the company sees it (matches page). */
-export type RecruitRequestMatchRecord = { readonly kind: "suggested" | "invited"; readonly person_principal_id: string; readonly person_name: string | null; readonly status: string; readonly at: string | Date };
+export type RecruitRequestMatchRecord = { readonly kind: "suggested" | "invited"; readonly person_principal_id: string | null; readonly person_name: string | null; readonly status: string; readonly at: string | Date };
 /** How many matches one request's matches page lists, newest first. */
 export const RECRUIT_REQUEST_MATCHES_LIMIT = 200;
 
@@ -264,7 +264,8 @@ export class PostgresRecruitRequestsStore {
 
   /**
    * A request's suggestions and invitations as its company sees them, newest first, one row per person: pipeline
-   * cards still at "suggested" (unless the person also has a live invitation, which then stands for them), and every
+   * cards still at "suggested" (unless the person also has a live invitation, which then stands for them; a staff-entered
+   * full-timer card has no account and shows by name only, as on the request's People panel), and every
    * invitation except a withdrawn one. Null unless the caller reads the request through
    * the company's own grants. Paused people are left out, as everywhere a company looks. Read only.
    */
@@ -277,15 +278,15 @@ export class PostgresRecruitRequestsStore {
     const [allowed] = await this.#allowed(this.#pool, principalId, request.org_id, [company]);
     if (!allowed) return null;
     const rows = (await this.#pool.query<RecruitRequestMatchRecord & { id: string }>(
-      `SELECT m.kind, m.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, m.status, m.at, m.id
-       FROM (SELECT 'suggested'::text AS kind, c.id, c.person_principal_id, c.stage AS status, c.created_at AS at FROM recruit_pipeline_cards c WHERE c.request_id = $1::uuid AND c.stage = 'suggested' AND c.person_principal_id IS NOT NULL
+      `SELECT m.kind, m.person_principal_id, COALESCE(pp.display_name, p.display_name, f.name) AS person_name, m.status, m.at, m.id
+       FROM (SELECT 'suggested'::text AS kind, c.id, c.person_principal_id, c.fulltimer_id, c.stage AS status, c.created_at AS at FROM recruit_pipeline_cards c WHERE c.request_id = $1::uuid AND c.stage = 'suggested'
                AND NOT EXISTS (SELECT 1 FROM recruit_invitations x WHERE x.request_id = c.request_id AND x.person_principal_id = c.person_principal_id AND x.status <> 'withdrawn')
              UNION ALL
-             SELECT 'invited'::text, i.id, i.person_principal_id, i.status, i.created_at FROM recruit_invitations i WHERE i.request_id = $1::uuid AND i.status <> 'withdrawn') m
-       JOIN principals p ON p.id = m.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = m.person_principal_id
+             SELECT 'invited'::text, i.id, i.person_principal_id, NULL::uuid, i.status, i.created_at FROM recruit_invitations i WHERE i.request_id = $1::uuid AND i.status <> 'withdrawn') m
+       LEFT JOIN principals p ON p.id = m.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = m.person_principal_id LEFT JOIN recruit_fulltimers f ON f.id = m.fulltimer_id
        ORDER BY m.at DESC, m.id`, [requestId])).rows;
-    const hidden = await this.options.paused([...new Set(rows.map((r) => r.person_principal_id))]);
-    const visible = rows.filter((r) => !hidden.has(r.person_principal_id));
+    const hidden = await this.options.paused([...new Set(rows.flatMap((r) => r.person_principal_id ? [r.person_principal_id] : []))]);
+    const visible = rows.filter((r) => !r.person_principal_id || !hidden.has(r.person_principal_id));
     return { request, rows: visible.slice(0, RECRUIT_REQUEST_MATCHES_LIMIT).map(({ id: _id, ...row }) => row), more: visible.length > RECRUIT_REQUEST_MATCHES_LIMIT };
   }
 

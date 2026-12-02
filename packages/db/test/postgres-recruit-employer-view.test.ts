@@ -160,13 +160,21 @@ test("REC5_MATCHES a request's matches page: its own company only, suggestions a
   await pipeline.addCard(s.recruiter, s.requestId, both);
   await invitations.invite(s.recruiter, s.requestId, both);
   assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.filter((r) => r.person_principal_id === both).map((r) => r.kind), ["invited"], "REC5_MATCHES one row per person");
+  // A staff-entered full-timer suggestion (no account) shows by name only, as on the request's People panel.
+  const fulltimerId = randomUUID(), fulltimerName = `Fahad Full-timer ${fulltimerId.slice(0, 8)}`;
+  await pool.query("INSERT INTO recruit_fulltimers(id, name, name_key) VALUES($1::uuid, $2::text, $3::text)", [fulltimerId, fulltimerName, fulltimerName.toLowerCase()]);
+  assert.equal((await pipeline.addFulltimerCard(s.recruiter, s.requestId, fulltimerId)).kind, "added");
+  await pool.query("UPDATE recruit_pipeline_cards SET created_at = now() - interval '3 hours' WHERE request_id = $1 AND fulltimer_id = $2", [s.requestId, fulltimerId]);
+  const last = (await requests.matches(s.owner, s.requestId))!.rows.at(-1)!;
+  assert.deepEqual([last.kind, last.person_principal_id, last.person_name, last.status], ["suggested", null, fulltimerName, "suggested"], "REC5_MATCHES full-timer by name");
+  assert.ok((await requests.get(s.owner, s.requestId))!.people.some((p) => p.person_principal_id === null && p.person_name === fulltimerName), "the People panel shows the same full-timer");
   // Anyone outside the company: another company's owner, operator staff, the assigned recruiter, the person themself.
   const other = await setup();
   for (const who of [other.owner, s.staff, s.recruiter, noor]) assert.equal(await requests.matches(who, s.requestId), null, "REC5_MATCHES outsiders refused");
   assert.equal(await requests.matches(s.owner, randomUUID()), null);
   const pauses = new PostgresAccessPausesStore({ pool });
   assert.equal((await pauses.apply({ callerId: s.staff, request: { targetPrincipalId: noor, action: "pause", reason: "test pause" }, decide: () => ({ kind: "apply" }) })).kind, "paused");
-  assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.map((r) => r.person_principal_id), [both, sara], "REC5_MATCHES paused hidden");
+  assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.map((r) => r.person_principal_id), [both, sara, null], "REC5_MATCHES paused hidden");
   const unwired = new PostgresRecruitRequestsStore({ ...requests.options, companyDecision: undefined });
   assert.equal(await unwired.matches(s.owner, s.requestId), null, "without the company rule nobody is let in");
 });

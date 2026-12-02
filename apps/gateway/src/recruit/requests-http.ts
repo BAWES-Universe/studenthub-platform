@@ -28,8 +28,8 @@ export interface RecruitRequestsStore {
   /** A request's suggestions and invitations for its own company, newest first; null when refused. */
   matches?(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: RequestStatus }; rows: readonly RequestMatchRow[]; more: boolean } | null>;
 }
-export interface RequestMatchRow { readonly kind: "suggested" | "invited"; readonly person_principal_id: string; readonly person_name: string | null; readonly status: string; readonly at: string | Date }
-export interface RequestMatchView { readonly kind: "suggested" | "invited"; readonly personId: string; readonly personName: string | null; readonly status: string; readonly at: string }
+export interface RequestMatchRow { readonly kind: "suggested" | "invited"; readonly person_principal_id: string | null; readonly person_name: string | null; readonly status: string; readonly at: string | Date }
+export interface RequestMatchView { readonly kind: "suggested" | "invited"; readonly personId: string | null; readonly personName: string | null; readonly status: string; readonly at: string }
 export interface RequestMatches { readonly requestId: string; readonly positionTitle: string; readonly orgId: string; readonly company: string; readonly store: string; readonly status: RequestStatus; readonly matches: readonly RequestMatchView[]; readonly more: boolean }
 
 export type RecruitPage = { readonly requests: readonly RequestSummaryView[]; readonly nextCursor: string | null; readonly status: RequestStatus | null };
@@ -194,7 +194,7 @@ export function renderRequestPage(body: { request: RequestView; activity: readon
 const MATCH_LABEL: Readonly<Record<string, string>> = { suggested: "Suggested", sent: "Invited, not seen yet", seen: "Invited, seen", accepted: "Invited, accepted", declined: "Invited, declined" };
 
 export function renderRequestMatches(b: RequestMatches): string {
-  const rows = b.matches.map((m) => `<tr><th scope="row"><a class="text-link" href="/recruit/requests/${html(b.requestId)}/people/${html(encodeURIComponent(m.personId))}">${html(m.personName ?? "Unnamed person")}</a></th>`
+  const rows = b.matches.map((m) => `<tr><th scope="row">${m.personId ? `<a class="text-link" href="/recruit/requests/${html(b.requestId)}/people/${html(encodeURIComponent(m.personId))}">${html(m.personName ?? "Unnamed person")}</a>` : `${html(m.personName ?? "Unnamed person")} (full-timer)`}</th>`
     + `<td>${html(MATCH_LABEL[m.kind === "suggested" ? "suggested" : m.status] ?? m.status)}</td><td><time datetime="${html(m.at)}">${html(when(m.at))}</time></td></tr>`).join("");
   return `<main id="main" class="profile-main"><h1>Matches<span class="accent">.</span></h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(b.store)} · ${html(STATUS_LABEL[b.status])}</p>`
     + `<p>People suggested for this request, and people invited to it, newest first.</p>`
