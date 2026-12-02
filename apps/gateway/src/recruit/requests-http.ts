@@ -161,13 +161,13 @@ export function createRecruitRequests(p: { sessions: Pick<SessionStore, "get">; 
       const state = params.get("state") ?? "active", recruiterId = params.get("recruiter") ?? id, rawCursor = params.get("cursor");
       const cursor = rawCursor ? decodeRequestCursor(rawCursor) : undefined;
       if ((state !== "active" && state !== "past") || !PRINCIPAL.test(recruiterId) || (rawCursor && !cursor)) return BAD;
-      const r = await p.store.listAssigned(id, { recruiterId, state, ...(cursor ? { cursor } : {}), limit: REQUEST_PAGE_SIZE + 1 });
-      if (!r) return NOT_FOUND;
-      const shown = r.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];
+      const assigned = await p.store.listAssigned(id, { recruiterId, state, ...(cursor ? { cursor } : {}), limit: REQUEST_PAGE_SIZE + 1 });
+      if (!assigned) return NOT_FOUND;
+      const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];
       return { status: 200, body: {
-        recruiterId: r.recruiter.id, recruiterName: r.recruiter.name, mine: r.recruiter.id === id, state,
+        recruiterId: assigned.recruiter.id, recruiterName: assigned.recruiter.name, mine: assigned.recruiter.id === id, state,
         requests: shown.map((row) => ({ ...requestSummaryView(row), assignedAt: (row.assigned_at instanceof Date ? row.assigned_at : new Date(row.assigned_at)).toISOString(), cards: { ...row.cards } })),
-        nextCursor: r.rows.length > REQUEST_PAGE_SIZE && last ? encodeRequestCursor({ createdAt: last.cursor_at, id: last.id }) : null,
+        nextCursor: assigned.rows.length > REQUEST_PAGE_SIZE && last ? encodeRequestCursor({ createdAt: last.cursor_at, id: last.id }) : null,
       } };
     },
   };

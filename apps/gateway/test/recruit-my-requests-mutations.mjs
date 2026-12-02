@@ -14,7 +14,7 @@ const mutations = [
   ["answer a missing read as not found", "MYREQ_UNAVAILABLE", 'return { status: 503, body: { error: "recruit_unavailable" } };\n            for (const key', "return NOT_FOUND;\n            for (const key"],
   ["print a role title unescaped", "MYREQ_OWN", '">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText', '">${r.positionTitle}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText'],
   ["drop the recruiter from a lead's links", "MYREQ_LEAD", "...(b.mine ? {} : { recruiter: b.recruiterId })", "...{}"],
-  ["show the extra row a page reads ahead", "MYREQ_PAST", "const shown = r.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];\n            return { status: 200, body: {\n                    recruiterId", "const shown = r.rows, last = r.rows[REQUEST_PAGE_SIZE - 1];\n            return { status: 200, body: {\n                    recruiterId"],
+  ["show the extra row a page reads ahead", "MYREQ_PAST", "const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];\n            return { status: 200, body: {\n                    recruiterId", "const shown = assigned.rows, last = assigned.rows[REQUEST_PAGE_SIZE - 1];\n            return { status: 200, body: {\n                    recruiterId"],
 ];
 const original = await readFile(handler, "utf8");
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap",
