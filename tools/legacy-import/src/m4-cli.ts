@@ -1642,7 +1642,9 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   if (!await target.stillHeld()) return fail("m4.writerLost");
   // Reads only: legacy day totals against the imported sessions now in force.
   let days: Awaited<ReturnType<typeof checkCandidateDays>>;
-  try { days = await checkCandidateDays(target.workImport(), plan); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
+  try { days = await checkCandidateDays(target.workImport(), plan, outcome.acceptedSessions); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
+  // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
+  if (!await target.stillHeld()) return fail("m4.writerLost");
 
   const counts: CandidateWorkCounts = {
     candidates: { looked: ids.candidates.length, linked: links.size, people: outcome.people, unplaced: plan.unplaced.length, unplacedUnlinked: plan.unplacedUnlinked.length },

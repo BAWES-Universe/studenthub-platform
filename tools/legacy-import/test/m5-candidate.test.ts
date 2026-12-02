@@ -278,13 +278,18 @@ test("a session goes only under a placement this run accepted; a held placement'
 test("day totals compare legacy days of linked candidates at mapped stores with the sessions the store reads back, per status", async () => {
   const day = (uuid: string, candidate: number, store: number, date: string, time: number, a: number, p: number, r: number) =>
     ({ cwd_uuid: uuid, candidate_id: candidate, store_id: store, date, total_time: time, total_approved: a, total_pending: p, total_rejected: r });
-  const plan = planCandidateWork(sources({
+  const rows = sources({
     candidate_working_hour: [hour("h-1", 1, 10, "2026-11-01"), hour("h-1b", 1, 10, "2026-11-01", { start_time: "2026-11-01 11:00:00", end_time: "2026-11-01 11:30:00", total_time: 1800, status: 2 }),
       hour("h-3", 1, 10, "2026-11-03"), hour("h-2", 2, 10, "2026-11-01")],
     candidate_working_date: [day("w-1", 1, 10, "2026-11-01", 5400, 1, 0, 1), day("w-2", 1, 10, "2026-11-02", 600, 0, 1, 0),
-      day("w-9", 9, 10, "2026-11-01", 60, 1, 0, 0), day("w-u", 1, 99, "2026-11-01", 60, 1, 0, 0), day("w-x", 1, 10, "not a date", 60, 1, 0, 0)],
-  }), new Map([["1", "p1"], ["2", "p2"]]), STORES);
-  assert.deepEqual([plan.days.map((d) => d.cwd_uuid), plan.daysNotCompared], [["w-1", "w-2"], 3], "unlinked, unmapped and undated days are counted, not compared");
+      day("w-9", 9, 10, "2026-11-01", 60, 1, 0, 0), day("w-u", 1, 99, "2026-11-01", 60, 1, 0, 0), day("w-x", 1, 10, "not a date", 60, 1, 0, 0),
+      { ...day("w-n", 1, 10, "2026-11-01", 60, 1, 0, 0), candidate_id: null },
+      // Store 20 appears only in the day table: it is still looked up, mapped and compared.
+      day("w-20", 1, 20, "2026-11-05", 900, 1, 0, 0)],
+  });
+  assert.ok(candidateLookupIds(rows).stores.includes("20"), "a store only the day table names is looked up");
+  const plan = planCandidateWork(rows, new Map([["1", "p1"], ["2", "p2"]]), STORES);
+  assert.deepEqual([plan.days.map((d) => d.cwd_uuid), plan.daysNotCompared], [["w-1", "w-2", "w-20"], 4], "unlinked, unmapped, unusable-id and undated days are counted, not compared");
   const asked: string[][] = [];
   const store = { candidateSessionTotals: async (refs: readonly string[]) => {
     asked.push([...refs]);
@@ -294,9 +299,11 @@ test("day totals compare legacy days of linked candidates at mapped stores with 
     };
     return refs.filter((r) => back[r]).map((legacyRef) => ({ legacyRef, ...back[legacyRef]! }));
   } };
-  const { counts, drift } = await checkCandidateDays(store, plan);
-  assert.deepEqual(asked, [["cwh:h-1", "cwh:h-1b", "cwh:h-2", "cwh:h-3"]], "every planned session is read back once");
-  assert.deepEqual(drift.map((d) => [d.legacyId, d.workDate, d.field]), [["w-2", "2026-11-02", "missing_here"], [null, "2026-11-03", "missing_in_legacy"]],
-    "1 November matches across statuses; a legacy day with nothing here and a day here legacy lacks are both listed (h-2 was not read back, so its day is not here)");
-  assert.deepEqual(counts, { compared: 2, notCompared: 3, drift: { missing_here: 1, missing_in_legacy: 1 }, clean: false });
+  // h-2 was declined by this run (say, held): it is not read back even though the store would return it.
+  const { counts, drift } = await checkCandidateDays(store, plan, ["cwh:h-3", "cwh:h-1", "cwh:h-1b", "cwh:h-1", "cwh:unknown"]);
+  assert.deepEqual(asked, [["cwh:h-1", "cwh:h-1b", "cwh:h-3"]], "only sessions this run accepted are read back, once each");
+  assert.deepEqual(drift.map((d) => [d.legacyId, d.workDate, d.field]),
+    [["w-2", "2026-11-02", "missing_here"], [null, "2026-11-03", "missing_in_legacy"], ["w-20", "2026-11-05", "missing_here"]],
+    "1 November matches across statuses; a legacy day with nothing here and a day here legacy lacks are both listed");
+  assert.deepEqual(counts, { compared: 3, notCompared: 4, drift: { missing_here: 2, missing_in_legacy: 1 }, clean: false });
 });

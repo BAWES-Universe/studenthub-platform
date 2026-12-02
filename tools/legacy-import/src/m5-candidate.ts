@@ -109,7 +109,8 @@ const isDeleted = (v: unknown): boolean => !(v === 0 || v === "0" || v === false
 /** Every legacy candidate and store id the plan will need to look up. */
 export function candidateLookupIds(sources: M5CandidateSources): { readonly candidates: readonly string[]; readonly stores: readonly string[] } {
   const c = new Set<string>(), s = new Set<string>();
-  for (const table of ["candidate", "candidate_working_hour", "candidate_work_log_feedback"] as const) {
+  // The day totals table too: a linked candidate's day at a store that appears only there is still compared.
+  for (const table of ["candidate", "candidate_working_hour", "candidate_work_log_feedback", "candidate_working_date"] as const) {
     for (const row of sources[table]) {
       const cid = legacyId(row.candidate_id), sid = legacyId(row.store_id);
       if (cid) c.add(cid);
@@ -341,6 +342,8 @@ export interface CandidateWorkOutcome {
   readonly tables: Readonly<Record<CandidateImportTable, CandidateTableCounts>>;
   /** People with at least one placement this run accepted (written, ended or unchanged). */
   readonly people: number;
+  /** Session refs this run accepted (written, updated or unchanged): the only sessions the day totals check reads back. */
+  readonly acceptedSessions: readonly string[];
   /** Legacy refs per table and rule, for the private report only. */
   readonly refs: Readonly<Record<CandidateImportTable, {
     readonly issues: Readonly<Partial<Record<CandidateWorkIssueCode, readonly string[]>>>;
@@ -367,11 +370,14 @@ export interface CandidateDayCounts {
 
 /**
  * Compares legacy `candidate_working_date` with the imported sessions in force, per legacy candidate, store and
- * day (`reconcileDays`). Reads only; every difference is listed, nothing is repaired (legacy's repair crons are
- * retired). A session this run reported or held is absent here, so its day shows as drift.
+ * day (`reconcileDays`). Reads only the sessions this run accepted (written, updated or unchanged); every difference is
+ * listed, nothing is repaired (legacy's repair crons are retired). A session this run reported, held or refused is not
+ * read back, even where an earlier run stored it, so its day shows as drift.
  */
-export async function checkCandidateDays(store: Pick<PostgresWorkImportStore, "candidateSessionTotals">, plan: CandidateWorkPlan): Promise<{ readonly counts: CandidateDayCounts; readonly drift: readonly DayDrift[] }> {
-  const totals = await store.candidateSessionTotals([...plan.sessionOwners.keys()].sort());
+export async function checkCandidateDays(store: Pick<PostgresWorkImportStore, "candidateSessionTotals">, plan: CandidateWorkPlan,
+  acceptedSessions: readonly string[]): Promise<{ readonly counts: CandidateDayCounts; readonly drift: readonly DayDrift[] }> {
+  // Only the sessions this run accepted: an older stored row the run held or did not send never counts, so its day shows as drift.
+  const totals = await store.candidateSessionTotals([...new Set(acceptedSessions)].filter((r) => plan.sessionOwners.has(r)).sort());
   const days = new Map<string, { -readonly [K in keyof DayTotalsHere]: DayTotalsHere[K] }>();
   for (const t of totals) {
     const owner = plan.sessionOwners.get(t.legacyRef);
@@ -468,6 +474,7 @@ export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPl
   // People this run placed: a person with at least one placement written, ended or unchanged; one whose every
   // placement was refused or held is not counted.
   const people = new Set(plan.placements.filter((x) => !placementHeld.has(x.legacyRef)).map((x) => x.personId)).size;
-  return { tables, refs, people, clean: TABLES.every((t) => tables[t].clean),
+  const acceptedSessions = sessionsToSend.map((x) => x.legacyRef).filter((r) => !notAccepted.has(r)).sort();
+  return { tables, refs, people, acceptedSessions, clean: TABLES.every((t) => tables[t].clean),
     complete: TABLES.every((t) => tables[t].missing === 0 && tables[t].extra === 0 && tables[t].held === 0 && tables[t].unaccounted === 0) };
 }
