@@ -711,10 +711,22 @@
     "O-06": {
       "lane": "organizations",
       "subject": "`/organization/:orgId/notes`",
+      "served": [
+        {
+          "route": "/organization/:orgId/notes",
+          "test": "apps/gateway/test/organization-notes-page.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/organization/:orgId/notes/:noteId",
+          "test": "apps/gateway/test/organization-note-detail.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): notes API, no page"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02): notes list PR #667 at 0ee0a92912, note detail PR #791 at 56615ad031"
         },
         "verified": {
           "state": "open"
@@ -784,8 +796,8 @@
       ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): request people view; no suggestions page. Built: PR #806 at 2a8915d1c0b9de4a38935e0783f0175e3b01fac3"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02): /recruit/requests/:requestId/matches; code PR #806 at 2a8915d1c0b9de4a38935e0783f0175e3b01fac3, landed from PR #806 at a1b16d62457c8a9fcd3773c3941b2af7bcaa9ec3 (merge b247285e)"
         },
         "verified": {
           "state": "open"
@@ -836,10 +848,17 @@
     "O-12": {
       "lane": "pay",
       "subject": "`/organization/:orgId/contracts`",
+      "served": [
+        {
+          "route": "/organization/:orgId/contracts",
+          "test": "apps/gateway/test/organization-contracts-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): pay contracts API, no page"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02); PR #789 at 11b4498501"
         },
         "verified": {
           "state": "open"
@@ -984,10 +1003,17 @@
     "M-05": {
       "lane": "people",
       "subject": "`/store/:storeId/candidates/:id/documents`",
+      "served": [
+        {
+          "route": "/workspace/stores/:storeId/candidates/:personId/documents",
+          "test": "apps/gateway/test/store-documents-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "built in review: /workspace/stores/:storeId/candidates/:id/documents lists the photo and CV of a person placed at the manager's store (now or later) and opens each through a 60-second signed store link, audited on issue and delivery (migration 0411); civil ID images are not offered to stores (decision D1)"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02); served at /workspace/stores/:storeId/candidates/:personId/documents, the subject's /store/... path is not aliased; PR #793 at 3b64f27b89"
         },
         "verified": {
           "state": "open"
@@ -1000,7 +1026,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built: /workspace/people list (audit 2026-11-22) and /workspace/people/:id detail (PR #781 at c3d54fa5bb0bb75981f66ab6c502e35fe06042cc); no full-timer view"
+          "note": "partly built: /workspace/people list (audit 2026-11-22) and /workspace/people/:id detail (PR #781 at c3d54fa5bb0bb75981f66ab6c502e35fe06042cc); no full-timer view; re-audit 2026-12-02: still open, full-timer view planned for a future refill"
         },
         "verified": {
           "state": "open"
@@ -1035,10 +1061,17 @@
     "A-03": {
       "lane": "people",
       "subject": "`/people/candidate-documents/:id`",
+      "served": [
+        {
+          "route": "/workspace/people/:personId/documents",
+          "test": "apps/gateway/test/person-documents.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "built in review: /workspace/people/:id/documents lists type, state, format and size; photo and CV open through the staff signed delivery; Civil ID photos open only from the /workspace/civil-ids review; upload dates are not recorded by the document store"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02); served at /workspace/people/:personId/documents, the subject's /people/candidate-documents/:id path is not aliased; PR #786 at 9e9fbd5568"
         },
         "verified": {
           "state": "open"
@@ -1108,10 +1141,17 @@
     "A-07": {
       "lane": "organizations",
       "subject": "`/reference-data/:catalogue`",
+      "served": [
+        {
+          "route": "/reference-data/:catalogue",
+          "test": "apps/gateway/test/reference-data-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "built in review: /reference-data lists and entry pages plus add, change and remove with preview, review and confirm for operator staff and admin; bank payment details and currency details stay API-only"
+          "state": "done",
+          "evidence": "page and tests on main, proven by checkServed (re-audit 2026-12-02): catalogue pages PR #663 at a4f27d1f06, entry pages PR #792 at de0e3032e4, add, change and remove with preview and confirm PR #808 at a2546dfba8b8e46509a914a1d753616f0b4253f7 (merge 098b8fe9, test apps/gateway/test/reference-data-writes.test.ts); bank payment details and currency details stay API-only"
         },
         "verified": {
           "state": "open"
@@ -1124,7 +1164,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/staff/requests list and pipeline exist; no stories/:id page"
+          "note": "partly built (re-audit 2026-12-02): /recruit/staff/requests list and pipeline on main; no stories/:id page; planned for a future refill"
         },
         "verified": {
           "state": "open"
@@ -1168,8 +1208,8 @@
       ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page. /recruiting/jobs is served by the existing /recruit/staff/jobs page; /recruiting/matches by the new /recruit/staff/matches page. Built: PR #796 at ee64ac5c8972cf5da7c25a622ddd5aede27f9629"
+          "state": "done",
+          "evidence": "pages and test on main, proven by checkServed (re-audit 2026-12-02): /recruiting/matches is /recruit/staff/matches and /recruiting/jobs is /recruit/staff/jobs; PR #796 at ee64ac5c8972cf5da7c25a622ddd5aede27f9629"
         },
         "verified": {
           "state": "open"
@@ -1253,7 +1293,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-20): sessions and stand-up done; leave and expenses wait on pay"
+          "note": "partly built (re-audit 2026-12-02): sessions and stand-up on main; leave and expenses wait on the pay lane"
         },
         "verified": {
           "state": "open"
@@ -1352,7 +1392,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): pay lane: bank files"
+          "note": "not started (re-audit 2026-12-02): bank files stay with the pay lane"
         },
         "verified": {
           "state": "open"
@@ -1421,7 +1461,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): webhooks only if staging table has rows (SHU-210), undecided"
+          "note": "not started (re-audit 2026-12-02): comms lane, gated on the SHU-210 staging webhook count (build only if rows exist)"
         },
         "verified": {
           "state": "open"
@@ -1534,7 +1574,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): platform events page"
+          "note": "not started (re-audit 2026-12-02): comms lane, gated on decisions D-OP1 and D5"
         },
         "verified": {
           "state": "open"
@@ -1547,7 +1587,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): candidate evaluations"
+          "note": "not started (re-audit 2026-12-02): candidate evaluations; planned for a future refill"
         },
         "verified": {
           "state": "open"
