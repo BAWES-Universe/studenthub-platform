@@ -25,7 +25,7 @@
 
 import type { LegacyReader } from "./twin/journey.js";
 import {
-  derivePlacements, legacyStartDay, mapLegacyFeedback, mapLegacyWorkingHour, type ImportIssueCode, type IsoDate,
+  derivePlacements, legacyStartDay, reconcileDays, type DayDrift, type DayTotalsHere, type LegacyDayRow, mapLegacyFeedback, mapLegacyWorkingHour, type ImportIssueCode, type IsoDate,
 } from "../../../packages/work/src/index.js";
 import type {
   CandidateImportReconciliation, CandidateImportTable, PostgresWorkImportStore, WorkImportDecision, WorkImportPlacement,
@@ -154,6 +154,12 @@ export interface CandidateWorkPlan {
   readonly dayGroups: ReadonlyMap<string, readonly (string | null)[]>;
   /** Linked candidates (by legacy id) the plan imported anything for. */
   readonly people: number;
+  /** Per planned session ref, its legacy candidate and store: the key the day totals are compared by. */
+  readonly sessionOwners: ReadonlyMap<string, { readonly legacyCandidateId: string; readonly legacyStoreId: string }>;
+  /** `candidate_working_date` rows of a linked candidate at a mapped store: the days the run compares. */
+  readonly days: readonly LegacyDayRow[];
+  /** `candidate_working_date` rows not compared: an unlinked candidate, an unmapped store or an unusable id. */
+  readonly daysNotCompared: number;
 }
 /** The tables in the order the run writes them. */
 export const M5_CANDIDATE_TABLES: readonly CandidateImportTable[] = ["work_assignments", "work_sessions", "work_decisions"];
@@ -169,6 +175,7 @@ const HELD_DAY = "held";
 export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMap<string, string>, stores: ReadonlyMap<string, MappedStore>): CandidateWorkPlan {
   const issues = Object.fromEntries(TABLES.map((t) => [t, [] as CandidateWorkIssue[]])) as Record<CandidateImportTable, CandidateWorkIssue[]>;
   const refs = Object.fromEntries(TABLES.map((t) => [t, [] as string[]])) as Record<CandidateImportTable, string[]>;
+  const sessionOwners = new Map<string, { legacyCandidateId: string; legacyStoreId: string }>();
   const unaccounted = Object.fromEntries(TABLES.map((t) => [t, 0])) as Record<CandidateImportTable, number>;
   // Ids are checked before any is used: a bad one is counted, and one two rows share is reported for both.
   const idsOf = (rows: readonly Row[], key: string, prefix: string) => {
@@ -246,6 +253,7 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
       const p = derived.find((x) => x.legacyStoreId === s.legacyStoreId && x.startDate <= s.workDate && (x.endDate === null || s.workDate <= x.endDate));
       if (!p) { issues.work_sessions.push({ legacyRef: s.legacyRef, code: "two_stores_one_day" }); continue; }
       if (!stores.has(p.legacyStoreId)) { issues.work_sessions.push({ legacyRef: s.legacyRef, code: "no_store" }); continue; }
+      sessionOwners.set(s.legacyRef, { legacyCandidateId: cid, legacyStoreId: p.legacyStoreId });
       sessions.push({
         legacyRef: s.legacyRef, placementLegacyRef: placementRef(cid, p.legacyStoreId, p.startDate), workDate: s.workDate,
         startedAt: s.startedAt.toISOString(), endedAt: s.endedAt.toISOString(), startLocation: s.startLocation, endLocation: s.endLocation,
@@ -299,7 +307,17 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
     refs[t].sort();
     issues[t].sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0);
   }
-  return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), unplacedUnlinked, unaccounted, people: people.size, dayGroups };
+  // Legacy day totals of a linked candidate at a mapped store are compared with the imported sessions; the
+  // rest cannot be (their sessions are reported per row) and are counted.
+  const days: LegacyDayRow[] = [];
+  let daysNotCompared = 0;
+  for (const row of sources.candidate_working_date) {
+    const cid = legacyId(row.candidate_id), sid = legacyId(row.store_id), date = typeof row.date === "string" ? row.date.slice(0, 10) : "";
+    if (!cid || !sid || !links.has(cid) || !stores.has(sid) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) { daysNotCompared++; continue; }
+    days.push({ ...(row as unknown as LegacyDayRow), candidate_id: cid, store_id: sid, date });
+  }
+  return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), unplacedUnlinked, unaccounted, people: people.size, dayGroups,
+    sessionOwners, days, daysNotCompared };
 }
 
 // --- Run ---------------------------------------------------------------------------------------
@@ -337,6 +355,36 @@ export interface CandidateWorkOutcome {
 }
 
 type ImportStore = Pick<PostgresWorkImportStore, "importPlacements" | "importSessions" | "importDecisions" | "reconcileCandidateImport">;
+
+/** Day totals check counts: what the receipt carries. */
+export interface CandidateDayCounts {
+  /** Legacy day rows compared, and not compared (unlinked candidate, unmapped store, unusable id). */
+  readonly compared: number; readonly notCompared: number;
+  /** Differences per field; none means every compared day matches. */
+  readonly drift: Readonly<Partial<Record<DayDrift["field"], number>>>;
+  readonly clean: boolean;
+}
+
+/**
+ * Compares legacy `candidate_working_date` with the imported sessions in force, per legacy candidate, store and
+ * day (`reconcileDays`). Reads only; every difference is listed, nothing is repaired (legacy's repair crons are
+ * retired). A session this run reported or held is absent here, so its day shows as drift.
+ */
+export async function checkCandidateDays(store: Pick<PostgresWorkImportStore, "candidateSessionTotals">, plan: CandidateWorkPlan): Promise<{ readonly counts: CandidateDayCounts; readonly drift: readonly DayDrift[] }> {
+  const totals = await store.candidateSessionTotals([...plan.sessionOwners.keys()].sort());
+  const days = new Map<string, { -readonly [K in keyof DayTotalsHere]: DayTotalsHere[K] }>();
+  for (const t of totals) {
+    const owner = plan.sessionOwners.get(t.legacyRef);
+    if (!owner) continue;
+    const k = `${owner.legacyCandidateId}|${owner.legacyStoreId}|${t.workDate}`;
+    const d = days.get(k) ?? { legacyCandidateId: owner.legacyCandidateId, legacyStoreId: owner.legacyStoreId, workDate: t.workDate,
+      approvedSeconds: 0, pendingSeconds: 0, rejectedSeconds: 0, approvedCount: 0, pendingCount: 0, rejectedCount: 0 };
+    d[`${t.status}Seconds`] += t.seconds; d[`${t.status}Count`] += 1;
+    days.set(k, d);
+  }
+  const drift = reconcileDays(plan.days, [...days.values()]);
+  return { counts: { compared: plan.days.length, notCompared: plan.daysNotCompared, drift: tally(drift.map((x) => ({ code: x.field }))), clean: drift.length === 0 }, drift };
+}
 
 async function batched<R>(rows: readonly R[], write: (rows: readonly R[]) => Promise<WorkImportResult>): Promise<WorkImportResult> {
   let inserted = 0, unchanged = 0, updated = 0;

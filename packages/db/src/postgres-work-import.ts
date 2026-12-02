@@ -26,6 +26,10 @@ export interface WorkImportResult {
 /** `paused`: a new current or future placement for a person whose account is paused (or merged away); nothing is written. */
 /** `day_mismatch`: a day decision whose day holds other imported sessions than the run named. */
 export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest" | "paused" | "day_mismatch";
+/** One imported session's share of its day, for the day totals check. */
+export interface CandidateSessionTotal {
+  readonly legacyRef: string; readonly workDate: IsoDate; readonly status: "pending" | "approved" | "rejected"; readonly seconds: number;
+}
 export interface WorkImportPlacement {
   readonly legacyRef: string; readonly personId: string; readonly orgId: string; readonly storeId: string;
   readonly startDate: IsoDate; readonly endDate: IsoDate | null; readonly payContractId: string | null;
@@ -386,6 +390,19 @@ export class PostgresWorkImportStore {
   }
 
   /** `reconcileStaffImport`'s rule for the candidate history tables (placements, sessions, decisions). */
+  /**
+   * The imported sessions in force for these legacy refs, closed and not deleted: day, status and whole
+   * seconds, for the day totals check against legacy `candidate_working_date`. Reads only.
+   */
+  async candidateSessionTotals(legacyRefs: readonly string[]): Promise<readonly CandidateSessionTotal[]> {
+    if (legacyRefs.length === 0) return [];
+    const { rows } = await this.#db.pool.query<{ legacy_ref: string; work_date: string; status: CandidateSessionTotal["status"]; seconds: number }>(
+      `SELECT legacy_ref, to_char(work_date, 'YYYY-MM-DD') AS work_date, status, duration_seconds AS seconds FROM work_sessions
+        WHERE source = 'import' AND legacy_ref = ANY($1::text[]) AND deleted_at IS NULL AND ended_at IS NOT NULL AND work_session_in_force(id)
+        ORDER BY legacy_ref`, [[...legacyRefs]]);
+    return rows.map((r) => Object.freeze({ legacyRef: r.legacy_ref, workDate: r.work_date, status: r.status, seconds: Number(r.seconds) }));
+  }
+
   async reconcileCandidateImport(table: CandidateImportTable, legacyRefs: readonly string[], reportedRefs: readonly string[] = [], heldRefs: readonly string[] = []): Promise<CandidateImportReconciliation> {
     if (!CANDIDATE_IMPORT_TABLES.includes(table)) throw new TypeError("unknown candidate import table");
     return Object.freeze({ ...(await this.#reconcile(table, legacyRefs, reportedRefs, heldRefs)), table });

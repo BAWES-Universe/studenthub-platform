@@ -7,7 +7,7 @@ import pg from "pg";
 import { runMigrations } from "@studenthub/db";
 import { PostgresWorkImportStore } from "@studenthub/db/work";
 import { postgresTarget } from "../../../tools/legacy-import/src/m4-cli.js";
-import { candidateLookupIds, placementRef, planCandidateWork, runCandidateWork, type M5CandidateSources } from "../../../tools/legacy-import/src/m5-candidate.js";
+import { candidateLookupIds, checkCandidateDays, placementRef, planCandidateWork, runCandidateWork, type M5CandidateSources } from "../../../tools/legacy-import/src/m5-candidate.js";
 
 const URL = process.env.DATABASE_URL ?? "";
 let pool: pg.Pool;
@@ -58,7 +58,10 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
         // Day feedback on 2 November: its one session is accepted, so it is written naming exactly that session.
         { cwlf_uuid: `${tag}-d2`, candidate_id: cand, store_id: legacyStore, date: "2026-11-02", candidate_working_hour_uuid: null,
           status: 2, note: null, reason: "late", is_public: 0, rating: null, created_by: 9, created_at: "2026-11-02 12:00:00" }],
-      candidate_working_date: [],
+      candidate_working_date: [
+        { cwd_uuid: `${tag}-w1`, candidate_id: cand, store_id: legacyStore, date: "2026-11-01", total_time: 3600, total_approved: 1, total_pending: 0, total_rejected: 0 },
+        { cwd_uuid: `${tag}-w2`, candidate_id: cand, store_id: legacyStore, date: "2026-11-02", total_time: 3600, total_approved: 0, total_pending: 0, total_rejected: 1 },
+        { cwd_uuid: `${tag}-w3`, candidate_id: ghost, store_id: legacyStore, date: "2026-11-01", total_time: 3600, total_approved: 1, total_pending: 0, total_rejected: 0 }],
     } as unknown as M5CandidateSources;
 
     const ids = candidateLookupIds(sources);
@@ -79,6 +82,10 @@ test("CAND_M5_PG_RUN the lookups and the run through the real store: placements,
       "the current store stays open where the hours end");
     const session = (await pool.query("SELECT status, decision_id IS NOT NULL AS decided FROM work_sessions WHERE legacy_ref = $1", [`cwh:${tag}-1`])).rows[0];
     assert.deepEqual(session, { status: "approved", decided: true }, "the imported decision is linked to its session");
+
+    // Legacy day totals match the imported sessions read back from the store; the unlinked candidate's day is not compared.
+    const days = await checkCandidateDays(store, plan);
+    assert.deepEqual([days.counts, days.drift], [{ compared: 2, notCompared: 1, drift: {}, clean: true }, []]);
 
     const again = await runCandidateWork(store, plan);
     assert.deepEqual([again.tables.work_assignments.unchanged, again.tables.work_sessions.unchanged, again.tables.work_decisions.unchanged], [1, 2, 2]);
