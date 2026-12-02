@@ -797,7 +797,7 @@
       "gates": {
         "built": {
           "state": "done",
-          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02): /recruit/requests/:requestId/matches; PR #806 at a1b16d62"
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02): /recruit/requests/:requestId/matches; code PR #806 at 2a8915d1c0b9de4a38935e0783f0175e3b01fac3, landed from PR #806 at a1b16d62457c8a9fcd3773c3941b2af7bcaa9ec3 (merge b247285e)"
         },
         "verified": {
           "state": "open"
