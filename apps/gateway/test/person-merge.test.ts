@@ -123,7 +123,7 @@ test("A02M_MERGE a merge needs a valid person id; it is made as the session's pe
 test("A02M_REFUSED each store refusal is shown in words", async (t) => {
   for (const [reason, code, words] of [["unknown_destination", 400, /No person has that ID\./], ["destination_paused", 409, /That account is paused or merged itself\./],
     ["source_assigned", 409, /current or future work assignment\. End it before merging\./], ["not_allowed", 409, /Only an admin can merge or restore a StudentHub staff account\./],
-    ["same_person", 400, /cannot be merged into itself/], ["source_is_destination", 409, /Other accounts are merged into this account\. Restore them first\./], ["something_new", 409, /This change could not be made\./]] as const) {
+    ["same_person", 400, /cannot be merged into itself/], ["source_is_destination", 409, /Other accounts are merged into this account\. Restore them first\./], ["busy", 409, /happened at the same moment\. Try again\./], ["something_new", 409, /This change could not be made\./]] as const) {
     const x = await setup(t, { refuse: reason });
     const response = await post(x, page, `destination=${KEEPER}`);
     assert.equal(response.status, code, `A02M_REFUSED ${reason}`);

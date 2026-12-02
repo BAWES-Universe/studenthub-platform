@@ -33,7 +33,7 @@ export interface PersonMergeStoreOptions {
   readonly newId?: () => string;
 }
 
-export type PersonMergeRefusal = "same_person" | "unknown_destination" | "destination_paused" | "source_is_destination" | "source_assigned" | "not_merged" | "stale_merge" | string;
+export type PersonMergeRefusal = "same_person" | "unknown_destination" | "destination_paused" | "source_is_destination" | "source_assigned" | "not_merged" | "stale_merge" | "busy" | string;
 export type PersonMergeResult = { readonly kind: "merged"; readonly mergeId: string } | { readonly kind: "refused"; readonly reason: PersonMergeRefusal };
 export type PersonRestoreResult = { readonly kind: "restored"; readonly restored: number; readonly leftOut: number } | { readonly kind: "refused"; readonly reason: PersonMergeRefusal };
 
@@ -63,6 +63,7 @@ export class PostgresPersonMergeStore {
   async merge(actorId: string, sourceId: string, destinationId: string): Promise<PersonMergeResult> {
     if (sourceId === destinationId) return { kind: "refused", reason: "same_person" };
     const id = (this.options.newId ?? randomUUID)();
+    // Two opposite merges can deadlock on each other's lock; the loser rolls back whole and is told to try again.
     const outcome = await this.options.pauses.apply<string>({
       callerId: actorId,
       request: { targetPrincipalId: sourceId, action: "pause", reason: `Merged into ${destinationId}` },
@@ -81,6 +82,9 @@ export class PostgresPersonMergeStore {
           [id, sourceId, destinationId, pauseId, actorId]);
         return undefined;
       },
+    }).catch((error: unknown) => {
+      if ((error as { code?: unknown } | null)?.code === "40P01") return { kind: "refused" as const, reason: "busy" };
+      throw error;
     });
     return outcome.kind === "paused" ? { kind: "merged", mergeId: id } : outcome.kind === "refused" ? outcome : { kind: "refused", reason: "not_allowed" };
   }
