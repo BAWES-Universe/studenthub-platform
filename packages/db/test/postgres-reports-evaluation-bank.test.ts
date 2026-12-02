@@ -126,3 +126,43 @@ test("EVALBANK_RACE a retire and an edit from the same form never both land", as
   if (retiredFirst) assert.deepEqual(results[1], { refused: "retired" });
   else assert.deepEqual(results[0], { conflict: { id: made.id, question: "Race edited", departments: [2, 3], version: await version(made.id) } });
 });
+
+test("EVALREC_STORE an evaluation saves with the department's questions in bank order, keeps their wording, and lists newest first", async () => {
+  const dept = 4;
+  await pool.query("UPDATE candidate_evaluation_questions q SET retired_at = clock_timestamp() FROM candidate_evaluation_question_departments d WHERE d.question_id = q.id AND d.department = $1 AND q.retired_at IS NULL", [dept]);
+  const a = await store.create({ question: "First asked", departments: [dept] }, staff);
+  const b = await store.create({ question: "Second asked", departments: [dept, 1] }, staff);
+  assert.deepEqual(await store.departmentQuestions(dept), [{ id: a.id, question: "First asked" }, { id: b.id, question: "Second asked" }]);
+  assert.deepEqual(await store.person(person), { name: null });
+  assert.equal(await store.person(`missing-${randomUUID()}`), undefined);
+  const values = { department: dept, startDate: "2026-11-01", endDate: "2026-11-30", answers: [{ questionId: b.id, rating: 6, answer: "Fine" }, { questionId: a.id, rating: 9, answer: "Great" }] };
+  const made = await store.createEvaluation(person, values, staff);
+  assert.ok("id" in made);
+  assert.equal(await store.update(a.id, await version(a.id), { question: "First asked, reworded", departments: [dept] }), true);
+  const detail = await store.get(made.id);
+  assert.deepEqual(detail && { ...detail, createdAt: "x", staffName: detail.staffName === null ? null : "named" }, {
+    id: made.id, department: dept, startDate: "2026-11-01", endDate: "2026-11-30", staffName: null, createdAt: "x", averageRating: "7.5", personId: person, personName: null,
+    answers: [{ question: "First asked", rating: 9, answer: "Great" }, { question: "Second asked", rating: 6, answer: "Fine" }],
+  });
+  const later = await store.createEvaluation(person, { ...values, answers: [{ questionId: b.id, rating: 10, answer: "Better" }, { questionId: a.id, rating: 10, answer: "Best" }] }, staff);
+  assert.ok("id" in later);
+  assert.deepEqual((await store.forPerson(person)).filter(e => [made.id, later.id].includes(e.id)).map(e => [e.id, e.averageRating]), [[later.id, "10.0"], [made.id, "7.5"]]);
+  assert.equal(await store.get(randomUUID()), undefined);
+});
+
+test("EVALREC_GUARD an evaluation needs exactly the department's live questions and a known person; refusals write nothing", async () => {
+  const dept = 5;
+  await pool.query("UPDATE candidate_evaluation_questions q SET retired_at = clock_timestamp() FROM candidate_evaluation_question_departments d WHERE d.question_id = q.id AND d.department = $1 AND q.retired_at IS NULL", [dept]);
+  const a = await store.create({ question: "Only question", departments: [dept] }, staff);
+  const other = await store.create({ question: "Elsewhere", departments: [2] }, staff);
+  const base = { department: dept, startDate: "2026-11-01", endDate: "2026-11-02" };
+  const count = async () => (await pool.query("SELECT count(*)::int AS n FROM candidate_evaluations WHERE department = $1", [dept])).rows[0].n as number;
+  const before = await count();
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [] }, staff), { refused: "questions_changed" }, "nothing answered");
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [{ questionId: other.id, rating: 5, answer: "x" }] }, staff), { refused: "questions_changed" }, "another department's question");
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [{ questionId: a.id, rating: 5, answer: "x" }, { questionId: other.id, rating: 5, answer: "x" }] }, staff), { refused: "questions_changed" }, "an extra question");
+  assert.deepEqual(await store.createEvaluation(`missing-${randomUUID()}`, { ...base, answers: [{ questionId: a.id, rating: 5, answer: "x" }] }, staff), { refused: "unknown_person" });
+  assert.equal(await store.retire(a.id, await version(a.id)), true);
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [{ questionId: a.id, rating: 5, answer: "x" }] }, staff), { refused: "questions_changed" }, "a question retired while the form was open");
+  assert.equal(await count(), before, "refusals wrote nothing");
+});

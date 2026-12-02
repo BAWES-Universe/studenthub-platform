@@ -1628,12 +1628,22 @@
           "route": "/candidate-evaluations",
           "test": "apps/gateway/test/candidate-evaluations-http.test.ts",
           "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/people/:personId",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/evaluations/:evaluationId",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
         }
       ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "slices 1 and 2 of 5 (comms and reports lane, 2026-12-02): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Still open: writing an evaluation for a candidate, the department reports list with staff, candidate and department filters, and the evaluation PDF."
+          "note": "slices 1 to 3 of 5 (comms and reports lane, 2026-12-02): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Staff write an evaluation for a person at /candidate-evaluations/people/:personId (one department, a period, every live question of that department rated 1 to 10 with an answer, saved in one transaction) and read it at /candidate-evaluations/evaluations/:evaluationId. Still open: the department reports list with staff, candidate and department filters, and the evaluation PDF."
         },
         "verified": {
           "state": "open"

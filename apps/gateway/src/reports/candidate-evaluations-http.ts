@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { EVALUATION_DEPARTMENTS, type EvaluationBankPage, type EvaluationQuestionInput, type EvaluationQuestionRecord, type EvaluationQuestionRefusal, type EvaluationQuestionWriteResult } from "../../../../packages/reports/src/candidate-evaluations.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
+import type { EvaluationDetail, EvaluationFormPage, EvaluationInput, EvaluationRefusal, PersonEvaluationsPage } from "../../../../packages/reports/src/candidate-evaluation-records.js";
 
 /**
  * GET /candidate-evaluations: the candidate evaluation question bank (contract A-30), for
@@ -9,7 +10,12 @@ import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
  * POST there (same origin only) with an `action` of create, update or retire. An edit or retire
  * carries the question's `version` from the form; if another admin changed the question since,
  * nothing is written and the answer is 409 with the question as it is now and the attempted text,
- * for the admin to review (never retried). Staff who only read get 405 for a POST. Writing evaluations, the department reports and the PDF are later slices.
+ * for the admin to review (never retried). Staff who only read get 405 for a POST.
+ *
+ * Staff also write evaluations: GET /candidate-evaluations/people/<person> lists a person's
+ * evaluations with a department picker, and with `?department=N` the form for that department's
+ * questions; POST there (same origin) saves it. GET /candidate-evaluations/evaluations/<id> shows
+ * one. The department reports list and the PDF are later slices.
  */
 export interface CandidateEvaluationsHttpService {
   bank(viewer: string): Promise<EvaluationBankPage | undefined>;
@@ -17,9 +23,14 @@ export interface CandidateEvaluationsHttpService {
   create(viewer: string, input: EvaluationQuestionInput): Promise<{ id: string } | { refused: EvaluationQuestionRefusal } | undefined>;
   update(viewer: string, id: string, version: string, input: EvaluationQuestionInput): Promise<EvaluationQuestionWriteResult | undefined>;
   retire(viewer: string, id: string, version: string): Promise<EvaluationQuestionWriteResult | undefined>;
+  forPerson(viewer: string, personId: string): Promise<PersonEvaluationsPage | undefined>;
+  form(viewer: string, personId: string, department: string): Promise<EvaluationFormPage | undefined>;
+  evaluation(viewer: string, id: string): Promise<EvaluationDetail | undefined>;
+  createEvaluation(viewer: string, personId: string, input: EvaluationInput): Promise<{ id: string } | { refused: EvaluationRefusal } | undefined>;
 }
 
 export const CANDIDATE_EVALUATIONS_PATH = "/candidate-evaluations";
+const PEOPLE = `${CANDIDATE_EVALUATIONS_PATH}/people/`, EVALUATIONS = `${CANDIDATE_EVALUATIONS_PATH}/evaluations/`;
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 const REFUSAL: { readonly [K in EvaluationQuestionRefusal]: string } = {
@@ -32,6 +43,10 @@ const REFUSAL: { readonly [K in EvaluationQuestionRefusal]: string } = {
 function notFound(req: IncomingMessage, res: ServerResponse): true {
   if (wantsHtml(req.headers.accept)) { writeHtml(res, 404, pageDocument("Not found", `<main><h1>Not found</h1><p>The page could not be found.</p></main>`), { "cache-control": "no-store" }); return true; }
   return json(res, 404, { status: "not_found" });
+}
+/** A write must come from this gateway's own pages: an Origin header that matches, and not marked cross-site. */
+function crossSite(req: IncomingMessage, origin: string | undefined): boolean {
+  return !req.headers.origin || !origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site";
 }
 function json(res: ServerResponse, status: number, body: unknown): true {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept", "x-content-type-options": "nosniff" });
@@ -101,7 +116,10 @@ async function body(req: IncomingMessage): Promise<Body | null> {
 /** Handles the candidate evaluations path; false for any other path. `viewer` is the signed-in person, `origin` this gateway's for the POST same-origin check. */
 export async function handleCandidateEvaluations(req: IncomingMessage, res: ServerResponse, service: CandidateEvaluationsHttpService | undefined, path: string,
   viewer: () => Promise<string | undefined>, isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<boolean> {
-  if (path !== CANDIDATE_EVALUATIONS_PATH) return false;
+  if (path !== CANDIDATE_EVALUATIONS_PATH) {
+    if (!path.startsWith(PEOPLE) && !path.startsWith(EVALUATIONS)) return false;
+    return handleRecords(req, res, service, path, viewer, isStaff, origin);
+  }
   const posting = req.method === "POST";
   if (!posting) req.resume();
   const person = service ? await viewer() : undefined;
@@ -111,7 +129,7 @@ export async function handleCandidateEvaluations(req: IncomingMessage, res: Serv
   if (posting) {
     let manager = false; try { manager = await service.mayManage(person); } catch { /* treated as read-only */ }
     if (!manager) { req.resume(); res.writeHead(405, { allow: "GET" }); res.end(); return true; }
-    if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") { req.resume(); return json(res, 403, { status: "forbidden" }); }
+    if (crossSite(req, origin)) { req.resume(); return json(res, 403, { status: "forbidden" }); }
     const form = await body(req);
     if (!form) return json(res, 400, { status: "invalid", field: "form" });
     const result = form.action === "create" ? await service.create(person, form.input)
@@ -139,5 +157,122 @@ export async function handleCandidateEvaluations(req: IncomingMessage, res: Serv
   if (!page) return notFound(req, res);
   if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", ...page });
   writeHtml(res, 200, pageDocument("Candidate evaluations", bankHtml(page)), { "cache-control": "no-store" });
+  return true;
+}
+
+// ---- Evaluations (slice 3) ----
+
+const EVALUATION_REFUSAL: { readonly [K in EvaluationRefusal]: string } = {
+  invalid_department: "Choose a department from the list.",
+  invalid_dates: "Enter a start and end date; the period cannot end before it starts.",
+  invalid_rating: "Rate every question from 1 to 10.",
+  invalid_answer: "Answer every question, in at most 10,000 characters.",
+  duplicate_question: "Each question can be answered once.",
+  unknown_person: "That person no longer exists.",
+  questions_changed: "The department's questions changed while the form was open. Start the evaluation again.",
+};
+const departmentName = (code: number) => EVALUATION_DEPARTMENTS.find(d => d.code === code)?.name ?? "Unknown department";
+const personPath = (personId: string) => `${PEOPLE}${encodeURIComponent(personId)}`;
+const nameOf = (name: string | null) => esc(name ?? "Unnamed person");
+
+function personHtml(page: PersonEvaluationsPage, form?: EvaluationFormPage, alert?: string): string {
+  const rows = page.evaluations.map(e => `<tr><th scope="row"><a href="${EVALUATIONS}${esc(e.id)}">${esc(departmentName(e.department))}</a></th>`
+    + `<td>${esc(e.startDate)} to ${esc(e.endDate)}</td><td>${esc(e.averageRating)}</td><td>${e.staffName === null ? "<small>Unknown</small>" : esc(e.staffName)}</td><td>${esc(e.createdAt)}</td></tr>`).join("");
+  const list = rows ? `<table><thead><tr><th scope="col">Department</th><th scope="col">Period</th><th scope="col">Average rating</th><th scope="col">Written by</th><th scope="col">Written (Kuwait time)</th></tr></thead><tbody>${rows}</tbody></table>`
+    : `<p>No evaluations yet.</p>`;
+  const picker = `<form method="get" action="${personPath(page.personId)}"><label>Department <select name="department">`
+    + EVALUATION_DEPARTMENTS.map(d => `<option value="${d.code}"${form?.department === d.code ? " selected" : ""}>${esc(d.name)}</option>`).join("")
+    + `</select></label> <button type="submit">Start an evaluation</button></form>`;
+  return `<main><h1>Evaluations of ${nameOf(page.personName)}</h1>` + (alert ? `<p role="alert">${esc(alert)}</p>` : "") + list
+    + `<h2>New evaluation</h2>` + picker + (form ? formHtml(form) : "") + `<p><a href="${CANDIDATE_EVALUATIONS_PATH}">Question bank</a></p></main>`;
+}
+
+function formHtml(form: EvaluationFormPage): string {
+  if (!form.questions.length) return `<p>${esc(departmentName(form.department))} has no questions yet, so it cannot be evaluated.</p>`;
+  const questions = form.questions.map((q, i) => `<fieldset><legend>${i + 1}. ${esc(q.question)}</legend>`
+    + `<label>Rating (1 to 10) <input type="number" name="rating:${esc(q.id)}" min="1" max="10" required></label> `
+    + `<label>Answer <textarea name="answer:${esc(q.id)}" maxlength="10000" required></textarea></label></fieldset>`).join("");
+  return `<form method="post" action="${personPath(form.personId)}"><h3>${esc(departmentName(form.department))}</h3>`
+    + `<input type="hidden" name="department" value="${form.department}">`
+    + `<label>From <input type="date" name="startDate" required></label> <label>To <input type="date" name="endDate" required></label>`
+    + questions + `<button type="submit">Save evaluation</button></form>`;
+}
+
+function evaluationHtml(e: EvaluationDetail): string {
+  const answers = e.answers.map(a => `<tr><th scope="row">${esc(a.question)}</th><td>${a.rating}</td><td>${esc(a.answer).replace(/\n/g, "<br>")}</td></tr>`).join("");
+  return `<main><h1>Evaluation of ${nameOf(e.personName)}</h1><dl><dt>Department</dt><dd>${esc(departmentName(e.department))}</dd>`
+    + `<dt>Period</dt><dd>${esc(e.startDate)} to ${esc(e.endDate)}</dd><dt>Average rating</dt><dd>${esc(e.averageRating)}</dd>`
+    + `<dt>Written by</dt><dd>${e.staffName === null ? "Unknown" : esc(e.staffName)}</dd><dt>Written (Kuwait time)</dt><dd>${esc(e.createdAt)}</dd></dl>`
+    + `<table><thead><tr><th scope="col">Question</th><th scope="col">Rating</th><th scope="col">Answer</th></tr></thead><tbody>${answers}</tbody></table>`
+    + `<p><a href="${personPath(e.personId)}">All evaluations of this person</a></p></main>`;
+}
+
+// Up to 100 answers of 10,000 3-byte characters, percent-encoded, would be far larger; 2 MiB covers a full department form with room.
+const EVALUATION_LIMIT = 2 * 1024 * 1024;
+const ANSWER_KEY = /^(rating|answer):([0-9a-f-]{36})$/i;
+/** The POST body as an evaluation, or null when it is not a single well-formed urlencoded form of the known keys, each once. */
+async function evaluationBody(req: IncomingMessage): Promise<EvaluationInput | null> {
+  if (!/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "") || Number(req.headers["content-length"]) > EVALUATION_LIMIT) { req.resume(); return null; }
+  req.setEncoding("utf8"); let raw = "";
+  for await (const chunk of req) { raw += chunk; if (Buffer.byteLength(raw) > EVALUATION_LIMIT) return null; }
+  const params = new URLSearchParams(raw), keys = [...params.keys()];
+  if (new Set(keys).size !== keys.length) return null;
+  const answers = new Map<string, { rating: string; answer: string }>();
+  for (const key of keys) {
+    if (key === "department" || key === "startDate" || key === "endDate") continue;
+    const m = ANSWER_KEY.exec(key);
+    if (!m) return null;
+    const entry = answers.get(m[2]!.toLowerCase()) ?? { rating: "", answer: "" };
+    entry[m[1]!.toLowerCase() as "rating" | "answer"] = params.get(key)!;
+    answers.set(m[2]!.toLowerCase(), entry);
+  }
+  return { department: params.get("department") ?? "", startDate: params.get("startDate") ?? "", endDate: params.get("endDate") ?? "",
+    answers: [...answers].map(([questionId, a]) => ({ questionId, ...a })) };
+}
+
+async function handleRecords(req: IncomingMessage, res: ServerResponse, service: CandidateEvaluationsHttpService | undefined, path: string,
+  viewer: () => Promise<string | undefined>, isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<true> {
+  const posting = req.method === "POST";
+  if (!posting) req.resume();
+  const person = service ? await viewer() : undefined;
+  // Authorization first: everyone who is not staff gets the same not found, whatever the method or path.
+  let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
+  const rest = path.startsWith(PEOPLE) ? path.slice(PEOPLE.length) : path.slice(EVALUATIONS.length);
+  let id: string | null = null; try { id = decodeURIComponent(rest); } catch { /* malformed: not found */ }
+  if (!service || !person || !allowed || !id || id.includes("/") || id.length > 200 || /[\u0000-\u001f\u007f]/.test(id)) { if (posting) req.resume(); return notFound(req, res); }
+  if (path.startsWith(EVALUATIONS)) {
+    if (posting) req.resume();
+    if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
+    const e = await service.evaluation(person, id);
+    if (!e) return notFound(req, res);
+    if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", evaluation: e });
+    writeHtml(res, 200, pageDocument("Candidate evaluation", evaluationHtml(e)), { "cache-control": "no-store" });
+    return true;
+  }
+  if (posting) {
+    if (crossSite(req, origin)) { req.resume(); return json(res, 403, { status: "forbidden" }); }
+    const form = await evaluationBody(req);
+    if (!form) return json(res, 400, { status: "invalid", field: "form" });
+    const result = await service.createEvaluation(person, id, form);
+    if (result === undefined) return notFound(req, res);
+    if ("refused" in result) {
+      if (result.refused === "unknown_person") return notFound(req, res);
+      if (!wantsHtml(req.headers.accept)) return json(res, 400, { status: "invalid", field: result.refused });
+      const page = await service.forPerson(person, id);
+      if (!page) return notFound(req, res);
+      const again = await service.form(person, id, form.department);
+      writeHtml(res, 400, pageDocument("Candidate evaluations", personHtml(page, again, EVALUATION_REFUSAL[result.refused])), { "cache-control": "no-store" });
+      return true;
+    }
+    if (wantsHtml(req.headers.accept)) { res.writeHead(303, { location: `${EVALUATIONS}${result.id}`, "cache-control": "no-store" }); res.end(); return true; }
+    return json(res, 201, { status: "ok", id: result.id });
+  }
+  if (req.method !== "GET") { res.writeHead(405, { allow: "GET, POST" }); res.end(); return true; }
+  const page = await service.forPerson(person, id);
+  if (!page) return notFound(req, res);
+  const department = new URL(req.url ?? "/", "http://gateway.invalid").searchParams.get("department");
+  const form = department === null ? undefined : await service.form(person, id, department);
+  if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", ...page, ...(form ? { form } : {}) });
+  writeHtml(res, 200, pageDocument("Candidate evaluations", personHtml(page, form)), { "cache-control": "no-store" });
   return true;
 }
