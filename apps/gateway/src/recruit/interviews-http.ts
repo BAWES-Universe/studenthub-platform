@@ -171,6 +171,12 @@ ${b.seesInternal ? `<p><label for="i-${html(v.interviewId)}">Internal note (staf
   return `<main id="main" class="profile-main"><h1>Interviews<span class="accent">.</span></h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(b.store)}</p>${b.interviews.length ? `<ol class="plain">${b.interviews.map(item).join("")}</ol>` : "<p>No interviews yet.</p>"}${schedule}<p><a class="text-link" href="/recruit/requests/${html(b.requestId)}">Back to the request</a></p></main>`;
 }
 
+function renderRequestInterviewDetail(b: RequestInterviewsBody, v: InterviewView): string {
+  const facts = [`${v.kuwaitTime} (Kuwait)`, `${v.durationMinutes} min`, MODE[v.mode], v.location].filter((x): x is string => Boolean(x)).map(html).join(" · ");
+  const evaluation = v.outcome ? `<p>${OUTCOME[v.outcome]}${v.rating ? ` · ${v.rating}/5` : ""}${v.evaluationVersion && v.evaluationVersion > 1 ? ` · corrected (version ${v.evaluationVersion})` : ""}</p>${v.sharedNote ? `<p style="white-space:pre-wrap">${html(v.sharedNote)}</p>` : ""}${b.seesInternal && v.internalNote ? `<p class="muted" style="white-space:pre-wrap">Internal: ${html(v.internalNote)}</p>` : ""}` : "";
+  return `<main id="main" class="profile-main"><h1>${html(v.personName ?? "Unnamed person")}</h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(b.store)} · <span class="badge">${STATUS[v.status]}</span></p><p>${facts}</p>${v.scheduledBy ? `<p class="muted">Scheduled by ${html(v.scheduledBy)}</p>` : ""}${evaluation}<p><a class="text-link" href="/recruit/requests/${html(encodeURIComponent(b.requestId))}/interviews">Back to the request's interviews</a></p></main>`;
+}
+
 /** The table body of a company's interviews page (O-10). */
 export function renderOrganizationInterviews(list: readonly OrganizationInterviewView[]): string {
   if (!list.length) return "";
@@ -200,19 +206,32 @@ function renderInterviewDetail(v: PersonInterviewView): string {
   return `<main id="main" class="profile-main"><h1>${html(v.positionTitle)}</h1><p>${html(v.company)} · ${html(v.store)} · <span class="badge">${STATUS[v.status]}</span></p><p>${facts}</p>${v.outcome ? `<p>${OUTCOME[v.outcome]}</p>` : ""}<p><a class="text-link" href="/recruit/my-interviews">Back to my interviews</a></p></main>`;
 }
 
-const REQUEST = /^\/recruit\/requests\/([^/]+)\/interviews$/, ACTION = /^\/recruit\/interviews\/([^/]+)\/(cancel|evaluate)$/, DETAIL = /^\/recruit\/interviews\/([^/]+)$/, MINE = "/recruit/my-interviews", STAFF = "/recruit/staff/interviews";
+const REQUEST = /^\/recruit\/requests\/([^/]+)\/interviews$/, REQUEST_DETAIL = /^\/recruit\/requests\/([^/]+)\/interviews\/([^/]+)$/, ACTION = /^\/recruit\/interviews\/([^/]+)\/(cancel|evaluate)$/, DETAIL = /^\/recruit\/interviews\/([^/]+)$/, MINE = "/recruit/my-interviews", STAFF = "/recruit/staff/interviews";
 const PAGE_NUMBER = /^[1-9][0-9]{0,5}$/;
 
 export async function handleRecruitInterviews(req: IncomingMessage, res: ServerResponse, s: RecruitInterviews | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://x"), path = url.pathname;
   if (path === STAFF) return handleStaffInterviews(req, res, s, write, wantsHtml, url.searchParams);
-  const request = REQUEST.exec(path), action = ACTION.exec(path), detail = DETAIL.exec(path);
+  const request = REQUEST.exec(path), requestDetail = REQUEST_DETAIL.exec(path), action = ACTION.exec(path), detail = DETAIL.exec(path);
+  if (requestDetail && req.method !== "GET" && req.method !== "HEAD") return false;
   if (detail && req.method !== "GET" && req.method !== "HEAD") return false;
-  if (path !== MINE && !request && !action && !detail) return false;
-  const back = detail ? { href: MINE, label: "Back to my interviews" } : request ? { href: `/recruit/requests/${encodeURIComponent(decodeSegment(request))}`, label: "Back to the request" } : path === MINE ? { href: "/", label: "Back home" } : { href: "/recruit/requests", label: "Back to requests" };
+  if (path !== MINE && !request && !requestDetail && !action && !detail) return false;
+  const back = requestDetail ? { href: `/recruit/requests/${encodeURIComponent(decodeSegment(requestDetail))}`, label: "Back to the request" } : detail ? { href: MINE, label: "Back to my interviews" } : request ? { href: `/recruit/requests/${encodeURIComponent(decodeSegment(request))}`, label: "Back to the request" } : path === MINE ? { href: "/", label: "Back home" } : { href: "/recruit/requests", label: "Back to requests" };
   try {
     if (!s || !origin) { wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } }); return true; }
     const session = sessionCookie(req.headers.cookie);
+    if ((req.method === "GET" || req.method === "HEAD") && requestDetail) {
+      let interviewId = "";
+      try { interviewId = decodeURIComponent(requestDetail[2]!); } catch { /* malformed segments are unavailable */ }
+      if (!isRecruitId(interviewId)) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+      const r = await s.forRequest(session, decodeSegment(requestDetail));
+      if (r.status !== 200) { wantsHtml ? errorPage(write, r.status, back) : sendJson(res, r); return true; }
+      const interview = r.body.interviews.find((candidate) => candidate.interviewId === interviewId.toLowerCase());
+      if (!interview) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+      if (!wantsHtml) sendJson(res, { status: 200, body: { request: { requestId: r.body.requestId, positionTitle: r.body.positionTitle, company: r.body.company, store: r.body.store }, interview } });
+      else write(200, "Interview", renderRequestInterviewDetail(r.body, interview));
+      return true;
+    }
     if ((req.method === "GET" || req.method === "HEAD") && detail) {
       const r = await s.one(session, decodeSegment(detail));
       if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Interview", renderInterviewDetail(r.body.interview)); else errorPage(write, r.status, back);
