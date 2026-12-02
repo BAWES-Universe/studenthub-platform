@@ -151,7 +151,7 @@ ${select("status", "Status", JOB_STATUSES, STATUS, v?.status ?? "draft")}<button
 
 export function renderStaffJobs(jobs: readonly StaffJobView[], requestId: string | null): string {
   const rows = jobs.map((v) => `<li><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">${html(v.position)}</a> · ${html(v.company)} · ${html(v.store)} · ${STATUS[v.status]} · ${v.applications} applied</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>Jobs<span class="accent">.</span></h1><p>${JOB_STATUSES.map((s) => `<a class="text-link" href="/recruit/staff/jobs?status=${s}">${STATUS[s]}</a>`).join(" · ")} · <a class="text-link" href="/recruit/staff/jobs">All</a></p>${rows ? `<ol>${rows}</ol>` : "<p>No jobs yet.</p>"}<h2>New job</h2>${jobForm("/recruit/staff/jobs", null, requestId)}</main>`;
+  return `<main id="main" class="profile-main"><h1>Jobs<span class="accent">.</span></h1><p>${JOB_STATUSES.map((s) => `<a class="text-link" href="/recruit/staff/jobs?status=${s}">${STATUS[s]}</a>`).join(" · ")} · <a class="text-link" href="/recruit/staff/jobs">All</a> · <a class="text-link" href="/recruit/staff/matches">Matches</a></p>${rows ? `<ol>${rows}</ol>` : "<p>No jobs yet.</p>"}<h2>New job</h2>${jobForm("/recruit/staff/jobs", null, requestId)}</main>`;
 }
 
 export function renderStaffJob(v: StaffJobView, applications: readonly ApplicationView[]): string {

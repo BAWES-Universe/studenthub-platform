@@ -54,8 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-796",
-      "SHU-797"
+      "SHU-802",
+      "SHU-803",
+      "SHU-804"
     ]
   },
   "adapter_pause_map": {},
@@ -10491,6 +10492,57 @@
         "apps/gateway/src/access/company-contacts.ts",
         "apps/gateway/test/company-contact-detail.test.ts",
         "apps/gateway/test/company-contact-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-802",
+      "authorization_ref": "SHU-802",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "pay lane, release matrix O-12 detail half: the read-only company contract page at /organization/:orgId/contracts/:contractId over the existing pay contracts listCompany(), inheriting the contracts page authorization, company terms only; legacy company GET v1/contract/<id>; no form; edits only pay-contracts-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-803 or SHU-804.",
+      "initial_build_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contract-detail.test.ts",
+        "apps/gateway/test/organization-contract-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contract-detail.test.ts",
+        "apps/gateway/test/organization-contract-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-803",
+      "authorization_ref": "SHU-803",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), interviews R5 detail half: the read-only request interview page at /recruit/requests/:requestId/interviews/:interviewId over the existing interviews forRequest(), inheriting the request interviews page authorization and its internal-note rule; legacy staff GET v1/interview-evaluation/<id>; no form; edits only interviews-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-802 or SHU-804.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-request-interview-detail.test.ts",
+        "apps/gateway/test/recruit-request-interview-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-request-interview-detail.test.ts",
+        "apps/gateway/test/recruit-request-interview-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-804",
+      "authorization_ref": "SHU-804",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), background records detail half: the read-only record page at /profile/background/:kind/:id over the existing profile records background(), the owner always the session's person; legacy candidate GET v1/candidate-education|experience|link/<id>; no form; edits only profile-records-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-802 or SHU-803.",
+      "initial_build_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
       ]
     }
   ],
