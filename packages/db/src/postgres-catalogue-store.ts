@@ -62,21 +62,24 @@ export class PostgresCatalogueStore implements CatalogueStore {
     return itemFromRow(rows[0]!);
   }
 
-  async updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string }): Promise<CatalogueItem | undefined> {
+  async updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string; readonly expectedUpdatedAt?: string }): Promise<CatalogueItem | undefined> {
+    // The expected version is compared in the UPDATE itself, at the millisecond the item's updatedAt reports.
     const { rows } = await this.#pool.query<ItemRow>(
       `UPDATE catalogue_items SET name=$3, normalized_name=$4, code=$5, updated_by_ref=$6, updated_at=$7
        WHERE catalogue_type=$1 AND id=$2 AND status='active'
+         AND ($8::timestamptz IS NULL OR date_trunc('milliseconds', updated_at) = $8::timestamptz)
        RETURNING id, catalogue_type, name, code, status, created_at, updated_at, deleted_at`,
-      [type, id, input.name, catalogueSortKey(input.name), input.code ?? null, input.actorRef, input.now]);
+      [type, id, input.name, catalogueSortKey(input.name), input.code ?? null, input.actorRef, input.now, input.expectedUpdatedAt ?? null]);
     return rows[0] && itemFromRow(rows[0]);
   }
 
-  async softDeleteItem(type: CatalogueType, id: string, actorRef: string, now: string): Promise<CatalogueItem | undefined> {
+  async softDeleteItem(type: CatalogueType, id: string, actorRef: string, now: string, expectedUpdatedAt?: string): Promise<CatalogueItem | undefined> {
     const { rows } = await this.#pool.query<ItemRow>(
       `UPDATE catalogue_items SET status='deleted', deleted_at=$4, updated_at=$4, updated_by_ref=$3
        WHERE catalogue_type=$1 AND id=$2 AND status='active'
+         AND ($5::timestamptz IS NULL OR date_trunc('milliseconds', updated_at) = $5::timestamptz)
        RETURNING id, catalogue_type, name, code, status, created_at, updated_at, deleted_at`,
-      [type, id, actorRef, now]);
+      [type, id, actorRef, now, expectedUpdatedAt ?? null]);
     return rows[0] && itemFromRow(rows[0]);
   }
 

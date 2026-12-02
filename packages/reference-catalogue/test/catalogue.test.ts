@@ -105,3 +105,33 @@ test("submission cursors must carry a real timestamp, so a forged one is a 400 a
       error instanceof CatalogueError && error.code === "invalid_cursor" && error.status === 400);
   }
 });
+
+test("CATALOGUE_EXPECTED_VERSION an update or removal with an expected version writes only at that version", async () => {
+  let clock = Date.parse("2026-12-02T09:00:00.000Z");
+  const catalogue = new ReferenceCatalogue(new InMemoryCatalogueStore(), () => new Date(clock += 1000));
+  const item = await catalogue.create(staff, "bank", { name: "Alpha" });
+  const moved = await catalogue.update(admin, "bank", item.id, { name: "Moved" });
+  const code = (error: unknown) => error instanceof CatalogueError ? [error.code, error.status] : error;
+  await assert.rejects(() => catalogue.update(staff, "bank", item.id, { name: "Stale" }, { expectedUpdatedAt: item.updatedAt }),
+    (error) => { assert.deepEqual(code(error), ["catalogue_item_changed", 409], "CATALOGUE_EXPECTED_VERSION a stale update is a 409"); return true; });
+  await assert.rejects(() => catalogue.remove(staff, "bank", item.id, { expectedUpdatedAt: item.updatedAt }),
+    (error) => { assert.deepEqual(code(error), ["catalogue_item_changed", 409], "CATALOGUE_EXPECTED_VERSION a stale removal is a 409"); return true; });
+  assert.equal((await catalogue.resolveHistorical("bank", item.id))?.name, "Moved", "CATALOGUE_EXPECTED_VERSION a stale write changes nothing");
+  assert.equal((await catalogue.resolveHistorical("bank", item.id))?.status, "active", "CATALOGUE_EXPECTED_VERSION a stale removal removes nothing");
+  const current = await catalogue.update(staff, "bank", item.id, { name: "Current" }, { expectedUpdatedAt: moved.updatedAt });
+  assert.equal(current.name, "Current", "CATALOGUE_EXPECTED_VERSION the current version is written");
+  await catalogue.remove(staff, "bank", item.id, { expectedUpdatedAt: current.updatedAt });
+  await assert.rejects(() => catalogue.remove(staff, "bank", item.id, { expectedUpdatedAt: current.updatedAt }),
+    (error) => { assert.deepEqual(code(error), ["catalogue_item_not_found", 404], "CATALOGUE_EXPECTED_VERSION a removed entry stays not found"); return true; });
+});
+
+test("CATALOGUE_ONCE_ID a create under a caller's id happens once; the second is the conflict", async () => {
+  const catalogue = service();
+  const id = randomUUID();
+  const first = await catalogue.create(staff, "bank", { name: "Once" }, { id });
+  assert.equal(first.id, id, "CATALOGUE_ONCE_ID the entry takes the caller's id");
+  await assert.rejects(() => catalogue.create(staff, "bank", { name: "Other name" }, { id }),
+    (error) => { assert.ok(error instanceof CatalogueError && error.status === 409, "CATALOGUE_ONCE_ID the same id again is a 409"); return true; });
+  assert.equal((await catalogue.resolveHistorical("bank", id))?.name, "Once", "CATALOGUE_ONCE_ID the first entry is kept");
+  await assert.rejects(() => catalogue.create(staff, "bank", { name: "Bad" }, { id: "not-a-uuid" }), CatalogueError);
+});

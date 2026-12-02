@@ -25,7 +25,7 @@ import type { Wired, WiringSettings } from "./context.js";
  * sign out everywhere (a same-origin form post, no token, like A2).
  *
  * The signing key gates only the writes that use a signed review token (A1
- * grant changes and A6 pauses). A2, A3, A7, A8 and A9 writes have no token: each
+ * grant changes, A6 pauses and the release matrix A-07 reference data changes). A2, A3, A7, A8 and A9 writes have no token: each
  * is a same-origin form post whose caller's right is read again inside the
  * write's transaction, so they run with or without the key.
  */
@@ -60,8 +60,9 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
       registrations: { sessions: access.loginStore.sessions, reads: store, registrations, service: createCompanyRegistrationService({ store: registrations }) },
       // M-05: the audit of store document links issued and documents delivered.
       storeDocumentViews,
-      // A-07: who writes reference data from the browser pages; the catalogue decides what may be written.
-      referenceData: { sessions: access.loginStore.sessions },
+      // A-07: who writes reference data from the browser pages, and the key that signs each reviewed change
+      // (writes only with SAFE_WRITE_SIGNING_KEY); the catalogue decides what may be written.
+      referenceData: { sessions: access.loginStore.sessions, ...(settings.safeWriteKey ? { secret: settings.safeWriteKey } : {}) },
     }, pauses },
     async close() { await Promise.all([store.close(), invitations.close(), contactStore.close(), storeManagers.close(), pauses.close(), abuse.close(), views.close(), registrations.close(), accountSessions.close(), storeDocumentViews.close()]); },
   };

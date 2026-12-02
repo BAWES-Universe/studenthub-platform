@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { SessionStore } from "@studenthub/login-contract";
 import { CatalogueError, CATALOGUE_TYPES, normalizeCatalogueInput, type CatalogueActor, type CatalogueItem, type CatalogueItemInput, type CatalogueType } from "@studenthub/reference-catalogue";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
@@ -35,16 +35,50 @@ function unavailable(ctx: GatewayRouteContext): boolean {
   return true;
 }
 
-/** A-07 writes: who is writing. Absent, the pages stay read-only. */
-export interface ReferenceDataWrites { readonly sessions: Pick<SessionStore, "get"> }
+/**
+ * A-07 writes: who is writing, and the key that signs each reviewed change. Without the key
+ * (SAFE_WRITE_SIGNING_KEY, as for the other reviewed writes) the pages stay read-only.
+ */
+export interface ReferenceDataWrites { readonly sessions: Pick<SessionStore, "get">; readonly secret?: Buffer; readonly now?: () => Date }
+type Signing = ReferenceDataWrites & { readonly secret: Buffer };
 
 type Operator = { readonly role: "staff" | "admin"; readonly orgId: string };
 type Action = "add" | "change" | "remove";
-type Change = { readonly action: Action; readonly id?: string; readonly input?: CatalogueItemInput; readonly seen?: string };
+type Change = { readonly action: Action; readonly id?: string; readonly input?: CatalogueItemInput };
+/**
+ * What the review showed, signed by the server: confirm writes only this, only for the same person,
+ * role, organization, session and catalogue, before it expires. seen is the version the write requires;
+ * addId makes an add once-only.
+ */
+type Intent = {
+  readonly v: 1; readonly actor: string; readonly role: Operator["role"]; readonly orgId: string; readonly session: string; readonly type: CatalogueType;
+  readonly action: Action; readonly id?: string; readonly name?: string; readonly code?: string; readonly seen?: string; readonly addId?: string; readonly exp: number;
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const FORM_LIMIT = 8 * 1024;
-const FIELDS: Readonly<Record<Action, readonly string[]>> = { add: ["action", "name", "code"], change: ["action", "id", "name", "code", "seen"], remove: ["action", "id", "seen"] };
+const INTENT_TTL_MS = 15 * 60 * 1000;
+const FIELDS: Readonly<Record<Action, readonly string[]>> = { add: ["action", "name", "code"], change: ["action", "id", "name", "code"], remove: ["action", "id"] };
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+const mac = (secret: Buffer, payload: string) => createHmac("sha256", secret).update(`reference-data-confirm-v1\0${payload}`).digest("base64url");
+
+function sign(secret: Buffer, intent: Intent): string {
+  const payload = Buffer.from(JSON.stringify(intent)).toString("base64url");
+  return `${payload}.${mac(secret, payload)}`;
+}
+
+/** The signed intent, only when the signature holds and it was issued to this caller for this catalogue and has not expired. */
+function verify(writes: Signing, token: string, who: CatalogueActor, session: string, type: CatalogueType): Intent | undefined {
+  const [payload, signature, ...rest] = token.split(".");
+  if (!payload || !signature || rest.length) return undefined;
+  const expected = Buffer.from(mac(writes.secret, payload)), given = Buffer.from(signature);
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return undefined;
+  let intent: Intent;
+  try { intent = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Intent; } catch { return undefined; }
+  const now = (writes.now?.() ?? new Date()).getTime();
+  return intent.v === 1 && intent.actor === who.principalRef && intent.role === who.role && intent.orgId === who.orgId
+    && intent.session === sha256(session) && intent.type === type && typeof intent.exp === "number" && intent.exp > now ? intent : undefined;
+}
 
 function page(ctx: GatewayRouteContext, status: number, title: string, main: string): boolean {
   ctx.writeHtml(ctx.response, status, ctx.pageDocument(title, `<main id="main" class="profile-main">${main}</main>`));
@@ -57,7 +91,7 @@ const hidden = (name: string, value: string) => `<input type="hidden" name="${na
 /** The catalogue's own actor: the person's id is hashed, as the catalogue stores only an opaque reference. */
 async function actor(writes: ReferenceDataWrites, session: string, operator: Operator): Promise<CatalogueActor | undefined> {
   const record = await writes.sessions.get(session);
-  return record ? { principalRef: createHash("sha256").update(record.personId).digest("hex"), orgId: operator.orgId, role: operator.role } : undefined;
+  return record ? { principalRef: sha256(record.personId), orgId: operator.orgId, role: operator.role } : undefined;
 }
 
 async function form(ctx: GatewayRouteContext): Promise<URLSearchParams | undefined> {
@@ -71,18 +105,15 @@ async function form(ctx: GatewayRouteContext): Promise<URLSearchParams | undefin
   return new URLSearchParams(raw);
 }
 
-/** Exact keys for the action, each once; the name and code are normalized by the catalogue's own rule. */
-function parseChange(params: URLSearchParams, confirming: boolean): Change | "invalid" | { error: string } {
+/** A preview's form: exact keys for the action, each once; the name and code are normalized by the catalogue's own rule. */
+function parseChange(params: URLSearchParams): Change | "invalid" | { error: string } {
   const action = params.get("action");
   if (action !== "add" && action !== "change" && action !== "remove") return "invalid";
-  const allowed = FIELDS[action].filter((key) => confirming || key !== "seen" || action === "add");
   const keys = [...params.keys()];
-  if (keys.length !== new Set(keys).size || keys.some((key) => !allowed.includes(key))) return "invalid";
+  if (keys.length !== new Set(keys).size || keys.some((key) => !FIELDS[action].includes(key))) return "invalid";
   if (action !== "add" && !UUID.test(params.get("id") ?? "")) return "invalid";
-  if (confirming && action !== "add" && !params.get("seen")) return "invalid";
   const id = action === "add" ? undefined : params.get("id")!;
-  const seen = confirming && action !== "add" ? params.get("seen")! : undefined;
-  if (action === "remove") return { action, id, ...(seen ? { seen } : {}) };
+  if (action === "remove") return { action, id };
   const code = params.get("code")?.trim() ?? "";
   let input: CatalogueItemInput;
   try { input = normalizeCatalogueInput({ name: params.get("name") ?? "", ...(code ? { code } : {}) }); }
@@ -90,7 +121,13 @@ function parseChange(params: URLSearchParams, confirming: boolean): Change | "in
     if (error instanceof CatalogueError && error.code === "invalid_catalogue_code") return { error: "A code is 1 to 32 letters, digits, dots, dashes or underscores, starting with a letter or digit." };
     return { error: "A name is 1 to 160 characters, without control characters." };
   }
-  return { action, ...(id ? { id } : {}), input, ...(seen ? { seen } : {}) };
+  return { action, ...(id ? { id } : {}), input };
+}
+
+/** A confirm's form is the signed intent alone. */
+function confirmToken(params: URLSearchParams): string | undefined {
+  const keys = [...params.keys()];
+  return keys.length === 1 && keys[0] === "intent" && params.get("intent") ? params.get("intent")! : undefined;
 }
 
 async function activeItem(ctx: GatewayRouteContext, type: CatalogueType, id: string): Promise<CatalogueItem | undefined> {
@@ -98,12 +135,7 @@ async function activeItem(ctx: GatewayRouteContext, type: CatalogueType, id: str
   return found && found.status === "active" && found.type === type ? found : undefined;
 }
 
-function confirmFields(change: Change, seen: string | undefined): string {
-  return hidden("action", change.action) + (change.id ? hidden("id", change.id) : "")
-    + (change.input ? hidden("name", change.input.name) + hidden("code", change.input.code ?? "") : "") + (seen ? hidden("seen", seen) : "");
-}
-
-async function review(ctx: GatewayRouteContext, type: CatalogueType, change: Change): Promise<boolean> {
+async function review(ctx: GatewayRouteContext, type: CatalogueType, change: Change, writes: Signing, who: CatalogueActor, session: string): Promise<boolean> {
   const current = change.id ? await activeItem(ctx, type, change.id) : undefined;
   if (change.id && !current) return plain(ctx, 404);
   const row = (label: string, before: string | undefined, after: string) =>
@@ -113,24 +145,38 @@ async function review(ctx: GatewayRouteContext, type: CatalogueType, change: Cha
     : change.action === "change"
       ? `<p>Change this entry in ${LABELS[type]}.</p><table><thead><tr><th>Field</th><th>Now</th><th>After</th></tr></thead><tbody>${row("Name", escapeHtml(current!.name), escapeHtml(change.input!.name))}${row("Code", codeText(current!.code), codeText(change.input!.code))}</tbody></table>`
       : `<p>Remove <strong>${escapeHtml(current!.name)}</strong> (code ${codeText(current!.code)}) from ${LABELS[type]}. Records that already use it keep it; it is no longer offered.</p>`;
-  return page(ctx, 200, `Review: ${LABELS[type]}`, `${crumbs(type)}<h1>Review the change</h1>${summary}<form method="post" action="/reference-data/${type}/confirm">${confirmFields(change, current?.updatedAt)}<button class="button primary" type="submit">Confirm</button></form><a class="text-link" href="/reference-data/${type}${change.id ? `/${change.id}` : ""}">Cancel</a>`);
+  return page(ctx, 200, `Review: ${LABELS[type]}`, `${crumbs(type)}<h1>Review the change</h1>${summary}<form method="post" action="/reference-data/${type}/confirm">${hidden("intent", sign(writes.secret, intentFor(writes, type, change, who, session, current)))}<button class="button primary" type="submit">Confirm</button></form><a class="text-link" href="/reference-data/${type}${change.id ? `/${change.id}` : ""}">Cancel</a>`);
 }
 
-async function commit(ctx: GatewayRouteContext, type: CatalogueType, change: Change, who: CatalogueActor): Promise<boolean> {
+function intentFor(writes: Signing, type: CatalogueType, change: Change, who: CatalogueActor, session: string, current: CatalogueItem | undefined): Intent {
+  return {
+    v: 1, actor: who.principalRef, role: who.role as Operator["role"], orgId: who.orgId, session: sha256(session), type, action: change.action,
+    ...(change.id ? { id: change.id } : {}), ...(change.input ? { name: change.input.name, ...(change.input.code === undefined ? {} : { code: change.input.code }) } : {}),
+    ...(current ? { seen: current.updatedAt } : {}), ...(change.action === "add" ? { addId: randomUUID() } : {}),
+    exp: (writes.now?.() ?? new Date()).getTime() + INTENT_TTL_MS,
+  };
+}
+
+/** Writes exactly the signed intent; the version it was reviewed at is enforced inside the catalogue's write. */
+async function commit(ctx: GatewayRouteContext, type: CatalogueType, intent: Intent, who: CatalogueActor): Promise<boolean> {
   const changed = () => page(ctx, 409, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>The entry changed while you were reviewing. Look at it again before you change it.</p>`);
-  if (change.id) {
-    const current = await activeItem(ctx, type, change.id);
-    if (!current || current.updatedAt !== change.seen) return changed();
-  }
+  const input = { name: intent.name, ...(intent.code === undefined ? {} : { code: intent.code }) };
   try {
-    if (change.action === "add") await ctx.catalogue!.create(who, type, change.input);
-    else if (change.action === "change") await ctx.catalogue!.update(who, type, change.id!, change.input);
-    else await ctx.catalogue!.remove(who, type, change.id!);
+    if (intent.action === "add") await ctx.catalogue!.create(who, type, input, { id: intent.addId! });
+    else if (intent.action === "change") await ctx.catalogue!.update(who, type, intent.id!, input, { expectedUpdatedAt: intent.seen! });
+    else await ctx.catalogue!.remove(who, type, intent.id!, { expectedUpdatedAt: intent.seen! });
   } catch (error) {
-    if (error instanceof CatalogueError && error.status === 409) return page(ctx, 409, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>${LABELS[type]} already has an entry with that name.</p>`);
-    if (error instanceof CatalogueError && error.status === 404) return changed();
-    throw error;
+    if (!(error instanceof CatalogueError)) throw error;
+    if (error.code === "catalogue_item_changed" || error.status === 404) return changed();
+    if (error.status !== 409) throw error;
+    // The same reviewed add confirmed again: it was already written once, so nothing more is written.
+    if (intent.action === "add" && await ctx.catalogue!.resolveHistorical(type, intent.addId!)) return done(ctx, type, intent);
+    return page(ctx, 409, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>${LABELS[type]} already has an entry with that name.</p>`);
   }
+  return done(ctx, type, intent);
+}
+
+function done(ctx: GatewayRouteContext, type: CatalogueType, change: Intent): boolean {
   ctx.response.writeHead(303, { location: change.action === "change" ? `/reference-data/${type}/${change.id}` : `/reference-data/${type}`, "cache-control": "no-store" });
   ctx.response.end();
   return true;
@@ -143,7 +189,8 @@ export async function handleReferenceDataPage(ctx: GatewayRouteContext): Promise
   if (!match) return false;
   const method = ctx.request.method, step = match[1] !== undefined && (match[2] === "preview" || match[2] === "confirm") ? match[2] : undefined;
   if (step ? method !== "POST" : method !== "GET" && method !== "HEAD") return false;
-  const writes = ctx.login.referenceData;
+  const wired = ctx.login.referenceData;
+  const writes: Signing | undefined = wired?.secret ? { ...wired, secret: wired.secret } : undefined;
   // A refusal before the form is read still drains it, so the answer reaches the client.
   const refuse = (answer: () => boolean) => { ctx.request.resume(); return answer(); };
   if (step) {
@@ -183,13 +230,22 @@ export async function handleReferenceDataPage(ctx: GatewayRouteContext): Promise
     if (!ctx.catalogue || !writes) return refuse(() => unavailable(ctx));
     try {
       const params = await form(ctx);
-      const change = params ? parseChange(params, step === "confirm") : "invalid";
-      if (change === "invalid") return page(ctx, 400, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>The form was not as expected. Start again from the list.</p>`);
-      if ("error" in change) return page(ctx, 400, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>${escapeHtml(change.error)}</p>`);
-      if (step === "preview") return await review(ctx, type, change);
+      const invalid = () => page(ctx, 400, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>The form was not as expected. Start again from the list.</p>`);
+      if (step === "preview") {
+        const change = params ? parseChange(params) : "invalid";
+        if (change === "invalid") return invalid();
+        if ("error" in change) return page(ctx, 400, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>${escapeHtml(change.error)}</p>`);
+        const who = await actor(writes, session!, operator);
+        if (!who) return plain(ctx, 401);
+        return await review(ctx, type, change, writes, who, session!);
+      }
+      const token = params ? confirmToken(params) : undefined;
+      if (!token) return invalid();
       const who = await actor(writes, session!, operator);
       if (!who) return plain(ctx, 401);
-      return await commit(ctx, type, change, who);
+      const intent = verify(writes, token, who, session!, type);
+      if (!intent) return page(ctx, 400, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>This review has expired or was not made by you here. Review the change again.</p>`);
+      return await commit(ctx, type, intent, who);
     } catch {
       if (!ctx.response.headersSent) return unavailable(ctx);
       ctx.response.destroy();

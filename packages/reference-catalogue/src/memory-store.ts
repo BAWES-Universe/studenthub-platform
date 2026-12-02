@@ -30,6 +30,7 @@ export class InMemoryCatalogueStore implements CatalogueStore {
   }
 
   async createItem(input: CatalogueItem & { readonly actorRef: string }): Promise<CatalogueItem> {
+    if (this.#items.has(input.id)) throw new CatalogueError("catalogue_conflict", 409);
     if ([...this.#items.values()].some((item) => item.type === input.type && item.status === "active" && catalogueSortKey(item.name) === catalogueSortKey(input.name))) {
       throw new CatalogueError("catalogue_conflict", 409);
     }
@@ -38,9 +39,10 @@ export class InMemoryCatalogueStore implements CatalogueStore {
     return item;
   }
 
-  async updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string }): Promise<CatalogueItem | undefined> {
+  async updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string; readonly expectedUpdatedAt?: string }): Promise<CatalogueItem | undefined> {
     const current = this.#items.get(id);
     if (!current || current.type !== type || current.status !== "active") return undefined;
+    if (input.expectedUpdatedAt !== undefined && current.updatedAt !== input.expectedUpdatedAt) return undefined;
     if ([...this.#items.values()].some((item) => item.id !== id && item.type === type && item.status === "active" && catalogueSortKey(item.name) === catalogueSortKey(input.name))) {
       throw new CatalogueError("catalogue_conflict", 409);
     }
@@ -49,9 +51,10 @@ export class InMemoryCatalogueStore implements CatalogueStore {
     return next;
   }
 
-  async softDeleteItem(type: CatalogueType, id: string, _actorRef: string, now: string): Promise<CatalogueItem | undefined> {
+  async softDeleteItem(type: CatalogueType, id: string, _actorRef: string, now: string, expectedUpdatedAt?: string): Promise<CatalogueItem | undefined> {
     const current = this.#items.get(id);
     if (!current || current.type !== type || current.status !== "active") return undefined;
+    if (expectedUpdatedAt !== undefined && current.updatedAt !== expectedUpdatedAt) return undefined;
     const next = Object.freeze({ ...current, status: "deleted" as const, deletedAt: now, updatedAt: now });
     this.#items.set(id, next);
     return next;
