@@ -1151,7 +1151,7 @@
       "gates": {
         "built": {
           "state": "done",
-          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02): catalogue pages PR #663 at a4f27d1f06, entry pages PR #792 at de0e3032e4"
+          "evidence": "page and tests on main, proven by checkServed (re-audit 2026-12-02): catalogue pages PR #663 at a4f27d1f06, entry pages PR #792 at de0e3032e4, add, change and remove with preview and confirm PR #808 at a2546dfba8b8e46509a914a1d753616f0b4253f7 (merge 098b8fe9, test apps/gateway/test/reference-data-writes.test.ts); bank payment details and currency details stay API-only"
         },
         "verified": {
           "state": "open"
