@@ -1628,7 +1628,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "slice 1 of 5 (comms and reports lane, 2026-12-02): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, read-only. Still open: managing the bank (admin create, edit, assign departments, retire), writing an evaluation for a candidate, the department reports list with staff, candidate and department filters, and the evaluation PDF."
+          "note": "slices 1 and 2 of 5 (comms and reports lane, 2026-12-02): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Still open: writing an evaluation for a candidate, the department reports list with staff, candidate and department filters, and the evaluation PDF."
         },
         "verified": {
           "state": "open"

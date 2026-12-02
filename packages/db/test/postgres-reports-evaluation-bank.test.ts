@@ -67,3 +67,34 @@ test("EVALBANK_SCHEMA the tables refuse what legacy refused and keep answers tie
   assert.deepEqual((await pool.query("SELECT question, rating FROM candidate_evaluation_answers WHERE evaluation_id = $1", [evaluation])).rows, [{ question: "Knows the product range", rating: 10 }], "retiring keeps the answer");
   assert.deepEqual(await mine([q]), [], "a retired question leaves the bank");
 });
+
+test("EVALBANK_WRITE create, reword and reassign, retire; a retired or unknown question refuses; answers keep their wording", async () => {
+  const made = await store.create({ question: "Explains the offer", departments: [2, 4] }, staff);
+  assert.deepEqual(await mine([made.id]), [{ id: made.id, question: "Explains the offer", departments: [2, 4] }]);
+  assert.equal((await pool.query("SELECT created_by_principal_id FROM candidate_evaluation_questions WHERE id = $1", [made.id])).rows[0].created_by_principal_id, staff);
+  const evaluation = randomUUID();
+  await pool.query("INSERT INTO candidate_evaluations(id, person_principal_id, department, start_date, end_date) VALUES($1,$2,2,'2026-12-01','2026-12-02')", [evaluation, person]);
+  await pool.query("INSERT INTO candidate_evaluation_answers(evaluation_id, position, question_id, question, answer, rating) VALUES($1,1,$2,'Explains the offer','Well',8)", [evaluation, made.id]);
+  assert.equal(await store.update(made.id, { question: "Explains the offer clearly", departments: [5] }), true);
+  assert.deepEqual(await mine([made.id]), [{ id: made.id, question: "Explains the offer clearly", departments: [5] }], "wording and departments replaced together");
+  assert.equal(await store.update(made.id, { question: "No departments now", departments: [] }), true);
+  assert.deepEqual(await mine([made.id]), [{ id: made.id, question: "No departments now", departments: [] }]);
+  assert.equal((await pool.query("SELECT question FROM candidate_evaluation_answers WHERE evaluation_id = $1", [evaluation])).rows[0].question, "Explains the offer", "an answer keeps the wording it was asked with");
+  assert.equal(await store.retire(made.id), true);
+  assert.deepEqual(await mine([made.id]), []);
+  assert.deepEqual(await store.retire(made.id), { refused: "retired" });
+  assert.deepEqual(await store.update(made.id, { question: "Back", departments: [1] }), { refused: "retired" });
+  assert.deepEqual(await store.update(randomUUID(), { question: "Q", departments: [] }), { refused: "unknown" });
+  assert.deepEqual(await store.retire(randomUUID()), { refused: "unknown" });
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM candidate_evaluation_question_departments WHERE question_id = $1", [made.id])).rows[0].n, 0, "a retired question kept no stray departments from the refused edit");
+});
+
+test("EVALBANK_RACE a retire and an edit of the same question never interleave", async () => {
+  const made = await store.create({ question: "Race", departments: [1] }, staff);
+  const results = await Promise.all([store.retire(made.id), store.update(made.id, { question: "Race edited", departments: [2, 3] })]);
+  const retiredFirst = results[1] !== true;
+  assert.deepEqual(results, retiredFirst ? [true, { refused: "retired" }] : [true, true]);
+  const row = (await pool.query("SELECT question, retired_at IS NOT NULL AS retired FROM candidate_evaluation_questions WHERE id = $1", [made.id])).rows[0];
+  assert.equal(row.retired, true);
+  assert.equal(row.question, retiredFirst ? "Race" : "Race edited");
+});

@@ -3,12 +3,18 @@ import { spawnSync } from "node:child_process";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
-// A-30 slice 1: each mutant of the candidate evaluation question bank page dies on its own named assertion.
+// A-30: each mutant of the candidate evaluation question bank page dies on its own named assertion.
 const dist = new URL("../../../dist/apps/gateway/", import.meta.url), page = new URL("src/reports/candidate-evaluations-http.js", dist);
 const suite = fileURLToPath(new URL("test/candidate-evaluations-http.test.js", dist)), hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
   [page, "show the bank to everyone signed in", "EVALBANK_HIDDEN", "EVALBANK_HIDDEN s-alia POST", "if (!service || !person || !allowed)", "if (!service || !person)"],
-  [page, "let staff write to the bank", "EVALBANK_METHOD", "EVALBANK_METHOD read only", 'if (req.method !== "GET") {', "if (false) {"],
+  [page, "let staff write to the bank", "EVALBANK_METHOD", "EVALBANK_METHOD read only", "if (!manager) {", "if (false) {"],
+  [page, "answer any method", "EVALBANK_METHOD", "EVALBANK_METHOD other methods", 'if (req.method !== "GET") {', "if (false) {"],
+  [page, "show the admin forms to staff", "EVALBANK_METHOD", "EVALBANK_METHOD staff get no forms", '(page.canManage ? manageHtml(page) : "")', '(true ? manageHtml(page) : "")'],
+  [page, "accept a cross-site write", "EVALBANK_ORIGIN", "EVALBANK_ORIGIN {", "if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers", "if (req.headers"],
+  [page, "lose which departments ask a question", "EVALBANK_MANAGE", "EVALBANK_MANAGE admin forms", 'departments.includes(d.code) ? " checked" : ""', 'false ? " checked" : ""'],
+  [page, "accept a repeated field", "EVALBANK_REFUSE", "EVALBANK_REFUSE action=create&question=Q&question=R", "|| new Set(keys).size !== keys.length)", ")"],
+  [page, "hide why a form was refused", "EVALBANK_REFUSE", "EVALBANK_REFUSE html alert", '(alert ? `<p role="alert">', '(false ? `<p role="alert">'],
   [page, "drop the question escaping", "EVALBANK_LIST", "EVALBANK_LIST rows", "`<li>${esc(q.question)}</li>`", "`<li>${q.question}</li>`"],
   [page, "lose questions no department asks", "EVALBANK_LIST", "EVALBANK_LIST unassigned kept", "const unassigned = page.unassigned.length ?", "const unassigned = false ?"],
   [page, "say nothing for an empty department", "EVALBANK_LIST", "EVALBANK_LIST empty department", ": `<p>No questions for this department yet.</p>`)", ': "")'],
