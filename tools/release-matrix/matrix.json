@@ -775,10 +775,17 @@
     "O-09": {
       "lane": "recruit",
       "subject": "`/requests/:id/matches` \u2014 suggestions/invitations",
+      "served": [
+        {
+          "route": "/recruit/requests/:requestId/matches",
+          "test": "apps/gateway/test/recruit-request-matches.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-20): request people view; no suggestions page"
+          "note": "partly built (audit 2026-11-20): request people view; no suggestions page. Built: PR #806 at 2a8915d1c0b9de4a38935e0783f0175e3b01fac3"
         },
         "verified": {
           "state": "open"
