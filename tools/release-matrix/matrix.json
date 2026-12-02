@@ -785,7 +785,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-20): request people view; no suggestions page. Built: PR #806 at c78fb028c9025e18d162cc09cab5f9a3f28b0029"
+          "note": "partly built (audit 2026-11-20): request people view; no suggestions page. Built: PR #806 at 2a8915d1c0b9de4a38935e0783f0175e3b01fac3"
         },
         "verified": {
           "state": "open"
