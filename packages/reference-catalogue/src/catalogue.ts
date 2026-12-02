@@ -115,41 +115,53 @@ export class ReferenceCatalogue {
     return this.store.resolveById(typeValue, id);
   }
 
-  async create(actor: CatalogueActor, typeValue: unknown, raw: unknown): Promise<CatalogueItem> {
+  /** options.id lets a caller make an add once-only: a second create with the same id is the conflict. */
+  async create(actor: CatalogueActor, typeValue: unknown, raw: unknown, options: { readonly id?: string } = {}): Promise<CatalogueItem> {
     requireWriter(actor);
     if (!isCatalogueType(typeValue)) throw new CatalogueError("unknown_catalogue_type", 404);
+    if (options.id !== undefined) requireId(options.id);
     const input = normalizeCatalogueInput(raw);
     const now = this.now().toISOString();
     try {
-      return await this.store.createItem({ id: randomUUID(), type: typeValue, ...input, status: "active", createdAt: now, updatedAt: now, actorRef: actor.principalRef });
+      return await this.store.createItem({ id: options.id ?? randomUUID(), type: typeValue, ...input, status: "active", createdAt: now, updatedAt: now, actorRef: actor.principalRef });
     } catch (error) {
       if (error instanceof CatalogueError) throw error;
       throw new CatalogueError("catalogue_conflict", 409);
     }
   }
 
-  async update(actor: CatalogueActor, typeValue: unknown, id: string, raw: unknown): Promise<CatalogueItem> {
+  /**
+   * options.expectedUpdatedAt makes the write conditional on that version inside the store's write;
+   * an active entry with another version is catalogue_item_changed (409), never overwritten.
+   */
+  async update(actor: CatalogueActor, typeValue: unknown, id: string, raw: unknown, options: { readonly expectedUpdatedAt?: string } = {}): Promise<CatalogueItem> {
     requireWriter(actor);
     if (!isCatalogueType(typeValue)) throw new CatalogueError("unknown_catalogue_type", 404);
     requireId(id);
     let item: CatalogueItem | undefined;
     try {
-      item = await this.store.updateItem(typeValue, id, { ...normalizeCatalogueInput(raw), actorRef: actor.principalRef, now: this.now().toISOString() });
+      item = await this.store.updateItem(typeValue, id, { ...normalizeCatalogueInput(raw), actorRef: actor.principalRef, now: this.now().toISOString(), ...(options.expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt: options.expectedUpdatedAt }) });
     } catch (error) {
       if (error instanceof CatalogueError) throw error;
       throw new CatalogueError("catalogue_conflict", 409);
     }
-    if (!item) throw new CatalogueError("catalogue_item_not_found", 404);
+    if (!item) return this.missed(typeValue, id, options.expectedUpdatedAt);
     return item;
   }
 
-  async remove(actor: CatalogueActor, typeValue: unknown, id: string): Promise<CatalogueItem> {
+  async remove(actor: CatalogueActor, typeValue: unknown, id: string, options: { readonly expectedUpdatedAt?: string } = {}): Promise<CatalogueItem> {
     requireWriter(actor);
     if (!isCatalogueType(typeValue)) throw new CatalogueError("unknown_catalogue_type", 404);
     requireId(id);
-    const item = await this.store.softDeleteItem(typeValue, id, actor.principalRef, this.now().toISOString());
-    if (!item) throw new CatalogueError("catalogue_item_not_found", 404);
+    const item = await this.store.softDeleteItem(typeValue, id, actor.principalRef, this.now().toISOString(), options.expectedUpdatedAt);
+    if (!item) return this.missed(typeValue, id, options.expectedUpdatedAt);
     return item;
+  }
+
+  /** Why a write found nothing: only names the version conflict; the write itself already refused. */
+  private async missed(type: CatalogueType, id: string, expectedUpdatedAt: string | undefined): Promise<never> {
+    if (expectedUpdatedAt !== undefined && (await this.store.resolveById(type, id))?.status === "active") throw new CatalogueError("catalogue_item_changed", 409);
+    throw new CatalogueError("catalogue_item_not_found", 404);
   }
 
   async bankPaymentDetails(_actor: CatalogueActor, id: string): Promise<BankPaymentDetails> {

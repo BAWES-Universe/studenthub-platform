@@ -88,3 +88,46 @@ test("PostgreSQL constraints reject duplicate active names and invalid actor pro
     { ...actor, principalRef: "raw-email@example.invalid" }, "country", { name: "Unsafe" }),
   (error: unknown) => error instanceof CatalogueError && error.code === "catalogue_conflict");
 });
+
+test("PostgreSQL catalogue enforces an expected version inside the write, also under concurrent writers", async () => {
+  let clock = Date.parse("2026-12-02T09:00:00.000Z");
+  const writer = () => new ReferenceCatalogue(new PostgresCatalogueStore(pool), () => new Date(clock += 1000));
+  const created = await writer().create(actor, "bank", { name: "Versioned" });
+  // Two writers reviewed the same version; exactly one write may land.
+  const results = await Promise.allSettled([
+    writer().update(actor, "bank", created.id, { name: "First" }, { expectedUpdatedAt: created.updatedAt }),
+    writer().update(actor, "bank", created.id, { name: "Second" }, { expectedUpdatedAt: created.updatedAt }),
+  ]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"], "exactly one concurrent update lands");
+  const refused = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+  assert.ok(refused.reason instanceof CatalogueError && refused.reason.code === "catalogue_item_changed" && refused.reason.status === 409);
+  const stored = (await writer().resolveHistorical("bank", created.id))!;
+  assert.equal(stored.name, (results.find((r) => r.status === "fulfilled") as PromiseFulfilledResult<{ name: string }>).value.name);
+  await assert.rejects(() => writer().remove(actor, "bank", created.id, { expectedUpdatedAt: created.updatedAt }),
+    (error) => error instanceof CatalogueError && error.code === "catalogue_item_changed");
+  assert.equal((await writer().resolveHistorical("bank", created.id))?.status, "active", "a stale removal removes nothing");
+  // A stored time finer than a millisecond (as an import may write) still matches the version the item reports.
+  await pool.query("UPDATE catalogue_items SET updated_at = '2026-12-02 09:30:00.123456+00' WHERE id = $1", [created.id]);
+  const fine = (await writer().resolveHistorical("bank", created.id))!;
+  assert.equal(fine.updatedAt, "2026-12-02T09:30:00.123Z");
+  const removed = await writer().remove(actor, "bank", created.id, { expectedUpdatedAt: fine.updatedAt });
+  assert.equal(removed.status, "deleted", "the reported version removes the entry");
+  // The same id twice is a conflict, so a caller's id makes an add once-only.
+  const id = randomUUID();
+  await writer().create(actor, "bank", { name: "Once only" }, { id });
+  await assert.rejects(() => writer().create(actor, "bank", { name: "Once only again" }, { id }),
+    (error) => error instanceof CatalogueError && error.status === 409);
+});
+
+test("PostgreSQL catalogue moves the version on every write, even within one clock millisecond", async () => {
+  const fixed = catalogue();
+  const item = await fixed.create(actor, "bank", { name: "Same tick" });
+  const first = await fixed.update(actor, "bank", item.id, { name: "First" });
+  const second = await fixed.update(actor, "bank", item.id, { name: "Second" });
+  assert.notEqual(first.updatedAt, item.updatedAt);
+  assert.notEqual(second.updatedAt, first.updatedAt, "a second write in the same millisecond still moves the version");
+  await assert.rejects(() => fixed.update(actor, "bank", item.id, { name: "Reviewed first" }, { expectedUpdatedAt: first.updatedAt }),
+    (error) => error instanceof CatalogueError && error.code === "catalogue_item_changed");
+  const removed = await fixed.remove(actor, "bank", item.id, { expectedUpdatedAt: second.updatedAt });
+  assert.notEqual(removed.updatedAt, second.updatedAt);
+});
