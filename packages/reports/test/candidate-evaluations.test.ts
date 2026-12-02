@@ -8,7 +8,7 @@ test("legacy's five departments, in its order and wording", () => {
 
 test("a question shows under each department that asks it; one with no known department is kept apart", () => {
   const page = evaluationBankPage([
-    { id: "a", question: "A", departments: [2, 4] }, { id: "b", question: "B", departments: [] }, { id: "c", question: "C", departments: [9] }, { id: "d", question: "D", departments: [4] },
+    { id: "a", question: "A", departments: [2, 4], version: "1" }, { id: "b", question: "B", departments: [], version: "1" }, { id: "c", question: "C", departments: [9], version: "1" }, { id: "d", question: "D", departments: [4], version: "1" },
   ]);
   assert.deepEqual(page.departments.map(d => d.questions.map(q => q.id)), [[], ["a"], [], ["a", "d"], []]);
   assert.deepEqual(page.unassigned.map(q => q.id), ["b", "c"]);
@@ -18,10 +18,10 @@ test("a question shows under each department that asks it; one with no known dep
 function rig() {
   const calls: string[] = [];
   const store: EvaluationBankStore = {
-    async questions() { calls.push("questions"); return [{ id: "a", question: "A", departments: [1] }]; },
+    async questions() { calls.push("questions"); return [{ id: "a", question: "A", departments: [1], version: "1" }]; },
     async create(v, actor) { calls.push(`create ${JSON.stringify(v)} ${actor}`); return { id: "new" }; },
-    async update(id, v) { calls.push(`update ${id} ${JSON.stringify(v)}`); return true; },
-    async retire(id) { calls.push(`retire ${id}`); return true; },
+    async update(id, version, v) { calls.push(`update ${id}@${version} ${JSON.stringify(v)}`); return true; },
+    async retire(id, version) { calls.push(`retire ${id}@${version}`); return true; },
   };
   const service = new EvaluationBankService(store, { isStaff: async id => id === "staff" || id === "admin", isAdmin: async id => id === "admin" });
   return { service, calls };
@@ -50,16 +50,20 @@ test("a question is trimmed, 1 to 225 characters, with no control characters; de
 test("only operator admins change the bank; nothing is written for staff or on a bad id or bad values", async () => {
   const { service, calls } = rig();
   assert.equal(await service.create("staff", { question: "Q" }), undefined);
-  assert.equal(await service.update("staff", UUID, { question: "Q" }), undefined);
-  assert.equal(await service.retire("staff", UUID), undefined);
-  assert.deepEqual(await service.update("admin", "q1", { question: "Q" }), { refused: "unknown" });
-  assert.deepEqual(await service.retire("admin", "q1"), { refused: "unknown" });
+  assert.equal(await service.update("staff", UUID, "7", { question: "Q" }), undefined);
+  assert.equal(await service.retire("staff", UUID, "7"), undefined);
+  assert.deepEqual(await service.update("admin", "q1", "7", { question: "Q" }), { refused: "unknown" });
+  assert.deepEqual(await service.retire("admin", "q1", "7"), { refused: "unknown" });
+  for (const version of ["", "x", "1.5", "-1", "1".repeat(21)]) {
+    assert.deepEqual(await service.update("admin", UUID, version, { question: "Q" }), { refused: "unknown" }, `version ${version}`);
+    assert.deepEqual(await service.retire("admin", UUID, version), { refused: "unknown" }, `version ${version}`);
+  }
   assert.deepEqual(await service.create("admin", { question: "" }), { refused: "invalid_question" });
   assert.deepEqual(calls, []);
   assert.deepEqual(await service.create("admin", { question: " Q ", departments: ["2"] }), { id: "new" });
-  assert.equal(await service.update("admin", UUID, { question: "R", departments: [] }), true);
-  assert.equal(await service.retire("admin", UUID), true);
-  assert.deepEqual(calls, ['create {"question":"Q","departments":[2]} admin', `update ${UUID} {"question":"R","departments":[]}`, `retire ${UUID}`]);
+  assert.equal(await service.update("admin", UUID, "7", { question: "R", departments: [] }), true);
+  assert.equal(await service.retire("admin", UUID, "8"), true);
+  assert.deepEqual(calls, ['create {"question":"Q","departments":[2]} admin', `update ${UUID}@7 {"question":"R","departments":[]}`, `retire ${UUID}@8`]);
   assert.equal(await service.mayManage("admin"), true);
   assert.equal(await service.mayManage("staff"), false);
 });

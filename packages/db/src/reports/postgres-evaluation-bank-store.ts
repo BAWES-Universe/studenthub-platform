@@ -9,9 +9,13 @@ import { databaseUrl } from "../connection.js";
 // are replaced in the same transaction as its wording, as legacy's form saved them together.
 
 export interface EvaluationBankStoreOptions { readonly connectionString?: string; readonly pool?: pg.Pool }
-export interface EvaluationQuestionRow { readonly id: string; readonly question: string; readonly departments: number[] }
+export interface EvaluationQuestionRow { readonly id: string; readonly question: string; readonly departments: number[]; readonly version: string }
 export interface EvaluationQuestionWrite { readonly question: string; readonly departments: readonly number[] }
-export type EvaluationQuestionWriteRefusal = { refused: "unknown" | "retired" };
+export type EvaluationQuestionWriteRefusal = { refused: "unknown" | "retired" } | { conflict: EvaluationQuestionRow };
+// A question's version: updated_at in microseconds since the epoch, as text so no precision is lost.
+const VERSION_SQL = "(floor(extract(epoch FROM q.updated_at) * 1000000))::bigint::text";
+// Every write moves updated_at strictly forward, even if the clock stalls, so a version never repeats.
+const NEXT_UPDATED_AT = "GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')";
 
 export class PostgresEvaluationBankStore {
   readonly #pool: pg.Pool;
@@ -25,7 +29,7 @@ export class PostgresEvaluationBankStore {
   async questions(): Promise<EvaluationQuestionRow[]> {
     return (await this.#pool.query<EvaluationQuestionRow>(
       `SELECT q.id::text AS id, q.question,
-        COALESCE(array_agg(d.department::int ORDER BY d.department) FILTER (WHERE d.department IS NOT NULL), '{}') AS departments
+        COALESCE(array_agg(d.department::int ORDER BY d.department) FILTER (WHERE d.department IS NOT NULL), '{}') AS departments, ${VERSION_SQL} AS version
        FROM candidate_evaluation_questions q LEFT JOIN candidate_evaluation_question_departments d ON d.question_id = q.id
        WHERE q.retired_at IS NULL
        GROUP BY q.id ORDER BY q.created_at, q.id`)).rows;
@@ -53,10 +57,19 @@ export class PostgresEvaluationBankStore {
       "INSERT INTO candidate_evaluation_question_departments(question_id, department) SELECT $1::uuid, d FROM unnest($2::smallint[]) AS d", [id, departments]);
   }
 
-  /** The live question, locked; a refusal when it is missing or retired. */
-  async #lock(c: pg.PoolClient, id: string): Promise<EvaluationQuestionWriteRefusal | null> {
-    const row = (await c.query<{ retired: boolean }>("SELECT retired_at IS NOT NULL AS retired FROM candidate_evaluation_questions WHERE id = $1::uuid FOR UPDATE", [id])).rows[0];
-    return !row ? { refused: "unknown" } : row.retired ? { refused: "retired" } : null;
+  /**
+   * The live question, locked, at the version the form showed; a refusal when it is missing or
+   * retired, or the question as it is now when another admin changed it since the form was opened.
+   */
+  async #lock(c: pg.PoolClient, id: string, version: string): Promise<EvaluationQuestionWriteRefusal | null> {
+    const row = (await c.query<{ retired: boolean; version: string }>(`SELECT q.retired_at IS NOT NULL AS retired, ${VERSION_SQL} AS version FROM candidate_evaluation_questions q WHERE q.id = $1::uuid FOR UPDATE`, [id])).rows[0];
+    if (!row) return { refused: "unknown" };
+    if (row.retired) return { refused: "retired" };
+    if (row.version === version) return null;
+    const current = (await c.query<EvaluationQuestionRow>(
+      `SELECT q.id::text AS id, q.question, COALESCE(array_agg(d.department::int ORDER BY d.department) FILTER (WHERE d.department IS NOT NULL), '{}') AS departments, ${VERSION_SQL} AS version
+       FROM candidate_evaluation_questions q LEFT JOIN candidate_evaluation_question_departments d ON d.question_id = q.id WHERE q.id = $1::uuid GROUP BY q.id`, [id])).rows[0]!;
+    return { conflict: current };
   }
 
   async create(values: EvaluationQuestionWrite, actor: string): Promise<{ id: string }> {
@@ -68,21 +81,21 @@ export class PostgresEvaluationBankStore {
     return { id };
   }
 
-  async update(id: string, values: EvaluationQuestionWrite): Promise<true | EvaluationQuestionWriteRefusal> {
+  async update(id: string, version: string, values: EvaluationQuestionWrite): Promise<true | EvaluationQuestionWriteRefusal> {
     return this.#transaction(async c => {
-      const refused = await this.#lock(c, id);
+      const refused = await this.#lock(c, id, version);
       if (refused) return refused;
-      await c.query("UPDATE candidate_evaluation_questions SET question = $2, updated_at = clock_timestamp() WHERE id = $1::uuid", [id, values.question]);
+      await c.query(`UPDATE candidate_evaluation_questions SET question = $2, updated_at = ${NEXT_UPDATED_AT} WHERE id = $1::uuid`, [id, values.question]);
       await this.#departments(c, id, values.departments);
       return true as const;
     });
   }
 
-  async retire(id: string): Promise<true | EvaluationQuestionWriteRefusal> {
+  async retire(id: string, version: string): Promise<true | EvaluationQuestionWriteRefusal> {
     return this.#transaction(async c => {
-      const refused = await this.#lock(c, id);
+      const refused = await this.#lock(c, id, version);
       if (refused) return refused;
-      await c.query("UPDATE candidate_evaluation_questions SET retired_at = clock_timestamp(), updated_at = clock_timestamp() WHERE id = $1::uuid", [id]);
+      await c.query(`UPDATE candidate_evaluation_questions SET retired_at = clock_timestamp(), updated_at = ${NEXT_UPDATED_AT} WHERE id = $1::uuid`, [id]);
       return true as const;
     });
   }

@@ -107,7 +107,7 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
       campaigns: { campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
         campaignUpdate: (viewer, id, input) => campaigns.update(viewer, id, input), campaignRetire: (viewer, id) => campaigns.retire(viewer, id) },
       revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer), mayManage: viewer => evaluationBank.mayManage(viewer),
-        create: (viewer, input) => evaluationBank.create(viewer, input), update: (viewer, id, input) => evaluationBank.update(viewer, id, input), retire: (viewer, id) => evaluationBank.retire(viewer, id) }, publicPhoto: (token, key, client) => idCards.publicPhoto(token, key, client),
+        create: (viewer, input) => evaluationBank.create(viewer, input), update: (viewer, id, version, input) => evaluationBank.update(viewer, id, version, input), retire: (viewer, id, version) => evaluationBank.retire(viewer, id, version) }, publicPhoto: (token, key, client) => idCards.publicPhoto(token, key, client),
       // The public check is limited per client address, read behind the same trusted proxies as the abuse gate.
       publicLimit: options.idCardVerifyKey && env ? publicCheckLimit({ trustedProxies: blockListOf(parseTrustedProxies(env.GATEWAY_TRUSTED_PROXIES)),
         // A key derived from the verification key, so the recorded client hash is the same across gateway processes and restarts.

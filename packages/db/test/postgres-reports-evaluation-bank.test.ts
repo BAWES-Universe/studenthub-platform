@@ -26,7 +26,9 @@ async function question(text: string, departments: number[], at: string, retired
   for (const d of departments) await pool.query("INSERT INTO candidate_evaluation_question_departments(question_id, department) VALUES($1,$2)", [id, d]);
   return id;
 }
-const mine = async (ids: string[]) => (await store.questions()).filter(q => ids.includes(q.id));
+const all = async (ids: string[]) => (await store.questions()).filter(q => ids.includes(q.id));
+const mine = async (ids: string[]) => (await all(ids)).map(({ version: _v, ...q }) => q);
+const version = async (id: string) => (await all([id]))[0]?.version ?? "";
 
 test("EVALBANK_STORE live questions, oldest first, with their departments ascending; retired ones leave the bank", async () => {
   const late = await question("Answers within the call target", [3], "2026-12-02T10:00:00Z");
@@ -75,26 +77,52 @@ test("EVALBANK_WRITE create, reword and reassign, retire; a retired or unknown q
   const evaluation = randomUUID();
   await pool.query("INSERT INTO candidate_evaluations(id, person_principal_id, department, start_date, end_date) VALUES($1,$2,2,'2026-12-01','2026-12-02')", [evaluation, person]);
   await pool.query("INSERT INTO candidate_evaluation_answers(evaluation_id, position, question_id, question, answer, rating) VALUES($1,1,$2,'Explains the offer','Well',8)", [evaluation, made.id]);
-  assert.equal(await store.update(made.id, { question: "Explains the offer clearly", departments: [5] }), true);
+  assert.match(await version(made.id), /^[0-9]{16}$/, "a version is microseconds since the epoch, as digits");
+  assert.equal(await store.update(made.id, await version(made.id), { question: "Explains the offer clearly", departments: [5] }), true);
   assert.deepEqual(await mine([made.id]), [{ id: made.id, question: "Explains the offer clearly", departments: [5] }], "wording and departments replaced together");
-  assert.equal(await store.update(made.id, { question: "No departments now", departments: [] }), true);
+  assert.equal(await store.update(made.id, await version(made.id), { question: "No departments now", departments: [] }), true);
   assert.deepEqual(await mine([made.id]), [{ id: made.id, question: "No departments now", departments: [] }]);
   assert.equal((await pool.query("SELECT question FROM candidate_evaluation_answers WHERE evaluation_id = $1", [evaluation])).rows[0].question, "Explains the offer", "an answer keeps the wording it was asked with");
-  assert.equal(await store.retire(made.id), true);
+  const last = await version(made.id);
+  assert.equal(await store.retire(made.id, last), true);
   assert.deepEqual(await mine([made.id]), []);
-  assert.deepEqual(await store.retire(made.id), { refused: "retired" });
-  assert.deepEqual(await store.update(made.id, { question: "Back", departments: [1] }), { refused: "retired" });
-  assert.deepEqual(await store.update(randomUUID(), { question: "Q", departments: [] }), { refused: "unknown" });
-  assert.deepEqual(await store.retire(randomUUID()), { refused: "unknown" });
+  assert.deepEqual(await store.retire(made.id, last), { refused: "retired" });
+  assert.deepEqual(await store.update(made.id, last, { question: "Back", departments: [1] }), { refused: "retired" });
+  assert.deepEqual(await store.update(randomUUID(), last, { question: "Q", departments: [] }), { refused: "unknown" });
+  assert.deepEqual(await store.retire(randomUUID(), last), { refused: "unknown" });
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM candidate_evaluation_question_departments WHERE question_id = $1", [made.id])).rows[0].n, 0, "a retired question kept no stray departments from the refused edit");
 });
 
-test("EVALBANK_RACE a retire and an edit of the same question never interleave", async () => {
+test("EVALBANK_STALE two admins open the same version: the first edit wins, the second edit and a stale retire get the question as it is now and write nothing", async () => {
+  const made = await store.create({ question: "Explains the offer", departments: [2] }, staff);
+  const opened = await version(made.id);
+  assert.equal(await store.update(made.id, opened, { question: "Explains the offer clearly", departments: [5] }), true, "the first admin's edit");
+  const now = await version(made.id);
+  assert.ok(BigInt(now) > BigInt(opened), "every write moves the version forward");
+  const current = { id: made.id, question: "Explains the offer clearly", departments: [5], version: now };
+  assert.deepEqual(await store.update(made.id, opened, { question: "Explains pricing", departments: [1, 3] }), { conflict: current }, "the second admin's stale edit");
+  assert.deepEqual(await store.retire(made.id, opened), { conflict: current }, "a stale retire");
+  assert.deepEqual(await all([made.id]), [current], "neither the wording, the departments nor the version moved");
+  assert.equal(await store.update(made.id, now, { question: "Explains pricing", departments: [1, 3] }), true, "the reviewed form goes through");
+});
+
+test("EVALBANK_ATOMIC an edit whose departments fail writes nothing: the wording and version stay as they were", async () => {
+  const made = await store.create({ question: "Keeps the till balanced", departments: [1] }, staff);
+  const before = await all([made.id]);
+  await assert.rejects(store.update(made.id, before[0]!.version, { question: "Half written", departments: [1, 6] }), /violates/);
+  assert.deepEqual(await all([made.id]), before, "no partial write");
+  await assert.rejects(store.create({ question: "Half created", departments: [7] }, staff), /violates/);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM candidate_evaluation_questions WHERE question = 'Half created'")).rows[0].n, 0, "no partial create");
+});
+
+test("EVALBANK_RACE a retire and an edit from the same form never both land", async () => {
   const made = await store.create({ question: "Race", departments: [1] }, staff);
-  const results = await Promise.all([store.retire(made.id), store.update(made.id, { question: "Race edited", departments: [2, 3] })]);
-  const retiredFirst = results[1] !== true;
-  assert.deepEqual(results, retiredFirst ? [true, { refused: "retired" }] : [true, true]);
+  const opened = await version(made.id);
+  const results = await Promise.all([store.retire(made.id, opened), store.update(made.id, opened, { question: "Race edited", departments: [2, 3] })]);
+  const retiredFirst = results[0] === true;
+  assert.equal(results.filter(r => r === true).length, 1, "exactly one write lands");
   const row = (await pool.query("SELECT question, retired_at IS NOT NULL AS retired FROM candidate_evaluation_questions WHERE id = $1", [made.id])).rows[0];
-  assert.equal(row.retired, true);
-  assert.equal(row.question, retiredFirst ? "Race" : "Race edited");
+  assert.deepEqual(row, retiredFirst ? { question: "Race", retired: true } : { question: "Race edited", retired: false });
+  if (retiredFirst) assert.deepEqual(results[1], { refused: "retired" });
+  else assert.deepEqual(results[0], { conflict: { id: made.id, question: "Race edited", departments: [2, 3], version: await version(made.id) } });
 });

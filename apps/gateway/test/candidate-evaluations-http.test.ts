@@ -7,10 +7,10 @@ import { handleIdCards, type IdCardsHttpService } from "../src/reports/id-cards-
 
 // A-30: the question bank page through the real reports handler, service and an in-memory store.
 const BANK: EvaluationQuestionRecord[] = [
-  { id: "q1", question: "Greets customers <warmly> & quickly", departments: [1, 3] },
-  { id: "q2", question: "Knows the product range", departments: [1] },
-  { id: "q3", question: "Answers within the call target", departments: [3] },
-  { id: "q4", question: "Kept from legacy with no department", departments: [] },
+  { id: "q1", question: "Greets customers <warmly> & quickly", departments: [1, 3], version: "1" },
+  { id: "q2", question: "Knows the product range", departments: [1], version: "1" },
+  { id: "q3", question: "Answers within the call target", departments: [3], version: "1" },
+  { id: "q4", question: "Kept from legacy with no department", departments: [], version: "1" },
 ];
 
 const ID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -20,16 +20,24 @@ async function rig(t: TestContext, questions: EvaluationQuestionRecord[] = BANK)
   const rows = questions.map(q => ({ ...q, retired: false }));
   const store: EvaluationBankStore = {
     async questions() { reads++; return rows.filter(r => !r.retired).map(({ retired: _r, ...q }) => q); },
-    async create(v) { const id = ID(++n); rows.push({ id, ...v, retired: false }); return { id }; },
-    async update(id, v) { const r = rows.find(x => x.id === id); if (!r) return { refused: "unknown" }; if (r.retired) return { refused: "retired" }; Object.assign(r, v); return true; },
-    async retire(id) { const r = rows.find(x => x.id === id); if (!r) return { refused: "unknown" }; if (r.retired) return { refused: "retired" }; r.retired = true; return true; },
+    async create(v) { const id = ID(++n); rows.push({ id, ...v, version: "1", retired: false }); return { id }; },
+    async update(id, version, v) {
+      const r = rows.find(x => x.id === id); if (!r) return { refused: "unknown" }; if (r.retired) return { refused: "retired" };
+      if (r.version !== version) { const { retired: _r, ...current } = r; return { conflict: current }; }
+      Object.assign(r, v, { version: String(Number(r.version) + 1) }); return true;
+    },
+    async retire(id, version) {
+      const r = rows.find(x => x.id === id); if (!r) return { refused: "unknown" }; if (r.retired) return { refused: "retired" };
+      if (r.version !== version) { const { retired: _r, ...current } = r; return { conflict: current }; }
+      r.retired = true; return true;
+    },
   };
-  const isStaff = async (id: string) => id === "staff" || id === "admin";
-  const bank = new EvaluationBankService(store, { isStaff, isAdmin: async id => id === "admin" });
+  const isStaff = async (id: string) => id === "staff" || id === "admin" || id === "admin2";
+  const bank = new EvaluationBankService(store, { isStaff, isAdmin: async id => id === "admin" || id === "admin2" });
   const service = { isStaff, candidateEvaluations: { bank: (v: string) => bank.page(v), mayManage: (v: string) => bank.mayManage(v), create: (v: string, i: never) => bank.create(v, i),
-    update: (v: string, id: string, i: never) => bank.update(v, id, i), retire: (v: string, id: string) => bank.retire(v, id) } } as unknown as IdCardsHttpService;
+    update: (v: string, id: string, version: string, i: never) => bank.update(v, id, version, i), retire: (v: string, id: string, version: string) => bank.retire(v, id, version) } } as unknown as IdCardsHttpService;
   const server = createServer(async (req, res) => {
-    if (!await handleIdCards(req, res, service, "https://studenthub.example", async s => ({ "s-alia": "alia", "s-staff": "staff", "s-admin": "admin" } as Record<string, string>)[s])) { res.writeHead(418); res.end(); }
+    if (!await handleIdCards(req, res, service, "https://studenthub.example", async s => ({ "s-alia": "alia", "s-staff": "staff", "s-admin": "admin", "s-admin2": "admin2" } as Record<string, string>)[s])) { res.writeHead(418); res.end(); }
   });
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
   t.after(() => new Promise<void>(r => server.close(() => r())));
@@ -94,24 +102,54 @@ test("EVALBANK_MANAGE an admin adds, edits, assigns and retires questions; retir
   const html = await (await x.call("s-admin", "text/html")).text();
   assert.match(html, /<h2>Manage questions<\/h2>/, "EVALBANK_MANAGE admin forms");
   assert.match(html, /<input type="checkbox" name="department" value="3" checked> Call Centre Agent/, "EVALBANK_MANAGE admin forms");
+  assert.match(html, /<input type="hidden" name="action" value="update"><input type="hidden" name="id" value="q1"><input type="hidden" name="version" value="1">/, "EVALBANK_MANAGE forms carry the version");
+  assert.match(html, /<input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="q1"><input type="hidden" name="version" value="1">/, "EVALBANK_MANAGE forms carry the version");
   const made = await x.post("s-admin", "action=create&question=+Explains+the+offer+&department=4&department=2");
   assert.equal(made.status, 201, "EVALBANK_MANAGE create");
   const { id } = await made.json() as { id: string };
-  assert.deepEqual(x.rows.find(r => r.id === id), { id, question: "Explains the offer", departments: [2, 4], retired: false }, "EVALBANK_MANAGE create");
+  assert.deepEqual(x.rows.find(r => r.id === id), { id, question: "Explains the offer", departments: [2, 4], version: "1", retired: false }, "EVALBANK_MANAGE create");
   const none = await x.post("s-admin", "action=create&question=No+department+yet");
   assert.equal(none.status, 201, "EVALBANK_MANAGE no department, as legacy allowed");
-  const edit = await x.post("s-admin", `action=update&id=${id}&question=Explains+the+offer+clearly&department=5`);
+  const edit = await x.post("s-admin", `action=update&id=${id}&version=1&question=Explains+the+offer+clearly&department=5`);
   assert.equal(edit.status, 200, "EVALBANK_MANAGE update");
   assert.deepEqual(x.rows.find(r => r.id === id)?.departments, [5], "EVALBANK_MANAGE update");
-  assert.equal((await x.post("s-admin", `action=retire&id=${id}`)).status, 200, "EVALBANK_MANAGE retire");
+  assert.equal((await x.post("s-admin", `action=retire&id=${id}&version=2`)).status, 200, "EVALBANK_MANAGE retire");
   const page = await (await x.call("s-admin")).json() as { questions: { id: string }[] };
   assert.ok(!page.questions.some(q => q.id === id), "EVALBANK_MANAGE retire");
-  const again = await x.post("s-admin", `action=update&id=${id}&question=Back`);
+  const again = await x.post("s-admin", `action=update&id=${id}&version=2&question=Back`);
   assert.equal(again.status, 400, "EVALBANK_MANAGE retired stays retired");
   assert.deepEqual(await again.json(), { status: "invalid", field: "retired" }, "EVALBANK_MANAGE retired stays retired");
   const html303 = await x.post("s-admin", "action=create&question=From+the+page", { accept: "text/html" });
   assert.equal(html303.status, 303, "EVALBANK_MANAGE html redirect");
   assert.equal(html303.headers.get("location"), "/candidate-evaluations", "EVALBANK_MANAGE html redirect");
+});
+
+test("EVALBANK_STALE two admins on the same form: the second edit or retire is refused with the question as it is now, and nothing of it is written", async (t) => {
+  const x = await rig(t);
+  const { id } = await (await x.post("s-admin", "action=create&question=Explains+the+offer&department=2")).json() as { id: string };
+  const seen = async (s: string) => ((await (await x.call(s)).json()) as { questions: { id: string; version: string }[] }).questions.find(q => q.id === id)?.version;
+  assert.deepEqual([await seen("s-admin"), await seen("s-admin2")], ["1", "1"], "EVALBANK_STALE both open the same version");
+  assert.equal((await x.post("s-admin", `action=update&id=${id}&version=1&question=Explains+the+offer+clearly&department=5`)).status, 200, "EVALBANK_STALE first edit wins");
+  const stale = await x.post("s-admin2", `action=update&id=${id}&version=1&question=Explains+pricing&department=1&department=3`);
+  assert.equal(stale.status, 409, "EVALBANK_STALE second edit refused");
+  assert.deepEqual(await stale.json(), { status: "conflict", current: { id, question: "Explains the offer clearly", departments: [5], version: "2" }, attempted: { question: "Explains pricing", departments: ["1", "3"] } }, "EVALBANK_STALE second edit refused");
+  const after = { id, question: "Explains the offer clearly", departments: [5], version: "2", retired: false };
+  assert.deepEqual(x.rows.find(r => r.id === id), after, "EVALBANK_STALE no partial write");
+  const retire = await x.post("s-admin2", `action=retire&id=${id}&version=1`);
+  assert.equal(retire.status, 409, "EVALBANK_STALE stale retire refused");
+  assert.deepEqual(await retire.json(), { status: "conflict", current: { id, question: "Explains the offer clearly", departments: [5], version: "2" }, attempted: null }, "EVALBANK_STALE stale retire refused");
+  assert.deepEqual(x.rows.find(r => r.id === id), after, "EVALBANK_STALE stale retire changes nothing");
+  const page = await x.post("s-admin2", `action=update&id=${id}&version=1&question=Explains+%3Cpricing%3E&department=1`, { accept: "text/html" });
+  assert.equal(page.status, 409, "EVALBANK_STALE html conflict");
+  assert.equal(page.headers.get("cache-control"), "no-store", "EVALBANK_STALE html conflict");
+  const html = await page.text();
+  assert.match(html, /<p role="alert">Another admin changed this question after you opened the form\. Nothing was saved; review it and try again\.<\/p>/, "EVALBANK_STALE html conflict");
+  assert.match(html, /<h2>The question now<\/h2><p><q>Explains the offer clearly<\/q> in departments: Outdoor Sales Representative<\/p>/, "EVALBANK_STALE html shows the question now");
+  assert.match(html, /<p>Your text, not saved: <q>Explains &lt;pricing&gt;<\/q> in departments: Sales Associate<\/p>/, "EVALBANK_STALE html keeps the attempted text");
+  assert.match(html, new RegExp(`<input type="hidden" name="id" value="${id}"><input type="hidden" name="version" value="2">`), "EVALBANK_STALE html fresh form");
+  assert.match(await (await x.post("s-admin2", `action=retire&id=${id}&version=1`, { accept: "text/html" })).text(), /<p>You asked to retire it\.<\/p>/, "EVALBANK_STALE html retire");
+  assert.deepEqual(x.rows.find(r => r.id === id), after, "EVALBANK_STALE html changes nothing");
+  assert.equal((await x.post("s-admin2", `action=retire&id=${id}&version=2`)).status, 200, "EVALBANK_STALE the reviewed form goes through");
 });
 
 test("EVALBANK_REFUSE bad forms are refused and change nothing", async (t) => {
@@ -122,8 +160,11 @@ test("EVALBANK_REFUSE bad forms are refused and change nothing", async (t) => {
     ["action=create&question=Q&department=6", 400, { status: "invalid", field: "invalid_department" }],
     ["action=create&question=Q&department=1&department=1", 400, { status: "invalid", field: "invalid_department" }],
     ["action=update&id=not-a-uuid&question=Q", 400, { status: "invalid", field: "unknown" }],
+    [`action=update&id=${ID(999)}&version=1&question=Q`, 400, { status: "invalid", field: "unknown" }],
     [`action=update&id=${ID(999)}&question=Q`, 400, { status: "invalid", field: "unknown" }],
+    [`action=retire&id=${ID(999)}&version=1.5`, 400, { status: "invalid", field: "unknown" }],
     ["action=create&question=Q&question=R", 400, { status: "invalid", field: "form" }],
+    ["action=update&id=q1&version=1&version=2&question=Q", 400, { status: "invalid", field: "form" }],
     ["action=create&question=Q&extra=1", 400, { status: "invalid", field: "form" }],
     ["action=delete&id=q1", 400, { status: "invalid", field: "form" }],
   ];
@@ -132,6 +173,11 @@ test("EVALBANK_REFUSE bad forms are refused and change nothing", async (t) => {
     assert.equal(res.status, status, `EVALBANK_REFUSE ${form.slice(0, 40)}`);
     assert.deepEqual(await res.json(), body, `EVALBANK_REFUSE ${form.slice(0, 40)}`);
   }
+  const big = new TextEncoder().encode(`action=create&question=${"x".repeat(5000)}`);
+  const chunked = await fetch(x.base, { method: "POST", body: new ReadableStream({ start(c) { c.enqueue(big.slice(0, 2500)); c.enqueue(big.slice(2500)); c.close(); } }), duplex: "half",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://studenthub.example", accept: "application/json", cookie: "__Host-studenthub_session=s-admin" } } as RequestInit);
+  assert.equal(chunked.status, 400, "EVALBANK_REFUSE oversized chunked body");
+  assert.deepEqual(await chunked.json(), { status: "invalid", field: "form" }, "EVALBANK_REFUSE oversized chunked body");
   assert.equal(x.rows.length, 4, "EVALBANK_REFUSE nothing changed");
   const page = await x.post("s-admin", "action=create&question=", { accept: "text/html" });
   assert.equal(page.status, 400, "EVALBANK_REFUSE html alert");

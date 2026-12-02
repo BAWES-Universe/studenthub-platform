@@ -18,23 +18,32 @@ export const EVALUATION_DEPARTMENTS = [
 ] as const;
 export type EvaluationDepartmentCode = typeof EVALUATION_DEPARTMENTS[number]["code"];
 
-/** A live question in the bank and the department codes that ask it, ascending. */
-export interface EvaluationQuestionRecord { readonly id: string; readonly question: string; readonly departments: readonly number[] }
+/**
+ * A live question in the bank and the department codes that ask it, ascending. `version` changes on
+ * every edit; an edit or retire must name the version its form showed, so a stale form never
+ * overwrites or retires a question another admin has just changed.
+ */
+export interface EvaluationQuestionRecord { readonly id: string; readonly question: string; readonly departments: readonly number[]; readonly version: string }
 
 /** What an admin submits for a question: its wording and the departments that ask it (none is allowed, as in legacy). */
 export interface EvaluationQuestionInput { readonly question?: string | null; readonly departments?: readonly string[] | null }
 export interface EvaluationQuestionValues { readonly question: string; readonly departments: readonly number[] }
 export type EvaluationQuestionRefusal = "invalid_question" | "invalid_department" | "unknown" | "retired";
+/** The form was opened on an older version: nothing was written; here is the question as it is now. */
+export interface EvaluationQuestionConflict { readonly conflict: EvaluationQuestionRecord }
+export type EvaluationQuestionWriteResult = true | { readonly refused: EvaluationQuestionRefusal } | EvaluationQuestionConflict;
 
 export interface EvaluationBankStore {
   questions(): Promise<readonly EvaluationQuestionRecord[]>;
   create(values: EvaluationQuestionValues, actor: string): Promise<{ id: string }>;
-  update(id: string, values: EvaluationQuestionValues): Promise<true | { refused: "unknown" | "retired" }>;
-  retire(id: string): Promise<true | { refused: "unknown" | "retired" }>;
+  update(id: string, version: string, values: EvaluationQuestionValues): Promise<true | { refused: "unknown" | "retired" } | EvaluationQuestionConflict>;
+  retire(id: string, version: string): Promise<true | { refused: "unknown" | "retired" } | EvaluationQuestionConflict>;
 }
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A version as the store serializes it: microseconds since the epoch, as digits. */
+const VERSION = /^[0-9]{1,20}$/;
 /** The values to store, or the first thing wrong. The wording is trimmed and 1 to 225 characters, as legacy; departments are legacy's codes, each once, ascending. */
 export function evaluationQuestionValues(input: EvaluationQuestionInput): EvaluationQuestionValues | { readonly refused: EvaluationQuestionRefusal } {
   const question = typeof input.question === "string" ? input.question.trim() : "";
@@ -91,16 +100,16 @@ export class EvaluationBankService {
     return "refused" in values ? values : this.#store.create(values, viewer);
   }
   /** Rewords a question and sets its departments; answers already given keep the wording they were asked with. */
-  async update(viewer: string, id: string, input: EvaluationQuestionInput): Promise<true | { refused: EvaluationQuestionRefusal } | undefined> {
+  async update(viewer: string, id: string, version: string, input: EvaluationQuestionInput): Promise<EvaluationQuestionWriteResult | undefined> {
     if (!(await this.#authority.isAdmin(viewer))) return undefined;
-    if (!UUID.test(id)) return { refused: "unknown" };
+    if (!UUID.test(id) || !VERSION.test(version)) return { refused: "unknown" };
     const values = evaluationQuestionValues(input);
-    return "refused" in values ? values : this.#store.update(id, values);
+    return "refused" in values ? values : this.#store.update(id, version, values);
   }
   /** Takes a question out of the bank; it stays for the answers that cite it. */
-  async retire(viewer: string, id: string): Promise<true | { refused: EvaluationQuestionRefusal } | undefined> {
+  async retire(viewer: string, id: string, version: string): Promise<EvaluationQuestionWriteResult | undefined> {
     if (!(await this.#authority.isAdmin(viewer))) return undefined;
-    if (!UUID.test(id)) return { refused: "unknown" };
-    return this.#store.retire(id);
+    if (!UUID.test(id) || !VERSION.test(version)) return { refused: "unknown" };
+    return this.#store.retire(id, version);
   }
 }
