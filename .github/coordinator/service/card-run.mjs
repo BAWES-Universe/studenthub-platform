@@ -255,6 +255,15 @@ export const CARD_RUN_LIMITS = Object.freeze({
   tickCallTimeoutMs: 10 * 60 * 1000,
 });
 export const AUTO_TIMEOUT_START_MS = 8 * 60 * 60 * 1000;
+// The latest a landing's wait for green may end, for a run that started at
+// `startedAt`: where the run's own bound (window, worker grace, one landing
+// wait; the TimeoutStartSec tests) already puts the end of that wait. A carry
+// of main to a new head may carry the wait forward up to here, and no further,
+// so the run's bound is unchanged.
+export function landWaitCeiling(startedAt, limits = CARD_RUN_LIMITS) {
+  return startedAt + (limits.runMs ?? CARD_RUN_LIMITS.runMs) + (limits.workerGraceMs ?? CARD_RUN_LIMITS.workerGraceMs)
+    + (limits.landWaitMs ?? CARD_RUN_LIMITS.landWaitMs);
+}
 
 // The timer and the one-shot service it starts. The service may run far longer
 // than any run can take, so systemd never kills a run before its revert. The
@@ -1123,6 +1132,7 @@ export async function runCard({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
   if (io.uid() !== 0) refuse("CARD_RUN_NOT_ROOT", "run as root on the orchestrator host");
   try { io.fs.writeFileSync(paths.lock, String(process.pid), { flag: "wx", mode: 0o600 }); }
   catch { refuse("CARD_RUN_LOCKED", `${paths.lock} exists: another card run is in progress or crashed`); }
+  const startedAt = io.now().getTime();
   let summary;
   let credentials;
   // M18 G1 + G5: what a review run needs, once its lock is released, to put
@@ -1259,8 +1269,9 @@ export async function runCard({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
     // once the revert has put the host back to dispatch off.
     let land = null;
     if (plan.kind === "card" && result.outcome === "PASS" && reverted.reverted === true) {
-      status.write({ step: "landing", ...progress(), outcome: result.outcome });
-      land = await landRun({ io, paths, limits, plan, config, credentials });
+      const landing = () => status.write({ step: "landing", ...progress(), outcome: result.outcome });
+      landing();
+      land = await landRun({ io, paths, limits, plan, config, credentials, startedAt, onProgress: landing });
     }
     // Velocity: the merge time, taken as the landing returns, before the report.
     const landedAt = land?.outcome === "MERGED" ? io.now().toISOString() : null;
@@ -1376,7 +1387,7 @@ async function finishReview({ io, paths, limits, summary, credentials, plan, con
 
 // The landing token is read here, by root, from its own file; a run without
 // one is exactly the run it was before, reported as LAND_SKIPPED_NO_TOKEN.
-async function landRun({ io, paths, limits, plan, config, credentials }) {
+async function landRun({ io, paths, limits, plan, config, credentials, startedAt, onProgress = null }) {
   let custody;
   try { custody = readLandToken(io, paths.landEnv); } catch { custody = { token: null, refused: "the landing token file cannot be read" }; }
   if (custody.refused) return { outcome: "LAND_ERROR", reason: custody.refused };
@@ -1387,9 +1398,9 @@ async function landRun({ io, paths, limits, plan, config, credentials }) {
   // M15 W4: with more than one worker the landing updates its pull request
   // from main and merges under the host-wide landing lock.
   return landCard({ io, plan, config, credentials, landToken: custody.token, pausePath: paths.pause, adjudicate,
-    parallel: cardWorkers(config) > 1, landLock: paths.landLock ?? LAND_LOCK,
+    parallel: cardWorkers(config) > 1, landLock: paths.landLock ?? LAND_LOCK, onProgress,
     limits: { ...LAND_LIMITS, waitMs: limits.landWaitMs ?? LAND_LIMITS.waitMs, pollMs: limits.landPollMs ?? LAND_LIMITS.pollMs,
-      requestTimeoutMs: limits.landRequestTimeoutMs ?? LAND_LIMITS.requestTimeoutMs } });
+      requestTimeoutMs: limits.landRequestTimeoutMs ?? LAND_LIMITS.requestTimeoutMs, waitCeilingAt: landWaitCeiling(startedAt, limits) } });
 }
 
 function readConfig(io, paths) {
@@ -1839,6 +1850,7 @@ async function autoRepair({ io, paths, limits, config, revision, next, skip }) {
 // finished with the landing's outcome whatever happens, so it never runs twice.
 async function autoRecover({ io, paths, limits, config, revision, next, skip }) {
   const id = next.id;
+  const startedAt = io.now().getTime();
   try { io.fs.writeFileSync(paths.lock, String(process.pid), { flag: "wx", mode: 0o600, encoding: "utf8" }); }
   catch { return skip("LOCKED", `${paths.lock} exists: another card run is in progress or crashed`); }
   const holder = { round: null };
@@ -1877,11 +1889,14 @@ async function autoRecover({ io, paths, limits, config, revision, next, skip }) 
       status = createStatus({ io, paths, run: { run_id: claimed.round.record.activation_id,
         invocation: /^[0-9a-f]{32}$/.test(invocation ?? "") ? invocation : null, card: id, kind: "card", trigger: "timer", revision,
         recovery_record: path.basename(claimed.round.file), ...(await statusQueue(io, paths, config)) } });
-      status.write({ step: "landing", ticks: 0, last_tick_at: null, armed_at: null, outcome: "LANDING_RECOVERY" });
+      const landing = () => status.write({ step: "landing", ticks: 0, last_tick_at: null, armed_at: null, outcome: "LANDING_RECOVERY" });
+      landing();
       const plan = { id, kind: "card", branch: `coordinator/${id}`, record: { activation_id: next.recover.activation_id },
         recover: { pr: next.recover.pr, head: claimed.head } };
       land = await landCard({ io, plan, config, credentials, landToken: custody.token, pausePath: paths.pause, landLock: paths.landLock ?? LAND_LOCK,
-        limits: { ...LAND_LIMITS, waitMs: limits.landWaitMs ?? LAND_LIMITS.waitMs, pollMs: limits.landPollMs ?? LAND_LIMITS.pollMs, requestTimeoutMs: timeoutMs } });
+        onProgress: landing,
+        limits: { ...LAND_LIMITS, waitMs: limits.landWaitMs ?? LAND_LIMITS.waitMs, pollMs: limits.landPollMs ?? LAND_LIMITS.pollMs, requestTimeoutMs: timeoutMs,
+          waitCeilingAt: landWaitCeiling(startedAt, limits) } });
       // A pause that came after the proof and stopped the landing before any
       // landing work records nothing, as a pause before the proof does: the
       // record is given back and a later start tries again. A pause once work

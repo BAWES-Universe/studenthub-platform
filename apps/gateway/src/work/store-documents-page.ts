@@ -67,6 +67,13 @@ function delivery(ctx: GatewayRouteContext): StoreDocuments | undefined {
   const work = ctx.login?.work, audit: StoreDocumentAuditPort | undefined = ctx.login?.storeDocumentViews;
   return ctx.documents && work && audit ? new StoreDocuments({ documents: ctx.documents, sight: storeSight(work), audit }) : undefined;
 }
+/**
+ * Whether the cookie maps to a live session, like the sibling work pages: a stale cookie gets the sign-in 401.
+ * Undefined when the session store fails, which is the documents 503.
+ */
+async function signedIn(ctx: GatewayRouteContext, session: string): Promise<boolean | undefined> {
+  try { return Boolean(await ctx.login?.work?.personFor(session)); } catch { return undefined; }
+}
 const refused = (error: unknown) => error instanceof LifecycleError && error.status === 403;
 
 export async function handleStoreDocumentsPage(ctx: GatewayRouteContext): Promise<boolean> {
@@ -79,6 +86,9 @@ export async function handleStoreDocumentsPage(ctx: GatewayRouteContext): Promis
     if (!session) { ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
     const service = delivery(ctx);
     if (!service) return unavailable(ctx);
+    const live = await signedIn(ctx, session);
+    if (live === undefined) return unavailable(ctx);
+    if (!live) { ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
     try {
       const out = await service.deliver(session, ctx.request.url!);
       ctx.response.writeHead(200, out.headers);
@@ -106,6 +116,9 @@ export async function handleStoreDocumentsPage(ctx: GatewayRouteContext): Promis
   if (!session) { ctx.request.resume(); ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
   const service = delivery(ctx);
   if (!service) { ctx.request.resume(); return unavailable(ctx); }
+  const live = await signedIn(ctx, session);
+  if (live === undefined) { ctx.request.resume(); return unavailable(ctx); }
+  if (!live) { ctx.request.resume(); ctx.writeHtml(ctx.response, 401, ctx.renderError(401, ctx.login)); return true; }
 
   if (open) {
     if (!await emptyBody(ctx)) { ctx.response.setHeader("connection", "close"); return notFound(ctx); }
