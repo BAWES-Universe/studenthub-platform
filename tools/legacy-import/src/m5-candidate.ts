@@ -35,7 +35,7 @@ import type {
 type Row = Readonly<Record<string, unknown>>;
 
 /** Changes whenever what a run reads, resolves or writes changes. */
-export const M5_CANDIDATE_REVISION = "m5-candidate-v1";
+export const M5_CANDIDATE_REVISION = "m5-candidate-v2";
 
 export const M5_CANDIDATE_SOURCES = {
   candidate: ["candidate_id", "store_id", "deleted"],
@@ -102,6 +102,12 @@ const LEGACY_ID = /^[1-9][0-9]{0,18}$/;
 const legacyId = (v: unknown): string | undefined => {
   const s = typeof v === "number" ? String(v) : typeof v === "string" ? v.trim() : "";
   return LEGACY_ID.test(s) ? s : undefined;
+};
+/** A real calendar date in `YYYY-MM-DD` form: 2026-02-31 is not one. */
+const realDay = (v: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const t = Date.parse(`${v}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v;
 };
 /** Legacy soft delete: anything other than an explicit 0 (or false) counts as deleted, failing closed. */
 const isDeleted = (v: unknown): boolean => !(v === 0 || v === "0" || v === false);
@@ -309,12 +315,15 @@ export function planCandidateWork(sources: M5CandidateSources, links: ReadonlyMa
     issues[t].sort((a, b) => a.legacyRef < b.legacyRef ? -1 : a.legacyRef > b.legacyRef ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0);
   }
   // Legacy day totals of a linked candidate at a mapped store are compared with the imported sessions; the
-  // rest cannot be (their sessions are reported per row) and are counted.
+  // rest cannot be (their sessions are reported per row) and are counted. A day is compared only with a usable
+  // id no other day row shares, and a real calendar date: anything else is counted as not compared.
   const days: LegacyDayRow[] = [];
   let daysNotCompared = 0;
-  for (const row of sources.candidate_working_date) {
+  const dayIds = idsOf(sources.candidate_working_date, "cwd_uuid", "cwd:");
+  for (const [k, row] of sources.candidate_working_date.entries()) {
     const cid = legacyId(row.candidate_id), sid = legacyId(row.store_id), date = typeof row.date === "string" ? row.date.slice(0, 10) : "";
-    if (!cid || !sid || !links.has(cid) || !stores.has(sid) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) { daysNotCompared++; continue; }
+    const id = dayIds.ids[k];
+    if (!id || dayIds.shared.has(id) || !cid || !sid || !links.has(cid) || !stores.has(sid) || !realDay(date)) { daysNotCompared++; continue; }
     days.push({ ...(row as unknown as LegacyDayRow), candidate_id: cid, store_id: sid, date });
   }
   return { placements, sessions, decisions, legacyRefs: refs, issues, unplaced: unplaced.sort(), unplacedUnlinked, unaccounted, people: people.size, dayGroups,

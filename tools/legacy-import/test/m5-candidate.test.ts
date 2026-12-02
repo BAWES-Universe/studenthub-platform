@@ -284,12 +284,16 @@ test("day totals compare legacy days of linked candidates at mapped stores with 
     candidate_working_date: [day("w-1", 1, 10, "2026-11-01", 5400, 1, 0, 1), day("w-2", 1, 10, "2026-11-02", 600, 0, 1, 0),
       day("w-9", 9, 10, "2026-11-01", 60, 1, 0, 0), day("w-u", 1, 99, "2026-11-01", 60, 1, 0, 0), day("w-x", 1, 10, "not a date", 60, 1, 0, 0),
       { ...day("w-n", 1, 10, "2026-11-01", 60, 1, 0, 0), candidate_id: null },
+      // No usable day id, an id two rows share, and shape-valid non-dates: none is compared.
+      day("", 1, 10, "2026-11-06", 60, 1, 0, 0), { ...day("x", 1, 10, "2026-11-06", 60, 1, 0, 0), cwd_uuid: undefined },
+      day("w-d", 1, 10, "2026-11-07", 60, 1, 0, 0), day("w-d", 1, 10, "2026-11-08", 60, 1, 0, 0),
+      day("w-31", 1, 10, "2026-02-31", 60, 1, 0, 0), day("w-13", 1, 10, "2026-13-01", 60, 1, 0, 0),
       // Store 20 appears only in the day table: it is still looked up, mapped and compared.
       day("w-20", 1, 20, "2026-11-05", 900, 1, 0, 0)],
   });
   assert.ok(candidateLookupIds(rows).stores.includes("20"), "a store only the day table names is looked up");
   const plan = planCandidateWork(rows, new Map([["1", "p1"], ["2", "p2"]]), STORES);
-  assert.deepEqual([plan.days.map((d) => d.cwd_uuid), plan.daysNotCompared], [["w-1", "w-2", "w-20"], 4], "unlinked, unmapped, unusable-id and undated days are counted, not compared");
+  assert.deepEqual([plan.days.map((d) => d.cwd_uuid), plan.daysNotCompared], [["w-1", "w-2", "w-20"], 10], "unlinked, unmapped, unusable or shared ids and non-dates are counted, not compared");
   const asked: string[][] = [];
   const store = { candidateSessionTotals: async (refs: readonly string[]) => {
     asked.push([...refs]);
@@ -305,5 +309,5 @@ test("day totals compare legacy days of linked candidates at mapped stores with 
   assert.deepEqual(drift.map((d) => [d.legacyId, d.workDate, d.field]),
     [["w-2", "2026-11-02", "missing_here"], [null, "2026-11-03", "missing_in_legacy"], ["w-20", "2026-11-05", "missing_here"]],
     "1 November matches across statuses; a legacy day with nothing here and a day here legacy lacks are both listed");
-  assert.deepEqual(counts, { compared: 3, notCompared: 4, drift: { missing_here: 2, missing_in_legacy: 1 }, clean: false });
+  assert.deepEqual(counts, { compared: 3, notCompared: 10, drift: { missing_here: 2, missing_in_legacy: 1 }, clean: false });
 });
