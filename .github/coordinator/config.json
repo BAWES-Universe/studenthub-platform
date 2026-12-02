@@ -54,9 +54,8 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-784",
-      "SHU-785",
-      "SHU-786"
+      "SHU-796",
+      "SHU-797"
     ]
   },
   "adapter_pause_map": {},
@@ -10458,6 +10457,40 @@
         "apps/gateway/src/reference-data-page.ts",
         "apps/gateway/test/reference-data-entry.test.ts",
         "apps/gateway/test/reference-data-entry-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-796",
+      "authorization_ref": "SHU-796",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), release matrix O-09 and A-08 suggestion half: the read-only pipeline card page at /recruit/staff/requests/:requestId/cards/:cardId over the existing pipeline view(), inheriting the pipeline page authorization; legacy staff GET v1/suggestion/<id>; no form; edits only pipeline-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-797.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/pipeline-http.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail.test.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/pipeline-http.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail.test.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-797",
+      "authorization_ref": "SHU-797",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane A3 detail half: the read-only company contact page at /workspace/companies/:orgId/contacts/:contactId over the existing contacts view(), inheriting the contacts list authorization; legacy staff GET v1/company-contact/<id>; no form; edits only company-contacts.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-796.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/company-contacts.ts",
+        "apps/gateway/test/company-contact-detail.test.ts",
+        "apps/gateway/test/company-contact-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/company-contacts.ts",
+        "apps/gateway/test/company-contact-detail.test.ts",
+        "apps/gateway/test/company-contact-detail-mutations.mjs"
       ]
     }
   ],

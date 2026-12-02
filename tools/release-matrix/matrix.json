@@ -980,7 +980,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-20): employer document delivery by signed link; no store page"
+          "note": "built in review: /workspace/stores/:storeId/candidates/:id/documents lists the photo and CV of a person placed at the manager's store (now or later) and opens each through a 60-second signed store link, audited on issue and delivery (migration 0411); civil ID images are not offered to stores (decision D1)"
         },
         "verified": {
           "state": "open"
@@ -1003,10 +1003,17 @@
     "A-02": {
       "lane": "people",
       "subject": "`/people/candidates/:id/lifecycle`",
+      "served": [
+        {
+          "route": "/workspace/people/:personId/lifecycle",
+          "test": "apps/gateway/test/person-lifecycle.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-20): pause and resume only"
+          "note": "partly built: pause and resume (audit 2026-11-20); warnings and tags in review, PR #795 at a502e1c1, served at /workspace/people/:personId/lifecycle (the subject's /people/candidates/:id/lifecycle is not served and not aliased) for operator staff and admin: a warning is always saved and its notice email is queued and sent only for a verified current address (shown as none, queued, delivered or not delivered), corrections keep the earlier wording, tags need a reason and are removed once with the row kept; merge and restore pending (slice 2)"
         },
         "verified": {
           "state": "open"
@@ -1135,10 +1142,22 @@
     "A-10": {
       "lane": "recruit",
       "subject": "`/recruiting/matches`, `/recruiting/jobs`",
+      "served": [
+        {
+          "route": "/recruit/staff/matches",
+          "test": "apps/gateway/test/recruit-matches.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/recruit/staff/jobs",
+          "test": "apps/gateway/test/recruit-matches.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page"
+          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page. /recruiting/jobs is served by the existing /recruit/staff/jobs page; /recruiting/matches by the new /recruit/staff/matches page. Built: PR #796 at ee64ac5c8972cf5da7c25a622ddd5aede27f9629"
         },
         "verified": {
           "state": "open"
