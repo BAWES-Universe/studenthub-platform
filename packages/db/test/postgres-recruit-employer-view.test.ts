@@ -168,6 +168,10 @@ test("REC5_MATCHES a request's matches page: its own company only, suggestions a
   const last = (await requests.matches(s.owner, s.requestId))!.rows.at(-1)!;
   assert.deepEqual([last.kind, last.person_principal_id, last.person_name, last.status], ["suggested", null, fulltimerName, "suggested"], "REC5_MATCHES full-timer by name");
   assert.ok((await requests.get(s.owner, s.requestId))!.people.some((p) => p.person_principal_id === null && p.person_name === fulltimerName), "the People panel shows the same full-timer");
+  // The request page offers the matches link to the company only; operator staff read the request without it.
+  assert.equal((await requests.get(s.owner, s.requestId))!.canSeeMatches, true, "REC5_MATCHES the company gets the link");
+  assert.equal((await requests.get(s.staff, s.requestId))!.canSeeMatches, false, "REC5_MATCHES staff read the request without the link");
+  assert.notEqual((await requests.get(s.recruiter, s.requestId))?.canSeeMatches, true, "REC5_MATCHES the recruiter gets no link");
   // Anyone outside the company: another company's owner, operator staff, the assigned recruiter, the person themself.
   const other = await setup();
   for (const who of [other.owner, s.staff, s.recruiter, noor]) assert.equal(await requests.matches(who, s.requestId), null, "REC5_MATCHES outsiders refused");
@@ -177,4 +181,5 @@ test("REC5_MATCHES a request's matches page: its own company only, suggestions a
   assert.deepEqual((await requests.matches(s.owner, s.requestId))!.rows.map((r) => r.person_principal_id), [both, sara, null], "REC5_MATCHES paused hidden");
   const unwired = new PostgresRecruitRequestsStore({ ...requests.options, companyDecision: undefined });
   assert.equal(await unwired.matches(s.owner, s.requestId), null, "without the company rule nobody is let in");
+  assert.equal((await unwired.get(s.owner, s.requestId))!.canSeeMatches, false, "without the company rule nobody gets the link");
 });

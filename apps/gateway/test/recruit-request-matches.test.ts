@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { createSyntheticLoginRig } from "@studenthub/login-contract";
 import { createGatewayServer, createLoginApplication } from "../src/index.js";
-import { createRecruitRequests, renderRequestPage, type RecruitRequestsStore, type RequestMatchRow } from "../src/recruit/requests-http.js";
+import { createRecruitRequests, type RecruitRequestsStore, type RequestMatchRow } from "../src/recruit/requests-http.js";
+import type { RequestRow } from "../../../packages/recruit/src/index.js";
 
 // O-09 a request's matches page for its own company. Synthetic people, companies and requests only.
 const sessions = { owner: "a".repeat(43), other: "b".repeat(43), staff: "c".repeat(43) };
@@ -19,7 +20,16 @@ async function fixture(t: TestContext, option: { failing?: boolean; more?: boole
   const rig = createSyntheticLoginRig(createLoginApplication);
   for (const [personId, id] of Object.entries(sessions)) await rig.sessions.put({ id, personId });
   const calls: string[] = [];
+  const row: RequestRow = {
+    id: REQ, org_id: "org-1", org_name: "Sultan <Co>", store_id: "store-1", store_name: "Avenues", position_title: "Cashier & host", description: "d", compensation_text: "c",
+    position_type: "part_time", headcount: 1, period_start: null, period_end: null, pay_model: null, gender: "any", location: null, priority: 0, status: "open", close_reason: null,
+    assigned: false, created_at: "2026-11-17T10:00:00.000Z", updated_at: "2026-11-17T10:00:00.000Z", cursor_at: "2026-11-17T10:00:00.000000Z",
+  };
   const store = {
+    // The request page itself: the company reads it with the matches rule, operator staff read it without.
+    get: async (principalId: string, requestId: string) => requestId === REQ && (principalId === "owner" || principalId === "staff")
+      ? { request: row, events: [], canTransition: false, canSeeMatches: principalId === "owner", people: [] }
+      : null,
     matches: option.unwired ? undefined : async (principalId: string, requestId: string) => {
       calls.push(`${principalId}:${requestId}`);
       if (option.failing) throw new Error("database down");
@@ -96,7 +106,14 @@ test("REQMATCH_QUIET a failing read, an unwired store or no recruit area answers
   assert.equal((await (await fixture(t, { configured: false })).request(`/recruit/requests/${REQ}/matches`, "owner")).status, 503);
 });
 
-test("REQMATCH_LINK the request page links its matches page", () => {
-  const page = renderRequestPage({ request: { requestId: REQ, orgId: "org-1", organizationName: "S", storeName: "A", status: "open", closeReason: null, headcount: 1, positionType: "part_time", periodStart: null, periodEnd: null, payModel: null, compensationText: "c", gender: "any", location: null, priority: 0, assigned: false, description: "d", positionTitle: "Cashier", allowedTransitions: [] } as never, activity: [] });
-  assert.ok(page.includes(`<a class="text-link" href="/recruit/requests/${REQ}/matches">Matches</a>`), "REQMATCH_LINK request links matches");
+test("REQMATCH_LINK the request page links its matches page for the company only, not for a staff-only reader", async (t) => {
+  const f = await fixture(t), link = `<a class="text-link" href="/recruit/requests/${REQ}/matches">Matches</a>`;
+  const company = await f.request(`/recruit/requests/${REQ}`, "owner"), staff = await f.request(`/recruit/requests/${REQ}`, "staff");
+  assert.equal(company.status, 200); assert.equal(staff.status, 200);
+  assert.ok((await company.text()).includes(link), "REQMATCH_LINK request links matches");
+  const staffPage = await staff.text();
+  assert.ok(staffPage.includes(`/recruit/requests/${REQ}/applications`), "the staff page is the request page");
+  assert.equal(staffPage.includes(`/recruit/requests/${REQ}/matches`), false, "REQMATCH_LINK staff see no matches link");
+  const json = await (await f.request(`/recruit/requests/${REQ}`, "staff", {}, "application/json")).json() as { matches: boolean };
+  assert.equal(json.matches, false);
 });

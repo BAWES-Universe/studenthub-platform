@@ -43,7 +43,9 @@ export interface RecruitStoreOption { readonly store_id: string; readonly name: 
 
 export type RecruitRequestCreateResult = { kind: "created"; requestId: string } | { kind: "not_found" };
 export type RecruitRequestTransitionResult = { kind: "transitioned"; status: Status } | { kind: "not_found" } | { kind: "refused"; status: Status };
-export type RecruitRequestDetail = { readonly request: RecruitRequestRecord; readonly events: readonly RecruitRequestEventRecord[]; readonly canTransition: boolean; readonly people: readonly RecruitRequestPersonRecord[] };
+export type RecruitRequestDetail = { readonly request: RecruitRequestRecord; readonly events: readonly RecruitRequestEventRecord[]; readonly canTransition: boolean; readonly people: readonly RecruitRequestPersonRecord[];
+  /** True only when the caller reads the request through its company's own grants, the matches page's rule. */
+  readonly canSeeMatches: boolean };
 /** People suggested to or working through the request, as the company sees them (R4); withdrawn cards are left out. */
 export type RecruitRequestPersonLink = { readonly stage: string | null; readonly invitation_status: string | null };
 export type RecruitRequestPersonProfile = {
@@ -208,7 +210,7 @@ export class PostgresRecruitRequestsStore {
       `SELECT ${COLUMNS}, r.assigned_recruiter_principal_id AS assignee FROM ${FROM} WHERE r.id = $1::uuid`, [requestId])).rows[0];
     if (!found) return null;
     const { assignee, ...row } = found;
-    const [read, transition, internal] = await this.#allowed(this.#pool, principalId, row.org_id, [this.options.readDecision, this.options.transitionDecision, this.#seesPaused(principalId, assignee)]);
+    const [read, transition, internal, company] = await this.#allowed(this.#pool, principalId, row.org_id, [this.options.readDecision, this.options.transitionDecision, this.#seesPaused(principalId, assignee), this.options.companyDecision ?? (() => false)]);
     if (!read) return null;
     const [events, people] = await Promise.all([
       this.#pool.query<RecruitRequestEventRecord>(
@@ -220,7 +222,7 @@ export class PostgresRecruitRequestsStore {
     ]);
     // The company does not see paused people on its request; operator staff and the pipeline authority do.
     const hidden = internal ? new Set<string>() : await this.options.paused(people.rows.flatMap((p) => p.person_principal_id ? [p.person_principal_id] : []));
-    return { request: row, events: events.rows, canTransition: Boolean(transition), people: people.rows.filter((p) => !p.person_principal_id || !hidden.has(p.person_principal_id)) };
+    return { request: row, events: events.rows, canTransition: Boolean(transition), canSeeMatches: Boolean(company), people: people.rows.filter((p) => !p.person_principal_id || !hidden.has(p.person_principal_id)) };
   }
 
   /**

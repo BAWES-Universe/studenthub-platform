@@ -16,6 +16,7 @@ const cases = [
   [page, "hide the cap", "REQMATCH_MORE", "REQMATCH_MORE the cap is shown", "+ (b.more ? `<p role=\"status\">Only the", "+ (false ? `<p role=\"status\">Only the"],
   [page, "answer a failing read as not found", "REQMATCH_QUIET", "REQMATCH_QUIET a failing read is unavailable", "    catch {\n        if (!res.headersSent)\n            unavailable();", "    catch {\n        if (!res.headersSent)\n            writeNotFound(req, res);"],
   [page, "drop the link from the request page", "REQMATCH_LINK", "REQMATCH_LINK request links matches", '<a class="text-link" href="/recruit/requests/${html(r.requestId)}/matches">Matches</a> · ', ""],
+  [page, "show the link to every reader", "REQMATCH_LINK", "REQMATCH_LINK staff see no matches link", "${body.matches ? `<a", "${true ? `<a"],
 ];
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function run(prefix, swaps) { const register = `import{register}from"node:module";register(${JSON.stringify(hook)},{data:${JSON.stringify(swaps)}});`; const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(register)}`, "--test", "--test-reporter=tap", `--test-name-pattern=^${escape(prefix)} `, suite], { encoding: "utf8", timeout: 60000 }); assert.equal(result.error, undefined, `${prefix} runner must execute`); return { ...result, output: result.stdout + result.stderr }; }
