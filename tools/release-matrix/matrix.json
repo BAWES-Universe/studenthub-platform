@@ -1186,7 +1186,7 @@
       "served": [
         {
           "route": "/recruit/staff/requests",
-          "test": "apps/gateway/test/recruit-pipeline-http.test.ts",
+          "test": "apps/gateway/test/recruit-requests-http.test.ts",
           "via": "handler"
         },
         {
@@ -1198,7 +1198,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (2026-12-02): request list /recruit/staff/requests and the story view's pipeline (assignment, cards, invitations, notes) at /recruit/staff/requests/:requestId are on main, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; legacy story status and a recruiter's active story (/story/change-story-status, /story/active-story, my-work) have no page or test on main and go to the recruit lane"
+          "note": "partly built (2026-12-02): request list /recruit/staff/requests (recruit-requests-http.test.ts) and the story view's pipeline (recruit-pipeline-http.test.ts) (assignment, cards, invitations, notes) at /recruit/staff/requests/:requestId are on main, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; legacy story status and a recruiter's active story (/story/change-story-status, /story/active-story, my-work) have no page or test on main and go to the recruit lane"
         },
         "verified": {
           "state": "open"
