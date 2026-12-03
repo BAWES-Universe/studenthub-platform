@@ -290,6 +290,9 @@ function harness(opts: HarnessOptions = {}): Harness {
         importPlacements: write("work_assignments", "candidatework"), importSessions: write("work_sessions", "candidatework"),
         importDecisions: write("work_decisions", "candidatework"),
         reconcileCandidateImport: async (table, refs, reported = [], held = []) => ({ ...reconcile(table, refs, reported, held), table }),
+        // Every session this fake stored, as the work lane's import store reads it back: 2 November 09:00 to 10:00, approved.
+        candidateSessionTotals: async (refs) => refs.filter((r) => (db.staffImported.get("work_sessions") ?? new Set()).has(r))
+          .map((legacyRef) => ({ legacyRef, workDate: "2026-11-01", status: "approved" as const, seconds: 3600 })),
       };
       function reconcile(table: string, refs: readonly string[], reported: readonly string[], held: readonly string[]) {
         const here = db.staffImported.get(table) ?? new Set<string>();
@@ -1697,7 +1700,12 @@ const candidateSources = () => ({
   ],
   candidate_work_log_feedback: [{ cwlf_uuid: "f-7", candidate_id: 7, store_id: 3, date: "2026-11-01", candidate_working_hour_uuid: "h-7", status: 1,
     note: `${SECRET} feedback`, reason: null, is_public: 0, rating: 5, created_by: 4, created_at: "2026-11-01 12:00:00" }],
-  candidate_working_date: [],
+  // 1 November matches the imported session; legacy also counts an hour on 2 November nothing here holds; candidate 8 is unlinked.
+  candidate_working_date: [
+    { cwd_uuid: "cwd-7a", candidate_id: 7, store_id: 3, date: "2026-11-01", total_time: 3600, total_approved: 1, total_pending: 0, total_rejected: 0 },
+    { cwd_uuid: "cwd-7b", candidate_id: 7, store_id: 3, date: "2026-11-02", total_time: 3600, total_approved: 1, total_pending: 0, total_rejected: 0 },
+    { cwd_uuid: "cwd-8", candidate_id: 8, store_id: 3, date: "2026-11-01", total_time: 3600, total_approved: 0, total_pending: 1, total_rejected: 0 },
+  ],
 }) as unknown as M4Sources;
 const candidateDb = () => ({ ...fakeDb(), candidateLinks: new Map([["7", "principal-cand-7"]]),
   storeMap: new Map([["3", { storeId: "0b1c2d3e-4f50-4a6b-8c7d-8e9f0a1b2c3d", orgId: "company-3" }]]) });
@@ -1716,15 +1724,17 @@ test("candidatework imports linked candidates' hours at mapped stores, reports t
     assert.equal(r.candidateWork!.tables.work_assignments.inserted, 1);
     assert.equal(r.candidateWork!.tables.work_decisions.inserted, 1);
     assert.deepEqual([r.candidateWork!.clean, r.candidateWork!.complete], [false, true], "an unlinked candidate is explained, not clean");
+    assert.deepEqual(r.candidateWork!.days, { compared: 2, notCompared: 1, drift: { missing_here: 1 }, clean: false }, "day totals: counts only");
     const order = ["work_assignments", "work_sessions", "work_decisions"].map((t) => h.calls.indexOf(`candidatework.${t}:1`));
     assert.ok(order.every((i) => i >= 0) && order[0]! < order[1]! && order[1]! < order[2]!, "placements, then sessions, then decisions");
     assert.equal(db.writer, null, "the writer lock is released");
     assert.equal(h.state.locked, false, "the refresh lock is released");
     const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.candidatework.report.json`), "utf8"));
     assert.deepEqual(report.tables.work_sessions.skipped, ["cwh:h-8"]);
+    assert.deepEqual(report.dayDrift.map((d: { legacyId: string; field: string }) => [d.legacyId, d.field]), [["cwd-7b", "missing_here"]], "the private report names the drifted day");
     const everything = [JSON.stringify(r), JSON.stringify(report), h.out.join("\n"), h.err.join("\n")].join("\n");
     assert.ok(!everything.includes(SECRET) && !everything.includes("29.37") && !everything.includes("principal-cand-7"), "no text, place or principal leaves the run");
-    assert.ok(!JSON.stringify(r).includes("h-8"), "the receipt holds no legacy ref");
+    assert.ok(!JSON.stringify(r).includes("h-8") && !JSON.stringify(r).includes("cwd-"), "the receipt holds no legacy ref");
     cleanup(h);
     const again = harness({ dir: provenancedDir(), db, rows: candidateSources(), env: staffEnv });
     assert.equal(await main(["candidatework"], again.deps), 0, again.err.join(" "));
