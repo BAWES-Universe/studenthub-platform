@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import pg from "pg";
+import { runMigrations } from "@studenthub/db";
+import { PostgresLegacyPayHistoryStore, type LegacyPayHistoryTransferRow } from "../src/import/legacy-pay-history.js";
+import { planPayHistory, reconcilePayHistory, type M5PaySources, type PayHistoryPlan } from "../../../tools/legacy-import/src/m5-pay.js";
+
+// Synthetic rows only: every id below is invented and unique per run.
+const URL = process.env.DATABASE_URL ?? "";
+let pool: pg.Pool, store: PostgresLegacyPayHistoryStore;
+let person1: string, person2: string, org7: string, org8: string, store10: string, store20: string;
+
+before(async () => {
+  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
+  pool = new pg.Pool({ connectionString: URL });
+  await runMigrations(pool);
+  store = new PostgresLegacyPayHistoryStore(pool);
+  person1 = `m5-person-${randomUUID()}`; person2 = `m5-person-${randomUUID()}`; org7 = `m5-org-${randomUUID()}`; org8 = `m5-org-${randomUUID()}`;
+  store10 = randomUUID(); store20 = randomUUID();
+  for (const id of [person1, person2]) await pool.query("INSERT INTO principals(id) VALUES($1)", [id]);
+  for (const id of [org7, org8]) await pool.query("INSERT INTO organizations(id,name) VALUES($1,$1)", [id]);
+  for (const [id, org] of [[store10, org7], [store20, org8]] as const) {
+    await pool.query("INSERT INTO organization_stores(id,org_id,name,created_by_ref,updated_by_ref) VALUES($1,$2,'Synthetic shop',$3,$3)", [id, org, "a".repeat(64)]);
+  }
+});
+after(async () => { await store.close(); await pool.end(); });
+
+// Legacy ids unique to this run, so runs never meet in the shared test database.
+let next = 1_000_000_000 + Math.floor(Math.random() * 8_000_000_000);
+const id = () => next++;
+const transfer = (tid: number, extra: Record<string, unknown> = {}) => ({
+  transfer_id: tid, parent_transfer_id: null, company_id: 7, total: "21.500", company_total: "30.000", currency_code: "KWD", transfer_status: 4,
+  start_date: "2026-10-01", end_date: "2026-10-31 23:59:59", deleted: 0, ...extra,
+});
+const line = (lid: number, tid: number, extra: Record<string, unknown> = {}) => ({
+  tc_id: lid, deleted: 0, transfer_id: tid, candidate_id: 1, store_id: 10, company_id: 7, contract_uuid: null,
+  candidate_hourly_rate: "2.000", hours: 8, minutes: 30, seconds: 0, bonus: "5.000", bonus_commission: "0.500",
+  candidate_total: "21.500", company_total: "30.000", currency_code: "KWD", paid: 1, ...extra,
+});
+const plan = (s: Pick<M5PaySources, "transfer" | "transfer_candidate">): PayHistoryPlan => planPayHistory({ ...s, contract: [] },
+  new Map([["1", person1], ["2", person2]]),
+  new Map([["10", { storeId: store10, orgId: org7 }], ["20", { storeId: store20, orgId: org8 }]]),
+  new Map([["7", org7], ["8", org8]]));
+/** One complete transfer with one line, planned. */
+const one = (extra: Record<string, unknown> = {}) => { const t = id(); return plan({ transfer: [transfer(t, extra)], transfer_candidate: [line(id(), t)] }).transfers[0]!; };
+/** A parent of company 7 with a child for sub-company 8: lines of both companies on the parent. */
+const grouped = () => {
+  const p = id(), c = id();
+  return plan({
+    transfer: [transfer(p, { total: "43.000", company_total: "60.000" }), transfer(c, { parent_transfer_id: p, company_id: 8, start_date: null, end_date: null })],
+    transfer_candidate: [line(id(), p), line(id(), p, { candidate_id: 2, store_id: 20, company_id: 8 })],
+  });
+};
+const only = (p: PayHistoryPlan, refs: readonly string[]) => {
+  const want = new Set(refs);
+  const stored = { transfers: [] as { legacyRef: string; digest: string }[], lines: [] as { legacyRef: string; digest: string; candidateTotal: string; companyTotal: string; settled: boolean }[] };
+  return store.stored().then((s) => {
+    stored.transfers = s.transfers.filter((t) => want.has(t.legacyRef));
+    const lineRefs = new Set(p.transfers.filter((t) => want.has(t.legacyRef)).flatMap((t) => t.lines.map((l) => l.legacyRef)));
+    stored.lines = s.lines.filter((l) => lineRefs.has(l.legacyRef));
+    return stored;
+  });
+};
+
+test("M5_PAY_STORE: a planned transfer is written whole, a replay is unchanged, and the stored model reconciles exactly", async () => {
+  const p = grouped();
+  assert.deepEqual([p.held.transfers, p.held.lines], [[], []]);
+  const [t] = p.transfers;
+  const first = await store.importTransfers(p.transfers);
+  assert.deepEqual([first.inserted, first.unchanged, first.conflicts, first.refused], [1, 0, [], []]);
+  const again = await store.importTransfers(p.transfers);
+  assert.deepEqual([again.inserted, again.unchanged], [0, 1]);
+  const { rows: children } = await pool.query("SELECT legacy_transfer_id, org_id, legacy_status FROM legacy_pay_history_children WHERE transfer_ref = $1", [t!.legacyRef]);
+  assert.deepEqual(children, t!.children.map((c) => ({ legacy_transfer_id: c.legacyTransferId, org_id: c.orgId, legacy_status: c.legacyStatus })));
+  const { rows: lines } = await pool.query("SELECT org_id, source, settled FROM legacy_pay_history_lines WHERE transfer_ref = $1 ORDER BY legacy_ref", [t!.legacyRef]);
+  assert.deepEqual(lines, [{ org_id: org7, source: "legacy", settled: true }, { org_id: org8, source: "legacy", settled: true }]);
+  // The stored model, read back from the persisted fields, reconciles to the plan exactly.
+  const r = reconcilePayHistory(p, await only(p, [t!.legacyRef]));
+  assert.equal(r.storeMatchesPlan, true);
+  assert.deepEqual([r.lines.amountDiffers, r.lines.settlementDiffers, r.lines.badAmount], [[], [], []]);
+});
+
+test("M5_PAY_STORE_CONFLICT: legacy changed since an earlier run is a conflict with both digests, never an overwrite", async () => {
+  const tid = id(), lid = id();
+  const before = plan({ transfer: [transfer(tid)], transfer_candidate: [line(lid, tid)] });
+  await store.importTransfers(before.transfers);
+  const moved = plan({ transfer: [transfer(tid, { transfer_status: 3 })], transfer_candidate: [line(lid, tid)] });
+  const r = await store.importTransfers(moved.transfers);
+  assert.deepEqual(r.conflicts, [{ legacyRef: `lht:${tid}`, existingDigest: before.transfers[0]!.digest, incomingDigest: moved.transfers[0]!.digest }]);
+  const { rows } = await pool.query("SELECT legacy_status FROM legacy_pay_history_transfers WHERE legacy_ref = $1", [`lht:${tid}`]);
+  assert.equal(rows[0].legacy_status, "complete");
+  // The reconciliation sees the stored digest differ, and the stored line no longer settled under the new plan.
+  const rec = reconcilePayHistory(moved, await only(moved, [`lht:${tid}`]));
+  assert.deepEqual([rec.transfers.changed, rec.lines.settlementDiffers, rec.storeMatchesPlan], [[`lht:${tid}`], [`lhl:${lid}`], false]);
+});
+
+test("M5_PAY_STORE_REFUSED: a transfer the tables refuse is reported by code and written not at all; the batch goes on", async () => {
+  const good = one();
+  const base = grouped().transfers[0]!;
+  const unknownPerson: LegacyPayHistoryTransferRow = { ...base, lines: base.lines.map((l, i) => i === 1 ? { ...l, personId: `m5-nobody-${randomUUID()}` } : l) };
+  const tid = id(), lid = id();
+  const owner = plan({ transfer: [transfer(tid)], transfer_candidate: [line(lid, tid)] }).transfers[0]!;
+  await store.importTransfers([owner]);
+  const thief = one();
+  const stolen: LegacyPayHistoryTransferRow = { ...thief, lines: [{ ...owner.lines[0]!, digest: "e".repeat(64) }] };
+  const badStatus = { ...one(), legacyStatus: "draft" } as unknown as LegacyPayHistoryTransferRow;
+  const refMismatch: LegacyPayHistoryTransferRow = { ...base, legacyRef: `lht:${id()}` };
+  const notTagged = { ...one(), source: "pay" } as unknown as LegacyPayHistoryTransferRow;
+  const r = await store.importTransfers([unknownPerson, stolen, badStatus, refMismatch, notTagged, good]);
+  assert.deepEqual(r.refused.map((x) => x.code), ["missing_reference", "line_taken", "invalid", "invalid", "invalid"]);
+  assert.equal(r.inserted, 1);
+  for (const t of [unknownPerson, stolen, badStatus]) {
+    const { rows } = await pool.query("SELECT count(*)::int AS n FROM legacy_pay_history_transfers WHERE legacy_ref = $1", [t.legacyRef]);
+    assert.equal(rows[0].n, 0, t.legacyRef);
+  }
+});
+
+test("M5_PAY_STORE_FROZEN: imported history refuses any update, delete or truncate", async () => {
+  const t = one(), tid = t.legacyTransferId, lid = t.lines[0]!.legacyLineId;
+  assert.equal((await store.importTransfers([t])).inserted, 1);
+  const frozen = /legacy pay history is immutable/;
+  await assert.rejects(pool.query("UPDATE legacy_pay_history_lines SET settled = false WHERE legacy_ref = $1", [`lhl:${lid}`]), frozen);
+  await assert.rejects(pool.query("UPDATE legacy_pay_history_transfers SET candidate_total = 0 WHERE legacy_transfer_id = $1", [tid]), frozen);
+  await assert.rejects(pool.query("DELETE FROM legacy_pay_history_lines WHERE legacy_ref = $1", [`lhl:${lid}`]), frozen);
+  await assert.rejects(pool.query("TRUNCATE legacy_pay_history_lines"), frozen);
+});
+
+test("M5_PAY_STORE_APART: no pay table references the read model and the read model references no pay table", async () => {
+  const { rows } = await pool.query<{ child: string; parent: string }>(`SELECT conrelid::regclass::text AS child, confrelid::regclass::text AS parent
+    FROM pg_constraint WHERE contype = 'f' AND (conrelid::regclass::text LIKE 'legacy_pay_history_%' OR confrelid::regclass::text LIKE 'legacy_pay_history_%')`);
+  const pay = /^(pay_|payroll|bank_|invoice|billing|finance|legacy_invoice)/;
+  assert.ok(rows.length > 0);
+  for (const r of rows) assert.ok(!pay.test(r.child) && !pay.test(r.parent), `${r.child} -> ${r.parent}`);
+  // Outside its own tables, no view, function or trigger in the database names the read model.
+  const { rows: uses } = await pool.query<{ name: string }>(`SELECT p.proname AS name FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND strpos(p.prosrc, 'legacy_pay_history') > 0
+    UNION ALL SELECT c.relname FROM pg_class c JOIN pg_rewrite w ON w.ev_class = c.oid WHERE c.relkind = 'v' AND strpos(pg_get_viewdef(c.oid), 'legacy_pay_history') > 0`);
+  assert.deepEqual(uses, []);
+});
