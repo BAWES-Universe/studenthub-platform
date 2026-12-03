@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { EVALUATION_DEPARTMENTS, type EvaluationBankPage, type EvaluationQuestionInput, type EvaluationQuestionRecord, type EvaluationQuestionRefusal, type EvaluationQuestionWriteResult } from "../../../../packages/reports/src/candidate-evaluations.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
+import { candidateEvaluationPdf } from "../../../../packages/reports/src/candidate-evaluation-pdf.js";
 import { EVALUATION_ANSWER_MAX, EVALUATION_QUESTIONS_MAX, type EvaluationDetail, type EvaluationFormPage, type EvaluationInput, type EvaluationRefusal, type PersonEvaluationsPage } from "../../../../packages/reports/src/candidate-evaluation-records.js";
+import type { EvaluationReportChoice, EvaluationReportQuery, EvaluationReportRefusal, EvaluationReportsPage } from "../../../../packages/reports/src/candidate-evaluation-reports.js";
 
 /**
  * GET /candidate-evaluations: the candidate evaluation question bank (contract A-30), for
@@ -15,7 +17,10 @@ import { EVALUATION_ANSWER_MAX, EVALUATION_QUESTIONS_MAX, type EvaluationDetail,
  * Staff also write evaluations: GET /candidate-evaluations/people/<person> lists a person's
  * evaluations with a department picker, and with `?department=N` the form for that department's
  * questions; POST there (same origin) saves it. GET /candidate-evaluations/evaluations/<id> shows
- * one. The department reports list and the PDF are later slices.
+ * one, and GET /candidate-evaluations/evaluations/<id>/pdf downloads it as a PDF.
+ *
+ * Operator admins also get GET /candidate-evaluations/reports: every evaluation, newest first, 50 a
+ * page, narrowed by `staff`, `person` and `department`. Everyone else gets the same not found.
  */
 export interface CandidateEvaluationsHttpService {
   bank(viewer: string): Promise<EvaluationBankPage | undefined>;
@@ -27,10 +32,11 @@ export interface CandidateEvaluationsHttpService {
   form(viewer: string, personId: string, department: string): Promise<EvaluationFormPage | undefined>;
   evaluation(viewer: string, id: string): Promise<EvaluationDetail | undefined>;
   createEvaluation(viewer: string, personId: string, input: EvaluationInput): Promise<{ id: string } | { refused: EvaluationRefusal } | undefined>;
+  reports(viewer: string, query: EvaluationReportQuery): Promise<EvaluationReportsPage | { refused: EvaluationReportRefusal } | undefined>;
 }
 
 export const CANDIDATE_EVALUATIONS_PATH = "/candidate-evaluations";
-const PEOPLE = `${CANDIDATE_EVALUATIONS_PATH}/people/`, EVALUATIONS = `${CANDIDATE_EVALUATIONS_PATH}/evaluations/`;
+const PEOPLE = `${CANDIDATE_EVALUATIONS_PATH}/people/`, EVALUATIONS = `${CANDIDATE_EVALUATIONS_PATH}/evaluations/`, REPORTS = `${CANDIDATE_EVALUATIONS_PATH}/reports`;
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 const REFUSAL: { readonly [K in EvaluationQuestionRefusal]: string } = {
@@ -94,7 +100,7 @@ function bankHtml(page: EvaluationBankPage, alert?: string): string {
     + `${page.questionCount} ${page.questionCount === 1 ? "question" : "questions"} in the bank.</p>`
     + (alert ? `<p role="alert">${esc(alert)}</p>` : "")
     + (page.questionCount ? departments + unassigned : `<p>No questions in the bank yet.</p>`)
-    + (page.canManage ? manageHtml(page) : "") + `</main>`;
+    + (page.canManage ? `<p><a href="${REPORTS}">All evaluations written</a></p>` + manageHtml(page) : "") + `</main>`;
 }
 
 // The largest valid form: a 225-unit question of 3-byte characters, each byte percent-encoded (9 characters a unit), five departments, the id, action and keys.
@@ -117,6 +123,7 @@ async function body(req: IncomingMessage): Promise<Body | null> {
 /** Handles the candidate evaluations path; false for any other path. `viewer` is the signed-in person, `origin` this gateway's for the POST same-origin check. */
 export async function handleCandidateEvaluations(req: IncomingMessage, res: ServerResponse, service: CandidateEvaluationsHttpService | undefined, path: string,
   viewer: () => Promise<string | undefined>, isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<boolean> {
+  if (path === REPORTS) return handleReports(req, res, service, viewer, isStaff);
   if (path !== CANDIDATE_EVALUATIONS_PATH) {
     if (!path.startsWith(PEOPLE) && !path.startsWith(EVALUATIONS)) return false;
     return handleRecords(req, res, service, path, viewer, isStaff, origin);
@@ -209,6 +216,7 @@ function evaluationHtml(e: EvaluationDetail): string {
     + `<dt>Period</dt><dd>${esc(e.startDate)} to ${esc(e.endDate)}</dd><dt>Average rating</dt><dd>${esc(e.averageRating)}</dd>`
     + `<dt>Written by</dt><dd>${e.staffName === null ? "Unknown" : esc(e.staffName)}</dd><dt>Written (Kuwait time)</dt><dd>${esc(e.createdAt)}</dd></dl>`
     + `<table><thead><tr><th scope="col">Question</th><th scope="col">Rating</th><th scope="col">Answer</th></tr></thead><tbody>${answers}</tbody></table>`
+    + `<p><a href="${EVALUATIONS}${esc(e.id)}/pdf">Download as PDF</a></p>`
     + `<p><a href="${personPath(e.personId)}">All evaluations of this person</a></p></main>`;
 }
 
@@ -245,7 +253,9 @@ async function handleRecords(req: IncomingMessage, res: ServerResponse, service:
   const person = service ? await viewer() : undefined;
   // Authorization first: everyone who is not staff gets the same not found, whatever the method or path.
   let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
-  const rest = path.startsWith(PEOPLE) ? path.slice(PEOPLE.length) : path.slice(EVALUATIONS.length);
+  let rest = path.startsWith(PEOPLE) ? path.slice(PEOPLE.length) : path.slice(EVALUATIONS.length);
+  const asPdf = path.startsWith(EVALUATIONS) && rest.endsWith("/pdf");
+  if (asPdf) rest = rest.slice(0, -"/pdf".length);
   let id: string | null = null; try { id = decodeURIComponent(rest); } catch { /* malformed: not found */ }
   if (!service || !person || !allowed || !id || id.includes("/") || id.length > 200 || /[\u0000-\u001f\u007f]/.test(id)) { if (posting) req.resume(); return notFound(req, res); }
   if (path.startsWith(EVALUATIONS)) {
@@ -253,6 +263,12 @@ async function handleRecords(req: IncomingMessage, res: ServerResponse, service:
     if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
     const e = await service.evaluation(person, id);
     if (!e) return notFound(req, res);
+    if (asPdf) {
+      const bytes = candidateEvaluationPdf(e);
+      res.writeHead(200, { "content-type": "application/pdf", "content-disposition": `attachment; filename="candidate-evaluation-${e.id}.pdf"`, "content-length": String(bytes.length),
+        "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
+      res.end(bytes); return true;
+    }
     if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", evaluation: e });
     writeHtml(res, 200, pageDocument("Candidate evaluation", evaluationHtml(e)), { "cache-control": "no-store" });
     return true;
@@ -282,5 +298,74 @@ async function handleRecords(req: IncomingMessage, res: ServerResponse, service:
   const form = department === null ? undefined : await service.form(person, id, department);
   if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", ...page, ...(form ? { form } : {}) });
   writeHtml(res, 200, pageDocument("Candidate evaluations", personHtml(page, form)), { "cache-control": "no-store" });
+  return true;
+}
+
+// ---- Reports list (slice 4) ----
+
+const REPORT_REFUSAL: { readonly [K in EvaluationReportRefusal]: string } = {
+  invalid_staff: "Choose a staff member from the list.",
+  invalid_person: "Choose a person from the list.",
+  invalid_department: "Choose a department from the list.",
+  invalid_page: "That page does not exist.",
+};
+
+function reportsLink(filter: EvaluationReportsPage["filter"], page: number): string {
+  const q = new URLSearchParams();
+  if (filter.staff !== null) q.set("staff", filter.staff);
+  if (filter.person !== null) q.set("person", filter.person);
+  if (filter.department !== null) q.set("department", String(filter.department));
+  if (page > 1) q.set("page", String(page));
+  const text = q.toString();
+  return esc(text ? `${REPORTS}?${text}` : REPORTS);
+}
+
+function choiceSelect(label: string, name: string, choices: readonly EvaluationReportChoice[], chosen: string | null, anyone: string): string {
+  return `<label>${label} <select name="${name}"><option value="">${anyone}</option>`
+    + choices.map(c => `<option value="${esc(c.id)}"${c.id === chosen ? " selected" : ""}>${nameOf(c.name)}</option>`).join("") + `</select></label>`;
+}
+
+function reportsHtml(page: EvaluationReportsPage): string {
+  const f = page.filter;
+  const filters = `<form method="get" action="${REPORTS}">`
+    + choiceSelect("Written by", "staff", page.staff, f.staff, "Any staff member") + " "
+    + choiceSelect("Person", "person", page.people, f.person, "Anyone") + " "
+    + `<label>Department <select name="department"><option value="">Any department</option>`
+    + EVALUATION_DEPARTMENTS.map(d => `<option value="${d.code}"${f.department === d.code ? " selected" : ""}>${esc(d.name)}</option>`).join("")
+    + `</select></label> <button type="submit">Show</button></form>`;
+  const rows = page.rows.map(e => `<tr><th scope="row"><a href="${EVALUATIONS}${esc(e.id)}">${esc(departmentName(e.department))}</a></th>`
+    + `<td><a href="${personPath(e.personId)}">${nameOf(e.personName)}</a></td><td>${esc(e.startDate)} to ${esc(e.endDate)}</td><td>${esc(e.averageRating)}</td>`
+    + `<td>${e.staffName === null ? "<small>Unknown</small>" : esc(e.staffName)}</td><td>${esc(e.createdAt)}</td></tr>`).join("");
+  const table = rows ? `<table><thead><tr><th scope="col">Department</th><th scope="col">Person</th><th scope="col">Period</th><th scope="col">Average rating</th><th scope="col">Written by</th><th scope="col">Written (Kuwait time)</th></tr></thead><tbody>${rows}</tbody></table>`
+    : `<p>${page.total ? "No evaluations on this page." : "No evaluations match."}</p>`;
+  const pager = page.pageCount > 1 ? `<nav aria-label="Pages"><p>Page ${f.page} of ${page.pageCount}.`
+    + (f.page > 1 ? ` <a rel="prev" href="${reportsLink(f, f.page - 1)}">Newer</a>` : "")
+    + (f.page < page.pageCount ? ` <a rel="next" href="${reportsLink(f, f.page + 1)}">Older</a>` : "") + `</p></nav>` : "";
+  return `<main><h1>Candidate evaluations written</h1>` + filters
+    + `<p>${page.total} ${page.total === 1 ? "evaluation" : "evaluations"}.</p>` + table + pager
+    + `<p><a href="${CANDIDATE_EVALUATIONS_PATH}">Question bank</a></p></main>`;
+}
+
+async function handleReports(req: IncomingMessage, res: ServerResponse, service: CandidateEvaluationsHttpService | undefined,
+  viewer: () => Promise<string | undefined>, isStaff: (viewer: string) => Promise<boolean>): Promise<true> {
+  req.resume();
+  const person = service ? await viewer() : undefined;
+  // Authorization first: everyone but operator admins gets the same not found, whatever the method or query.
+  let allowed = false; if (person && service) try { allowed = await isStaff(person) && await service.mayManage(person); } catch { /* treated as not allowed */ }
+  if (!service || !person || !allowed) return notFound(req, res);
+  if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
+  const params = new URL(req.url ?? "/", "http://gateway.invalid").searchParams, keys = [...params.keys()];
+  const malformed = keys.some(k => k !== "staff" && k !== "person" && k !== "department" && k !== "page") || new Set(keys).size !== keys.length;
+  const page = malformed ? { refused: "form" as const }
+    : await service.reports(person, { staff: params.get("staff"), person: params.get("person"), department: params.get("department"), page: params.get("page") });
+  if (!page) return notFound(req, res);
+  if ("refused" in page) {
+    if (!wantsHtml(req.headers.accept)) return json(res, 400, { status: "invalid", field: page.refused });
+    const alert = page.refused === "form" ? "Use the filters on this page." : REPORT_REFUSAL[page.refused];
+    writeHtml(res, 400, pageDocument("Candidate evaluations written", `<main><h1>Candidate evaluations written</h1><p role="alert">${esc(alert)}</p><p><a href="${REPORTS}">All evaluations written</a></p></main>`), { "cache-control": "no-store" });
+    return true;
+  }
+  if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", ...page });
+  writeHtml(res, 200, pageDocument("Candidate evaluations written", reportsHtml(page)), { "cache-control": "no-store" });
   return true;
 }
