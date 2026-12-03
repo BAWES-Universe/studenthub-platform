@@ -1502,6 +1502,14 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   assert.match(contracts["SHU-843"].acceptance, /an empty query and a query with only from or only to are accepted/, "SHU-224: SHU-843 accepts no bound and one bound, as rangeOf does");
   assert.match(contracts["SHU-843"].acceptance, /a query with any key other than from and to, or with from or to given more than once, answers 400 exactly as the recruiters page answers it/, "SHU-224: SHU-843 refuses only an unsupported or repeated key");
   assert.match(contracts["SHU-843"].brief, /only an unsupported or repeated key is refused/, "SHU-224: SHU-843's outcome reads the range as rangeOf does");
+  assert.match(contracts["SHU-843"].acceptance, /no query is today in Kuwait, a lone valid to is that one day, a lone valid from runs through today/, "SHU-224: SHU-843 inherits the service's range defaults");
+  assert.match(contracts["SHU-843"].acceptance, /the test pins the empty query, a lone from, a lone to and an explicit from and to/, "SHU-224: SHU-843 pins every accepted range shape");
+  assert.match(contracts["SHU-843"].acceptance, /the test pins a repeated from, an unknown key and a refused range/, "SHU-224: SHU-843 pins every refused range shape");
+  // Each detail page is reachable from its list (GPT on #393, 7383689261).
+  for (const [id, list] of [["SHU-842", "campaigns page"], ["SHU-843", "recruiters page"], ["SHU-844", "register page"]]) {
+    assert.match(contracts[id].acceptance, new RegExp(`on the ${list} now links to its page .*the test pins that link on the ${list}`), `SHU-224: ${id}'s list links to its page, pinned`);
+    assert.doesNotMatch(contracts[id].acceptance + contracts[id].brief, /may link to its page|an optional link/, `SHU-224: ${id}'s list link is required, not optional`);
+  }
   assert.deepEqual(queued, ["SHU-842", "SHU-843", "SHU-844"]);
   assert.deepEqual(config.card_lanes.slice(-8, -6).map((entry) => entry.id), ["SHU-821", "SHU-824"], "SHU-224: the SHU-804 and SHU-807 re-queue lanes stay where they were appended");
   assert.deepEqual(config.card_lanes.slice(-6, -4).map((entry) => entry.id), ["SHU-828", "SHU-829"], "SHU-224: the SHU-812 and SHU-813 re-queue lanes stay where they were appended");
