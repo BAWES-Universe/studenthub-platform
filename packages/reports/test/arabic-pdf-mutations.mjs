@@ -13,6 +13,7 @@ const cases = [
   [text, "arabic-text", "draw Arabic in reading order", "ARABIC_ORDER", "Arabic alone: reversed", "for (let level = max; level >= 1; level--)", "for (let level = max; level >= 99; level--)"],
   [text, "arabic-text", "leave brackets unmirrored", "ARABIC_ORDER", "brackets are mirrored", "levels[i] % 2 && MIRROR[s.out]", "false && MIRROR[s.out]"],
   [text, "arabic-text", "split a time at its colon", "ARABIC_ORDER", "a time keeps its order and its colon", 'if (resolved[i] === "N" && a === b &&', "if (false &&"],
+  [text, "arabic-text", "split an Arabic number at its decimal separator", "ARABIC_ORDER", "an Arabic decimal separator keeps an Arabic-Indic number whole", 'if (ARABIC_NUMBER_SEPARATOR.has(cp))\n        return "AN";', 'if (false)\n        return "AN";'],
   [text, "arabic-text", "let each wrapped line pick its own direction", "ARABIC_ORDER", "a right-to-left paragraph's line that starts in Latin", '(direction ?? (isRtlLine(text) ? "rtl" : "ltr"))', '(isRtlLine(text) ? "rtl" : "ltr")'],
   [pdf, "pdf", "leave marks where the pen is", "REPORTS_PDF_ARABIC", "the fatha is moved back over its letter and the pen returns", "parts.push(num(back), hex(g.id), num(-back));", "parts.push(hex(g.id));"],
   [pdf, "pdf", "embed the Arabic font in every document", "REPORTS_PDF", "no Arabic, no embedded font", "if (!used.size)\n            continue;", "if (false)\n            continue;"],

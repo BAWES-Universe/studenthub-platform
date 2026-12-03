@@ -31,6 +31,11 @@ test("ARABIC_ORDER a line runs in its first strong letter's direction; Latin and
   assert.equal(seen("Ali علي"), "Ali يلع", "Latin first, then the Arabic reversed");
   assert.equal(seen("علي Ali"), "Ali يلع", "Arabic first: the Latin word is at the left end, in its order");
   assert.equal(seen("الساعة 8:30 مساء"), "ءاسم 8:30 ةعاسلا", "a time keeps its order and its colon");
+  assert.equal(seen("١٢٫٥"), "١٢٫٥", "an Arabic decimal separator keeps an Arabic-Indic number whole: twelve and a half, not 5.12");
+  assert.equal(seen("١٬٢٣٤"), "١٬٢٣٤", "an Arabic thousands separator keeps the number whole: one thousand two hundred and thirty-four");
+  assert.equal(seen("الدرجة ١٢٫٥ من ٢٠"), "٢٠ نم ١٢٫٥ ةجردلا", "an Arabic decimal number inside Arabic text reads left to right in its place");
+  assert.equal(seen("المبلغ ١٬٢٣٤ دينار"), "رانيد ١٬٢٣٤ غلبملا", "an Arabic grouped number inside Arabic text reads left to right in its place");
+  assert.equal(seen("المعدل 12.5"), "12.5 لدعملا", "a European decimal number inside Arabic text stays whole");
   assert.equal(seen("عمره 25 سنة"), "ةنس 25 هرمع", "a number inside Arabic keeps its order");
   assert.equal(seen("خصم 50%"), "%50 مصخ", "after Arabic a number is an Arabic number: the sign is read after it, at its left (as UAX #9 does)");
   assert.equal(seen("Discount 50% off"), "Discount 50% off");
