@@ -52,7 +52,7 @@ export type RecruitAssignResult = { kind: "assigned" } | { kind: "not_found" } |
 export type RecruitAddCardResult = { kind: "added"; cardId: string } | { kind: "not_found" } | { kind: "request_not_open" } | { kind: "duplicate"; cardId: string };
 export type RecruitMoveResult = { kind: "moved"; stage: Stage } | { kind: "not_found" } | { kind: "refused"; stage: Stage } | { kind: "placement_refused"; code: string } | { kind: "subject_unavailable" };
 
-export interface RecruitPipelineCardRecord { id: string; person_principal_id: string | null; fulltimer_id: string | null; person_name: string | null; stage: Stage; updated_at: string }
+export interface RecruitPipelineCardRecord { id: string; person_principal_id: string | null; fulltimer_id: string | null; person_name: string | null; stage: Stage; updated_at: string; legacy_status: number | null; legacy_at: string | null }
 export interface RecruitPipelineEventRecord { card_id: string; from_stage: Stage | null; to_stage: Stage; actor_name: string | null; at: string }
 export interface RecruitPipelineDetail {
   readonly request: { id: string; org_id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null; imported: boolean };
@@ -224,7 +224,7 @@ export class PostgresRecruitPipelineStore {
     const canMove = authority && !request.imported;
     const [cards, events, recruiters] = await Promise.all([
       this.#pool.query<RecruitPipelineCardRecord>(
-        `SELECT c.id, c.person_principal_id, c.fulltimer_id, COALESCE(pp.display_name, p.display_name, f.name) AS person_name, c.stage, c.updated_at
+        `SELECT c.id, c.person_principal_id, c.fulltimer_id, COALESCE(pp.display_name, p.display_name, f.name) AS person_name, c.stage, c.updated_at, c.legacy_status, c.legacy_at
          FROM recruit_pipeline_cards c LEFT JOIN principals p ON p.id = c.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = c.person_principal_id
          LEFT JOIN recruit_fulltimers f ON f.id = c.fulltimer_id
          WHERE c.request_id = $1::uuid ORDER BY c.created_at, c.id`, [requestId]),

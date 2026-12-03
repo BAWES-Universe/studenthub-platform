@@ -44,6 +44,41 @@ export interface RecruitImportRequest {
   /** Legacy times as instants; null leaves the database's own time. */
   readonly createdAt: string | null;
   readonly updatedAt: string | null;
+  /**
+   * The recruiter legacy recorded and legacy's own assignment time (R2). Written at insert only when the person
+   * still holds a recruiter or staff grant (subtree) on an operator organization; otherwise the request is
+   * imported unassigned and the receipt says why. History: it gives no authority over the request (0462).
+   */
+  readonly recruiter?: { readonly principalId: string; readonly assignedAt: string } | null;
+}
+
+/**
+ * A legacy suggestion as the importer planned it (`tools/legacy-import/src/recruit-suggestions.ts`): a read-only card
+ * recording what legacy recorded (0462, 0463), bound to the exact request and full-timer the same run accepted.
+ */
+export interface RecruitImportSuggestion {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly requestUuid: string;
+  readonly requestDigest: string;
+  readonly subject: { readonly kind: "person"; readonly principalId: string } | { readonly kind: "fulltimer"; readonly fulltimerUuid: string; readonly fulltimerDigest: string };
+  readonly stage: "suggested" | "withdrawn" | "offered";
+  readonly legacyStatus: 1 | 2 | 3;
+  readonly suggestedAt: string | null;
+}
+export type RecruitImportSuggestionRefusal =
+  /** No imported request with this uuid, or one held with other data than this run planned. */
+  | "no_request" | "request_not_accepted"
+  /** No such person; no imported full-timer with this uuid, or one held with other data. */
+  | "no_person" | "no_fulltimer" | "fulltimer_not_accepted"
+  /** Another card already holds this person or full-timer on the request: never merged or overwritten. */
+  | "card_conflict"
+  | "invalid";
+export interface RecruitImportSuggestionResult {
+  readonly inserted: number;
+  readonly unchanged: number;
+  readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
+  readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportSuggestionRefusal }[];
 }
 
 export type RecruitImportRefusal =
@@ -56,6 +91,10 @@ export interface RecruitImportResult {
   readonly unchanged: number;
   readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
   readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportRefusal }[];
+}
+/** Requests also report those inserted without the recruiter the plan named, and why. */
+export interface RecruitImportRequestResult extends RecruitImportResult {
+  readonly unassigned: readonly { readonly legacyUuid: string; readonly code: "recruiter_ineligible" }[];
 }
 /**
  * Two questions, kept apart. Receipt: did the import store what the plan says (each planned uuid held with the
@@ -85,6 +124,10 @@ export interface RecruitImportReconciliation {
   /** Business-field parity: every planned record present, unarchived and equal to the plan in each business field (not its times). */
   readonly liveMatchesPlan: boolean;
 }
+/** Requests also list planned uuids held with the planned digest that hold no recruiter where the plan named one. */
+export interface RecruitImportRequestReconciliation extends RecruitImportReconciliation {
+  readonly unassigned: readonly string[];
+}
 
 const LEGACY_UUID = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,119}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -100,8 +143,11 @@ const constraint = (e: unknown) => (e as { constraint?: string }).constraint ?? 
 export class PostgresRecruitImportStore {
   readonly #pool: pg.Pool;
   readonly #owns: boolean;
-  constructor(options: { readonly connectionString?: string; readonly pool?: pg.Pool } = {}) {
+  readonly #operatorOrgIds: readonly string[];
+  /** `operatorOrgIds`: the organizations whose recruiter or staff grantees (subtree) may be written as a request's recruiter; none means none. */
+  constructor(options: { readonly connectionString?: string; readonly pool?: pg.Pool; readonly operatorOrgIds?: readonly string[] } = {}) {
     this.#owns = !options.pool;
+    this.#operatorOrgIds = [...(options.operatorOrgIds ?? [])];
     this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl() });
   }
   async close(): Promise<void> { if (this.#owns) await this.#pool.end(); }
@@ -201,12 +247,13 @@ export class PostgresRecruitImportStore {
    * Requests (R1). Company-level: legacy names no store, so none is written (0460). A refused or held row is never
    * retried inside the batch. No request event is written: an imported request is history, not a status change.
    */
-  async importRequests(rows: readonly RecruitImportRequest[]): Promise<RecruitImportResult> {
+  async importRequests(rows: readonly RecruitImportRequest[]): Promise<RecruitImportRequestResult> {
     const refused: { legacyUuid: string; code: RecruitImportRefusal }[] = [];
+    const unassigned: { legacyUuid: string; code: "recruiter_ineligible" }[] = [];
     const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
     let inserted = 0, unchanged = 0;
     const usable = rows.filter((r) => {
-      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest);
+      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest) && (!r.recruiter || (typeof r.recruiter.principalId === "string" && !Number.isNaN(Date.parse(r.recruiter.assignedAt))));
       if (!ok) refused.push({ legacyUuid: r.legacyUuid, code: "invalid" });
       return ok;
     });
@@ -225,14 +272,22 @@ export class PostgresRecruitImportStore {
         await client.query("SAVEPOINT recruit_import_row");
         try {
           const f = row.fields;
+          // The recruiter's grant is checked here, at the write, and read FOR SHARE: a revocation commits first or waits.
+          let recruiter: { principalId: string; assignedAt: string } | null = null;
+          if (row.recruiter) {
+            const eligible = (await client.query(`SELECT 1 FROM grants WHERE principal_id = $1::text AND org_id = ANY($2::text[]) AND role IN ('recruiter','staff') AND scope = 'subtree' FOR SHARE`,
+              [row.recruiter.principalId, this.#operatorOrgIds])).rowCount;
+            if (eligible) recruiter = row.recruiter;
+          }
           await client.query(`INSERT INTO recruit_requests(id, org_id, store_id, created_by_principal_id, position_title, description, compensation_text, position_type, headcount,
-            period_start, period_end, pay_model, gender, location, priority, status, close_reason, assigned_recruiter_principal_id, legacy_request_uuid, legacy_digest, created_at, updated_at)
-            VALUES($1::uuid, $2, NULL, NULL, $3, $4, $5, $6, $7, $8::date, $9::date, $10, $11, $12, $13, $14, $15, NULL, $16, $17,
+            period_start, period_end, pay_model, gender, location, priority, status, close_reason, assigned_recruiter_principal_id, assigned_at, legacy_request_uuid, legacy_digest, created_at, updated_at)
+            VALUES($1::uuid, $2, NULL, NULL, $3, $4, $5, $6, $7, $8::date, $9::date, $10, $11, $12, $13, $14, $15, $20, $21::timestamptz, $16, $17,
               coalesce($18::timestamptz, clock_timestamp()), coalesce($19::timestamptz, $18::timestamptz, clock_timestamp()))`,
             [randomUUID(), f.orgId, f.positionTitle, f.description, f.compensationText, f.positionType, f.headcount, f.periodStart, f.periodEnd, f.payModel,
-              f.gender, f.location, f.priority, f.status, f.closeReason, row.legacyUuid, row.digest, row.createdAt, row.updatedAt]);
+              f.gender, f.location, f.priority, f.status, f.closeReason, row.legacyUuid, row.digest, row.createdAt, row.updatedAt, recruiter?.principalId ?? null, recruiter?.assignedAt ?? null]);
           await client.query("RELEASE SAVEPOINT recruit_import_row");
           inserted++;
+          if (row.recruiter && !recruiter) unassigned.push({ legacyUuid: row.legacyUuid, code: "recruiter_ineligible" });
         } catch (e) {
           await client.query("ROLLBACK TO SAVEPOINT recruit_import_row");
           await client.query("RELEASE SAVEPOINT recruit_import_row");
@@ -245,15 +300,17 @@ export class PostgresRecruitImportStore {
       await client.query("ROLLBACK").catch(() => undefined);
       throw e;
     } finally { client.release(); }
-    return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused) });
+    return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused), unassigned: Object.freeze(unassigned) });
   }
 
   /**
    * Imported requests against what the run covered, as `reconcileFulltimers`. Live parity re-reads the persisted
    * business fields, status included: a request staff moved on since the import is `edited`. Requests are never
-   * archived, so `archived` stays empty; a request that gained a store is `edited`.
+   * archived, so `archived` stays empty; a request that gained a store is `edited`. The recruiter is compared too: a
+   * planned recruiter the request does not hold (refused at the write, or later forgotten) is `unassigned`, any
+   * other difference in recruiter or assignment time is `edited`.
    */
-  async reconcileRequests(planned: readonly RecruitImportRequest[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+  async reconcileRequests(planned: readonly RecruitImportRequest[], reported: readonly string[] = []): Promise<RecruitImportRequestReconciliation> {
     const seen = new Set<string>();
     for (const row of planned) {
       if (seen.has(row.legacyUuid)) throw new RecruitImportInputError("planned_ref_repeated");
@@ -261,7 +318,8 @@ export class PostgresRecruitImportStore {
     }
     if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
     const { rows } = await this.#pool.query<StoredRequest>(`SELECT legacy_request_uuid AS u, legacy_digest AS digest, org_id, store_id::text, position_title, description,
-      compensation_text, position_type, headcount, period_start::text, period_end::text, pay_model, gender, location, priority, status, close_reason
+      compensation_text, position_type, headcount, period_start::text, period_end::text, pay_model, gender, location, priority, status, close_reason,
+      assigned_recruiter_principal_id AS recruiter, to_char(assigned_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS assigned_at
       FROM recruit_requests WHERE legacy_request_uuid IS NOT NULL ORDER BY 1`);
     const stored = new Map(rows.map((r) => [r.u, r]));
     const p = new Map(planned.map((row) => [row.legacyUuid, row]));
@@ -272,7 +330,107 @@ export class PostgresRecruitImportStore {
     const held = sorted([...r].filter((u) => stored.has(u)));
     const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
     const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
-    const edited = sorted(receipted.filter((row) => !sameRequest(row, stored.get(row.legacyUuid)!)).map((row) => row.legacyUuid));
+    const lost = (row: RecruitImportRequest) => !!row.recruiter && stored.get(row.legacyUuid)!.recruiter === null;
+    const unassigned = sorted(receipted.filter(lost).map((row) => row.legacyUuid));
+    const edited = sorted(receipted.filter((row) => !sameRequest(row, stored.get(row.legacyUuid)!) || (!lost(row) && !sameAssignment(row, stored.get(row.legacyUuid)!))).map((row) => row.legacyUuid));
+    const present = [...p.keys(), ...r].filter((u) => stored.has(u)).length;
+    const receiptMatchesPlan = !missing.length && !changed.length && !extra.length && !held.length;
+    return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [], unassigned,
+      receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length && !unassigned.length });
+  }
+
+  /**
+   * Suggestions (R2): one read-only card each, keyed by `legacy_suggestion_uuid`. The card binds to the request and
+   * full-timer with the digests this run planned, so a parent held from an earlier run with other data is refused,
+   * never used. A card that would join a person or full-timer already on the request is refused (`card_conflict`),
+   * never merged. No pipeline event, request status change, outbox row or notice is written: the card is history.
+   */
+  async importSuggestions(rows: readonly RecruitImportSuggestion[]): Promise<RecruitImportSuggestionResult> {
+    const refused: { legacyUuid: string; code: RecruitImportSuggestionRefusal }[] = [];
+    const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
+    let inserted = 0, unchanged = 0;
+    const usable = rows.filter((r) => {
+      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest) && LEGACY_UUID.test(r.requestUuid) && DIGEST.test(r.requestDigest)
+        && (r.subject.kind === "person" || (LEGACY_UUID.test(r.subject.fulltimerUuid) && DIGEST.test(r.subject.fulltimerDigest)))
+        && (r.suggestedAt === null || !Number.isNaN(Date.parse(r.suggestedAt)));
+      if (!ok) refused.push({ legacyUuid: r.legacyUuid, code: "invalid" });
+      return ok;
+    });
+    const client = await this.#pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_pipeline_cards:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
+        [usable.map((r) => r.legacyUuid)]);
+      for (const row of usable) {
+        const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_pipeline_cards WHERE legacy_suggestion_uuid = $1", [row.legacyUuid]);
+        if (held[0]) {
+          if (held[0].legacy_digest === row.digest) unchanged++;
+          else conflicts.push({ legacyUuid: row.legacyUuid, existingDigest: held[0].legacy_digest, incomingDigest: row.digest });
+          continue;
+        }
+        const request = (await client.query<{ id: string; legacy_digest: string }>("SELECT id, legacy_digest FROM recruit_requests WHERE legacy_request_uuid = $1 FOR SHARE", [row.requestUuid])).rows[0];
+        if (!request) { refused.push({ legacyUuid: row.legacyUuid, code: "no_request" }); continue; }
+        if (request.legacy_digest !== row.requestDigest) { refused.push({ legacyUuid: row.legacyUuid, code: "request_not_accepted" }); continue; }
+        let person: string | null = null, fulltimer: string | null = null;
+        if (row.subject.kind === "person") {
+          if (!(await client.query("SELECT 1 FROM principals WHERE id = $1 FOR SHARE", [row.subject.principalId])).rowCount) { refused.push({ legacyUuid: row.legacyUuid, code: "no_person" }); continue; }
+          person = row.subject.principalId;
+        } else {
+          const found = (await client.query<{ id: string; legacy_digest: string }>("SELECT id, legacy_digest FROM recruit_fulltimers WHERE legacy_fulltimer_uuid = $1 FOR SHARE", [row.subject.fulltimerUuid])).rows[0];
+          if (!found) { refused.push({ legacyUuid: row.legacyUuid, code: "no_fulltimer" }); continue; }
+          if (found.legacy_digest !== row.subject.fulltimerDigest) { refused.push({ legacyUuid: row.legacyUuid, code: "fulltimer_not_accepted" }); continue; }
+          fulltimer = found.id;
+        }
+        await client.query("SAVEPOINT recruit_import_row");
+        try {
+          await client.query(`INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, fulltimer_id, stage, legacy_suggestion_uuid, legacy_digest, legacy_status, legacy_at, created_at, updated_at)
+            VALUES($1::uuid, $2::uuid, $3, $4::uuid, $5, $6, $7, $8::smallint, $9::timestamptz, coalesce($9::timestamptz, clock_timestamp()), coalesce($9::timestamptz, clock_timestamp()))`,
+            [randomUUID(), request.id, person, fulltimer, row.stage, row.legacyUuid, row.digest, row.legacyStatus, row.suggestedAt]);
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          inserted++;
+        } catch (e) {
+          await client.query("ROLLBACK TO SAVEPOINT recruit_import_row");
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          if (code(e) === "23505" && ["recruit_pipeline_cards_request_id_person_principal_id_key", "recruit_pipeline_cards_fulltimer_key"].includes(constraint(e))) {
+            refused.push({ legacyUuid: row.legacyUuid, code: "card_conflict" });
+          } else if (["23514", "23503", "23502", "22021", "22P02", "22003", "22007", "22008"].includes(code(e))) refused.push({ legacyUuid: row.legacyUuid, code: "invalid" });
+          else throw e;
+        }
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally { client.release(); }
+    return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused) });
+  }
+
+  /**
+   * Imported cards against what the run covered, as `reconcileFulltimers`. Live parity re-reads the persisted parent,
+   * subject, stage and legacy status and time. Imported cards are read-only (0462), so `edited` means a write that
+   * went around that rule; cards are never archived.
+   */
+  async reconcileSuggestions(planned: readonly RecruitImportSuggestion[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    const seen = new Set<string>();
+    for (const row of planned) {
+      if (seen.has(row.legacyUuid)) throw new RecruitImportInputError("planned_ref_repeated");
+      seen.add(row.legacyUuid);
+    }
+    if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
+    const { rows } = await this.#pool.query<StoredCard>(`SELECT c.legacy_suggestion_uuid AS u, c.legacy_digest AS digest, r.legacy_request_uuid AS request_uuid, c.person_principal_id,
+      f.legacy_fulltimer_uuid AS fulltimer_uuid, c.stage, c.legacy_status, to_char(c.legacy_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS legacy_at, c.assignment_id::text
+      FROM recruit_pipeline_cards c JOIN recruit_requests r ON r.id = c.request_id LEFT JOIN recruit_fulltimers f ON f.id = c.fulltimer_id
+      WHERE c.legacy_suggestion_uuid IS NOT NULL ORDER BY 1`);
+    const stored = new Map(rows.map((r) => [r.u, r]));
+    const p = new Map(planned.map((row) => [row.legacyUuid, row]));
+    const r = new Set(reported);
+    const sorted = (xs: Iterable<string>) => [...xs].sort();
+    const missing = sorted([...p.keys()].filter((u) => !stored.has(u)));
+    const changed = sorted([...p.values()].filter((row) => stored.has(row.legacyUuid) && stored.get(row.legacyUuid)!.digest !== row.digest).map((row) => row.legacyUuid));
+    const held = sorted([...r].filter((u) => stored.has(u)));
+    const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
+    const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
+    const edited = sorted(receipted.filter((row) => !sameCard(row, stored.get(row.legacyUuid)!)).map((row) => row.legacyUuid));
     const present = [...p.keys(), ...r].filter((u) => stored.has(u)).length;
     const receiptMatchesPlan = !missing.length && !changed.length && !extra.length && !held.length;
     return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
@@ -280,10 +438,28 @@ export class PostgresRecruitImportStore {
   }
 }
 
+interface StoredCard {
+  readonly u: string; readonly digest: string; readonly request_uuid: string | null; readonly person_principal_id: string | null; readonly fulltimer_uuid: string | null;
+  readonly stage: string; readonly legacy_status: number; readonly legacy_at: string | null; readonly assignment_id: string | null;
+}
+/** The persisted card against the planned one: parent, subject, stage, legacy status and time. */
+function sameCard(row: RecruitImportSuggestion, s: StoredCard): boolean {
+  const live = [s.request_uuid, s.person_principal_id, s.fulltimer_uuid, s.stage, s.legacy_status, s.legacy_at, s.assignment_id];
+  const plan = [row.requestUuid, row.subject.kind === "person" ? row.subject.principalId : null, row.subject.kind === "fulltimer" ? row.subject.fulltimerUuid : null,
+    row.stage, row.legacyStatus, row.suggestedAt === null ? null : new Date(row.suggestedAt).toISOString(), null];
+  return JSON.stringify(live) === JSON.stringify(plan);
+}
+
 interface StoredRequest {
   readonly u: string; readonly digest: string; readonly org_id: string; readonly store_id: string | null; readonly position_title: string; readonly description: string;
   readonly compensation_text: string; readonly position_type: string; readonly headcount: number; readonly period_start: string | null; readonly period_end: string | null;
   readonly pay_model: string | null; readonly gender: string; readonly location: string | null; readonly priority: number; readonly status: string; readonly close_reason: string | null;
+  readonly recruiter: string | null; readonly assigned_at: string | null;
+}
+/** The persisted recruiter and assignment time against the planned ones (none planned: none held). */
+function sameAssignment(row: RecruitImportRequest, s: StoredRequest): boolean {
+  const plan = row.recruiter ? [row.recruiter.principalId, new Date(row.recruiter.assignedAt).toISOString()] : [null, null];
+  return JSON.stringify([s.recruiter, s.assigned_at]) === JSON.stringify(plan);
 }
 /** The persisted request against the planned one, business field by business field; an imported request has no store. Times are not compared. */
 function sameRequest(row: RecruitImportRequest, s: StoredRequest): boolean {

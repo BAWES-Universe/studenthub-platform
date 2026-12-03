@@ -102,6 +102,10 @@ export function createRecruitPipeline(p: { sessions: Pick<SessionStore, "get">; 
 }
 
 const STAGE_LABEL: Readonly<Record<PipelineStage, string>> = { suggested: "Suggested", contacted: "Contacted", interviewing: "Interviewing", offered: "Offered", placed: "Placed", withdrawn: "Withdrawn" };
+const LEGACY_LABEL: Readonly<Record<NonNullable<PipelineCardView["imported"]>["status"], string>> = { suggested: "Suggested to the company", rejected_by_company: "Rejected by company", accepted_by_company: "Accepted by company" };
+/** An imported card says what legacy recorded, so an empty history never reads as nothing having happened. */
+const legacyLine = (card: PipelineCardView) => card.imported
+  ? `<p>Imported from legacy StudentHub: ${html(LEGACY_LABEL[card.imported.status])}${card.imported.at ? ` on <time datetime="${html(card.imported.at)}">${html(when(card.imported.at))}</time>` : ""}. Read-only.</p>` : "";
 const when = (value: string) => new Date(value).toISOString().slice(0, 16).replace("T", " ");
 
 export function renderPipelinePage(body: PipelinePageBody): string {
@@ -115,7 +119,7 @@ export function renderPipelinePage(body: PipelinePageBody): string {
       const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
       const name = html(card.personName ?? "Unnamed person");
       const detail = isRecruitId(card.cardId) ? ` <a class="text-link" href="/recruit/staff/requests/${html(encodeURIComponent(r.requestId))}/cards/${html(encodeURIComponent(card.cardId))}">Details</a>` : "";
-      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${detail}${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
+      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${detail}${legacyLine(card)}${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
     }).join("");
     return `<section><h2>${html(STAGE_LABEL[stage])} (${body.stages[stage].length})</h2>${cards ? `<ul>${cards}</ul>` : "<p>None.</p>"}</section>`;
   }).join("");
@@ -126,7 +130,7 @@ function renderPipelineCardPage(request: PipelinePageBody["request"], card: Pipe
   const name = html(card.personName === null ? "Unnamed person" : card.personName);
   const person = card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name;
   const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p><dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(storeText(request.storeName))}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p>${legacyLine(card)}<dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(storeText(request.storeName))}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
 }
 
 const VIEW = /^\/recruit\/staff\/requests\/([^/]+)$/, CARD_VIEW = /^\/recruit\/staff\/requests\/([^/]+)\/cards\/([^/]+)$/, ASSIGN = /^\/recruit\/staff\/requests\/([^/]+)\/assign$/, CARDS = /^\/recruit\/staff\/requests\/([^/]+)\/cards$/, MOVE = /^\/recruit\/staff\/cards\/([^/]+)\/move$/, LIMIT = 4096;

@@ -87,9 +87,12 @@ async function imported(orgId: string, status = "filling", recruiter: string | n
   [id, orgId, status, status === "closed" ? "fulfilled" : null, recruiter, recruiter ? "2024-03-01T07:00:00Z" : null, `rq-${randomUUID()}`, DIGEST]);
   return id;
 }
-async function importedCard(requestId: string, personId: string, stage = "offered") {
+/** An imported card as the importer writes it (0463: legacy status beside its stage, and a digest). */
+const LEGACY_STATUS = { suggested: 1, withdrawn: 2, offered: 3 } as const;
+async function importedCard(requestId: string, personId: string, stage: keyof typeof LEGACY_STATUS = "offered") {
   const id = randomUUID();
-  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, $4, $5)", [id, requestId, personId, stage, `sg-${randomUUID()}`]);
+  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid, legacy_digest, legacy_status) VALUES($1, $2, $3, $4, $5, $6, $7)",
+    [id, requestId, personId, stage, `sg-${randomUUID()}`, DIGEST, LEGACY_STATUS[stage]]);
   return id;
 }
 async function native(s: Awaited<ReturnType<typeof setup>>) {
@@ -144,8 +147,8 @@ test("RECRUIT_HISTORY_PEOPLE: an imported request is never advertised and takes 
     assert.equal(await applications.openRequest(candidate, req), null);
     assert.deepEqual(await applications.apply(candidate, req), { kind: "request_not_open" });
     assert.deepEqual(await invitations.invite(s.lead, req, candidate), { kind: "request_not_open" });
-    const cardId = await importedCard(req, await person(), "contacted");
-    assert.deepEqual(await interviews.schedule(s.lead, req, { cardId, scheduledAt: "2030-01-01T09:00:00.000Z", durationMinutes: 30, mode: "in_person", location: "Gate 3" }), { kind: "stage_refused", stage: "contacted" });
+    const cardId = await importedCard(req, await person(), "offered");
+    assert.deepEqual(await interviews.schedule(s.lead, req, { cardId, scheduledAt: "2030-01-01T09:00:00.000Z", durationMinutes: 30, mode: "in_person", location: "Gate 3" }), { kind: "stage_refused", stage: "offered" });
     assert.deepEqual(await jobs.create(s.lead, job(req)), { kind: "request_locked" });
     const matches = (await invitations.openMatches(s.lead))!;
     assert.ok(!matches.rows.some((m) => m.request_id === req), "not in the staff open-matches queue");
@@ -160,7 +163,7 @@ test("RECRUIT_HISTORY_PEOPLE: an imported request is never advertised and takes 
 test("RECRUIT_HISTORY_TABLES: the triggers refuse any other writer, and native rows are untouched", async () => {
   const s = await setup(), candidate = await person();
   const req = await imported(s.orgId, "filling", s.recruiter), own = await native(s);
-  const cardId = await importedCard(req, candidate, "contacted");
+  const cardId = await importedCard(req, candidate, "offered");
   // The request itself: no status, field or assignment change; a deleted recruiter is still forgotten.
   for (const sql of ["UPDATE recruit_requests SET status = 'closed', close_reason = 'cancelled' WHERE id = $1", "UPDATE recruit_requests SET priority = 9 WHERE id = $1",
     "UPDATE recruit_requests SET assigned_at = clock_timestamp() WHERE id = $1"]) {
@@ -183,8 +186,8 @@ test("RECRUIT_HISTORY_TABLES: the triggers refuse any other writer, and native r
   for (const sql of ["UPDATE recruit_pipeline_cards SET stage = 'withdrawn' WHERE id = $1", "UPDATE recruit_pipeline_cards SET updated_at = clock_timestamp() WHERE id = $1"]) {
     await assert.rejects(pool.query(sql, [cardId]), code("23514", /imported pipeline card is read-only/));
   }
-  await assert.rejects(pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, 'suggested', $4)",
-    [randomUUID(), own, await person(), `sg-${randomUUID()}`]), code("23514", /belongs to an imported request/));
+  await assert.rejects(pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid, legacy_digest, legacy_status) VALUES($1, $2, $3, 'suggested', $4, $5, 1)",
+    [randomUUID(), own, await person(), `sg-${randomUUID()}`, DIGEST]), code("23514", /belongs to an imported request/));
   // Native rows on a native request are untouched by the rule.
   const nativeCard = randomUUID();
   await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'suggested')", [nativeCard, own, candidate]);
