@@ -487,6 +487,13 @@ export interface HistoryReconciliation {
   readonly lines: TableDiff & {
     /** Stored lines whose amount is not an exact decimal: never read as zero, never clean. */
     readonly badAmount: readonly string[];
+    /**
+     * Planned lines stored once whose persisted candidate or company amount is not the planned amount, compared
+     * exactly per ref, so differences that offset each other in the totals are still named.
+     */
+    readonly amountDiffers: readonly string[];
+    /** Planned lines stored once whose persisted settlement is not strictly the planned boolean. */
+    readonly settlementDiffers: readonly string[];
   };
   /** Planned against stored sums over lines with exact amounts, in KWD thousandths written as decimals. */
   readonly totals: {
@@ -530,12 +537,25 @@ export function reconcilePayHistory(plan: PayHistoryPlan, stored: StoredHistory)
     return { candidate: format(candidate), company: format(company), settledCandidate: format(settledCandidate) };
   };
   const t = diff(plan.transfers, stored.transfers), l = diff(lines, stored.lines);
+  // Per ref, from the persisted fields themselves: the digest is the receipt, the amounts and settlement are the record.
+  const once = new Map<string, StoredHistory["lines"][number]>();
+  const count = new Map<string, number>();
+  for (const x of stored.lines) count.set(x.legacyRef, (count.get(x.legacyRef) ?? 0) + 1);
+  for (const x of stored.lines) if (count.get(x.legacyRef) === 1) once.set(x.legacyRef, x);
+  const exact = (v: unknown, want: string) => { const c = typeof v === "string" ? canonicalDecimal(v) : undefined; return c !== undefined && thousandthsOf(c) === thousandthsOf(canonicalDecimal(want)!); };
+  const amountDiffers: string[] = [], settlementDiffers: string[] = [];
+  for (const want of lines) {
+    const have = once.get(want.legacyRef);
+    if (!have) continue;
+    if (!exact(have.candidateTotal, want.candidateTotal) || !exact(have.companyTotal, want.companyTotal)) amountDiffers.push(want.legacyRef);
+    if (typeof have.settled !== "boolean" || have.settled !== want.settled) settlementDiffers.push(want.legacyRef);
+  }
   const planned = sums(lines, false), have = sums(stored.lines, true);
   const empty = (d: TableDiff) => !d.missing.length && !d.extra.length && !d.changed.length && !d.duplicated.length;
-  const storeMatchesPlan = empty(t) && empty(l) && !badAmount.length
+  const storeMatchesPlan = empty(t) && empty(l) && !badAmount.length && !amountDiffers.length && !settlementDiffers.length
     && planned.candidate === have.candidate && planned.company === have.company && planned.settledCandidate === have.settledCandidate;
   const sourceComplete = !plan.held.transfers.length && !plan.held.lines.length && !plan.unaccounted.transfers && !plan.unaccounted.lines;
-  return { transfers: t, lines: { ...l, badAmount: badAmount.sort() }, totals: { planned, stored: have }, storeMatchesPlan, sourceComplete };
+  return { transfers: t, lines: { ...l, badAmount: badAmount.sort(), amountDiffers: amountDiffers.sort(), settlementDiffers: settlementDiffers.sort() }, totals: { planned, stored: have }, storeMatchesPlan, sourceComplete };
 }
 
 /** Counts per code for the receipt: no refs, no amounts. */

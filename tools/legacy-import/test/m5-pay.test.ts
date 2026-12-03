@@ -217,11 +217,35 @@ test("reconciliation compares per line and in aggregate, and a replay of the sam
     lines: [{ ...stored.lines[0]!, digest: "x" }, { legacyRef: "lhl:9", digest: "y", candidateTotal: "1.000", companyTotal: "1.000", settled: false }],
   });
   assert.equal(drift.storeMatchesPlan, false);
-  assert.deepEqual(drift.lines, { missing: ["lhl:1001"], extra: ["lhl:9"], changed: ["lhl:1000"], duplicated: [], badAmount: [] });
+  assert.deepEqual(drift.lines, { missing: ["lhl:1001"], extra: ["lhl:9"], changed: ["lhl:1000"], duplicated: [], badAmount: [], amountDiffers: [], settlementDiffers: [] });
   assert.deepEqual(drift.totals.stored, { candidate: "22.500", company: "31.000", settledCandidate: "21.500" });
   // An empty read model against an empty plan is clean; against a plan it lists everything missing.
   assert.equal(reconcilePayHistory(plan(sources({ transfer: [], transfer_candidate: [] })), { transfers: [], lines: [] }).storeMatchesPlan, true);
   assert.deepEqual(reconcilePayHistory(p, { transfers: [], lines: [] }).transfers.missing, ["lht:100"]);
+});
+
+test("reconciliation checks each line's persisted amounts and settlement exactly, so offsetting differences never pass", () => {
+  const p = plan(withChild());
+  const transfers = p.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest }));
+  const lines = p.transfers[0]!.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }));
+  const th = (v: string) => Math.round(Number(v) * 1000);
+  const shift = (v: string, by: number) => ((th(v) + by) / 1000).toFixed(3);
+  // One line up by 1.000, the other down by 1.000, digests untouched: every total is unchanged, and it must not pass.
+  const offset = reconcilePayHistory(p, { transfers, lines: [
+    { ...lines[0]!, candidateTotal: shift(lines[0]!.candidateTotal, 1000), companyTotal: shift(lines[0]!.companyTotal, -1000) },
+    { ...lines[1]!, candidateTotal: shift(lines[1]!.candidateTotal, -1000), companyTotal: shift(lines[1]!.companyTotal, 1000) },
+  ] });
+  assert.deepEqual(offset.totals.stored, offset.totals.planned);
+  assert.deepEqual([offset.storeMatchesPlan, offset.lines.amountDiffers, offset.lines.changed], [false, ["lhl:1000", "lhl:1001"], []]);
+  // Settlement must be strictly the planned boolean; a truthy stand-in is not settled.
+  const notStrict = reconcilePayHistory(p, { transfers, lines: [lines[0]!, { ...lines[1]!, settled: 1 as unknown as boolean }] });
+  assert.deepEqual([notStrict.storeMatchesPlan, notStrict.lines.settlementDiffers], [false, ["lhl:1001"]]);
+  // Settlement moved between two lines with equal amounts would keep the settled total; it is still named per line.
+  const swapped = reconcilePayHistory(p, { transfers, lines: [{ ...lines[0]!, settled: !lines[0]!.settled }, lines[1]!] });
+  assert.deepEqual([swapped.storeMatchesPlan, swapped.lines.settlementDiffers], [false, ["lhl:1000"]]);
+  // The same amount written another way (fewer places) is the same amount.
+  const same = reconcilePayHistory(p, { transfers, lines: lines.map((l) => ({ ...l, candidateTotal: String(Number(l.candidateTotal)) })) });
+  assert.deepEqual([same.lines.amountDiffers, same.storeMatchesPlan], [[], true]);
 });
 
 test("receipt counts carry codes and numbers only; issues carry refs and codes only", () => {
