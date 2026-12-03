@@ -17,7 +17,7 @@ const cases = [
   ["render a cancel form", "INTDET_READONLY detail", "INTDET_READONLY the detail page has no form, cancel, or evaluate control", http,
     '<p><a class="text-link" href="/recruit/my-interviews">Back to my interviews</a></p>', '<form method="post" action="/recruit/interviews/cancel"></form><p><a class="text-link" href="/recruit/my-interviews">Back to my interviews</a></p>'],
   ["drop company escaping", "INTDET_SHOW GET", "INTDET_SHOW the company name is escaped", http,
-    '<h1>${html(v.positionTitle)}</h1><p>${html(v.company)} · ${html(v.store)}', '<h1>${html(v.positionTitle)}</h1><p>${v.company} · ${html(v.store)}'],
+    '<h1>${html(v.positionTitle)}</h1><p>${html(v.company)} · ${html(storeText(v.store))}', '<h1>${html(v.positionTitle)}</h1><p>${v.company} · ${html(storeText(v.store))}'],
   ["answer 200 instead of unknown-id 404", "INTDET_MINE absent", "INTDET_MINE an unavailable id is 404", http,
     "return row ? { status: 200, body: { interview: personInterviewView(row) } } : NOT_FOUND;",
     "return row ? { status: 200, body: { interview: personInterviewView(row) } } : { status: 200, body: { interview: personInterviewView((await p.store.mine(id))[0]) } };"],

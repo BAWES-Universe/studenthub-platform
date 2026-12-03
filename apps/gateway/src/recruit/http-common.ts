@@ -12,6 +12,8 @@ export const UNAUTHORIZED: RecruitErr = { status: 401, body: { error: "unauthori
 export const NOT_FOUND: RecruitErr = { status: 404, body: { error: "not_found" } };
 
 export const html = (value: string): string => value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+/** A request's store as a page shows it: an imported company-level request (legacy names no store) has none. */
+export const storeText = (store: string | null): string => store ?? "Company-wide";
 export const when = (value: string | Date) => (value instanceof Date ? value : new Date(value)).toISOString().slice(0, 16).replace("T", " ");
 export const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 

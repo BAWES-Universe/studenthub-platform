@@ -45,12 +45,12 @@ export function parseOpenRequestQuery(raw: Readonly<Record<string, string | read
 }
 
 export interface OpenRequestRow {
-  readonly id: string; readonly org_name: string; readonly store_name: string; readonly position_title: string; readonly description: string; readonly position_type: string;
+  readonly id: string; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly description: string; readonly position_type: string;
   readonly compensation_text: string; readonly pay_model: string | null; readonly period_start: string | null; readonly period_end: string | null; readonly location: string | null;
   readonly status: RequestStatus; readonly created_at: string | Date; readonly application_id: string | null; readonly application_status: RequestApplicationStatus | null;
 }
 export interface OpenRequestView {
-  readonly requestId: string; readonly company: string; readonly store: string; readonly positionTitle: string; readonly description: string; readonly positionType: string;
+  readonly requestId: string; readonly company: string; readonly store: string | null; readonly positionTitle: string; readonly description: string; readonly positionType: string;
   readonly pay: string; readonly payModel: string | null; readonly period: { readonly start: string; readonly end: string } | null; readonly location: string | null;
   readonly postedAt: string; readonly application: { readonly applicationId: string; readonly status: RequestApplicationStatus } | null; readonly canApply: boolean;
 }
