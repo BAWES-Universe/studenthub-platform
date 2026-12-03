@@ -145,14 +145,23 @@ export class PostgresLegacyPayHistoryStore {
     }
   }
 
-  /** Every stored transfer and line, as the reconciliation reads them: amounts as the column's exact text. */
+  /** Every stored transfer and line, as the reconciliation reads them, from one snapshot: amounts as the column's exact text. */
   async stored(): Promise<LegacyPayHistoryStored> {
-    const [{ rows: transfers }, { rows: lines }] = await Promise.all([
-      this.#pool.query<{ legacyRef: string; digest: string }>(`SELECT legacy_ref AS "legacyRef", digest FROM legacy_pay_history_transfers ORDER BY legacy_ref`),
-      this.#pool.query<{ legacyRef: string; digest: string; candidateTotal: string; companyTotal: string; settled: boolean }>(
+    const client = await this.#pool.connect();
+    let broken = false;
+    try {
+      // One snapshot for both reads, so a batch committing between them never shows lines without their transfer.
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const { rows: transfers } = await client.query<{ legacyRef: string; digest: string }>(
+        `SELECT legacy_ref AS "legacyRef", digest FROM legacy_pay_history_transfers ORDER BY legacy_ref`);
+      const { rows: lines } = await client.query<{ legacyRef: string; digest: string; candidateTotal: string; companyTotal: string; settled: boolean }>(
         `SELECT legacy_ref AS "legacyRef", digest, candidate_total::text AS "candidateTotal", company_total::text AS "companyTotal", settled
-         FROM legacy_pay_history_lines ORDER BY legacy_ref`),
-    ]);
-    return Object.freeze({ transfers: Object.freeze(transfers), lines: Object.freeze(lines) });
+         FROM legacy_pay_history_lines ORDER BY legacy_ref`);
+      await client.query("COMMIT");
+      return Object.freeze({ transfers: Object.freeze(transfers), lines: Object.freeze(lines) });
+    } catch (e) {
+      try { await client.query("ROLLBACK"); } catch { broken = true; }
+      throw e;
+    } finally { client.release(broken); }
   }
 }
