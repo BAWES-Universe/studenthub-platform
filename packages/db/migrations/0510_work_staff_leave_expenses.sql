@@ -76,7 +76,9 @@ CREATE TABLE work_staff_expenses (
  CHECK (status <> 'pending' OR (decided_by IS NULL AND decided_at IS NULL)),
  CHECK (status = 'pending' OR source = 'import' OR (decided_by IS NOT NULL AND decided_at IS NOT NULL)),
  CHECK (status IN ('reimbursed','cancelled') OR (closed_by IS NULL AND closed_at IS NULL)),
- CHECK (status <> 'reimbursed' OR source = 'import' OR (closed_by IS NOT NULL AND closed_at IS NOT NULL))
+ CHECK (status <> 'reimbursed' OR source = 'import' OR (closed_by IS NOT NULL AND closed_at IS NOT NULL)),
+ -- Only a reimbursable expense is ever reimbursed, on insert (imports included) as on update.
+ CHECK (status <> 'reimbursed' OR reimbursable)
 );
 CREATE INDEX work_staff_expenses_staff_idx ON work_staff_expenses(staff_principal_id, purchase_date DESC, id);
 CREATE INDEX work_staff_expenses_list_idx ON work_staff_expenses(purchase_date DESC, id);
