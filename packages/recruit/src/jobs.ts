@@ -116,7 +116,7 @@ export function parseJobQuery(raw: Readonly<Record<string, string | readonly str
 }
 
 export interface JobRow {
-  readonly id: string; readonly request_id: string; readonly org_name: string; readonly store_name: string; readonly area_name: string | null; readonly position: string; readonly position_ar: string | null;
+  readonly id: string; readonly request_id: string; readonly org_name: string; readonly store_name: string | null; readonly area_name: string | null; readonly position: string; readonly position_ar: string | null;
   readonly description: string | null; readonly description_ar: string | null; readonly hours_per_day: number | null; readonly days_per_week: number | null; readonly compensation_type: string | null;
   readonly compensation_amount: string | null; readonly compensation_description: string | null; readonly compensation_description_ar: string | null; readonly min_age: number | null; readonly max_age: number | null;
   readonly gender: JobGender; readonly available_from: string | null; readonly available_to: string | null; readonly status: JobStatus; readonly skills: readonly string[]; readonly created_at: string | Date;

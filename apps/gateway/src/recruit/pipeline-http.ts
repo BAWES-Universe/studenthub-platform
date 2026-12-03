@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
 import { PIPELINE_STAGES, isRecruitId, parsePipelineStage, pipelineView, type PipelineCardRow, type PipelineCardView, type PipelineEventRow, type PipelineStage, type RequestStatus } from "../../../../packages/recruit/src/index.js";
 import { html, type RecruitPageWriter } from "./requests-http.js";
+import { storeText } from "./http-common.js";
 
 // Recruit R2: the staff pipeline.
 //   GET  /recruit/staff/requests/<id>          pipeline page (JSON or HTML)
@@ -17,13 +18,13 @@ export interface RecruitPipelineStore {
   addFulltimerCard(principalId: string, requestId: string, fulltimerId: string): Promise<{ kind: "added"; cardId: string } | { kind: "duplicate"; cardId: string } | { kind: "not_found" | "request_not_open" }>;
   move(principalId: string, cardId: string, to: PipelineStage): Promise<{ kind: "moved"; stage: PipelineStage } | { kind: "refused"; stage: PipelineStage } | { kind: "placement_refused"; code: string } | { kind: "subject_unavailable" } | { kind: "not_found" }>;
   view(principalId: string, requestId: string): Promise<{
-    request: { id: string; org_name: string; store_name: string; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | Date | null };
+    request: { id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | Date | null };
     cards: readonly PipelineCardRow[]; events: readonly PipelineEventRow[]; canAssign: boolean; canMove: boolean; canPlacePeople: boolean; recruiters: readonly { principal_id: string; name: string | null }[];
   } | null>;
 }
 
 export interface PipelinePageBody {
-  readonly request: { requestId: string; organizationName: string; storeName: string; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null };
+  readonly request: { requestId: string; organizationName: string; storeName: string | null; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null };
   readonly stages: Readonly<Record<PipelineStage, readonly PipelineCardView[]>>;
   readonly canAssign: boolean;
   readonly canMove: boolean;
@@ -118,14 +119,14 @@ export function renderPipelinePage(body: PipelinePageBody): string {
     }).join("");
     return `<section><h2>${html(STAGE_LABEL[stage])} (${body.stages[stage].length})</h2>${cards ? `<ul>${cards}</ul>` : "<p>None.</p>"}</section>`;
   }).join("");
-  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><p>${html(r.organizationName)} · ${html(r.storeName)} · ${r.headcount} needed · ${html(r.status)}</p><p>Recruiter: ${recruiter}${r.assignedAt ? ` (first assigned ${html(when(r.assignedAt))})` : ""}</p>${assign}${add}${columns}<p><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/notes">Notes and checklist</a> · <a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/invitations">Invitations</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a> · <a class="text-link" href="/recruit/staff/jobs?request=${html(r.requestId)}">Jobs</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}">Request details and activity</a> · <a class="text-link" href="/recruit/staff/requests">All requests</a> · <a class="text-link" href="/recruit/staff/my-requests">My requests</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><p>${html(r.organizationName)} · ${html(storeText(r.storeName))} · ${r.headcount} needed · ${html(r.status)}</p><p>Recruiter: ${recruiter}${r.assignedAt ? ` (first assigned ${html(when(r.assignedAt))})` : ""}</p>${assign}${add}${columns}<p><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/notes">Notes and checklist</a> · <a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/invitations">Invitations</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a> · <a class="text-link" href="/recruit/staff/jobs?request=${html(r.requestId)}">Jobs</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}">Request details and activity</a> · <a class="text-link" href="/recruit/staff/requests">All requests</a> · <a class="text-link" href="/recruit/staff/my-requests">My requests</a></p></main>`;
 }
 
 function renderPipelineCardPage(request: PipelinePageBody["request"], card: PipelineCardView): string {
   const name = html(card.personName === null ? "Unnamed person" : card.personName);
   const person = card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name;
   const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p><dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(request.storeName)}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p><dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(storeText(request.storeName))}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
 }
 
 const VIEW = /^\/recruit\/staff\/requests\/([^/]+)$/, CARD_VIEW = /^\/recruit\/staff\/requests\/([^/]+)\/cards\/([^/]+)$/, ASSIGN = /^\/recruit\/staff\/requests\/([^/]+)\/assign$/, CARDS = /^\/recruit\/staff\/requests\/([^/]+)\/cards$/, MOVE = /^\/recruit\/staff\/cards\/([^/]+)\/move$/, LIMIT = 4096;

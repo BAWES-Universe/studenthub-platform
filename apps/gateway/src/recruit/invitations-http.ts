@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
 import { invitationView, isRecruitId, parseInvitationCreate, type InvitationRow, type InvitationStatus, type InvitationView } from "../../../../packages/recruit/src/index.js";
 import { writeNotFound } from "../shell/error-pages.js";
-import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, readBody, redirect, sameOrigin, sendJson, sessionCookie, when, type RecruitPageWriter, type RecruitResult } from "./http-common.js";
+import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, storeText, readBody, redirect, sameOrigin, sendJson, sessionCookie, when, type RecruitPageWriter, type RecruitResult } from "./http-common.js";
 
 // Recruit R4: invitations.
 //   GET  /recruit/invitations                          the person's invitations (JSON or HTML)
@@ -22,8 +22,8 @@ export interface RecruitInvitationsStore {
   /** Open suggestions and unanswered invitations on open requests, newest first; null when refused. */
   openMatches?(principalId: string): Promise<{ rows: readonly OpenMatchRow[]; more: boolean } | null>;
 }
-export interface OpenMatchRow { readonly kind: "suggested" | "invited"; readonly request_id: string; readonly person_principal_id: string; readonly person_name: string | null; readonly org_name: string; readonly store_name: string; readonly position_title: string; readonly status: string; readonly at: string | Date }
-export interface OpenMatchView { readonly kind: "suggested" | "invited"; readonly requestId: string; readonly personId: string; readonly personName: string | null; readonly company: string; readonly store: string; readonly positionTitle: string; readonly status: string; readonly at: string }
+export interface OpenMatchRow { readonly kind: "suggested" | "invited"; readonly request_id: string; readonly person_principal_id: string; readonly person_name: string | null; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly status: string; readonly at: string | Date }
+export interface OpenMatchView { readonly kind: "suggested" | "invited"; readonly requestId: string; readonly personId: string; readonly personName: string | null; readonly company: string; readonly store: string | null; readonly positionTitle: string; readonly status: string; readonly at: string }
 export interface RequestInvitationView { readonly invitationId: string; readonly personId: string; readonly personName: string | null; readonly status: InvitationStatus; readonly invitedAt: string; readonly answeredAt: string | null }
 export interface RecruitInvitations {
   mine(session: string | undefined): Promise<RecruitResult<{ invitations: readonly InvitationView[] }>>;
@@ -115,7 +115,7 @@ export function renderInvitations(invitations: readonly InvitationView[]): strin
 function renderInvitationItem(v: InvitationView): string {
   const answer = v.canAnswer ? `<form method="post" action="/recruit/invitations/${html(v.invitationId)}/accept"><button class="button primary" type="submit">Accept</button></form> <form method="post" action="/recruit/invitations/${html(v.invitationId)}/decline"><button class="button" type="submit">Decline</button></form>${v.status === "sent" ? ` <form method="post" action="/recruit/invitations/${html(v.invitationId)}/seen"><button class="button" type="submit">Mark as seen</button></form>` : ""}` : "";
   const facts = [TYPE_LABEL[v.positionType] ?? v.positionType, v.period ? `${v.period.start} to ${v.period.end}` : null, v.location].filter((x): x is string => Boolean(x));
-  return `<li><h2>${html(v.positionTitle)}</h2><p>${html(v.company)} · ${html(v.store)} · <span class="badge">${STATUS_LABEL[v.status]}</span></p><p>${facts.map(html).join(" · ")}</p><p>Pay: ${html(v.pay)}${v.payModel ? ` (${html(PAY_LABEL[v.payModel] ?? v.payModel)})` : ""}</p><p class="muted">Invited <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time></p>${answer}</li>`;
+  return `<li><h2>${html(v.positionTitle)}</h2><p>${html(v.company)} · ${html(storeText(v.store))} · <span class="badge">${STATUS_LABEL[v.status]}</span></p><p>${facts.map(html).join(" · ")}</p><p>Pay: ${html(v.pay)}${v.payModel ? ` (${html(PAY_LABEL[v.payModel] ?? v.payModel)})` : ""}</p><p class="muted">Invited <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time></p>${answer}</li>`;
 }
 
 function renderInvitation(v: InvitationView): string {
@@ -131,7 +131,7 @@ const MATCH_LABEL: Readonly<Record<string, string>> = { suggested: "Suggested", 
 
 export function renderMatches(matches: readonly OpenMatchView[], more: boolean): string {
   const rows = matches.map((m) => `<tr><th scope="row"><a class="text-link" href="/recruit/requests/${html(m.requestId)}/people/${html(encodeURIComponent(m.personId))}">${html(m.personName ?? "Unnamed person")}</a></th>`
-    + `<td><a class="text-link" href="/recruit/staff/requests/${html(m.requestId)}">${html(m.positionTitle)}</a><br>${html(m.company)} · ${html(m.store)}</td>`
+    + `<td><a class="text-link" href="/recruit/staff/requests/${html(m.requestId)}">${html(m.positionTitle)}</a><br>${html(m.company)} · ${html(storeText(m.store))}</td>`
     + `<td>${html(MATCH_LABEL[m.kind === "suggested" ? "suggested" : m.status] ?? m.status)}</td><td><time datetime="${html(m.at)}">${html(when(m.at))}</time></td></tr>`).join("");
   return `<main id="main" class="profile-main"><h1>Matches<span class="accent">.</span></h1><p>People suggested for or invited to open requests who haven't moved on yet, newest first.</p>`
     + (more ? `<p role="status">Only the ${matches.length} newest matches are shown.</p>` : "")

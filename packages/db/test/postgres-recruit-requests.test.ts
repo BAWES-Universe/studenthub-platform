@@ -151,7 +151,7 @@ test("REC1_READS company and staff pages: newest first, stable cursor, status fi
   const last = first![2]!;
   const second = await requests.listCompany(owner, orgId, { limit: 3, cursor: { createdAt: last.cursor_at, id: last.id } });
   assert.deepEqual(second?.map((r) => r.id), [ids[2], ids[1], ids[0]]);
-  assert.equal(second![0]!.store_name.startsWith("Store "), true);
+  assert.equal(second![0]!.store_name!.startsWith("Store "), true);
   assert.deepEqual((await requests.listCompany(owner, orgId, { limit: 50, status: "draft" }))?.map((r) => r.id), [draft]);
   assert.equal(await requests.listCompany(stranger, orgId, { limit: 50 }), null);
   assert.equal(await requests.get(otherOwner, ids[0]!), null, "another company's request is invisible");

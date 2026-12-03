@@ -158,7 +158,7 @@ test("REC4_MATCHES staff see open suggestions and unanswered invitations on open
   await inv(badr);
   const withdrawn = await inv(dina);
   assert.equal((await invitations.withdraw(s.recruiter, withdrawn)).kind, "done");
-  const ours = (rows: readonly { request_id: string; person_name: string | null; kind: string; status: string; org_name: string; store_name: string; position_title: string }[]) =>
+  const ours = (rows: readonly { request_id: string; person_name: string | null; kind: string; status: string; org_name: string; store_name: string | null; position_title: string }[]) =>
     rows.filter((r) => r.request_id === s.requestId).map((r) => [r.kind, r.person_name, r.status, r.org_name, r.store_name, r.position_title]);
   const seen = await invitations.openMatches(s.staff);
   assert.ok(seen);

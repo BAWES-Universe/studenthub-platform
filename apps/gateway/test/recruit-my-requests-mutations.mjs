@@ -13,7 +13,7 @@ const mutations = [
   ["accept any state", "MYREQ_REFUSED", '(state !== "active" && state !== "past") || ', ""],
   ["read without a session", "MYREQ_REFUSED", "if (!id)\n                return UNAUTHORIZED;\n            if (!p.store.listAssigned)", "if (!p.store.listAssigned)"],
   ["answer a missing read as not found", "MYREQ_UNAVAILABLE", 'return { status: 503, body: { error: "recruit_unavailable" } };\n            for (const key', "return NOT_FOUND;\n            for (const key"],
-  ["print a role title unescaped", "MYREQ_OWN", '">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText', '">${r.positionTitle}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText'],
+  ["print a role title unescaped", "MYREQ_OWN", '">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(storeText(r.storeName))}</td><td>${html(statusText', '">${r.positionTitle}</a></td><td>${html(r.organizationName)}</td><td>${html(storeText(r.storeName))}</td><td>${html(statusText'],
   ["drop the recruiter from a lead's links", "MYREQ_LEAD", "...(b.mine ? {} : { recruiter: b.recruiterId })", "...{}"],
   ["show the extra row a page reads ahead", "MYREQ_PAST", "const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];\n            return { status: 200, body: {\n                    recruiterId", "const shown = assigned.rows, last = assigned.rows[REQUEST_PAGE_SIZE - 1];\n            return { status: 200, body: {\n                    recruiterId"],
   ["check the caller's own id against the query grammar", "MYREQ_IDS", '(params.has("recruiter") && !PRINCIPAL.test(recruiterId))', "!PRINCIPAL.test(recruiterId)"],
