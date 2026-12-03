@@ -1495,6 +1495,13 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.doesNotMatch(contracts[id].brief, /git fetch|origin coordinator/, `SHU-224: ${id} never asks for the network`);
     assert.ok(!contracts[id].initial_build_paths.some((path) => path.startsWith("apps/gateway/src/routes/") || path.startsWith("apps/gateway/src/wiring/") || path.startsWith("packages/") || path.endsWith("routes-order.test.ts")), `SHU-224: ${id} adds no route, wiring or package change`);
   }
+  // SHU-843 reads its range exactly as the recruiters page's rangeOf does
+  // (box BLOCK on #845): no bound and one bound are accepted, and only an
+  // unsupported or repeated key is a 400. It never demands both bounds.
+  assert.doesNotMatch(contracts["SHU-843"].acceptance, /anything but one from and one to/, "SHU-224: SHU-843 never requires both bounds");
+  assert.match(contracts["SHU-843"].acceptance, /an empty query and a query with only from or only to are accepted/, "SHU-224: SHU-843 accepts no bound and one bound, as rangeOf does");
+  assert.match(contracts["SHU-843"].acceptance, /a query with any key other than from and to, or with from or to given more than once, answers 400 exactly as the recruiters page answers it/, "SHU-224: SHU-843 refuses only an unsupported or repeated key");
+  assert.match(contracts["SHU-843"].brief, /only an unsupported or repeated key is refused/, "SHU-224: SHU-843's outcome reads the range as rangeOf does");
   assert.deepEqual(queued, ["SHU-842", "SHU-843", "SHU-844"]);
   assert.deepEqual(config.card_lanes.slice(-8, -6).map((entry) => entry.id), ["SHU-821", "SHU-824"], "SHU-224: the SHU-804 and SHU-807 re-queue lanes stay where they were appended");
   assert.deepEqual(config.card_lanes.slice(-6, -4).map((entry) => entry.id), ["SHU-828", "SHU-829"], "SHU-224: the SHU-812 and SHU-813 re-queue lanes stay where they were appended");
