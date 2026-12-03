@@ -59,7 +59,8 @@ function campaignsHtml(page: CampaignsPage, alert?: string): string {
       + `<input type="hidden" name="action" value="update"><input type="hidden" name="id" value="${esc(c.id)}">`
       + fields(c, c.investment) + ` <button type="submit">Save</button></form>`
       + `<form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="${esc(c.id)}"><button type="submit">Retire</button></form></details>`;
-    return `<tr${c.retired ? ` class="retired"` : ""}>${cells}<td>${esc(c.investment)}</td><td>${c.clicks.recent}</td><td>${c.clicks.total}</td><td>${edit}</td></tr>`;
+    const view = `<a href="${CAMPAIGNS_PATH}/${esc(encodeURIComponent(c.id))}">View</a>`;
+    return `<tr${c.retired ? ` class="retired"` : ""}>${cells}<td>${esc(c.investment)}</td><td>${c.clicks.recent}</td><td>${c.clicks.total}</td><td>${view} ${edit}</td></tr>`;
   }).join("");
   return `<main><h1>Marketing campaigns</h1><p>UTM campaigns staff tag links with, as of ${esc(page.day)} (Kuwait time). `
     + `Recent clicks are the last ${page.clickDays} days.</p>`
@@ -71,6 +72,16 @@ function campaignsHtml(page: CampaignsPage, alert?: string): string {
     + `<h2>New campaign</h2><form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="create">`
     + fields({}, "") + ` <button type="submit">Create</button></form>`
     + `<p><a href="${STATISTICS_PATH}">Back to statistics</a></p></main>`;
+}
+
+function campaignHtml(page: CampaignsPage, campaign: CampaignsPage["campaigns"][number]): string {
+  const utm = CAMPAIGN_FIELDS.map(field => `<dt>${esc(LABEL[field])}</dt><dd>${campaign[field] === null ? "<small>—</small>" : esc(campaign[field]!)}</dd>`).join("");
+  return `<main><h1>${esc(campaign.utmCampaign!)}</h1><dl>${utm}`
+    + `<dt>Investment</dt><dd>${esc(campaign.investment)}</dd>`
+    + `<dt>Clicks (${page.clickDays} days)</dt><dd>${campaign.clicks.recent}</dd>`
+    + `<dt>Clicks (all time)</dt><dd>${campaign.clicks.total}</dd>`
+    + `<dt>Status</dt><dd>${campaign.retired ? "Retired" : "Active"}</dd></dl>`
+    + `<p><a href="${CAMPAIGNS_PATH}">Back to campaigns</a></p></main>`;
 }
 
 // The largest valid form: five 100-unit fields of 3-byte characters, each byte percent-encoded (9 characters a unit), plus the id, investment, action and keys.
@@ -95,13 +106,29 @@ async function body(req: IncomingMessage): Promise<Body | null> {
 /** Handles the campaigns path; false for any other path. `viewer` is the signed-in person, `origin` this gateway's for the POST same-origin check. */
 export async function handleCampaigns(req: IncomingMessage, res: ServerResponse, service: CampaignsHttpService | undefined, path: string,
   viewer: () => Promise<string | undefined>, isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<boolean> {
-  if (path !== CAMPAIGNS_PATH) return false;
+  const detailSegment = path.startsWith(`${CAMPAIGNS_PATH}/`) && !path.slice(CAMPAIGNS_PATH.length + 1).includes("/")
+    ? path.slice(CAMPAIGNS_PATH.length + 1) : undefined;
+  if (path !== CAMPAIGNS_PATH && detailSegment === undefined) return false;
   const posting = req.method === "POST";
   if (!posting) req.resume();
   const person = service ? await viewer() : undefined;
   // Authorization first: everyone who is not staff gets the same not found, whatever the method.
   let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
   if (!service || !person || !allowed) { if (posting) req.resume(); return notFound(req, res); }
+  if (detailSegment !== undefined) {
+    let id: string;
+    try { id = decodeURIComponent(detailSegment); } catch { return notFound(req, res); }
+    const requestUrl = new URL(req.url ?? "/", "http://gateway.invalid");
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(id) || requestUrl.search !== "") return notFound(req, res);
+    if (req.method !== "GET") { req.resume(); res.writeHead(405, { allow: "GET" }); res.end(); return true; }
+    const page = await service.campaignsPage(person);
+    if (!page) return notFound(req, res);
+    const campaign = page.campaigns.find(candidate => candidate.id === id);
+    if (!campaign) return notFound(req, res);
+    if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", day: page.day, clickDays: page.clickDays, campaign });
+    writeHtml(res, 200, pageDocument(campaign.utmCampaign!, campaignHtml(page, campaign)), { "cache-control": "no-store" });
+    return true;
+  }
   if (posting) {
     if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") { req.resume(); return json(res, 403, { status: "forbidden" }); }
     const form = await body(req);
