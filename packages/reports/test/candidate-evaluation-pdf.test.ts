@@ -53,4 +53,7 @@ test("EVALPDF_SCRIPT text in a script the PDF fonts lack is not dropped silently
   assert.ok(text.includes("Excellent"), "the Latin part of the answer");
   assert.equal(text.filter(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))).length, 2, "the note after the name and after the answer, and nowhere else");
   assert.ok(!pages(candidateEvaluationPdf(EVALUATION)).flat().some(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))), "no note for Latin text with line breaks");
+  const tabbed = pages(candidateEvaluationPdf({ ...EVALUATION, answers: [{ question: "Greets customers", rating: 9, answer: "Warm\tand on time" }] })).flat();
+  assert.ok(!tabbed.some(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))), "no note for a tab pasted into an answer");
+  assert.ok(tabbed.includes("Warm and on time"), "the tab prints as a space");
 });

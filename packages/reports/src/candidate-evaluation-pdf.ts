@@ -44,7 +44,8 @@ export function wrapText(text: string, width: number, size: number, font: PdfFon
 }
 
 /** The text in the standard fonts' characters, and whether anything had to be left out. */
-function printable(text: string): { readonly text: string; readonly cut: boolean } {
+function printable(raw: string): { readonly text: string; readonly cut: boolean } {
+  const text = raw.replace(/\t/g, " ");
   if (encodable(text.replace(/\n/g, " "))) return { text, cut: false };
   const kept = [...text.normalize("NFC")].filter(ch => ch === "\n" || encodable(ch)).join("").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
   return { text: kept, cut: true };
