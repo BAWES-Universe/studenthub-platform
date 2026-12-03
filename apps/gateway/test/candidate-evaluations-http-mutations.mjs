@@ -8,10 +8,10 @@ const dist = new URL("../../../dist/apps/gateway/", import.meta.url), page = new
 const suite = fileURLToPath(new URL("test/candidate-evaluations-http.test.js", dist)), hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
   [page, "hide a department past the limit", "EVALBANK_TOO_MANY", "EVALBANK_TOO_MANY 201 flagged", "(d.questions.length > EVALUATION_QUESTIONS_MAX ?", "(false ?"],
-  [page, "show the bank to everyone signed in", "EVALBANK_HIDDEN", "EVALBANK_HIDDEN s-alia POST", "if (!service || !person || !allowed)", "if (!service || !person)"],
+  [page, "show the bank to everyone signed in", "EVALBANK_HIDDEN", "EVALBANK_HIDDEN s-alia POST", "if (!service || !person || !allowed) {", "if (!service || !person) {"],
   [page, "let staff write to the bank", "EVALBANK_METHOD", "EVALBANK_METHOD read only", "if (!manager) {", "if (false) {"],
   [page, "answer any method", "EVALBANK_METHOD", "EVALBANK_METHOD other methods", 'if (req.method !== "GET") {\n        res.writeHead(405, { allow: "GET, POST" });\n        res.end();\n        return true;\n    }\n    const page = await service.bank(person);', "const page = await service.bank(person);"],
-  [page, "show the admin forms to staff", "EVALBANK_METHOD", "EVALBANK_METHOD staff get no forms", '(page.canManage ? manageHtml(page) : "")', '(true ? manageHtml(page) : "")'],
+  [page, "show the admin forms to staff", "EVALBANK_METHOD", "EVALBANK_METHOD staff get no forms", '(page.canManage ? `<p><a href="${REPORTS}">', '(true ? `<p><a href="${REPORTS}">'],
   [page, "accept a cross-site write", "EVALBANK_ORIGIN", "EVALBANK_ORIGIN {", "return !req.headers.origin || !origin || req.headers.origin !== origin || req.headers", "return req.headers"],
   [page, "lose which departments ask a question", "EVALBANK_MANAGE", "EVALBANK_MANAGE admin forms", 'departments.includes(d.code) ? " checked" : ""', 'false ? " checked" : ""'],
   [page, "accept a repeated field", "EVALBANK_REFUSE", "EVALBANK_REFUSE action=create&question=Q&question=R", "|| new Set(keys).size !== keys.length)", ")"],
