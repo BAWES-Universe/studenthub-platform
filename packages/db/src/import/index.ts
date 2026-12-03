@@ -16,3 +16,5 @@ export { CONTACT_PROMOTION_REVISION, ContactPromotionError, PostgresContactPromo
 export type { CivilIdOutcome, CivilIdResealer, ContactPromotionOutcomes, ContactPromotionResult, EmailOutcome, ProfileValueOutcome } from "./person-contact-promotion.js";
 export { LINK_REPORT_RULES, LinkReportError, linkReportCounts, readLinkReport } from "./link-report.js";
 export type { LinkReport, LinkReportRule } from "./link-report.js";
+export { PostgresLegacyPayHistoryStore } from "./legacy-pay-history.js";
+export type { LegacyPayHistoryImportResult, LegacyPayHistoryRefusal, LegacyPayHistoryStored, LegacyPayHistoryTransferRow, LegacyPayStatus } from "./legacy-pay-history.js";
