@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import pg from "pg";
+import { PostgresRecruitImportStore, runMigrations, type RecruitImportFulltimer } from "@studenthub/db";
+import { catalogueKey, planFulltimers, type RecruitFulltimerSources } from "../../../tools/legacy-import/src/recruit-fulltimers.js";
+
+// Synthetic rows only: every name, phone and email below is invented, and unique per run.
+const URL = process.env.DATABASE_URL ?? "";
+let pool: pg.Pool, store: PostgresRecruitImportStore;
+const RUN = randomUUID().slice(0, 8);
+
+before(async () => {
+  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
+  pool = new pg.Pool({ connectionString: URL });
+  await runMigrations(pool);
+  store = new PostgresRecruitImportStore({ pool });
+});
+after(async () => pool.end());
+
+let seq = 0;
+const phone = () => `+9655${String(Math.floor(Math.random() * 1e9)).padStart(9, "0")}`;
+const legacy = (extra: Record<string, unknown> = {}) => ({
+  fulltimer_uuid: randomUUID(), fulltimer_name: `Import Test ${RUN} ${seq++}`, fulltimer_phone: phone(), fulltimer_email: null,
+  nationality_id: 0, country_id: 0, university_id: 0, fulltimer_area_uuid: "", fulltimer_latitude: null, fulltimer_longitude: null,
+  fulltimer_gender: 1, fulltimer_birth_date: "1999-05-01", fulltimer_employed: 1, fulltimer_driving_license: 2, fulltimer_current_salary: null,
+  fulltimer_expected_salary: "500", currency_code: "KWD", fulltimer_pdf_cv: "cv/test.pdf", fulltimer_created_datetime: "2024-03-01 10:00:00", fulltimer_updated_datetime: null, ...extra,
+});
+const planOf = (rows: Record<string, unknown>[], tags: Record<string, unknown>[] = []) => {
+  const sources: RecruitFulltimerSources = { fulltimer: rows, fulltimer_tags: tags, fulltimer_skill: [], fulltimer_experience: [] };
+  return planFulltimers(sources, new Map([[catalogueKey("country", "1"), randomUUID()]]), "2026-12-03");
+};
+
+test("RECRUIT_IMPORT_FULLTIMERS: a planned full-timer is inserted once, a re-run is unchanged, a changed row is held", async () => {
+  const row = legacy();
+  const plan = planOf([row], [{ fulltimer_tags_id: 1, fulltimer_uuid: row.fulltimer_uuid, tag: "retail" }]);
+  assert.equal(plan.fulltimers.length, 1);
+  const outboxBefore = (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM recruit_outbox")).rows[0]!.n;
+  assert.deepEqual(await store.importFulltimers(plan.fulltimers), { inserted: 1, unchanged: 0, conflicts: [], refused: [] });
+  const { rows } = await pool.query("SELECT name, gender, employed, driving_licence, tags, legacy_cv_reference, legacy_digest, created_at, created_by_principal_id FROM recruit_fulltimers WHERE legacy_fulltimer_uuid = $1", [row.fulltimer_uuid]);
+  assert.equal(rows.length, 1);
+  assert.deepEqual({ ...rows[0], created_at: (rows[0].created_at as Date).toISOString() }, {
+    name: row.fulltimer_name, gender: "male", employed: true, driving_licence: false, tags: ["retail"], legacy_cv_reference: "cv/test.pdf",
+    legacy_digest: plan.fulltimers[0]!.digest, created_at: "2024-03-01T07:00:00.000Z", created_by_principal_id: null,
+  });
+  assert.deepEqual(await store.importFulltimers(plan.fulltimers), { inserted: 0, unchanged: 1, conflicts: [], refused: [] });
+  const changed = planOf([{ ...row, fulltimer_expected_salary: "550" }]).fulltimers;
+  const r = await store.importFulltimers(changed);
+  assert.deepEqual([r.inserted, r.unchanged, r.refused], [0, 0, []]);
+  assert.deepEqual(r.conflicts, [{ legacyUuid: row.fulltimer_uuid, existingDigest: plan.fulltimers[0]!.digest, incomingDigest: changed[0]!.digest }]);
+  const kept = await pool.query("SELECT expected_salary FROM recruit_fulltimers WHERE legacy_fulltimer_uuid = $1", [row.fulltimer_uuid]);
+  assert.equal(kept.rows[0].expected_salary, "500");
+  // Imported history writes nothing to the outbox.
+  assert.equal((await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM recruit_outbox")).rows[0]!.n, outboxBefore);
+});
+
+test("RECRUIT_IMPORT_FULLTIMERS_DUPLICATE: a live record with the same name or phone refuses the import row; the batch goes on", async () => {
+  const live = legacy();
+  await store.importFulltimers(planOf([live]).fulltimers);
+  const sameName = legacy({ fulltimer_name: ` ${String(live.fulltimer_name).toUpperCase()} ` });
+  const samePhone = legacy({ fulltimer_phone: live.fulltimer_phone });
+  const fine = legacy();
+  const plan = planOf([sameName, samePhone, fine]);
+  assert.equal(plan.fulltimers.length, 3);
+  const r = await store.importFulltimers(plan.fulltimers);
+  assert.equal(r.inserted, 1);
+  assert.deepEqual([...r.refused].sort((a, b) => a.code.localeCompare(b.code)),
+    [{ legacyUuid: sameName.fulltimer_uuid, code: "duplicate_name" }, { legacyUuid: samePhone.fulltimer_uuid, code: "duplicate_phone" }]);
+});
+
+test("RECRUIT_IMPORT_FULLTIMERS_INVALID: a row the table refuses, or one it could never key, is refused without failing the batch", async () => {
+  const good = planOf([legacy()]).fulltimers[0]!;
+  const missingCatalogue: RecruitImportFulltimer = { ...good, legacyUuid: randomUUID(), nameKey: `x-${randomUUID()}`, fields: { ...good.fields, name: `x-${randomUUID()}`, phone: null, countryId: randomUUID() } };
+  const badKey: RecruitImportFulltimer = { ...good, legacyUuid: " bad key", nameKey: `y-${randomUUID()}`, fields: { ...good.fields, phone: null } };
+  const r = await store.importFulltimers([missingCatalogue, badKey, good]);
+  assert.equal(r.inserted, 1);
+  assert.deepEqual([...r.refused].sort((a, b) => a.legacyUuid.localeCompare(b.legacyUuid)),
+    [{ legacyUuid: " bad key", code: "invalid" }, { legacyUuid: missingCatalogue.legacyUuid, code: "invalid" }].sort((a, b) => a.legacyUuid.localeCompare(b.legacyUuid)));
+});
+
+test("RECRUIT_IMPORT_FULLTIMERS_DIGEST: an imported record always carries its digest, and a staff record never does", async () => {
+  await assert.rejects(pool.query(`INSERT INTO recruit_fulltimers(id, name, name_key, legacy_fulltimer_uuid) VALUES($1, 'x', $2, $3)`, [randomUUID(), `z-${randomUUID()}`, randomUUID()]),
+    (e: unknown) => (e as { code?: string }).code === "23514");
+  await assert.rejects(pool.query(`INSERT INTO recruit_fulltimers(id, name, name_key, legacy_digest) VALUES($1, 'x', $2, $3)`, [randomUUID(), `z-${randomUUID()}`, "a".repeat(64)]),
+    (e: unknown) => (e as { code?: string }).code === "23514");
+});
+
+test("RECRUIT_IMPORT_FULLTIMERS_RECONCILE: planned rows present, reported rows absent or held, nothing extra among the covered", async () => {
+  const a = legacy(), b = legacy(), c = legacy();
+  const plan = planOf([a, b]);
+  await store.importFulltimers(plan.fulltimers);
+  const covered = [a.fulltimer_uuid, b.fulltimer_uuid];
+  const ok = await store.reconcileFulltimers(covered);
+  // Other tests' imports in this database are extra to this run's cover; this run's own rows are clean.
+  assert.deepEqual([ok.missing, ok.held, ok.present], [[], [], 2]);
+  const r = await store.reconcileFulltimers([a.fulltimer_uuid, c.fulltimer_uuid], [b.fulltimer_uuid]);
+  assert.deepEqual([r.missing, r.held, r.clean], [[c.fulltimer_uuid], [b.fulltimer_uuid], false]);
+});
