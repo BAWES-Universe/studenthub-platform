@@ -45,7 +45,8 @@ export interface RecruitImportResult {
 /**
  * Two questions, kept apart. Receipt: did the import store what the plan says (each planned uuid held with the
  * planned digest)? Live parity: does the editable record still hold the planned fields today? A digest is a
- * receipt of what was written, never proof of the live row, so live parity re-reads the persisted fields.
+ * receipt of what was written, never proof of the live row, so live parity re-reads the persisted business fields.
+ * Imported created/updated times are not compared: this is business-field parity, not every column.
  */
 export interface RecruitImportReconciliation {
   /** Legacy uuids the run covered (planned or reported). */
@@ -66,12 +67,17 @@ export interface RecruitImportReconciliation {
   readonly archived: readonly string[];
   /** No missing, changed, extra or held uuid. */
   readonly receiptMatchesPlan: boolean;
-  /** Every planned record present, unarchived and field-for-field equal to the plan. */
+  /** Business-field parity: every planned record present, unarchived and equal to the plan in each business field (not its times). */
   readonly liveMatchesPlan: boolean;
 }
 
 const LEGACY_UUID = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,119}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
+/** Reconciliation input that contradicts itself; the message is the code alone (no ref, no field). */
+export class RecruitImportInputError extends Error {
+  readonly code: "planned_ref_repeated" | "planned_ref_reported";
+  constructor(code: "planned_ref_repeated" | "planned_ref_reported") { super(code); this.name = "RecruitImportInputError"; this.code = code; }
+}
 const code = (e: unknown) => (e as { code?: string }).code ?? "";
 const constraint = (e: unknown) => (e as { constraint?: string }).constraint ?? "";
 
@@ -143,13 +149,22 @@ export class PostgresRecruitImportStore {
    * earlier run wrote them, when they are held.
    */
   async reconcileFulltimers(planned: readonly RecruitImportFulltimer[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    // An inconsistent question gets no answer: a uuid planned twice (the Map would keep one) or both planned and
+    // reported (the filter would drop the report) could otherwise reconcile clean. A uuid reported twice is
+    // normal (every row sharing a uuid is reported), so reports collapse to a set.
+    const seen = new Set<string>();
+    for (const row of planned) {
+      if (seen.has(row.legacyUuid)) throw new RecruitImportInputError("planned_ref_repeated");
+      seen.add(row.legacyUuid);
+    }
+    if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
     const { rows } = await this.#pool.query<StoredFulltimer>(`SELECT legacy_fulltimer_uuid AS u, legacy_digest AS digest, archived_at IS NOT NULL AS archived,
       name, name_key, phone, email, nationality_id::text, country_id::text, area_id::text, university_id::text, latitude::float8, longitude::float8, gender,
       birth_date::text, employed, driving_licence, current_salary, expected_salary, currency_code, tags, skills, experience, legacy_cv_reference
       FROM recruit_fulltimers WHERE legacy_fulltimer_uuid IS NOT NULL ORDER BY 1`);
     const stored = new Map(rows.map((r) => [r.u, r]));
     const p = new Map(planned.map((row) => [row.legacyUuid, row]));
-    const r = new Set(reported.filter((u) => !p.has(u)));
+    const r = new Set(reported);
     const sorted = (xs: Iterable<string>) => [...xs].sort();
     const missing = sorted([...p.keys()].filter((u) => !stored.has(u)));
     const changed = sorted([...p.values()].filter((row) => stored.has(row.legacyUuid) && stored.get(row.legacyUuid)!.digest !== row.digest).map((row) => row.legacyUuid));
@@ -172,7 +187,7 @@ interface StoredFulltimer {
   readonly driving_licence: boolean | null; readonly current_salary: string | null; readonly expected_salary: string | null; readonly currency_code: string;
   readonly tags: readonly string[]; readonly skills: readonly string[]; readonly experience: readonly string[]; readonly legacy_cv_reference: string | null;
 }
-/** The persisted record, field for field, against the planned one: every imported field, lists in order. */
+/** The persisted record against the planned one, business field by business field, lists in order. Imported times are not compared. */
 function sameFields(row: RecruitImportFulltimer, s: StoredFulltimer): boolean {
   const f = row.fields;
   const live = [s.name, s.name_key, s.phone, s.email, s.nationality_id, s.country_id, s.area_id, s.university_id, s.latitude, s.longitude, s.gender, s.birth_date,

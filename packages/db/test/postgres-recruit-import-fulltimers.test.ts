@@ -104,4 +104,21 @@ test("RECRUIT_IMPORT_FULLTIMERS_RECONCILE: the receipt and live parity are separ
     [[], [b.fulltimer_uuid], [d.fulltimer_uuid], [e.fulltimer_uuid], false]);
   const r = await store.reconcileFulltimers(only([a.fulltimer_uuid]).concat(planOf([c]).fulltimers), [b.fulltimer_uuid]);
   assert.deepEqual([r.missing, r.held, r.receiptMatchesPlan, r.liveMatchesPlan], [[c.fulltimer_uuid], [b.fulltimer_uuid], false, false]);
+  // A uuid reported more than once (every row sharing it is reported) counts once.
+  const twice = await store.reconcileFulltimers(only([a.fulltimer_uuid]), [b.fulltimer_uuid, b.fulltimer_uuid]);
+  assert.deepEqual([twice.legacy, twice.held], [2, [b.fulltimer_uuid]]);
+});
+
+test("RECRUIT_IMPORT_FULLTIMERS_RECONCILE_INPUT: input that contradicts itself is refused, never reconciled clean", async () => {
+  const a = legacy();
+  const plan = planOf([a]);
+  await store.importFulltimers(plan.fulltimers);
+  const [row] = plan.fulltimers;
+  const refused = (want: string) => (e: unknown) => (e as { code?: string }).code === want && (e as Error).message === want;
+  // The same uuid planned twice with different digests: a Map would keep one and could report clean.
+  await assert.rejects(store.reconcileFulltimers([row!, { ...row!, digest: "f".repeat(64) }]), refused("planned_ref_repeated"));
+  // Even an identical repeat is refused: a plan never names a uuid twice.
+  await assert.rejects(store.reconcileFulltimers([row!, row!]), refused("planned_ref_repeated"));
+  // Planned and reported at once: a filter would drop the report and could report clean.
+  await assert.rejects(store.reconcileFulltimers([row!], [a.fulltimer_uuid]), refused("planned_ref_reported"));
 });
