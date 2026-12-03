@@ -11,6 +11,7 @@ import { writeNotFound } from "../shell/error-pages.js";
 // Recruit R1: HTTP surface and pages for requests.
 //   GET  /recruit/requests?org=<orgId>[&status=][&cursor=]   company list (JSON, or HTML for a browser)
 //   GET  /recruit/staff/requests[?status=][&cursor=]          staff queue (JSON or HTML)
+//   GET  /recruit/staff/my-requests[?state=past][&recruiter=][&cursor=]  a recruiter's assigned requests (A-08, legacy active story); a lead may name another recruiter
 //   GET  /recruit/requests/new?org=<orgId>                    create form (HTML)
 //   POST /recruit/requests/create                             JSON {orgId, request} or the form
 //   GET  /recruit/requests/<id>                               one request with its activity (JSON or HTML)
@@ -27,7 +28,14 @@ export interface RecruitRequestsStore {
   listStaff(principalId: string, query: { status?: RequestStatus; cursor?: RequestCursor; limit: number }): Promise<readonly RequestRow[] | null>;
   /** A request's suggestions and invitations for its own company, newest first; null when refused. */
   matches?(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: RequestStatus }; rows: readonly RequestMatchRow[]; more: boolean } | null>;
+  /** One recruiter's assigned requests, newest first: the caller's own while they may recruit, anyone's for a lead; null when refused or unknown. */
+  listAssigned?(principalId: string, query: { recruiterId: string; state: AssignedState; cursor?: RequestCursor; limit: number }): Promise<{ recruiter: { id: string; name: string | null }; rows: readonly AssignedRow[]; seesAllRequests: boolean } | null>;
 }
+export type AssignedState = "active" | "past";
+export type CardCounts = { readonly suggested: number; readonly contacted: number; readonly interviewing: number; readonly offered: number; readonly placed: number };
+export type AssignedRow = RequestRow & { readonly assigned_at: string | Date; readonly cards: CardCounts };
+export type AssignedRequestView = RequestSummaryView & { readonly assignedAt: string; readonly cards: CardCounts };
+export type AssignedPage = { readonly recruiterId: string; readonly recruiterName: string | null; readonly mine: boolean; readonly state: AssignedState; readonly requests: readonly AssignedRequestView[]; readonly nextCursor: string | null; readonly seesAllRequests: boolean };
 export interface RequestMatchRow { readonly kind: "suggested" | "invited"; readonly person_principal_id: string | null; readonly person_name: string | null; readonly status: string; readonly at: string | Date }
 export interface RequestMatchView { readonly kind: "suggested" | "invited"; readonly personId: string | null; readonly personName: string | null; readonly status: string; readonly at: string }
 export interface RequestMatches { readonly requestId: string; readonly positionTitle: string; readonly orgId: string; readonly company: string; readonly store: string; readonly status: RequestStatus; readonly matches: readonly RequestMatchView[]; readonly more: boolean }
@@ -44,9 +52,11 @@ export interface RecruitRequests {
   listStaff(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<RecruitPage>>;
   /** Members of the company that owns the request only; anyone else is not found. */
   matches(session: string | undefined, requestId: string): Promise<RecruitResult<RequestMatches>>;
+  /** The caller's assigned requests, or (for a lead) another recruiter's; anyone else is not found. */
+  listAssigned(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<AssignedPage>>;
 }
 
-const ORG = /^[A-Za-z0-9._:-]{1,256}$/;
+const ORG = /^[A-Za-z0-9._:-]{1,256}$/, PRINCIPAL = /^[A-Za-z0-9._:@-]{1,256}$/;
 const object = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const BAD = { status: 400 as const, body: { error: "invalid_request" } };
 const UNAUTHORIZED = { status: 401 as const, body: { error: "unauthorized" } };
@@ -143,6 +153,24 @@ export function createRecruitRequests(p: { sessions: Pick<SessionStore, "get">; 
       const rows = await p.store.listStaff(id, { ...query, limit: REQUEST_PAGE_SIZE + 1 });
       return rows ? { status: 200, body: page(rows, query.status) } : NOT_FOUND;
     },
+    async listAssigned(s, params) {
+      const id = await principal(s);
+      if (!id) return UNAUTHORIZED;
+      if (!p.store.listAssigned) return { status: 503, body: { error: "recruit_unavailable" } };
+      for (const key of new Set(params.keys())) if (!["state", "recruiter", "cursor"].includes(key) || params.getAll(key).length !== 1) return BAD;
+      const state = params.get("state") ?? "active", recruiterId = params.get("recruiter") ?? id, rawCursor = params.get("cursor");
+      const cursor = rawCursor ? decodeRequestCursor(rawCursor) : undefined;
+      if ((state !== "active" && state !== "past") || !PRINCIPAL.test(recruiterId) || (rawCursor && !cursor)) return BAD;
+      const assigned = await p.store.listAssigned(id, { recruiterId, state, ...(cursor ? { cursor } : {}), limit: REQUEST_PAGE_SIZE + 1 });
+      if (!assigned) return NOT_FOUND;
+      const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];
+      return { status: 200, body: {
+        recruiterId: assigned.recruiter.id, recruiterName: assigned.recruiter.name, mine: assigned.recruiter.id === id, state,
+        requests: shown.map((row) => ({ ...requestSummaryView(row), assignedAt: (row.assigned_at instanceof Date ? row.assigned_at : new Date(row.assigned_at)).toISOString(), cards: { ...row.cards } })),
+        nextCursor: assigned.rows.length > REQUEST_PAGE_SIZE && last ? encodeRequestCursor({ createdAt: last.cursor_at, id: last.id }) : null,
+        seesAllRequests: assigned.seesAllRequests === true,
+      } };
+    },
   };
 }
 
@@ -165,7 +193,25 @@ export function renderRequestList(title: string, body: RecruitPage, base: string
   }).join(" · ");
   const rows = body.requests.map((r) => `<tr><td><a class="text-link" href="${html(rowBase)}/${html(r.requestId)}">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${r.headcount}</td><td>${html(statusText(r.status, r.closeReason))}</td><td><time datetime="${html(r.lastChange)}">${html(when(r.lastChange))}</time></td></tr>`).join("");
   const next = body.nextCursor ? `<p><a class="text-link" href="${html(`${base}?${new URLSearchParams({ ...extra, ...(body.status ? { status: body.status } : {}), cursor: body.nextCursor })}`)}">Next page</a></p>` : "";
-  return `<main id="main" class="profile-main"><h1>${html(title)}<span class="accent">.</span></h1>${createHref ? `<p><a class="button primary" href="${html(createHref)}">New request</a></p>` : ""}<nav aria-label="Filter by status"><p>${filters}</p></nav>${rowBase === "/recruit/staff/requests" ? '<p><a class="text-link" href="/recruit/staff/interviews">All interviews</a></p>' : ""}${body.requests.length ? `<table><thead><tr><th scope="col">Role</th><th scope="col">Company</th><th scope="col">Store</th><th scope="col">People</th><th scope="col">Status</th><th scope="col">Last change</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No requests yet.</p>"}${next}</main>`;
+  return `<main id="main" class="profile-main"><h1>${html(title)}<span class="accent">.</span></h1>${createHref ? `<p><a class="button primary" href="${html(createHref)}">New request</a></p>` : ""}<nav aria-label="Filter by status"><p>${filters}</p></nav>${rowBase === "/recruit/staff/requests" ? '<p><a class="text-link" href="/recruit/staff/interviews">All interviews</a> · <a class="text-link" href="/recruit/staff/my-requests">My requests</a></p>' : ""}${body.requests.length ? `<table><thead><tr><th scope="col">Role</th><th scope="col">Company</th><th scope="col">Store</th><th scope="col">People</th><th scope="col">Status</th><th scope="col">Last change</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No requests yet.</p>"}${next}</main>`;
+}
+
+const CARD_STAGES = ["suggested", "contacted", "interviewing", "offered", "placed"] as const;
+const CARD_LABEL: Readonly<Record<(typeof CARD_STAGES)[number], string>> = { suggested: "suggested", contacted: "contacted", interviewing: "interviewing", offered: "offered", placed: "placed" };
+
+/** A recruiter's assigned requests: what they are working on now (active) or have finished (past). Read only. */
+export function renderAssignedRequests(b: AssignedPage): string {
+  const query = (over: Record<string, string>) => `${MINE}?${new URLSearchParams({ ...(b.mine ? {} : { recruiter: b.recruiterId }), ...over })}`;
+  const tabs = (["active", "past"] as const).map((state) => `<a class="text-link"${b.state === state ? ' aria-current="page"' : ""} href="${html(state === "active" && b.mine ? MINE : query(state === "active" ? {} : { state }))}">${state === "active" ? "Working on" : "Finished"}</a>`).join(" · ");
+  const cards = (c: CardCounts) => CARD_STAGES.filter((stage) => c[stage] > 0).map((stage) => `${c[stage]} ${CARD_LABEL[stage]}`).join(" · ") || "No one yet";
+  const rows = b.requests.map((r) => `<tr><td><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText(r.status, r.closeReason))}</td>`
+    + `<td>${html(cards(r.cards))} of ${r.headcount}</td><td><time datetime="${html(r.assignedAt)}">${html(when(r.assignedAt))}</time></td></tr>`).join("");
+  const next = b.nextCursor ? `<p><a class="text-link" href="${html(query({ ...(b.state === "past" ? { state: "past" } : {}), cursor: b.nextCursor }))}">Next page</a></p>` : "";
+  const title = b.mine ? "My requests" : `Requests of ${b.recruiterName ?? "an unnamed recruiter"}`;
+  return `<main id="main" class="profile-main"><h1>${html(title)}<span class="accent">.</span></h1><nav aria-label="Working on or finished"><p>${tabs}</p></nav>`
+    + (rows ? `<table><thead><tr><th scope="col">Role</th><th scope="col">Company</th><th scope="col">Store</th><th scope="col">Status</th><th scope="col">People</th><th scope="col">Assigned</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<p>${b.state === "active" ? "No requests are assigned right now." : "No finished requests yet."}</p>`)
+    + `${next}<p><a class="text-link" href="/workspace">Workspaces</a>${b.seesAllRequests ? ` · <a class="text-link" href="${STAFF}">All requests</a>` : ""}</p></main>`;
 }
 
 const POSITION_LABEL = { full_time: "Full time", part_time: "Part time" } as const;
@@ -226,7 +272,7 @@ ${field("description", "Description", '<textarea id="description" name="descript
 
 // ---- Handler ------------------------------------------------------------
 
-const LIST = "/recruit/requests", STAFF = "/recruit/staff/requests", NEW = "/recruit/requests/new", CREATE = "/recruit/requests/create";
+const LIST = "/recruit/requests", STAFF = "/recruit/staff/requests", MINE = "/recruit/staff/my-requests", NEW = "/recruit/requests/new", CREATE = "/recruit/requests/create";
 const MATCHES = /^\/recruit\/requests\/([^/]+)\/matches$/;
 const ONE = /^\/recruit\/requests\/([^/]+)$/, TRANSITION = /^\/recruit\/requests\/([^/]+)\/transition$/, LIMIT = 16384;
 const FORM_FIELDS = ["orgId", "storeId", "positionTitle", "description", "compensationText", "positionType", "headcount", "periodStart", "periodEnd", "payModel", "gender", "location", "priority", "draft"];
@@ -274,7 +320,7 @@ export async function handleRecruitRequests(
   const matches = MATCHES.exec(path);
   if (matches) return handleMatches(req, res, s, write, wantsHtml, matches[1]!);
   const one = path === NEW || path === CREATE ? null : ONE.exec(path), transition = TRANSITION.exec(path);
-  if (path !== LIST && path !== STAFF && path !== NEW && path !== CREATE && !one && !transition) return false;
+  if (path !== LIST && path !== STAFF && path !== MINE && path !== NEW && path !== CREATE && !one && !transition) return false;
   const send = (r: { status: number; body: unknown }) => {
     res.writeHead(r.status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", vary: "Accept" });
     res.end(JSON.stringify(r.body));
@@ -297,6 +343,11 @@ export async function handleRecruitRequests(
       if (path === STAFF) {
         const r = await s.listStaff(session, url.searchParams);
         answer(r, () => renderRequestList("All requests", (r as { body: RecruitPage }).body, STAFF, {}, undefined, "/recruit/staff/requests"), "All requests");
+        return true;
+      }
+      if (path === MINE) {
+        const r = await s.listAssigned(session, url.searchParams);
+        answer(r, () => renderAssignedRequests((r as { body: AssignedPage }).body), r.status === 200 && !r.body.mine ? "Recruiter's requests" : "My requests");
         return true;
       }
       if (path === NEW) {
