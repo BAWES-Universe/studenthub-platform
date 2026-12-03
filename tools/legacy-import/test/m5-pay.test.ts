@@ -3,9 +3,10 @@ import test from "node:test";
 
 import {
   HISTORY_CURRENCY, M5_PAY_REVISION, M5_PAY_SOURCES, M5PayInputError, hourlyArithmetic, m5PaySourceSql, payHistoryCounts, payLookupIds,
-  planPayHistory, readM5PaySources, reconcilePayHistory, type M5PaySources, type PayHistoryPlan,
+  legacyStatisticsLine, planPayHistory, readM5PaySources, reconcilePayHistory, type M5PaySources, type PayHistoryPlan,
 } from "../src/m5-pay.js";
 import type { LegacyReader } from "../src/twin/journey.js";
+import { candidateStatistics } from "../../../packages/reports/src/candidate-statistics.js";
 
 // Synthetic rows only.
 const transfer = (id: number, extra: Record<string, unknown> = {}) => ({
@@ -14,7 +15,7 @@ const transfer = (id: number, extra: Record<string, unknown> = {}) => ({
 });
 // 8 h 30 m 0 s at 2.000 an hour, bonus 5.000 less 0.500 commission: 17.000 + 4.500 = 21.500.
 const line = (id: number, transferId: number, extra: Record<string, unknown> = {}) => ({
-  tc_id: id, transfer_id: transferId, candidate_id: 1, store_id: 10, company_id: 7, contract_uuid: null,
+  tc_id: id, deleted: 0, transfer_id: transferId, candidate_id: 1, store_id: 10, company_id: 7, contract_uuid: null,
   candidate_hourly_rate: "2.000", hours: 8, minutes: 30, seconds: 0, bonus: "5.000", bonus_commission: "0.500",
   candidate_total: "21.500", company_total: "30.000", currency_code: "KWD", paid: 1, ...extra,
 });
@@ -226,8 +227,52 @@ test("reconciliation compares per line and in aggregate, and a replay of the sam
 test("receipt counts carry codes and numbers only; issues carry refs and codes only", () => {
   const p = plan(sources({ transfer: [transfer(100), transfer(200, { transfer_status: 0 })], transfer_candidate: [line(1000, 100), line(2000, 200)] }));
   assert.deepEqual(payHistoryCounts(p), {
-    transfers: 1, lines: 1, settledLines: 1, held: { transfers: { cancelled: 1 }, lines: { transfer_not_planned: 1 } }, tracked: {},
+    transfers: 1, lines: 1, settledLines: 1, held: { transfers: { cancelled: 1 }, lines: { transfer_not_planned: 1 } }, tracked: {}, excluded: 0,
     unaccounted: { transfers: 0, lines: 0 },
   });
   for (const issue of [...p.held.transfers, ...p.held.lines, ...p.tracked]) assert.deepEqual(Object.keys(issue).sort(), ["code", "legacyRef"]);
+});
+
+test("a mixed parent: soft-deleted lines are excluded apart from held lines, and out of the parent's sums", () => {
+  // The parent's stored totals are its live line's; the deleted line would break them if it counted.
+  const s = sources({ transfer_candidate: [line(1000, 100), line(1001, 100, { deleted: 1, candidate_id: 3, store_id: 30 })] });
+  const p = plan(s);
+  assert.deepEqual([held(p), tracked(p)], [[], []]);
+  assert.deepEqual(p.excluded, [{ legacyRef: "lhl:1001", code: "deleted" }]);
+  assert.deepEqual(p.transfers[0]!.lines.map((l) => l.legacyRef), ["lhl:1000"]);
+  assert.equal(payHistoryCounts(p).excluded, 1);
+  // A deleted flag that is neither 0 nor 1 is not known to be live: it holds the transfer, not drops the line.
+  assert.deepEqual(held(plan(sources({ transfer_candidate: [line(1000, 100, { deleted: null })] }))), ["lht:100:lines_held", "lhl:1000:bad_deleted"]);
+  // A transfer with only deleted lines has no history.
+  assert.deepEqual(held(plan(sources({ transfer_candidate: [line(1000, 100, { deleted: 1 })] }))), ["lht:100:no_lines"]);
+});
+
+test("a grouped parent counts each sub-company line once, owned by its child's company, never again on the child", () => {
+  const p = plan(withChild());
+  const t = p.transfers[0]!;
+  // The parent holds both companies' lines; the child carries status and ownership only, no lines or totals of its own.
+  assert.deepEqual(t.lines.map((l) => [l.legacyRef, l.orgId]), [["lhl:1000", "org-7"], ["lhl:1001", "org-8"]]);
+  assert.deepEqual(Object.keys(t.children[0]!).sort(), ["legacyStatus", "legacyTransferId", "orgId"]);
+  assert.deepEqual([t.candidateTotal, t.companyTotal], ["43.000", "60.000"]);
+  const stored = { transfers: p.transfers.map((x) => ({ legacyRef: x.legacyRef, digest: x.digest })),
+    lines: t.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled })) };
+  assert.deepEqual(reconcilePayHistory(p, stored).totals.planned, { candidate: "43.000", company: "60.000", settledCandidate: "43.000" });
+  // A sub-company line with no child for its company is held, not counted under the parent's company.
+  const noChild = sources({ transfer: [transfer(100, { total: "43.000", company_total: "60.000" })],
+    transfer_candidate: [line(1000, 100), line(1001, 100, { candidate_id: 2, store_id: 20, company_id: 8 })] });
+  assert.deepEqual(held(plan(noChild)), ["lht:100:lines_held", "lhl:1001:company_not_in_transfer"]);
+});
+
+test("the statistics reader, given legacy lines, derives no worked time or bonus and pays out settled lines only", () => {
+  const p = plan(withChild({ transfer_status: 5 }));
+  const lines = p.transfers[0]!.lines;
+  assert.deepEqual(lines.map((l) => l.settled), [true, false]);
+  const projected = lines.map(legacyStatisticsLine);
+  assert.deepEqual(projected.map((l) => l.calculation), [null, null]);
+  // The reader's own function: the formula line's 8 h 30 m and 4.500 net bonus are not inferred.
+  assert.deepEqual(candidateStatistics(projected, 0), {
+    worked: { hours: "0", minutes: 0, seconds: 0 },
+    money: [{ currency: "KWD", paid: "21.500", bonus: "0.000", earnings: "21.500" }],
+    upcomingInterviews: 0,
+  });
 });

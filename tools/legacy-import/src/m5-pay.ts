@@ -27,6 +27,7 @@ import { createHash } from "node:crypto";
 
 import type { LegacyReader } from "./twin/journey.js";
 import { canonicalDecimal } from "../../../packages/pay-contracts/src/decimal.js";
+import type { CandidatePayLine } from "../../../packages/reports/src/candidate-statistics.js";
 
 type Row = Readonly<Record<string, unknown>>;
 
@@ -36,7 +37,7 @@ export const M5_PAY_REVISION = "m5-pay-history-v1";
 export const M5_PAY_SOURCES = {
   transfer: ["transfer_id", "parent_transfer_id", "company_id", "total", "company_total", "currency_code", "transfer_status",
     "start_date", "end_date", "deleted"],
-  transfer_candidate: ["tc_id", "transfer_id", "candidate_id", "store_id", "company_id", "contract_uuid", "candidate_hourly_rate",
+  transfer_candidate: ["tc_id", "deleted", "transfer_id", "candidate_id", "store_id", "company_id", "contract_uuid", "candidate_hourly_rate",
     "hours", "minutes", "seconds", "bonus", "bonus_commission", "candidate_total", "company_total", "currency_code", "paid"],
   contract: ["contract_uuid", "type"],
 } as const satisfies Record<string, readonly string[]>;
@@ -161,7 +162,7 @@ export type TransferHeldCode = "duplicate_ref" | "deleted" | "cancelled" | "draf
   /** A child whose parent is missing or itself a child (`orphan_child`), or not planned (`parent_held`); a child with lines; two children for one company. */
   | "orphan_child" | "parent_held" | "child_has_lines" | "duplicate_child_company";
 export type LineHeldCode = "duplicate_ref" | "transfer_not_planned" | "no_person" | "no_store" | "company_not_in_transfer"
-  | "store_company_mismatch" | "currency_mismatch" | "bad_amount" | "bad_paid";
+  | "store_company_mismatch" | "currency_mismatch" | "bad_amount" | "bad_paid" | "bad_deleted";
 /** Tracked: in the plan as stored, listed for disposition. */
 export type TrackedCode = "formula_differs" | "commission_rounding" | "no_contract" | "zero_company_total"
   /** A child's stored totals are not the sum of its company's lines (legacy left some at zero). */
@@ -212,6 +213,11 @@ export interface PayHistoryPlan {
   readonly transfers: readonly LegacyHistoryTransfer[];
   readonly held: { readonly transfers: readonly PayIssue<TransferHeldCode>[]; readonly lines: readonly PayIssue<LineHeldCode>[] };
   readonly tracked: readonly PayIssue<TrackedCode>[];
+  /**
+   * Lines legacy soft-deleted (`transfer_candidate.deleted` not 0): not history, as legacy's own readers skip
+   * them, and kept apart from held live lines. They do not hold their transfer and are not in its sums.
+   */
+  readonly excluded: readonly PayIssue<"deleted">[];
   /** Rows whose id is not a usable legacy id: counted only, they can never reconcile. */
   readonly unaccounted: { readonly transfers: number; readonly lines: number };
   /** Every usable legacy reference per table, for reconciliation. */
@@ -258,6 +264,7 @@ interface ChildDraft { legacyId: string; companyId: string; orgId: string; statu
 /** Plans every parent transfer that is whole: its children attached, every line planned, its totals the sum of its lines. */
 export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, stores: PayStoreMap, companies: PayCompanyMap): PayHistoryPlan {
   const heldTransfers: PayIssue<TransferHeldCode>[] = [], heldLines: PayIssue<LineHeldCode>[] = [], tracked: PayIssue<TrackedCode>[] = [];
+  const excluded: PayIssue<"deleted">[] = [];
   const unaccounted = { transfers: 0, lines: 0 };
   /** Planned parents held by a child or a line, with the reason: once held, a parent is never planned. */
   const parentHeld = new Map<string, "child_held" | "lines_held">();
@@ -340,8 +347,13 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
     if (!id) { unaccounted.lines++; if (tid) holdParent(tid, "lines_held"); continue; }
     const ref = lineRef(id);
     lineRefs.push(ref);
+    // Soft-deleted first: such a line is out of history whatever else is wrong with it.
+    const deleted = flag(row.deleted);
+    if (deleted) { excluded.push({ legacyRef: ref, code: "deleted" }); continue; }
     const parent = tid ? parents.get(tid) : undefined;
     const hold = (code: LineHeldCode) => { heldLines.push({ legacyRef: ref, code }); if (parent) holdParent(parent.legacyId, "lines_held"); };
+    // Neither 0 nor 1: not known to be live, so it holds its transfer rather than being dropped or shown.
+    if (deleted === undefined) { hold("bad_deleted"); continue; }
     if (sharedLines.has(id)) { hold("duplicate_ref"); continue; }
     if (!parent) {
       const child = childRows.find((c) => c.id === tid);
@@ -434,6 +446,7 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
     transfers,
     held: { transfers: heldTransfers.sort(byRef), lines: heldLines.sort(byRef) },
     tracked: tracked.sort(byRef),
+    excluded: excluded.sort(byRef),
     unaccounted,
     legacyRefs: { transfers: transferRefs.sort(), lines: lineRefs.sort() },
   };
@@ -490,7 +503,7 @@ export function reconcilePayHistory(plan: PayHistoryPlan, stored: StoredHistory)
 export function payHistoryCounts(plan: PayHistoryPlan): {
   readonly transfers: number; readonly lines: number; readonly settledLines: number;
   readonly held: { readonly transfers: Readonly<Record<string, number>>; readonly lines: Readonly<Record<string, number>> };
-  readonly tracked: Readonly<Record<string, number>>; readonly unaccounted: { readonly transfers: number; readonly lines: number };
+  readonly tracked: Readonly<Record<string, number>>; readonly excluded: number; readonly unaccounted: { readonly transfers: number; readonly lines: number };
 } {
   const tally = (xs: readonly { code: string }[]) => {
     const out: Record<string, number> = {};
@@ -499,5 +512,18 @@ export function payHistoryCounts(plan: PayHistoryPlan): {
   };
   const lines = plan.transfers.flatMap((t) => t.lines);
   return { transfers: plan.transfers.length, lines: lines.length, settledLines: lines.filter((l) => l.settled).length,
-    held: { transfers: tally(plan.held.transfers), lines: tally(plan.held.lines) }, tracked: tally(plan.tracked), unaccounted: plan.unaccounted };
+    held: { transfers: tally(plan.held.transfers), lines: tally(plan.held.lines) }, tracked: tally(plan.tracked), excluded: plan.excluded.length,
+    unaccounted: plan.unaccounted };
+}
+
+// --- Reader projection -------------------------------------------------------------------------
+
+/**
+ * A legacy history line as the statistics reader's line (`CandidatePayLine`). It carries no calculation, so
+ * the reader derives no worked time or bonus from it; it is paid out only when settled (paid, every governing
+ * transfer complete), stricter than the reader's own rule for pay-lane lines. The read model's store uses this
+ * projection; the reader never reads the pay lane's calculation shape from legacy rows.
+ */
+export function legacyStatisticsLine(line: LegacyHistoryLine): CandidatePayLine {
+  return { currency: line.currencyCode, candidateTotal: line.candidateTotal, paidOut: line.settled, calculation: null };
 }
