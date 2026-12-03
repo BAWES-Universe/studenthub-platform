@@ -8812,7 +8812,69 @@ const RECUT_807_CONTRACTS = (() => {
   if (!brief.endsWith(`${acceptance0}${requeue}`)) throw new Error(`the re-cut brief for ${to} must end with its acceptance`);
   return Object.freeze({ [to]: Object.freeze({ workspace_mode: base.workspace_mode, initial_build_paths: base.initial_build_paths, revision_paths: base.revision_paths, acceptance: `${acceptance0}${requeue}`, brief }) });
 })();
-export const CARD_CONTRACTS = Object.freeze({ ...CARD_CONTRACTS_546, ...RECUT_549_CONTRACTS, ...SHU563_CONTRACT, ...SHU564_CONTRACT, ...RECUT_560_CONTRACTS, ...RECUT_559_CONTRACTS, ...RECUT_566_CONTRACTS, ...SPLIT_570_CONTRACTS, ...SHU579_CONTRACT, ...RECUT_577_CONTRACTS, ...RECUT_575_CONTRACTS, ...RECUT_581_CONTRACTS, ...RECUT_584_CONTRACTS, ...RECUT_586_CONTRACTS, ...RECUT_588_CONTRACTS, ...RECUT_590_CONTRACTS, ...RECUT_592_CONTRACTS, ...RECUT_596_CONTRACTS, ...SPLIT_600_CONTRACTS, ...RECUT_604_CONTRACTS, ...RECUT_611_CONTRACTS, ...SHU620_CONTRACT, ...RECUT_617_CONTRACTS, ...RECUT_618_CONTRACTS, ...RECUT_624_CONTRACTS, ...SPLIT_622_CONTRACTS, ...RECUT_628_CONTRACTS, ...RECUT_630_CONTRACTS, ...RECUT_634_CONTRACTS, ...RECUT_635_CONTRACTS, ...RECUT_640_CONTRACTS, ...RECUT_643_CONTRACTS, ...COMPANY_PAGES_CONTRACTS, ...RECUT_667_CONTRACTS, ...BOX_BATCH_685_CONTRACTS, ...RECRUIT_DETAIL_CONTRACTS, ...RECUT_699_CONTRACTS, ...CERTIFICATE_DETAIL_CONTRACTS, ...LANE1_READ_PAGES_CONTRACTS, ...OVERNIGHT_READ_PAGES_CONTRACTS, ...RECUT_735_CONTRACTS, ...SHU771_CONTRACT, ...RECUT_748_CONTRACTS, ...COMPANION_PAGES_CONTRACTS, ...NEXT_COMPANION_PAGES_CONTRACTS, ...STAFF_DETAIL_PAGES_CONTRACTS, ...BILLING_DETAIL_PAGES_CONTRACTS, ...RECUT_804_CONTRACTS, ...RECUT_807_CONTRACTS });
+// RECUT_812: SHU-812 re-queued. Its review passed at its exact head, but its
+// landing stopped (PR_OPENED_CI_RED) when coordinator-tests hung on CI until
+// the job timed out; that stop has no landing recovery, and
+// coordinator/SHU-812 carries commits of its own, which card-prepare never
+// moves. The contract is SHU-812's with the id changed, the sibling sentence
+// naming the SHU-813 re-cut, and a re-queue sentence.
+const RECUT_812_FROM = "SHU-812";
+const RECUT_812_TO = "SHU-828";
+const RECUT_812_SIBLINGS = Object.freeze(['The Finance transfer line card (SHU-811) edits apps/gateway/src/billing/finance-transfers-http.ts and the settled company card (SHU-813) edits apps/gateway/src/billing/finance-settled-http.ts beside you; neither shares a path with you.', 'The settled company card (SHU-829) edits apps/gateway/src/billing/finance-settled-http.ts and apps/gateway/test/billing-finance-settled-http.test.ts beside you; it shares no path with you.']);
+const RECUT_812_REASON = "because its review passed but its landing stopped when a CI job hung until it timed out, a stop with no landing recovery, and coordinator/SHU-812 carries commits of its own, which card-prepare never moves";
+const RECUT_812_CONTRACTS = (() => {
+  const from = RECUT_812_FROM;
+  const to = RECUT_812_TO;
+  const base = BILLING_DETAIL_PAGES_CONTRACTS[from];
+  const recut = (text) => text.replace(new RegExp(`\\b${from}\\b`, "g"), to);
+  const acceptance0 = recut(base.acceptance);
+  const requeue = ` ${to} is ${from}'s contract re-queued under a fresh id ${RECUT_812_REASON}; ${from} never lands.`;
+  let brief = recut(base.brief);
+  brief = replaceOnce(brief, RECUT_812_SIBLINGS[0], RECUT_812_SIBLINGS[1], `${to} sibling`);
+  brief = replaceOnce(brief, acceptance0, `${acceptance0}${requeue}`, `${to} acceptance`);
+  if (!brief.startsWith(`Card ${to}:`)) throw new Error(`the re-cut brief for ${to} must name its own card`);
+  if (!brief.endsWith(`${acceptance0}${requeue}`)) throw new Error(`the re-cut brief for ${to} must end with its acceptance`);
+  return Object.freeze({ [to]: Object.freeze({ workspace_mode: base.workspace_mode, initial_build_paths: base.initial_build_paths, revision_paths: base.revision_paths, acceptance: `${acceptance0}${requeue}`, brief }) });
+})();
+// RECUT_813: SHU-813 re-queued. Its run stopped at 00:25Z on a contract
+// conflict its revision receipt documented: the acceptance requires a read for
+// a syntactically valid company with no balance, while the frozen settled list
+// test (FINANCE_SETTLED_GATE) lists /finance/settled/P, a valid id, among the
+// bad inputs that never reach the reads, and the card could not edit that
+// test (GPT on #393, 7363729748). The contract is SHU-813's with the id
+// changed, the valid-id contract kept, that one list test added to its paths
+// with the single edit it may make (the valid id replaced by malformed detail
+// paths that stay no-read), and a re-queue sentence.
+const RECUT_813_FROM = "SHU-813";
+const RECUT_813_TO = "SHU-829";
+const RECUT_813_LIST_TEST = "apps/gateway/test/billing-finance-settled-http.test.ts";
+const RECUT_813_ACCEPTANCE_EDITS = Object.freeze([
+  [`${RECUT_813_LIST_TEST} passes unchanged`, `${RECUT_813_LIST_TEST} passes with one change only: in its FINANCE_SETTLED_GATE test the bad-input entry "/finance/settled/P", a syntactically valid company id that this card now reads, is replaced by two malformed detail paths, "/finance/settled/%E0%A4%A" (not decodable) and "/finance/settled/a%20b" (decodes to an id the pattern refuses), each still answering 404 with no call of settled(), so that test's 'bad input never reaches the reads' assertion still holds; no other line of that file changes,`],
+  ["nothing outside the card's three paths changes.", "nothing outside the card's four paths changes."],
+]);
+const RECUT_813_BRIEF_EDITS = Object.freeze([
+  [`Do not edit apps/gateway/test/helpers/, ${RECUT_813_LIST_TEST} or apps/gateway/test/billing-finance-settled-mutations.mjs.`, `Do not edit apps/gateway/test/helpers/ or apps/gateway/test/billing-finance-settled-mutations.mjs. Edit ${RECUT_813_LIST_TEST} only as SETTLEDCO_PASSTHROUGH allows: replace the one valid id in FINANCE_SETTLED_GATE's bad-input list by the two malformed detail paths it names, and change nothing else in that file.`],
+]);
+const RECUT_813_SIBLINGS = Object.freeze(['The Finance transfer line card (SHU-811) edits apps/gateway/src/billing/finance-transfers-http.ts and the company transfer line card (SHU-812) edits apps/gateway/src/billing/invoices-http.ts beside you; neither shares a path with you.', 'The company transfer line card (SHU-828) edits apps/gateway/src/billing/invoices-http.ts and its own two line detail tests beside you; it shares no path with you.']);
+const RECUT_813_REASON = "because its run stopped on a contract conflict: its acceptance reads a syntactically valid company with no balance while the settled list test it could not edit listed that same path as bad input that never reaches the reads; the valid-id contract is kept and that list test is now one of its paths, with the single edit SETTLEDCO_PASSTHROUGH allows";
+const RECUT_813_CONTRACTS = (() => {
+  const from = RECUT_813_FROM;
+  const to = RECUT_813_TO;
+  const base = BILLING_DETAIL_PAGES_CONTRACTS[from];
+  const recut = (text) => text.replace(new RegExp(`\\b${from}\\b`, "g"), to);
+  const acceptance0 = recut(base.acceptance);
+  const edited = RECUT_813_ACCEPTANCE_EDITS.reduce((text, [anchor, next], index) => replaceOnce(text, anchor, next, `${to} acceptance edit ${index + 1}`), acceptance0);
+  const requeue = ` ${to} is ${from}'s contract re-queued under a fresh id ${RECUT_813_REASON}; ${from} never lands.`;
+  let brief = recut(base.brief);
+  brief = replaceOnce(brief, RECUT_813_SIBLINGS[0], RECUT_813_SIBLINGS[1], `${to} sibling`);
+  brief = RECUT_813_BRIEF_EDITS.reduce((text, [anchor, next], index) => replaceOnce(text, anchor, next, `${to} brief edit ${index + 1}`), brief);
+  brief = replaceOnce(brief, acceptance0, `${edited}${requeue}`, `${to} acceptance`);
+  if (!brief.startsWith(`Card ${to}:`)) throw new Error(`the re-cut brief for ${to} must name its own card`);
+  if (!brief.endsWith(`${edited}${requeue}`)) throw new Error(`the re-cut brief for ${to} must end with its acceptance`);
+  const paths = Object.freeze([...base.initial_build_paths, RECUT_813_LIST_TEST]);
+  return Object.freeze({ [to]: Object.freeze({ workspace_mode: base.workspace_mode, initial_build_paths: paths, revision_paths: paths, acceptance: `${edited}${requeue}`, brief }) });
+})();
+export const CARD_CONTRACTS = Object.freeze({ ...CARD_CONTRACTS_546, ...RECUT_549_CONTRACTS, ...SHU563_CONTRACT, ...SHU564_CONTRACT, ...RECUT_560_CONTRACTS, ...RECUT_559_CONTRACTS, ...RECUT_566_CONTRACTS, ...SPLIT_570_CONTRACTS, ...SHU579_CONTRACT, ...RECUT_577_CONTRACTS, ...RECUT_575_CONTRACTS, ...RECUT_581_CONTRACTS, ...RECUT_584_CONTRACTS, ...RECUT_586_CONTRACTS, ...RECUT_588_CONTRACTS, ...RECUT_590_CONTRACTS, ...RECUT_592_CONTRACTS, ...RECUT_596_CONTRACTS, ...SPLIT_600_CONTRACTS, ...RECUT_604_CONTRACTS, ...RECUT_611_CONTRACTS, ...SHU620_CONTRACT, ...RECUT_617_CONTRACTS, ...RECUT_618_CONTRACTS, ...RECUT_624_CONTRACTS, ...SPLIT_622_CONTRACTS, ...RECUT_628_CONTRACTS, ...RECUT_630_CONTRACTS, ...RECUT_634_CONTRACTS, ...RECUT_635_CONTRACTS, ...RECUT_640_CONTRACTS, ...RECUT_643_CONTRACTS, ...COMPANY_PAGES_CONTRACTS, ...RECUT_667_CONTRACTS, ...BOX_BATCH_685_CONTRACTS, ...RECRUIT_DETAIL_CONTRACTS, ...RECUT_699_CONTRACTS, ...CERTIFICATE_DETAIL_CONTRACTS, ...LANE1_READ_PAGES_CONTRACTS, ...OVERNIGHT_READ_PAGES_CONTRACTS, ...RECUT_735_CONTRACTS, ...SHU771_CONTRACT, ...RECUT_748_CONTRACTS, ...COMPANION_PAGES_CONTRACTS, ...NEXT_COMPANION_PAGES_CONTRACTS, ...STAFF_DETAIL_PAGES_CONTRACTS, ...BILLING_DETAIL_PAGES_CONTRACTS, ...RECUT_804_CONTRACTS, ...RECUT_807_CONTRACTS, ...RECUT_812_CONTRACTS, ...RECUT_813_CONTRACTS });
 
 // SHU-303: a review-only card has no writer. Each run of it reviews one open
 // pull request of the pilot repository at the exact head its single-run

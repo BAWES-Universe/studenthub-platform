@@ -54,11 +54,8 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-811",
-      "SHU-812",
-      "SHU-813",
-      "SHU-821",
-      "SHU-824"
+      "SHU-828",
+      "SHU-829"
     ]
   },
   "adapter_pause_map": {},
@@ -10681,6 +10678,42 @@
         "apps/gateway/src/access/company-registration.ts",
         "apps/gateway/test/company-registration-detail.test.ts",
         "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-828",
+      "authorization_ref": "SHU-828",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix O-13 companion (company line detail half): the read-only company transfer line page at /organization/:orgId/transfers/:transferId/lines/:lineId over the existing transfer() read, inheriting the company transfer page authorization; shows what the company owes, never the salary; legacy company TransferController::actionView and status TransferCandidateController::actionView; no form; edits only invoices-http.ts and its own tests, adds no route. Re-queues SHU-812, whose review passed but whose landing stopped when a CI job hung until it timed out, a stop with no landing recovery, and whose branch carries commits card-prepare never moves; SHU-812 never lands. It waits on nothing and shares no path with SHU-829.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-829",
+      "authorization_ref": "SHU-829",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix A-20 companion (company half): the read-only settled company page at /finance/settled/:orgId over the existing settled() read, inheriting the settled page authorization (StudentHub finance only); balances only, a deleted company named without a link; legacy admin CompanyController::actionView; no form; edits only finance-settled-http.ts, its own tests and the one FINANCE_SETTLED_GATE entry in billing-finance-settled-http.test.ts that its acceptance allows, adds no route. Re-queues SHU-813, whose run stopped on a contract conflict between its valid-id read and that list test, which it could not edit; SHU-813 never lands. It waits on nothing and shares no path with SHU-828.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs",
+        "apps/gateway/test/billing-finance-settled-http.test.ts"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs",
+        "apps/gateway/test/billing-finance-settled-http.test.ts"
       ]
     }
   ],
