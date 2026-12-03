@@ -7,14 +7,15 @@ import { fileURLToPath } from "node:url";
 const dist = new URL("../../../dist/apps/gateway/", import.meta.url), page = new URL("src/reports/candidate-evaluations-http.js", dist);
 const suite = fileURLToPath(new URL("test/candidate-evaluations-http.test.js", dist)), hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
+  [page, "hide a department past the limit", "EVALBANK_TOO_MANY", "EVALBANK_TOO_MANY 201 flagged", "(d.questions.length > EVALUATION_QUESTIONS_MAX ?", "(false ?"],
   [page, "show the bank to everyone signed in", "EVALBANK_HIDDEN", "EVALBANK_HIDDEN s-alia POST", "if (!service || !person || !allowed)", "if (!service || !person)"],
   [page, "let staff write to the bank", "EVALBANK_METHOD", "EVALBANK_METHOD read only", "if (!manager) {", "if (false) {"],
-  [page, "answer any method", "EVALBANK_METHOD", "EVALBANK_METHOD other methods", 'if (req.method !== "GET") {', "if (false) {"],
+  [page, "answer any method", "EVALBANK_METHOD", "EVALBANK_METHOD other methods", 'if (req.method !== "GET") {\n        res.writeHead(405, { allow: "GET, POST" });\n        res.end();\n        return true;\n    }\n    const page = await service.bank(person);', "const page = await service.bank(person);"],
   [page, "show the admin forms to staff", "EVALBANK_METHOD", "EVALBANK_METHOD staff get no forms", '(page.canManage ? manageHtml(page) : "")', '(true ? manageHtml(page) : "")'],
-  [page, "accept a cross-site write", "EVALBANK_ORIGIN", "EVALBANK_ORIGIN {", "if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers", "if (req.headers"],
+  [page, "accept a cross-site write", "EVALBANK_ORIGIN", "EVALBANK_ORIGIN {", "return !req.headers.origin || !origin || req.headers.origin !== origin || req.headers", "return req.headers"],
   [page, "lose which departments ask a question", "EVALBANK_MANAGE", "EVALBANK_MANAGE admin forms", 'departments.includes(d.code) ? " checked" : ""', 'false ? " checked" : ""'],
   [page, "accept a repeated field", "EVALBANK_REFUSE", "EVALBANK_REFUSE action=create&question=Q&question=R", "|| new Set(keys).size !== keys.length)", ")"],
-  [page, "hide why a form was refused", "EVALBANK_REFUSE", "EVALBANK_REFUSE html alert", '(alert ? `<p role="alert">', '(false ? `<p role="alert">'],
+  [page, "hide why a form was refused", "EVALBANK_REFUSE", "EVALBANK_REFUSE html alert", '+ (alert ? `<p role="alert">${esc(alert)}</p>` : "")\n        + (page.questionCount', '+ ""\n        + (page.questionCount'],
   [page, "drop the version from the forms", "EVALBANK_MANAGE", "EVALBANK_MANAGE forms carry the version", '<input type="hidden" name="version" value="${esc(q.version)}">', ""],
   [page, "pass a stale write off as done", "EVALBANK_STALE", "EVALBANK_STALE second edit refused", 'if (typeof result === "object" && "conflict" in result) {', "if (false) {"],
   [page, "lose the attempted text", "EVALBANK_STALE", "EVALBANK_STALE html keeps the attempted text", 'Your text, not saved: <q>${esc(attempted.question ?? "")}</q>', "Your text, not saved: <q></q>"],
