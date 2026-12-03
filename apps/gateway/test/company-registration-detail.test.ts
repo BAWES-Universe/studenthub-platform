@@ -111,3 +111,24 @@ test("REGDET_UNAVAILABLE a failed detail read gets the queue unavailable page", 
   const absent = setup({ includePorts: false }), absentHttp = await serve(t, absent.ports);
   assert.equal((await absentHttp(`/admin/access/registrations/${ID1}`, { headers: cookie(STAFF) })).status, 404);
 });
+
+test("REGDET_LINK the queue links each pending and decided row to its detail page and back", async (t) => {
+  const odd: CompanyRegistration = { ...decided, id: "not-a-registration-id", companyName: "Odd Company" };
+  const w = setup({ queue: async () => ({ pending: [pending], decided: [decided, odd] }) }), http = await serve(t, w.ports);
+  const queueHtml = await (await http("/admin/access/registrations", { headers: cookie(STAFF) })).text();
+  for (const [id, heading] of [[ID1, "<h1>First &lt;Company&gt;<span"], [ID2, "<h1>Decided &amp; Company<span"]] as const) {
+    const href = `/admin/access/registrations/${id}`;
+    assert.ok(queueHtml.includes(`<a class="text-link" href="${href}">Details</a>`), "REGDET_LINK each queued row links to its detail page");
+    const detail = await http(href, { headers: cookie(STAFF) });
+    assert.equal(detail.status, 200, "REGDET_LINK the link opens");
+    const detailHtml = await detail.text();
+    assert.ok(detailHtml.includes(heading), "REGDET_LINK the link opens that registration");
+    assert.match(detailHtml, /<a class="text-link" href="\/admin\/access\/registrations">Back to company sign-ups<\/a>/, "REGDET_LINK the detail page links back");
+    const back = await http("/admin/access/registrations", { headers: cookie(STAFF) });
+    assert.equal(back.status, 200, "REGDET_LINK the way back opens the queue");
+    assert.equal(await back.text(), queueHtml, "REGDET_LINK the way back is the same queue");
+  }
+  assert.ok(queueHtml.includes("Odd Company"), "REGDET_LINK the odd row is still listed");
+  assert.ok(!queueHtml.includes("/admin/access/registrations/not-a-registration-id\">Details"), "REGDET_LINK no link for an id the detail route refuses");
+  assert.equal((queueHtml.match(/name="action" value="approve"/g) ?? []).length, 1, "REGDET_LINK approve and reject stay on the queue for the pending row");
+});

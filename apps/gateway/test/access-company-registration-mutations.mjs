@@ -11,7 +11,7 @@ const mutations = [
   ["show the queue to anyone signed in", "A7_QUEUE", "company-registration.js",
     "!mayReviewRegistrations(await ports.reads.callerGrants(caller), ports.operatorOrgIds)", "false"],
   ["print the company name unescaped in the queue", "A7_SIGN_UP", "company-registration.js",
-    "<h3>${e(row.companyName)}</h3>", "<h3>${row.companyName}</h3>"],
+    "<h3>${e(row.companyName)}${detailLink(row)}</h3>", "<h3>${row.companyName}${detailLink(row)}</h3>"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), ...suites], { encoding: "utf8", timeout: 120_000 });
