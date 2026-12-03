@@ -25,6 +25,8 @@ test("ARABIC_SHAPE lam and alef make one ligature; marks never break a join and 
 test("ARABIC_ORDER a line runs in its first strong letter's direction; Latin and numbers keep their order inside Arabic", () => {
   assert.equal(isRtlLine("1. هل"), true, "digits are not strong: the Arabic sets the direction");
   assert.equal(isRtlLine("Ali علي"), false);
+  assert.equal(isRtlLine("، Ali علي"), false, "an Arabic comma is punctuation, not a strong letter");
+  assert.equal(seen("Ali، Sara"), "Ali، Sara", "an Arabic comma between Latin words stays between them");
   assert.equal(seen("سلام"), "ملاس", "Arabic alone: reversed");
   assert.equal(seen("Ali علي"), "Ali يلع", "Latin first, then the Arabic reversed");
   assert.equal(seen("علي Ali"), "Ali يلع", "Arabic first: the Latin word is at the left end, in its order");

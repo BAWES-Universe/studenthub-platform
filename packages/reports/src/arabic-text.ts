@@ -77,8 +77,11 @@ export function shapeArabic(text: string): Shaped[] {
 }
 
 type Bidi = "L" | "R" | "EN" | "AN" | "N" | "NSM";
+/** Arabic punctuation that is not a strong letter: comma (a separator), semicolon, question mark, percent and thousands signs. */
+const ARABIC_NEUTRAL = new Set([0x060c, 0x061b, 0x061f, 0x066a, 0x066c, 0x066d]);
 function bidiClass(cp: number): Bidi {
   if (isMark(cp)) return "NSM";
+  if (ARABIC_NEUTRAL.has(cp)) return "N";
   if (cp >= 0x30 && cp <= 0x39) return "EN";
   if (isArabicDigit(cp)) return "AN";
   if (isRtl(cp)) return "R";
