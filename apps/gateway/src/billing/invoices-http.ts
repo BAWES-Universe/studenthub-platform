@@ -109,6 +109,7 @@ export const INVOICES_PATH = "/organization/invoices";
 const LIST = /^\/organization\/invoices\/([^/]+)$/, PDF = /^\/organization\/invoices\/([^/]+)\/([^/]+)\.pdf$/;
 const STATEMENT = /^\/organization\/([^/]+)\/statements$/;
 const TRANSFERS = /^\/organization\/([^/]+)\/transfers$/, TRANSFER = /^\/organization\/([^/]+)\/transfers\/([^/]+)$/;
+const TRANSFER_LINE = /^\/organization\/([^/]+)\/transfers\/([^/]+)\/lines\/([^/]+)$/;
 const TRANSFER_ID = /^[A-Za-z0-9._:-]{1,256}$/;
 const VOID = /^\/organization\/invoices\/([^/]+)\/([^/]+)\/void$/;
 /** Longest statement window, in days; a year and a leap day of slack. */
@@ -186,6 +187,14 @@ function transferHtml(orgId: string, t: CompanyTransferDetail): string {
     + `<p><a href="${esc(`/organization/${encodeURIComponent(orgId)}/transfers`)}">All transfers</a></p></main>`;
 }
 
+function transferLineHtml(orgId: string, t: CompanyTransferDetail, line: CompanyTransferDetail["lines"][number]): string {
+  const back = `/organization/${encodeURIComponent(orgId)}/transfers/${encodeURIComponent(t.transferId)}`;
+  return `<main><h1>${esc(line.personName)}</h1><p>${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}.</p>`
+    + `<dl><dt>Store</dt><dd>${esc(line.storeName)}</dd><dt>Worked</dt><dd>${line.worked ? `${esc(line.worked.hours)} h ${line.worked.minutes} min` : ""}</dd>`
+    + `<dt>Amount</dt><dd>${esc(t.currencyCode)} ${esc(line.companyTotal)}</dd><dt>Status</dt><dd>${line.paid ? "Paid" : "Not paid yet"}</dd></dl>`
+    + `<p><a href="${esc(back)}">Back to transfer</a></p></main>`;
+}
+
 /** A real calendar date from 2000 on, or undefined. */
 function isoDate(v: string | null): string | undefined {
   if (v === null || !/^\d{4}-\d{2}-\d{2}$/.test(v) || v < "2000-01-01") return undefined;
@@ -217,7 +226,8 @@ export async function handleInvoices(req: IncomingMessage, res: ServerResponse, 
   const statement = list || pdf || voiding ? null : STATEMENT.exec(path);
   const transfers = list || pdf || voiding || statement ? null : TRANSFERS.exec(path);
   const transfer = list || pdf || voiding || statement || transfers ? null : TRANSFER.exec(path);
-  const matched = list ?? pdf ?? voiding ?? statement ?? transfers ?? transfer;
+  const transferLine = list || pdf || voiding || statement || transfers || transfer ? null : TRANSFER_LINE.exec(path);
+  const matched = list ?? pdf ?? voiding ?? statement ?? transfers ?? transfer ?? transferLine;
   if (!matched) return false;
   if (voiding) return await handleVoid(req, res, service, voiding);
   req.resume();
@@ -234,6 +244,19 @@ export async function handleInvoices(req: IncomingMessage, res: ServerResponse, 
       if (!result) return notFound(req, res);
       if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
       writeHtml(res, 200, pageDocument("Transfers", transfersHtml(result)), { "cache-control": "no-store" });
+      return true;
+    }
+    if (transferLine) {
+      let transferId: string, lineId: string;
+      try { transferId = decodeURIComponent(transferLine[2]!); lineId = decodeURIComponent(transferLine[3]!); } catch { return notFound(req, res); }
+      if (!TRANSFER_ID.test(transferId) || !TRANSFER_ID.test(lineId)) return notFound(req, res);
+      const result = await service.transfer(viewer, orgId, transferId);
+      if (!result) return notFound(req, res);
+      const line = result.lines.find(candidate => candidate.lineId === lineId);
+      if (!line) return notFound(req, res);
+      if (!wantsHtml(req.headers.accept)) return json(res, 200, { transfer: { transferId: result.transferId, orgId: result.orgId, companyName: result.companyName,
+        periodStart: result.periodStart, periodEnd: result.periodEnd, currencyCode: result.currencyCode, status: result.status }, line });
+      writeHtml(res, 200, pageDocument(line.personName, transferLineHtml(orgId, result, line)), { "cache-control": "no-store" });
       return true;
     }
     if (transfer) {

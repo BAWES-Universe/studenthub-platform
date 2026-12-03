@@ -184,6 +184,29 @@ export async function handleProfileRecords(
       renderPage(200, backgroundPage(background, { universities, degrees, majors }, url.searchParams));
       return true;
     }
+    if (request.method === "GET" && parts.length === 2 && isProfileRecordKind(parts[0])) {
+      const kind = parts[0];
+      const id = parts[1];
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+        renderPage(404, deniedPage());
+        return true;
+      }
+      const background = await runtime.service.background(ownerId);
+      const record = [...background[kind], ...background.removed.filter((item) => item.kind === kind)]
+        .find((item) => item.id === id.toLowerCase());
+      if (!record) {
+        renderPage(404, deniedPage());
+        return true;
+      }
+      const options: Options = kind === "education" ? await Promise.all([
+        runtime.options("university").catch(() => []),
+        runtime.options("degree").catch(() => []),
+        runtime.options("major").catch(() => []),
+      ]).then(([universities, degrees, majors]) => ({ universities, degrees, majors }))
+        : { universities: [], degrees: [], majors: [] };
+      renderPage(200, recordDetailPage(record, options));
+      return true;
+    }
     if (request.method === "POST" && parts.length === 1 && isProfileRecordKind(parts[0])) {
       const kind = parts[0];
       const parsed = await formBody(request, FORM_FIELDS[kind]);
@@ -332,6 +355,45 @@ function describe(record: ProfileRecord, options: Options): { title: string; det
     case "link":
       return { title: String(f.title), detail: String(f.url) };
   }
+}
+
+function detailRow(label: string, value: unknown): string {
+  if (value === undefined || value === "") return "";
+  return `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}</dd>`;
+}
+
+function recordDetailPage(record: ProfileRecord, options: Options): string {
+  const f = record.fields as unknown as Record<string, unknown>;
+  let fields: string;
+  switch (record.kind) {
+    case "education": {
+      const university = f.universityId === undefined ? undefined
+        : nameOf(options.universities, f.universityId as string) ?? "Listed university";
+      const degree = nameOf(options.degrees, typeof f.degreeId === "string" ? f.degreeId : undefined);
+      const major = nameOf(options.majors, f.majorId as string | undefined);
+      const studyType = f.educationType === "standard" ? "A university in the list"
+        : f.educationType === "custom_university" ? "A school that isn’t listed"
+          : f.educationType === "studying_abroad" ? "Studying abroad" : "Not studying";
+      fields = detailRow("Type of study", studyType) + detailRow("University", university)
+        + detailRow("School name (if it isn’t listed)", f.institutionName) + detailRow("Degree", degree)
+        + detailRow("Major", major) + detailRow("Major (if it isn’t listed)", f.customMajor)
+        + detailRow("Graduation year", f.graduationYear) + detailRow("Studying now", f.currentlyStudying ? "Yes" : "No");
+      break;
+    }
+    case "experience":
+      fields = detailRow("Role", f.title) + detailRow("Employer", f.employer)
+        + detailRow("Start year", f.startYear) + detailRow("End year", f.endYear ?? "Present");
+      break;
+    case "skill":
+      fields = detailRow("Skill", f.name);
+      break;
+    case "link":
+      fields = detailRow("Title", f.title) + detailRow("Web address", f.url);
+      break;
+  }
+  const dates = detailRow("Created", record.createdAt) + detailRow("Updated", record.updatedAt)
+    + detailRow("Removed", record.deletedAt);
+  return shell(`<div class="profile-heading"><div><div class="eyebrow">${KIND_TITLES[record.kind]}</div><h1>${KIND_TITLES[record.kind]} record<span class="accent">.</span></h1></div></div><section class="record-section"><dl>${fields}${detailRow("State", record.status === "active" ? "Active" : "Removed")}${dates}</dl><a class="text-link" href="/profile/background#${record.kind}">Back to ${KIND_TITLES[record.kind].toLowerCase()}</a></section>`);
 }
 
 function list(records: readonly ProfileRecord[], options: Options, empty: string): string {

@@ -12,5 +12,5 @@ export { PostgresCampaignsStore } from "./postgres-campaigns-store.js";
 export { PostgresRevenueStore } from "./postgres-revenue-store.js";
 export { PostgresCandidateStatisticsStore } from "./postgres-candidate-statistics-store.js";
 export type { CandidateStatisticsLineRow } from "./postgres-candidate-statistics-store.js";
-export { PostgresEvaluationBankStore } from "./postgres-evaluation-bank-store.js";
+export { EVALUATION_BANK_LOCK, PostgresEvaluationBankStore } from "./postgres-evaluation-bank-store.js";
 export type { EvaluationQuestionRow } from "./postgres-evaluation-bank-store.js";
