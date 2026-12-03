@@ -8874,8 +8874,8 @@ const RECUT_813_CONTRACTS = (() => {
   const paths = Object.freeze([...base.initial_build_paths, RECUT_813_LIST_TEST]);
   return Object.freeze({ [to]: Object.freeze({ workspace_mode: base.workspace_mode, initial_build_paths: paths, revision_paths: paths, acceptance: `${edited}${requeue}`, brief }) });
 })();
-// RECUT_821: SHU-821 re-queued as SHU-834. Its review passed at 8f2e6949 on
-// pull request #832, but its landing stopped (LAND_BASE_MOVING: main moved
+// RECUT_821: SHU-821 re-queued as SHU-834. Its review passed at 42156e14 and
+// the box carried it to 8f2e6949 on pull request #832, but its landing stopped (LAND_BASE_MOVING: main moved
 // under it in all three rounds), a stop with no landing recovery, and
 // coordinator/SHU-821 carries commits of its own, which card-prepare never
 // moves. GPT (#393, 7367774905) held the landing on the review-bot finding
@@ -8890,9 +8890,10 @@ const RECUT_821_FROM = "SHU-821";
 const RECUT_821_TO = "SHU-834";
 const RECUT_821_EDITS = Object.freeze([
   ["(education: university, degree, major and years;", "(education: university, degree, major and years, the university, degree and major named from the catalogue exactly as the background page's describe() names them, a typed school name or major shown as typed, never a raw catalogue id, even when a catalogue read fails, where each name falls back exactly as describe() falls back (the school as 'Listed university', a degree or major left out); the test pins one listed education record whose university, degree and major are all catalogue entries and asserts that all three names appear and none of the three ids does, beside a typed (custom) education record and the same listed record with every catalogue read failing, which shows no id;"],
-  ["create, update, remove, restore, replaceSkills and options are never called;", "create, update, remove, restore and replaceSkills are never called and no ProfileRecords options read is made; for an education record only, the catalogue reads runtime.options(\"university\"), runtime.options(\"degree\") and runtime.options(\"major\") are each made once, each with .catch(() => []), exactly as GET /profile/background makes them, and never for another kind;"],
+  ["create, update, remove, restore, replaceSkills and options are never called;", "create, update, remove, restore and replaceSkills are never called and no ProfileRecords options read is made; for an education record only, and only after that record is found among the session person's own records of that kind, the catalogue reads runtime.options(\"university\"), runtime.options(\"degree\") and runtime.options(\"major\") are each made once, each with .catch(() => []), exactly as GET /profile/background makes them, and never for another kind;"],
   ["render a link URL as an <a href> on the record page (RECORDDET_SHOW),", "render a link URL as an <a href> on the record page (RECORDDET_SHOW), print the stored degreeId instead of its catalogue name on an education record (RECORDDET_SHOW),"],
 ]);
+const RECUT_821_GUARD = Object.freeze(["it reads only background() and selects in memory.", "it reads background() once and selects in memory; for an education record only, and only after that record is found among the session person's own records of that kind, it also makes the three catalogue reads RECORDDET_INHERITS allows (runtime.options for university, degree and major, each with .catch(() => [])), and it never makes a ProfileRecords options read."]);
 const RECUT_821_SIBLINGS = Object.freeze(["The Finance transfer line card (SHU-811) edits apps/gateway/src/billing/finance-transfers-http.ts, the company transfer line card (SHU-812) edits apps/gateway/src/billing/invoices-http.ts and the settled company card (SHU-813) edits apps/gateway/src/billing/finance-settled-http.ts beside you; none shares a path with you.", "The company transfer line card (SHU-828) edits apps/gateway/src/billing/invoices-http.ts and the settled company card (SHU-829) edits apps/gateway/src/billing/finance-settled-http.ts beside you; neither shares a path with you."]);
 const RECUT_821_REASON = "because its review passed but its landing stopped when main moved under it in every round, a stop with no landing recovery, and the review held its education detail for printing raw catalogue ids, which its contract's ban on every options call forced, so the catalogue reads are now allowed for an education record and the names pinned in RECORDDET_SHOW";
 const RECUT_821_CONTRACTS = (() => {
@@ -8908,6 +8909,7 @@ const RECUT_821_CONTRACTS = (() => {
   let brief = base.brief.replace(base.acceptance, "\u0000");
   brief = recut(brief);
   brief = replaceOnce(brief, RECUT_821_SIBLINGS[0].replace(/SHU-821/g, to), RECUT_821_SIBLINGS[1], `${to} sibling`);
+  brief = replaceOnce(brief, RECUT_821_GUARD[0], RECUT_821_GUARD[1], `${to} guard`);
   brief = replaceOnce(brief, "\u0000", `${edited}${requeue}`, `${to} acceptance`);
   if (!brief.startsWith(`Card ${to}:`)) throw new Error(`the re-cut brief for ${to} must name its own card`);
   if (!brief.endsWith(`${edited}${requeue}`)) throw new Error(`the re-cut brief for ${to} must end with its acceptance`);
