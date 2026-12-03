@@ -151,23 +151,41 @@ export async function claimRecovery(args) {
   try {
     return await proveAndClaim(args);
   } catch (error) {
-    const { io, paths, id, claim, claimant = {} } = args;
+    const { io, paths, id, claim, claimant = {}, explicit = null } = args;
     if (error.recoverSkip && RECOVER_REFUSALS.has(error.code) && SHA_RE.test(claim?.reviewed_head ?? "") && claim?.card === id) {
-      recordRefusal(io, recoverRecordPath(paths, id, claim.reviewed_head), { card: id, revision: claim.revision ?? null, reviewed_head: claim.reviewed_head,
+      recordRefusal(io, recordFor(paths, id, claim.reviewed_head, explicit), { card: id, revision: claim.revision ?? null, reviewed_head: claim.reviewed_head,
         recover_of: claim.activation_id ?? null, pr: claim.pr ?? null, stopped_land: claim.land ?? null, refused: error.code,
-        reason: error.message.replace(/^[A-Z_]+: /, ""), refused_at: io.now().toISOString(), ...claimant });
+        reason: error.message.replace(/^[A-Z_]+: /, ""), refused_at: io.now().toISOString(), ...explicitFields(explicit), ...claimant });
     }
     throw error;
   }
 }
 
-async function proveAndClaim({ io, paths, config, id, claim, credentials, fetchImpl, gh, holder = null, timeoutMs = RECOVER_REQUEST_TIMEOUT_MS, claimant = {} }) {
+// The record a recovery claims: the head's one built-in record, or, for an
+// explicit entry, the entry's own (never the spent built-in one).
+const recordFor = (paths, id, reviewedHead, explicit) => explicit
+  ? explicitRecoverPath(paths, id, reviewedHead, explicit.recovery_id) : recoverRecordPath(paths, id, reviewedHead);
+const explicitFields = (explicit) => explicit ? { recovery_id: explicit.recovery_id, approval_ref: explicit.approval_ref } : {};
+
+async function proveAndClaim({ io, paths, config, id, claim, credentials, fetchImpl, gh, holder = null, timeoutMs = RECOVER_REQUEST_TIMEOUT_MS, claimant = {}, explicit = null }) {
   const repo = config.pilot_repo ?? null;
   if (!recoverCandidate(claim, { id, repo })) {
     recoverSkip("RECOVER_NOT_ELIGIBLE", `${id}'s claim is not a passed run of ${repo ?? "the pilot repository"} stopped at landing on ${[...RECOVER_LANDS].join(" or ")}`);
   }
-  const file = recoverRecordPath(paths, id, claim.reviewed_head);
+  const file = recordFor(paths, id, claim.reviewed_head, explicit);
   if (io.fs.existsSync(file)) recoverSkip("RECOVER_CLAIMED", `a landing recovery is already recorded: ${file}`);
+  // An explicit entry is proven again here, under the run lock: the entry is
+  // still in the committed config, it still names this claim, and the head's
+  // built-in recovery is still spent and not merged.
+  let spent = null;
+  if (explicit) {
+    const why = explicitEntryProblem(io, paths, config, explicit, claim);
+    // Nothing about the entry or its claim is recorded as a refusal: the
+    // record is the recovery id's one attempt, and a stale entry is fixed in
+    // the config, so it writes nothing and every start says why.
+    if (why) recoverSkip(why.code === "RECOVER_UNREADABLE" ? "RECOVER_UNREADABLE" : "RECOVER_ENTRY_STALE", `${why.code}: ${why.reason}`);
+    spent = readRound(io, recoverRecordPath(paths, id, claim.reviewed_head));
+  }
   const branch = `coordinator/${id}`;
   // The pull request, read now, by the claim's number.
   let read;
@@ -242,13 +260,148 @@ async function proveAndClaim({ io, paths, config, id, claim, credentials, fetchI
   if (io.fs.existsSync(paths.pause)) recoverSkip("PAUSED", `${paths.pause} exists`);
   let round;
   try {
-    round = claimRound(io, file, { card: id, revision: claim.revision ?? null, activation_id: recoverActivationId(id, claim.reviewed_head),
+    round = claimRound(io, file, { card: id, revision: claim.revision ?? null,
+      activation_id: explicit ? explicitActivationId(id, claim.reviewed_head, explicit.recovery_id) : recoverActivationId(id, claim.reviewed_head),
       recover_of: claim.activation_id, repo, pr: claim.pr, reviewed_head: claim.reviewed_head, head, pass_attempt_id: pass.attempt_id,
-      stopped_land: claim.land, claimed_at: io.now().toISOString(), ...claimant });
+      stopped_land: claim.land, claimed_at: io.now().toISOString(), ...explicitFields(explicit),
+      ...(explicit ? { spent_record: path.basename(recoverRecordPath(paths, id, claim.reviewed_head)), spent_land: spent?.land ?? null } : {}), ...claimant });
   } catch (error) {
     if (error.code === "REPAIR_CLAIMED") recoverSkip("RECOVER_CLAIMED", `a landing recovery is already recorded: ${file}`);
     throw error;
   }
   if (holder) holder.round = round;
   return { round, head };
+}
+
+// EXPLICIT LANDING RECOVERY (config `landing_recoveries`)
+//
+// The built-in recovery above runs once per reviewed head, ever. When that one
+// attempt is spent and the head still waits (2026-12-03: #851's recovery
+// ended red on a cancelled twin check that later passed on rerun), nothing
+// lands it but a person. An explicit entry, approved and committed in the
+// config, gives that one stopped claim one more attempt, under every proof the
+// built-in recovery makes and a few more:
+//
+//   * the entry names an approved recovery id, the card, the pull request,
+//     the reviewed head and the stopped claim's own episode, and where it was
+//     approved; {card, pull request, head} alone selects nothing;
+//   * exactly one claim of the card, at any installed revision, is that
+//     episode, it is a passed run of the pilot repository stopped at landing,
+//     with that pull request and head, and no later run of the card exists
+//     (a later run is a superseding verdict);
+//   * the head's built-in recovery record exists, finished and not merged:
+//     the entry is for a spent recovery only, so the two never run together,
+//     and one that never finished (an unknown outcome) must be reconciled
+//     first; the spent record is only read, never reset;
+//   * then every proof of the built-in recovery: the pull request is the
+//     claim's own and open, its head is the reviewed head or a plain merge of
+//     main into it keeping the reviewed blobs, the PASS is still the newest
+//     trusted verdict, the owner and the open pull requests allow it, and the
+//     pause file is absent;
+//   * the landing is the built-in recovery's: up to main by the exact-blobs
+//     rule, the required checks at that head, the host-wide landing lock, and
+//     the serialized consumer's merge at that exact head.
+//
+// Its own record, card-recover-<head>-<card>-<recovery id>.json, is written
+// exclusively before any landing work: at most one attempt per recovery id,
+// however often a start wakes, and an attempt that never finished is never
+// run again. A new attempt needs a new approved id.
+export const RECOVERY_ID_RE = /^LR-[1-9][0-9]{0,5}$/;
+const CARD_ID_RE = /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/;
+const APPROVAL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.\/#-]{1,180}$/;
+export const LANDING_RECOVERY_KEYS = Object.freeze(["approval_ref", "card", "pr", "recover_of", "recovery_id", "reviewed_head"]);
+export const LANDING_RECOVERIES_MAX = 8;
+export const explicitRecoverPath = (paths, id, reviewedHead, recoveryId) => path.join(paths.stateDir, `card-recover-${reviewedHead}-${id}-${recoveryId}.json`);
+export const explicitActivationId = (id, reviewedHead, recoveryId) => `${String(id).toLowerCase()}-recover-${reviewedHead.slice(0, 12)}-${String(recoveryId).toLowerCase()}`;
+
+// The committed entries, whole or not at all: one bad entry refuses the list.
+export function landingRecoveries(config) {
+  const list = config?.landing_recoveries;
+  if (list === undefined) return { ok: true, entries: [] };
+  if (!Array.isArray(list) || list.length > LANDING_RECOVERIES_MAX) return { ok: false, entries: [], reason: `landing_recoveries must be a list of at most ${LANDING_RECOVERIES_MAX} entries` };
+  const ids = new Set();
+  const heads = new Set();
+  const entries = [];
+  for (const [index, entry] of list.entries()) {
+    const bad = (what) => ({ ok: false, entries: [], reason: `landing_recoveries[${index}]: ${what}` });
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return bad("not an object");
+    if (Object.keys(entry).sort().join(",") !== LANDING_RECOVERY_KEYS.join(",")) return bad(`needs exactly the keys ${LANDING_RECOVERY_KEYS.join(", ")}`);
+    if (typeof entry.recovery_id !== "string" || !RECOVERY_ID_RE.test(entry.recovery_id)) return bad("recovery_id is not LR-<n>");
+    if (typeof entry.card !== "string" || !CARD_ID_RE.test(entry.card)) return bad("card is not a card id");
+    if (!Number.isSafeInteger(entry.pr) || entry.pr <= 0) return bad("pr is not a pull request number");
+    if (typeof entry.reviewed_head !== "string" || !SHA_RE.test(entry.reviewed_head)) return bad("reviewed_head is not a full commit sha");
+    if (typeof entry.recover_of !== "string" || !ACTIVATION_ID_RE.test(entry.recover_of)) return bad("recover_of is not an episode id");
+    if (typeof entry.approval_ref !== "string" || !APPROVAL_RE.test(entry.approval_ref)) return bad("approval_ref is not a GitHub link to the approval");
+    if (ids.has(entry.recovery_id)) return bad(`recovery_id ${entry.recovery_id} is listed twice`);
+    const head = `${entry.card}@${entry.reviewed_head}`;
+    if (heads.has(head)) return bad(`${head} is listed twice`);
+    ids.add(entry.recovery_id);
+    heads.add(head);
+    entries.push(Object.freeze({ ...entry }));
+  }
+  return { ok: true, entries };
+}
+
+// Every claim this card's timer runs wrote, at any installed revision, that
+// names this card and the revision in its own file name.
+function allCardClaims(io, paths, id) {
+  const name = new RegExp(`^card-run-auto-([0-9a-f]{40})-${String(id).replace(/[^A-Z0-9-]/g, "")}\\.json$`);
+  let files;
+  try { files = io.fs.readdirSync(paths.stateDir); } catch { return null; }
+  const claims = [];
+  for (const file of files) {
+    const match = name.exec(file);
+    if (!match) continue;
+    let claim;
+    try { claim = JSON.parse(io.fs.readFileSync(path.join(paths.stateDir, file), "utf8")); } catch { return null; /* an unreadable claim may be the newer run */ }
+    if (claim?.card === id && claim.revision === match[1]) claims.push(claim);
+  }
+  return claims;
+}
+
+// What stops an entry from selecting its claim, or null when nothing does.
+// `claim`, when given, must be the selected claim itself.
+export function explicitEntryProblem(io, paths, config, entry, claim = null) {
+  const repo = config.pilot_repo ?? null;
+  const committed = landingRecoveries(config);
+  if (!committed.ok) return { code: "RECOVER_NOT_ELIGIBLE", reason: committed.reason };
+  if (!committed.entries.some((listed) => LANDING_RECOVERY_KEYS.every((key) => listed[key] === entry[key]))) {
+    return { code: "RECOVER_NOT_ELIGIBLE", reason: `${entry.recovery_id} is not in the committed landing_recoveries` };
+  }
+  const spentFile = recoverRecordPath(paths, entry.card, entry.reviewed_head);
+  if (!io.fs.existsSync(spentFile)) return { code: "RECOVER_NOT_SPENT", reason: `${entry.card}'s built-in landing recovery for ${entry.reviewed_head} has not run (${spentFile}); an explicit recovery is only for a spent one` };
+  const spent = readRound(io, spentFile);
+  if (spent?.state !== "finished") return { code: "RECOVER_UNRECONCILED", reason: `${entry.card}'s built-in landing recovery for ${entry.reviewed_head} never finished (${spent ? `state ${spent.state}` : "an unreadable record"}); its outcome is reconciled first: ${spentFile}` };
+  if (spent.recover_of !== entry.recover_of) return { code: "RECOVER_NOT_ELIGIBLE", reason: `the spent recovery ${spentFile} recovered ${spent.recover_of ?? "no episode"}, not ${entry.recover_of}` };
+  if (spent.land === "MERGED") return { code: "RECOVER_NOT_ELIGIBLE", reason: `the spent recovery ${spentFile} merged` };
+  const claims = allCardClaims(io, paths, entry.card);
+  if (claims === null) return { code: "RECOVER_UNREADABLE", reason: `${entry.card}'s claims cannot all be read` };
+  const named = claims.filter((each) => each.activation_id === entry.recover_of);
+  if (named.length !== 1) return { code: "RECOVER_NOT_ELIGIBLE", reason: `${named.length} claims of ${entry.card} are episode ${entry.recover_of}; exactly one is needed` };
+  const [selected] = named;
+  if (claim && JSON.stringify(claim) !== JSON.stringify(selected)) return { code: "RECOVER_NOT_ELIGIBLE", reason: `${entry.card}'s claim changed after it was selected` };
+  if (!recoverCandidate(selected, { id: entry.card, repo }) || selected.pr !== entry.pr || selected.reviewed_head !== entry.reviewed_head) {
+    return { code: "RECOVER_NOT_ELIGIBLE", reason: `episode ${entry.recover_of} is not a passed run of ${repo ?? "the pilot repository"} stopped at landing with #${entry.pr} at ${entry.reviewed_head}` };
+  }
+  const newer = claims.filter((each) => each !== selected && String(each.claimed_at ?? "") >= String(selected.claimed_at ?? ""));
+  if (newer.length) return { code: "RECOVER_NOT_ELIGIBLE", reason: `${entry.card} ran again after episode ${entry.recover_of} (${newer.map((each) => each.activation_id ?? "unknown").join(", ")}): a later verdict supersedes it` };
+  return null;
+}
+
+// What an entry means for this start: its record finished or never finished,
+// a note (never run again); another worker's attempt still going, live; its
+// claim selectable, recover it; anything else, a note naming why not.
+export function explicitRecoverStep(io, paths, config, entry, { live = () => false } = {}) {
+  const file = explicitRecoverPath(paths, entry.card, entry.reviewed_head, entry.recovery_id);
+  if (io.fs.existsSync(file)) {
+    const round = readRound(io, file);
+    if (round?.state !== "finished" && live(round)) return { live: true };
+    if (round?.state !== "finished") return { note: `${entry.recovery_id} never finished (${round ? `state ${round.state}` : "an unreadable record"}) and is never run again: ${file}` };
+    if (round.refused) return { note: `${entry.recovery_id} was refused (${round.refused}: ${round.reason ?? "no reason"}): ${file}` };
+    return { note: `${entry.recovery_id} finished (${round.land ?? "no landing"}): ${file}` };
+  }
+  const why = explicitEntryProblem(io, paths, config, entry);
+  if (why) return { note: `${entry.recovery_id} not started (${why.code}: ${why.reason})` };
+  const [claim] = allCardClaims(io, paths, entry.card).filter((each) => each.activation_id === entry.recover_of);
+  return { next: { id: entry.card, recover: claim, explicit: entry } };
 }

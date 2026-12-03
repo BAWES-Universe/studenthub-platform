@@ -90,7 +90,8 @@ function repairRounds(io, paths, id) {
 // Landing recovery: every finished recovery record for this card, named by
 // the reviewed head it recovered and the card.
 function recoveryRounds(io, paths, id) {
-  const name = new RegExp(`^card-recover-([0-9a-f]{40})-${id}\\.json$`);
+  // An explicit landing recovery's record carries its recovery id after the card.
+  const name = new RegExp(`^card-recover-([0-9a-f]{40})-${id}(?:-LR-[1-9][0-9]{0,5})?\\.json$`);
   const rounds = [];
   for (const file of io.fs.readdirSync(paths.stateDir)) {
     const match = name.exec(file);

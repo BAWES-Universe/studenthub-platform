@@ -97,7 +97,7 @@ import { familyForLane } from "../launch-vocabulary.mjs";
 import { prepareRun, postRunReport, readCoordinatorCredentials, retryableRefusal, COORDINATOR_ENV } from "./card-prepare.mjs";
 import { landCard, readLandToken, boundedFetch, github, updatedHeadHolds, CARD_LAND_ENV, LAND_LIMITS, LAND_LOCK } from "./card-land.mjs";
 import { cardLanded } from "./card-landed.mjs";
-import { recoverCandidate, recoverStep, recoverRecordPath, claimRecovery, carriedRecoverStep } from "./card-recover.mjs";
+import { recoverCandidate, recoverStep, recoverRecordPath, claimRecovery, carriedRecoverStep, landingRecoveries, explicitRecoverStep } from "./card-recover.mjs";
 import { threadReviewer } from "./card-threads.mjs";
 import { selfInstall, RUNTIME_TEST_MODULES, INSTALL_LOCK, installLockHeld } from "./card-install.mjs";
 import { WORKSPACE_STATE_DIR, workerWorkspaceStateDir, SUPERVISOR_STORE_DIRNAME, workerUnitsFromInstalled } from "./units.mjs";
@@ -610,6 +610,23 @@ export async function nextCard(io, paths, config, revision, { landing = null, re
   let stopped = null;
   let waiting = 0;
   const running = parallel ? liveCards(io, paths, queue.ids, revision).map((id) => lanePaths(config, id)) : [];
+  // Explicit landing recovery (card-recover.mjs, config landing_recoveries):
+  // an approved entry for a stopped claim whose built-in recovery is spent
+  // lands that pull request, once per recovery id, before the queue is
+  // walked. It writes no lane files (it only brings its own pull request up
+  // to main and merges it under the landing lock), so it waits for no card.
+  const explicitNotes = [];
+  if (landingRepairOn(config)) {
+    const explicit = landingRecoveries(config);
+    if (!explicit.ok) explicitNotes.push(`landing_recoveries refused: ${explicit.reason}`);
+    for (const entry of explicit.entries) {
+      if (passOver?.has(entry.card)) continue;
+      const step = explicitRecoverStep(io, paths, config, entry, { live: (round) => parallel && claimLive(io, paths, round) });
+      if (step.next) return step.next;
+      if (step.note) explicitNotes.push(step.note);
+    }
+  }
+  const withNotes = (result) => explicitNotes.length && result?.skipped ? { ...result, reason: `${result.reason}; landing recoveries: ${explicitNotes.join("; ")}` } : result;
   for (const id of queue.ids) {
     const landed = await cardLanded(io, paths, id, { ...(landing ?? {}), record });
     if (landed.landed) { landedIds.add(id); continue; }
@@ -663,17 +680,17 @@ export async function nextCard(io, paths, config, revision, { landing = null, re
     }
     const how = ran ? `${ran.outcome ?? "no outcome"}${ran.land ? `, landing ${ran.land}` : ""}` : "an unreadable claim";
     const why = landed.reason ? `; hand landing not proven: ${landed.reason}` : "";
-    const stop = repair?.next ?? { id: null, skipped: "QUEUE_STOPPED", reason: `${id} ran at ${revision} and did not land (${how}): ${claim}${why}${repair?.note ?? ""}${recovery?.note ?? ""}` };
+    const stop = withNotes(repair?.next ?? { id: null, skipped: "QUEUE_STOPPED", reason: `${id} ran at ${revision} and did not land (${how}): ${claim}${why}${repair?.note ?? ""}${recovery?.note ?? ""}` });
     if (!parallel) return stop;
     if (!stopped) stopped = { id, stop };
     stoppedIds.add(id);
   }
-  if (waiting) return { id: null, skipped: "QUEUE_BUSY", reason: `every queued card that has not landed is running on another worker or waits on one${stopped ? `; stopped: ${[...stoppedIds].join(", ")}` : ""}` };
+  if (waiting) return withNotes({ id: null, skipped: "QUEUE_BUSY", reason: `every queued card that has not landed is running on another worker or waits on one${stopped ? `; stopped: ${[...stoppedIds].join(", ")}` : ""}` });
   if (stopped) {
     const others = [...stoppedIds].filter((id) => id !== stopped.id);
     return others.length ? { ...stopped.stop, reason: `${stopped.stop.reason}; also stopped, or queued after a stopped card: ${others.join(", ")}` } : stopped.stop;
   }
-  return { id: null, skipped: "QUEUE_DONE", reason: `every queued card landed: ${queue.ids.join(", ")}` };
+  return withNotes({ id: null, skipped: "QUEUE_DONE", reason: `every queued card landed: ${queue.ids.join(", ")}` });
 }
 
 // Self-repair B2: what a repairable claim means for this start. No round
@@ -1735,7 +1752,7 @@ function deadRunClaim(io, paths, pid = null) {
   // the pid that held the lock, and never finished): a status a recovery
   // left behind is otherwise read as any card's, and fails closed.
   if (status && typeof status === "object" && !["finished", "recovered"].includes(status.step) && typeof status.recovery_record === "string"
-    && /^card-recover-[0-9a-f]{40}-[A-Z][A-Z0-9]*-\d+\.json$/.test(status.recovery_record) && recoveryOwnedBy(io, paths, status.recovery_record, pid)) return false;
+    && /^card-recover-[0-9a-f]{40}-[A-Z][A-Z0-9]*-\d+(?:-LR-[1-9][0-9]{0,5})?\.json$/.test(status.recovery_record) && recoveryOwnedBy(io, paths, status.recovery_record, pid)) return false;
   return status && typeof status === "object" && !["finished", "recovered"].includes(status.step)
     && typeof status.card === "string" && /^[0-9a-f]{40}$/.test(status.revision ?? "") ? autoClaim(paths, status.revision, status.card) : null;
 }
@@ -1875,7 +1892,7 @@ async function autoRecover({ io, paths, limits, config, revision, next, skip }) 
       let claimed;
       try {
         claimed = await claimRecovery({ io, paths, config, id, claim: next.recover, credentials, fetchImpl, gh: github(fetchImpl, credentials.GITHUB_TOKEN),
-          holder, timeoutMs, claimant: cardWorkers(config) > 1 ? claimant(io, paths) : {} });
+          holder, timeoutMs, claimant: cardWorkers(config) > 1 ? claimant(io, paths) : {}, explicit: next.explicit ?? null });
       } catch (error) {
         if (error.recoverSkip) return skip(error.code, error.message);
         return skip("NOT_READY", error.message);
@@ -1927,7 +1944,8 @@ async function autoRecover({ io, paths, limits, config, revision, next, skip }) 
     const record = holder.round.record;
     summary = { ok: land.outcome === "MERGED", card: id, kind: "card", activation_id: record.activation_id, trigger: "timer", revision,
       outcome: "LANDING_RECOVERY", reason: land.outcome === "MERGED" ? null : land.reason ?? null, ticks: [], revert: null, land,
-      recover: { pr: record.pr, reviewed_head: record.reviewed_head, head: record.head, recover_of: record.recover_of, stopped_land: record.stopped_land },
+      recover: { pr: record.pr, reviewed_head: record.reviewed_head, head: record.head, recover_of: record.recover_of, stopped_land: record.stopped_land,
+        ...(record.recovery_id ? { recovery_id: record.recovery_id, approval_ref: record.approval_ref } : {}) },
       owner_mention: ownerMention(config.owner_mention) };
     summary.needs_owner = needsOwner(summary);
     status.write({ step: "finished", ticks: 0, last_tick_at: null, armed_at: null, outcome: "LANDING_RECOVERY", land: land.outcome ?? null,

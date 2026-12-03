@@ -648,6 +648,8 @@ export function renderRunReport(result) {
   // Landing recovery: which pull request, from which stopped landing.
   if (result.recover) {
     lines.push(`Landing recovery of pull request #${result.recover.pr}: the PASS of episode ${plainReason(result.recover.recover_of)} at ${result.recover.reviewed_head}, whose landing stopped (${plainReason(result.recover.stopped_land)}), tried again from ${result.recover.head}.`);
+    // An explicit landing recovery names its approved recovery id and where it was approved.
+    if (result.recover.recovery_id) lines.push(`Explicit landing recovery ${plainReason(result.recover.recovery_id)}, approved at ${plainReason(result.recover.approval_ref)}; the built-in recovery of this head was already spent and is left as it was.`);
   }
   if (result.reason) lines.push(`Reason: ${plainReason(result.reason)}`);
   // Self-heal: a refused start whose run was given back says so.
