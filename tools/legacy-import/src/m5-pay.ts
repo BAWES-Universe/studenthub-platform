@@ -1,22 +1,29 @@
-// M-5 finance history: legacy transfers and their candidate lines, planned as pay history.
+// M-5 finance history: legacy transfers and their candidate lines, planned as a separate, tagged,
+// immutable legacy-history read model.
 //
-// This module is the read, the identity lookups and the plan, with the refusal rules. It writes
-// nothing: the write goes through a pay-lane import function that does not exist yet (design note on
-// the desk, #393 comments 7363794564 and 7363814921). Until then the plan is tested on synthetic rows
-// only, and no run reads a legacy copy.
+// Scope (GPT desk verdict, #393 comment 7364941808): legacy history never becomes canonical pay. It is
+// not written to `pay_transfers` or `pay_transfer_lines`, it carries no F2 calculation, and nothing here
+// can feed operational pay, export, settlement or invoice actions. This module is the read, the identity
+// lookups, the plan, the digests and the reconciliation. It writes nothing; the read-model table and the
+// reader binding come in a later change, and no run reads a legacy copy until then.
 //
 // - The read: each table is counted before and after one fixed-column read, and the three numbers
 //   must agree (`m5pay.inputIncomplete`). No beneficiary name, IBAN, email, confirmation id or note
 //   text is ever selected.
 // - Identity: a candidate through `legacy_account_links` only (`no_person`); a store through the M-4
 //   store map (`no_store`); a company through the M-4 organization map (`no_company`).
-// - Only parent transfers are history; legacy keeps the lines on the parent, so a child transfer is
-//   counted (`child_transfer`) and never planned.
-// - A line is planned only when its parts give its stored total the way legacy computed it, so every
-//   imported line carries hours and bonus in the pay lane's `f2-preview.v1` shape. A line whose parts
-//   cannot be supplied or do not add up is reported, never imported as a bare paid amount.
+// - Parents and children: legacy keeps every line on the parent transfer. A child transfer is one
+//   sub-company's share of its parent, with that company's lines (by `company_id`) and its own status.
+//   A child is attached to its parent, never planned on its own.
+// - Amounts are the stored totals, exact in thousandths, never recomputed or altered. Where legacy's
+//   hourly formula can be checked, the result is recorded per line; a difference is tracked for
+//   disposition, never repaired. No worked time or bonus is derived.
+// - Statuses are legacy's own. A line counts as settled only when legacy marked it paid and every
+//   transfer that governs it (the parent, and the child for a sub-company's line) is complete.
 //
 // Reports carry legacy ids and rule codes only. Nothing here sends a notice or moves money.
+
+import { createHash } from "node:crypto";
 
 import type { LegacyReader } from "./twin/journey.js";
 import { canonicalDecimal } from "../../../packages/pay-contracts/src/decimal.js";
@@ -24,10 +31,11 @@ import { canonicalDecimal } from "../../../packages/pay-contracts/src/decimal.js
 type Row = Readonly<Record<string, unknown>>;
 
 /** Changes whenever what a run reads, resolves or plans changes. */
-export const M5_PAY_REVISION = "m5-pay-v1";
+export const M5_PAY_REVISION = "m5-pay-history-v1";
 
 export const M5_PAY_SOURCES = {
-  transfer: ["transfer_id", "parent_transfer_id", "company_id", "currency_code", "transfer_status", "start_date", "end_date", "deleted"],
+  transfer: ["transfer_id", "parent_transfer_id", "company_id", "total", "company_total", "currency_code", "transfer_status",
+    "start_date", "end_date", "deleted"],
   transfer_candidate: ["tc_id", "transfer_id", "candidate_id", "store_id", "company_id", "contract_uuid", "candidate_hourly_rate",
     "hours", "minutes", "seconds", "bonus", "bonus_commission", "candidate_total", "company_total", "currency_code", "paid"],
   contract: ["contract_uuid", "type"],
@@ -87,10 +95,12 @@ const legacyId = (v: unknown): string | undefined => {
   const s = typeof v === "number" ? String(v) : typeof v === "string" ? v.trim() : "";
   return LEGACY_ID.test(s) ? s : undefined;
 };
-/** No parent: null, blank or zero. Anything else, usable or not, is a child (failing closed). */
+/** No parent: null, blank or zero. */
 const noParent = (v: unknown): boolean => v === null || v === undefined || v === 0 || v === "0" || v === "";
 /** Legacy soft delete: anything other than an explicit 0 (or false) counts as deleted, failing closed. */
 const isDeleted = (v: unknown): boolean => !(v === 0 || v === "0" || v === false);
+/** Legacy flag: explicit 1 or 0 only; anything else is unknown. */
+const flag = (v: unknown): boolean | undefined => v === 1 || v === "1" || v === true ? true : v === 0 || v === "0" || v === false ? false : undefined;
 /** A real calendar date from a legacy date or datetime: 2026-02-31 is not one. */
 const day = (v: unknown): string | undefined => {
   const m = typeof v === "string" ? /^(\d{4}-\d{2}-\d{2})(?:[ T].*)?$/.exec(v) : null;
@@ -103,10 +113,9 @@ const whole = (v: unknown, max: number): number | undefined => {
   const n = typeof v === "number" ? v : typeof v === "string" && /^\d+(?:\.0+)?$/.test(v.trim()) ? Number(v) : NaN;
   return Number.isSafeInteger(n) && n >= 0 && n <= max ? n : undefined;
 };
-/** Legacy flag: explicit 1 or 0 only; anything else is unknown. */
-const flag = (v: unknown): boolean | undefined => v === 1 || v === "1" || v === true ? true : v === 0 || v === "0" || v === false ? false : undefined;
-const CURRENCY = /^[A-Z]{3}$/;
 const UUID_REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** History is KWD only until another currency's places are evidenced: KWD has exactly three. */
+export const HISTORY_CURRENCY = "KWD";
 
 /** Every legacy id the plan will look up. */
 export function payLookupIds(sources: M5PaySources): { readonly candidates: readonly string[]; readonly stores: readonly string[]; readonly companies: readonly string[] } {
@@ -123,228 +132,372 @@ export function payLookupIds(sources: M5PaySources): { readonly candidates: read
 
 // --- Plan --------------------------------------------------------------------------------------
 
-export type PayStatus = "locked" | "payment_sent" | "distributing" | "complete";
-/** Legacy `transfer_status` codes this import carries over. 0 (cancelled) and 10 (initiated) are reported. */
-const STATUS: Readonly<Record<string, PayStatus>> = { "5": "locked", "1": "payment_sent", "3": "distributing", "4": "complete" };
+/** Legacy's own transfer statuses, named as legacy names them. Draft (10) and cancelled (0) are not history. */
+export type LegacyTransferStatus = "locked" | "payment_sent" | "distributing" | "complete";
+const STATUS: Readonly<Record<string, LegacyTransferStatus>> = { "5": "locked", "1": "payment_sent", "3": "distributing", "4": "complete" };
+const statusCode = (v: unknown): string | undefined => v === 0 || v === "0" ? "0" : legacyId(v);
 
-export type PayModel = "hourly" | "monthly" | "fixed";
-const CONTRACT_MODEL: Readonly<Record<string, PayModel>> = { HOURLY: "hourly", MONTHLY_SALARY: "monthly", FIXED_PRICE: "fixed" };
+/** The contract type as legacy recorded it; `none` when the line names no contract. */
+export type LegacyContractType = "HOURLY" | "MONTHLY_SALARY" | "FIXED_PRICE" | "none" | "unknown";
+const CONTRACT_TYPES = new Set(["HOURLY", "MONTHLY_SALARY", "FIXED_PRICE"]);
 
-export type TransferIssueCode = "duplicate_ref" | "child_transfer" | "deleted" | "cancelled" | "status_not_final" | "bad_status"
-  | "bad_period" | "bad_currency" | "no_company" | "no_lines"
-  /** A planned transfer held whole because one of its lines was refused or has no usable id. */
-  | "lines_refused";
-export type LineIssueCode = "duplicate_ref" | "transfer_not_planned" | "no_person" | "no_store" | "company_mismatch" | "store_company_mismatch"
-  | "currency_mismatch" | "no_contract" | "fractional_hours" | "minutes_out_of_range" | "seconds_out_of_range" | "bad_amount"
-  | "zero_total" | "bad_paid" | "no_rate" | "parts_do_not_add_up";
+/**
+ * What the line's stored total was checked against. `formula`: legacy's hourly formula gives it exactly.
+ * `commission_rounding`: it gives it within the one thousandth that legacy's rounded stored commission can
+ * explain. `differs`: the formula gives another amount. `not_checked`: not an hourly line, or a part is
+ * not usable. Only the stored total is ever shown; this records evidence.
+ */
+export type LineArithmetic = "formula" | "commission_rounding" | "differs" | "not_checked";
+
+/** Held: not in the plan; each needs an operator disposition before cutover. */
+export type TransferHeldCode = "duplicate_ref" | "deleted" | "cancelled" | "draft" | "bad_status" | "bad_period" | "currency_not_kwd"
+  | "no_company" | "bad_amount" | "no_lines"
+  /** A line of this transfer was held or has no usable id: history is all or nothing per transfer. */
+  | "lines_held"
+  /** The parent's stored totals are not the sum of its lines. */
+  | "totals_differ"
+  /** A child of this transfer could not be attached (its own code is on the child). */
+  | "child_held"
+  /** A child whose parent is missing or itself a child (`orphan_child`), or not planned (`parent_held`); a child with lines; two children for one company. */
+  | "orphan_child" | "parent_held" | "child_has_lines" | "duplicate_child_company";
+export type LineHeldCode = "duplicate_ref" | "transfer_not_planned" | "no_person" | "no_store" | "company_not_in_transfer"
+  | "store_company_mismatch" | "currency_mismatch" | "bad_amount" | "bad_paid";
+/** Tracked: in the plan as stored, listed for disposition. */
+export type TrackedCode = "formula_differs" | "commission_rounding" | "no_contract" | "zero_company_total"
+  /** A child's stored totals are not the sum of its company's lines (legacy left some at zero). */
+  | "child_totals_differ";
 export interface PayIssue<C extends string> { readonly legacyRef: string; readonly code: C }
 
-export const PAY_CALCULATION_VERSION = "studenthub.payroll.f2-preview.v1";
-export const IMPORTED_LINE_NOTE = "Imported from legacy";
-
-/** The line's calculation in the pay lane's F2 shape, read by pay history and the statistics page. */
-export interface PayImportCalculation {
-  readonly version: typeof PAY_CALCULATION_VERSION;
-  readonly resultKind: "calculated";
-  readonly payModel: PayModel;
-  readonly hours: string;
-  readonly minutes: number;
-  readonly seconds: number;
-  readonly bonus: string;
-  readonly bonusCommission: string;
-  readonly resultCandidateTotal: string;
-  /** Hourly lines only: what pay history shows as worked time and rate. */
-  readonly input?: { readonly hours: string; readonly minutes: number; readonly rate: { readonly payModel: "hourly"; readonly candidateHourlyRate: string } };
-  readonly provenance: { readonly source: "legacy"; readonly legacyTransferId: string; readonly legacyLineId: string };
+export interface LegacyHistoryChild {
+  readonly legacyTransferId: string;
+  readonly orgId: string;
+  readonly legacyStatus: LegacyTransferStatus;
 }
-export interface PayImportLine {
+export interface LegacyHistoryLine {
   readonly legacyRef: string;
+  readonly legacyLineId: string;
   readonly personId: string;
   readonly storeId: string;
-  readonly currencyCode: string;
+  /** The organization the line was billed to: the parent's, or a child's for a sub-company line. */
+  readonly orgId: string;
+  readonly currencyCode: typeof HISTORY_CURRENCY;
   readonly candidateTotal: string;
   readonly companyTotal: string;
+  readonly contractType: LegacyContractType;
   readonly paid: boolean;
-  readonly note: typeof IMPORTED_LINE_NOTE;
-  readonly calculation: PayImportCalculation;
+  /** Paid, and every governing transfer complete. */
+  readonly settled: boolean;
+  readonly arithmetic: LineArithmetic;
+  readonly digest: string;
 }
-export interface PayImportTransfer {
+export interface LegacyHistoryTransfer {
+  /** Tags every row of the read model: never canonical pay. */
+  readonly source: "legacy";
   readonly legacyRef: string;
+  readonly legacyTransferId: string;
   readonly orgId: string;
   readonly periodStart: string;
   readonly periodEnd: string;
-  readonly currencyCode: string;
-  readonly status: PayStatus;
-  readonly lines: readonly PayImportLine[];
+  readonly currencyCode: typeof HISTORY_CURRENCY;
+  readonly legacyStatus: LegacyTransferStatus;
+  readonly candidateTotal: string;
+  readonly companyTotal: string;
+  readonly children: readonly LegacyHistoryChild[];
+  readonly lines: readonly LegacyHistoryLine[];
+  /** Over the transfer, its children and its lines' digests: a replay with the same digest changes nothing. */
+  readonly digest: string;
 }
 export interface PayHistoryPlan {
-  readonly transfers: readonly PayImportTransfer[];
-  readonly issues: { readonly transfers: readonly PayIssue<TransferIssueCode>[]; readonly lines: readonly PayIssue<LineIssueCode>[] };
+  readonly revision: typeof M5_PAY_REVISION;
+  readonly transfers: readonly LegacyHistoryTransfer[];
+  readonly held: { readonly transfers: readonly PayIssue<TransferHeldCode>[]; readonly lines: readonly PayIssue<LineHeldCode>[] };
+  readonly tracked: readonly PayIssue<TrackedCode>[];
   /** Rows whose id is not a usable legacy id: counted only, they can never reconcile. */
   readonly unaccounted: { readonly transfers: number; readonly lines: number };
   /** Every usable legacy reference per table, for reconciliation. */
   readonly legacyRefs: { readonly transfers: readonly string[]; readonly lines: readonly string[] };
 }
 
-export const transferRef = (id: string) => `ptr:${id}`;
-export const lineRef = (id: string) => `ptl:${id}`;
+export const transferRef = (id: string) => `lht:${id}`;
+export const lineRef = (id: string) => `lhl:${id}`;
 
+const thousandthsOf = (canonical: string): bigint => BigInt(canonical.replace(".", ""));
+const format = (n: bigint) => `${n / 1000n}.${String(n % 1000n).padStart(3, "0")}`;
 /** Half away from zero, as PHP's round(): numerator over a positive denominator. */
 const roundHalfUp = (n: bigint, d: bigint): bigint => (n >= 0n ? (2n * n + d) / (2n * d) : -((2n * -n + d) / (2n * d)));
-const thousandthsOf = (canonical: string): bigint => BigInt(canonical.replace(".", ""));
+const digestOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 /**
- * Does an hourly line's parts give its stored total? Legacy computed
- * `round(bonus − commission + h·rate + m·rate/60 + s·rate/3600, 3)` in floats; this recomputes it exactly in
- * thousandths and allows one rounding step. Legacy rounded the commission when storing it, after it had
- * used the unrounded value, so a line with a commission may differ by up to one more half thousandth.
+ * Legacy's hourly formula, `round(bonus − commission + h·rate + m·rate/60 + s·rate/3600, 3)`, in exact
+ * thousandths with one final round. Legacy computed in floats with the unrounded commission and stored the
+ * commission rounded, so a line with a commission can sit one thousandth off: that is `commission_rounding`.
  */
-export function hourlyPartsAddUp(p: { hours: number; minutes: number; seconds: number; rate: string; bonus: string; commission: string; total: string }): boolean {
+export function hourlyArithmetic(p: { hours: number; minutes: number; seconds: number; rate: string; bonus: string; commission: string; total: string }): Exclude<LineArithmetic, "not_checked"> {
   const r = thousandthsOf(p.rate), b = thousandthsOf(p.bonus), c = thousandthsOf(p.commission), t = thousandthsOf(p.total);
   const scaled = 3600n * BigInt(p.hours) * r + 60n * BigInt(p.minutes) * r + BigInt(p.seconds) * r + 3600n * (b - c);
-  if (roundHalfUp(scaled, 3600n) === t) return true;
-  if (c === 0n) return false;
+  if (roundHalfUp(scaled, 3600n) === t) return "formula";
+  if (c === 0n) return "differs";
   const gap = scaled - 3600n * t;
-  return (gap < 0n ? -gap : gap) <= 3600n;
+  return (gap < 0n ? -gap : gap) <= 3600n ? "commission_rounding" : "differs";
 }
 
-/** Plans every parent transfer whose lines all pass; a transfer with any refused line is held whole. */
-export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, stores: PayStoreMap, companies: PayCompanyMap): PayHistoryPlan {
-  const transferIssues: PayIssue<TransferIssueCode>[] = [], lineIssues: PayIssue<LineIssueCode>[] = [];
-  const unaccounted = { transfers: 0, lines: 0 };
+function lineArithmetic(row: Row, contractType: LegacyContractType, total: string): LineArithmetic {
+  if (contractType !== "none" && contractType !== "HOURLY") return "not_checked";
+  const hours = whole(row.hours, 999_999), minutes = whole(row.minutes, 59), seconds = whole(row.seconds, 59);
+  const rate = canonicalDecimal(row.candidate_hourly_rate), bonus = canonicalDecimal(row.bonus ?? 0), commission = canonicalDecimal(row.bonus_commission ?? 0);
+  if (hours === undefined || minutes === undefined || seconds === undefined || !rate || !bonus || !commission) return "not_checked";
+  return hourlyArithmetic({ hours, minutes, seconds, rate, bonus, commission, total });
+}
 
-  const contracts = new Map<string, PayModel | null>();
+interface ParentDraft {
+  legacyId: string; companyId: string; orgId: string; periodStart: string; periodEnd: string; status: LegacyTransferStatus;
+  candidateTotal: bigint; companyTotal: bigint;
+}
+interface ChildDraft { legacyId: string; companyId: string; orgId: string; status: LegacyTransferStatus; candidateTotal: bigint; companyTotal: bigint }
+
+/** Plans every parent transfer that is whole: its children attached, every line planned, its totals the sum of its lines. */
+export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, stores: PayStoreMap, companies: PayCompanyMap): PayHistoryPlan {
+  const heldTransfers: PayIssue<TransferHeldCode>[] = [], heldLines: PayIssue<LineHeldCode>[] = [], tracked: PayIssue<TrackedCode>[] = [];
+  const unaccounted = { transfers: 0, lines: 0 };
+  /** Planned parents held by a child or a line, with the reason: once held, a parent is never planned. */
+  const parentHeld = new Map<string, "child_held" | "lines_held">();
+  const holdParent = (id: string, why: "child_held" | "lines_held") => { if (!parentHeld.has(id)) parentHeld.set(id, why); };
+
+  const contracts = new Map<string, LegacyContractType>();
   const contractSeen = new Map<string, number>();
   for (const row of sources.contract) {
     const id = typeof row.contract_uuid === "string" && UUID_REF.test(row.contract_uuid) ? row.contract_uuid : undefined;
     if (!id) continue;
     contractSeen.set(id, (contractSeen.get(id) ?? 0) + 1);
-    contracts.set(id, typeof row.type === "string" ? CONTRACT_MODEL[row.type] ?? null : null);
+    contracts.set(id, typeof row.type === "string" && CONTRACT_TYPES.has(row.type) ? row.type as LegacyContractType : "unknown");
   }
-  // A contract id two rows share names no single model.
-  for (const [id, n] of contractSeen) if (n > 1) contracts.set(id, null);
+  for (const [id, n] of contractSeen) if (n > 1) contracts.set(id, "unknown");
 
   const sharedIds = (rows: readonly Row[], key: string) => {
     const n = new Map<string, number>();
     for (const r of rows) { const id = legacyId(r[key]); if (id) n.set(id, (n.get(id) ?? 0) + 1); }
     return new Set([...n].filter(([, k]) => k > 1).map(([id]) => id));
   };
+  const amount = (v: unknown) => { const c = canonicalDecimal(v); return c === undefined ? undefined : thousandthsOf(c); };
 
-  // Transfers first: a line can only be planned under a planned transfer.
+  // Transfer rows: shape checks shared by parents and children.
+  type Shaped = { id: string; ref: string; parent: string | null; companyId: string; orgId: string; status: LegacyTransferStatus; start?: string; end?: string;
+    candidateTotal: bigint; companyTotal: bigint };
   const sharedTransfers = sharedIds(sources.transfer, "transfer_id");
   const transferRefs: string[] = [];
-  const planned = new Map<string, { legacyId: string; companyId: string; orgId: string; periodStart: string; periodEnd: string; currencyCode: string; status: PayStatus }>();
+  const parents = new Map<string, ParentDraft>();
+  const childRows: Shaped[] = [];
+  const allIds = new Map<string, Row>();
+  for (const row of sources.transfer) { const id = legacyId(row.transfer_id); if (id && !sharedTransfers.has(id)) allIds.set(id, row); }
   for (const row of sources.transfer) {
     const id = legacyId(row.transfer_id);
     if (!id) { unaccounted.transfers++; continue; }
     const ref = transferRef(id);
     transferRefs.push(ref);
-    const report = (code: TransferIssueCode) => transferIssues.push({ legacyRef: ref, code });
-    if (sharedTransfers.has(id)) { report("duplicate_ref"); continue; }
-    if (!noParent(row.parent_transfer_id)) { report("child_transfer"); continue; }
-    if (isDeleted(row.deleted)) { report("deleted"); continue; }
-    const code = legacyId(row.transfer_status) ?? (row.transfer_status === 0 || row.transfer_status === "0" ? "0" : undefined);
-    if (code === "0") { report("cancelled"); continue; }
-    if (code === "10") { report("status_not_final"); continue; }
+    const hold = (code: TransferHeldCode) => heldTransfers.push({ legacyRef: ref, code });
+    if (sharedTransfers.has(id)) { hold("duplicate_ref"); continue; }
+    const parent = noParent(row.parent_transfer_id) ? null : legacyId(row.parent_transfer_id) ?? "?";
+    // A child's problems hold its parent too: the parent's history would be incomplete without it.
+    const fail = (code: TransferHeldCode) => { hold(code); if (parent && parent !== "?") holdParent(parent, "child_held"); };
+    // A deleted or cancelled child is reported, not attached; its company's lines then hold the parent.
+    if (isDeleted(row.deleted)) { hold("deleted"); continue; }
+    const code = statusCode(row.transfer_status);
+    if (code === "0") { hold("cancelled"); continue; }
+    if (code === "10") { fail("draft"); continue; }
     const status = code === undefined ? undefined : STATUS[code];
-    if (!status) { report("bad_status"); continue; }
+    if (!status) { fail("bad_status"); continue; }
+    if ((typeof row.currency_code === "string" ? row.currency_code.trim() : "") !== HISTORY_CURRENCY) { fail("currency_not_kwd"); continue; }
+    const companyId = legacyId(row.company_id), orgId = companyId ? companies.get(companyId) : undefined;
+    if (!companyId || !orgId) { fail("no_company"); continue; }
+    const candidateTotal = amount(row.total), companyTotal = amount(row.company_total);
+    if (candidateTotal === undefined || companyTotal === undefined) { fail("bad_amount"); continue; }
+    if (parent) { childRows.push({ id, ref, parent, companyId, orgId, status, candidateTotal, companyTotal }); continue; }
     const start = day(row.start_date), end = day(row.end_date);
-    if (!start || !end || end < start) { report("bad_period"); continue; }
-    const currency = typeof row.currency_code === "string" ? row.currency_code.trim() : "";
-    if (!CURRENCY.test(currency)) { report("bad_currency"); continue; }
-    const companyId = legacyId(row.company_id);
-    const orgId = companyId ? companies.get(companyId) : undefined;
-    if (!companyId || !orgId) { report("no_company"); continue; }
-    planned.set(id, { legacyId: id, companyId, orgId, periodStart: start, periodEnd: end, currencyCode: currency, status });
+    if (!start || !end || end < start) { fail("bad_period"); continue; }
+    parents.set(id, { legacyId: id, companyId, orgId, periodStart: start, periodEnd: end, status, candidateTotal, companyTotal });
   }
 
-  // Lines, then each transfer whole.
+  // Children attach to a planned parent, one per sub-company.
+  const childrenOf = new Map<string, ChildDraft[]>();
+  for (const c of childRows) {
+    const hold = (code: TransferHeldCode) => { heldTransfers.push({ legacyRef: c.ref, code }); holdParent(c.parent!, "child_held"); };
+    const parentRow = c.parent === "?" ? undefined : allIds.get(c.parent!);
+    if (!parentRow || !noParent(parentRow.parent_transfer_id)) { heldTransfers.push({ legacyRef: c.ref, code: "orphan_child" }); continue; }
+    if (!parents.has(c.parent!)) { heldTransfers.push({ legacyRef: c.ref, code: "parent_held" }); continue; }
+    const list = childrenOf.get(c.parent!) ?? [];
+    if (list.some((o) => o.companyId === c.companyId)) { hold("duplicate_child_company"); continue; }
+    list.push({ legacyId: c.id, companyId: c.companyId, orgId: c.orgId, status: c.status, candidateTotal: c.candidateTotal, companyTotal: c.companyTotal });
+    childrenOf.set(c.parent!, list);
+  }
+
+  // Lines, on parents only.
   const sharedLines = sharedIds(sources.transfer_candidate, "tc_id");
   const lineRefs: string[] = [];
-  const linesByTransfer = new Map<string, PayImportLine[]>();
-  const heldTransfers = new Set<string>();
+  const linesOf = new Map<string, { line: Omit<LegacyHistoryLine, "settled" | "digest">; companyId: string; candidate: bigint; company: bigint }[]>();
   for (const row of sources.transfer_candidate) {
     const id = legacyId(row.tc_id);
-    if (!id) { unaccounted.lines++; const tid = legacyId(row.transfer_id); if (tid) heldTransfers.add(tid); continue; }
+    const tid = legacyId(row.transfer_id);
+    if (!id) { unaccounted.lines++; if (tid) holdParent(tid, "lines_held"); continue; }
     const ref = lineRef(id);
     lineRefs.push(ref);
-    const tid = legacyId(row.transfer_id);
-    const transfer = tid ? planned.get(tid) : undefined;
-    const report = (code: LineIssueCode) => { lineIssues.push({ legacyRef: ref, code }); if (transfer) heldTransfers.add(transfer.legacyId); };
-    if (sharedLines.has(id)) { report("duplicate_ref"); continue; }
-    if (!transfer) { report("transfer_not_planned"); continue; }
+    const parent = tid ? parents.get(tid) : undefined;
+    const hold = (code: LineHeldCode) => { heldLines.push({ legacyRef: ref, code }); if (parent) holdParent(parent.legacyId, "lines_held"); };
+    if (sharedLines.has(id)) { hold("duplicate_ref"); continue; }
+    if (!parent) {
+      const child = childRows.find((c) => c.id === tid);
+      if (child && child.parent !== "?" && !heldTransfers.some((t) => t.legacyRef === child.ref && t.code === "child_has_lines")) {
+        heldTransfers.push({ legacyRef: child.ref, code: "child_has_lines" }); holdParent(child.parent!, "child_held");
+      }
+      hold("transfer_not_planned"); continue;
+    }
     const candidateId = legacyId(row.candidate_id), personId = candidateId ? links.get(candidateId) : undefined;
-    if (!personId) { report("no_person"); continue; }
+    if (!personId) { hold("no_person"); continue; }
     const storeLegacyId = legacyId(row.store_id), store = storeLegacyId ? stores.get(storeLegacyId) : undefined;
-    if (!store) { report("no_store"); continue; }
-    if (legacyId(row.company_id) !== transfer.companyId) { report("company_mismatch"); continue; }
-    if (store.orgId !== transfer.orgId) { report("store_company_mismatch"); continue; }
-    if ((typeof row.currency_code === "string" ? row.currency_code.trim() : "") !== transfer.currencyCode) { report("currency_mismatch"); continue; }
-
-    // Legacy: no contract means hourly; a contract's own type decides otherwise.
-    let model: PayModel;
-    if (row.contract_uuid === null || row.contract_uuid === undefined || row.contract_uuid === "") model = "hourly";
-    else {
-      const m = typeof row.contract_uuid === "string" ? contracts.get(row.contract_uuid) : undefined;
-      if (!m) { report("no_contract"); continue; }
-      model = m;
-    }
-
-    // Whole hours up to what pay history shows (six digits); anything else is not legacy's arithmetic either.
-    const hours = whole(row.hours, 999_999);
-    if (hours === undefined) { report("fractional_hours"); continue; }
-    const minutes = whole(row.minutes, 59);
-    if (minutes === undefined) { report("minutes_out_of_range"); continue; }
-    const seconds = whole(row.seconds, 59);
-    if (seconds === undefined) { report("seconds_out_of_range"); continue; }
+    if (!store) { hold("no_store"); continue; }
+    const companyId = legacyId(row.company_id);
+    const owner = companyId === parent.companyId ? parent : (childrenOf.get(parent.legacyId) ?? []).find((c) => c.companyId === companyId);
+    if (!companyId || !owner) { hold("company_not_in_transfer"); continue; }
+    if (store.orgId !== owner.orgId) { hold("store_company_mismatch"); continue; }
+    if ((typeof row.currency_code === "string" ? row.currency_code.trim() : "") !== HISTORY_CURRENCY) { hold("currency_mismatch"); continue; }
     const candidateTotal = canonicalDecimal(row.candidate_total), companyTotal = canonicalDecimal(row.company_total);
-    const bonus = canonicalDecimal(row.bonus ?? 0), commission = canonicalDecimal(row.bonus_commission ?? 0);
-    if (!candidateTotal || !companyTotal || !bonus || !commission) { report("bad_amount"); continue; }
-    // Legacy refused a line with a zero company total, and so does the pay lane (`zero_company_total`).
-    if (thousandthsOf(companyTotal) === 0n) { report("zero_total"); continue; }
+    if (!candidateTotal || !companyTotal) { hold("bad_amount"); continue; }
     const paid = flag(row.paid);
-    if (paid === undefined) { report("bad_paid"); continue; }
+    if (paid === undefined) { hold("bad_paid"); continue; }
 
-    let input: PayImportCalculation["input"];
-    if (model === "hourly") {
-      const rate = canonicalDecimal(row.candidate_hourly_rate);
-      const worked = hours + minutes + seconds > 0;
-      if (!rate || (worked && thousandthsOf(rate) === 0n)) { report("no_rate"); continue; }
-      if (!hourlyPartsAddUp({ hours, minutes, seconds, rate, bonus, commission, total: candidateTotal })) { report("parts_do_not_add_up"); continue; }
-      input = { hours: String(hours), minutes, rate: { payModel: "hourly", candidateHourlyRate: rate } };
-    } else if (hours + minutes + seconds > 0 || thousandthsOf(bonus) !== 0n || thousandthsOf(commission) !== 0n) {
-      // Monthly and fixed totals come from the contract; parts on such a line are not legacy's arithmetic.
-      report("parts_do_not_add_up"); continue;
+    let contractType: LegacyContractType = "none";
+    if (!(row.contract_uuid === null || row.contract_uuid === undefined || row.contract_uuid === "")) {
+      contractType = typeof row.contract_uuid === "string" ? contracts.get(row.contract_uuid) ?? "unknown" : "unknown";
+      if (contractType === "unknown") tracked.push({ legacyRef: ref, code: "no_contract" });
     }
+    const arithmetic = lineArithmetic(row, contractType, candidateTotal);
+    if (arithmetic === "differs") tracked.push({ legacyRef: ref, code: "formula_differs" });
+    if (arithmetic === "commission_rounding") tracked.push({ legacyRef: ref, code: "commission_rounding" });
+    if (thousandthsOf(companyTotal) === 0n) tracked.push({ legacyRef: ref, code: "zero_company_total" });
 
-    const calculation: PayImportCalculation = {
-      version: PAY_CALCULATION_VERSION, resultKind: "calculated", payModel: model,
-      hours: String(hours), minutes, seconds, bonus, bonusCommission: commission, resultCandidateTotal: candidateTotal,
-      ...(input ? { input } : {}),
-      provenance: { source: "legacy", legacyTransferId: transfer.legacyId, legacyLineId: id },
+    const list = linesOf.get(parent.legacyId) ?? [];
+    list.push({
+      line: { legacyRef: ref, legacyLineId: id, personId, storeId: store.storeId, orgId: owner.orgId, currencyCode: HISTORY_CURRENCY,
+        candidateTotal, companyTotal, contractType, paid, arithmetic },
+      companyId, candidate: thousandthsOf(candidateTotal), company: thousandthsOf(companyTotal),
+    });
+    linesOf.set(parent.legacyId, list);
+  }
+
+  const transfers: LegacyHistoryTransfer[] = [];
+  /** Attached children of a held parent: `parent_held`, unless the child already carries its own code. */
+  const holdChildren = (children: readonly ChildDraft[]) => {
+    for (const c of children) {
+      const ref = transferRef(c.legacyId);
+      if (!heldTransfers.some((t) => t.legacyRef === ref)) heldTransfers.push({ legacyRef: ref, code: "parent_held" });
+    }
+  };
+  for (const p of [...parents.values()].sort((a, b) => a.legacyId.localeCompare(b.legacyId))) {
+    const ref = transferRef(p.legacyId);
+    const children = childrenOf.get(p.legacyId) ?? [];
+    const why = parentHeld.get(p.legacyId);
+    if (why) {
+      heldTransfers.push({ legacyRef: ref, code: why });
+      holdChildren(children);
+      continue;
+    }
+    const lines = linesOf.get(p.legacyId) ?? [];
+    if (!lines.length) { heldTransfers.push({ legacyRef: ref, code: "no_lines" }); holdChildren(children); continue; }
+    const sum = (pick: (l: (typeof lines)[number]) => bigint, only?: string) => lines.filter((l) => only === undefined || l.companyId === only).reduce((s, l) => s + pick(l), 0n);
+    if (sum((l) => l.candidate) !== p.candidateTotal || sum((l) => l.company) !== p.companyTotal) {
+      heldTransfers.push({ legacyRef: ref, code: "totals_differ" });
+      holdChildren(children);
+      continue;
+    }
+    for (const c of children) {
+      if (sum((l) => l.candidate, c.companyId) !== c.candidateTotal || sum((l) => l.company, c.companyId) !== c.companyTotal) {
+        tracked.push({ legacyRef: transferRef(c.legacyId), code: "child_totals_differ" });
+      }
+    }
+    const governing = (companyId: string) => {
+      const child = children.find((c) => c.companyId === companyId);
+      return p.status === "complete" && (companyId === p.companyId || child?.status === "complete");
     };
-    const list = linesByTransfer.get(transfer.legacyId) ?? [];
-    list.push({ legacyRef: ref, personId, storeId: store.storeId, currencyCode: transfer.currencyCode, candidateTotal, companyTotal,
-      paid, note: IMPORTED_LINE_NOTE, calculation });
-    linesByTransfer.set(transfer.legacyId, list);
+    const planned: LegacyHistoryLine[] = lines.map((l) => {
+      const settled = l.line.paid && governing(l.companyId);
+      return { ...l.line, settled, digest: digestOf({ ...l.line, settled }) };
+    }).sort((a, b) => a.legacyRef.localeCompare(b.legacyRef));
+    const kids: LegacyHistoryChild[] = children.map((c) => ({ legacyTransferId: c.legacyId, orgId: c.orgId, legacyStatus: c.status }))
+      .sort((a, b) => a.legacyTransferId.localeCompare(b.legacyTransferId));
+    const body = { source: "legacy" as const, legacyRef: ref, legacyTransferId: p.legacyId, orgId: p.orgId, periodStart: p.periodStart, periodEnd: p.periodEnd,
+      currencyCode: HISTORY_CURRENCY as typeof HISTORY_CURRENCY, legacyStatus: p.status, candidateTotal: format(p.candidateTotal), companyTotal: format(p.companyTotal), children: kids };
+    transfers.push({ ...body, lines: planned, digest: digestOf({ ...body, lines: planned.map((l) => [l.legacyRef, l.digest]) }) });
   }
 
-  const transfers: PayImportTransfer[] = [];
-  for (const t of planned.values()) {
-    const ref = transferRef(t.legacyId);
-    // History is all or nothing per transfer: a partial transfer would show wrong totals.
-    if (heldTransfers.has(t.legacyId)) { transferIssues.push({ legacyRef: ref, code: "lines_refused" }); continue; }
-    const lines = linesByTransfer.get(t.legacyId);
-    if (!lines?.length) { transferIssues.push({ legacyRef: ref, code: "no_lines" }); continue; }
-    transfers.push({ legacyRef: ref, orgId: t.orgId, periodStart: t.periodStart, periodEnd: t.periodEnd, currencyCode: t.currencyCode, status: t.status,
-      lines: [...lines].sort((a, b) => a.legacyRef.localeCompare(b.legacyRef)) });
-  }
-  transfers.sort((a, b) => a.legacyRef.localeCompare(b.legacyRef));
   const byRef = <T extends { legacyRef: string; code: string }>(a: T, b: T) => a.legacyRef.localeCompare(b.legacyRef) || a.code.localeCompare(b.code);
   return {
+    revision: M5_PAY_REVISION,
     transfers,
-    issues: { transfers: transferIssues.sort(byRef), lines: lineIssues.sort(byRef) },
+    held: { transfers: heldTransfers.sort(byRef), lines: heldLines.sort(byRef) },
+    tracked: tracked.sort(byRef),
     unaccounted,
     legacyRefs: { transfers: transferRefs.sort(), lines: lineRefs.sort() },
   };
+}
+
+// --- Reconciliation ----------------------------------------------------------------------------
+
+/** What the read model holds, as its store reads it back: refs, digests and amounts only. */
+export interface StoredHistory {
+  readonly transfers: readonly { readonly legacyRef: string; readonly digest: string }[];
+  readonly lines: readonly { readonly legacyRef: string; readonly digest: string; readonly candidateTotal: string; readonly companyTotal: string; readonly settled: boolean }[];
+}
+export interface HistoryReconciliation {
+  /** Per table: planned and absent, present and not planned, present with another digest. */
+  readonly transfers: { readonly missing: readonly string[]; readonly extra: readonly string[]; readonly changed: readonly string[] };
+  readonly lines: { readonly missing: readonly string[]; readonly extra: readonly string[]; readonly changed: readonly string[] };
+  /** Planned against stored sums, in KWD thousandths written as decimals. */
+  readonly totals: {
+    readonly planned: { readonly candidate: string; readonly company: string; readonly settledCandidate: string };
+    readonly stored: { readonly candidate: string; readonly company: string; readonly settledCandidate: string };
+  };
+  /** Nothing missing, extra or changed, and the sums agree. */
+  readonly clean: boolean;
+}
+
+/** Per line and in aggregate: what the read model holds against what this plan says it should. */
+export function reconcilePayHistory(plan: PayHistoryPlan, stored: StoredHistory): HistoryReconciliation {
+  const diff = (want: readonly { legacyRef: string; digest: string }[], have: readonly { legacyRef: string; digest: string }[]) => {
+    const h = new Map(have.map((x) => [x.legacyRef, x.digest])), w = new Map(want.map((x) => [x.legacyRef, x.digest]));
+    return {
+      missing: [...w.keys()].filter((r) => !h.has(r)).sort(),
+      extra: [...h.keys()].filter((r) => !w.has(r)).sort(),
+      changed: [...w].filter(([r, d]) => h.has(r) && h.get(r) !== d).map(([r]) => r).sort(),
+    };
+  };
+  const lines = plan.transfers.flatMap((t) => t.lines);
+  const sums = (xs: readonly { candidateTotal: string; companyTotal: string; settled: boolean }[]) => {
+    let candidate = 0n, company = 0n, settledCandidate = 0n;
+    for (const x of xs) {
+      const c = thousandthsOf(canonicalDecimal(x.candidateTotal) ?? "0.000");
+      candidate += c; company += thousandthsOf(canonicalDecimal(x.companyTotal) ?? "0.000");
+      if (x.settled) settledCandidate += c;
+    }
+    return { candidate: format(candidate), company: format(company), settledCandidate: format(settledCandidate) };
+  };
+  const t = diff(plan.transfers, stored.transfers), l = diff(lines, stored.lines);
+  const planned = sums(lines), have = sums(stored.lines);
+  const clean = [t, l].every((d) => !d.missing.length && !d.extra.length && !d.changed.length)
+    && planned.candidate === have.candidate && planned.company === have.company && planned.settledCandidate === have.settledCandidate;
+  return { transfers: t, lines: l, totals: { planned, stored: have }, clean };
+}
+
+/** Counts per code for the receipt: no refs, no amounts. */
+export function payHistoryCounts(plan: PayHistoryPlan): {
+  readonly transfers: number; readonly lines: number; readonly settledLines: number;
+  readonly held: { readonly transfers: Readonly<Record<string, number>>; readonly lines: Readonly<Record<string, number>> };
+  readonly tracked: Readonly<Record<string, number>>; readonly unaccounted: { readonly transfers: number; readonly lines: number };
+} {
+  const tally = (xs: readonly { code: string }[]) => {
+    const out: Record<string, number> = {};
+    for (const x of xs) out[x.code] = (out[x.code] ?? 0) + 1;
+    return Object.fromEntries(Object.entries(out).sort(([a], [b]) => a.localeCompare(b)));
+  };
+  const lines = plan.transfers.flatMap((t) => t.lines);
+  return { transfers: plan.transfers.length, lines: lines.length, settledLines: lines.filter((l) => l.settled).length,
+    held: { transfers: tally(plan.held.transfers), lines: tally(plan.held.lines) }, tracked: tally(plan.tracked), unaccounted: plan.unaccounted };
 }

@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  IMPORTED_LINE_NOTE, M5_PAY_SOURCES, M5PayInputError, PAY_CALCULATION_VERSION, hourlyPartsAddUp, m5PaySourceSql, payLookupIds,
-  planPayHistory, readM5PaySources, type M5PaySources,
+  HISTORY_CURRENCY, M5_PAY_REVISION, M5_PAY_SOURCES, M5PayInputError, hourlyArithmetic, m5PaySourceSql, payHistoryCounts, payLookupIds,
+  planPayHistory, readM5PaySources, reconcilePayHistory, type M5PaySources, type PayHistoryPlan,
 } from "../src/m5-pay.js";
 import type { LegacyReader } from "../src/twin/journey.js";
 
 // Synthetic rows only.
 const transfer = (id: number, extra: Record<string, unknown> = {}) => ({
-  transfer_id: id, parent_transfer_id: null, company_id: 7, currency_code: "KWD", transfer_status: 4,
+  transfer_id: id, parent_transfer_id: null, company_id: 7, total: "21.500", company_total: "30.000", currency_code: "KWD", transfer_status: 4,
   start_date: "2026-10-01", end_date: "2026-10-31 23:59:59", deleted: 0, ...extra,
 });
 // 8 h 30 m 0 s at 2.000 an hour, bonus 5.000 less 0.500 commission: 17.000 + 4.500 = 21.500.
@@ -28,8 +28,14 @@ const LINKS = new Map([["1", "person-1"], ["2", "person-2"]]);
 const STORES = new Map([["10", { storeId: "store-10", orgId: "org-7" }], ["20", { storeId: "store-20", orgId: "org-8" }]]);
 const COMPANIES = new Map([["7", "org-7"], ["8", "org-8"]]);
 const plan = (s: M5PaySources) => planPayHistory(s, LINKS, STORES, COMPANIES);
-const lineCodes = (s: M5PaySources) => plan(s).issues.lines.map((i) => `${i.legacyRef}:${i.code}`);
-const transferCodes = (s: M5PaySources) => plan(s).issues.transfers.map((i) => `${i.legacyRef}:${i.code}`);
+const held = (p: PayHistoryPlan) => [...p.held.transfers, ...p.held.lines].map((i) => `${i.legacyRef}:${i.code}`);
+const tracked = (p: PayHistoryPlan) => p.tracked.map((i) => `${i.legacyRef}:${i.code}`);
+// A parent of company 7 with a child for sub-company 8: lines of both companies sit on the parent.
+const withChild = (child: Record<string, unknown> = {}, childLine: Record<string, unknown> = {}) => sources({
+  transfer: [transfer(100, { total: "43.000", company_total: "60.000" }),
+    transfer(101, { parent_transfer_id: 100, company_id: 8, start_date: null, end_date: null, ...child })],
+  transfer_candidate: [line(1000, 100), line(1001, 100, { candidate_id: 2, store_id: 20, company_id: 8, ...childLine })],
+});
 
 test("each table is read with a fixed column list, and nothing private is ever selected", () => {
   const all = Object.values(M5_PAY_SOURCES).flat();
@@ -61,136 +67,167 @@ test("the read refuses when a table changes during the read or a reader fails, w
 });
 
 test("lookup ids cover transfer and line companies, candidates and stores", () => {
-  const ids = payLookupIds(sources({ transfer_candidate: [line(1000, 100), line(1001, 100, { candidate_id: 2, store_id: 20, company_id: 8 })] }));
-  assert.deepEqual(ids, { candidates: ["1", "2"], stores: ["10", "20"], companies: ["7", "8"] });
+  assert.deepEqual(payLookupIds(withChild()), { candidates: ["1", "2"], stores: ["10", "20"], companies: ["7", "8"] });
 });
 
-test("a complete hourly transfer is planned with the F2 calculation both readers accept", () => {
+test("a complete transfer becomes a tagged history entry with stored amounts and no derived time or bonus", () => {
   const p = plan(sources());
-  assert.deepEqual(p.issues, { transfers: [], lines: [] });
-  assert.equal(p.transfers.length, 1);
+  assert.equal(p.revision, M5_PAY_REVISION);
+  assert.deepEqual([held(p), tracked(p)], [[], []]);
   const t = p.transfers[0]!;
-  assert.deepEqual({ ...t, lines: undefined }, { legacyRef: "ptr:100", orgId: "org-7", periodStart: "2026-10-01", periodEnd: "2026-10-31", currencyCode: "KWD", status: "complete", lines: undefined });
-  const l = t.lines[0]!;
-  assert.equal(l.note, IMPORTED_LINE_NOTE);
-  assert.deepEqual({ ...l, calculation: undefined }, { legacyRef: "ptl:1000", personId: "person-1", storeId: "store-10", currencyCode: "KWD",
-    candidateTotal: "21.500", companyTotal: "30.000", paid: true, note: IMPORTED_LINE_NOTE, calculation: undefined });
-  assert.deepEqual(l.calculation, {
-    version: PAY_CALCULATION_VERSION, resultKind: "calculated", payModel: "hourly", hours: "8", minutes: 30, seconds: 0,
-    bonus: "5.000", bonusCommission: "0.500", resultCandidateTotal: "21.500",
-    input: { hours: "8", minutes: 30, rate: { payModel: "hourly", candidateHourlyRate: "2.000" } },
-    provenance: { source: "legacy", legacyTransferId: "100", legacyLineId: "1000" },
+  assert.deepEqual({ ...t, lines: undefined, digest: undefined }, {
+    source: "legacy", legacyRef: "lht:100", legacyTransferId: "100", orgId: "org-7", periodStart: "2026-10-01", periodEnd: "2026-10-31",
+    currencyCode: HISTORY_CURRENCY, legacyStatus: "complete", candidateTotal: "21.500", companyTotal: "30.000", children: [], lines: undefined, digest: undefined,
   });
-  assert.deepEqual(p.legacyRefs, { transfers: ["ptr:100"], lines: ["ptl:1000"] });
+  const l = t.lines[0]!;
+  assert.deepEqual({ ...l, digest: undefined }, {
+    legacyRef: "lhl:1000", legacyLineId: "1000", personId: "person-1", storeId: "store-10", orgId: "org-7", currencyCode: "KWD",
+    candidateTotal: "21.500", companyTotal: "30.000", contractType: "none", paid: true, settled: true, arithmetic: "formula", digest: undefined,
+  });
+  for (const banned of ["calculation", "hours", "minutes", "seconds", "bonus", "worked", "input"]) assert.ok(!(banned in l), banned);
+  assert.match(l.digest, /^[0-9a-f]{64}$/);
+  assert.match(t.digest, /^[0-9a-f]{64}$/);
 });
 
-test("legacy statuses map to pay statuses; cancelled and initiated transfers are reported", () => {
+test("statuses stay legacy's own, and only paid lines under complete transfers are settled", () => {
   const s = sources({
     transfer: [transfer(1, { transfer_status: 5 }), transfer(2, { transfer_status: 1 }), transfer(3, { transfer_status: 3 }), transfer(4, { transfer_status: "4" }),
       transfer(5, { transfer_status: 0 }), transfer(6, { transfer_status: 10 }), transfer(7, { transfer_status: 2 }), transfer(8, { transfer_status: null })],
     transfer_candidate: [1, 2, 3, 4, 5, 6, 7, 8].map((t) => line(t * 10, t)),
   });
   const p = plan(s);
-  assert.deepEqual(p.transfers.map((t) => [t.legacyRef, t.status]), [["ptr:1", "locked"], ["ptr:2", "payment_sent"], ["ptr:3", "distributing"], ["ptr:4", "complete"]]);
-  assert.deepEqual(p.issues.transfers.map((i) => `${i.legacyRef}:${i.code}`), ["ptr:5:cancelled", "ptr:6:status_not_final", "ptr:7:bad_status", "ptr:8:bad_status"]);
-  assert.deepEqual(p.issues.lines.map((i) => i.code), ["transfer_not_planned", "transfer_not_planned", "transfer_not_planned", "transfer_not_planned"]);
+  assert.deepEqual(p.transfers.map((t) => [t.legacyRef, t.legacyStatus, t.lines[0]!.settled]),
+    [["lht:1", "locked", false], ["lht:2", "payment_sent", false], ["lht:3", "distributing", false], ["lht:4", "complete", true]]);
+  assert.deepEqual(p.held.transfers.map((i) => `${i.legacyRef}:${i.code}`), ["lht:5:cancelled", "lht:6:draft", "lht:7:bad_status", "lht:8:bad_status"]);
+  const unpaid = plan(sources({ transfer_candidate: [line(1000, 100, { paid: 0 })] })).transfers[0]!.lines[0]!;
+  assert.deepEqual([unpaid.paid, unpaid.settled], [false, false]);
 });
 
-test("only parent transfers are history; child, deleted, shared and unusable ids are reported or counted", () => {
-  const s = sources({
-    transfer: [transfer(100), transfer(101, { parent_transfer_id: 100 }), transfer(102, { deleted: 1 }), transfer(103, { deleted: null }),
-      transfer(104), transfer(104), { ...transfer(0), transfer_id: "x" }],
-    transfer_candidate: [line(1000, 100), line(1010, 101)],
-  });
-  const p = plan(s);
-  assert.deepEqual(p.transfers.map((t) => t.legacyRef), ["ptr:100"]);
-  assert.deepEqual(p.issues.transfers.map((i) => `${i.legacyRef}:${i.code}`),
-    ["ptr:101:child_transfer", "ptr:102:deleted", "ptr:103:deleted", "ptr:104:duplicate_ref", "ptr:104:duplicate_ref"]);
-  assert.deepEqual(p.issues.lines.map((i) => `${i.legacyRef}:${i.code}`), ["ptl:1010:transfer_not_planned"]);
-  assert.equal(p.unaccounted.transfers, 1);
+test("a child attaches to its parent, and a sub-company line is settled only when its child is complete too", () => {
+  const p = plan(withChild());
+  assert.deepEqual([held(p), tracked(p)], [[], []]);
+  const t = p.transfers[0]!;
+  assert.deepEqual(t.children, [{ legacyTransferId: "101", orgId: "org-8", legacyStatus: "complete" }]);
+  assert.deepEqual(t.lines.map((l) => [l.legacyRef, l.orgId, l.settled]), [["lhl:1000", "org-7", true], ["lhl:1001", "org-8", true]]);
+  const locked = plan(withChild({ transfer_status: 5 })).transfers[0]!;
+  assert.deepEqual(locked.lines.map((l) => l.settled), [true, false]);
+  assert.deepEqual(plan(withChild()).legacyRefs.transfers, ["lht:100", "lht:101"]);
 });
 
-test("a transfer needs a real period, a currency and a mapped company, and at least one line", () => {
-  assert.deepEqual(transferCodes(sources({ transfer: [transfer(100, { start_date: "2026-02-31" })] })), ["ptr:100:bad_period"]);
-  assert.deepEqual(transferCodes(sources({ transfer: [transfer(100, { start_date: "2026-11-01" })] })), ["ptr:100:bad_period"]);
-  assert.deepEqual(transferCodes(sources({ transfer: [transfer(100, { currency_code: "kwd" })] })), ["ptr:100:bad_currency"]);
-  assert.deepEqual(transferCodes(sources({ transfer: [transfer(100, { company_id: 9 })] })), ["ptr:100:no_company"]);
-  assert.deepEqual(transferCodes(sources({ transfer_candidate: [] })), ["ptr:100:no_lines"]);
+test("children that cannot attach hold their parent whole", () => {
+  assert.deepEqual(held(plan(withChild({ company_id: 9 }))), ["lht:100:child_held", "lht:101:no_company", "lhl:1001:company_not_in_transfer"]);
+  assert.deepEqual(held(plan(withChild({ transfer_status: 10 }))).filter((x) => x.startsWith("lht")), ["lht:100:child_held", "lht:101:draft"]);
+  assert.deepEqual(held(plan(withChild({ parent_transfer_id: 999 }))).filter((x) => x.startsWith("lht")), ["lht:100:lines_held", "lht:101:orphan_child"]);
+  const twice = withChild();
+  const two = { ...twice, transfer: [...twice.transfer, transfer(102, { parent_transfer_id: 100, company_id: 8 })] };
+  assert.deepEqual(held(plan(two)).filter((x) => x.startsWith("lht")), ["lht:100:child_held", "lht:101:parent_held", "lht:102:duplicate_child_company"]);
+  const parentGone = withChild();
+  const gone = { ...parentGone, transfer: [transfer(100, { transfer_status: 0 }), parentGone.transfer[1]!] };
+  assert.deepEqual(held(plan(gone)).filter((x) => x.startsWith("lht")), ["lht:100:cancelled", "lht:101:parent_held"]);
+  const linesOnChild = { ...withChild(), transfer_candidate: [...withChild().transfer_candidate, line(1002, 101)] };
+  assert.deepEqual(held(plan(linesOnChild)), ["lht:100:child_held", "lht:101:child_has_lines", "lhl:1002:transfer_not_planned"]);
+  // A deleted child is reported; its company's lines then hold the parent.
+  assert.deepEqual(held(plan(withChild({ deleted: 1 }))), ["lht:100:lines_held", "lht:101:deleted", "lhl:1001:company_not_in_transfer"]);
 });
 
-test("a line needs a linked person, a mapped store of the transfer's company and the transfer's currency", () => {
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { candidate_id: 3 })] })), ["ptl:1000:no_person"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { store_id: 30 })] })), ["ptl:1000:no_store"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { company_id: 8 })] })), ["ptl:1000:company_mismatch"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { store_id: 20 })] })), ["ptl:1000:store_company_mismatch"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { currency_code: "USD" })] })), ["ptl:1000:currency_mismatch"]);
+test("a parent's stored totals must be its lines' sum; a child's difference is tracked", () => {
+  assert.deepEqual(held(plan(sources({ transfer: [transfer(100, { total: "21.000" })] }))), ["lht:100:totals_differ"]);
+  // Legacy's second child path left child totals at zero.
+  const p = plan(withChild({ total: 0, company_total: 0 }));
+  assert.deepEqual([held(p), tracked(p)], [[], ["lht:101:child_totals_differ"]]);
 });
 
-test("one refused line holds its whole transfer, and a line with no usable id holds it too", () => {
-  const refused = plan(sources({ transfer_candidate: [line(1000, 100), line(1001, 100, { candidate_id: 3 })] }));
-  assert.deepEqual(refused.transfers, []);
-  assert.deepEqual(refused.issues.transfers.map((i) => i.code), ["lines_refused"]);
+test("a transfer needs a real period, KWD, a mapped company, exact totals and at least one line", () => {
+  assert.deepEqual(held(plan(sources({ transfer: [transfer(100, { start_date: "2026-02-31" })] }))), ["lht:100:bad_period", "lhl:1000:transfer_not_planned"]);
+  assert.deepEqual(held(plan(sources({ transfer: [transfer(100, { start_date: "2026-11-01" })] }))), ["lht:100:bad_period", "lhl:1000:transfer_not_planned"]);
+  assert.deepEqual(held(plan(sources({ transfer: [transfer(100, { currency_code: "USD" })] })))[0], "lht:100:currency_not_kwd");
+  assert.deepEqual(held(plan(sources({ transfer: [transfer(100, { company_id: 9 })] })))[0], "lht:100:no_company");
+  assert.deepEqual(held(plan(sources({ transfer: [transfer(100, { total: "1.0001" })] })))[0], "lht:100:bad_amount");
+  assert.deepEqual(held(plan(sources({ transfer_candidate: [] }))), ["lht:100:no_lines"]);
+});
+
+test("a line needs a linked person, a mapped store of its company, KWD, exact amounts and a paid flag", () => {
+  const one = (extra: Record<string, unknown>) => held(plan(sources({ transfer_candidate: [line(1000, 100, extra)] })));
+  assert.deepEqual(one({ candidate_id: 3 }), ["lht:100:lines_held", "lhl:1000:no_person"]);
+  assert.deepEqual(one({ store_id: 30 }), ["lht:100:lines_held", "lhl:1000:no_store"]);
+  assert.deepEqual(one({ company_id: 8 }), ["lht:100:lines_held", "lhl:1000:company_not_in_transfer"]);
+  assert.deepEqual(one({ store_id: 20 }), ["lht:100:lines_held", "lhl:1000:store_company_mismatch"]);
+  assert.deepEqual(one({ currency_code: "USD" }), ["lht:100:lines_held", "lhl:1000:currency_mismatch"]);
+  assert.deepEqual(one({ candidate_total: "-1.000" }), ["lht:100:lines_held", "lhl:1000:bad_amount"]);
+  assert.deepEqual(one({ paid: null }), ["lht:100:lines_held", "lhl:1000:bad_paid"]);
   const unusable = plan(sources({ transfer_candidate: [line(1000, 100), { ...line(0, 100), tc_id: null }] }));
-  assert.deepEqual(unusable.transfers, []);
-  assert.equal(unusable.unaccounted.lines, 1);
-  assert.deepEqual(unusable.issues.transfers.map((i) => i.code), ["lines_refused"]);
-  const shared = plan(sources({ transfer_candidate: [line(1000, 100), line(1000, 100)] }));
-  assert.deepEqual(shared.issues.lines.map((i) => i.code), ["duplicate_ref", "duplicate_ref"]);
+  assert.deepEqual([held(unusable), unusable.unaccounted.lines], [["lht:100:lines_held"], 1]);
+  assert.deepEqual(held(plan(sources({ transfer_candidate: [line(1000, 100), line(1000, 100)] }))),
+    ["lht:100:lines_held", "lhl:1000:duplicate_ref", "lhl:1000:duplicate_ref"]);
 });
 
-test("hours, minutes and seconds must be whole and in range", () => {
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { hours: 8.5 })] })), ["ptl:1000:fractional_hours"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { minutes: 60 })] })), ["ptl:1000:minutes_out_of_range"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { seconds: -1 })] })), ["ptl:1000:seconds_out_of_range"]);
-  assert.deepEqual(plan(sources({ transfer_candidate: [line(1000, 100, { hours: "8.0", minutes: "30" })] })).issues.lines, []);
+test("amounts are never altered: a formula difference is tracked and the stored total kept", () => {
+  const p = plan(sources({ transfer: [transfer(100, { total: "21.600" })], transfer_candidate: [line(1000, 100, { candidate_total: "21.600" })] }));
+  assert.deepEqual([held(p), tracked(p)], [[], ["lhl:1000:formula_differs"]]);
+  assert.deepEqual([p.transfers[0]!.lines[0]!.candidateTotal, p.transfers[0]!.lines[0]!.arithmetic], ["21.600", "differs"]);
+  // Parts legacy kept as doubles that are not whole are not checked, not guessed.
+  assert.equal(plan(sources({ transfer_candidate: [line(1000, 100, { hours: 8.5 })] })).transfers[0]!.lines[0]!.arithmetic, "not_checked");
 });
 
-test("amounts must be exact, the company total nonzero and the paid flag explicit", () => {
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { company_total: "-1.000" })] })), ["ptl:1000:bad_amount"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { candidate_total: "21.5001" })] })), ["ptl:1000:bad_amount"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { company_total: 0 })] })), ["ptl:1000:zero_total"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { paid: null })] })), ["ptl:1000:bad_paid"]);
-  assert.equal(plan(sources({ transfer_candidate: [line(1000, 100, { paid: 0 })] })).transfers[0]!.lines[0]!.paid, false);
+test("monthly, fixed and unknown-contract lines stay in history unchecked", () => {
+  const monthly = line(1000, 100, { contract_uuid: "c-month", hours: 0, minutes: 0, seconds: 0, bonus: 0, bonus_commission: 0 });
+  const s = sources({ transfer: [transfer(100, { total: "64.500", company_total: "90.000" })],
+    transfer_candidate: [monthly, { ...monthly, tc_id: 1001, contract_uuid: "c-fixed" }, { ...monthly, tc_id: 1002, contract_uuid: "c-missing" }] });
+  const p = plan(s);
+  assert.deepEqual(held(p), []);
+  assert.deepEqual(p.transfers[0]!.lines.map((l) => [l.contractType, l.arithmetic]), [["MONTHLY_SALARY", "not_checked"], ["FIXED_PRICE", "not_checked"], ["unknown", "not_checked"]]);
+  assert.deepEqual(tracked(p), ["lhl:1002:no_contract"]);
 });
 
-test("an hourly line is planned only when its parts give the stored total", () => {
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { candidate_total: "21.600" })] })), ["ptl:1000:parts_do_not_add_up"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { candidate_hourly_rate: null })] })), ["ptl:1000:no_rate"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [line(1000, 100, { candidate_hourly_rate: 0 })] })), ["ptl:1000:no_rate"]);
-  // A bonus-only line needs no rate.
-  const bonusOnly = line(1000, 100, { candidate_hourly_rate: 0, hours: 0, minutes: 0, seconds: 0, candidate_total: "4.500" });
-  assert.deepEqual(plan(sources({ transfer_candidate: [bonusOnly] })).issues.lines, []);
-  // A line under an hourly contract is checked the same way.
-  assert.deepEqual(plan(sources({ transfer_candidate: [line(1000, 100, { contract_uuid: "c-hour" })] })).issues.lines, []);
-});
-
-test("the parts check rounds half up to three places, and allows the commission's own rounding", () => {
-  // 1 s at 1.000/h = 0.000277…, rounds to 0.000; 2 s = 0.000555…, rounds to 0.001.
+test("the formula check rounds half up once, and allows only the commission's own rounding", () => {
   const base = { hours: 0, minutes: 0, rate: "1.000", bonus: "0.000", commission: "0.000" };
-  assert.equal(hourlyPartsAddUp({ ...base, seconds: 1, total: "0.000" }), true);
-  assert.equal(hourlyPartsAddUp({ ...base, seconds: 2, total: "0.001" }), true);
-  assert.equal(hourlyPartsAddUp({ ...base, seconds: 2, total: "0.000" }), false);
-  // 18 s at 0.100/h = 0.0005 exactly: half up gives 0.001.
-  assert.equal(hourlyPartsAddUp({ ...base, rate: "0.100", seconds: 18, total: "0.001" }), true);
-  // Bonus 1.003 at 50% is 0.5015, stored 0.502; legacy's total used the unrounded value, 0.5015, and stored 0.502,
-  // one thousandth above bonus less the stored commission. Allowed only on a line with a commission, and only by one.
-  assert.equal(hourlyPartsAddUp({ ...base, seconds: 0, bonus: "1.003", commission: "0.502", total: "0.502" }), true);
-  assert.equal(hourlyPartsAddUp({ ...base, seconds: 0, bonus: "1.003", commission: "0.502", total: "0.503" }), false);
-  assert.equal(hourlyPartsAddUp({ ...base, seconds: 0, bonus: "0.501", commission: "0.000", total: "0.502" }), false);
+  assert.equal(hourlyArithmetic({ ...base, seconds: 1, total: "0.000" }), "formula");
+  assert.equal(hourlyArithmetic({ ...base, seconds: 2, total: "0.001" }), "formula");
+  assert.equal(hourlyArithmetic({ ...base, seconds: 2, total: "0.000" }), "differs");
+  assert.equal(hourlyArithmetic({ ...base, rate: "0.100", seconds: 18, total: "0.001" }), "formula");
+  // Bonus 1.003 at 50% is 0.5015, stored 0.502; legacy's total used 0.5015 and stored 0.502.
+  assert.equal(hourlyArithmetic({ ...base, seconds: 0, bonus: "1.003", commission: "0.502", total: "0.502" }), "commission_rounding");
+  assert.equal(hourlyArithmetic({ ...base, seconds: 0, bonus: "1.003", commission: "0.502", total: "0.503" }), "differs");
+  assert.equal(hourlyArithmetic({ ...base, seconds: 0, bonus: "0.501", commission: "0.000", total: "0.502" }), "differs");
 });
 
-test("monthly and fixed lines take their contract's total and carry no parts", () => {
-  const monthly = line(1000, 100, { contract_uuid: "c-month", candidate_hourly_rate: 0, hours: 0, minutes: 0, seconds: 0, bonus: 0, bonus_commission: 0, candidate_total: "350.000" });
-  const p = plan(sources({ transfer_candidate: [monthly, { ...monthly, tc_id: 1001, contract_uuid: "c-fixed" }] }));
-  assert.deepEqual(p.issues.lines, []);
-  assert.deepEqual(p.transfers[0]!.lines.map((l) => [l.calculation.payModel, l.calculation.input]), [["monthly", undefined], ["fixed", undefined]]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [{ ...monthly, hours: 8 }] })), ["ptl:1000:parts_do_not_add_up"]);
-  assert.deepEqual(lineCodes(sources({ transfer_candidate: [{ ...monthly, contract_uuid: "c-missing" }] })), ["ptl:1000:no_contract"]);
-  const shared = sources({ contract: [{ contract_uuid: "c-month", type: "MONTHLY_SALARY" }, { contract_uuid: "c-month", type: "FIXED_PRICE" }], transfer_candidate: [monthly] });
-  assert.deepEqual(lineCodes(shared), ["ptl:1000:no_contract"]);
+test("the same rows plan the same digests, and any change to a line moves its digest and its transfer's", () => {
+  const a = plan(withChild()), b = plan(withChild());
+  assert.deepEqual(a, b);
+  const c = plan(withChild({}, { paid: 0 }));
+  assert.notEqual(c.transfers[0]!.lines[1]!.digest, a.transfers[0]!.lines[1]!.digest);
+  assert.equal(c.transfers[0]!.lines[0]!.digest, a.transfers[0]!.lines[0]!.digest);
+  assert.notEqual(c.transfers[0]!.digest, a.transfers[0]!.digest);
+  const relinked = planPayHistory(withChild(), new Map([["1", "person-1"], ["2", "person-9"]]), STORES, COMPANIES);
+  assert.notEqual(relinked.transfers[0]!.lines[1]!.digest, a.transfers[0]!.lines[1]!.digest);
 });
 
-test("issues carry legacy references and rule codes only", () => {
-  const p = plan(sources({ transfer_candidate: [line(1000, 100, { candidate_id: 3 })] }));
-  for (const issue of [...p.issues.transfers, ...p.issues.lines]) assert.deepEqual(Object.keys(issue).sort(), ["code", "legacyRef"]);
+test("reconciliation compares per line and in aggregate, and a replay of the same plan is clean", () => {
+  const p = plan(withChild());
+  const stored = {
+    transfers: p.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest })),
+    lines: p.transfers.flatMap((t) => t.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }))),
+  };
+  const ok = reconcilePayHistory(p, stored);
+  assert.equal(ok.clean, true);
+  assert.deepEqual(ok.totals.planned, { candidate: "43.000", company: "60.000", settledCandidate: "43.000" });
+  const drift = reconcilePayHistory(p, {
+    transfers: stored.transfers,
+    lines: [{ ...stored.lines[0]!, digest: "x" }, { legacyRef: "lhl:9", digest: "y", candidateTotal: "1.000", companyTotal: "1.000", settled: false }],
+  });
+  assert.equal(drift.clean, false);
+  assert.deepEqual(drift.lines, { missing: ["lhl:1001"], extra: ["lhl:9"], changed: ["lhl:1000"] });
+  assert.deepEqual(drift.totals.stored, { candidate: "22.500", company: "31.000", settledCandidate: "21.500" });
+  // An empty read model against an empty plan is clean; against a plan it lists everything missing.
+  assert.equal(reconcilePayHistory(plan(sources({ transfer: [], transfer_candidate: [] })), { transfers: [], lines: [] }).clean, true);
+  assert.deepEqual(reconcilePayHistory(p, { transfers: [], lines: [] }).transfers.missing, ["lht:100"]);
+});
+
+test("receipt counts carry codes and numbers only; issues carry refs and codes only", () => {
+  const p = plan(sources({ transfer: [transfer(100), transfer(200, { transfer_status: 0 })], transfer_candidate: [line(1000, 100), line(2000, 200)] }));
+  assert.deepEqual(payHistoryCounts(p), {
+    transfers: 1, lines: 1, settledLines: 1, held: { transfers: { cancelled: 1 }, lines: { transfer_not_planned: 1 } }, tracked: {},
+    unaccounted: { transfers: 0, lines: 0 },
+  });
+  for (const issue of [...p.held.transfers, ...p.held.lines, ...p.tracked]) assert.deepEqual(Object.keys(issue).sort(), ["code", "legacyRef"]);
 });
