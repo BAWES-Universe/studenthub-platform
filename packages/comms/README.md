@@ -40,9 +40,12 @@ The [email outbox claim](../db/src/postgres-email-outbox-store.ts) rechecks the
 birthday, civil ID, assignment, and pause predicates against the day in the
 idempotency key. It reloads the current address but does not recheck the nonblank
 email selection rule. For an otherwise eligible reminder within the attempt
-limit, a configured production [delivery service](../notifications/src/email-outbox.ts)
+limit whose email preference is enabled (the reminder templates are
+[optional](../notifications/src/email-templates.ts), so a disabled preference is
+recorded as `suppressed` first), a configured production
+[delivery service](../notifications/src/email-outbox.ts)
 records a now-missing (null or empty) address as `failed` with
-`address_unavailable`, without suppression or a retry. These are recipient and
+`address_unavailable`, with no retry. These are recipient and
 delivery rules, not a staff grant check in the scheduling module.
 
 ## Recruit dispatch
