@@ -1572,8 +1572,13 @@ export async function autoRun({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
     finally { if (intent) { try { io.fs.unlinkSync(intent); } catch { /* gone already */ } } }
     // With more than one worker, a recovery that could not be read now gives
     // this start to another card, selected again under the selection lock;
-    // the card stays retryable and its record unwritten.
-    if (parallel && recovered?.skipped === "RECOVER_UNREADABLE" && !passOver.has(recoverNext.id) && passOver.size < MAX_CARD_QUEUE) {
+    // the card stays retryable and its record unwritten. An explicit landing
+    // recovery (selected before the queue walk) does so with one worker too,
+    // and so does one whose entry went stale under the lock: a read that failed
+    // records nothing (it would spend the approved id on a GitHub blip), so
+    // without this every start would select it again and never walk the queue.
+    const passable = recovered?.skipped === "RECOVER_UNREADABLE" || (recoverNext.explicit && recovered?.skipped === "RECOVER_ENTRY_STALE");
+    if ((parallel || recoverNext.explicit) && passable && !passOver.has(recoverNext.id) && passOver.size < MAX_CARD_QUEUE) {
       const instead = await autoRun({ io, paths, limits, passOver: new Set([...passOver, recoverNext.id]) });
       return instead?.skipped ? { ...recovered, reason: `${recovered.reason}; nothing else to run on this start (${instead.skipped})` } : instead;
     }

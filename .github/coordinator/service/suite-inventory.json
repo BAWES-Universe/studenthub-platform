@@ -4762,6 +4762,13 @@
     "Landing recovery: a stop under an earlier revision is recovered when this revision's own claim is a start that was refused",
     "Landing recovery: across several earlier revisions only the newest stopped run is recovered, and with two workers it runs beside other cards",
     "Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before",
+    "Explicit landing recovery: an approved entry lands a spent recovery's pull request once, under its own record, and never resets the spent one",
+    "Explicit landing recovery: the committed entries are whole or refused; {card, pull request, head} alone selects nothing",
+    "Explicit landing recovery: a wrong pull request, a superseding run, an unspent or unreconciled built-in recovery each select nothing and write nothing",
+    "Explicit landing recovery: a stale PASS or a duplicate pull request is refused once, under the entry's own record, before anything lands",
+    "Explicit landing recovery: main moving through the landing stops it with nothing merged, and the recovery id is spent",
+    "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
+    "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
     "SHU-86 mutation M146 never call a running unit's silent run stale",
     "SHU-86 mutation M147 call a run stale at the limit itself",
     "SHU-86 mutation M148 measure staleness from an earlier run's status",
@@ -34653,6 +34660,34 @@
     },
     {
       "name": "Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an approved entry lands a spent recovery's pull request once, under its own record, and never resets the spent one",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: the committed entries are whole or refused; {card, pull request, head} alone selects nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a wrong pull request, a superseding run, an unspent or unreconciled built-in recovery each select nothing and write nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a stale PASS or a duplicate pull request is refused once, under the entry's own record, before anything lands",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: main moving through the landing stops it with nothing merged, and the recovery id is spent",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
       "capabilities": []
     },
     {

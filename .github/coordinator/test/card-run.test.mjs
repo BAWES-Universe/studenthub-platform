@@ -9087,3 +9087,27 @@ test("Explicit landing recovery: a crash after the claim, or a concurrently clai
   await assert.rejects(claimRecovery(droppedArgs), { code: "RECOVER_ENTRY_STALE" });
   assert.equal(dropped.files.has(explicitFile()), false);
 });
+
+test("Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded", async () => {
+  // SHU-305, fresh, is queued ahead of the entry's card: the walk reaches it only if the start gets past the entry.
+  const host = explicitHost({ pullsStatus: 503, onTick: passFor("SHU-305") });
+  const base = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+  const config = { ...base, dispatch_scope: { ...base.dispatch_scope, issue_ids: ["SHU-305", "SHU-301"] } };
+  host.files.set(B2_CONFIG_FILE, { text: JSON.stringify(config), mode: 0o644, uid: 0, gid: 0 });
+  const result = await recoverStart(host);
+  assert.notEqual(result.skipped, "RECOVER_UNREADABLE", `the start goes on to the queue: ${JSON.stringify(result)}`);
+  assert.equal(result.card, "SHU-305", JSON.stringify(result));
+  assert.equal(host.files.has(explicitFile()), false, "a read that failed records nothing: the approved id is not spent");
+  assert.equal(host.land.merges, 0);
+  // A later start proves the entry again.
+  const later = await nextCard(host.io, LAND_PATHS, config, REV);
+  assert.equal(later.explicit?.recovery_id, "LR-1", JSON.stringify(later));
+  // A refused entry is recorded once and only noted on later starts: it never blocks the walk.
+  const refused = explicitHost({ card: { assignee: { id: "someone-else" } } });
+  const refusedBase = JSON.parse(refused.files.get(B2_CONFIG_FILE).text);
+  const refusedConfig = { ...refusedBase, dispatch_scope: { ...refusedBase.dispatch_scope, issue_ids: ["SHU-305", "SHU-301"] } };
+  refused.files.set(B2_CONFIG_FILE, { text: JSON.stringify(refusedConfig), mode: 0o644, uid: 0, gid: 0 });
+  assert.equal((await recoverStart(refused)).skipped, "RECOVER_NOT_ELIGIBLE");
+  assert.equal(explicitRecord(refused)?.refused, "RECOVER_NOT_ELIGIBLE");
+  assert.deepEqual(await nextCard(refused.io, LAND_PATHS, refusedConfig, REV), { id: "SHU-305" });
+});
