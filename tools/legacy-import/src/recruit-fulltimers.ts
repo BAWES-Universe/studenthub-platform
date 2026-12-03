@@ -121,7 +121,7 @@ export type FulltimerIssueCode = "duplicate_ref"
   | "no_name" | "bad_phone" | "bad_email" | "bad_birth_date" | "bad_location" | "unmapped_gender" | "unmapped_yes_no" | "bad_currency"
   /** A list over its item limit (tags 30, skills 50, experience 30). */
   | "too_many_list_items"
-  /** A list item the form refuses (too long, control characters, not text). */
+  /** A list item the form refuses (too long, control characters), or one that is not non-blank text (null, a number, blank). */
   | "bad_list_item"
   /** A skill or experience row whose `deleted` flag is neither live (0) nor deleted (1): the owner is held. */
   | "bad_list_deleted"
@@ -187,7 +187,7 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
   const known = new Set([...seen.keys()]);
 
   // Lists by full-timer, in legacy id order so the stored order is stable.
-  const badDeleted = new Set<string>();
+  const badDeleted = new Set<string>(), badItem = new Set<string>();
   const lists = { tags: new Map<string, string[]>(), skills: new Map<string, string[]>(), experience: new Map<string, string[]>() };
   const collect = (rows: readonly Row[], idKey: string, valueKey: string, into: Map<string, string[]>, soft: boolean) => {
     const ordered = [...rows].sort((a, b) => String(a[idKey]).localeCompare(String(b[idKey]), "en", { numeric: true }));
@@ -199,8 +199,10 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
         if (state === "unknown") { badDeleted.add(owner); continue; }
         if (state === "deleted") { listRowsDeleted++; continue; }
       }
+      // A live item must be non-blank text: a null, a number or a blank is held, never coerced or dropped.
       const value = row[valueKey];
-      into.set(owner, [...(into.get(owner) ?? []), typeof value === "string" ? value : String(value ?? "")]);
+      if (typeof value !== "string" || !value.trim()) { badItem.add(owner); continue; }
+      into.set(owner, [...(into.get(owner) ?? []), value]);
     }
   };
   collect(sources.fulltimer_tags, "fulltimer_tags_id", "tag", lists.tags, false);
@@ -231,6 +233,7 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
     const report = (code: FulltimerIssueCode) => { issues.push({ legacyRef: ref, code }); };
     if (seen.get(uuid)! > 1) return report("duplicate_ref");
     if (badDeleted.has(uuid)) return report("bad_list_deleted");
+    if (badItem.has(uuid)) return report("bad_list_item");
 
     const refsOut: Partial<Record<CatalogueField, string | null>> = {};
     for (const [table, column, field] of CATALOGUE_COLUMNS) {

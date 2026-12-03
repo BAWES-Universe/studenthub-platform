@@ -96,6 +96,13 @@ test("each form rule a record fails is reported by its own code", () => {
   // An item the form refuses is a bad item, not an over-long list.
   assert.deepEqual(codes(sources({ fulltimer_tags: [{ fulltimer_tags_id: 1, fulltimer_uuid: U1, tag: "x".repeat(101) }] })), [`ft:${U1}:bad_list_item`]);
   assert.deepEqual(codes(sources({ fulltimer_experience: [{ fulltimer_experience_id: "1", fulltimer_uuid: U1, experience: "a\u0007b", deleted: 0 }] })), [`ft:${U1}:bad_list_item`]);
+  // A null, non-text or blank item holds the record: it is never coerced to text or silently dropped.
+  for (const tag of [null, undefined, 42, { x: 1 }, "", "   "]) {
+    assert.deepEqual(codes(sources({ fulltimer_tags: [{ fulltimer_tags_id: 1, fulltimer_uuid: U1, tag }] })), [`ft:${U1}:bad_list_item`], String(tag));
+  }
+  assert.deepEqual(codes(sources({ fulltimer_skill: [{ fulltimer_skill_id: "1", fulltimer_uuid: U1, skill: null, deleted: 0 }] })), [`ft:${U1}:bad_list_item`]);
+  // A deleted row's value is not read.
+  assert.deepEqual(codes(sources({ fulltimer_skill: [{ fulltimer_skill_id: "1", fulltimer_uuid: U1, skill: null, deleted: 1 }] })), []);
   const many = Array.from({ length: 31 }, (_, i) => ({ fulltimer_tags_id: i, fulltimer_uuid: U1, tag: `t${i}` }));
   assert.deepEqual(codes(sources({ fulltimer_tags: many })), [`ft:${U1}:too_many_list_items`]);
   // Legacy's zero date and empty values stay unknown rather than failing.

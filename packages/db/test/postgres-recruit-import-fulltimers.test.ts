@@ -85,14 +85,23 @@ test("RECRUIT_IMPORT_FULLTIMERS_DIGEST: an imported record always carries its di
     (e: unknown) => (e as { code?: string }).code === "23514");
 });
 
-test("RECRUIT_IMPORT_FULLTIMERS_RECONCILE: planned rows present, reported rows absent or held, nothing extra among the covered", async () => {
-  const a = legacy(), b = legacy(), c = legacy();
-  const plan = planOf([a, b]);
+test("RECRUIT_IMPORT_FULLTIMERS_RECONCILE: the receipt and live parity are separate; edits, archives and other digests are each named", async () => {
+  const a = legacy(), b = legacy(), c = legacy(), d = legacy(), e = legacy();
+  const plan = planOf([a, b, d, e]);
   await store.importFulltimers(plan.fulltimers);
-  const covered = [a.fulltimer_uuid, b.fulltimer_uuid];
-  const ok = await store.reconcileFulltimers(covered);
+  const only = (uuids: string[]) => plan.fulltimers.filter((r) => uuids.includes(r.legacyUuid));
+  const ok = await store.reconcileFulltimers(only([a.fulltimer_uuid, b.fulltimer_uuid]));
   // Other tests' imports in this database are extra to this run's cover; this run's own rows are clean.
-  assert.deepEqual([ok.missing, ok.held, ok.present], [[], [], 2]);
-  const r = await store.reconcileFulltimers([a.fulltimer_uuid, c.fulltimer_uuid], [b.fulltimer_uuid]);
-  assert.deepEqual([r.missing, r.held, r.clean], [[c.fulltimer_uuid], [b.fulltimer_uuid], false]);
+  assert.deepEqual([ok.missing, ok.changed, ok.held, ok.edited, ok.archived, ok.present, ok.liveMatchesPlan], [[], [], [], [], [], 2, true]);
+  // A staff edit after import: the receipt still matches, live parity does not.
+  await pool.query("UPDATE recruit_fulltimers SET expected_salary = '999' WHERE legacy_fulltimer_uuid = $1", [d.fulltimer_uuid]);
+  // A staff archive after import.
+  await pool.query("UPDATE recruit_fulltimers SET archived_at = clock_timestamp() WHERE legacy_fulltimer_uuid = $1", [e.fulltimer_uuid]);
+  // Legacy changed since an earlier run: the stored digest is not the planned one.
+  const moved = planOf([{ ...b, fulltimer_expected_salary: "777" }]).fulltimers;
+  const live = await store.reconcileFulltimers([...only([a.fulltimer_uuid, d.fulltimer_uuid, e.fulltimer_uuid]), ...moved]);
+  assert.deepEqual([live.missing, live.changed, live.edited, live.archived, live.liveMatchesPlan],
+    [[], [b.fulltimer_uuid], [d.fulltimer_uuid], [e.fulltimer_uuid], false]);
+  const r = await store.reconcileFulltimers(only([a.fulltimer_uuid]).concat(planOf([c]).fulltimers), [b.fulltimer_uuid]);
+  assert.deepEqual([r.missing, r.held, r.receiptMatchesPlan, r.liveMatchesPlan], [[c.fulltimer_uuid], [b.fulltimer_uuid], false, false]);
 });

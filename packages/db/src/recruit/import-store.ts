@@ -42,6 +42,11 @@ export interface RecruitImportResult {
   readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
   readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportRefusal }[];
 }
+/**
+ * Two questions, kept apart. Receipt: did the import store what the plan says (each planned uuid held with the
+ * planned digest)? Live parity: does the editable record still hold the planned fields today? A digest is a
+ * receipt of what was written, never proof of the live row, so live parity re-reads the persisted fields.
+ */
 export interface RecruitImportReconciliation {
   /** Legacy uuids the run covered (planned or reported). */
   readonly legacy: number;
@@ -49,11 +54,20 @@ export interface RecruitImportReconciliation {
   readonly present: number;
   /** Planned uuids with no imported record. */
   readonly missing: readonly string[];
+  /** Planned uuids held with another digest (an earlier run wrote other legacy data; never overwritten). */
+  readonly changed: readonly string[];
   /** Imported records whose uuid the run did not cover. */
   readonly extra: readonly string[];
   /** Reported uuids an earlier run imported: kept, not verified. */
   readonly held: readonly string[];
-  readonly clean: boolean;
+  /** Planned uuids held with the planned digest whose persisted fields no longer equal the plan (edited by staff). */
+  readonly edited: readonly string[];
+  /** Planned uuids held with the planned digest whose record staff archived. */
+  readonly archived: readonly string[];
+  /** No missing, changed, extra or held uuid. */
+  readonly receiptMatchesPlan: boolean;
+  /** Every planned record present, unarchived and field-for-field equal to the plan. */
+  readonly liveMatchesPlan: boolean;
 }
 
 const LEGACY_UUID = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,119}$/;
@@ -124,17 +138,46 @@ export class PostgresRecruitImportStore {
   }
 
   /**
-   * Imported full-timers against what the run covered. `planned` uuids should be present; `reported` uuids
-   * (refused, held or reported by the plan) should be absent unless an earlier run wrote them, when they are held.
+   * Imported full-timers against what the run covered. `planned` rows should be present with their digest and,
+   * live, their fields; `reported` uuids (refused, held or reported by the plan) should be absent unless an
+   * earlier run wrote them, when they are held.
    */
-  async reconcileFulltimers(planned: readonly string[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
-    const { rows } = await this.#pool.query<{ u: string }>("SELECT legacy_fulltimer_uuid AS u FROM recruit_fulltimers WHERE legacy_fulltimer_uuid IS NOT NULL ORDER BY 1");
-    const stored = new Set(rows.map((r) => r.u));
-    const p = new Set(planned), r = new Set(reported.filter((u) => !p.has(u)));
-    const missing = [...p].filter((u) => !stored.has(u)).sort();
-    const held = [...r].filter((u) => stored.has(u)).sort();
-    const extra = [...stored].filter((u) => !p.has(u) && !r.has(u)).sort();
-    const present = [...p, ...r].filter((u) => stored.has(u)).length;
-    return Object.freeze({ legacy: p.size + r.size, present, missing, extra, held, clean: !missing.length && !extra.length && !held.length });
+  async reconcileFulltimers(planned: readonly RecruitImportFulltimer[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    const { rows } = await this.#pool.query<StoredFulltimer>(`SELECT legacy_fulltimer_uuid AS u, legacy_digest AS digest, archived_at IS NOT NULL AS archived,
+      name, name_key, phone, email, nationality_id::text, country_id::text, area_id::text, university_id::text, latitude::float8, longitude::float8, gender,
+      birth_date::text, employed, driving_licence, current_salary, expected_salary, currency_code, tags, skills, experience, legacy_cv_reference
+      FROM recruit_fulltimers WHERE legacy_fulltimer_uuid IS NOT NULL ORDER BY 1`);
+    const stored = new Map(rows.map((r) => [r.u, r]));
+    const p = new Map(planned.map((row) => [row.legacyUuid, row]));
+    const r = new Set(reported.filter((u) => !p.has(u)));
+    const sorted = (xs: Iterable<string>) => [...xs].sort();
+    const missing = sorted([...p.keys()].filter((u) => !stored.has(u)));
+    const changed = sorted([...p.values()].filter((row) => stored.has(row.legacyUuid) && stored.get(row.legacyUuid)!.digest !== row.digest).map((row) => row.legacyUuid));
+    const held = sorted([...r].filter((u) => stored.has(u)));
+    const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
+    const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
+    const archived = sorted(receipted.filter((row) => stored.get(row.legacyUuid)!.archived).map((row) => row.legacyUuid));
+    const edited = sorted(receipted.filter((row) => !sameFields(row, stored.get(row.legacyUuid)!)).map((row) => row.legacyUuid));
+    const present = [...p.keys(), ...r].filter((u) => stored.has(u)).length;
+    const receiptMatchesPlan = !missing.length && !changed.length && !extra.length && !held.length;
+    return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived,
+      receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length && !archived.length });
   }
+}
+
+interface StoredFulltimer {
+  readonly u: string; readonly digest: string; readonly archived: boolean; readonly name: string; readonly name_key: string; readonly phone: string | null; readonly email: string | null;
+  readonly nationality_id: string | null; readonly country_id: string | null; readonly area_id: string | null; readonly university_id: string | null;
+  readonly latitude: number | null; readonly longitude: number | null; readonly gender: string | null; readonly birth_date: string | null; readonly employed: boolean | null;
+  readonly driving_licence: boolean | null; readonly current_salary: string | null; readonly expected_salary: string | null; readonly currency_code: string;
+  readonly tags: readonly string[]; readonly skills: readonly string[]; readonly experience: readonly string[]; readonly legacy_cv_reference: string | null;
+}
+/** The persisted record, field for field, against the planned one: every imported field, lists in order. */
+function sameFields(row: RecruitImportFulltimer, s: StoredFulltimer): boolean {
+  const f = row.fields;
+  const live = [s.name, s.name_key, s.phone, s.email, s.nationality_id, s.country_id, s.area_id, s.university_id, s.latitude, s.longitude, s.gender, s.birth_date,
+    s.employed, s.driving_licence, s.current_salary, s.expected_salary, s.currency_code, s.tags, s.skills, s.experience, s.legacy_cv_reference];
+  const plan = [f.name, row.nameKey, f.phone, f.email, f.nationalityId, f.countryId, f.areaId, f.universityId, f.latitude, f.longitude, f.gender, f.birthDate,
+    f.employed, f.drivingLicence, f.currentSalary, f.expectedSalary, f.currencyCode, f.tags, f.skills, f.experience, f.cvReference];
+  return JSON.stringify(live) === JSON.stringify(plan);
 }
