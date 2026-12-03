@@ -114,8 +114,13 @@ test("records sharing a uuid, a name or a phone are all reported, and staff deci
   assert.deepEqual([both.fulltimers, both.issues.map((i) => `${i.legacyRef}:${i.code}`)], [[], [`ft:${U1}:duplicate_name`, `ft:${U2}:bad_phone`, `ft:${U2}:duplicate_name`]]);
   const badPhoneShared = plan(sources({ fulltimer: [ft(U1), ft(U2, { fulltimer_name: "Other Person", fulltimer_birth_date: "2030-01-01", fulltimer_phone: "00 965 5000 0001" })] }));
   assert.deepEqual(badPhoneShared.issues.map((i) => `${i.legacyRef}:${i.code}`), [`ft:${U1}:duplicate_phone`, `ft:${U2}:bad_birth_date`, `ft:${U2}:duplicate_phone`]);
+  // A row with an unusable or shared uuid still makes a valid row with its name or phone a sharer.
   const unusable = plan(sources({ fulltimer: [ft(U1), ft("  ")] }));
-  assert.deepEqual([unusable.fulltimers.length, unusable.unaccounted.fulltimers], [1, 1]);
+  assert.deepEqual([unusable.fulltimers, unusable.unaccounted.fulltimers, unusable.issues.map((i) => `${i.legacyRef}:${i.code}`)], [[], 1, [`ft:${U1}:duplicate_name`, `ft:${U1}:duplicate_phone`]]);
+  const apart = plan(sources({ fulltimer: [ft(U1), ft("  ", { fulltimer_name: "Other", fulltimer_phone: "+96550000009" })] }));
+  assert.deepEqual([apart.fulltimers.length, apart.unaccounted.fulltimers, apart.issues], [1, 1, []]);
+  const sharedRef = plan(sources({ fulltimer: [ft(U1), ft(U2, { fulltimer_phone: "+96550000002" }), ft(U2, { fulltimer_name: "Other", fulltimer_phone: "+96550000003" })] }));
+  assert.deepEqual([sharedRef.fulltimers, sharedRef.issues.map((i) => `${i.legacyRef}:${i.code}`)], [[], [`ft:${U1}:duplicate_name`, `ft:${U2}:duplicate_ref`, `ft:${U2}:duplicate_ref`]]);
 });
 
 test("list rows naming no known full-timer are counted; digests move with any field", () => {

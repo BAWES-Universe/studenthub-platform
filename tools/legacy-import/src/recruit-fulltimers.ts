@@ -211,10 +211,12 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
   // raw identity before any other rule, so a sharer that also fails a rule is still reported, and all are held.
   const shared = new Set<string>();
   const sharers = (key: (row: Row) => string | null, code: FulltimerIssueCode) => {
-    const keyed = sources.fulltimer.map((row, i) => ({ uuid: uuids[i], k: uuids[i] && seen.get(uuids[i]!) === 1 ? key(row) : null }));
+    // Every row counts toward a key, a shared or unusable uuid included, so it still makes the others sharers.
+    // It is reported by its own rule (`duplicate_ref`, or `unaccounted` with no usable uuid), not again here.
+    const keyed = sources.fulltimer.map((row, i) => ({ uuid: uuids[i], k: key(row) }));
     const n = new Map<string, number>();
     for (const { k } of keyed) if (k !== null) n.set(k, (n.get(k) ?? 0) + 1);
-    for (const { uuid, k } of keyed) if (k !== null && n.get(k)! > 1) { issues.push({ legacyRef: fulltimerRef(uuid!), code }); shared.add(uuid!); }
+    for (const { uuid, k } of keyed) if (uuid && seen.get(uuid) === 1 && k !== null && n.get(k)! > 1) { issues.push({ legacyRef: fulltimerRef(uuid), code }); shared.add(uuid); }
   };
   sharers((row) => rawNameKey(row.fulltimer_name), "duplicate_name");
   sharers((row) => rawPhoneKey(row.fulltimer_phone), "duplicate_phone");
