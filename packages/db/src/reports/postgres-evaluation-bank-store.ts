@@ -31,6 +31,7 @@ export interface EvaluationSummaryRow {
   readonly id: string; readonly department: number; readonly startDate: string; readonly endDate: string;
   readonly staffName: string | null; readonly createdAt: string; readonly averageRating: string;
 }
+export interface EvaluationReportRow extends EvaluationSummaryRow { readonly personId: string; readonly personName: string | null }
 export interface EvaluationDetailRow extends EvaluationSummaryRow {
   readonly personId: string; readonly personName: string | null;
   readonly answers: { question: string; rating: number; answer: string }[];
@@ -180,5 +181,30 @@ export class PostgresEvaluationBankStore {
         [id, live.map(q => q.id), live.map(q => q.question), live.map(q => given.get(q.id)!.answer), live.map(q => given.get(q.id)!.rating)]);
       return { id };
     });
+  }
+
+  // ---- Reports list (slice 4) ----
+
+  /** Evaluations matching every given filter, newest first, one page of them, and how many match in all. */
+  async reports(filter: { staff: string | null; person: string | null; department: number | null }, limit: number, offset: number): Promise<{ total: number; rows: EvaluationReportRow[] }> {
+    const where = "($1::text IS NULL OR e.staff_principal_id = $1) AND ($2::text IS NULL OR e.person_principal_id = $2) AND ($3::smallint IS NULL OR e.department = $3)";
+    const params = [filter.staff, filter.person, filter.department];
+    const total = (await this.#pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM candidate_evaluations e WHERE ${where}`, params)).rows[0]!.n;
+    const rows = (await this.#pool.query<EvaluationReportRow>(
+      `SELECT x.*, e.person_principal_id AS "personId", COALESCE(pp.display_name, p.display_name) AS "personName"
+       FROM (${SUMMARY} WHERE ${where} ORDER BY e.created_at DESC, e.id LIMIT $4 OFFSET $5) x JOIN candidate_evaluations e ON e.id = x.id::uuid
+       LEFT JOIN principals p ON p.id = e.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = e.person_principal_id
+       ORDER BY e.created_at DESC, e.id`, [...params, limit, offset])).rows;
+    return { total, rows };
+  }
+
+  /** Who the filters offer: staff who wrote an evaluation and people who have one, by name and then id. */
+  async reportChoices(): Promise<{ staff: { id: string; name: string | null }[]; people: { id: string; name: string | null }[] }> {
+    const choices = (column: "staff_principal_id" | "person_principal_id") => this.#pool.query<{ id: string; name: string | null }>(
+      `SELECT DISTINCT e.${column} AS id, COALESCE(pp.display_name, p.display_name) AS name FROM candidate_evaluations e
+       LEFT JOIN principals p ON p.id = e.${column} LEFT JOIN person_profiles pp ON pp.principal_id = e.${column}
+       WHERE e.${column} IS NOT NULL ORDER BY name NULLS LAST, id`).then(r => r.rows);
+    const [staff, people] = await Promise.all([choices("staff_principal_id"), choices("person_principal_id")]);
+    return { staff, people };
   }
 }
