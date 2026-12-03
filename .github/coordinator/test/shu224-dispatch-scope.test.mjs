@@ -1544,6 +1544,16 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   // to staff, never to the certificate's own holder on the staff path.
   assert.match(contracts["SHU-850"].acceptance, /match the month and ignore the currency \(REVENUEMONTH_INHERITS\)/, "SHU-224: SHU-850 kills a currency-blind match");
   assert.match(contracts["SHU-851"].acceptance, /a signed-in person who is not staff \(the certificate's own holder included\)/, "SHU-224: SHU-851 refuses the holder on the staff path");
+  // Each unavailable check meets the gateway's real error boundary (GPT AMEND on
+  // #856, 7394835942): through createGatewayServer, never the bare handler
+  // harness, and with no handler-local catch or wiring added to satisfy it.
+  for (const [id, token] of [["SHU-849", "FIRINGDET_"], ["SHU-850", "REVENUEMONTH_"], ["SHU-851", "STAFFCERT_"]]) {
+    const item = contracts[id].acceptance.split(`(6) ${token}UNAVAILABLE:`)[1].split("(7) ")[0];
+    assert.match(item, /through the real gateway: the test builds createGatewayServer\(undefined, undefined, undefined, login\)/, `SHU-224: ${id}'s unavailable check runs through the gateway`);
+    assert.match(item, /the gateway's existing error boundary in apps\/gateway\/src\/index\.ts/, `SHU-224: ${id}'s unavailable check meets the production error boundary`);
+    assert.match(item, /the handler adds no catch, error page or wiring of its own for this .* this test never uses the standalone handleIdCards harness/, `SHU-224: ${id} adds no handler-local error behavior`);
+    assert.match(contracts[id].brief, /never add a catch, an error page or a wiring change to the handler only to make the standalone harness answer/, `SHU-224: ${id}'s guards forbid harness-only error handling`);
+  }
   assert.deepEqual(queued, ["SHU-849", "SHU-850", "SHU-851"]);
   assert.deepEqual(config.card_lanes.slice(-3).map((entry) => entry.id), ["SHU-849", "SHU-850", "SHU-851"], "SHU-224: the refill 8 companion page lanes are appended last");
   assert.match(contracts["SHU-749"].acceptance, /\(2\) ORGCON_COMPANY_TERMS: the page shows only the company's side of each contract/, "SHU-224: SHU-749's page shows only the company's terms");
