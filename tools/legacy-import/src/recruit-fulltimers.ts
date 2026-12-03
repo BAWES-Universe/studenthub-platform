@@ -118,7 +118,7 @@ const CATALOGUE_COLUMNS: readonly (readonly [FulltimerCatalogueTable, string, Ca
 
 export type FulltimerIssueCode = "duplicate_ref"
   /** The record fails a rule of the recruit lane's form; the code names the first one found. */
-  | "no_name" | "bad_phone" | "bad_email" | "bad_birth_date" | "bad_location" | "unmapped_gender" | "unmapped_yes_no" | "bad_currency"
+  | "no_name" | "bad_phone" | "bad_email" | "bad_birth_date" | "bad_location" | "unmapped_gender" | "unmapped_employed" | "unmapped_driving_licence" | "bad_currency"
   /** A list over its item limit (tags 30, skills 50, experience 30). */
   | "too_many_list_items"
   /** A list item the form refuses (too long, control characters), or one that is not non-blank text (null, a number, blank). */
@@ -167,6 +167,9 @@ const legacyDate = (v: unknown): string | null | undefined => {
 };
 const smallInt = (v: unknown): number | null | undefined =>
   v === null || v === undefined || v === "" ? null : typeof v === "number" && Number.isSafeInteger(v) ? v : typeof v === "string" && /^\d{1,3}$/.test(v.trim()) ? Number(v) : undefined;
+/** `fulltimer_employed`, a Yii boolean column: 0 no, 1 yes, empty unknown; anything else is not mapped. */
+const legacyEmployed = (v: unknown): { readonly value: boolean | null } | undefined =>
+  v === null || v === undefined || v === "" ? { value: null } : v === 1 || v === "1" || v === true ? { value: true } : v === 0 || v === "0" || v === false ? { value: false } : undefined;
 const textOrNull = (v: unknown) => v === null || v === undefined ? null : typeof v === "number" ? String(v) : v;
 /** A skill or experience row's `deleted` flag: live, deleted, or unknown (held, never guessed). */
 const listState = (v: unknown): "live" | "deleted" | "unknown" =>
@@ -244,10 +247,11 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
     }
     const gender = legacyFulltimerGender(smallInt(row.fulltimer_gender) ?? null);
     if (smallInt(row.fulltimer_gender) === undefined || gender.kind === "unmapped") return report("unmapped_gender");
-    const employedRaw = smallInt(row.fulltimer_employed), licenceRaw = smallInt(row.fulltimer_driving_license);
-    if (employedRaw === undefined || licenceRaw === undefined) return report("unmapped_yes_no");
-    const employed = legacyYesNo(employedRaw), licence = legacyYesNo(licenceRaw);
-    if (employed.kind === "unmapped" || licence.kind === "unmapped") return report("unmapped_yes_no");
+    // Legacy Fulltimer.php: employed is a Yii boolean (0 no, 1 yes); the driving licence is an enum (1 yes, 2 no).
+    const employed = legacyEmployed(row.fulltimer_employed);
+    if (employed === undefined) return report("unmapped_employed");
+    const licenceRaw = smallInt(row.fulltimer_driving_license), licence = licenceRaw === undefined ? undefined : legacyYesNo(licenceRaw);
+    if (!licence || licence.kind === "unmapped") return report("unmapped_driving_licence");
     const birthDate = legacyDate(row.fulltimer_birth_date);
     if (birthDate === undefined) return report("bad_birth_date");
 

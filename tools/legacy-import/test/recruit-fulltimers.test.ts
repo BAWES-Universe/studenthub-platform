@@ -12,7 +12,7 @@ const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222
 const ft = (uuid: string, extra: Record<string, unknown> = {}) => ({
   fulltimer_uuid: uuid, fulltimer_name: "Test Person", fulltimer_phone: "+96550000001", fulltimer_email: "t@example.invalid",
   nationality_id: 5, country_id: 5, university_id: 0, fulltimer_area_uuid: "area-1", fulltimer_latitude: "29.3", fulltimer_longitude: "47.9",
-  fulltimer_gender: 2, fulltimer_birth_date: "2000-01-31", fulltimer_employed: 2, fulltimer_driving_license: 1,
+  fulltimer_gender: 2, fulltimer_birth_date: "2000-01-31", fulltimer_employed: 0, fulltimer_driving_license: 1,
   fulltimer_current_salary: "300", fulltimer_expected_salary: "400", currency_code: "KWD", fulltimer_pdf_cv: "cv/x.pdf",
   fulltimer_created_datetime: "2025-01-01 12:00:00", fulltimer_updated_datetime: "2025-01-02 12:00:00", ...extra,
 });
@@ -91,7 +91,15 @@ test("each form rule a record fails is reported by its own code", () => {
   assert.deepEqual(one({ fulltimer_birth_date: "31/01/2000" }), [`ft:${U1}:bad_birth_date`]);
   assert.deepEqual(one({ fulltimer_latitude: "29.3", fulltimer_longitude: null }), [`ft:${U1}:bad_location`]);
   assert.deepEqual(one({ fulltimer_gender: 7 }), [`ft:${U1}:unmapped_gender`]);
-  assert.deepEqual(one({ fulltimer_employed: 3 }), [`ft:${U1}:unmapped_yes_no`]);
+  // Employed is a Yii boolean (0/1); the driving licence an enum (1 yes, 2 no). Each has its own map, and null stays unknown.
+  const fields = (extra: Record<string, unknown>) => { const p = plan(sources({ fulltimer: [ft(U1, extra)] })); assert.deepEqual(p.issues, []); return [p.fulltimers[0]!.fields.employed, p.fulltimers[0]!.fields.drivingLicence]; };
+  assert.deepEqual(fields({ fulltimer_employed: 0, fulltimer_driving_license: 2 }), [false, false]);
+  assert.deepEqual(fields({ fulltimer_employed: "0", fulltimer_driving_license: "2" }), [false, false]);
+  assert.deepEqual(fields({ fulltimer_employed: 1, fulltimer_driving_license: 1 }), [true, true]);
+  assert.deepEqual(fields({ fulltimer_employed: "1", fulltimer_driving_license: "1" }), [true, true]);
+  assert.deepEqual(fields({ fulltimer_employed: null, fulltimer_driving_license: null }), [null, null]);
+  for (const v of [2, "2", 3, -1, "yes"]) assert.deepEqual(one({ fulltimer_employed: v }), [`ft:${U1}:unmapped_employed`], String(v));
+  for (const v of [0, "0", 3, "yes"]) assert.deepEqual(one({ fulltimer_driving_license: v }), [`ft:${U1}:unmapped_driving_licence`], String(v));
   assert.deepEqual(one({ currency_code: "KW" }), [`ft:${U1}:bad_currency`]);
   // An item the form refuses is a bad item, not an over-long list.
   assert.deepEqual(codes(sources({ fulltimer_tags: [{ fulltimer_tags_id: 1, fulltimer_uuid: U1, tag: "x".repeat(101) }] })), [`ft:${U1}:bad_list_item`]);
