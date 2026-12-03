@@ -89,18 +89,33 @@ function firingsHtml(map: FiringHitMap & { readonly spikeEmail?: boolean | null 
 const REFUSED = { from: "The start is not a real day.", to: "The end is not a real day, or is after today.", order: "The start is after the end.",
   too_long: `The range is longer than ${RECRUITER_ACTIVITY_MAX_DAYS} days.` } as const;
 function recruitersForm(from: string, to: string, today: string): string {
-  return `<form method="get" action="${RECRUITERS_PATH}"><label>From <input type="date" name="from" value="${esc(from)}" max="${esc(today)}" required></label> `
+  return recruitersFormFor(RECRUITERS_PATH, from, to, today);
+}
+function recruitersFormFor(action: string, from: string, to: string, today: string): string {
+  return `<form method="get" action="${esc(action)}"><label>From <input type="date" name="from" value="${esc(from)}" max="${esc(today)}" required></label> `
     + `<label>To <input type="date" name="to" value="${esc(to)}" max="${esc(today)}" required></label> <button type="submit">Show</button></form>`;
 }
+const recruiterRange = (page: Pick<RecruiterActivityPage, "from" | "to" | "today">) => page.from === page.to
+  ? (page.to === page.today ? `today, ${esc(page.to)}` : esc(page.to)) : `${esc(page.from)} to ${esc(page.to)}`;
 function recruitersHtml(page: RecruiterActivityPage): string {
   const head = RECRUITER_ACTIVITY_COLUMNS.map(c => `<th scope="col">${esc(c.label)}</th>`).join("");
-  const rows = page.staff.map(r => `<tr><th scope="row">${esc(r.name)}</th>${RECRUITER_ACTIVITY_COLUMNS.map(c => `<td>${r[c.key]}</td>`).join("")}</tr>`).join("");
-  const range = page.from === page.to ? (page.to === page.today ? `today, ${esc(page.to)}` : esc(page.to)) : `${esc(page.from)} to ${esc(page.to)}`;
+  const query = `?from=${encodeURIComponent(page.from)}&amp;to=${encodeURIComponent(page.to)}`;
+  const rows = page.staff.map(r => `<tr><th scope="row">${esc(r.name)}</th>${RECRUITER_ACTIVITY_COLUMNS.map(c => `<td>${r[c.key]}</td>`).join("")}</tr>`
+    + `<tr><td colspan="${RECRUITER_ACTIVITY_COLUMNS.length + 1}"><a href="${RECRUITERS_PATH}/${encodeURIComponent(r.principalId)}${query}">View ${esc(r.name)} activity</a></td></tr>`).join("");
+  const range = recruiterRange(page);
   return `<main><h1>What each staff member did</h1><p>Counted from the records for ${range} (Kuwait days), busiest first. Each count goes to the person who recorded it, `
     + `on the day it was recorded. Accepted and declined are the invitations sent in the range, as they stand now.</p>${recruitersForm(page.from, page.to, page.today)}`
     + (page.staff.length ? `<table><thead><tr><th scope="col">Staff</th>${head}</tr></thead><tbody>${rows}</tbody>`
       + `<tfoot><tr><th scope="row">All staff</th>${RECRUITER_ACTIVITY_COLUMNS.map(c => `<td>${page.totals[c.key]}</td>`).join("")}</tr></tfoot></table>` : `<p>No staff yet.</p>`)
     + `<p><a href="${STATISTICS_PATH}">Back to statistics</a></p></main>`;
+}
+function recruiterDetailHtml(page: RecruiterActivityPage, member: RecruiterActivityPage["staff"][number], path: string): string {
+  const range = recruiterRange(page);
+  const counts = RECRUITER_ACTIVITY_COLUMNS.map(c => `<dt>${esc(c.label)}</dt><dd>${esc(String(member[c.key]))}</dd>`).join("");
+  const back = `${RECRUITERS_PATH}?from=${encodeURIComponent(page.from)}&amp;to=${encodeURIComponent(page.to)}`;
+  return `<main><h1>${esc(member.name)}</h1><p>Counted from the records for ${range} (Kuwait days).</p>`
+    + recruitersFormFor(path, page.from, page.to, page.today) + `<dl>${counts}</dl>`
+    + `<p><a href="${back}">Back to what each staff member did</a></p></main>`;
 }
 /** The range asked for: each of from and to at most once, nothing else. Null when the query has anything else. */
 function rangeOf(req: IncomingMessage): RecruiterActivityRange | null {
@@ -150,13 +165,16 @@ function json(res: ServerResponse, status: number, body: unknown): true {
 /** Handles the statistics paths; false for any other path. `viewer` is the signed-in person, if any; `origin` is this gateway's, for the email form. */
 export async function handleStatistics(req: IncomingMessage, res: ServerResponse, service: StatisticsHttpService | undefined, path: string, viewer: () => Promise<string | undefined>,
   isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<boolean> {
-  if (path !== STATISTICS_PATH && path !== FIRING_HIT_MAP_PATH && path !== RECRUITERS_PATH && path !== OPERATIONS_PATH) return false;
+  const detailPart = path.startsWith(`${RECRUITERS_PATH}/`) && !path.slice(RECRUITERS_PATH.length + 1).includes("/")
+    ? path.slice(RECRUITERS_PATH.length + 1) : null;
+  const recruiterDetail = detailPart !== null;
+  if (path !== STATISTICS_PATH && path !== FIRING_HIT_MAP_PATH && path !== RECRUITERS_PATH && path !== OPERATIONS_PATH && !recruiterDetail) return false;
   const posting = req.method === "POST" && path === FIRING_HIT_MAP_PATH;
   if (!posting) req.resume();
   const person = service ? await viewer() : undefined;
   // Authorization first: everyone who is not staff gets the same not found, whatever the method.
   let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
-  if (!service || !person || !allowed || (path === FIRING_HIT_MAP_PATH && !service.firingHitMap) || (path === RECRUITERS_PATH && !service.recruiters) || (path === OPERATIONS_PATH && !service.operations)) { if (posting) req.resume(); return notFound(req, res); }
+  if (!service || !person || !allowed || (path === FIRING_HIT_MAP_PATH && !service.firingHitMap) || ((path === RECRUITERS_PATH || recruiterDetail) && !service.recruiters) || (path === OPERATIONS_PATH && !service.operations)) { if (posting) req.resume(); return notFound(req, res); }
   if (posting) {
     if (!service.firingSpikeEmail) { req.resume(); res.writeHead(405, { allow: "GET" }); res.end(); return true; }
     if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") { req.resume(); return json(res, 403, { status: "forbidden" }); }
@@ -167,6 +185,26 @@ export async function handleStatistics(req: IncomingMessage, res: ServerResponse
     return json(res, 200, { status: "ok", spikeEmail: email === "on" });
   }
   if (req.method !== "GET") { res.writeHead(405, { allow: path === FIRING_HIT_MAP_PATH && service.firingSpikeEmail ? "GET, POST" : "GET" }); res.end(); return true; }
+  if (recruiterDetail) {
+    let principalId: string;
+    try { principalId = decodeURIComponent(detailPart!); } catch { return notFound(req, res); }
+    if (!/^[A-Za-z0-9._:@-]{1,256}$/.test(principalId)) return notFound(req, res);
+    const detailRange = rangeOf(req);
+    const page = detailRange && await service.recruiters!(person, detailRange);
+    if (detailRange && !page) return notFound(req, res);
+    if (!page || "refused" in page) {
+      const field = page && "refused" in page ? page.refused : null;
+      if (!wantsHtml(req.headers.accept)) return json(res, 400, { status: "invalid", field: field ?? "query" });
+      writeHtml(res, 400, pageDocument("What each staff member did", `<main><h1>What each staff member did</h1><p role="alert">${field ? REFUSED[field] : "Only a start and an end day can be given."}</p>`
+        + `<p><a href="${RECRUITERS_PATH}">Show today</a></p></main>`), { "cache-control": "no-store" });
+      return true;
+    }
+    const member = page.staff.find(row => row.principalId === principalId);
+    if (!member) return notFound(req, res);
+    if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", from: page.from, to: page.to, today: page.today, member });
+    writeHtml(res, 200, pageDocument(member.name, recruiterDetailHtml(page, member, path)), { "cache-control": "no-store" });
+    return true;
+  }
   if (path === OPERATIONS_PATH) {
     const page = await service.operations!(person);
     if (!page) return notFound(req, res);
