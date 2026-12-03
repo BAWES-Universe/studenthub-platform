@@ -206,13 +206,14 @@ export class PostgresRecruitPipelineStore {
     const canAssign = this.options.assignDecision(grants), isLead = this.options.leadDecision(grants), isRecruiter = this.options.recruiterEligible(grants);
     // Staff who assign see every pipeline; a recruiter (with no staff grant) sees the one they are assigned to.
     if (!canAssign && !isRecruiter) return null;
-    const request = (await this.#pool.query<RecruitPipelineDetail["request"]>(
-      `SELECT r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
+    const found = (await this.#pool.query<RecruitPipelineDetail["request"] & { has_store: boolean }>(
+      `SELECT r.store_id IS NOT NULL AS has_store, r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
         COALESCE(pp.display_name, p.display_name) AS recruiter_name, r.assigned_at
        FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        LEFT JOIN principals p ON p.id = r.assigned_recruiter_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = r.assigned_recruiter_principal_id
        WHERE r.id = $1::uuid`, [requestId])).rows[0];
-    if (!request) return null;
+    if (!found) return null;
+    const { has_store: hasStore, ...request } = found;
     const canMove = this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter);
     if (!canAssign && !canMove) return null;
     const [cards, events, recruiters] = await Promise.all([
@@ -235,7 +236,8 @@ export class PostgresRecruitPipelineStore {
     if (canAssign) for (const row of recruiters.rows) if (this.options.recruiterEligible([row])) eligible.set(row.principal_id, row.name);
     return {
       request, cards: cards.rows, events: events.rows, canAssign: canAssign && request.status !== "closed", canMove,
-      canPlacePeople: this.options.placement.available !== false,
+      // An imported company-level request has no store to place into, so "placed" is not offered for people there.
+      canPlacePeople: this.options.placement.available !== false && hasStore,
       recruiters: [...eligible].map(([principal_id, name]) => ({ principal_id, name })),
     };
   }

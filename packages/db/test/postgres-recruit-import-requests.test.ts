@@ -118,7 +118,9 @@ test("RECRUIT_IMPORT_REQUEST_SCOPE: a storeless imported request is read by its 
   assert.equal(await requests.matches(manager, req.id), null);
 
   // The staff pipeline page reads it too, with no store.
-  assert.equal((await pipeline.view(staff, req.id))?.request.store_name, null);
+  const view = await pipeline.view(staff, req.id);
+  assert.deepEqual([view?.request.store_name, view?.canPlacePeople, "has_store" in (view?.request ?? {})], [null, false, false]);
+  assert.equal((await pipeline.view(staff, stored))?.canPlacePeople, true, "a request with a store still offers placement");
 });
 
 test("RECRUIT_IMPORT_REQUEST_PLACEMENT: placing a person on a storeless request fails closed before the work lane is asked", async () => {
