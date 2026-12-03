@@ -98,8 +98,6 @@ const legacyId = (v: unknown): string | undefined => {
 };
 /** No parent: null, blank or zero. */
 const noParent = (v: unknown): boolean => v === null || v === undefined || v === 0 || v === "0" || v === "";
-/** Legacy soft delete: anything other than an explicit 0 (or false) counts as deleted, failing closed. */
-const isDeleted = (v: unknown): boolean => !(v === 0 || v === "0" || v === false);
 /** Legacy flag: explicit 1 or 0 only; anything else is unknown. */
 const flag = (v: unknown): boolean | undefined => v === 1 || v === "1" || v === true ? true : v === 0 || v === "0" || v === false ? false : undefined;
 /** A real calendar date from a legacy date or datetime: 2026-02-31 is not one. */
@@ -151,7 +149,7 @@ const CONTRACT_TYPES = new Set(["HOURLY", "MONTHLY_SALARY", "FIXED_PRICE"]);
 export type LineArithmetic = "formula" | "commission_rounding" | "differs" | "not_checked";
 
 /** Held: not in the plan; each needs an operator disposition before cutover. */
-export type TransferHeldCode = "duplicate_ref" | "deleted" | "cancelled" | "draft" | "bad_status" | "bad_period" | "currency_not_kwd"
+export type TransferHeldCode = "duplicate_ref" | "deleted" | "bad_deleted" | "cancelled" | "draft" | "bad_status" | "bad_period" | "currency_not_kwd"
   | "no_company" | "bad_amount" | "no_lines"
   /** A line of this transfer was held or has no usable id: history is all or nothing per transfer. */
   | "lines_held"
@@ -218,6 +216,8 @@ export interface PayHistoryPlan {
    * them, and kept apart from held live lines. They do not hold their transfer and are not in its sums.
    */
   readonly excluded: readonly PayIssue<"deleted">[];
+  /** Confirmed soft-deleted lines whose id is not usable: counted apart from live unusable rows. */
+  readonly excludedUnaccounted: number;
   /** Rows whose id is not a usable legacy id: counted only, they can never reconcile. */
   readonly unaccounted: { readonly transfers: number; readonly lines: number };
   /** Every usable legacy reference per table, for reconciliation. */
@@ -265,6 +265,7 @@ interface ChildDraft { legacyId: string; companyId: string; orgId: string; statu
 export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, stores: PayStoreMap, companies: PayCompanyMap): PayHistoryPlan {
   const heldTransfers: PayIssue<TransferHeldCode>[] = [], heldLines: PayIssue<LineHeldCode>[] = [], tracked: PayIssue<TrackedCode>[] = [];
   const excluded: PayIssue<"deleted">[] = [];
+  let excludedUnaccounted = 0;
   const unaccounted = { transfers: 0, lines: 0 };
   /** Planned parents held by a child or a line, with the reason: once held, a parent is never planned. */
   const parentHeld = new Map<string, "child_held" | "lines_held">();
@@ -296,18 +297,30 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
   const childRows: Shaped[] = [];
   const allIds = new Map<string, Row>();
   for (const row of sources.transfer) { const id = legacyId(row.transfer_id); if (id && !sharedTransfers.has(id)) allIds.set(id, row); }
+  /** Every parent a transfer id names as a child, so a refusal anywhere under a child reaches its parent. */
+  const parentsOfChild = new Map<string, Set<string>>();
+  for (const row of sources.transfer) {
+    const id = legacyId(row.transfer_id), parent = noParent(row.parent_transfer_id) ? undefined : legacyId(row.parent_transfer_id);
+    if (id && parent) parentsOfChild.set(id, (parentsOfChild.get(id) ?? new Set()).add(parent));
+  }
+  /** The parents a line's transfer id answers to: itself when it is no known child, else every parent it is a child of. */
+  const ownersOf = (tid: string | undefined): readonly string[] => !tid ? [] : [...(parentsOfChild.get(tid) ?? [tid])];
   for (const row of sources.transfer) {
     const id = legacyId(row.transfer_id);
-    if (!id) { unaccounted.transfers++; continue; }
+    const parent = noParent(row.parent_transfer_id) ? null : legacyId(row.parent_transfer_id) ?? "?";
+    // A child's problems hold its parent too, before anything else is checked: the parent's history would be
+    // incomplete without it, even when the child's own id is unusable or shared.
+    const toParent = () => { if (parent && parent !== "?") holdParent(parent, "child_held"); };
+    if (!id) { unaccounted.transfers++; toParent(); continue; }
     const ref = transferRef(id);
     transferRefs.push(ref);
     const hold = (code: TransferHeldCode) => heldTransfers.push({ legacyRef: ref, code });
-    if (sharedTransfers.has(id)) { hold("duplicate_ref"); continue; }
-    const parent = noParent(row.parent_transfer_id) ? null : legacyId(row.parent_transfer_id) ?? "?";
-    // A child's problems hold its parent too: the parent's history would be incomplete without it.
-    const fail = (code: TransferHeldCode) => { hold(code); if (parent && parent !== "?") holdParent(parent, "child_held"); };
-    // A deleted or cancelled child is reported, not attached; its company's lines then hold the parent.
-    if (isDeleted(row.deleted)) { hold("deleted"); continue; }
+    const fail = (code: TransferHeldCode) => { hold(code); toParent(); };
+    if (sharedTransfers.has(id)) { fail("duplicate_ref"); continue; }
+    // A confirmed deleted or cancelled child is reported, not attached; its company's lines then hold the parent.
+    const deleted = flag(row.deleted);
+    if (deleted === undefined) { fail("bad_deleted"); continue; }
+    if (deleted) { hold("deleted"); continue; }
     const code = statusCode(row.transfer_status);
     if (code === "0") { hold("cancelled"); continue; }
     if (code === "10") { fail("draft"); continue; }
@@ -344,14 +357,17 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
   for (const row of sources.transfer_candidate) {
     const id = legacyId(row.tc_id);
     const tid = legacyId(row.transfer_id);
-    if (!id) { unaccounted.lines++; if (tid) holdParent(tid, "lines_held"); continue; }
+    // Soft-deleted first: a confirmed deleted line is out of history whatever else is wrong with it, its id included.
+    const deleted = flag(row.deleted);
+    if (deleted && !id) { excludedUnaccounted++; continue; }
+    // Any other refusal holds every parent the line answers to, on a child's id too.
+    const toOwners = () => { for (const owner of ownersOf(tid)) holdParent(owner, "lines_held"); };
+    if (!id) { unaccounted.lines++; toOwners(); continue; }
     const ref = lineRef(id);
     lineRefs.push(ref);
-    // Soft-deleted first: such a line is out of history whatever else is wrong with it.
-    const deleted = flag(row.deleted);
     if (deleted) { excluded.push({ legacyRef: ref, code: "deleted" }); continue; }
     const parent = tid ? parents.get(tid) : undefined;
-    const hold = (code: LineHeldCode) => { heldLines.push({ legacyRef: ref, code }); if (parent) holdParent(parent.legacyId, "lines_held"); };
+    const hold = (code: LineHeldCode) => { heldLines.push({ legacyRef: ref, code }); toOwners(); };
     // Neither 0 nor 1: not known to be live, so it holds its transfer rather than being dropped or shown.
     if (deleted === undefined) { hold("bad_deleted"); continue; }
     if (sharedLines.has(id)) { hold("duplicate_ref"); continue; }
@@ -447,6 +463,7 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
     held: { transfers: heldTransfers.sort(byRef), lines: heldLines.sort(byRef) },
     tracked: tracked.sort(byRef),
     excluded: excluded.sort(byRef),
+    excludedUnaccounted,
     unaccounted,
     legacyRefs: { transfers: transferRefs.sort(), lines: lineRefs.sort() },
   };
@@ -459,51 +476,73 @@ export interface StoredHistory {
   readonly transfers: readonly { readonly legacyRef: string; readonly digest: string }[];
   readonly lines: readonly { readonly legacyRef: string; readonly digest: string; readonly candidateTotal: string; readonly companyTotal: string; readonly settled: boolean }[];
 }
+interface TableDiff {
+  /** Planned and absent; present and not planned; present with another digest. */
+  readonly missing: readonly string[]; readonly extra: readonly string[]; readonly changed: readonly string[];
+  /** Refs the store returned more than once: never collapsed, never clean. */
+  readonly duplicated: readonly string[];
+}
 export interface HistoryReconciliation {
-  /** Per table: planned and absent, present and not planned, present with another digest. */
-  readonly transfers: { readonly missing: readonly string[]; readonly extra: readonly string[]; readonly changed: readonly string[] };
-  readonly lines: { readonly missing: readonly string[]; readonly extra: readonly string[]; readonly changed: readonly string[] };
-  /** Planned against stored sums, in KWD thousandths written as decimals. */
+  readonly transfers: TableDiff;
+  readonly lines: TableDiff & {
+    /** Stored lines whose amount is not an exact decimal: never read as zero, never clean. */
+    readonly badAmount: readonly string[];
+  };
+  /** Planned against stored sums over lines with exact amounts, in KWD thousandths written as decimals. */
   readonly totals: {
     readonly planned: { readonly candidate: string; readonly company: string; readonly settledCandidate: string };
     readonly stored: { readonly candidate: string; readonly company: string; readonly settledCandidate: string };
   };
-  /** Nothing missing, extra or changed, and the sums agree. */
-  readonly clean: boolean;
+  /** The store holds exactly the plan: nothing missing, extra, changed, duplicated or unreadable, and the sums agree. */
+  readonly storeMatchesPlan: boolean;
+  /**
+   * The plan covers the whole source: no held transfer or line and no unusable id. Confirmed soft deletions
+   * and tracked findings do not count against it; they are listed for disposition. Reconciled cutover proof
+   * needs both this and `storeMatchesPlan`, or an operator disposition for each held and unaccounted row.
+   */
+  readonly sourceComplete: boolean;
 }
 
 /** Per line and in aggregate: what the read model holds against what this plan says it should. */
 export function reconcilePayHistory(plan: PayHistoryPlan, stored: StoredHistory): HistoryReconciliation {
-  const diff = (want: readonly { legacyRef: string; digest: string }[], have: readonly { legacyRef: string; digest: string }[]) => {
-    const h = new Map(have.map((x) => [x.legacyRef, x.digest])), w = new Map(want.map((x) => [x.legacyRef, x.digest]));
+  const diff = (want: readonly { legacyRef: string; digest: string }[], have: readonly { legacyRef: string; digest: string }[]): TableDiff => {
+    const seen = new Map<string, number>();
+    for (const x of have) seen.set(x.legacyRef, (seen.get(x.legacyRef) ?? 0) + 1);
+    const duplicated = [...seen].filter(([, n]) => n > 1).map(([r]) => r).sort();
+    const h = new Map(have.filter((x) => seen.get(x.legacyRef) === 1).map((x) => [x.legacyRef, x.digest])), w = new Map(want.map((x) => [x.legacyRef, x.digest]));
     return {
-      missing: [...w.keys()].filter((r) => !h.has(r)).sort(),
-      extra: [...h.keys()].filter((r) => !w.has(r)).sort(),
+      missing: [...w.keys()].filter((r) => !seen.has(r)).sort(),
+      extra: [...seen.keys()].filter((r) => !w.has(r)).sort(),
       changed: [...w].filter(([r, d]) => h.has(r) && h.get(r) !== d).map(([r]) => r).sort(),
+      duplicated,
     };
   };
   const lines = plan.transfers.flatMap((t) => t.lines);
-  const sums = (xs: readonly { candidateTotal: string; companyTotal: string; settled: boolean }[]) => {
+  const badAmount: string[] = [];
+  const sums = (xs: readonly { legacyRef: string; candidateTotal: string; companyTotal: string; settled: boolean }[], record: boolean) => {
     let candidate = 0n, company = 0n, settledCandidate = 0n;
     for (const x of xs) {
-      const c = thousandthsOf(canonicalDecimal(x.candidateTotal) ?? "0.000");
-      candidate += c; company += thousandthsOf(canonicalDecimal(x.companyTotal) ?? "0.000");
-      if (x.settled) settledCandidate += c;
+      const c = canonicalDecimal(x.candidateTotal), co = canonicalDecimal(x.companyTotal);
+      if (c === undefined || co === undefined) { if (record) badAmount.push(x.legacyRef); continue; }
+      candidate += thousandthsOf(c); company += thousandthsOf(co);
+      if (x.settled === true) settledCandidate += thousandthsOf(c);
     }
     return { candidate: format(candidate), company: format(company), settledCandidate: format(settledCandidate) };
   };
   const t = diff(plan.transfers, stored.transfers), l = diff(lines, stored.lines);
-  const planned = sums(lines), have = sums(stored.lines);
-  const clean = [t, l].every((d) => !d.missing.length && !d.extra.length && !d.changed.length)
+  const planned = sums(lines, false), have = sums(stored.lines, true);
+  const empty = (d: TableDiff) => !d.missing.length && !d.extra.length && !d.changed.length && !d.duplicated.length;
+  const storeMatchesPlan = empty(t) && empty(l) && !badAmount.length
     && planned.candidate === have.candidate && planned.company === have.company && planned.settledCandidate === have.settledCandidate;
-  return { transfers: t, lines: l, totals: { planned, stored: have }, clean };
+  const sourceComplete = !plan.held.transfers.length && !plan.held.lines.length && !plan.unaccounted.transfers && !plan.unaccounted.lines;
+  return { transfers: t, lines: { ...l, badAmount: badAmount.sort() }, totals: { planned, stored: have }, storeMatchesPlan, sourceComplete };
 }
 
 /** Counts per code for the receipt: no refs, no amounts. */
 export function payHistoryCounts(plan: PayHistoryPlan): {
   readonly transfers: number; readonly lines: number; readonly settledLines: number;
   readonly held: { readonly transfers: Readonly<Record<string, number>>; readonly lines: Readonly<Record<string, number>> };
-  readonly tracked: Readonly<Record<string, number>>; readonly excluded: number; readonly unaccounted: { readonly transfers: number; readonly lines: number };
+  readonly tracked: Readonly<Record<string, number>>; readonly excluded: number; readonly excludedUnaccounted: number; readonly unaccounted: { readonly transfers: number; readonly lines: number };
 } {
   const tally = (xs: readonly { code: string }[]) => {
     const out: Record<string, number> = {};
@@ -513,6 +552,7 @@ export function payHistoryCounts(plan: PayHistoryPlan): {
   const lines = plan.transfers.flatMap((t) => t.lines);
   return { transfers: plan.transfers.length, lines: lines.length, settledLines: lines.filter((l) => l.settled).length,
     held: { transfers: tally(plan.held.transfers), lines: tally(plan.held.lines) }, tracked: tally(plan.tracked), excluded: plan.excluded.length,
+    excludedUnaccounted: plan.excludedUnaccounted,
     unaccounted: plan.unaccounted };
 }
 

@@ -210,24 +210,24 @@ test("reconciliation compares per line and in aggregate, and a replay of the sam
     lines: p.transfers.flatMap((t) => t.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }))),
   };
   const ok = reconcilePayHistory(p, stored);
-  assert.equal(ok.clean, true);
+  assert.deepEqual([ok.storeMatchesPlan, ok.sourceComplete], [true, true]);
   assert.deepEqual(ok.totals.planned, { candidate: "43.000", company: "60.000", settledCandidate: "43.000" });
   const drift = reconcilePayHistory(p, {
     transfers: stored.transfers,
     lines: [{ ...stored.lines[0]!, digest: "x" }, { legacyRef: "lhl:9", digest: "y", candidateTotal: "1.000", companyTotal: "1.000", settled: false }],
   });
-  assert.equal(drift.clean, false);
-  assert.deepEqual(drift.lines, { missing: ["lhl:1001"], extra: ["lhl:9"], changed: ["lhl:1000"] });
+  assert.equal(drift.storeMatchesPlan, false);
+  assert.deepEqual(drift.lines, { missing: ["lhl:1001"], extra: ["lhl:9"], changed: ["lhl:1000"], duplicated: [], badAmount: [] });
   assert.deepEqual(drift.totals.stored, { candidate: "22.500", company: "31.000", settledCandidate: "21.500" });
   // An empty read model against an empty plan is clean; against a plan it lists everything missing.
-  assert.equal(reconcilePayHistory(plan(sources({ transfer: [], transfer_candidate: [] })), { transfers: [], lines: [] }).clean, true);
+  assert.equal(reconcilePayHistory(plan(sources({ transfer: [], transfer_candidate: [] })), { transfers: [], lines: [] }).storeMatchesPlan, true);
   assert.deepEqual(reconcilePayHistory(p, { transfers: [], lines: [] }).transfers.missing, ["lht:100"]);
 });
 
 test("receipt counts carry codes and numbers only; issues carry refs and codes only", () => {
   const p = plan(sources({ transfer: [transfer(100), transfer(200, { transfer_status: 0 })], transfer_candidate: [line(1000, 100), line(2000, 200)] }));
   assert.deepEqual(payHistoryCounts(p), {
-    transfers: 1, lines: 1, settledLines: 1, held: { transfers: { cancelled: 1 }, lines: { transfer_not_planned: 1 } }, tracked: {}, excluded: 0,
+    transfers: 1, lines: 1, settledLines: 1, held: { transfers: { cancelled: 1 }, lines: { transfer_not_planned: 1 } }, tracked: {}, excluded: 0, excludedUnaccounted: 0,
     unaccounted: { transfers: 0, lines: 0 },
   });
   for (const issue of [...p.held.transfers, ...p.held.lines, ...p.tracked]) assert.deepEqual(Object.keys(issue).sort(), ["code", "legacyRef"]);
@@ -275,4 +275,55 @@ test("the statistics reader, given legacy lines, derives no worked time or bonus
     money: [{ currency: "KWD", paid: "21.500", bonus: "0.000", earnings: "21.500" }],
     upcomingInterviews: 0,
   });
+});
+
+test("a child whose own id is unusable or shared, or whose deleted flag is unknown, still holds its known parent", () => {
+  const base = withChild();
+  const child = base.transfer[1]!;
+  const variant = (c: Record<string, unknown>, extra: Record<string, unknown>[] = []) => plan({ ...base, transfer: [base.transfer[0]!, { ...child, ...c }, ...extra] });
+  // Unusable child id: counted, and the parent is held, not planned whole from its own lines.
+  const unusable = variant({ transfer_id: "x" });
+  assert.deepEqual([unusable.transfers, unusable.unaccounted.transfers], [[], 1]);
+  assert.ok(held(unusable).includes("lht:100:child_held"));
+  // Shared child id.
+  const shared = variant({}, [{ ...child }]);
+  assert.deepEqual(shared.transfers, []);
+  assert.deepEqual(held(shared).filter((x) => x.startsWith("lht")), ["lht:100:child_held", "lht:101:duplicate_ref", "lht:101:duplicate_ref"]);
+  // Unknown deleted flag on the child.
+  assert.deepEqual(held(variant({ deleted: null })).filter((x) => x.startsWith("lht")), ["lht:100:child_held", "lht:101:bad_deleted"]);
+  // The parent's own unknown deleted flag holds it too.
+  assert.deepEqual(held(plan(sources({ transfer: [transfer(100, { deleted: "x" })] })))[0], "lht:100:bad_deleted");
+});
+
+test("a line under a child id holds the child's parent on every refusal, and confirmed deletions stay apart", () => {
+  const base = withChild();
+  // Parent lines still sum (the child line is extra): without binding, the parent would be planned whole.
+  const onChild = (extra: Record<string, unknown>) => plan({ ...base, transfer_candidate: [...base.transfer_candidate, line(1002, 101, extra)] });
+  const unknown = onChild({ deleted: null });
+  assert.deepEqual(unknown.transfers, []);
+  assert.deepEqual(held(unknown), ["lht:100:lines_held", "lht:101:parent_held", "lhl:1002:bad_deleted"]);
+  const noId = plan({ ...base, transfer_candidate: [...base.transfer_candidate, { ...line(0, 101), tc_id: null }] });
+  assert.deepEqual([noId.transfers, noId.unaccounted.lines, held(noId)], [[], 1, ["lht:100:lines_held", "lht:101:parent_held"]]);
+  // A confirmed deleted line on the child, with or without a usable id, holds nothing and is counted apart.
+  const gone = onChild({ deleted: 1 });
+  assert.deepEqual([gone.transfers.length, gone.excluded, held(gone)], [1, [{ legacyRef: "lhl:1002", code: "deleted" }], []]);
+  const goneNoId = plan({ ...base, transfer_candidate: [...base.transfer_candidate, { ...line(0, 101, { deleted: 1 }), tc_id: null }] });
+  assert.deepEqual([goneNoId.transfers.length, goneNoId.excludedUnaccounted, goneNoId.unaccounted.lines], [1, 1, 0]);
+  assert.equal(payHistoryCounts(goneNoId).excludedUnaccounted, 1);
+});
+
+test("reconciliation never certifies duplicated stored refs or unreadable stored money, and reports source coverage apart", () => {
+  const p = plan(withChild());
+  const lines = p.transfers[0]!.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }));
+  const transfers = p.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest }));
+  const dup = reconcilePayHistory(p, { transfers: [...transfers, ...transfers], lines: [...lines, lines[1]!] });
+  assert.equal(dup.storeMatchesPlan, false);
+  assert.deepEqual([dup.transfers.duplicated, dup.lines.duplicated], [["lht:100"], ["lhl:1001"]]);
+  const bad = reconcilePayHistory(p, { transfers, lines: [lines[0]!, { ...lines[1]!, candidateTotal: "abc" }] });
+  assert.deepEqual([bad.storeMatchesPlan, bad.lines.badAmount, bad.totals.stored.candidate], [false, ["lhl:1001"], "21.500"]);
+  // A store that matches a plan with held rows matches the plan, but the source is not complete.
+  const partial = plan(sources({ transfer: [transfer(100), transfer(200, { transfer_status: 10 })], transfer_candidate: [line(1000, 100), line(2000, 200)] }));
+  const r = reconcilePayHistory(partial, { transfers: partial.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest })),
+    lines: partial.transfers[0]!.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled })) });
+  assert.deepEqual([r.storeMatchesPlan, r.sourceComplete], [true, false]);
 });
