@@ -472,9 +472,19 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
 // --- Reconciliation ----------------------------------------------------------------------------
 
 /** What the read model holds, as its store reads it back: refs, digests and amounts only. */
+/**
+ * The stored read model as persisted: refs and digests, each transfer's persisted children, and each line's persisted
+ * parent, amounts and settlement. Grouping is checked from these persisted values, never from a copied digest.
+ */
 export interface StoredHistory {
-  readonly transfers: readonly { readonly legacyRef: string; readonly digest: string }[];
-  readonly lines: readonly { readonly legacyRef: string; readonly digest: string; readonly candidateTotal: string; readonly companyTotal: string; readonly settled: boolean }[];
+  readonly transfers: readonly {
+    readonly legacyRef: string; readonly digest: string;
+    readonly children: readonly { readonly legacyTransferId: string; readonly orgId: string; readonly legacyStatus: string }[];
+  }[];
+  readonly lines: readonly {
+    readonly legacyRef: string; readonly digest: string; readonly transferRef: string;
+    readonly candidateTotal: string; readonly companyTotal: string; readonly settled: boolean;
+  }[];
 }
 interface TableDiff {
   /** Planned and absent; present and not planned; present with another digest. */
@@ -483,7 +493,10 @@ interface TableDiff {
   readonly duplicated: readonly string[];
 }
 export interface HistoryReconciliation {
-  readonly transfers: TableDiff;
+  readonly transfers: TableDiff & {
+    /** Planned transfers stored once whose persisted children (id, organization, status) are not exactly the planned set. */
+    readonly childrenDiffer: readonly string[];
+  };
   readonly lines: TableDiff & {
     /** Stored lines whose amount is not an exact decimal: never read as zero, never clean. */
     readonly badAmount: readonly string[];
@@ -494,6 +507,8 @@ export interface HistoryReconciliation {
     readonly amountDiffers: readonly string[];
     /** Planned lines stored once whose persisted settlement is not strictly the planned boolean. */
     readonly settlementDiffers: readonly string[];
+    /** Planned lines stored once under another transfer than the planned one (persisted parent ref). */
+    readonly groupingDiffers: readonly string[];
   };
   /** Planned against stored sums over lines with exact amounts, in KWD thousandths written as decimals. */
   readonly totals: {
@@ -543,19 +558,37 @@ export function reconcilePayHistory(plan: PayHistoryPlan, stored: StoredHistory)
   for (const x of stored.lines) count.set(x.legacyRef, (count.get(x.legacyRef) ?? 0) + 1);
   for (const x of stored.lines) if (count.get(x.legacyRef) === 1) once.set(x.legacyRef, x);
   const exact = (v: unknown, want: string) => { const c = typeof v === "string" ? canonicalDecimal(v) : undefined; return c !== undefined && thousandthsOf(c) === thousandthsOf(canonicalDecimal(want)!); };
-  const amountDiffers: string[] = [], settlementDiffers: string[] = [];
+  const amountDiffers: string[] = [], settlementDiffers: string[] = [], groupingDiffers: string[] = [];
+  const parentOf = new Map(plan.transfers.flatMap((t) => t.lines.map((l) => [l.legacyRef, t.legacyRef] as const)));
   for (const want of lines) {
     const have = once.get(want.legacyRef);
     if (!have) continue;
+    if (have.transferRef !== parentOf.get(want.legacyRef)) groupingDiffers.push(want.legacyRef);
     if (!exact(have.candidateTotal, want.candidateTotal) || !exact(have.companyTotal, want.companyTotal)) amountDiffers.push(want.legacyRef);
     if (typeof have.settled !== "boolean" || have.settled !== want.settled) settlementDiffers.push(want.legacyRef);
+  }
+  // Children per transfer, from the persisted rows: the exact set of (id, organization, status), nothing missing or added.
+  const tCount = new Map<string, number>();
+  for (const x of stored.transfers) tCount.set(x.legacyRef, (tCount.get(x.legacyRef) ?? 0) + 1);
+  const tOnce = new Map(stored.transfers.filter((x) => tCount.get(x.legacyRef) === 1).map((x) => [x.legacyRef, x]));
+  const childKeys = (cs: unknown): string | undefined => Array.isArray(cs)
+    ? JSON.stringify(cs.map((c: { legacyTransferId?: unknown; orgId?: unknown; legacyStatus?: unknown }) => [c?.legacyTransferId, c?.orgId, c?.legacyStatus]).map((k) => JSON.stringify(k)).sort())
+    : undefined;
+  const childrenDiffer: string[] = [];
+  for (const want of plan.transfers) {
+    const have = tOnce.get(want.legacyRef);
+    if (!have) continue;
+    const h = childKeys(have.children);
+    if (h === undefined || h !== childKeys(want.children)) childrenDiffer.push(want.legacyRef);
   }
   const planned = sums(lines, false), have = sums(stored.lines, true);
   const empty = (d: TableDiff) => !d.missing.length && !d.extra.length && !d.changed.length && !d.duplicated.length;
   const storeMatchesPlan = empty(t) && empty(l) && !badAmount.length && !amountDiffers.length && !settlementDiffers.length
+    && !groupingDiffers.length && !childrenDiffer.length
     && planned.candidate === have.candidate && planned.company === have.company && planned.settledCandidate === have.settledCandidate;
   const sourceComplete = !plan.held.transfers.length && !plan.held.lines.length && !plan.unaccounted.transfers && !plan.unaccounted.lines;
-  return { transfers: t, lines: { ...l, badAmount: badAmount.sort(), amountDiffers: amountDiffers.sort(), settlementDiffers: settlementDiffers.sort() }, totals: { planned, stored: have }, storeMatchesPlan, sourceComplete };
+  return { transfers: { ...t, childrenDiffer: childrenDiffer.sort() },
+    lines: { ...l, badAmount: badAmount.sort(), amountDiffers: amountDiffers.sort(), settlementDiffers: settlementDiffers.sort(), groupingDiffers: groupingDiffers.sort() }, totals: { planned, stored: have }, storeMatchesPlan, sourceComplete };
 }
 
 /** Counts per code for the receipt: no refs, no amounts. */
