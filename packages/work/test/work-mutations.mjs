@@ -19,7 +19,27 @@ const standup = "packages/work/src/standup.js", standupSuite = "packages/work/te
 const standupPages = "apps/gateway/src/work/standup-pages.js", standupPagesSuite = "apps/gateway/test/work-standup-pages.test.js";
 const copyFile = "apps/gateway/src/work/copy.js", teamCopyFile = "apps/gateway/src/work/team-copy.js";
 const exportsFile = "apps/gateway/src/work/exports.js", exportsSuite = "apps/gateway/test/work-exports.test.js";
+const requests = "packages/work/src/staff-requests.js", requestsSuite = "packages/work/test/staff-requests.test.js";
 const mutations = [
+  ["leave and expenses are filed by operator staff", 'return who.staff ? actorId : refused("forbidden");', "return actorId;", "STAFF_LEAVE", requests, requestsSuite],
+  ["only an admin files for someone else", 'if (!who.admin)\n            return refused("forbidden");\n        return isOperatorStaff', "return isOperatorStaff", "STAFF_LEAVE", requests, requestsSuite],
+  ["an admin files only for operator staff", "isOperatorStaff(await this.#grants.listGrantsForPrincipal(staffId)) ? staffId", "true ? staffId", "STAFF_LEAVE", requests, requestsSuite],
+  ["someone else's leave reads as not found", "leave.staffId !== actorId && !who.admin", "false", "STAFF_LEAVE", requests, requestsSuite],
+  ["a staff member withdraws only their own leave", "if (!leave || leave.staffId !== actorId)", "if (!leave)", "STAFF_LEAVE", requests, requestsSuite],
+  ["leave is decided by an operator admin", 'if (!(await this.#who(actorId)).admin)\n            return refused("forbidden");\n        const leave', "const leave", "STAFF_LEAVE", requests, requestsSuite],
+  ["a staff member lists only their own leave", "const staffId = options.mine || !who.admin ? actorId : options.staffId;", "const staffId = options.staffId;", "STAFF_LEAVE", requests, requestsSuite],
+  ["an admin's own page holds only their own leave", "options.mine || !who.admin ? actorId", "!who.admin ? actorId", "STAFF_LEAVE_LIST", requests, requestsSuite],
+  ["operator finance reads every expense", "const all = who.admin || who.finance;", "const all = who.admin;", "STAFF_EXPENSE_LIST", requests, requestsSuite],
+  ["someone else's expense reads as not found", "expense.staffId !== actorId && !who.admin && !who.finance", "false", "STAFF_EXPENSE", requests, requestsSuite],
+  ["someone else's expense can't be edited", "(expense.staffId !== actorId && !who.admin))", "(false))", "STAFF_EXPENSE", requests, requestsSuite],
+  ["a staff member cancels only their own expense", "if (!expense || expense.staffId !== actorId)", "if (!expense)", "STAFF_EXPENSE", requests, requestsSuite],
+  ["expenses are decided by an operator admin", 'if (!(await this.#who(actorId)).admin)\n            return refused("forbidden");\n        const expense', "const expense", "STAFF_EXPENSE", requests, requestsSuite],
+  ["an approved expense can still be cancelled", 'if (expense.status === "approved" && decision === "cancelled")', "if (false)", "STAFF_EXPENSE", requests, requestsSuite],
+  ["reimbursing is for admins and operator finance", 'if (!who.admin && !who.finance)\n            return refused("forbidden");', "", "STAFF_EXPENSE_REIMBURSE", requests, requestsSuite],
+  ["only a reimbursable expense is reimbursed", 'if (!expense.reimbursable)\n            return refused("not_reimbursable");', "", "STAFF_EXPENSE_REIMBURSE", requests, requestsSuite],
+  ["finance counts only on the operator organization", 'g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId)', 'g.role === "finance"', "STAFF_EXPENSE", requests, requestsSuite],
+  ["VAT is at most the amount", "amountMillis(vat) > amountMillis(amount)", "false", "STAFF_EXPENSE", requests, requestsSuite],
+  ["an amount is above zero", "if (!options.zero && /^0$/.test(whole) && /^0*$/.test(fraction))", "if (false)", "STAFF_EXPENSE", requests, requestsSuite],
   ["the person's screens follow their saved language", "c = await workCopyFor(services.language, person, req);", "c = await workCopyFor(undefined, person, req);", "WORK_PAGES in Arabic", pages, pagesSuite],
   ["company and store screens follow the actor's saved language", "c = await workCopyFor(services.language, actor, req);", "c = await workCopyFor(undefined, actor, req);", "WORK_REVIEW in Arabic", review, reviewSuite],
   ["staff screens follow the staff member's saved language", "c = await workCopyFor(services.language, actor, req);", "c = await workCopyFor(undefined, actor, req);", "WORK_STAFF in Arabic", staffPages, staffSuite],
