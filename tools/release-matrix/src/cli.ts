@@ -14,8 +14,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { checkContract, type ContractIssue, type ParsedContract } from "./contract.js";
-import { MATRIX_PATH, gatewaySource, jsonIssues, loadContract, loadInventory, loadMatrix, readRepoFile, repoRoot } from "./files.js";
-import { blockers, burndown, checkInventory, checkMatrix, checkServed, PHASES, type Blocker, type Burndown, type Matrix, type MobileInventory, type Phase } from "./matrix.js";
+import { MATRIX_PATH, gatewaySource, jsonIssues, loadContract, loadMatrix, readRepoFile, repoRoot } from "./files.js";
+import { blockers, burndown, checkMatrix, checkServed, PHASES, type Blocker, type Burndown, type Matrix, type Phase } from "./matrix.js";
 import { seedMatrix } from "./seed.js";
 
 /**
@@ -23,9 +23,9 @@ import { seedMatrix } from "./seed.js";
  * evidence recorded on it. The previous matrix is not checked, so stale rows still
  * regenerate from valid sources.
  */
-export function seedIfValid(contract: ParsedContract, inventory: MobileInventory, previous?: Matrix): { readonly issues: ContractIssue[]; readonly matrix?: Matrix } {
-  const issues = [...checkContract(contract), ...checkInventory(inventory, contract)];
-  return issues.length > 0 ? { issues } : { issues, matrix: seedMatrix(contract, inventory, previous) };
+export function seedIfValid(contract: ParsedContract, previous?: Matrix): { readonly issues: ContractIssue[]; readonly matrix?: Matrix } {
+  const issues = [...checkContract(contract)];
+  return issues.length > 0 ? { issues } : { issues, matrix: seedMatrix(contract, previous) };
 }
 
 export function renderReport(open: readonly Blocker[], totalRows: number): string {
@@ -59,14 +59,13 @@ export function renderBurndown(result: Burndown, today: string): string {
 function main(command: string | undefined, phaseArg?: string): number {
   const root = repoRoot();
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   // JSON.parse keeps only the last of two equal keys, so a duplicate is refused before
   // anything reads either file: seed would otherwise drop the other row's evidence.
   const duplicates = jsonIssues(root);
 
   if (command === "seed") {
     const previous = existsSync(path.join(root, MATRIX_PATH)) ? loadMatrix(root) : undefined;
-    const seeded = seedIfValid(contract, inventory, previous);
+    const seeded = seedIfValid(contract, previous);
     for (const issue of [...duplicates, ...seeded.issues]) console.error(`${issue.rule}: ${issue.detail}`);
     if (!seeded.matrix || duplicates.length > 0) return 1;
     writeFileSync(path.join(root, MATRIX_PATH), `${JSON.stringify(seeded.matrix, null, 2)}\n`);
@@ -77,8 +76,7 @@ function main(command: string | undefined, phaseArg?: string): number {
   const issues = [
     ...duplicates,
     ...checkContract(contract),
-    ...checkInventory(inventory, contract),
-    ...checkMatrix(matrix, contract, inventory),
+    ...checkMatrix(matrix, contract),
     ...checkServed(matrix, (file) => readRepoFile(root, file), gatewaySource(root)),
   ];
   for (const issue of issues) console.error(`${issue.rule}: ${issue.detail}`);
@@ -99,8 +97,8 @@ function main(command: string | undefined, phaseArg?: string): number {
     console.error(`usage: cli.js release [${PHASES.join("|")}]`);
     return 2;
   }
-  const open = blockers(matrix, inventory, command === "release" ? phase : "retired");
-  const rows = [matrix.screens, matrix.exclusions, matrix.mobile, matrix.imports, matrix.release]
+  const open = blockers(matrix, command === "release" ? phase : "retired");
+  const rows = [matrix.screens, matrix.exclusions, matrix.imports, matrix.release]
     .reduce((sum, section) => sum + Object.keys(section).length, 0);
   if (command === "report" || command === "release") process.stdout.write(renderReport(open, rows));
   if (command === "release") {
@@ -108,7 +106,7 @@ function main(command: string | undefined, phaseArg?: string): number {
     return open.length === 0 ? 0 : 1;
   }
   if (command === "check") {
-    console.log(`release-matrix: ${rows} rows consistent with the contract and the mobile inventory; ${open.length} gates open`);
+    console.log(`release-matrix: ${rows} rows consistent with the contract; ${open.length} gates open`);
     return 0;
   }
   if (command !== "report") {
