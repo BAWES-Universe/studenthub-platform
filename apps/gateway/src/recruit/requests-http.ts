@@ -56,7 +56,7 @@ export interface RecruitRequests {
   listAssigned(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<AssignedPage>>;
 }
 
-const ORG = /^[A-Za-z0-9._:-]{1,256}$/, PRINCIPAL = /^[A-Za-z0-9._:@-]{1,256}$/;
+const ORG = /^[A-Za-z0-9._:-]{1,256}$/, PRINCIPAL = /^[A-Za-z0-9@._:+-]{1,256}$/;
 const object = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const BAD = { status: 400 as const, body: { error: "invalid_request" } };
 const UNAUTHORIZED = { status: 401 as const, body: { error: "unauthorized" } };
@@ -160,7 +160,7 @@ export function createRecruitRequests(p: { sessions: Pick<SessionStore, "get">; 
       for (const key of new Set(params.keys())) if (!["state", "recruiter", "cursor"].includes(key) || params.getAll(key).length !== 1) return BAD;
       const state = params.get("state") ?? "active", recruiterId = params.get("recruiter") ?? id, rawCursor = params.get("cursor");
       const cursor = rawCursor ? decodeRequestCursor(rawCursor) : undefined;
-      if ((state !== "active" && state !== "past") || !PRINCIPAL.test(recruiterId) || (rawCursor && !cursor)) return BAD;
+      if ((state !== "active" && state !== "past") || (params.has("recruiter") && !PRINCIPAL.test(recruiterId)) || (rawCursor && !cursor)) return BAD;
       const assigned = await p.store.listAssigned(id, { recruiterId, state, ...(cursor ? { cursor } : {}), limit: REQUEST_PAGE_SIZE + 1 });
       if (!assigned) return NOT_FOUND;
       const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];
