@@ -6,17 +6,26 @@ import {
   mediaType,
   REASON_MAX,
   grantCatalogue,
+  grantCatalogueView,
+  effectiveAccess,
+  mayManageStoreAccess,
   mayOpenAccessAdmin,
   mayPauseAccount,
+  parseStoreGrant,
   parseGrantChange,
   parseGrantToken,
   parsePeopleQuery,
   parsePauseRequest,
   type AccountPause,
+  type AccountSessionList,
+  type AccountSessionsStore,
   type AccountPauseService,
   type AccountPauseStore,
   type PauseRefusal,
   type AccessGrantRow,
+  type GrantChangeEffect,
+  type EffectiveAbility,
+  type EffectiveAccess,
   type AccessGrantService,
   type AccessEventRow,
   type AccessOrganization,
@@ -26,17 +35,30 @@ import {
   type GrantOption,
   type GrantRefusal,
   type GrantToken,
+  type GrantCatalogueView,
+  type CatalogueCapability,
+  type CatalogueGiver,
   type OwnAccessRow,
+  type AccessStore,
+  type AccessStoreReads,
+  type StoreGrantRefusal,
+  type StoreGrantRequest,
+  type StoreGrantService,
 } from "../../../../packages/access/src/index.js";
 
 /**
  * Access lane A1: the admin Access pages and the person's own read-only list.
  *
  * GET  /admin/access                      find a person (exact email or name prefix)
+ * GET  /admin/access/catalogue           G-01: every role at every scope, who gives it, what it opens
  * GET  /admin/access/people/{principalId} their grants, history, and the grant forms
  * POST /admin/access/preview              review one change, with a single-use token
  * POST /admin/access/confirm              apply it
+ * POST /admin/access/store-preview        G-02: review giving or taking away store manager access
+ * POST /admin/access/store-confirm        apply it
  * GET  /profile/access                    "Your access", read-only, for everyone signed in
+ * GET  /account                           U-03: where the person is signed in, for everyone signed in
+ * POST /account/sign-out-everywhere       U-03: end every StudentHub session of the person
  *
  * A caller without an operator admin or staff grant is not answered here at
  * all: the handler returns false and the gateway sends the same 404 it sends
@@ -53,6 +75,10 @@ export interface AccessPorts {
   readonly pauses?: { readonly reads: Pick<AccountPauseStore, "pause">; readonly writes?: AccountPauseService };
   /** A9: when StudentHub staff viewed the signed-in person's account, for their own Access page. */
   readonly views?: { viewedOn(principalId: string): Promise<readonly string[]> };
+  /** G-02: store manager access on the person page. Writes absent without the signing key. */
+  readonly stores?: { readonly reads: AccessStoreReads; readonly writes?: StoreGrantService };
+  /** U-03: the person's own sessions. Absent: /account is not answered. */
+  readonly account?: AccountSessionsStore;
 }
 
 export type AccessPageWriter = (status: number, title: string, body: string) => void;
@@ -61,6 +87,7 @@ const SESSION = "__Host-studenthub_session";
 const BODY_LIMIT = 8192;
 const PERSON = /^\/admin\/access\/people\/([^/]+)$/;
 const PAUSE = /^\/admin\/access\/people\/([^/]+)\/(pause|resume)$/;
+const AUDIT = /^\/admin\/access\/people\/([^/]+)\/audit$/;
 
 export const ROLE_NAMES: Readonly<Record<string, string>> = Object.freeze({
   candidate: "Candidate", staff: "Staff", admin: "Administrator",
@@ -84,6 +111,24 @@ const REFUSAL_TEXT: Readonly<Record<GrantRefusal, string>> = Object.freeze({
   token_already_used: "This change was already confirmed.",
   state_changed: "This person’s access changed while you were reviewing. Review it again.",
 });
+
+const STORE_REFUSAL_TEXT: Readonly<Record<StoreGrantRefusal, string>> = Object.freeze({
+  self_change: "You can’t change your own access. Ask another administrator.",
+  unknown_person: "This person no longer exists.",
+  unknown_store: "This store was removed, or its company was deleted.",
+  not_allowed: "You don’t have the right to give or take away manager access to this store.",
+  not_held: "This person doesn’t manage this store any more.",
+  paused: "This person’s access is paused. Resume it before giving store manager access.",
+  token_invalid: "This review doesn’t match the change. Start again from the person’s page.",
+  token_expired: "This review expired after 15 minutes. Start again from the person’s page.",
+  token_already_used: "This change was already confirmed.",
+  state_changed: "This person’s store access changed while you were reviewing. Review it again.",
+});
+const STORE_REFUSAL_STATUS: Readonly<Record<StoreGrantRefusal, number>> = Object.freeze({
+  self_change: 403, unknown_person: 404, unknown_store: 404, not_allowed: 403, not_held: 409, paused: 409,
+  token_invalid: 409, token_expired: 409, token_already_used: 409, state_changed: 409,
+});
+const STORE_FIELDS = ["targetPrincipalId", "storeId", "action", "reason"] as const;
 
 const REFUSAL_STATUS: Readonly<Record<GrantRefusal, number>> = Object.freeze({
   self_change: 403, unknown_person: 404, unknown_organization: 404, not_allowed: 403, not_held: 409,
@@ -120,7 +165,8 @@ export async function readForm(req: IncomingMessage): Promise<Record<string, str
     }
     chunks.push(bytes);
   }
-  const out: Record<string, string> = {};
+  // A null-prototype record, so a field named __proto__ is kept as a field (and so counted and refused) rather than dropped.
+  const out = Object.create(null) as Record<string, string>;
   for (const [key, value] of new URLSearchParams(Buffer.concat(chunks).toString("utf8"))) {
     if (Object.hasOwn(out, key)) return undefined;
     out[key] = value;
@@ -141,14 +187,45 @@ const personHref = (principalId: string, extra: Record<string, string> = {}): st
 
 const brand = `<a class="brand" href="/" aria-label="StudentHub home"><span class="brand-mark" aria-hidden="true">s</span>studenthub<span class="brand-dot" aria-hidden="true">.</span></a>`;
 
-function layout(main: string, current: "access" | "own"): string {
+function layout(main: string, current: "access" | "own" | "account"): string {
   const nav = current === "own"
-    ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/access" aria-current="page">Your access</a><a class="nav-item" href="/workspace">Workspaces</a>`
+    ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/access" aria-current="page">Your access</a><a class="nav-item" href="/account">Account</a><a class="nav-item" href="/workspace">Workspaces</a>`
+    : current === "account"
+    ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/profile/access">Your access</a><a class="nav-item active" href="/account" aria-current="page">Account</a><a class="nav-item" href="/workspace">Workspaces</a>`
     : `<a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/workspace">Workspaces</a><a class="nav-item" href="/workspace/people">People</a><a class="nav-item active" href="/admin/access" aria-current="page">Access</a>`;
   return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace">${nav}</nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
 }
 
 // --- Rendering -----------------------------------------------------------------
+
+const CAPABILITY_TEXT: Readonly<Record<CatalogueCapability, string>> = Object.freeze({
+  access_pages: "Open the Access pages",
+  review_registrations: "Review company sign-ups",
+  pause_and_view_as: "Pause a person and view as them",
+  pause_operator_roles: "Pause StudentHub staff and administrators",
+  manage_ip_blocks: "Manage blocked addresses",
+  operations_reports: "Operations reports",
+  finance_reports: "Finance reports",
+  give_operator_roles: "Give StudentHub roles",
+  give_company_roles: "Give company roles",
+  give_company_roles_below: "Give company roles in sub-companies",
+  read_company_contacts: "See company contacts",
+  change_company_contacts: "Change company contacts",
+  manage_store_managers: "Manage store managers",
+});
+const GIVER_TEXT: Readonly<Record<CatalogueGiver, string>> = Object.freeze({
+  operator_admins: "StudentHub administrators",
+  operator_staff_and_admins: "StudentHub staff and administrators",
+  not_on_access_pages: "Not given on the Access pages",
+});
+
+export function renderGrantCatalogue(view: GrantCatalogueView): string {
+  const e = escapeHtml;
+  const table = (place: "operator" | "company", caption: string) =>
+    `<div class="directory-table"><table><caption>${caption}</caption><thead><tr><th>Role</th><th>Scope</th><th>Given by</th><th>Opens</th></tr></thead><tbody>${view.rows.filter((row) => row.place === place).map((row) =>
+      `<tr><th scope="row">${e(ROLE_NAMES[row.role] ?? row.role)}</th><td>${e(SCOPE_NAMES[row.scope] ?? row.scope)}</td><td>${e(GIVER_TEXT[row.givenBy])}</td><td>${row.opens.length ? `<ul>${row.opens.map((capability) => `<li>${e(CAPABILITY_TEXT[capability])}</li>`).join("")}</ul>` : "Nothing on these pages"}</td></tr>`).join("")}</tbody></table></div>`;
+  return layout(`<p><a class="text-link" href="/admin/access">← Access</a></p><div class="profile-heading"><div><div class="eyebrow">CATALOGUE VERSION ${view.version}</div><h1>Grant catalogue<span class="accent">.</span></h1><p>Every role at every scope: who can give it here, and what it opens. Each cell is worked out from the same rules the platform enforces.</p></div><span class="badge">Read-only</span></div><section><h2>Roles and scopes</h2><p>Roles: ${view.roles.map((role) => e(ROLE_NAMES[role] ?? role)).join(", ")}.</p><p>Scopes: ${view.scopes.map((scope) => e(SCOPE_NAMES[scope] ?? scope)).join("; ")}.</p></section><section><h2>On StudentHub</h2>${table("operator", "Roles on StudentHub itself")}</section><section><h2>On a company</h2>${table("company", "Roles on a company")}</section><section class="next-note"><p>Company owners can also invite their team from the company’s Team page. A role marked “Not given on the Access pages” is never offered here.</p></section>`, "access");
+}
 
 export function renderAccessSearch(query: string, people: readonly AccessPerson[] | undefined): string {
   const e = escapeHtml;
@@ -158,7 +235,7 @@ export function renderAccessSearch(query: string, people: readonly AccessPerson[
     : people.length === 0 ? `<p class="empty-contexts" role="status">No one matches “${e(query)}”.</p>`
       : `<div class="directory-table"><table><caption>People (${people.length}${people.length === 25 ? ", first 25" : ""})</caption><thead><tr><th>Name</th><th>Email address</th></tr></thead><tbody>${people.map((person) =>
         `<tr><th scope="row"><a class="text-link" href="${e(personHref(person.principalId))}">${e(personName(person))}</a></th><td>${e(person.email ?? "Not recorded")}</td></tr>`).join("")}</tbody></table></div>`;
-  return layout(`<div class="profile-heading"><h1>Access<span class="accent">.</span></h1></div><p>Find a person to see and change the roles they hold.</p>${form}${hint}${results}`, "access");
+  return layout(`<div class="profile-heading"><h1>Access<span class="accent">.</span></h1></div><p>Find a person to see and change the roles they hold.</p>${form}${hint}${results}<p><a class="text-link" href="/admin/access/catalogue">See what each role opens →</a></p>`, "access");
 }
 
 export interface PersonPageModel {
@@ -171,13 +248,49 @@ export interface PersonPageModel {
   readonly revocable: ReadonlySet<string>;
   readonly writable: boolean;
   readonly isSelf: boolean;
-  readonly done?: "granted" | "revoked" | "unchanged" | "paused" | "resumed";
+  readonly done?: "granted" | "revoked" | "unchanged" | "paused" | "resumed" | "store-granted" | "store-revoked";
   /** A6: the live pause, when the pause ports exist. */
   readonly pause?: AccountPause | null;
   /** A6: whether this caller may pause or resume this person. */
   readonly pausable?: boolean;
   /** A9: offer "View as this person". */
   readonly viewAs?: boolean;
+  /** G-02: store manager access, when the store ports exist. */
+  readonly stores?: PersonStoresModel;
+}
+
+export interface PersonStoresModel {
+  /** The stores they manage now; `manageable` when this caller may take it away. */
+  readonly held: readonly (AccessStore & { readonly manageable: boolean })[];
+  readonly query: string;
+  /** Search results, when a store name was searched; `manageable` when this caller may give it. */
+  readonly found: readonly (AccessStore & { readonly manageable: boolean })[] | undefined;
+  readonly writable: boolean;
+}
+
+function renderStoreSection(model: PersonPageModel): string {
+  const e = escapeHtml;
+  const stores = model.stores;
+  if (!stores) return "";
+  const { person } = model;
+  const changes = stores.writable && !model.isSelf;
+  const form = (store: AccessStore, action: "grant" | "revoke", id: string, label: string) =>
+    `<form method="post" action="/admin/access/store-preview"><input type="hidden" name="action" value="${action}"><input type="hidden" name="targetPrincipalId" value="${e(person.principalId)}"><input type="hidden" name="storeId" value="${e(store.storeId)}">${reasonField(id)}<button class="sign-out" type="submit">${e(label)}</button></form>`;
+  const held = stores.held.length === 0
+    ? `<p class="empty-contexts" role="status">${e(personName(person))} manages no store.</p>`
+    : `<div class="directory-table"><table><caption>Stores they manage</caption><thead><tr><th>Store</th><th>Company</th>${changes ? "<th>Change</th>" : ""}</tr></thead><tbody>${stores.held.map((store, index) =>
+      `<tr><th scope="row">${e(store.name)}</th><td>${e(store.orgName)}</td>${changes ? `<td>${store.manageable ? form(store, "revoke", `store-revoke-reason-${index}`, "Review taking it away") : "—"}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
+  const search = `<form class="directory-filters" method="get" action="${e(personHref(person.principalId))}" role="search"><label>Store name<input type="search" name="store" minlength="1" maxlength="200" value="${e(stores.query)}" required></label><button class="sign-out" type="submit">Find store</button></form>`;
+  const found = stores.found === undefined ? ""
+    : stores.found.length === 0 ? `<p class="empty-contexts" role="status">No store matches “${e(stores.query)}”.</p>`
+      : `<ul class="context-list">${stores.found.map((store, index) => `<li class="profile-card"><strong>${e(store.name)}</strong><p>${e(store.orgName)}</p>${
+        !store.manageable ? "<p>You can’t give manager access to this store.</p>"
+          : stores.held.some((item) => item.storeId === store.storeId) ? "<p>They already manage this store.</p>"
+            : model.pause ? "<p>Their access is paused, so nothing can be given now.</p>"
+              : form(store, "grant", `store-grant-reason-${index}`, "Review giving manager access")}</li>`).join("")}</ul>`;
+  const give = !stores.writable ? `<p class="sidebar-note">Changes are unavailable right now.</p>`
+    : model.isSelf ? "" : `${search}${found}`;
+  return `<section><h2>Store manager access</h2><p>A store manager sees one store, never a sibling store or the rest of the company. It adds no role.</p>${held}${give}</section>`;
 }
 
 const PAUSE_REFUSAL_TEXT: Readonly<Record<PauseRefusal, string>> = Object.freeze({
@@ -213,7 +326,8 @@ export function renderPersonAccess(model: PersonPageModel): string {
   const e = escapeHtml;
   const { person } = model;
   const notice = model.done === "granted" ? "The role was given." : model.done === "revoked" ? "The role was taken away." : model.done === "unchanged" ? "Nothing changed: the person already held this."
-    : model.done === "paused" ? "Access was paused." : model.done === "resumed" ? "Access was resumed." : "";
+    : model.done === "paused" ? "Access was paused." : model.done === "resumed" ? "Access was resumed."
+      : model.done === "store-granted" ? "Store manager access was given." : model.done === "store-revoked" ? "Store manager access was taken away." : "";
   const grantRows = model.grants.length === 0
     ? `<p class="empty-contexts" role="status">${e(personName(person))} holds no roles.</p>`
     : `<div class="directory-table"><table><caption>Roles held</caption><thead><tr><th>Organization</th><th>Role</th><th>Scope</th><th>Given by</th><th>When</th><th>Reason</th>${model.writable && !model.isSelf ? "<th>Change</th>" : ""}</tr></thead><tbody>${model.grants.map((grant, index) => {
@@ -234,8 +348,58 @@ export function renderPersonAccess(model: PersonPageModel): string {
       : `${orgSearch}${orgResults}`;
   const history = model.history.length === 0 ? `<p class="empty-contexts">No changes recorded on this page yet.</p>`
     : `<div class="directory-table"><table><caption>Changes (latest ${model.history.length})</caption><thead><tr><th>When</th><th>Change</th><th>Organization</th><th>Role</th><th>Scope</th><th>By</th><th>Reason</th></tr></thead><tbody>${model.history.map((event) =>
-      `<tr><td>${e(dateText(event.occurredAt))}</td><td>${event.action === "grant" ? "Given" : "Taken away"}</td><td>${e(event.orgName)}</td><td>${e(ROLE_NAMES[event.role] ?? event.role)}</td><td>${e(SCOPE_NAMES[event.scope] ?? event.scope)}</td><td>${e(personName(event.actor))}</td><td>${e(event.reason)}</td></tr>`).join("")}</tbody></table></div>`;
-  return layout(`<p><a class="text-link" href="/admin/access">← Find another person</a></p><div class="profile-heading"><h1>${e(personName(person))}<span class="accent">.</span></h1></div><p>${e(person.email ?? "No email address recorded")}</p>${notice ? `<section class="notice context-notice" role="status"><strong>${e(notice)}</strong></section>` : ""}${renderPauseSection(model)}<section><h2>Roles</h2>${grantRows}</section><section><h2>Give a role</h2>${give}</section><section><h2>History</h2>${history}</section>`, "access");
+      `<tr><td>${e(dateText(event.occurredAt))}</td><td>${event.action === "grant" ? "Given" : "Taken away"}</td><td>${e(event.orgName)}</td><td>${e(ROLE_NAMES[event.role] ?? event.role)}</td><td>${e(event.storeName === undefined ? SCOPE_NAMES[event.scope] ?? event.scope : `Store: ${event.storeName}`)}</td><td>${e(personName(event.actor))}</td><td>${e(event.reason)}</td></tr>`).join("")}</tbody></table></div>`;
+  return layout(`<p><a class="text-link" href="/admin/access">← Find another person</a></p><div class="profile-heading"><h1>${e(personName(person))}<span class="accent">.</span></h1></div><p>${e(person.email ?? "No email address recorded")}</p>${notice ? `<section class="notice context-notice" role="status"><strong>${e(notice)}</strong></section>` : ""}${renderPauseSection(model)}<section><h2>Roles</h2>${grantRows}<p><a class="text-link" href="${e(`/admin/access/people/${encodeURIComponent(person.principalId)}/audit`)}">What their access does now →</a></p></section><section><h2>Give a role</h2>${give}</section>${renderStoreSection(model)}<section><h2>History</h2>${history}</section>`, "access");
+}
+
+function renderGrantEffect(name: string, orgName: string, effect: GrantChangeEffect): string {
+  const e = escapeHtml;
+  const list = (items: readonly CatalogueCapability[]) => `<ul>${items.map((capability) => `<li>${e(CAPABILITY_TEXT[capability])}</li>`).join("")}</ul>`;
+  const gained = effect.gained.length ? `<p>${e(name)} will be able to:</p>${list(effect.gained)}` : "";
+  const lost = effect.lost.length ? `<p>${e(name)} will no longer be able to:</p>${list(effect.lost)}` : "";
+  const gainedBelow = effect.gainedBelow.length ? `<p>In the companies below ${e(orgName)}, ${e(name)} will be able to:</p>${list(effect.gainedBelow)}` : "";
+  const lostBelow = effect.lostBelow.length ? `<p>In the companies below ${e(orgName)}, ${e(name)} will no longer be able to:</p>${list(effect.lostBelow)}` : "";
+  // The companies below are asked as one company directly below with no roles of
+  // its own: this is the scope's reach, not a list of the real sub-companies.
+  const belowNote = gainedBelow || lostBelow
+    ? `<p class="sidebar-note">“Companies below” shows what this role’s scope reaches. In a particular sub-company, another role ${e(name)} holds there may still give the same.</p>`
+    : "";
+  const none = gained || lost || gainedBelow || lostBelow ? "" : `<p>Nothing in the <a class="text-link" href="/admin/access/catalogue">grant catalogue</a> changes for ${e(name)}: their other roles already decide it.</p>`;
+  return `<section class="grant-effect"><h2>What changes for them</h2>${gained}${lost}${gainedBelow}${lostBelow}${belowNote}${none}</section>`;
+}
+
+export function renderGrantAudit(input: {
+  readonly person: AccessPerson;
+  readonly access: EffectiveAccess;
+  readonly names: ReadonlyMap<string, string>;
+  readonly pause: AccountPause | null;
+  readonly grantCount: number;
+}): string {
+  const e = escapeHtml;
+  const name = personName(input.person);
+  const back = personHref(input.person.principalId);
+  const source = (grant: { readonly orgId: string; readonly role: string; readonly scope: string }) =>
+    `${ROLE_NAMES[grant.role] ?? grant.role} on ${input.names.get(grant.orgId) ?? grant.orgId}, ${(SCOPE_NAMES[grant.scope] ?? grant.scope).toLowerCase()}`;
+  const paused = input.pause
+    ? `<section class="notice context-notice" role="status"><strong>Access paused</strong> on ${e(dateText(input.pause.pausedAt))} by ${e(personName(input.pause.pausedBy))}. While access is paused, their requests are signed out and nothing below applies.</section>`
+    : "";
+  const nothing = `<p class="empty-contexts">Nothing in the <a class="text-link" href="/admin/access/catalogue">grant catalogue</a>.</p>`;
+  const table = (caption: string, abilities: readonly EffectiveAbility[]) => abilities.length === 0 ? nothing
+    : `<div class="directory-table"><table><caption>${e(caption)}</caption><thead><tr><th>Ability</th><th>Because of</th></tr></thead><tbody>${abilities.map((ability) =>
+      `<tr><th scope="row">${e(CAPABILITY_TEXT[ability.capability])}</th><td>${ability.from.length ? `<ul>${ability.from.map((grant) => `<li>${e(source(grant))}</li>`).join("")}</ul>` : "Their roles together"}</td></tr>`).join("")}</tbody></table></div>`;
+  const operators = input.access.places.filter((place) => place.operator).length;
+  const everywhere = `<section><h2>Everywhere on StudentHub</h2><p>These do not depend on an organization.</p>${table("Everywhere on StudentHub", input.access.global)}</section>`;
+  const sections = input.access.places.map((place) => {
+    const orgName = input.names.get(place.orgId) ?? (operators > 1 ? place.orgId : "StudentHub");
+    const title = place.operator ? `On ${orgName} itself` : `On ${orgName}`;
+    const below = place.below.length === 0 ? "" : `<h3>In the companies below ${e(orgName)}</h3>${table(`In the companies below ${orgName}`, place.below)}`;
+    return `<section><h2>${e(title)}</h2>${table(title, place.here)}${below}</section>`;
+  }).join("");
+  const belowNote = input.access.places.some((place) => place.below.length > 0)
+    ? `<p class="sidebar-note">“Companies below” is asked of a company directly below with no roles of its own: it shows what each role’s scope reaches. In a particular company, another role ${e(name)} holds there may give more.</p>`
+    : "";
+  const none = input.grantCount === 0 && !input.pause ? `<p class="empty-contexts" role="status">${e(name)} holds no roles, so nothing below is open to them.</p>` : "";
+  return layout(`<p><a class="text-link" href="${e(back)}">← ${e(name)}</a></p><div class="profile-heading"><div><div class="eyebrow">GRANT AUDIT</div><h1>What ${e(name)}’s access does now<span class="accent">.</span></h1><p>This is what their roles opened when this page was read. Roles are read again on every request, so a change made since then is not shown here. Each ability names the roles that give it.</p></div><span class="badge">Read-only</span></div>${paused}${none}${everywhere}${sections}${belowNote}<p><a class="text-link" href="${e(back)}">See their roles and the history of changes</a></p>`, "access");
 }
 
 export function renderGrantReview(input: {
@@ -243,6 +407,8 @@ export function renderGrantReview(input: {
   readonly orgName: string;
   readonly request: GrantChangeRequest;
   readonly result: { readonly kind: "unchanged" } | { readonly kind: "change"; readonly before: string | null; readonly after: string | null; readonly token: GrantToken };
+  /** G-02: what the change opens or closes for the person, their other roles counted. */
+  readonly effect?: GrantChangeEffect;
 }): string {
   const e = escapeHtml;
   const { request, person } = input;
@@ -259,7 +425,40 @@ export function renderGrantReview(input: {
   const verb = request.action === "grant"
     ? input.result.before === null ? "Give this role" : "Widen this role to the sub-companies"
     : "Take this role away";
-  return layout(`<div class="profile-heading"><h1>Review: ${e(verb.toLowerCase())}<span class="accent">.</span></h1></div><p>The change applies on ${e(personName(person))}’s next request. Confirm within 15 minutes.</p>${facts}<form method="post" action="/admin/access/confirm">${hidden}<button class="button primary" type="submit">${e(verb)}</button></form><a class="text-link" href="${e(back)}">Cancel</a>`, "access");
+  return layout(`<div class="profile-heading"><h1>Review: ${e(verb.toLowerCase())}<span class="accent">.</span></h1></div><p>The change applies on ${e(personName(person))}’s next request. Confirm within 15 minutes.</p>${facts}${input.effect ? renderGrantEffect(personName(person), input.orgName, input.effect) : ""}<form method="post" action="/admin/access/confirm">${hidden}<button class="button primary" type="submit">${e(verb)}</button></form><a class="text-link" href="${e(back)}">Cancel</a>`, "access");
+}
+
+export function renderStoreGrantReview(input: {
+  readonly person: AccessPerson;
+  readonly store: AccessStore;
+  readonly request: StoreGrantRequest;
+  readonly result: { readonly kind: "unchanged" } | { readonly kind: "change"; readonly token: GrantToken };
+}): string {
+  const e = escapeHtml;
+  const { request, person, store } = input;
+  const name = personName(person);
+  const back = personHref(person.principalId);
+  const facts = `<dl class="profile-fields"><div><dt>Person</dt><dd>${e(name)}</dd></div><div><dt>Store</dt><dd>${e(store.name)}</dd></div><div><dt>Company</dt><dd>${e(store.orgName)}</dd></div><div><dt>Access</dt><dd>Store manager, this store only</dd></div><div><dt>Reason</dt><dd>${e(request.reason)}</dd></div></dl>`;
+  if (input.result.kind === "unchanged") {
+    return layout(`<div class="profile-heading"><h1>Nothing to change<span class="accent">.</span></h1></div><p>${e(name)} already manages this store.</p>${facts}<a class="button primary" href="${e(back)}">Back to ${e(name)}</a>`, "access");
+  }
+  const { token } = input.result;
+  const hidden = [
+    ...STORE_FIELDS.map((key) => [key, request[key]] as const),
+    ...GRANT_TOKEN_KEYS.map((key) => [`token.${key}`, token[key]] as const),
+  ].map(([key, value]) => `<input type="hidden" name="${e(key)}" value="${e(value)}">`).join("");
+  const verb = request.action === "grant" ? "Give store manager access" : "Take store manager access away";
+  const effect = request.action === "grant"
+    ? `This gives ${e(name)} store manager access to ${e(store.name)}. It covers this store only. Their other access is not changed.`
+    : `This takes away ${e(name)}’s store manager access to ${e(store.name)}. Access they have through a role at ${e(store.orgName)} is not changed.`;
+  return layout(`<div class="profile-heading"><h1>Review: ${e(verb.toLowerCase())}<span class="accent">.</span></h1></div><p>Nothing changes until you confirm. Confirm within 15 minutes.</p>${facts}<section class="grant-effect"><h2>What changes for them</h2><p>${effect}</p></section><form method="post" action="/admin/access/store-confirm">${hidden}<button class="button primary" type="submit">${e(verb)}</button></form><a class="text-link" href="${e(back)}">Cancel</a>`, "access");
+}
+
+export function renderStoreGrantRefusal(reason: StoreGrantRefusal | "invalid_request" | "unavailable", back: string): string {
+  const text = reason === "invalid_request" ? "Some details were missing or not valid. The reason must be 3 to 500 characters."
+    : reason === "unavailable" ? "Access changes are unavailable right now. Please try again in a moment."
+      : STORE_REFUSAL_TEXT[reason];
+  return layout(`<div class="error-page"><h1>Nothing was changed.</h1><p>${escapeHtml(text)}</p><a class="button primary" href="${escapeHtml(back)}">Back</a></div>`, "access");
 }
 
 /** A confirm whose outcome is unknown: the change may or may not have been made. */
@@ -290,6 +489,34 @@ export function renderOwnAccess(rows: readonly OwnAccessRow[], extra = ""): stri
   return layout(`<div class="profile-heading"><h1>Your access<span class="accent">.</span></h1><span class="badge">Read-only</span></div><p>These are the roles you hold in StudentHub. An administrator or your company’s owner changes them.</p>${list}${extra}`, "own");
 }
 
+const timeText = (value: string): string =>
+  new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kuwait" }).format(new Date(value));
+
+/** U-03: where the person is signed in, and the sign-out-everywhere form. */
+export function renderAccount(list: AccountSessionList, notice = "", person: AccessPerson | null = null): string {
+  const e = escapeHtml;
+  // Name and email are what Universe last sent at sign-in; they are changed in Universe, not here.
+  const who = person
+    ? `<section><h2>Signed in as</h2><dl class="profile-fields"><div><dt>Name</dt><dd>${e(personName(person))}</dd></div><div><dt>Email</dt><dd>${e(person.email ?? "Not given")}</dd></div></dl>`
+      + `<p>Your name and email come from your Universe account, as it last sent them when you signed in. Change them in Universe.</p>`
+      + `<p><a class="text-link" href="/profile/access">Your roles in StudentHub →</a></p></section>`
+    : "";
+  const sessions = list.sessions;
+  const rows = sessions.map((item) =>
+    `<tr><th scope="row">${item.current ? "This browser" : "Another browser or device"}</th><td>${item.signedInAt ? e(timeText(item.signedInAt)) : "Not recorded"}</td><td>${e(timeText(item.expiresAt))}</td></tr>`).join("");
+  // The real number of live sessions, not the capped list: it is what signing out everywhere ends.
+  const others = Math.max(0, list.live - (sessions.some((item) => item.current) ? 1 : 0));
+  const capped = list.live > sessions.length
+    ? `<p>Showing the latest ${sessions.length} of your ${list.live} sign-ins. Signing out everywhere ends all ${list.live}.</p>` : "";
+  const summary = others === 0
+    ? `<p role="status">You are signed in to StudentHub only in this browser.</p>`
+    : `<p role="status">You are signed in to StudentHub in this browser and ${others} other${others === 1 ? "" : "s"}.</p>`;
+  return layout(`<div class="profile-heading"><h1>Account<span class="accent">.</span></h1></div>${notice}${who}`
+    + `<section><h2>Where you are signed in</h2>${summary}<div class="directory-table"><table><caption>Your StudentHub sign-ins (Kuwait time)</caption><thead><tr><th scope="col">Where</th><th scope="col">Signed in</th><th scope="col">Ends by itself</th></tr></thead><tbody>${rows}</tbody></table></div>${capped}</section>`
+    + `<section><h2>Sign out everywhere</h2><p>This signs you out of StudentHub in every browser and device, this one included. Your Universe sign-in is not changed; sign in again to come back.</p>`
+    + `<form action="/account/sign-out-everywhere" method="post"><button type="submit">Sign out everywhere</button></form></section>`, "account");
+}
+
 // --- Request handling ---------------------------------------------------------
 
 const refusalStatus = (reason: GrantRefusal | "invalid_request" | "unavailable"): number =>
@@ -310,9 +537,14 @@ export async function handleAccess(
   const url = new URL(req.url ?? "/", "http://gateway.invalid");
   const path = url.pathname;
   const isOwn = path === "/profile/access";
+  const isAccount = path === "/account" || path === "/account/sign-out-everywhere";
+  if (isAccount) return handleAccount(req, res, ports, origin, write, path);
   const personMatch = PERSON.exec(path);
   const pauseMatch = PAUSE.exec(path);
-  const isAdminPath = path === "/admin/access" || path === "/admin/access/preview" || path === "/admin/access/confirm" || personMatch !== null
+  const auditMatch = AUDIT.exec(path);
+  const isAdminPath = path === "/admin/access" || path === "/admin/access/catalogue" || path === "/admin/access/preview" || path === "/admin/access/confirm" || personMatch !== null
+    || auditMatch !== null
+    || ((path === "/admin/access/store-preview" || path === "/admin/access/store-confirm") && ports?.stores !== undefined)
     || (pauseMatch !== null && ports?.pauses !== undefined);
   if (!isOwn && !isAdminPath) return false;
   if (!ports) return false;
@@ -330,6 +562,12 @@ export async function handleAccess(
   const callerGrants = await ports.reads.callerGrants(caller);
   if (!mayOpenAccessAdmin(callerGrants, ports.operatorOrgIds)) return false;
 
+  if (path === "/admin/access/catalogue") {
+    if (req.method !== "GET") return false;
+    write(200, "Grant catalogue", renderGrantCatalogue(grantCatalogueView(ports.operatorOrgIds)));
+    return true;
+  }
+
   if (path === "/admin/access") {
     if (req.method !== "GET") return false;
     const raw = url.searchParams.get("q") ?? "";
@@ -346,14 +584,25 @@ export async function handleAccess(
     const person = await ports.reads.person(principalId);
     if (!person) return false;
     const orgQuery = (url.searchParams.get("org") ?? "").trim().slice(0, 200);
-    const [grants, history, found, pause] = await Promise.all([
+    const storeQuery = (url.searchParams.get("store") ?? "").trim().slice(0, 200);
+    const [grants, history, found, pause, storesHeld, storesFound] = await Promise.all([
       ports.reads.grants(principalId),
       ports.reads.history(principalId),
       orgQuery ? ports.reads.findOrganizations(orgQuery) : Promise.resolve(undefined),
       ports.pauses ? ports.pauses.reads.pause(principalId) : Promise.resolve(undefined),
+      ports.stores ? ports.stores.reads.storeGrants(principalId) : Promise.resolve([]),
+      ports.stores && storeQuery ? ports.stores.reads.findStores(storeQuery) : Promise.resolve(undefined),
     ]);
-    // Ancestors of the held grants' organizations, for the "take away" offer: one batched read.
-    const held = await ports.reads.organizations([...new Set(grants.map((grant) => grant.orgId))]);
+    // Ancestors of the held grants' and the stores' companies, for the
+    // "take away" and "give" offers: one batched read.
+    const held = await ports.reads.organizations([...new Set([
+      ...grants.map((grant) => grant.orgId), ...storesHeld.map((store) => store.orgId), ...(storesFound ?? []).map((store) => store.orgId),
+    ])]);
+    // The offer only: the confirm re-reads and re-decides under the locks.
+    const manageable = (store: AccessStore) => {
+      const org = held.find((item) => item.orgId === store.orgId);
+      return org !== undefined && mayManageStoreAccess(callerGrants, org.orgId, org.ancestors);
+    };
     const revocable = new Set<string>();
     for (const grant of grants) {
       const org = held.find((item) => item.orgId === grant.orgId);
@@ -364,20 +613,47 @@ export async function handleAccess(
       }
     }
     const done = url.searchParams.get("done");
+    const doneKinds = ["granted", "revoked", "unchanged", "paused", "resumed", "store-granted", "store-revoked"] as const;
     write(200, personName(person), renderPersonAccess({
       person, grants, history, orgQuery,
       organizations: found?.map((org) => ({ ...org, options: grantCatalogue({ callerGrants, targetOrgId: org.orgId, targetAncestors: org.ancestors, ...(ports.operatorOrgIds ? { operatorOrgIds: ports.operatorOrgIds } : {}) }) })),
       revocable,
       writable: ports.writes !== undefined,
       isSelf: principalId === caller,
-      ...(done === "granted" || done === "revoked" || done === "unchanged" || done === "paused" || done === "resumed" ? { done } : {}),
+      ...((doneKinds as readonly (string | null)[]).includes(done) ? { done: done as (typeof doneKinds)[number] } : {}),
       ...(ports.pauses ? {
         pause: pause ?? null,
         pausable: ports.pauses.writes !== undefined && mayPauseAccount(caller, principalId, callerGrants,
           pause ? pause.grants : grants, ports.operatorOrgIds),
         viewAs: ports.views !== undefined && mayPauseAccount(caller, principalId, callerGrants, pause ? pause.grants : grants, ports.operatorOrgIds),
       } : {}),
+      ...(ports.stores ? {
+        stores: {
+          held: storesHeld.map((store) => ({ ...store, manageable: manageable(store) })),
+          query: storeQuery,
+          found: storesFound?.map((store) => ({ ...store, manageable: manageable(store) })),
+          writable: ports.stores.writes !== undefined,
+        },
+      } : {}),
     }));
+    return true;
+  }
+
+  if (auditMatch) {
+    if (req.method !== "GET") return false;
+    let principalId: string;
+    try { principalId = decodeURIComponent(auditMatch[1]!); } catch { return false; }
+    if (principalId.includes("\u0000")) return false;
+    const person = await ports.reads.person(principalId);
+    if (!person) return false;
+    const [grants, pause] = await Promise.all([
+      ports.reads.grants(principalId),
+      ports.pauses ? ports.pauses.reads.pause(principalId) : Promise.resolve(undefined),
+    ]);
+    const organizations = await ports.reads.organizations([...new Set(grants.map((grant) => grant.orgId))]);
+    const access = effectiveAccess({ held: grants, organizations, ...(ports.operatorOrgIds ? { operatorOrgIds: ports.operatorOrgIds } : {}) });
+    const names = new Map(grants.map((grant) => [grant.orgId, grant.orgName] as const));
+    write(200, `${personName(person)}: access now`, renderGrantAudit({ person, access, names, pause: pause ?? null, grantCount: grants.length }));
     return true;
   }
 
@@ -416,6 +692,10 @@ export async function handleAccess(
       else res.destroy();
     }
     return true;
+  }
+
+  if ((path === "/admin/access/store-preview" || path === "/admin/access/store-confirm") && ports.stores) {
+    return handleStoreGrant(req, res, ports.stores, ports.reads, caller, origin, write, path);
   }
 
   // Writes: same-origin form posts to the two write paths only; any other
@@ -460,6 +740,8 @@ export async function handleAccess(
       write(200, "Review access change", renderGrantReview({
         person, orgName: org.name, request,
         result: result.kind === "unchanged" ? { kind: "unchanged" } : result,
+        // The effect comes from the snapshot that issued the token, never a second read.
+        ...(result.kind === "change" && result.effect ? { effect: result.effect } : {}),
       }));
       return true;
     }
@@ -490,4 +772,110 @@ export async function handleAccess(
     else res.destroy();
     return true;
   }
+}
+
+/**
+ * G-02 store manager access: the same same-origin form post, preview with a
+ * single-use token, and confirm as a role change. An unknown person is the
+ * unknown-path 404, as on the person page.
+ */
+async function handleStoreGrant(req: IncomingMessage, res: ServerResponse,
+  stores: NonNullable<AccessPorts["stores"]>, reads: AccessReadStore, caller: string, origin: string | undefined,
+  write: AccessPageWriter, path: string): Promise<boolean> {
+  if (req.method !== "POST") return false;
+  if (!origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {
+    req.resume();
+    write(403, "Access", renderStoreGrantRefusal("invalid_request", "/admin/access"));
+    return true;
+  }
+  const form = await readForm(req);
+  const request = form ? parseStoreGrant(form) : undefined;
+  const back = request ? personHref(request.targetPrincipalId) : "/admin/access";
+  const preview = path === "/admin/access/store-preview";
+  const allowed = new Set<string>([...STORE_FIELDS, ...(preview ? [] : GRANT_TOKEN_KEYS.map((key) => `token.${key}`))]);
+  if (!form || !request || Object.keys(form).some((key) => !allowed.has(key))) {
+    write(400, "Access", renderStoreGrantRefusal("invalid_request", back));
+    return true;
+  }
+  if (!stores.writes) {
+    write(503, "Access", renderStoreGrantRefusal("unavailable", back));
+    return true;
+  }
+  try {
+    if (preview) {
+      const result = await stores.writes.preview(caller, request);
+      if (!result.ok && result.reason === "unknown_person") return false;
+      if (!result.ok) {
+        write(STORE_REFUSAL_STATUS[result.reason], "Access", renderStoreGrantRefusal(result.reason, back));
+        return true;
+      }
+      // The person's name only: the store and every fact the decision used
+      // come from the snapshot that issued the token.
+      const person = await reads.person(request.targetPrincipalId);
+      if (!person) return false;
+      write(200, "Review store access change", renderStoreGrantReview({
+        person, store: result.store, request,
+        result: result.kind === "unchanged" ? { kind: "unchanged" } : { kind: "change", token: result.token },
+      }));
+      return true;
+    }
+    const token = parseGrantToken(Object.fromEntries(GRANT_TOKEN_KEYS.map((key) => [key, form[`token.${key}`]])));
+    if (!token) {
+      write(409, "Access", renderStoreGrantRefusal("token_invalid", back));
+      return true;
+    }
+    const outcome = await stores.writes.confirm(caller, request, token);
+    if (outcome.kind === "refused" && outcome.reason === "unknown_person") return false;
+    if (outcome.kind === "refused") {
+      write(STORE_REFUSAL_STATUS[outcome.reason], "Access", renderStoreGrantRefusal(outcome.reason, back));
+      return true;
+    }
+    const done = outcome.kind === "unchanged" ? "unchanged" : outcome.after ? "store-granted" : "store-revoked";
+    res.writeHead(303, { location: personHref(request.targetPrincipalId, { done }), "cache-control": "no-store" });
+    res.end();
+    return true;
+  } catch {
+    if (!res.headersSent) write(503, "Access", preview ? renderStoreGrantRefusal("unavailable", back) : renderUnconfirmed(back));
+    else res.destroy();
+    return true;
+  }
+}
+
+const SIGNED_OUT_COOKIE = "__Host-studenthub_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0";
+
+/**
+ * U-03. Signed out, or without the port: not answered (the unknown-path 404).
+ * GET /account lists the person's own sessions; POST /account/sign-out-everywhere,
+ * a same-origin form post with no fields, ends all of them and clears the cookie.
+ * Both go by the person the session belongs to, never by an id in the request.
+ */
+async function handleAccount(req: IncomingMessage, res: ServerResponse, ports: AccessPorts | undefined, origin: string | undefined,
+  write: AccessPageWriter, path: string): Promise<boolean> {
+  if (!ports?.account) return false;
+  const session = sessionCookie(req.headers.cookie);
+  const caller = session ? (await ports.sessions.get(session))?.personId : undefined;
+  if (!session || !caller) return false;
+  if (path === "/account") {
+    if (req.method !== "GET") return false;
+    const [list, person] = await Promise.all([ports.account.list(caller, session), ports.reads.person(caller)]);
+    write(200, "Account", renderAccount(list, "", person));
+    return true;
+  }
+  if (req.method !== "POST") return false;
+  if (!origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {
+    req.resume();
+    write(403, "Account", renderAccount(await ports.account.list(caller, session),
+      `<p class="error" role="alert">That request did not come from this page. Nothing changed.</p>`));
+    return true;
+  }
+  const form = await readForm(req);
+  if (!form || Object.keys(form).length !== 0) {
+    write(400, "Account", renderAccount(await ports.account.list(caller, session),
+      `<p class="error" role="alert">That request was not understood. Nothing changed.</p>`));
+    return true;
+  }
+  await ports.account.endAll(caller);
+  res.writeHead(303, { location: "/signed-out", "set-cookie": SIGNED_OUT_COOKIE, "cache-control": "no-store" });
+  res.end();
+  return true;
 }

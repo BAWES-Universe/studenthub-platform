@@ -293,7 +293,9 @@ test('E2 handoff: connect → callback → done binds the instance; host verific
   assert.deepEqual(JSON.parse((await browser.api('GET', '/universe/embed/status')).body), { state: 'needs_universe' });
   assert.deepEqual(JSON.parse((await browser.api('GET', '/universe/embed/profile')).body), { state: 'needs_universe' });
   assert.deepEqual(h.profileReads, [], 'no profile data before host verification');
-  const { reply } = await verifyHost(h, browser);
+  // Sign with the store's clock: a fresh Date.now() can cross a second
+  // boundary after the harness was built and leave 601 s of lease.
+  const { reply } = await verifyHost(h, browser, { iat: h.store.now, exp: h.store.now + 60 });
   assert.equal(reply.state, 'ready');
   assert.equal(reply.renewAfterSeconds, 480);
   assert.ok(reply.leaseSeconds >= 593 && reply.leaseSeconds <= 600 - LEASE_CLOCK_MARGIN_SECONDS, String(reply.leaseSeconds));

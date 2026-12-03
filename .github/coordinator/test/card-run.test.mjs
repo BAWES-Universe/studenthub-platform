@@ -1894,10 +1894,16 @@ function cardLineage() {
 // M15 W4: parallel (config workers.max 2), mainSeq (main's tips in order;
 // index 0 is REV, the passed head's base), mainAt (the index main is at),
 // onCompareMain(land, host) (called on each read of main against a head),
+// onPullRead(land, host) (called on each read of the pull request),
 // mainFiles (what main changed, as compare lists it), conflict (update-branch
 // answers a conflict), deltaChanged (an update changes the pull request's own
-// blob), badParents (an update's parents come in the other order). GitHub's
-// update-branch merges main into the head as a new head.
+// blob), badParents (an update's parents come in the other order), behindWhenStale
+// (the pull request reads mergeable_state "behind" while its head does not
+// hold main's tip, as strict branch protection reads it). GitHub's
+// update-branch merges main into the head as a new head; onUpdate(land, host)
+// is called as it is sent, and stallUpdate answers it without moving the head;
+// onCommitRead(land, host) is called on each read of a carried head's commit.
+// land.requests lists every GitHub request with the clock as it was sent.
 function landingHost(options = {}) {
   const external = options.external ?? (options.settle !== undefined ? { required: ["coderabbitai", "sentry"] } : undefined);
   const config = options.settle !== undefined || external !== undefined || options.review !== undefined || options.parallel
@@ -1935,7 +1941,8 @@ function landingHost(options = {}) {
   const respond = (status, json) => ({ status, ok: status < 300, headers: { get: () => null }, json: async () => structuredClone(json) });
   const pullDetail = () => ({ number: 77, state: land.merged ? "closed" : "open", merged: land.merged, merged_at: land.merged ? "2026-10-09T18:00:00Z" : null,
     merge_commit_sha: land.merged ? MERGE_SHA : null, draft: false, mergeable: true, labels: [],
-    mergeable_state: options.blockedWhileUnresolved && land.threads.some((thread) => !thread.isResolved) ? "blocked" : options.mergeableState ?? "clean",
+    mergeable_state: options.blockedWhileUnresolved && land.threads.some((thread) => !thread.isResolved) ? "blocked"
+      : options.behindWhenStale && (land.holds.get(land.pr.head) ?? 0) < land.mainAt ? "behind" : options.mergeableState ?? "clean",
     head: { ref: "coordinator/SHU-301", sha: land.pr.head, repo: { full_name: REPO } }, base: { ref: "main", sha: REV, repo: { full_name: REPO } } });
   const delegate = host.io.fetch;
   // M15 W4: each head holds one of main's tips; an update's head also has its
@@ -2031,6 +2038,7 @@ function landingHost(options = {}) {
     const prefix = `https://api.github.com/repos/${REPO}`;
     assert.ok(String(url).startsWith(prefix), url);
     const route = String(url).slice(prefix.length);
+    (land.requests ??= []).push({ method: request.method ?? "GET", route, at: host.clock });
     const head = encodeURIComponent(`${REPO.split("/")[0]}:coordinator/SHU-301`);
     if (request.method === "POST" && route === "/pulls") {
       land.posts += 1;
@@ -2045,6 +2053,8 @@ function landingHost(options = {}) {
       land.log.push("github update from main");
       assert.deepEqual(JSON.parse(request.body), { expected_head_sha: land.pr.head }, "the update is conditional on the head");
       if (options.conflict) return respond(422, { message: "merge conflict between base and head" });
+      options.onUpdate?.(land, host);
+      if (options.stallUpdate) { land.updates += 1; return respond(202, { message: "Updating pull request branch." }); }
       land.updates += 1;
       const updated = String(land.updates + 3).repeat(40);
       land.parents.set(updated, options.badParents ? [tips[land.mainAt], land.pr.head] : [land.pr.head, tips[land.mainAt]]);
@@ -2066,7 +2076,7 @@ function landingHost(options = {}) {
     assert.ok(!request.method || request.method === "GET", `${request.method} ${route}`);
     if (route === `/pulls?state=open&head=${head}&per_page=100`) { land.log.push("github list"); return respond(200, land.pr && !land.merged ? [pullDetail()] : []); }
     if (route === `/pulls?state=all&head=${head}&per_page=100`) return respond(200, land.pr ? [pullDetail()] : []);
-    if (route === "/pulls/77") return respond(200, pullDetail());
+    if (route === "/pulls/77") { options.onPullRead?.(land, host); return respond(200, pullDetail()); }
     if (options.mainSeq) {
       const compared = /^\/compare\/(main|[0-9a-f]{40})\.\.\.(main|[0-9a-f]{40})$/.exec(route);
       if (compared) {
@@ -2076,11 +2086,16 @@ function landingHost(options = {}) {
       }
       if (route === "/branches/main") return respond(200, { protected: true, commit: { sha: tips[land.mainAt] } });
       const parents = land.parents.get(route.slice("/commits/".length));
+      if (parents) options.onCommitRead?.(land, host);
       if (parents) return respond(200, { sha: route.slice("/commits/".length), parents: parents.map((sha) => ({ sha })), commit: { tree: { sha: TREE } } });
-      if (land.parents.has(land.pr.head) && route === `/commits/${land.pr.head}/status?per_page=100`) return respond(200, { state: "success", statuses: [] });
+      if (land.parents.has(land.pr.head) && route === `/commits/${land.pr.head}/status?per_page=100`) {
+        return respond(200, { state: "success", statuses: options.carriedStatuses?.(land, host) ?? [] });
+      }
       if (land.parents.has(land.pr.head) && route === `/commits/${land.pr.head}/check-runs?filter=latest&per_page=100`) {
         land.checkedHeads.add(land.pr.head);
-        return respond(200, { total_count: 1, check_runs: [{ name: "fast-checks", app: { id: 15368 }, status: "completed", conclusion: "success" }] });
+        const runs = options.carriedRuns?.(land, host)
+          ?? [{ name: "fast-checks", app: { id: 15368 }, status: "completed", conclusion: "success" }];
+        return respond(200, { total_count: runs.length, check_runs: runs });
       }
     }
     if (route === `/commits/${PASSED}/check-runs?filter=latest&per_page=100`) {
@@ -4338,7 +4353,9 @@ const verdictReceipt = (episode, { stage = "COMPLETED", verdict = "PASS", sha = 
     ...(verdict === "BLOCKED" ? { review_findings: { verdict_stage: "BLOCKED", target_sha: sha, summary: "config.json drops a lane\nsee the diff", links: ["config.json@abc:3-9"] } } : {}) }),
   createdAt: "2026-10-09T15:31:07.000Z", user: { id: ACTOR, displayName: "Coordinator" },
 });
-function verdictHost(reason, { receipt = {}, refuse = () => null } = {}) {
+// The review card's thread continues on SHU-711 (config comment_continuations):
+// the receipt is on the card itself unless onContinuation puts it there.
+function verdictHost(reason, { receipt = {}, refuse = () => null, onContinuation = false } = {}) {
   const host = fakeHost({ id: "SHU-304", config: queueConfig(), onTick: verdictTick(reason) });
   for (const id of QUEUE) claimFor(host, REV, id, { outcome: "PASS", ok: true, land: "MERGED" });
   setPulls(host, [queuePull(240)]);
@@ -4348,10 +4365,17 @@ function verdictHost(reason, { receipt = {}, refuse = () => null } = {}) {
   const respond = (status, json) => ({ status, ok: status < 300, headers: { get: () => null }, json: async () => json });
   const api = `https://api.github.com/repos/${COMMITTED.pilot_repo}`;
   host.io = { ...host.io, fetch: async (url, options = {}) => {
+    if (url === "https://api.linear.app/graphql" && JSON.parse(options.body).query.includes("CoordinatorIssueIdentity")) {
+      const { variables } = JSON.parse(options.body);
+      host.api.push(`linear continuation ${variables.issueId}`);
+      return respond(200, { data: { issue: { id: `uuid-${variables.issueId}`, identifier: variables.issueId } } });
+    }
     if (url === "https://api.linear.app/graphql" && JSON.parse(options.body).query.includes("CoordinatorIssueComments")) {
-      host.api.push("linear receipts");
+      const { variables } = JSON.parse(options.body);
+      host.api.push(`linear receipts ${variables.issueId}`);
       const episode = host.armedRecords?.at(-1)?.activation_id;
-      return respond(200, { data: { issue: { comments: { nodes: receipt === null ? [] : [verdictReceipt(episode, receipt)], pageInfo: { hasNextPage: false } } } } });
+      const here = variables.issueId === (onContinuation ? "uuid-SHU-711" : "issue-uuid");
+      return respond(200, { data: { issue: { comments: { nodes: receipt === null || !here ? [] : [verdictReceipt(episode, receipt)], pageInfo: { hasNextPage: false } } } } });
     }
     if (url === `${api}/commits/${PR_HEAD}`) {
       assert.equal(options.headers.Authorization, "Bearer gh-secret-value", "the head's time is read with the read-only token");
@@ -4396,6 +4420,16 @@ test("M18 G1 R1: a box PASS sets pending then success on the exact reviewed head
   assert.equal(host.reports.length, 1);
   assert.match(host.reports[0], /^Review on GitHub \(orchestrator\/review\): status success, comment posted\.$/m);
   assert.match(host.reports[0], /^Reviews: 1 in the last 24 hours, 100% PASS; head to verdict median 11 min, p90 11 min \(1 timed\); 0 dropped with no verdict\.$/m);
+});
+
+test("COMMENT_CONTINUATIONS R1: the review card's terminal receipt on its continuation (SHU-711) still confirms the verdict, read after the card's own thread", async () => {
+  const host = verdictHost(PASS_LINE, { onContinuation: true });
+  const run = await attempt(() => autoRun({ io: host.io, paths: LAND_PATHS }));
+  assert.equal(run.outcome, "REVIEW_PASS", JSON.stringify(run));
+  assert.deepEqual(host.gh.statuses.map((entry) => entry.state), ["pending", "success"]);
+  assert.equal(host.gh.comments.length, 1);
+  const reads = host.api.filter((entry) => /^linear (receipts|continuation) /.test(entry));
+  assert.deepEqual(reads, ["linear continuation SHU-711", "linear receipts issue-uuid", "linear receipts uuid-SHU-711"]);
 });
 
 test("M18 G1 R1b: a PASS ending on the coordinator's generic line is published only when the receipt confirms PASS at the armed head", async () => {
@@ -4448,7 +4482,7 @@ test("M18 G1 R3: a review that ends with no verdict posts no comment and never s
   assert.deepEqual(host.gh.statuses.map((entry) => [entry.sha, entry.state, entry.description]), [
     [PR_HEAD, "pending", "review running"], [PR_HEAD, "error", "no verdict, will retry"]]);
   assert.deepEqual(host.gh.comments, []);
-  assert.equal(host.api.includes("linear receipts"), false, "a HOLD reads no verdict");
+  assert.equal(host.api.some((entry) => entry.startsWith("linear receipts")), false, "a HOLD reads no verdict");
   const [line] = metricLines(host);
   assert.equal(line.verdict, "HOLD");
   assert.equal(line.dropped, true);
@@ -5891,11 +5925,19 @@ test("Self-repair B2: R2 each stop before the round record is a named skip that 
   }
   // A claim the repair does not read as repairable (another card's, a legacy
   // claim without its pull request) is never repaired at all.
-  for (const claim of [{ pr: null }, { reviewed_head: null }, { repo: "someone/fork" }, { ok: false }, { land: "CI_TIMEOUT" }]) {
+  for (const claim of [{ pr: null }, { reviewed_head: null }, { repo: "someone/fork" }, { ok: false }]) {
     const host = b2Host({ on: true, claim });
     assert.equal((await autoRun({ io: host.io, paths: LAND_PATHS })).skipped, "QUEUE_STOPPED", JSON.stringify(claim));
     assert.equal(b2EvidenceReads(host).length, 0);
   }
+  // A run that stopped on a wait that ran out is never repaired: it is a
+  // landing recovery's (card-recover.mjs), which reads no check run evidence.
+  const timedOut = b2Host({ on: true, claim: { land: "CI_TIMEOUT" } });
+  const recovered = await autoRun({ io: timedOut.io, paths: LAND_PATHS });
+  assert.match(String(recovered.skipped ?? recovered.outcome), /^(RECOVER_|LANDING_RECOVERY)/, JSON.stringify(recovered));
+  assert.equal(b2EvidenceReads(timedOut).length, 0);
+  assert.equal(timedOut.files.has(b2RoundFile()), false, "no repair round");
+  assert.equal(timedOut.ticks, 0);
   // The pause wins when it appears while the evidence is read.
   const paused = b2Host({ on: true });
   const fetch = paused.io.fetch;
@@ -6735,6 +6777,511 @@ test("M15 W4: one worker lands as before: no update from main, no landing lock, 
   assert.equal(parallel.land.updated_head, updatedHead(1));
   assert.equal(two.land.landLockAtMerge, true);
   assert.match(two.reports[0], /^Landing: MERGED, /m);
+});
+
+// A landing whose wait reads its pull request behind main, with its checks
+// green, carries main again by the exact-blobs rule instead of waiting out
+// its bound (#750 stopped CI_TIMEOUT on "mergeable_state behind").
+const oneWorkerLand = (host, extra = {}) => parallelLand(host, { parallel: false, ...extra });
+
+test("Re-carry: one worker whose pull request reads behind main with green checks carries main, waits at the new head and merges it under the landing lock", async () => {
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true });
+  const result = await oneWorkerLand(host);
+  assert.equal(result.outcome, "MERGED", JSON.stringify(result));
+  assert.equal(host.land.updates, 1);
+  assert.equal(result.reviewed_head, PASSED);
+  assert.equal(result.updated_head, updatedHead(1));
+  assert.deepEqual(host.land.parents.get(updatedHead(1)), [PASSED, MAIN2], "the carry merges main into the passed head");
+  assert.ok(host.land.checkedHeads.has(updatedHead(1)), "green is read again at the carried head");
+  assert.equal(host.land.mergedHead, updatedHead(1));
+  assert.equal(host.land.landLockAtMerge, true, "a carried landing merges under the landing lock");
+  assert.equal(host.files.has(LAND_LOCK), false);
+  assert.equal(handoffs(host)[0].handoff.target_sha, PASSED, "the PASS and its handoff stay at the passed head");
+  assert.deepEqual(mergeAttempts(host).map((r) => [r.state, r.approved_head_sha]), [["PREPARED", updatedHead(1)], ["COMPLETED", updatedHead(1)]]);
+});
+
+test("Re-carry: a behind read with checks not yet green never carries, and a fresh head is never updated", async () => {
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, checks: ["pending"] });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: 5 * 60 * 1000 } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.equal(host.land.updates, 0);
+  assert.ok(!host.land.log.includes("github update from main"));
+  noLandingWrites(host);
+  // Red stays red: it is never carried past.
+  const red = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, checks: ["red"] });
+  assert.equal((await oneWorkerLand(red)).outcome, "PR_OPENED_CI_RED");
+  assert.equal(red.land.updates, 0);
+  // A head that holds main is not behind and lands as before, with no carry and no lock.
+  const fresh = landingHost({ mainSeq: [REV], behindWhenStale: true });
+  const kept = await oneWorkerLand(fresh);
+  assert.equal(kept.outcome, "MERGED", JSON.stringify(kept));
+  assert.equal(fresh.land.updates, 0);
+  assert.equal(fresh.land.landLockAtMerge, false);
+});
+
+test("Re-carry: main that keeps moving during the wait stops the landing after baseRounds, nothing handed off or merged", async () => {
+  const tips = [REV, MAIN2, MAIN3, "f".repeat(40), "0".repeat(40), "e".repeat(40)];
+  const host = landingHost({ mainSeq: tips, mainAt: 1, behindWhenStale: true,
+    onPullRead: (land, h) => { if (!h.files.has(LAND_LOCK) && land.mainAt < tips.length - 1 && land.updates > 0) land.mainAt += 1; } });
+  const result = await oneWorkerLand(host);
+  assert.equal(result.outcome, "LAND_BASE_MOVING", JSON.stringify(result));
+  assert.ok(host.land.updates >= 1 && host.land.updates < LAND_LIMITS.baseRounds, `${host.land.updates} carries`);
+  assert.match(result.reason, new RegExp(`in each of ${LAND_LIMITS.baseRounds} rounds`));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+  assert.equal(host.files.has(LAND_LOCK), false);
+});
+
+test("Re-carry: a stale behind read on a head that already holds main is paced, takes no round, and ends at the wait's bound", async () => {
+  // GitHub's mergeable_state lags: it still reads behind on a fresh head.
+  const host = landingHost({ mainSeq: [REV], mergeableState: "behind" });
+  const waitMs = 10 * 60 * 1000;
+  const before = host.clock;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /mergeable_state behind/);
+  assert.equal(host.land.updates, 0, "a head that holds main is never carried");
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+  const waited = host.clock - before;
+  assert.ok(waited >= waitMs && waited <= waitMs + 2 * LAND_LIMITS.pollMs, `waited ${waited}`);
+  assert.ok(host.land.checkReads >= waitMs / LAND_LIMITS.pollMs, `${host.land.checkReads} paced reads`);
+});
+
+test("Re-carry: a stale behind read never lets a carry go uncounted; main that moves after it is still bounded by baseRounds", async () => {
+  // GitHub lags after each carry: the carried head, which holds main, reads
+  // behind once; main then moves before the next look.
+  const tips = [REV, MAIN2, MAIN3, "f".repeat(40), "0".repeat(40), "e".repeat(40), "c".repeat(40)];
+  let readsSinceCarry = 0;
+  let seen = 0;
+  const host = landingHost({ mainSeq: tips, mainAt: 1, mergeableState: "behind",
+    onCompareMain: (land) => {
+      if (land.updates !== seen) { seen = land.updates; readsSinceCarry = 0; }
+      readsSinceCarry += 1;
+      if (land.updates > 0 && readsSinceCarry === 2 && land.mainAt < tips.length - 1) land.mainAt += 1;
+    } });
+  const result = await oneWorkerLand(host);
+  assert.equal(result.outcome, "LAND_BASE_MOVING", JSON.stringify(result));
+  assert.ok(host.land.updates <= LAND_LIMITS.baseRounds - 1, `${host.land.updates} carries`);
+  assert.match(result.reason, new RegExp(`in each of ${LAND_LIMITS.baseRounds} rounds`));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Re-carry: a behind read that comes after the one wait has ended starts no carry and ends CI_TIMEOUT", async () => {
+  // Checks turn green on the first read past the wait's deadline, and the
+  // pull request is behind main then.
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, checks: ["pending", "pending", "pending", "green"] });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: 2.5 * LAND_LIMITS.pollMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /mergeable_state behind/, "the landing stops before the carry begins");
+  assert.equal(host.land.updates, 0, "no carry starts after the wait");
+  assert.ok(!host.land.log.includes("github update from main"));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Re-carry: a carry whose reads before the update outlast the one wait sends no update and ends CI_TIMEOUT", async () => {
+  // Green and behind at 2 polls, inside a wait of 2.5; the carry's own read
+  // of main then takes a whole poll, so the wait has ended before the update.
+  let mainReads = 0;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, checks: ["pending", "pending", "green"],
+    onCompareMain: (land, h) => { mainReads += 1; if (mainReads === 2) h.clock += LAND_LIMITS.pollMs; } });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: 2.5 * LAND_LIMITS.pollMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /wait ended before main was carried/);
+  assert.equal(host.land.updates, 0, "no update is sent after the wait");
+  assert.ok(!host.land.log.includes("github update from main"));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Re-carry: a carry whose wait for the new head ends exactly with the one wait ends CI_TIMEOUT, not LAND_ERROR", async () => {
+  // The update is sent exactly updateWaitMs before the one wait ends, and the
+  // head never moves: both waits end together, and the landing's wait is the
+  // one that ran out.
+  const waitMs = 10 * LAND_LIMITS.pollMs;
+  let started = null;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, stallUpdate: true,
+    onChecks: (h, reads) => { if (reads === 1) started = h.clock; },
+    onUpdate: (land, h) => { h.clock = started + waitMs - LAND_LIMITS.updateWaitMs; } });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /did not move from .* within 120 s of its update from main/);
+  assert.equal(host.land.updates, 1);
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Re-carry: a carry whose new head is read only after the one wait has ended ends CI_TIMEOUT and goes no further", async () => {
+  // The update is sent one update poll before the wait ends, so the wait caps
+  // the update's own; the read that returns the new head starts before the
+  // wait ends and comes back after it.
+  const waitMs = 10 * LAND_LIMITS.pollMs;
+  let started = null;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true,
+    onChecks: (h, reads) => { if (reads === 1) started = h.clock; },
+    onUpdate: (land, h) => { h.clock = started + waitMs - LAND_LIMITS.updatePollMs; },
+    onPullRead: (land, h) => { if (land.updates === 1) h.clock = Math.max(h.clock, started + waitMs); } });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /moved from [0-9a-f]{40} only after the landing's wait had ended; nothing more was done/);
+  assert.equal(host.land.updates, 1);
+  assert.equal(host.land.merges, 0);
+  assert.ok(![...host.land.checkedHeads].some((sha) => sha !== PASSED), "no checks are read at the new head");
+  noLandingWrites(host);
+});
+
+// The GitHub requests a landing sent at or after `at`.
+function requestsFrom(host, at) {
+  return (host.land.requests ?? []).filter((request) => request.at >= at).map((request) => `${request.method} ${request.route}`);
+}
+
+test("Re-carry: a carry whose checks of the new head outlast the one wait ends CI_TIMEOUT before any wait for green", async () => {
+  // The new head is read inside the wait; reading its commit takes the rest.
+  const waitMs = 10 * LAND_LIMITS.pollMs;
+  let started = null;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true,
+    onChecks: (h, reads) => { if (reads === 1) started = h.clock; },
+    onCommitRead: (land, h) => { if (land.updates === 1) h.clock = Math.max(h.clock, started + waitMs); } });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /moved to [0-9a-f]{40}, but the landing's wait ended while that update was being checked; nothing more was done/);
+  assert.deepEqual(requestsFrom(host, started + waitMs), [], "no GitHub request is sent after the one wait ends");
+  assert.equal(host.land.updates, 1);
+  assert.equal(host.land.merges, 0);
+  assert.ok(![...host.land.checkedHeads].some((sha) => sha !== PASSED), "no checks are read at the new head");
+  noLandingWrites(host);
+});
+
+test("Re-carry: an update whose answer comes back after the one wait has ended reads nothing more and ends CI_TIMEOUT", async () => {
+  // The update is sent inside the wait; its answer takes the rest of it.
+  const waitMs = 10 * LAND_LIMITS.pollMs;
+  let started = null;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true,
+    onChecks: (h, reads) => { if (reads === 1) started = h.clock; },
+    onUpdate: (land, h) => { h.clock = Math.max(h.clock, started + waitMs); } });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /the landing's wait ended while pull request #77 was being updated from main; nothing more was read/);
+  assert.equal(host.land.updates, 1);
+  assert.deepEqual(requestsFrom(host, started + waitMs), [], "no GitHub request is sent after the one wait ends");
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Re-carry: a wait for the new head that a poll's pause ends starts no further read and ends CI_TIMEOUT", async () => {
+  // The head never moves; the last pause before the wait's end takes what is
+  // left of it, and no read starts after it.
+  const waitMs = 10 * LAND_LIMITS.pollMs;
+  let started = null;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, stallUpdate: true,
+    onChecks: (h, reads) => { if (reads === 1) started = h.clock; },
+    onUpdate: (land, h) => { h.clock = started + waitMs - 1.5 * LAND_LIMITS.updatePollMs; } });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /did not move from [0-9a-f]{40} within \d+ s of its update from main/);
+  assert.equal(host.land.updates, 1);
+  assert.deepEqual(requestsFrom(host, started + waitMs), [], "no GitHub request is sent after the one wait ends");
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Re-carry: a stale behind read paced past the one wait's end reads and settles nothing more and ends CI_TIMEOUT", async () => {
+  // Behind (stale) for three reads inside a wait of 2.5 polls; the pacing
+  // sleep then passes the wait's end. A fourth read would find the pull
+  // request clean with a settleable bot thread.
+  const options = { mainSeq: [REV], mergeableState: "behind", settle: {}, botThreads: [[["coderabbitai", CR_MINOR]]],
+    onChecks: (h, reads) => { if (reads >= 4) options.mergeableState = "clean"; } };
+  const host = landingHost(options);
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: 2.5 * LAND_LIMITS.pollMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /mergeable_state behind/);
+  assert.equal(host.land.checkReads, 3, "no read after the wait's end");
+  assert.deepEqual(settleWrites(host), [], "nothing is settled after the wait's end");
+  assert.equal(host.land.updates, 0);
+  noLandingWrites(host);
+});
+
+// Landing wait carry-forward (GPT #393). A carry moves the pull request to a
+// new exact head, where every required run starts again. The same job runs
+// twice on that head: once for the push (run 111) and once for the pull
+// request (run 222). Here the pull request copy is green at once, and the push
+// copy runs for `runFor` after the carry, with an outside status pending as
+// long. Both must be green before the landing goes on.
+const PUSH_RUN = 111;
+// The branch protection's own required check, green on the carried head.
+const FAST_GREEN = Object.freeze({ name: "fast-checks", app: { id: 15368 }, status: "completed", conclusion: "success" });
+const PR_RUN = 222;
+const actionsRun = (runId, job, status) => ({ name: "application-checks", app: { id: 15368, slug: "github-actions" }, status,
+  conclusion: status === "completed" ? "success" : null, details_url: `https://github.com/${REPO}/actions/runs/${runId}/job/${job}` });
+function lateCopyHost(runFor, extra = {}) {
+  let carriedAt = null;
+  const running = (h) => carriedAt === null || h.clock < carriedAt + runFor;
+  return landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, ...extra,
+    onUpdate: (land, h) => { carriedAt ??= h.clock; },
+    carriedRuns: (land, h) => [FAST_GREEN, actionsRun(PR_RUN, 2, "completed"), actionsRun(PUSH_RUN, 1, running(h) ? "in_progress" : "completed")],
+    carriedStatuses: (land, h) => [{ context: "sentry", state: running(h) ? "pending" : "success", target_url: "https://example.test/sentry" }] });
+}
+// The passed head reads pending for most of the one wait, then green and
+// behind main, so the carry comes with little of the one wait left.
+const LATE_WAIT_MS = 20 * LAND_LIMITS.pollMs;
+const LATE_CHECKS = [...Array(14).fill("pending"), "green"];
+
+test("Landing wait: the pull request copy green and the same-head push copy still running is not green, and the evidence tells the two apart", () => {
+  const ok = { ok: true };
+  const runs = { total_count: 2, check_runs: [actionsRun(PR_RUN, 2, "completed"), actionsRun(PUSH_RUN, 1, "in_progress")] };
+  const status = { statuses: [{ context: "deploy/preview", state: "pending", target_url: "https://example.test/preview" },
+    { context: "lint", state: "success" }] };
+  const judged = judgeChecks(ok, runs, ok, status);
+  assert.equal(judged.green, false, "a green pull request copy never stands in for the push copy");
+  assert.equal(judged.note, "checks are still running", "the judgement is as before");
+  assert.deepEqual(judged.pending, {
+    checks: [{ app: "github-actions", name: "application-checks", status: "in_progress", run_id: PUSH_RUN,
+      url: `https://github.com/${REPO}/actions/runs/${PUSH_RUN}/job/1` }],
+    checks_total: 1,
+    statuses: [{ context: "deploy/preview", state: "pending", url: "https://example.test/preview" }],
+    statuses_total: 1,
+  });
+  // Green, red and nothing reported are judged and shaped exactly as before.
+  const green = { total_count: 1, check_runs: [actionsRun(PR_RUN, 2, "completed")] };
+  assert.deepEqual(judgeChecks(ok, green, ok, { statuses: [] }), { green: true });
+  assert.deepEqual(judgeChecks(ok, { total_count: 0, check_runs: [] }, ok, { statuses: [] }), { green: false, note: "no check has reported yet" });
+  // The evidence is bounded: at most evidenceItems of each, every text cut short, the totals whole.
+  const many = Array.from({ length: 30 }, (_, i) => ({ ...actionsRun(1000 + i, i, "queued"), name: `job-${i}-${"x".repeat(400)}` }));
+  const bounded = judgeChecks(ok, { total_count: 30, check_runs: many }, ok, { statuses: [] }).pending;
+  assert.equal(bounded.checks.length, LAND_LIMITS.evidenceItems);
+  assert.equal(bounded.checks_total, 30);
+  assert.ok(bounded.checks.every((c) => c.name.length <= 120 && c.run_id >= 1000), JSON.stringify(bounded.checks[0]));
+  assert.ok(JSON.stringify(bounded).length < 4000);
+});
+
+test("Landing wait: a carry late in the one wait carries the wait forward, and the new head lands once both copies are green", async () => {
+  const runFor = 10 * LAND_LIMITS.pollMs;
+  const host = lateCopyHost(runFor, { checks: LATE_CHECKS });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: host.clock + 3 * LATE_WAIT_MS } });
+  assert.equal(result.outcome, "MERGED", JSON.stringify(result));
+  assert.equal(host.land.updates, 1);
+  assert.equal(result.updated_head, updatedHead(1));
+  assert.equal(host.land.mergedHead, updatedHead(1), "the merge is of the exact carried head");
+  assert.equal(result.reviewed_head, PASSED, "the reviewed head is still the one reported");
+});
+
+test("Landing wait: without a ceiling the wait is the one wait it always was, and its timeout names the head, round and pending push copy", async () => {
+  const runFor = 10 * LAND_LIMITS.pollMs;
+  const host = lateCopyHost(runFor, { checks: LATE_CHECKS });
+  const before = host.clock;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+  assert.ok(host.clock - before <= LATE_WAIT_MS + 3 * LAND_LIMITS.pollMs, `waited ${host.clock - before}`);
+  assert.equal(result.reason, `not green within ${LATE_WAIT_MS / 60000} minutes: checks are still running`,
+    "the reason names the landing's whole wait, not what was left of it");
+  const { wait } = result;
+  assert.equal(wait.head, updatedHead(1), "the exact head the wait timed out on");
+  assert.equal(wait.round, 2);
+  assert.equal(wait.carried, true);
+  assert.equal(wait.allowed_s, LATE_WAIT_MS / 1000);
+  assert.ok(wait.round_allowance_s < LATE_WAIT_MS / 1000 / 2, `the carried head had only ${wait.round_allowance_s}s`);
+  assert.ok(wait.elapsed_s >= wait.allowed_s && wait.round_elapsed_s <= wait.elapsed_s, JSON.stringify(wait));
+  assert.deepEqual(wait.pending.checks.map((c) => [c.name, c.status, c.run_id]), [["application-checks", "in_progress", PUSH_RUN]],
+    "the push copy is named by its run; the green pull request copy is not pending");
+  assert.deepEqual(wait.pending.statuses.map((s) => [s.context, s.state]), [["sentry", "pending"]], "statuses are named apart");
+  const report = renderRunReport({ activation_id: "shu-301-1", card: "SHU-301", kind: "card", outcome: "PASS", trigger: "timer", revision: REV, land: result });
+  assert.match(report, new RegExp(`^Landing wait: head ${updatedHead(1)}; round 2; \\d+ min of 20 min; this head \\d+ min of \\d+ min$`, "m"));
+  assert.match(report, new RegExp(`^Landing wait pending check: github-actions/application-checks in_progress run ${PUSH_RUN}$`, "m"));
+  assert.match(report, /^Landing wait pending status: sentry pending$/m);
+  assert.doesNotMatch(report, /not listed/);
+});
+
+test("Landing wait: the carried wait never passes its ceiling, and a timeout at the ceiling says so", async () => {
+  const runFor = 30 * LAND_LIMITS.pollMs;
+  const host = lateCopyHost(runFor, { checks: LATE_CHECKS });
+  const before = host.clock;
+  const ceiling = before + LATE_WAIT_MS + 8 * LAND_LIMITS.pollMs;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: ceiling } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+  assert.ok(host.clock <= ceiling + 3 * LAND_LIMITS.pollMs, `ran ${(host.clock - ceiling) / 1000}s past the ceiling`);
+  assert.ok(host.clock > before + LATE_WAIT_MS, "the wait was carried forward past the one wait");
+  assert.equal(result.wait.head, updatedHead(1));
+  assert.ok(result.wait.allowed_s <= result.wait.ceiling_s && result.wait.ceiling_s <= (ceiling - before) / 1000, JSON.stringify(result.wait));
+  assert.equal(result.wait.pending.checks[0].run_id, PUSH_RUN);
+});
+
+test("Landing wait: a carried head whose push copy goes red stops red at once, with nothing handed off or merged", async () => {
+  let carriedAt = null;
+  const host = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, checks: LATE_CHECKS,
+    onUpdate: (land, h) => { carriedAt ??= h.clock; },
+    carriedRuns: (land, h) => [FAST_GREEN, actionsRun(PR_RUN, 2, "completed"),
+      h.clock < carriedAt + 2 * LAND_LIMITS.pollMs ? actionsRun(PUSH_RUN, 1, "in_progress") : { ...actionsRun(PUSH_RUN, 1, "completed"), conclusion: "failure" }] });
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: host.clock + 3 * LATE_WAIT_MS } });
+  assert.equal(result.outcome, "PR_OPENED_CI_RED", JSON.stringify(result));
+  assert.match(result.reason, /application-checks: failure/);
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Landing wait: a landing carried forward past the watch's staleMs writes the run's status at each carry, so the watch never reads it stuck", async () => {
+  // The passed head is pending for 70 minutes, then green and behind main;
+  // the carried head's push copy runs for 60 minutes more. The landing as a
+  // whole outlasts staleMs; no gap between two status writes does.
+  const minute = 60 * 1000;
+  const host = lateCopyHost(60 * minute, { checks: [...Array(70).fill("pending"), "green"] });
+  const log = statusLog(host);
+  const result = await landRun(host);
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(host.land.updates, 1);
+  const landing = log.filter((status) => status.step === "landing");
+  assert.equal(landing.length, 2, "one write as the landing starts and one at its carry");
+  const times = [...landing, log.find((status) => status.step === "finished")].map((status) => Date.parse(status.updated_at));
+  assert.ok(times.at(-1) - times[0] > WATCH_LIMITS.staleMs, `the landing ran ${(times.at(-1) - times[0]) / minute} min`);
+  for (let i = 1; i < times.length; i += 1) {
+    assert.ok(times[i] - times[i - 1] <= WATCH_LIMITS.staleMs, `${(times[i] - times[i - 1]) / minute} min without a status write`);
+  }
+  // As the watch reads it: at the latest moment before each next write, the run is not stuck.
+  const unit = { running: true, since: times[0] - minute, start: "1" };
+  for (let i = 1; i < times.length; i += 1) {
+    assert.equal(stuckRun({ unit, status: landing[Math.min(i - 1, landing.length - 1)], now: times[i] - 1 }), null);
+  }
+});
+
+test("Landing wait: a review lane that resolves threads at the ceiling gets no extension past it; with room left it still lands", async () => {
+  // The review lane judges the bot thread not applicable and resolves it
+  // 10 s before the wait's end. Green must then hold on two reads, which
+  // takes the wait's own extension past its end.
+  const waitMs = 30 * 60 * 1000;
+  const land = async (ceilingAfterWait) => {
+    const host = m10Host({ botThreads: [SENTRY_THREAD] });
+    const started = host.clock;
+    const adjudicate = async ({ prompt }) => { host.clock = started + waitMs - 10 * 1000; return allNotApplicable(prompt); };
+    const result = await oneWorkerLand(host, { adjudicate,
+      plan: { ...W4_PLAN, record: { ...W4_PLAN.record, writer_lane: "codex-builder", reviewer_lane: "claude-verifier" } },
+      limits: { ...LAND_LIMITS, waitMs, waitCeilingAt: started + waitMs + ceilingAfterWait } });
+    return { host, result, ceiling: started + waitMs + ceilingAfterWait };
+  };
+  // The ceiling is the wait's end: the extension stops there, nothing is merged.
+  const capped = await land(0);
+  assert.equal(capped.result.outcome, "CI_TIMEOUT", JSON.stringify(capped.result));
+  assert.equal(capped.host.land.merges, 0, "nothing is merged after the ceiling");
+  assert.deepEqual(requestsFrom(capped.host, capped.ceiling), [], "no read starts at or past the ceiling");
+  assert.match(capped.result.reason, /green must hold again/, capped.result.reason);
+  assert.ok(threadWrites(capped.host).includes("github thread resolve"), "the lane resolved the thread before the ceiling");
+  // With room before the ceiling, the extension for green to hold again is kept.
+  const room = await land(waitMs);
+  assert.equal(room.result.outcome, "MERGED", JSON.stringify(room.result));
+  assert.ok(threadWrites(room.host).includes("github thread resolve"));
+});
+
+test("Landing wait: a landing that starts late gets only what is left before the caller's ceiling, and no read or pause runs past it", async () => {
+  // The one wait would run 20 polls, but the run's ceiling is 5.5 polls
+  // away. Checks go green on the sixth read, at 5 polls; the second green
+  // read would come at 6 polls, past the ceiling.
+  const host = landingHost({ checks: [...Array(5).fill("pending"), "green"] });
+  const started = host.clock;
+  const ceiling = started + 5.5 * LAND_LIMITS.pollMs;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: ceiling } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.equal(host.land.merges, 0, "nothing is merged after the ceiling");
+  noLandingWrites(host);
+  assert.deepEqual(requestsFrom(host, ceiling), [], "no read starts at or past the ceiling");
+  assert.ok(host.clock <= ceiling, `the landing ran ${(host.clock - ceiling) / 1000}s past the ceiling`);
+  assert.equal(result.wait.allowed_s, (ceiling - started) / 1000, "the wait given is what was left before the ceiling");
+  assert.equal(result.wait.ceiling_s, (ceiling - started) / 1000);
+  assert.equal(result.reason, "not green within 6 minutes: checks are still running");
+  // A ceiling already past reads nothing at all.
+  const past = landingHost({ checks: ["green"] });
+  const gone = await oneWorkerLand(past, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: past.clock - 1 } });
+  assert.equal(gone.outcome, "CI_TIMEOUT", JSON.stringify(gone));
+  assert.equal(past.land.checkReads, 0, "no check is read once the ceiling has passed");
+  assert.equal(past.land.merges, 0);
+});
+
+test("Landing wait: a green read that comes back only after the ceiling is not taken as green", async () => {
+  // Green from the first read; the second read is answered past the ceiling.
+  const ceilingIn = 3 * LAND_LIMITS.pollMs;
+  let ceiling = null;
+  const host = landingHost({ checks: ["green"], onChecks: (h, reads) => { if (reads === 2) h.clock = ceiling + 1000; } });
+  ceiling = host.clock + ceilingIn;
+  const result = await oneWorkerLand(host, { limits: { ...LAND_LIMITS, waitMs: LATE_WAIT_MS, waitCeilingAt: ceiling } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  assert.match(result.reason, /a green read came back only after the landing's ceiling/);
+  assert.equal(host.land.merges, 0);
+  noLandingWrites(host);
+});
+
+test("Landing wait: a timeout after the review lane's extension reports the wait it really gave", async () => {
+  // The lane resolves the thread 10 s before the one wait's end, the checks
+  // then stay pending, and the wait ends at its extension, far inside the ceiling.
+  const waitMs = 30 * 60 * 1000;
+  const checks = ["green"];
+  const host = m10Host({ botThreads: [SENTRY_THREAD], checks });
+  const started = host.clock;
+  const adjudicate = async ({ prompt }) => { host.clock = started + waitMs - 10 * 1000; checks.splice(0, checks.length, "pending"); return allNotApplicable(prompt); };
+  const result = await oneWorkerLand(host, { adjudicate,
+    plan: { ...W4_PLAN, record: { ...W4_PLAN.record, writer_lane: "codex-builder", reviewer_lane: "claude-verifier" } },
+    limits: { ...LAND_LIMITS, waitMs, waitCeilingAt: started + 3 * waitMs } });
+  assert.equal(result.outcome, "CI_TIMEOUT", JSON.stringify(result));
+  const extended = waitMs - 10 * 1000 + (LAND_LIMITS.greenReads + 1) * LAND_LIMITS.pollMs;
+  assert.equal(result.wait.allowed_s, extended / 1000, JSON.stringify(result.wait));
+  assert.equal(result.wait.round_allowance_s, extended / 1000);
+  assert.ok(result.wait.elapsed_s <= result.wait.allowed_s + LAND_LIMITS.pollMs / 1000, JSON.stringify(result.wait));
+  assert.match(result.reason, new RegExp(`^not green within ${Math.round(extended / 60000)} minutes: checks are still running$`));
+});
+
+test("Landing wait: the report gives each field its own budget, so the run id and the count left out always survive", () => {
+  const long = (n) => "x".repeat(n);
+  const checks = Array.from({ length: 8 }, (_, i) => ({ app: long(60), name: long(120), status: "in_progress", run_id: 900000000 + i, url: null }));
+  const statuses = Array.from({ length: 5 }, (_, i) => ({ context: `${long(120)}${i}`, state: "pending", url: null }));
+  const wait = { head: PASSED, round: 3, elapsed_s: 9000, allowed_s: 9000, round_elapsed_s: 4500, round_allowance_s: 4500,
+    pending: { checks, checks_total: 12, statuses, statuses_total: 5 } };
+  const report = renderRunReport({ activation_id: "shu-301-1", card: "SHU-301", kind: "card", outcome: "PASS", trigger: "timer", revision: REV,
+    land: { outcome: "CI_TIMEOUT", pr: 77, reason: "not green within 150 minutes: checks are still running", wait } });
+  for (let i = 0; i < 3; i += 1) assert.match(report, new RegExp(`^Landing wait pending check: x+…/x+…? in_progress run ${900000000 + i}$`, "m"));
+  assert.match(report, /^Landing wait pending checks not listed: 9$/m);
+  assert.match(report, /^Landing wait pending statuses not listed: 2$/m);
+  assert.equal((report.match(/^Landing wait pending status: /gm) ?? []).length, 3);
+  assert.ok(report.split("\n").filter((line) => line.startsWith("Landing wait")).every((line) => line.length <= 320), "every line is bounded");
+});
+
+test("Landing wait: the run gives the landing a ceiling where its own bound already ends one full wait", async () => {
+  const { landWaitCeiling } = await import("../service/card-run.mjs");
+  const start = Date.parse("2026-11-28T10:00:00Z");
+  assert.equal(landWaitCeiling(start), start + CARD_RUN_LIMITS.runMs + CARD_RUN_LIMITS.workerGraceMs + CARD_RUN_LIMITS.landWaitMs);
+  // A run whose landing starts as late as its bound allows gets no carry-forward.
+  const lateLanding = start + CARD_RUN_LIMITS.runMs + CARD_RUN_LIMITS.workerGraceMs;
+  assert.equal(landWaitCeiling(start) - lateLanding, CARD_RUN_LIMITS.landWaitMs);
+});
+
+test("Re-carry: a carry that changes the pull request's own blobs, or conflicts, stops as before with nothing merged", async () => {
+  const changed = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, deltaChanged: true });
+  const stopped = await oneWorkerLand(changed);
+  assert.equal(stopped.outcome, "LAND_DELTA_CHANGED", JSON.stringify(stopped));
+  assert.equal(changed.land.merges, 0);
+  noLandingWrites(changed);
+  const conflict = landingHost({ mainSeq: [REV, MAIN2], mainAt: 1, behindWhenStale: true, conflict: true });
+  const conflicted = await oneWorkerLand(conflict);
+  assert.equal(conflicted.outcome, "LAND_CONFLICT", JSON.stringify(conflicted));
+  noLandingWrites(conflict);
+});
+
+test("Report: \"Landed:\" is written only for a merge; any other landing outcome names its pull request without claiming its state", () => {
+  const base = { activation_id: "shu-301-recover-111111111111", card: "SHU-301", kind: "card", outcome: "LANDING_RECOVERY", trigger: "timer", revision: REV,
+    recover: { pr: 77, reviewed_head: PASSED, head: PASSED, recover_of: EPISODE, stopped_land: "CI_TIMEOUT" } };
+  // LAND_ERROR can follow a merge call that went through, so no outcome but
+  // MERGED says whether the pull request is open.
+  for (const outcome of ["PR_OPENED_CI_RED", "CI_TIMEOUT", "LAND_BASE_MOVING", "MERGE_HOLD", "LAND_ERROR"]) {
+    const report = renderRunReport({ ...base, land: { outcome, pr: 77, reason: "red: application-checks: failure" } });
+    assert.doesNotMatch(report, /^Landed:/m, outcome);
+    assert.doesNotMatch(report, /landed from|was landed again/, outcome);
+    assert.match(report, /^Merge not confirmed: pull request #77; this landing did not confirm a merge\.$/m, outcome);
+    assert.doesNotMatch(report, /stays open|unmerged/, outcome);
+  }
+  const merged = renderRunReport({ ...base, land: { outcome: "MERGED", pr: 77, merge_commit: MERGE_SHA } });
+  assert.match(merged, new RegExp(`^Landed: pull request #77; merge commit ${MERGE_SHA}\\.$`, "m"));
+  assert.doesNotMatch(merged, /^Merge not confirmed:/m);
 });
 
 test("M15 W4: the landing lock, the updates and their reads keep the run inside TimeoutStartSec", () => {
@@ -7679,5 +8226,672 @@ test("M15 W8: the committed config runs two card workers, and a queued card that
   assert.equal(queue.ok, true, queue.reason);
   for (const [id, needs] of Object.entries(queue.after)) {
     for (const need of needs) assert.ok(queue.ids.includes(need) && queue.ids.indexOf(need) < queue.ids.indexOf(id), `${id} waits on ${need}, which is queued earlier`);
+  }
+});
+
+// Landing recovery (card-recover.mjs): a passed run stopped at landing on
+// CI_TIMEOUT or LAND_ERROR lands its own pull request once on a later start.
+// options: land (the stopped landing), claim (claim fields), prHead (#77's
+// head now; PASSED unless given), carried (#77 was moved by hand to this head:
+// a merge of RECOVER_MAIN_AT into PASSED), carriedBlobs (that head's own blob
+// for the passed file), on (landing_repair), card (Linear card fields),
+// pulls (extra open pull requests), plus any landingHost option.
+const RECOVER_MAIN_AT = "ab".repeat(20);
+const recoverClaim = (fields = {}) => ({ card: "SHU-301", revision: REV, claimed_at: "2026-10-09T15:30:07.000Z", activation_id: EPISODE, outcome: "PASS", ok: true,
+  land: "CI_TIMEOUT", repo: REPO, pr: 77, reviewed_head: PASSED, reverted: true, ...fields });
+const recoverFile = (head = PASSED) => `${LAND_PATHS.stateDir}/card-recover-${head}-SHU-301.json`;
+const recoverRecord = (host, head = PASSED) => host.files.has(recoverFile(head)) ? JSON.parse(host.files.get(recoverFile(head)).text) : null;
+// A success whose body cannot be read: the connection dropped mid-body.
+const unreadableBody = () => ({ status: 200, ok: true, headers: { get: () => null }, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } });
+function recoverHost(options = {}) {
+  const host = landingHost({ existingPr: true, prHead: options.carried ?? PASSED, mainSeq: [REV, "5".repeat(40)], mainAt: 1,
+    onTick: () => { throw new Error("a landing recovery never arms"); }, ...options });
+  const { landing_repair: _committed, ...base } = queueConfig();
+  // One worker unless workerMax is given: the queue stops behind the stopped card, so a
+  // start can only recover it or say why not. A recovery lands as a landing
+  // with more than one worker does either way.
+  const config = (options.apart ? apart : (c) => c)({ ...base, landing_repair: options.on ?? true, ...(options.workerMax ? { workers: { max: options.workerMax } } : {}) });
+  host.files.set(B2_CONFIG_FILE, { text: JSON.stringify(config), mode: 0o644, uid: 0, gid: 0 });
+  host.card = { state: { id: "ip", name: "In Progress", type: "started" }, assignee: { id: ACTOR }, delegate: null, ...(options.card ?? {}) };
+  host.files.set(autoClaim(LAND_PATHS, REV, "SHU-301"), { text: `${JSON.stringify(recoverClaim({ land: options.land ?? "CI_TIMEOUT", ...(options.claim ?? {}) }))}\n`, mode: 0o600, uid: 0, gid: 0 });
+  if (options.carried) host.land.holds.set(options.carried, 0);
+  const reads = [];
+  host.recoverReads = reads;
+  const pullNow = () => ({ number: 77, state: host.land.merged ? "closed" : "open", merged: host.land.merged, title: "[SHU-301] Make the thing",
+    head: { ref: "coordinator/SHU-301", sha: host.land.pr.head, repo: { full_name: REPO } }, base: { ref: "main", sha: REV, repo: { full_name: REPO } } });
+  const delegate = host.io.fetch;
+  // What updatedHeadHolds reads of a carried head, with either token: a merge
+  // of RECOVER_MAIN_AT (on main) into PASSED that keeps (or not) its own blob.
+  const carriedRead = (route) => {
+    if (!options.carried) return null;
+    const read = (status, base, files = []) => b2Respond(200, { status, base_commit: { sha: base }, merge_base_commit: { sha: base }, files });
+    const own = (sha) => [{ filename: "src/thing.ts", status: "modified", sha }];
+    const carried = options.carried;
+    if (route === `/compare/${PASSED}...${carried}`) return read("ahead", PASSED, [{ filename: "docs/sibling.md", status: "modified", sha: "de".repeat(20) }]);
+    if (route === `/commits/${carried}`) return b2Respond(200, { sha: carried, parents: [{ sha: PASSED }, { sha: RECOVER_MAIN_AT }], commit: { tree: { sha: TREE } } });
+    if (route === `/compare/${RECOVER_MAIN_AT}...main`) return read("ahead", RECOVER_MAIN_AT);
+    if (route === `/compare/${RECOVER_MAIN_AT}...${carried}`) return read("ahead", RECOVER_MAIN_AT, own(options.carriedBlobs ?? "d".repeat(40)));
+    if (route === `/compare/${RECOVER_MAIN_AT}...${PASSED}`) return read("diverged", RECOVER_MAIN_AT, own("d".repeat(40)));
+    return null;
+  };
+  host.io.fetch = async (url, request = {}) => {
+    if (request.headers?.Authorization === "Bearer land-secret-value" && String(url).startsWith(B2_API)) {
+      const answer = carriedRead(String(url).slice(B2_API.length));
+      if (answer) return answer;
+    }
+    if (request.headers?.Authorization === "Bearer gh-secret-value" && String(url).startsWith(B2_API)) {
+      const route = String(url).slice(B2_API.length);
+      reads.push(`${request.method ?? "GET"} ${route}`);
+      assert.equal(request.method ?? "GET", "GET", "a recovery only reads GitHub with the coordinator's token");
+      if (route === "/pulls/77") return b2Respond(200, pullNow());
+      if (route === "/pulls?state=open&per_page=100&page=1") {
+        if (options.pullsStatus) return b2Respond(options.pullsStatus, { message: "Service Unavailable" });
+        const listed = options.listedHead ? { ...pullNow(), head: { ...pullNow().head, sha: options.listedHead } } : pullNow();
+        return b2Respond(200, [...(host.land.merged ? [] : [listed]), ...(options.pulls ?? [])]);
+      }
+      if (options.carried && options.carriedFails && route === `/compare/${PASSED}...${options.carried}`) {
+        if (options.carriedFails === "network") throw new TypeError("fetch failed", { cause: { code: "ETIMEDOUT" } });
+        if (options.carriedFails === "body") return unreadableBody();
+        return b2Respond(options.carriedFails, { message: "Service Unavailable" });
+      }
+      if (options.carried && options.commitFails && route === `/commits/${options.carried}`) {
+        return options.commitFails === "body" ? unreadableBody() : b2Respond(options.commitFails, { message: "Service Unavailable" });
+      }
+      const carried = carriedRead(route);
+      if (carried) return carried;
+      return b2Respond(404, { message: "Not Found" });
+    }
+    return delegate(url, request);
+  };
+  return host;
+}
+
+// The reads only a recovery's proof makes (the queue's own hand-landing check reads #77 too).
+const recoverOnlyReads = (host) => host.recoverReads.filter((read) => read === "GET /pulls?state=open&per_page=100&page=1").length;
+const recoverStart = (host) => autoRun({ io: host.io, paths: LAND_PATHS });
+const claimText = (host) => host.files.get(autoClaim(LAND_PATHS, REV, "SHU-301")).text;
+// Nothing about the stopped run changed and nothing was written for it.
+const recoverUntouched = (host, label, claim) => {
+  assert.equal(claimText(host), claim, `${label}: the stopped claim stays as it was`);
+  assert.equal(host.land.merges, 0, `${label}: nothing merged`);
+  assert.deepEqual(host.land.log.filter((entry) => !entry.startsWith("github list")), [], `${label}: nothing written to GitHub or Linear`);
+  assert.equal(host.card.assignee?.id ?? null, host.cardOwner ?? ACTOR, `${label}: the card's owner is untouched`);
+  noArming(host);
+};
+
+test("Landing recovery: a passed run stopped on CI_TIMEOUT lands its own pull request once, at the head main updated it to, under the landing lock", async () => {
+  const host = recoverHost();
+  const claim = claimText(host);
+  const result = await recoverStart(host);
+  assert.equal(result.outcome, "LANDING_RECOVERY", JSON.stringify(result));
+  assert.equal(result.ok, true);
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(result.land.reviewed_head, PASSED);
+  assert.equal(result.land.updated_head, host.land.mergedHead, "merged at the head the update made, and only there");
+  assert.notEqual(host.land.mergedHead, PASSED);
+  assert.equal(host.land.merges, 1);
+  assert.equal(host.land.landLockAtMerge, true, "the merge step runs under the host-wide landing lock");
+  assert.ok(host.land.checkedHeads.has(host.land.mergedHead), "the required checks were read at the merged head");
+  assert.deepEqual(result.recover, { pr: 77, reviewed_head: PASSED, head: PASSED, recover_of: EPISODE, stopped_land: "CI_TIMEOUT" });
+  // The record: one per passed head, finished, naming what it landed.
+  const record = recoverRecord(host);
+  assert.equal(record.state, "finished");
+  assert.equal(record.activation_id, "shu-301-recover-111111111111");
+  assert.equal(record.recover_of, EPISODE);
+  assert.equal(record.pass_attempt_id, "00000000-0000-4000-8000-000000000302");
+  assert.equal(record.land, "MERGED");
+  assert.equal(record.landed_head, host.land.mergedHead);
+  assert.equal(record.merge_commit, MERGE_SHA);
+  // A new exact merge attempt for the new head; the stopped run is untouched.
+  const attempts = host.land.comments.map((c) => /coordinator-merge-attempt/.test(c.body) && /"approved_head_sha": "([0-9a-f]{40})"/.exec(c.body)?.[1]).filter(Boolean);
+  assert.ok(attempts.length >= 1 && attempts.every((sha) => sha === host.land.mergedHead), JSON.stringify(attempts));
+  assert.equal(claimText(host), claim, "the stopped claim is kept as it was");
+  assert.equal(host.card.assignee.id, ACTOR, "the card's owner is untouched");
+  assert.ok(!host.land.log.includes("linear state move"), "a recovery never moves the card");
+  assert.equal(host.ticks, 0);
+  noArming(host);
+  assert.equal(host.files.has(LAND_PATHS.lock), false, "the run lock is released");
+  assert.ok(host.recoverReads.every((read) => read.startsWith("GET ")), "the coordinator's token only read");
+  assert.match(host.reports[0], /Landing recovery of pull request #77/);
+  assert.match(host.reports[0], /Nothing was armed/);
+  // The merge counts as the card landing, so the queue moves on and never lands it twice.
+  const landed = await cardLanded(host.io, LAND_PATHS, "SHU-301", { repo: REPO });
+  assert.equal(landed.landed, true, JSON.stringify(landed));
+  const again = await recoverStart(host);
+  assert.notEqual(again.outcome, "LANDING_RECOVERY", JSON.stringify(again));
+  assert.equal(host.land.merges, 1, "a second start lands nothing");
+});
+
+test("Landing recovery: a passed run stopped on LAND_ERROR lands the same way; a stop of any other kind is never recovered", async () => {
+  const host = recoverHost({ land: "LAND_ERROR" });
+  const result = await recoverStart(host);
+  assert.equal(result.outcome, "LANDING_RECOVERY", JSON.stringify(result));
+  assert.equal(result.land.outcome, "MERGED");
+  assert.equal(result.recover.stopped_land, "LAND_ERROR");
+  assert.equal(recoverRecord(host).stopped_land, "LAND_ERROR");
+  // Unit: only a passed run of the pilot repository stopped on those two.
+  const { recoverCandidate } = await import("../service/card-recover.mjs");
+  const ok = recoverClaim();
+  assert.equal(recoverCandidate(ok, { id: "SHU-301", repo: REPO }), true);
+  for (const [label, claim, id, repo] of [
+    ["another card's claim", ok, "SHU-305", REPO],
+    ["another repository", ok, "SHU-301", "someone/fork"],
+    ["a BLOCK", recoverClaim({ outcome: "BLOCK" }), "SHU-301", REPO],
+    ["a red pull request (a landing repair's)", recoverClaim({ land: "PR_OPENED_CI_RED" }), "SHU-301", REPO],
+    ["a held landing", recoverClaim({ land: "LAND_PAUSED" }), "SHU-301", REPO],
+    ["a merged card", recoverClaim({ land: "MERGED" }), "SHU-301", REPO],
+    ["no pull request", recoverClaim({ pr: null }), "SHU-301", REPO],
+    ["no reviewed head", recoverClaim({ reviewed_head: null }), "SHU-301", REPO],
+    ["no episode", recoverClaim({ activation_id: "x" }), "SHU-301", REPO],
+  ]) assert.equal(recoverCandidate(claim, { id, repo }), false, label);
+});
+
+test("Landing recovery: with landing_repair off, a stopped card stays stopped and nothing is read, so the unchanged plan still sees it", async () => {
+  for (const on of [false, undefined]) {
+    const host = recoverHost({ on });
+    if (on === undefined) {
+      const { landing_repair: _drop, ...rest } = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+      host.files.set(B2_CONFIG_FILE, { text: JSON.stringify(rest), mode: 0o644, uid: 0, gid: 0 });
+    }
+    const claim = claimText(host);
+    const result = await recoverStart(host);
+    assert.equal(result.skipped, "QUEUE_STOPPED", JSON.stringify(result));
+    assert.match(result.reason, /^SHU-301 ran at .* and did not land \(PASS, landing CI_TIMEOUT\)/);
+    assert.equal(recoverOnlyReads(host), 0, "nothing was read for a recovery");
+    assert.equal(host.files.has(recoverFile()), false);
+    recoverUntouched(host, String(on), claim);
+  }
+});
+
+test("Landing recovery: a head anyone moved counts only as a plain merge of main that keeps the reviewed blobs; otherwise it needs a new review and is never reset", async () => {
+  const CARRIED = "87".repeat(20);
+  // A hand carry that holds the reviewed blobs exactly is landed from there.
+  const carried = recoverHost({ carried: CARRIED });
+  const result = await recoverStart(carried);
+  assert.equal(result.outcome, "LANDING_RECOVERY", JSON.stringify(result));
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(result.recover.head, CARRIED);
+  assert.equal(recoverRecord(carried).head, CARRIED);
+  assert.ok(carried.recoverReads.includes(`GET /commits/${CARRIED}`), "the carry was proven before the record");
+  // One whose own blobs differ is a skip that writes nothing and leaves #77 where it is.
+  const wrong = recoverHost({ carried: CARRIED, carriedBlobs: "f".repeat(40) });
+  const claim = claimText(wrong);
+  const refused = await recoverStart(wrong);
+  assert.equal(refused.skipped, "RECOVER_HEAD_UNPROVEN", JSON.stringify(refused));
+  assert.match(refused.reason, /needs a new review and is never reset/);
+  assert.equal(wrong.land.pr.head, CARRIED, "the pull request is never reset");
+  assert.equal(recoverRecord(wrong).refused, "RECOVER_HEAD_UNPROVEN", "the refusal is recorded for this head: a new review is a new head");
+  assert.equal(recoverRecord(wrong).land, null);
+  assert.equal(wrong.reports.length, 0);
+  recoverUntouched(wrong, "wrong blobs", claim);
+});
+
+test("Landing recovery: a newer verdict, another owner, a delegate, another claiming pull request, a closed pull request or the pause each stop it before it lands anything", async () => {
+  const blockAfter = (host) => host.b2Comment(receiptCommentBody(b2Receipt({ worker: "claude-verifier", target: PASSED, attempt: "00000000-0000-4000-8000-000000000499",
+    episode: "shu-301-run-20261010T000000Z", verdict: "BLOCKED", at: "2026-10-10T08:00:00.000Z" })));
+  const passAfter = (host) => host.b2Comment(receiptCommentBody(b2Receipt({ worker: "claude-verifier", target: PASSED, attempt: "00000000-0000-4000-8000-000000000498",
+    episode: "shu-301-run-20261010T000000Z", verdict: "PASS", at: "2026-10-10T08:00:00.000Z" })));
+  const other = { number: 78, state: "open", title: "[SHU-301] Another take", head: { ref: "someone/shu-301", sha: "7".repeat(40), repo: { full_name: REPO } },
+    base: { ref: "main", sha: REV, repo: { full_name: REPO } } };
+  const cases = [
+    ["a newer BLOCK", {}, blockAfter, "RECOVER_NOT_ELIGIBLE"],
+    ["a newer PASS of another episode", {}, passAfter, "RECOVER_NOT_ELIGIBLE"],
+    ["a newer owner", { card: { assignee: { id: "someone-else" } } }, null, "RECOVER_NOT_ELIGIBLE"],
+    ["a delegate", { card: { delegate: { id: "agent" } } }, null, "RECOVER_NOT_ELIGIBLE"],
+    ["a card moved on", { card: { state: { id: "rv", name: "In Review", type: "started" } } }, null, "RECOVER_NOT_ELIGIBLE"],
+    ["another open pull request claims the card", { pulls: [other] }, null, "RECOVER_NOT_ELIGIBLE"],
+    ["the claim names another pull request", { claim: { pr: 79 } }, null, "RECOVER_NOT_ELIGIBLE"],
+  ];
+  for (const [label, options, before, skipped] of cases) {
+    const host = recoverHost(options);
+    host.cardOwner = host.card.assignee?.id ?? null;
+    host.b2Comment = (body) => { host.land.linearClock += 1000; host.land.comments.push({ body, createdAt: new Date(host.land.linearClock).toISOString(), user: { id: ACTOR, displayName: "Coordinator" } }); };
+    before?.(host);
+    const claim = claimText(host);
+    const result = await recoverStart(host);
+    assert.equal(result.skipped, skipped, `${label}: ${JSON.stringify(result)}`);
+    // A proof that can never pass for this head is recorded once as its refusal.
+    assert.equal(recoverRecord(host)?.refused, skipped, `${label}: the refusal is recorded`);
+    assert.equal(recoverRecord(host).land, null, `${label}: nothing landed`);
+    assert.equal(host.reports.length, 0, `${label}: a skip posts nothing`);
+    assert.equal(host.files.has(LAND_PATHS.lock), false, `${label}: the lock is released`);
+    recoverUntouched(host, label, claim);
+  }
+  // A closed pull request is not the claim's own any more.
+  const closed = recoverHost();
+  closed.land.merged = true;
+  assert.equal((await recoverStart(closed)).skipped, "RECOVER_NOT_ELIGIBLE");
+  assert.equal(recoverRecord(closed).refused, "RECOVER_NOT_ELIGIBLE");
+  // The pause wins when it appears while GitHub and Linear are read.
+  const paused = recoverHost();
+  const fetch = paused.io.fetch;
+  paused.io.fetch = async (url, request) => {
+    if (String(url).includes("/pulls?state=open")) paused.files.set(LAND_PATHS.pause, { text: "", mode: 0o644, uid: 0, gid: 0 });
+    return fetch(url, request);
+  };
+  const result = await recoverStart(paused);
+  assert.equal(result.skipped, "PAUSED", JSON.stringify(result));
+  assert.equal(paused.files.has(recoverFile()), false);
+  noArming(paused);
+});
+
+test("Landing recovery: one bounded attempt per passed head: a duplicate wake, a finished record or one never finished is never run again", async () => {
+  // A finished recovery that did not land: the card stays stopped, and the stop says why.
+  const finished = recoverHost({ checks: ["red"] });
+  finished.land.mainAt = 0;
+  const first = await recoverStart(finished);
+  assert.equal(first.outcome, "LANDING_RECOVERY", JSON.stringify(first));
+  assert.notEqual(first.land.outcome, "MERGED");
+  assert.equal(recoverRecord(finished).state, "finished");
+  const reads = recoverOnlyReads(finished);
+  const again = await recoverStart(finished);
+  assert.equal(again.skipped, "QUEUE_STOPPED", JSON.stringify(again));
+  assert.match(again.reason, /its one landing recovery finished \(/);
+  assert.equal(recoverOnlyReads(finished), reads, "nothing is read for a second attempt");
+  assert.equal(finished.land.merges, 0);
+  // A record left claimed by a start that died is never run again either.
+  const died = recoverHost();
+  died.files.set(recoverFile(), { text: `${JSON.stringify({ card: "SHU-301", state: "claimed", worker: 1, pid: 999999 })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  const stopped = await recoverStart(died);
+  assert.equal(stopped.skipped, "QUEUE_STOPPED", JSON.stringify(stopped));
+  assert.match(stopped.reason, /its one landing recovery never finished \(state claimed\) and is never run again/);
+  assert.equal(recoverOnlyReads(died), 0);
+  // Two wakes racing: the second's exclusive write loses, and nothing is landed twice.
+  const { claimRecovery } = await import("../service/card-recover.mjs");
+  const raced = recoverHost();
+  const config = JSON.parse(raced.files.get(B2_CONFIG_FILE).text);
+  const credentials = { GITHUB_TOKEN: "gh-secret-value", LINEAR_API_TOKEN: "lin-secret-value" };
+  const gh = { get: async () => { throw new Error("not read"); } };
+  const args = { io: raced.io, paths: LAND_PATHS, config, id: "SHU-301", claim: recoverClaim(), credentials, fetchImpl: raced.io.fetch, gh };
+  const won = await claimRecovery(args);
+  assert.equal(won.round.record.state, "claimed");
+  await assert.rejects(claimRecovery(args), { code: "RECOVER_CLAIMED" });
+  // The same race, lost only at the exclusive write.
+  const late = recoverHost();
+  const lateArgs = { ...args, io: late.io, fetchImpl: late.io.fetch };
+  const write = late.fs.writeFileSync;
+  late.fs.writeFileSync = (file, text, options = {}) => {
+    if (file === recoverFile() && options.flag === "wx") write(file, "{\"state\":\"claimed\"}\n", options);
+    return write(file, text, options);
+  };
+  await assert.rejects(claimRecovery(lateArgs), { code: "RECOVER_CLAIMED" });
+});
+
+test("Landing recovery: a merge attempt already recorded for the PASS at the head being landed is never resumed", async () => {
+  // Main has not moved: the landing would merge the reviewed head itself.
+  const first = recoverHost({ mainAt: 0 });
+  assert.equal((await recoverStart(first)).land.outcome, "MERGED");
+  const prepared = first.land.comments.find((c) => /coordinator-merge-attempt/.test(c.body) && /"state": "PREPARED"/.test(c.body));
+  assert.ok(prepared, "the first landing prepared an attempt");
+  // The stopped landing had prepared that same attempt before its error.
+  const host = recoverHost({ mainAt: 0, land: "LAND_ERROR" });
+  host.land.comments.push(structuredClone(prepared));
+  const result = await recoverStart(host);
+  assert.equal(result.outcome, "LANDING_RECOVERY", JSON.stringify(result));
+  assert.equal(result.land.outcome, "LAND_ERROR");
+  assert.match(result.land.reason, /a landing recovery never resumes one/);
+  assert.equal(host.land.merges, 0, "nothing merged");
+  assert.equal(recoverRecord(host).state, "finished");
+  assert.equal(recoverRecord(host).land, "LAND_ERROR");
+  assert.equal(result.needs_owner, true);
+});
+
+test("Landing recovery: with two workers a fresh card still dispatches beside a stopped card, whether its recovery is running, finished or not needed", async () => {
+  const two = (ids = QUEUE) => apart({ ...queueConfig(ids), landing_repair: true, workers: { max: 2 } });
+  const { cardRunPaths } = await import("../service/card-run.mjs");
+  const w2 = cardRunPaths(2);
+  const host = fakeHost({ config: two(), branchHead: "" });
+  claimFor(host, REV, "SHU-301", { ...recoverClaim(), worker: 1 });
+  // No record yet: the stopped card's recovery comes first.
+  const first = await nextCard(host.io, w2, two(), REV);
+  assert.equal(first.id, "SHU-301");
+  assert.equal(first.recover.reviewed_head, PASSED);
+  // Worker 1 is recovering it: worker 2 passes it over and runs the fresh card.
+  const record = `${PATHS.stateDir}/card-recover-${PASSED}-SHU-301.json`;
+  host.files.set(record, { text: `${JSON.stringify({ card: "SHU-301", state: "armed", worker: 1, pid: 1 })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  host.files.set(PATHS.lock, { text: "1\n", mode: 0o600, uid: 0, gid: 0 });
+  assert.deepEqual(await nextCard(host.io, w2, two(), REV), { id: "SHU-305" }, "a fresh card still dispatches");
+  // Finished without landing: it stops only itself, and the fresh card runs.
+  host.files.delete(PATHS.lock);
+  host.files.set(record, { text: `${JSON.stringify({ card: "SHU-301", state: "finished", land: "LAND_CHECKS_RED" })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  assert.deepEqual(await nextCard(host.io, w2, two(), REV), { id: "SHU-305" });
+  // With one worker, a finished recovery still stops the queue, and says so.
+  const one = await nextCard(host.io, PATHS, { ...queueConfig(), landing_repair: true }, REV);
+  assert.equal(one.skipped, "QUEUE_STOPPED");
+  assert.match(one.reason, /its one landing recovery finished \(LAND_CHECKS_RED\)/);
+});
+
+test("Landing recovery: a recovery writes its finished status and exits like a landed run, so the outside watch never reads it as a run that died", async () => {
+  // The unit started just before this start, as systemd starts it.
+  const since = Date.parse(START.toISOString()) - 1000;
+  for (const [label, options, code] of [["merged", {}, 0], ["not merged", { checks: ["red"], mainAt: 0 }, 1]]) {
+    const host = recoverHost(options);
+    const { code: exit, output } = await main(["auto"], host.io, LAND_PATHS);
+    assert.equal(output.outcome, "LANDING_RECOVERY", `${label}: ${JSON.stringify(output)}`);
+    assert.equal(exit, code, `${label}: the exit says whether it landed`);
+    const status = readStatus(host.io, LAND_PATHS);
+    assert.ok(status, `${label}: a status was written`);
+    assert.equal(status.step, "finished", label);
+    assert.equal(status.outcome, "LANDING_RECOVERY", label);
+    assert.equal(status.card, "SHU-301");
+    assert.equal(status.kind, "card");
+    assert.equal(status.trigger, "timer");
+    assert.equal(status.run_id, "shu-301-recover-111111111111");
+    assert.equal(status.land, output.land.outcome);
+    assert.equal(status.needs_owner, output.needs_owner);
+    // Whatever the unit's end, the watch sees a finished run: no alert, no pause.
+    for (const unit of [{ state: "failed", running: false, since, start: "1" }, { state: "inactive", running: false, since, start: "1" }]) {
+      assert.equal(stuckRun({ unit, status, now: Date.parse(status.updated_at) + WATCH_LIMITS.endedMs + 1 }), null, `${label}: ${unit.state}`);
+    }
+  }
+});
+
+test("Landing recovery: a proof that can never pass for this head is recorded once, so with two workers the cards queued after it still dispatch", async () => {
+  const other = { number: 78, state: "open", title: "[SHU-301] Another take", head: { ref: "someone/shu-301", sha: "7".repeat(40), repo: { full_name: REPO } },
+    base: { ref: "main", sha: REV, repo: { full_name: REPO } } };
+  for (const [label, options, skipped] of [
+    ["another owner", { card: { assignee: { id: "someone-else" } } }, "RECOVER_NOT_ELIGIBLE"],
+    ["another claiming pull request", { pulls: [other] }, "RECOVER_NOT_ELIGIBLE"],
+    ["a carried head without the reviewed blobs", { carried: "87".repeat(20), carriedBlobs: "f".repeat(40) }, "RECOVER_HEAD_UNPROVEN"],
+    ["a pull request that is not there", { claim: { pr: 79 } }, "RECOVER_NOT_ELIGIBLE"],
+  ]) {
+    const host = recoverHost({ workerMax: 2, apart: true, ...options });
+    const claim = claimText(host);
+    const first = await recoverStart(host);
+    assert.equal(first.skipped, skipped, `${label}: ${JSON.stringify(first)}`);
+    const record = recoverRecord(host);
+    assert.equal(record?.state, "finished", `${label}: the refusal is recorded for this head`);
+    assert.equal(record.refused, skipped, label);
+    assert.equal(record.land, null, `${label}: nothing landed`);
+    assert.equal(record.reviewed_head, PASSED);
+    assert.equal(host.land.merges, 0);
+    assert.equal(claimText(host), claim, `${label}: the stopped claim is untouched`);
+    // The next start passes the stopped card over and runs the fresh one.
+    const config = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+    const reads = recoverOnlyReads(host);
+    const next = await nextCard(host.io, LAND_PATHS, config, REV);
+    assert.deepEqual(next, { id: "SHU-305" }, `${label}: a fresh card still dispatches`);
+    assert.equal(recoverOnlyReads(host), reads, `${label}: the refused proof is not read again`);
+    // With one worker the queue stops behind it, and says why.
+    const one = await nextCard(host.io, LAND_PATHS, { ...config, workers: { max: 1 } }, REV);
+    assert.equal(one.skipped, "QUEUE_STOPPED");
+    assert.match(one.reason, new RegExp(`its one landing recovery was refused \\(${skipped}`), label);
+  }
+  // A transient read failure or the pause records nothing: a later start tries again.
+  const paused = recoverHost({ workerMax: 2, apart: true });
+  paused.files.set(LAND_PATHS.pause, { text: "", mode: 0o644, uid: 0, gid: 0 });
+  await recoverStart(paused);
+  assert.equal(paused.files.has(recoverFile()), false, "the pause records nothing");
+});
+
+test("Landing recovery: the run lock is held until the recovery's record and its finished status are written, as every card run holds it", async () => {
+  for (const [label, options] of [["merged", {}], ["not merged", { checks: ["red"], mainAt: 0 }]]) {
+    const host = recoverHost(options);
+    const statusFile = statusPath(LAND_PATHS);
+    const seen = [];
+    const rename = host.fs.renameSync;
+    host.fs.renameSync = (from, to) => {
+      const result = rename(from, to);
+      // Every status this run writes is written while it holds the run lock.
+      if (to === statusFile) seen.push({ status: JSON.parse(host.files.get(statusFile).text).step, locked: host.files.has(LAND_PATHS.lock) });
+      return result;
+    };
+    const unlink = host.fs.unlinkSync;
+    host.fs.unlinkSync = (file) => {
+      // A start that dies before the lock is released leaves the lock; so
+      // whenever the lock goes, the run's end is already written.
+      if (file === LAND_PATHS.lock) {
+        seen.push({ release: true, status: readStatus(host.io, LAND_PATHS)?.step ?? null, round: recoverRecord(host)?.state ?? null });
+      }
+      return unlink(file);
+    };
+    const result = await recoverStart(host);
+    assert.equal(result.outcome, "LANDING_RECOVERY", `${label}: ${JSON.stringify(result)}`);
+    const release = seen.findIndex((entry) => entry.release);
+    assert.ok(release > 0, `${label}: the lock was released once the run ended: ${JSON.stringify(seen)}`);
+    assert.deepEqual(seen[release], { release: true, status: "finished", round: "finished" }, `${label}: the record and status end before the lock is released`);
+    assert.ok(seen.slice(0, release).every((entry) => entry.locked === true), `${label}: every status write holds the lock: ${JSON.stringify(seen)}`);
+    assert.equal(seen.filter((entry) => entry.release).length, 1, `${label}: released once`);
+    assert.ok(seen.slice(release + 1).every((entry) => entry.status === undefined || entry.release), `${label}: no status is written after the lock is released: ${JSON.stringify(seen)}`);
+    assert.equal(readStatus(host.io, LAND_PATHS).step, "finished");
+    assert.equal(host.files.has(LAND_PATHS.lock), false, `${label}: the lock is released`);
+  }
+});
+
+test("Landing recovery: a read that fails while proving the pull requests or the carried head is retried on a later start, never recorded as a refusal", async () => {
+  const CARRIED = "87".repeat(20);
+  for (const [label, options] of [
+    ["the open pull requests answer 503", { pullsStatus: 503 }],
+    ["the open pull requests answer 403", { pullsStatus: 403 }],
+    ["the carried head's lineage answers 503", { carried: CARRIED, carriedFails: 503 }],
+    ["the carried head's lineage times out", { carried: CARRIED, carriedFails: "network" }],
+    ["the carried head's commit answers 503", { carried: CARRIED, commitFails: 503 }],
+    ["the carried head's lineage answers 200 with a body that cannot be read", { carried: CARRIED, carriedFails: "body" }],
+    ["the carried head's commit answers 200 with a body that cannot be read", { carried: CARRIED, commitFails: "body" }],
+  ]) {
+    // One worker: the queue stops behind the card, so the start says why.
+    const host = recoverHost(options);
+    const claim = claimText(host);
+    const result = await recoverStart(host);
+    assert.equal(result.skipped, "RECOVER_UNREADABLE", `${label}: ${JSON.stringify(result)}`);
+    assert.equal(host.files.has(recoverFile()), false, `${label}: nothing is recorded, so a later start proves again`);
+    recoverUntouched(host, label, claim);
+  }
+});
+
+test("Landing recovery: a worker's start that finds its recovery died while landing recovers the worker and leaves the stopped claim and the record as they are", async () => {
+  // The status a recovery on worker 2 writes while it lands, read from a real run.
+  const { cardRunPaths } = await import("../service/card-run.mjs");
+  const source = recoverHost({ workerMax: 2, apart: true });
+  const w2land = cardRunPaths(2, LAND_PATHS);
+  let landing = null;
+  const rename = source.fs.renameSync;
+  source.fs.renameSync = (from, to) => {
+    const result = rename(from, to);
+    if (to === statusPath(w2land) && !landing) landing = source.files.get(to).text;
+    return result;
+  };
+  assert.equal((await autoRun({ io: source.io, paths: w2land })).outcome, "LANDING_RECOVERY");
+  assert.equal(JSON.parse(landing).step, "landing");
+  // Worker 2 died there: its lock holds a dead pid, its status is that one, and
+  // the card's claim is the stopped PASS the recovery started from.
+  const { host, paths, others } = await deadRunHost();
+  const stopped = `${JSON.stringify({ ...recoverClaim(), worker: 2 })}\n`;
+  host.files.set(autoClaim(paths, REV, "SHU-301"), { text: stopped, mode: 0o600, uid: 0, gid: 0 });
+  host.files.set(statusPath(paths), { text: landing, mode: 0o600, uid: 0, gid: 0 });
+  const record = `${JSON.stringify({ card: "SHU-301", state: "claimed", worker: 2, pid: DEAD_PID })}\n`;
+  host.files.set(`${paths.stateDir}/card-recover-${PASSED}-SHU-301.json`, { text: record, mode: 0o600, uid: 0, gid: 0 });
+  const { code, output } = await main(["auto", "--worker", "2"], host.io, PATHS);
+  assert.equal(output.skipped, "RECOVERED", JSON.stringify(output));
+  assert.equal(code, 0);
+  assert.equal(host.files.has(PATHS.pause), false, "no pause");
+  assert.equal(host.files.has(paths.lock), false, "the dead recovery's lock is released");
+  assert.equal(readStatus(host.io, paths).step, "recovered");
+  assert.equal(host.files.get(autoClaim(paths, REV, "SHU-301")).text, stopped, "the stopped PASS claim is untouched");
+  assert.equal(host.files.get(`${paths.stateDir}/card-recover-${PASSED}-SHU-301.json`).text, record, "the record stays as it was: never run again");
+  for (const [file, text] of Object.entries(others)) assert.equal(host.files.get(file).text, text, file);
+});
+
+test("Landing recovery: a recovery's status binds a dead lock only when its record belongs to the dead run; a later ordinary run that died keeps the fail-closed handling", async () => {
+  const { cardRunPaths } = await import("../service/card-run.mjs");
+  const source = recoverHost({ workerMax: 2, apart: true });
+  const w2land = cardRunPaths(2, LAND_PATHS);
+  let landing = null;
+  const rename = source.fs.renameSync;
+  source.fs.renameSync = (from, to) => {
+    const result = rename(from, to);
+    if (to === statusPath(w2land) && !landing) landing = source.files.get(to).text;
+    return result;
+  };
+  await autoRun({ io: source.io, paths: w2land });
+  // An earlier recovery left its landing status (its finished write failed) and
+  // its own record, claimed by another pid. A later ordinary run of worker 2
+  // then died before its first status write, holding its own unfinished claim.
+  const { host, paths } = await deadRunHost();
+  const stopped = `${JSON.stringify({ ...recoverClaim(), worker: 2 })}\n`;
+  host.files.set(autoClaim(paths, REV, "SHU-301"), { text: stopped, mode: 0o600, uid: 0, gid: 0 });
+  host.files.set(statusPath(paths), { text: landing, mode: 0o600, uid: 0, gid: 0 });
+  host.files.set(`${paths.stateDir}/card-recover-${PASSED}-SHU-301.json`, { text: `${JSON.stringify({ card: "SHU-301", state: "claimed", worker: 2, pid: DEAD_PID + 1 })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  const later = autoClaim(paths, REV, "SHU-305");
+  const laterText = `${JSON.stringify({ card: "SHU-305", revision: REV, claimed_at: "2026-11-27T18:00:00.000Z", worker: 2, pid: DEAD_PID })}\n`;
+  host.files.set(later, { text: laterText, mode: 0o600, uid: 0, gid: 0 });
+  const { output } = await main(["auto", "--worker", "2"], host.io, PATHS);
+  assert.notEqual(output.skipped, "RECOVERED", `the later run's unfinished claim is never passed over: ${JSON.stringify(output)}`);
+  assert.equal(host.files.has(paths.lock), true, "the dead lock is kept: the run it held is not proven");
+  assert.equal(host.files.get(later).text, laterText, "the later claim is not marked as if it were the recovery's");
+  assert.equal(host.files.get(autoClaim(paths, REV, "SHU-301")).text, stopped, "the stopped PASS claim is untouched");
+});
+
+test("Landing recovery: a landing token that cannot be used is reported before the one attempt is claimed, so a later start with the token recovers", async () => {
+  for (const [label, broken] of [
+    ["no token file", (host) => host.files.delete(LAND_PATHS.landEnv)],
+    ["a token file in the wrong custody", (host) => { host.files.get(LAND_PATHS.landEnv).mode = 0o640; }],
+    ["a token file without the token", (host) => { host.files.get(LAND_PATHS.landEnv).text = "OTHER=1\n"; }],
+  ]) {
+    const host = recoverHost();
+    const token = { ...host.files.get(LAND_PATHS.landEnv) };
+    const claim = claimText(host);
+    broken(host);
+    const first = await recoverStart(host);
+    assert.ok(first.skipped, `${label}: ${JSON.stringify(first)}`);
+    assert.equal(host.files.has(recoverFile()), false, `${label}: no recovery record is written`);
+    assert.equal(host.files.has(LAND_PATHS.lock), false, `${label}: the run lock is released`);
+    recoverUntouched(host, label, claim);
+    host.files.set(LAND_PATHS.landEnv, token);
+    const again = await recoverStart(host);
+    assert.equal(again.outcome, "LANDING_RECOVERY", `${label}: ${JSON.stringify(again)}`);
+    assert.equal(again.land.outcome, "MERGED", label);
+  }
+});
+
+test("Landing recovery: a pause that lands between the claim and the landing's first step leaves the one attempt for a later start", async () => {
+  const host = recoverHost();
+  const claim = claimText(host);
+  const write = host.fs.writeFileSync;
+  let armed = true;
+  host.fs.writeFileSync = (file, ...rest) => {
+    const result = write(file, ...rest);
+    if (armed && file === recoverFile()) { armed = false; write(LAND_PATHS.pause, "owner\n", { mode: 0o600 }); }
+    return result;
+  };
+  const first = await recoverStart(host);
+  assert.equal(first.skipped, "PAUSED", JSON.stringify(first));
+  assert.equal(host.files.has(recoverFile()), false, "the record is not consumed");
+  assert.equal(host.files.has(LAND_PATHS.lock), false, "the run lock is released");
+  assert.equal(readStatus(host.io, LAND_PATHS).step, "finished", "the run's status ends, so the watch never reads it as a run that died");
+  recoverUntouched(host, "paused", claim);
+  host.files.delete(LAND_PATHS.pause);
+  const again = await recoverStart(host);
+  assert.equal(again.outcome, "LANDING_RECOVERY", JSON.stringify(again));
+  assert.equal(again.land.outcome, "MERGED");
+});
+
+test("Landing recovery: the pull request listed at another head than it was read at is retried, never recorded; a competing pull request stays a refusal", async () => {
+  const host = recoverHost({ listedHead: "87".repeat(20) });
+  const claim = claimText(host);
+  const result = await recoverStart(host);
+  assert.equal(result.skipped, "RECOVER_UNREADABLE", JSON.stringify(result));
+  assert.equal(host.files.has(recoverFile()), false, "nothing is recorded, so a later start proves the new head");
+  recoverUntouched(host, "moved", claim);
+});
+
+test("Landing recovery: with two workers a proof that cannot be read now passes the card over for this start only; a card queued after it still waits", async () => {
+  // SHU-305 is apart from SHU-301: this start runs it instead.
+  const host = recoverHost({ workerMax: 2, apart: true, pullsStatus: 503, onTick: passFor("SHU-305") });
+  const result = await recoverStart(host);
+  assert.notEqual(result.skipped, "RECOVER_UNREADABLE", `the start goes on to another card: ${JSON.stringify(result)}`);
+  assert.equal(result.card, "SHU-305", JSON.stringify(result));
+  assert.equal(host.files.has(recoverFile()), false, "nothing is recorded for SHU-301: the next start proves it again");
+  const config = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+  const later = await nextCard(host.io, LAND_PATHS, config, REV);
+  assert.equal(later.recover?.reviewed_head, PASSED, `a later start tries SHU-301 again: ${JSON.stringify(later)}`);
+  // A card that builds on SHU-301 is never selected while SHU-301 is passed over.
+  const after = { ...config, card_lanes: config.card_lanes.map((lane) => (lane.id === "SHU-305" ? { ...lane, after: ["SHU-301"] } : lane)) };
+  const behind = recoverHost({ workerMax: 2, apart: true, pullsStatus: 503 });
+  behind.files.set(B2_CONFIG_FILE, { text: JSON.stringify(after), mode: 0o644, uid: 0, gid: 0 });
+  const held = await recoverStart(behind);
+  assert.equal(held.skipped, "RECOVER_UNREADABLE", JSON.stringify(held));
+  assert.equal(behind.files.has(autoClaim(LAND_PATHS, REV, "SHU-305")), false, "the card queued after it is not run");
+});
+
+// Landing recovery across installs: a run stopped under an earlier installed
+// revision keeps its claim under that revision's name, and the start at the
+// current revision finds no claim of its own (or only one it cannot recover).
+const CARRIED_REV = "0c".repeat(20);
+const CARRIED_REV_2 = "0b".repeat(20);
+// The stopped claim moved under an earlier revision: none (or the given one) at REV.
+function carriedHost(options = {}) {
+  const host = recoverHost(options);
+  const stopped = JSON.parse(claimText(host));
+  host.files.delete(autoClaim(LAND_PATHS, REV, "SHU-301"));
+  const older = (revision, fields = {}) => {
+    const file = autoClaim(LAND_PATHS, revision, "SHU-301");
+    host.files.set(file, { text: `${JSON.stringify({ ...stopped, revision, ...fields })}\n`, mode: 0o600, uid: 0, gid: 0 });
+    return file;
+  };
+  host.olderClaim = older(CARRIED_REV, options.older ?? {});
+  host.olderText = host.files.get(host.olderClaim).text;
+  if (options.oldest) host.oldestClaim = older(CARRIED_REV_2, options.oldest);
+  if (options.current) host.files.set(autoClaim(LAND_PATHS, REV, "SHU-301"), { text: `${JSON.stringify({ card: "SHU-301", revision: REV, ...options.current })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  host.config = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+  return host;
+}
+
+test("Landing recovery: a passed run stopped under an earlier installed revision, with no claim at this one, is recovered once and never run again", async () => {
+  const host = carriedHost();
+  const next = await nextCard(host.io, LAND_PATHS, host.config, REV);
+  assert.equal(next.id, "SHU-301");
+  assert.equal(next.recover?.revision, CARRIED_REV, `the earlier revision's stopped claim is recovered, not a fresh run: ${JSON.stringify(next)}`);
+  const result = await recoverStart(host);
+  assert.equal(result.outcome, "LANDING_RECOVERY", JSON.stringify(result));
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(host.land.merges, 1);
+  assert.equal(host.ticks, 0, "nothing armed or built");
+  const record = recoverRecord(host);
+  assert.equal(record.state, "finished");
+  assert.equal(record.revision, CARRIED_REV, "the record names the revision the run stopped under");
+  assert.equal(record.recover_of, EPISODE);
+  assert.equal(host.files.get(host.olderClaim).text, host.olderText, "the stopped claim is kept as it was");
+  assert.equal(host.files.has(autoClaim(LAND_PATHS, REV, "SHU-301")), false, "no claim is written at this revision");
+  const again = await recoverStart(host);
+  assert.notEqual(again.outcome, "LANDING_RECOVERY", JSON.stringify(again));
+  assert.equal(host.land.merges, 1, "a second start lands nothing");
+});
+
+test("Landing recovery: a stop under an earlier revision is recovered when this revision's own claim is a start that was refused", async () => {
+  const host = carriedHost({ current: { claimed_at: "2026-11-27T10:00:00.000Z", outcome: "REFUSED", ok: false, reason: "CARD_RUN_CARD_OWNED: SHU-301 is assigned" } });
+  const current = host.files.get(autoClaim(LAND_PATHS, REV, "SHU-301")).text;
+  const result = await recoverStart(host);
+  assert.equal(result.outcome, "LANDING_RECOVERY", JSON.stringify(result));
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(recoverRecord(host).revision, CARRIED_REV);
+  assert.equal(host.files.get(autoClaim(LAND_PATHS, REV, "SHU-301")).text, current, "this revision's claim is kept as it was");
+  assert.equal(host.files.get(host.olderClaim).text, host.olderText);
+});
+
+test("Landing recovery: across several earlier revisions only the newest stopped run is recovered, and with two workers it runs beside other cards", async () => {
+  const OLD_HEAD = "2".repeat(40);
+  const host = carriedHost({ workerMax: 2, oldest: { claimed_at: "2026-09-01T09:00:00.000Z", reviewed_head: OLD_HEAD, activation_id: "shu-301-run-20260901T090000Z" } });
+  const next = await nextCard(host.io, LAND_PATHS, host.config, REV);
+  assert.equal(next.recover?.revision, CARRIED_REV, JSON.stringify(next));
+  assert.equal(next.recover?.reviewed_head, PASSED);
+  const result = await recoverStart(host);
+  assert.equal(result.outcome, "LANDING_RECOVERY", JSON.stringify(result));
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(host.files.has(recoverFile(OLD_HEAD)), false, "the superseded head is never proven or recorded");
+});
+
+test("Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before", async () => {
+  // Off: the earlier stop is not looked at, exactly as before recovery existed.
+  const off = carriedHost({ on: false });
+  assert.deepEqual(await nextCard(off.io, LAND_PATHS, off.config, REV), { id: "SHU-301" });
+  // Its one recovery was refused: no second one.
+  const refused = carriedHost();
+  refused.files.set(recoverFile(), { text: `${JSON.stringify({ card: "SHU-301", revision: CARRIED_REV, reviewed_head: PASSED, state: "finished", land: null, refused: "RECOVER_NOT_ELIGIBLE", reason: "test" })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  assert.deepEqual(await nextCard(refused.io, LAND_PATHS, refused.config, REV), { id: "SHU-301" });
+  // A claim for another card, another repository, or naming another revision than its file proves nothing.
+  for (const [label, fields] of [["another repository", { repo: "someone/fork" }], ["a revision its file does not name", { revision: CARRIED_REV_2 }], ["a BLOCK", { outcome: "BLOCK" }]]) {
+    const host = carriedHost({ older: fields });
+    assert.deepEqual(await nextCard(host.io, LAND_PATHS, host.config, REV), { id: "SHU-301" }, label);
   }
 });

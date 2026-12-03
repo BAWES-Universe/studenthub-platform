@@ -7,6 +7,7 @@ import {
   ORGANIZATION_FIELD_CONTRACT, ORGANIZATION_FIELDS_BY_AUDIENCE, type OrganizationDeletionRecords,
 } from "@studenthub/organizations";
 import { createGatewayServer, createLoginApplication } from "../src/index.js";
+import { errorPage } from "../src/shell/error-pages.js";
 import { createContextNavigation, type ContextNavigation } from "../src/context-navigation.js";
 import type { BrowserLoginApplication } from "../src/web-ui.js";
 
@@ -86,12 +87,15 @@ test("OVW_LINKS actions and sub-organizations follow the active role", async (t)
   const f = await fixture(t); const owner = await (await f.get("/organization/org-a")).text();
   assert.match(owner, /href="\/organization\/org-a\/edit">Edit company details</, "OVW_LINKS owner sees Edit");
   assert.match(owner, /href="\/organization\/org-a\/stores">Stores</); assert.match(owner, /href="\/organization\/org-a1">/);
+  assert.match(owner, /href="\/organization\/org-a\/candidates">Candidates</, "OVW_LINKS owner sees Candidates");
   const staff = await (await f.get("/organization/org-a?role=staff")).text();
   assert.doesNotMatch(staff, />Edit company details</, "OVW_LINKS staff has no Edit"); assert.match(staff, />Stores</);
   for (const role of ["recruiter", "admin"]) {
     const body = await (await f.get(`/organization/org-a?role=${role}`)).text();
     assert.doesNotMatch(body, />Edit company details</); assert.match(body, />Stores</);
+    assert.match(body, /href="\/organization\/org-a\/candidates">Candidates</, `OVW_LINKS ${role} sees Candidates`);
   }
+  assert.match(staff, /href="\/organization\/org-a\/candidates">Candidates</, "OVW_LINKS staff sees Candidates");
 });
 
 test("OVW_ESCAPE company names are escaped", async (t) => {
@@ -111,7 +115,7 @@ test("OVW_DEGRADE unavailable data is a notice and failures are plain 503 pages"
 
 test("OVW_PASSTHROUGH reserved and nested organization routes pass through", async (t) => {
   const calls: URLSearchParams[] = []; const f = await fixture(t, { calls });
-  const fallback = '{"ok":false,"error":"not_found"}';
+  const fallback = errorPage("not-found").html; // the gateway's unknown-path answer for a browser (U-07)
   const post = await f.request("/organization/org-a", true, "POST");
   assert.equal(post.status, 404); assert.equal(await post.text(), fallback, "OVW_PASSTHROUGH POST /organization/org-a bytes");
   const passthroughs = [

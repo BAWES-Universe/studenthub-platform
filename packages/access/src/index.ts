@@ -1,4 +1,5 @@
 export * from "./grant-catalogue.js";
+export * from "./grant-catalogue-view.js";
 export * from "./grant-change.js";
 export * from "./grant-service.js";
 export * from "./invitations.js";
@@ -6,7 +7,10 @@ export * from "./invitation-mail.js";
 export * from "./invitation-service.js";
 export * from "./company-contacts.js";
 export * from "./store-access.js";
+export * from "./store-grant.js";
 export * from "./account-pause.js";
 export * from "./abuse.js";
 export * from "./staff-view.js";
 export * from "./company-registration.js";
+export * from "./account-sessions.js";
+export * from "./report-access.js";

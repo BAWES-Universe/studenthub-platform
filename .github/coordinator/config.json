@@ -54,8 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-685",
-      "SHU-686"
+      "SHU-842",
+      "SHU-843",
+      "SHU-844"
     ]
   },
   "adapter_pause_map": {},
@@ -10224,6 +10225,565 @@
         "apps/gateway/test/reference-data-page.test.ts",
         "apps/gateway/test/reference-data-page-mutations.mjs"
       ]
+    },
+    {
+      "id": "SHU-698",
+      "authorization_ref": "SHU-698",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), release matrix C-08: the invitation detail page at /recruit/invitations/:id with the same accept, decline and seen actions as the list, over the existing recruitInvitations mine(); edits only invitations-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-699.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/invitations-http.ts",
+        "apps/gateway/test/recruit-invitation-detail.test.ts",
+        "apps/gateway/test/recruit-invitation-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/invitations-http.ts",
+        "apps/gateway/test/recruit-invitation-detail.test.ts",
+        "apps/gateway/test/recruit-invitation-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-699",
+      "authorization_ref": "SHU-699",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), release matrix C-09: the read-only interview detail page at /recruit/interviews/:id over the existing recruitInterviews mine(); edits only interviews-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-698.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-interview-detail.test.ts",
+        "apps/gateway/test/recruit-interview-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-interview-detail.test.ts",
+        "apps/gateway/test/recruit-interview-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-734",
+      "authorization_ref": "SHU-734",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), release matrix C-09: the read-only interview detail page at /recruit/interviews/:id over the existing recruitInterviews mine(); edits only interviews-http.ts and its own tests, adds no route. Re-queues SHU-699, whose landing stopped on a CI runner port clash and whose landing repair ended without a verdict; SHU-699 never lands. It waits on nothing and shares no path with SHU-735.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-interview-detail.test.ts",
+        "apps/gateway/test/recruit-interview-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-interview-detail.test.ts",
+        "apps/gateway/test/recruit-interview-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-735",
+      "authorization_ref": "SHU-735",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix C-16 detail half: the read-only experience certificate detail page at /profile/certificates/:assignment over the existing certificates own(); edits only certificates-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-734.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/certificates-http.ts",
+        "apps/gateway/test/certificate-detail.test.ts",
+        "apps/gateway/test/certificate-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/certificates-http.ts",
+        "apps/gateway/test/certificate-detail.test.ts",
+        "apps/gateway/test/certificate-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-739",
+      "authorization_ref": "SHU-739",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix O-05 detail half: the read-only store detail page at /organization/:orgId/stores/:storeId over the existing organizationStores list(); edits only stores-page.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-740.",
+      "initial_build_paths": [
+        "apps/gateway/src/organizations/stores-page.ts",
+        "apps/gateway/test/organization-store-detail.test.ts",
+        "apps/gateway/test/organization-store-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/organizations/stores-page.ts",
+        "apps/gateway/test/organization-store-detail.test.ts",
+        "apps/gateway/test/organization-store-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-740",
+      "authorization_ref": "SHU-740",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix A-07: the read-only reference data entry page at /reference-data/:catalogue/:id over the existing catalogue resolveHistorical(); edits only reference-data-page.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-739.",
+      "initial_build_paths": [
+        "apps/gateway/src/reference-data-page.ts",
+        "apps/gateway/test/reference-data-entry.test.ts",
+        "apps/gateway/test/reference-data-entry-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reference-data-page.ts",
+        "apps/gateway/test/reference-data-entry.test.ts",
+        "apps/gateway/test/reference-data-entry-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-748",
+      "authorization_ref": "SHU-748",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix O-06 note page: the read-only company note page at /organization/:orgId/notes/:noteId over the existing organizationNotes list(); edits only notes-page.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-749, SHU-754 or SHU-755.",
+      "initial_build_paths": [
+        "apps/gateway/src/organizations/notes-page.ts",
+        "apps/gateway/test/organization-note-detail.test.ts",
+        "apps/gateway/test/organization-note-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/organizations/notes-page.ts",
+        "apps/gateway/test/organization-note-detail.test.ts",
+        "apps/gateway/test/organization-note-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-749",
+      "authorization_ref": "SHU-749",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix O-12: the read-only company pay contracts page at /organization/:orgId/contracts over the existing payContracts listCompany(), company terms only; edits only pay-contracts-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-748, SHU-754 or SHU-755.",
+      "initial_build_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contracts-page.test.ts",
+        "apps/gateway/test/organization-contracts-page-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contracts-page.test.ts",
+        "apps/gateway/test/organization-contracts-page-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-754",
+      "authorization_ref": "SHU-754",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix C-16 detail half: the read-only experience certificate detail page at /profile/certificates/:assignment over the existing certificates own(); edits only certificates-http.ts and its own tests, adds no route. Re-queues SHU-735, whose build was never reviewed and whose branch the box will not move; SHU-735 never lands. It waits on nothing and shares no path with SHU-748, SHU-749 or SHU-755.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/certificates-http.ts",
+        "apps/gateway/test/certificate-detail.test.ts",
+        "apps/gateway/test/certificate-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/certificates-http.ts",
+        "apps/gateway/test/certificate-detail.test.ts",
+        "apps/gateway/test/certificate-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-755",
+      "authorization_ref": "SHU-755",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix A-07: the read-only reference data entry page at /reference-data/:catalogue/:id over the existing catalogue resolveHistorical(); edits only reference-data-page.ts and its own tests, adds no route. Re-queues SHU-740, whose run expired before its review and whose branch the box will not move; SHU-740 never lands. It waits on nothing and shares no path with SHU-748, SHU-749 or SHU-754.",
+      "initial_build_paths": [
+        "apps/gateway/src/reference-data-page.ts",
+        "apps/gateway/test/reference-data-entry.test.ts",
+        "apps/gateway/test/reference-data-entry-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reference-data-page.ts",
+        "apps/gateway/test/reference-data-entry.test.ts",
+        "apps/gateway/test/reference-data-entry-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-771",
+      "authorization_ref": "SHU-771",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "documentation, risk R1: the pay contracts package README at packages/pay-contracts/README.md, describing each source module, where the gateway composes it and how it is built and tested; writes only that file. It waits on nothing and shares no path with SHU-748, SHU-749, SHU-754 or SHU-755.",
+      "initial_build_paths": [
+        "packages/pay-contracts/README.md"
+      ],
+      "revision_paths": [
+        "packages/pay-contracts/README.md"
+      ]
+    },
+    {
+      "id": "SHU-784",
+      "authorization_ref": "SHU-784",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix O-06 note page: the read-only company note page at /organization/:orgId/notes/:noteId over the existing organizationNotes list(); edits only notes-page.ts and its own tests, adds no route. Re-queues SHU-748, whose run passed review but stopped at landing and whose card the box will not run again; SHU-748 never lands. It also repairs the browser /notes/receipts check: an HTML 404 like any unserved path, the JSON fallback under Accept: application/json, and the receipt API unchanged. It waits on nothing and shares no path with SHU-785 or SHU-786.",
+      "initial_build_paths": [
+        "apps/gateway/src/organizations/notes-page.ts",
+        "apps/gateway/test/organization-note-detail.test.ts",
+        "apps/gateway/test/organization-note-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/organizations/notes-page.ts",
+        "apps/gateway/test/organization-note-detail.test.ts",
+        "apps/gateway/test/organization-note-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-785",
+      "authorization_ref": "SHU-785",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix O-12: the read-only company pay contracts page at /organization/:orgId/contracts over the existing payContracts listCompany(), company terms only; edits only pay-contracts-http.ts and its own tests, adds no route. Re-queues SHU-749, whose run passed review but stopped at landing and whose card the box will not run again; SHU-749 never lands. It waits on nothing and shares no path with SHU-784 or SHU-786.",
+      "initial_build_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contracts-page.test.ts",
+        "apps/gateway/test/organization-contracts-page-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contracts-page.test.ts",
+        "apps/gateway/test/organization-contracts-page-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-786",
+      "authorization_ref": "SHU-786",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), release matrix A-07: the read-only reference data entry page at /reference-data/:catalogue/:id over the existing catalogue resolveHistorical(); edits only reference-data-page.ts and its own tests, adds no route. Re-queues SHU-755, whose run passed review but stopped at landing and whose card the box will not run again; SHU-755 never lands. It waits on nothing and shares no path with SHU-784 or SHU-785.",
+      "initial_build_paths": [
+        "apps/gateway/src/reference-data-page.ts",
+        "apps/gateway/test/reference-data-entry.test.ts",
+        "apps/gateway/test/reference-data-entry-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reference-data-page.ts",
+        "apps/gateway/test/reference-data-entry.test.ts",
+        "apps/gateway/test/reference-data-entry-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-796",
+      "authorization_ref": "SHU-796",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), release matrix O-09 and A-08 suggestion half: the read-only pipeline card page at /recruit/staff/requests/:requestId/cards/:cardId over the existing pipeline view(), inheriting the pipeline page authorization; legacy staff GET v1/suggestion/<id>; no form; edits only pipeline-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-797.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/pipeline-http.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail.test.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/pipeline-http.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail.test.ts",
+        "apps/gateway/test/recruit-pipeline-card-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-797",
+      "authorization_ref": "SHU-797",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane A3 detail half: the read-only company contact page at /workspace/companies/:orgId/contacts/:contactId over the existing contacts view(), inheriting the contacts list authorization; legacy staff GET v1/company-contact/<id>; no form; edits only company-contacts.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-796.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/company-contacts.ts",
+        "apps/gateway/test/company-contact-detail.test.ts",
+        "apps/gateway/test/company-contact-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/company-contacts.ts",
+        "apps/gateway/test/company-contact-detail.test.ts",
+        "apps/gateway/test/company-contact-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-802",
+      "authorization_ref": "SHU-802",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "pay lane, release matrix O-12 detail half: the read-only company contract page at /organization/:orgId/contracts/:contractId over the existing pay contracts listCompany(), inheriting the contracts page authorization, company terms only; legacy company GET v1/contract/<id>; no form; edits only pay-contracts-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-803 or SHU-804.",
+      "initial_build_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contract-detail.test.ts",
+        "apps/gateway/test/organization-contract-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/pay-contracts-http.ts",
+        "apps/gateway/test/organization-contract-detail.test.ts",
+        "apps/gateway/test/organization-contract-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-803",
+      "authorization_ref": "SHU-803",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), interviews R5 detail half: the read-only request interview page at /recruit/requests/:requestId/interviews/:interviewId over the existing interviews forRequest(), inheriting the request interviews page authorization and its internal-note rule; legacy staff GET v1/interview-evaluation/<id>; no form; edits only interviews-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-802 or SHU-804.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-request-interview-detail.test.ts",
+        "apps/gateway/test/recruit-request-interview-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/interviews-http.ts",
+        "apps/gateway/test/recruit-request-interview-detail.test.ts",
+        "apps/gateway/test/recruit-request-interview-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-804",
+      "authorization_ref": "SHU-804",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), background records detail half: the read-only record page at /profile/background/:kind/:id over the existing profile records background(), the owner always the session's person; legacy candidate GET v1/candidate-education|experience|link/<id>; no form; edits only profile-records-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-802 or SHU-803.",
+      "initial_build_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-807",
+      "authorization_ref": "SHU-807",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane, release matrix O-01 companion (staff detail half): the read-only company sign-up page at /admin/access/registrations/:registrationId over the existing registrations queue(), inheriting the queue authorization (mayReviewRegistrations, unknown-path 404 for everyone else); legacy staff GET v1/companies/<id>; no form, the review POST unchanged; edits only company-registration.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-808 or SHU-809.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-808",
+      "authorization_ref": "SHU-808",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), release matrix A-08 request sub-slice: the read-only request note page at /recruit/staff/requests/:requestId/notes/:noteId over the existing checklist notes(), inheriting the request notes page authorization; legacy staff GET v1/notes/<id>; no form; edits only checklist-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-807 or SHU-809.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/checklist-http.ts",
+        "apps/gateway/test/recruit-request-note-detail.test.ts",
+        "apps/gateway/test/recruit-request-note-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/checklist-http.ts",
+        "apps/gateway/test/recruit-request-note-detail.test.ts",
+        "apps/gateway/test/recruit-request-note-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-809",
+      "authorization_ref": "SHU-809",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), staff job application detail half: the read-only application page at /recruit/staff/jobs/:jobId/applications/:applicationId over the existing jobs staffJob(), inheriting the staff job page authorization; legacy staff GET v1/jobs/interests/<id>; no form; edits only jobs-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-807 or SHU-808.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/jobs-http.ts",
+        "apps/gateway/test/recruit-job-application-detail.test.ts",
+        "apps/gateway/test/recruit-job-application-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/jobs-http.ts",
+        "apps/gateway/test/recruit-job-application-detail.test.ts",
+        "apps/gateway/test/recruit-job-application-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-811",
+      "authorization_ref": "SHU-811",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix A-18 companion (line detail half): the read-only Finance transfer line page at /finance/transfers/:transferId/lines/:lineId over the existing transfer() read, inheriting the transfer page authorization (StudentHub finance only, not found for everyone else); legacy admin TransferCandidateController::actionView; no form; edits only finance-transfers-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-812 or SHU-813.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/finance-transfers-http.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/finance-transfers-http.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-812",
+      "authorization_ref": "SHU-812",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix O-13 companion (company line detail half): the read-only company transfer line page at /organization/:orgId/transfers/:transferId/lines/:lineId over the existing transfer() read, inheriting the company transfer page authorization; shows what the company owes, never the salary; legacy company TransferController::actionView and status TransferCandidateController::actionView; no form; edits only invoices-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-811 or SHU-813.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-813",
+      "authorization_ref": "SHU-813",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix A-20 companion (company half): the read-only settled company page at /finance/settled/:orgId over the existing settled() read, inheriting the settled page authorization (StudentHub finance only); balances only, a deleted company named without a link; legacy admin CompanyController::actionView; no form; edits only finance-settled-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-811 or SHU-812.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-821",
+      "authorization_ref": "SHU-821",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), background records detail half: the read-only record page at /profile/background/:kind/:id over the existing profile records background(), the owner always the session's person; legacy candidate GET v1/candidate-education|experience|link/<id>; no form; edits only profile-records-http.ts and its own tests, adds no route. Re-queues SHU-804, whose run stopped after a review that held on two unpinned acceptance cases (now pinned) and whose branch carries commits card-prepare never moves; SHU-804 never lands. It waits on nothing and shares no path with SHU-811, SHU-812 or SHU-813.",
+      "initial_build_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-824",
+      "authorization_ref": "SHU-824",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane, release matrix O-01 companion (staff detail half): the read-only company sign-up page at /admin/access/registrations/:registrationId over the existing registrations queue(), inheriting the queue authorization (mayReviewRegistrations, unknown-path 404 for everyone else); legacy staff GET v1/companies/<id>; no form, the review POST unchanged; edits only company-registration.ts and its own tests, adds no route. Re-queues SHU-807, whose review passed but whose landing stopped and whose one landing recovery ended on a review-bot thread no independent lane judged, and whose branch carries commits card-prepare never moves; SHU-807 never lands. It waits on nothing and shares no path with SHU-811, SHU-812, SHU-813 or SHU-821.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-828",
+      "authorization_ref": "SHU-828",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix O-13 companion (company line detail half): the read-only company transfer line page at /organization/:orgId/transfers/:transferId/lines/:lineId over the existing transfer() read, inheriting the company transfer page authorization; shows what the company owes, never the salary; legacy company TransferController::actionView and status TransferCandidateController::actionView; no form; edits only invoices-http.ts and its own tests, adds no route. Re-queues SHU-812, whose review passed but whose landing stopped when a CI job hung until it timed out, a stop with no landing recovery, and whose branch carries commits card-prepare never moves; SHU-812 never lands. It waits on nothing and shares no path with SHU-829.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-829",
+      "authorization_ref": "SHU-829",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix A-20 companion (company half): the read-only settled company page at /finance/settled/:orgId over the existing settled() read, inheriting the settled page authorization (StudentHub finance only); balances only, a deleted company named without a link; legacy admin CompanyController::actionView; no form; edits only finance-settled-http.ts, its own tests and the one FINANCE_SETTLED_GATE entry in billing-finance-settled-http.test.ts that its acceptance allows, adds no route. Re-queues SHU-813, whose run stopped on a contract conflict between its valid-id read and that list test, which it could not edit; SHU-813 never lands. It waits on nothing and shares no path with SHU-828.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs",
+        "apps/gateway/test/billing-finance-settled-http.test.ts"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs",
+        "apps/gateway/test/billing-finance-settled-http.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-834",
+      "authorization_ref": "SHU-834",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), background records detail half: the read-only record page at /profile/background/:kind/:id over the existing profile records background(), the owner always the session's person, an education record's university, degree and major named from the catalogue as the background page names them; legacy candidate GET v1/candidate-education|experience|link/<id>; no form; edits only profile-records-http.ts and its own tests, adds no route. Re-queues SHU-821, whose review passed but whose landing stopped when main moved under it in every round, a stop with no landing recovery, and whose education detail printed raw catalogue ids because its contract banned every options call (now allowed for an education record and pinned); SHU-821 never lands. It waits on nothing and shares no path with SHU-828 or SHU-829.",
+      "initial_build_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-842",
+      "authorization_ref": "SHU-842",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), campaigns detail half: the read-only campaign page at /communications/campaigns/:id over the existing campaignsPage(), staff only as on the campaigns page; legacy admin CampaignController::actionView; no form; edits only reports/campaigns-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-843 or SHU-844.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/campaigns-http.ts",
+        "apps/gateway/test/campaigns-campaign-detail.test.ts",
+        "apps/gateway/test/campaigns-campaign-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/campaigns-http.ts",
+        "apps/gateway/test/campaigns-campaign-detail.test.ts",
+        "apps/gateway/test/campaigns-campaign-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-843",
+      "authorization_ref": "SHU-843",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), staff activity detail half: the read-only page for one staff member at /workspace/statistics/recruiters/:principalId over the existing recruiters() for the same from and to range, staff only as on the recruiters page; legacy admin staff view totals (admin/models/Staff.php); no form but the range form; edits only reports/statistics-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-842 or SHU-844.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-recruiter-detail.test.ts",
+        "apps/gateway/test/statistics-recruiter-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-recruiter-detail.test.ts",
+        "apps/gateway/test/statistics-recruiter-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-844",
+      "authorization_ref": "SHU-844",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 5 (platform), integration register detail half: the read-only page for one register entry at /platform/integrations/:id over the existing open(), operator admins only and the gateway's unknown-path answer for everyone else, as on the register page; never a credential; edits only platform/integrations-page.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-842 or SHU-843.",
+      "initial_build_paths": [
+        "apps/gateway/src/platform/integrations-page.ts",
+        "apps/gateway/test/platform-integration-detail.test.ts",
+        "apps/gateway/test/platform-integration-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/platform/integrations-page.ts",
+        "apps/gateway/test/platform-integration-detail.test.ts",
+        "apps/gateway/test/platform-integration-detail-mutations.mjs"
+      ]
     }
   ],
   "review_lanes": [
@@ -10243,5 +10803,10 @@
     "product_label": "box:product-review",
     "label": "coordinator:queue-config",
     "max_heads_per_pr": 3
+  },
+  "comment_continuations": {
+    "SHU-304": [
+      "SHU-711"
+    ]
   }
 }

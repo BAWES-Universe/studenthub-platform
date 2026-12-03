@@ -20,7 +20,7 @@ import {
   episodeVerdict,
 } from "../single-run-activation.mjs";
 import { createReceipt, nextReceiptState, validateReceipt, verifyReviewOnlyPull, receiptCommentBody, parseReceiptsFromComments, RECEIPT_IMMUTABLE_FIELDS,
-  foreignReviewReceipt, foreignReviewDisposition } from "../reconcile.mjs";
+  foreignReviewReceipt, foreignReviewDisposition, endedEpisodeSupervisorSockets, settledSupervisorAnswer, crossCardHoldCommentId } from "../reconcile.mjs";
 import { resolveReviewOnlyLane, fixtureReviewTests } from "../workspace-scope.mjs";
 import { readPullChange, reviewRule, REVIEW_ONLY_VERDICT_RULE, STRICT_REVIEW_RULE } from "../review-change.mjs";
 import { REVIEW_ONLY_BRIEF } from "../card-contracts.mjs";
@@ -1011,4 +1011,353 @@ test("foreign review receipt: the armed episode's own receipt, or one at the app
   assert.equal(foreignReviewDisposition({ ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM" }, null), "hold", "a bare MISSING_CLAIM is not proof of absence");
   assert.equal(foreignReviewDisposition({ ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", detail_code: "NO_RECORDS" }, null), "release", "affirmative absence");
   assert.equal(foreignReviewDisposition(null, "COMPLETED"), "release", "a finished run bound to attempt and head");
+});
+
+// SHU-71, 23 Nov: with two card workers each coordinator reconciles only its own
+// card, so SHU-304's review stuck at LAUNCH_UNKNOWN after its episode ended held
+// the review gate for SHU-698 and SHU-699. Another worker's tick now asks the
+// supervisor about it over status only once the episode has certainly ended, and
+// releases it only on positive evidence; anything else leaves it holding.
+async function endedEpisodeTick(answer, { episode = "shu-304-run-20260909T230000Z", env = {} } = {}) {
+  const { createEpisodeHarness } = await import("./fixture/episode-harness.mjs");
+  const h = createEpisodeHarness({ configOverrides: { workers: { max: 2 }, dispatch_scope: { issue_ids: ["SHU-140"] } },
+    extraNodes: [{ id: "uuid-SHU-304", identifier: DESK, title: "review desk", state: { name: "Todo" }, priorityLabel: "Low",
+      labels: { nodes: [{ name: "repo:platform" }] }, assignee: null, delegate: null, parent: null, relations: { nodes: [] } }] });
+  const made = createReceipt({ receipt_version: "1.1.0", issue_id: DESK, authorization_ref: DESK, requested_worker: "codex-verifier",
+    role: "review", runtime: "codex-cli", repo: REPO, branch: "feature/reviewed", target_sha: HEAD,
+    workspace_scope: "full", scope_phase: "review", episode_id: episode, review_base_sha: BASE });
+  assert.ok(made.ok, JSON.stringify(made.errors));
+  const unknown = nextReceiptState(made.receipt, { type: "launch" }).receipt;
+  h.comments.push({ body: receiptCommentBody(unknown), createdAt: unknown.last_activity });
+  const operations = [], sockets = [];
+  const mine = () => h.comments.filter((c) => c.body.includes(unknown.attempt_id)).length;
+  const before = mine();
+  const run = await h.runTick({ env: { SHU_SUPERVISOR_SECRET: SUPERVISOR_SECRET, ...env }, io: {
+    supervisorTransport: async ({ request, socketPath }) => { operations.push(request.operation); sockets.push(socketPath); if (answer instanceof Error) throw answer; return answer(request.order, socketPath); } } });
+  return { h, unknown, operations, sockets, run, written: mine() - before };
+}
+
+// Every card worker's supervisor is asked, over status only.
+const statusOnEveryWorker = (operations) => {
+  assert.equal(operations.length, endedEpisodeSupervisorSockets({}).length, "one status per card worker's supervisor");
+  assert.ok(operations.every((op) => op === "status"), "status only, never submit");
+};
+
+test("SHU71_ENDED_EPISODE_REVIEW_SETTLED: another card's review from an ended episode is released only on the supervisor's positive evidence", async () => {
+  for (const [label, answer, stage] of [
+    ["durable COMPLETED", (order) => supervisorAnswer(order), "COMPLETED"],
+    ["durable FAILED", (order) => supervisorAnswer(order, { stage: "FAILED", result: null }), "FAILED"],
+  ]) {
+    const { h, unknown, operations, run, written } = await endedEpisodeTick(answer);
+    try {
+      const held = h.receiptFor(unknown.attempt_id);
+      assert.equal(held.stage, "HOLD", `${label}\n${run.text}`);
+      assert.ok(held.notes.some((n) => n.startsWith(`held: ENDED_EPISODE_REVIEW: review from episode shu-304-run-20260909T230000Z, which has ended; released on the supervisor's durable ${stage} record`)), `SHU71_DURABLE_DISPOSITION: ${JSON.stringify(held.notes)}`);
+      assert.equal(held.verdict_stage ?? null, null, `${label}: the verdict is never applied`);
+      assert.equal(written, 1, `${label}: one receipt written`);
+      statusOnEveryWorker(operations);
+      assert.equal(h.launched.length, 0, `${label}: nothing launched this tick`);
+      assert.deepEqual(h.pauses, [], `${label}: no adapter paused`);
+      assert.match(run.text, /dispatch: DEFERRED — lifecycle transitions were persisted this run/);
+    } finally { h.cleanup(); }
+  }
+  // A refusal releases nothing across workers: another store may hold the run.
+  const refused = await endedEpisodeTick(() => ({ ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", detail_code: "NO_RECORDS", reason: "supervisor refused this attempt and holds no record of it" }));
+  try {
+    assert.equal(refused.h.receiptFor(refused.unknown.attempt_id).stage, "LAUNCH_UNKNOWN", "SHU71_UNATTRIBUTED_REFUSAL_HOLDS");
+    assert.equal(refused.written, 0);
+  } finally { refused.h.cleanup(); }
+});
+
+test("SHU71_ENDED_EPISODE_OWNING_SUPERVISOR: the worker that ran the review answers for it, whichever worker ticks", async () => {
+  const owner = "/srv/shu/state/workspaces/supervisor.sock";
+  const bare = { ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", reason: "supervisor attempt unavailable" };
+  const refused = { ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", detail_code: "NO_RECORDS", reason: "supervisor refused this attempt and holds no record of it" };
+  assert.ok(endedEpisodeSupervisorSockets({ SHU_SUPERVISOR_SOCKET: "/srv/shu/state/workspaces/w2/supervisor.sock" }).includes(owner), "worker 1's socket is asked from worker 2");
+  assert.equal(endedEpisodeSupervisorSockets({ SHU_SUPERVISOR_SOCKET: owner }).length, endedEpisodeSupervisorSockets({}).length, "the own socket is asked once");
+  // 24 Nov: worker 2 ticks, its own supervisor never saw b760441e, worker 1 holds the durable FAILED run.
+  const failed = await endedEpisodeTick((order, socket) => socket === owner ? supervisorAnswer(order, { stage: "FAILED", result: null }) : bare);
+  try {
+    const held = failed.h.receiptFor(failed.unknown.attempt_id);
+    assert.equal(held.stage, "HOLD", failed.run.text);
+    assert.ok(held.notes.some((n) => n.includes("released on the supervisor's durable FAILED record")), JSON.stringify(held.notes));
+    assert.ok(failed.sockets.includes(owner));
+    statusOnEveryWorker(failed.operations);
+  } finally { failed.h.cleanup(); }
+  const unreachable = { ok: false, stage: "HOLD", reason: "supervisor unavailable; direct spawn is forbidden" };
+  for (const [label, ownerAnswer, otherAnswer] of [
+    ["the owner still runs it, another refuses", (order) => supervisorAnswer(order, { stage: "RUNNING", result: null }), refused],
+    ["the owner reports another head, another refuses", (order) => supervisorAnswer(order, { target_sha: "b".repeat(40) }), refused],
+    ["a refusal elsewhere while the possible owner cannot be reached", () => unreachable, refused],
+    ["a refusal elsewhere while the possible owner's records cannot be read", () => bare, refused],
+    ["a local refusal while another worker cannot be reached", () => refused, unreachable],
+  ]) {
+    const live = await endedEpisodeTick((order, socket) => socket === owner ? ownerAnswer(order) : otherAnswer, { env: { SHU_SUPERVISOR_SOCKET: owner } });
+    try {
+      assert.equal(live.h.receiptFor(live.unknown.attempt_id).stage, "LAUNCH_UNKNOWN", `${label}\n${live.run.text}`);
+      assert.equal(live.written, 0, `${label}: nothing written`);
+      assert.match(live.run.text, /lifecycle: ENDED_EPISODE_REVIEW SHU-304 attempt \S+ LAUNCH_UNKNOWN in episode \S+ held/, label);
+    } finally { live.h.cleanup(); }
+  }
+  assert.equal(settledSupervisorAnswer({ attempt_id: "a", target_sha: "c" }, []), null, "no answer holds");
+});
+
+// SHU-304 holds Linear's 2,000-comment cap (23 Nov), with b760441e's review
+// stuck at LAUNCH_UNKNOWN on it. With SHU-711 listed as its continuation the
+// history stays where it is, the one terminal receipt lands on SHU-711 under
+// SHU-304's own identity, and the next tick sees one lineage and writes nothing.
+test("COMMENT_CONTINUATIONS_FIXTURE: b760441e's history stays on the full SHU-304, one terminal receipt lands on SHU-711, a re-tick writes nothing, and a real 429 still backs off", async () => {
+  const { createEpisodeHarness } = await import("./fixture/episode-harness.mjs");
+  const card = (id, identifier, state) => ({ id, identifier, title: identifier, state: { name: state }, priorityLabel: "Low",
+    labels: { nodes: [{ name: "repo:platform" }] }, assignee: null, delegate: null, parent: null, relations: { nodes: [] } });
+  const h = createEpisodeHarness({
+    configOverrides: { workers: { max: 2 }, dispatch_scope: { issue_ids: ["SHU-140"] }, comment_continuations: { [DESK]: ["SHU-711"] } },
+    threadNodes: [card("uuid-SHU-304", DESK, "Todo"), card("uuid-SHU-711", "SHU-711", "Backlog")],
+  });
+  try {
+    const old = h.threads.get("uuid-SHU-304");
+    const sink = h.threads.get("uuid-SHU-711");
+    const made = createReceipt({ receipt_version: "1.1.0", issue_id: DESK, authorization_ref: DESK, requested_worker: "codex-verifier",
+      role: "review", runtime: "codex-cli", repo: REPO, branch: "feature/reviewed", target_sha: HEAD, workspace_scope: "full", scope_phase: "review",
+      episode_id: "shu-304-run-20260909T230000Z", review_base_sha: BASE, attempt_id: "b760441e-7e3a-4c1f-9d2b-000000000304" });
+    assert.ok(made.ok, JSON.stringify(made.errors));
+    const unknown = nextReceiptState(made.receipt, { type: "launch" }).receipt;
+    old.push({ body: receiptCommentBody(made.receipt), createdAt: made.receipt.last_activity },
+      { body: receiptCommentBody(unknown), createdAt: unknown.last_activity });
+    const history = old.length;
+    const transport = { supervisorTransport: async ({ request }) => supervisorAnswer(request.order, { stage: "FAILED", result: null }) };
+    const lineage = () => parseReceiptsFromComments([...old, ...sink]).filter((r) => r.attempt_id === unknown.attempt_id);
+
+    // 1. The old thread keeps b760441e's history; 2. the new one takes exactly one terminal receipt.
+    const first = await h.runTick({ env: { SHU_SUPERVISOR_SECRET: SUPERVISOR_SECRET }, io: transport });
+    assert.equal(old.length, history, `nothing more is written to the full thread\n${first.text}`);
+    assert.equal(sink.length, 1, first.text);
+    const [terminal] = parseReceiptsFromComments(sink);
+    assert.equal(terminal.attempt_id, unknown.attempt_id);
+    assert.equal(terminal.issue_id, DESK, "the receipt keeps SHU-304's identity");
+    assert.equal(terminal.stage, "HOLD");
+    assert.doesNotMatch(first.text, /SHU-711/, "the continuation is never a card");
+
+    // 3. A re-tick rebuilds one lineage across both threads and writes nothing.
+    const second = await h.runTick({ env: { SHU_SUPERVISOR_SECRET: SUPERVISOR_SECRET }, io: transport });
+    assert.equal(old.length, history, second.text);
+    assert.equal(sink.length, 1, `a re-tick writes nothing further\n${second.text}`);
+    assert.deepEqual(lineage().map((r) => r.stage), ["HOLD"], "one lineage, ending at the one terminal receipt");
+    assert.doesNotMatch(second.text, /durable read failed|conflict/);
+    assert.deepEqual(h.pauses, []);
+
+    // 4. A real 429 that states its reset still backs off, and writes nothing.
+    const throttled = await h.runTick({ env: { SHU_SUPERVISOR_SECRET: SUPERVISOR_SECRET }, io: { ...transport, fetchImpl: async (url, opts) =>
+      String(url).includes("api.linear.app")
+        ? { ok: false, status: 429, headers: new Headers({ "Retry-After": "90" }), json: async () => ({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }) }
+        : h.fetchImpl(url, opts) } });
+    assert.equal(throttled.code, 0);
+    assert.equal(throttled.text, "HOLD=LINEAR_RATE_LIMITED retry_after=90 source=header status=429 code=RATELIMITED");
+    assert.equal(old.length + sink.length, history + 1);
+  } finally { h.cleanup(); }
+});
+
+test("SHU71_ENDED_EPISODE_REVIEW_HELD: without positive evidence the review keeps the gate and nothing is written", async () => {
+  for (const [label, answer] of [
+    ["bare MISSING_CLAIM (a supervisor that never saw the attempt)", () => ({ ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", reason: "supervisor attempt unavailable" })],
+    ["still RUNNING", (order) => supervisorAnswer(order, { stage: "RUNNING", result: null })],
+    ["not durable", (order) => supervisorAnswer(order, { durable: false })],
+    ["another head", (order) => supervisorAnswer(order, { target_sha: "b".repeat(40) })],
+    ["transport fault", new Error("socket vanished")],
+  ]) {
+    const { h, unknown, operations, run, written } = await endedEpisodeTick(answer);
+    try {
+      assert.equal(h.receiptFor(unknown.attempt_id).stage, "LAUNCH_UNKNOWN", `${label}\n${run.text}`);
+      assert.equal(written, 0, `${label}: no receipt written for the held review`);
+      assert.ok(!h.launched.some((l) => l.attempt_id === unknown.attempt_id), `${label}: the held review is never launched`);
+      statusOnEveryWorker(operations);
+      assert.match(run.text, /lifecycle: ENDED_EPISODE_REVIEW SHU-304 attempt \S+ LAUNCH_UNKNOWN in episode shu-304-run-20260909T230000Z held — the supervisor/, label);
+    } finally { h.cleanup(); }
+  }
+  const young = await endedEpisodeTick((order) => supervisorAnswer(order), { episode: "shu-304-run-20260910T060000Z" });
+  try {
+    assert.equal(young.h.receiptFor(young.unknown.attempt_id).stage, "LAUNCH_UNKNOWN", "SHU71_INSIDE_ITS_BOUND_NOT_ASKED");
+    assert.deepEqual(young.operations, [], "an episode that may still run is not asked about");
+  } finally { young.h.cleanup(); }
+});
+
+// SHU-71, 26 Nov: card workers 1 and 2 started together and both coordinators
+// settled the same ended review: two identical HOLD receipts for one attempt, a
+// second apart. The HOLD now carries an id derived from the card, the attempt
+// and its head, so every publisher sends the same id and Linear keeps one.
+function endedReviewBoard() {
+  return import("./fixture/episode-harness.mjs").then(({ createEpisodeHarness }) => {
+    const h = createEpisodeHarness({ configOverrides: { workers: { max: 2 }, dispatch_scope: { issue_ids: ["SHU-140"] } },
+      extraNodes: [{ id: "uuid-SHU-304", identifier: DESK, title: "review desk", state: { name: "Todo" }, priorityLabel: "Low",
+        labels: { nodes: [{ name: "repo:platform" }] }, assignee: null, delegate: null, parent: null, relations: { nodes: [] } }] });
+    const made = createReceipt({ receipt_version: "1.1.0", issue_id: DESK, authorization_ref: DESK, requested_worker: "codex-verifier",
+      role: "review", runtime: "codex-cli", repo: REPO, branch: "feature/reviewed", target_sha: HEAD,
+      workspace_scope: "full", scope_phase: "review", episode_id: "shu-304-run-20260909T230000Z", review_base_sha: BASE });
+    assert.ok(made.ok, JSON.stringify(made.errors));
+    const unknown = nextReceiptState(made.receipt, { type: "launch" }).receipt;
+    h.comments.push({ body: receiptCommentBody(unknown), createdAt: unknown.last_activity });
+    const holds = () => h.comments.filter((c) => c.body.includes(unknown.attempt_id) && c.body.includes("held: ENDED_EPISODE_REVIEW")).length;
+    const holdId = crossCardHoldCommentId({ issueId: DESK, attemptId: unknown.attempt_id, targetSha: unknown.target_sha });
+    // Every Linear call and status answer yields first, so concurrent ticks
+    // interleave as two processes would: both re-read the thread before either
+    // writes.
+    const yieldFirst = () => new Promise((resolve) => setImmediate(resolve));
+    const through = (inner) => async (url, opts) => { await yieldFirst(); return inner(url, opts); };
+    const tick = (io = {}) => h.runTick({ env: { SHU_SUPERVISOR_SECRET: SUPERVISOR_SECRET }, io: {
+      fetchImpl: through(h.fetchImpl),
+      supervisorTransport: async ({ request }) => { await yieldFirst(); return supervisorAnswer(request.order, { stage: "FAILED", result: null }); },
+      ...io } });
+    const isCreate = (opts) => JSON.parse(opts.body).query.includes("commentCreate");
+    return { h, unknown, holds, holdId, tick, through, isCreate };
+  });
+}
+
+test("CROSS_CARD_HOLD_ID: the HOLD's comment id is a stable UUID v4 bound to card, attempt and head", () => {
+  const base = { issueId: DESK, attemptId: "b760441e-9aee-434e-b738-3dbf1ef608e0", targetSha: HEAD };
+  const id = crossCardHoldCommentId(base);
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, "UUID v4 shape, version and variant bits set");
+  assert.equal(crossCardHoldCommentId({ ...base }), id, "the same inputs give the same id on every worker");
+  for (const change of [{ issueId: "SHU-711" }, { attemptId: "b760441e-9aee-434e-b738-3dbf1ef608e1" }, { targetSha: "b".repeat(40) }]) {
+    assert.notEqual(crossCardHoldCommentId({ ...base, ...change }), id, JSON.stringify(change));
+  }
+});
+
+test("CROSS_CARD_SETTLE_RACE: two card workers settling the same ended review at once publish exactly one HOLD", async () => {
+  const { h, unknown, holds, holdId, tick } = await endedReviewBoard();
+  try {
+    const [one, two] = await Promise.all([tick(), tick()]);
+    assert.equal(holds(), 1, `exactly one HOLD comment\n--- worker 1\n${one.text}\n--- worker 2\n${two.text}`);
+    assert.equal(h.comments.filter((c) => c.id === holdId).length, 1, "published under its derived id");
+    assert.equal(h.receiptFor(unknown.attempt_id).stage, "HOLD");
+    assert.match([one.text, two.text].join("\n"), /HOLD comment \S+ read back after its write failed \(LINEAR_HTTP_200\); published once/);
+    await Promise.all([tick(), tick()]);
+    assert.equal(holds(), 1, "the settled review is not settled again");
+  } finally { h.cleanup(); }
+  // Control: the same race against a Linear that ignored the id publishes
+  // twice, as on 26 Nov. The id is what makes it once.
+  const control = await endedReviewBoard();
+  try {
+    const ignoreId = control.through(async (url, opts) => {
+      if (!control.isCreate(opts)) return control.h.fetchImpl(url, opts);
+      const { query, variables } = JSON.parse(opts.body);
+      const { id, ...rest } = variables;
+      assert.ok(id, "the HOLD is sent with an id");
+      return control.h.fetchImpl(url, { ...opts, body: JSON.stringify({ query, variables: rest }) });
+    });
+    // Each tick then fails: Linear did not acknowledge the id it was sent.
+    await Promise.allSettled([control.tick({ fetchImpl: ignoreId }), control.tick({ fetchImpl: ignoreId })]);
+    assert.equal(control.holds(), 2, "without the id the duplicate is reproduced");
+  } finally { control.h.cleanup(); }
+});
+
+test("CROSS_CARD_SETTLE_LOST_BEFORE_VISIBLE: a HOLD committed but not yet visible is never published a second time", async () => {
+  const { h, holds, holdId, tick, through, isCreate } = await endedReviewBoard();
+  try {
+    // Worker 1's write commits, its answer is lost, and the comment is not yet
+    // visible in reads (or worker 1 died right after sending it).
+    let hidden = null;
+    const lost = through(async (url, opts) => {
+      if (!isCreate(opts)) return h.fetchImpl(url, opts);
+      const { variables } = JSON.parse(opts.body);
+      h.commentIds.add(variables.id);
+      hidden = { id: variables.id, body: variables.body, createdAt: new Date().toISOString() };
+      throw new Error("socket hang up after the write");
+    });
+    await assert.rejects(tick({ fetchImpl: lost }), /socket hang up/);
+    assert.equal(holds(), 0, "nothing visible yet");
+    // Worker 2 reads the old state and publishes with the same id: Linear
+    // refuses it, the read-back does not see it yet, and the tick fails.
+    await assert.rejects(tick(), /duplicate id/);
+    assert.equal(holds(), 0, "no second comment was created");
+    // The first commit becomes visible: every later tick reads it and sends nothing.
+    h.comments.push(hidden);
+    const later = await Promise.all([tick(), tick()]);
+    assert.equal(holds(), 1, later.map((r) => r.text).join("\n---\n"));
+    assert.equal(h.comments.filter((c) => c.id === holdId).length, 1);
+    // A tick whose board read still missed it finds it by id before writing.
+    const staleBoard = through(async (url, opts) => {
+      if (!JSON.parse(opts.body).query.includes("CoordinatorIssues")) return h.fetchImpl(url, opts);
+      const at = h.comments.indexOf(hidden);
+      h.comments.splice(at, 1);
+      try { return await h.fetchImpl(url, opts); } finally { h.comments.splice(at, 0, hidden); }
+    });
+    const stale = await tick({ fetchImpl: staleBoard });
+    assert.match(stale.text, new RegExp(`not written — its HOLD is already published as comment ${holdId}`));
+    assert.equal(holds(), 1);
+  } finally { h.cleanup(); }
+});
+
+test("CROSS_CARD_SETTLE_UNCERTAIN_PUBLISH: a HOLD write that lands and then fails is read back as published, never written twice", async () => {
+  const { h, unknown, holds, tick, through, isCreate } = await endedReviewBoard();
+  try {
+    const lost = through(async (url, opts) => {
+      if (!isCreate(opts)) return h.fetchImpl(url, opts);
+      await h.fetchImpl(url, opts);
+      throw new Error("socket hang up after the write");
+    });
+    const run = await tick({ fetchImpl: lost });
+    assert.equal(holds(), 1, run.text);
+    assert.match(run.text, /HOLD comment \S+ read back after its write failed \(unknown\); published once/);
+    assert.equal(h.receiptFor(unknown.attempt_id).stage, "HOLD");
+    const next = await Promise.all([tick(), tick()]);
+    assert.equal(holds(), 1, next.map((r) => r.text).join("\n---\n"));
+  } finally { h.cleanup(); }
+});
+
+// A HOLD is published only on Linear's positive acknowledgement of its own id,
+// or on reading back that id carrying this attempt, this head and HOLD.
+// Anything else fails the tick with the slot still held.
+async function unconfirmedPublish(answerCreate) {
+  const { h, unknown, holdId, tick, through, isCreate } = await endedReviewBoard();
+  const out = [];
+  const create = through(async (url, opts) => {
+    if (!isCreate(opts)) return h.fetchImpl(url, opts);
+    const { variables } = JSON.parse(opts.body);
+    return { status: 200, ok: true, json: async () => answerCreate({ h, unknown, holdId, variables }) };
+  });
+  let failed = null;
+  try { await tick({ fetchImpl: create, stdout: (line) => out.push(line) }); } catch (error) { failed = error; }
+  const text = out.join("\n");
+  h.cleanup();
+  return { failed, text, unknown };
+}
+const heldNotPublished = ({ failed, text }, label) => {
+  assert.ok(failed, `${label}: the tick fails`);
+  assert.doesNotMatch(text, /published once/, `${label}: never logged as published`);
+  assert.doesNotMatch(text, /-> HOLD \(ENDED_EPISODE_REVIEW/, `${label}: the slot is not freed`);
+};
+// A comment written under the HOLD's id whose receipt is changed by `edit`.
+const storedUnderId = (edit) => ({ h, unknown, variables }) => {
+  const hold = nextReceiptState(unknown, { type: "hold", reason: "ENDED_EPISODE_REVIEW: test" }).receipt;
+  h.comments.push({ id: variables.id, body: receiptCommentBody(edit(hold, unknown)), createdAt: new Date().toISOString() });
+  return { errors: [{ message: "duplicate id" }] };
+};
+
+test("CROSS_CARD_PUBLISH_UNACKNOWLEDGED: success false, another comment id, or no comment id never frees the slot", async () => {
+  for (const [label, answerCreate] of [
+    ["success false", () => ({ data: { commentCreate: { success: false, comment: null } } })],
+    ["another comment id", () => ({ data: { commentCreate: { success: true, comment: { id: "00000000-0000-4000-8000-000000000000" } } } })],
+    ["another comment id, with a HOLD stored under it", ({ h, unknown }) => {
+      const hold = nextReceiptState(unknown, { type: "hold", reason: "ENDED_EPISODE_REVIEW: test" }).receipt;
+      h.comments.push({ id: "00000000-0000-4000-8000-000000000000", body: receiptCommentBody(hold), createdAt: new Date().toISOString() });
+      return { data: { commentCreate: { success: true, comment: { id: "00000000-0000-4000-8000-000000000000" } } } };
+    }],
+    ["no comment id", () => ({ data: { commentCreate: { success: true, comment: null } } })],
+  ]) {
+    const result = await unconfirmedPublish(answerCreate);
+    heldNotPublished(result, label);
+    assert.equal(result.failed.code, "LINEAR_PUBLISH_UNCONFIRMED", `${label}: ${result.failed.message}`);
+  }
+});
+
+test("CROSS_CARD_PUBLISH_MISMATCHED_READBACK: the HOLD's id on the thread with another attempt, head or stage never frees the slot", async () => {
+  for (const [label, edit] of [
+    ["another attempt", (hold) => ({ ...hold, attempt_id: "00000000-0000-4000-8000-0000000000aa" })],
+    ["another head", (hold) => ({ ...hold, target_sha: "b".repeat(40) })],
+    ["not HOLD", (hold, unknown) => unknown],
+  ]) {
+    const result = await unconfirmedPublish(storedUnderId(edit));
+    heldNotPublished(result, label);
+    assert.match(result.failed.message, /duplicate id/, `${label}: the write's own error stands`);
+  }
 });

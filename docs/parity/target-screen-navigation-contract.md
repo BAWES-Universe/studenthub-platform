@@ -160,9 +160,9 @@ The old permission-section pages are evidence of what failed: unversioned string
 
 | ID | Target route / screen | Navigation | Grant expression | Policy / endpoint family | Primary owner | Origin/design |
 |---|---|---|---|---|---|---|
-| `G-01` | `/access/grants/catalogue` — roles, capabilities, scopes, versions | Grant catalogue | `admin:grant-admin` | `grants.catalogue.read`; server returns delegable subset | I1 / SHU-150 | New; read-only catalogue with role/capability descriptions and scope rules |
-| `G-02` | `/access/grants/assign` — principal/org/store search, effective preview, assign/revoke | Assign & revoke | `admin:grant-admin` plus allowed target scope | `grants.preview/assign/revoke`; commit is audited and transactional | I1 / SHU-150 | New; cannot self-escalate or delegate from mere role possession |
-| `G-03` | `/access/grants/audit` — effective grants, provenance, history, next-request result | Grant audit | `admin:grant-admin` | `grants.effective/audit`; private fields minimized | I1 / SHU-150 | New; exposes revocation result and why access is/is not effective |
+| `G-01` | `/admin/access/catalogue` — roles, capabilities, scopes, versions | Grant catalogue | `admin:grant-admin` | `grants.catalogue.read`; server returns delegable subset | I1 / SHU-150 | New; read-only catalogue with role/capability descriptions and scope rules |
+| `G-02` | `/admin/access/people/:principalId` — principal/org/store search, effective preview, assign/revoke | Assign & revoke | `admin:grant-admin` plus allowed target scope | `grants.preview/assign/revoke`; commit is audited and transactional | I1 / SHU-150 | New; cannot self-escalate or delegate from mere role possession |
+| `G-03` | `/admin/access/people/:principalId/audit` — effective grants, provenance, history, next-request result | Grant audit | `admin:grant-admin` | `grants.effective/audit`; private fields minimized | I1 / SHU-150 | New; exposes revocation result and why access is/is not effective |
 
 ## 4. Presentation contract (SHU-235/AC-03)
 
@@ -189,6 +189,7 @@ An exclusion is not approved by this document. These rows are the required input
 | `EX-05` | Direct legacy password, OTP, Google, Apple, Auth0, and auth-key login mechanisms | ADM-B006..007; MOB-B054..062,064..065; WEB-B003..007,069; EMP-B005..011,050 | Their screens map to `U-02` or `A-16`, but the mechanisms are excluded. Preserve only linkage/import evidence under I8; Universe/Authentik is the target authority. |
 | `EX-06` | MOCI civil-ID scraper | MOB-B050 sub-action; WEB-B068 dead service | No target call. Route to SHU-213: unreachable, brittle government-site scraping; civil verification is `C-05`. |
 | `EX-07` | Plugn external menu link | EMP-B051 dead-link register | No StudentHub target screen. Route to SHU-213 for explicit confirm/drop; cross-product launch belongs to Universe navigation, not this app. |
+| `EX-08` | Recruiter story status workflow: free story status (unstarted, started, finished, delivered, rejected, accepted, rework, stopped, cancelled), story activity log, time spent and the "one story at a time" rule | STAFF-B051 sub-action (`story/change-story-status`); STAFF-B012 active and old story lists | No target command. Route to SHU-213: R2 replaced stories with the checked pipeline, where request status follows only pipeline stages. A recruiter's active and finished stories are served read-only as My requests in `A-08`. Pipeline stages and request status are rough analogies, not migration equivalences; legacy activity and time evidence is dispositioned separately if anyone relies on it. The one-at-a-time gate is recommended dropped unless Recruiting Ops names a current dependency; if Ops still needs one current focus item, a lead-visible "currently working" marker is a separate decision, not a second request lifecycle. Design agreement: GPT on desk PR #393, comment 7351561586 (2026-12-02). |
 
 ## 6. Complete legacy disposition ledger
 
@@ -373,7 +374,7 @@ The key `APP-Bnnn` means the nth data row, top to bottom, in section B of the na
 | STAFF-B046..048 | company contacts/list/detail/form | `A-06`, `O-04` |
 | STAFF-B049 | note view | `A-06`, `O-06` |
 | STAFF-B050 | suggestion view | `A-10` |
-| STAFF-B051 | story view | `A-08`, `A-10` |
+| STAFF-B051 | story view | `A-08`, `A-10`; story status sub-action `EX-08` |
 | STAFF-B052 | job form/interest filter | `A-10` |
 | STAFF-B053..056 | transfer list/view/forms/import/rates/chart | `A-17..20` |
 | STAFF-B057 | candidate notes | `A-01`, `O-06` |

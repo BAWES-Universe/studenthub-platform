@@ -147,3 +147,27 @@ test("REC4_REVOKE_RACE a recruiter losing the grant while inviting or withdrawin
   assert.equal((await pool.query<{ status: string }>("SELECT status FROM recruit_invitations WHERE id = $1::uuid", [invited])).rows[0]!.status, "sent");
   assert.deepEqual(await invitations.invite(lead, s.requestId, sami).then((r) => r.kind), "invited");
 });
+
+test("REC4_MATCHES staff see open suggestions and unanswered invitations on open requests, newest first; others are refused", async () => {
+  const s = await setup(), amal = await person([], "Amal"), badr = await person([], "Badr"), carl = await person([], "Carl"), dina = await person([], "Dina");
+  const card = async (who: string) => ((await pipeline.addCard(s.recruiter, s.requestId, who)) as { cardId: string }).cardId;
+  const inv = async (who: string) => ((await invitations.invite(s.recruiter, s.requestId, who)) as { invitationId: string }).invitationId;
+  await card(amal);
+  const moved = await card(carl);
+  assert.equal((await pipeline.move(s.recruiter, moved, "contacted")).kind, "moved");
+  await inv(badr);
+  const withdrawn = await inv(dina);
+  assert.equal((await invitations.withdraw(s.recruiter, withdrawn)).kind, "done");
+  const ours = (rows: readonly { request_id: string; person_name: string | null; kind: string; status: string; org_name: string; store_name: string | null; position_title: string }[]) =>
+    rows.filter((r) => r.request_id === s.requestId).map((r) => [r.kind, r.person_name, r.status, r.org_name, r.store_name, r.position_title]);
+  const seen = await invitations.openMatches(s.staff);
+  assert.ok(seen);
+  assert.deepEqual(ours(seen.rows), [["invited", "Badr", "sent", "Sultan Co", "Avenues", "Cashier"], ["suggested", "Amal", "suggested", "Sultan Co", "Avenues", "Cashier"]],
+    "REC4_MATCHES a moved card and a withdrawn invitation are not open matches");
+  assert.ok(seen.rows.length <= 200);
+  for (let i = 1; i < seen.rows.length; i++) assert.ok(new Date(seen.rows[i - 1]!.at) >= new Date(seen.rows[i]!.at), "newest first");
+  assert.equal(await invitations.openMatches(s.owner), null, "REC4_MATCHES a company owner is refused");
+  assert.equal(await invitations.openMatches(badr), null, "a candidate is refused");
+  assert.equal((await requests.transition(s.owner, s.requestId, "closed", "cancelled")).kind, "transitioned");
+  assert.deepEqual(ours((await invitations.openMatches(s.staff))!.rows), [], "REC4_MATCHES a closed request has no open matches");
+});

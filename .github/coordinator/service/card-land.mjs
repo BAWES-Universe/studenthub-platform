@@ -70,15 +70,16 @@
 // attempt's record, runs under one short host-wide lock (LAND_LOCK), never the
 // wait, so two workers never merge at once; main that moved again by then
 // sends the landing round once more, at most LAND_LIMITS.baseRounds times in
-// one landing wait. With one worker none of this runs: the landing is as
-// before.
+// one landing wait. A carry to a new head carries that wait forward so the new
+// head's own runs have a full wait, up to the caller's ceiling. With one
+// worker none of this runs: the landing is as before.
 //
 // The landing token is the only credential that can open and merge a pull
 // request. It lives in its own root-only file that card-run alone reads; it is
 // never in the coordinator's environment file, so neither the coordinator unit
 // nor any worker can see it. Without it the run behaves as before and reports
 // LAND_SKIPPED_NO_TOKEN.
-import { sendLinear, fetchIssueComments, parseReceiptsFromComments, LINEAR_COMMENT_CREATE_MUTATION } from "../reconcile.mjs";
+import { sendLinear, parseReceiptsFromComments, LINEAR_COMMENT_CREATE_MUTATION, resolveCommentThread, fetchThreadComments } from "../reconcile.mjs";
 import { writeHandoffReceipt, validHandoff, handoffReceipt } from "../durable-handoff.mjs";
 import { consumeMergeReadiness, parseMergeAttemptsFromComments } from "../merge-readiness.mjs";
 import { externalPolicy, holdsRun, holdsStatus, holdsThread, advisoryNote } from "./external-checks.mjs";
@@ -102,12 +103,16 @@ export const LAND_LIMITS = Object.freeze({
   // M15 W4, more than one worker only: how long a landing waits, in all, for
   // another worker's merge step; how long GitHub may take to update the pull
   // request from main; and how often main may move under one landing. The
-  // rounds share the one wait for green above.
+  // rounds share the one wait for green above, carried forward by a carry to a
+  // new head, never past the caller's waitCeilingAt (see landCard).
   lockWaitMs: 10 * 60 * 1000,
   lockPollMs: 15 * 1000,
   updateWaitMs: 2 * 60 * 1000,
   updatePollMs: 10 * 1000,
   baseRounds: 3,
+  // How many pending check runs and pending statuses a timed-out wait names,
+  // each, in its evidence (the totals are always given).
+  evidenceItems: 8,
 });
 export const LAND_OUTCOMES = Object.freeze([
   "MERGED", "PR_OPENED_CI_RED", "CI_TIMEOUT", "MERGE_HOLD", "LAND_PAUSED", "LAND_SKIPPED_NO_TOKEN",
@@ -244,16 +249,16 @@ async function rereadThread(gh, id, snapshot, markerFor = settleMarker) {
 // Settles one classified thread. Every write is sent once: a write whose
 // answer is lost stops the landing, and a later run finds its marker.
 async function settleThread(ctx, entry) {
-  const { gh, issue, linearToken, fetchImpl, actorIds, card, prNumber, head, audit } = ctx;
+  const { gh, commentThread, linearToken, fetchImpl, actorIds, card, prNumber, head, audit } = ctx;
   const marker = settleMarker(entry.id);
-  const notes = await fetchIssueComments({ issueId: issue.id, token: linearToken, fetchImpl });
+  const notes = await fetchThreadComments({ issueIds: commentThread.readIds, token: linearToken, fetchImpl });
   if (!notes.some((comment) => actorIds.includes(comment?.user?.id) && String(comment?.body ?? "").includes(marker))) {
     // Quoted, with no comment markers or code fences, so the bot's text can
     // never read as a record on the card.
     const finding = String(entry.first ?? "").replace(/<!--|-->/g, " ").replace(/```/g, "'''").slice(0, 1500);
     const body = [marker, `Follow-up from pull request #${prNumber}: ${entry.bot} labelled a review thread ${entry.severity} after the independent PASS at ${head}. The landing settled it so ${card} could land; it is left for a later card.`,
       `Thread: ${entry.url}`, "", ...finding.split("\n").map((line) => `> ${line}`)].join("\n");
-    const posted = await sendLinear(LINEAR_COMMENT_CREATE_MUTATION, { issueId: issue.id, body }, linearToken, fetchImpl);
+    const posted = await sendLinear(LINEAR_COMMENT_CREATE_MUTATION, { issueId: commentThread.writeId, body }, linearToken, fetchImpl);
     if (posted?.commentCreate?.success !== true) stop("LAND_ERROR", `the follow-up note for review thread ${entry.url} was not written`);
   }
   let reply = null;
@@ -532,8 +537,34 @@ export function judgeChecks(runsResponse, runs, statusResponse, status, external
   if (red.length) return { red };
   const pending = checkRuns.some((run) => run?.status !== "completed") || statuses.some((item) => item?.state !== "success");
   if (checkRuns.length + statuses.length === 0) return { green: false, note: "no check has reported yet" };
-  if (pending) return { green: false, note: "checks are still running" };
+  if (pending) return { green: false, note: "checks are still running", pending: pendingEvidence(checkRuns, statuses) };
   return { green: true, ...(advisory ? { advisory } : {}) };
+}
+
+// What is still running, compact and bounded, for a timed-out wait's evidence:
+// each pending check run's app, name, status and workflow run (a push run and
+// a pull_request run of the same job share a name, and only the run tells them
+// apart), and, separately, each pending commit status. It never decides
+// anything: judgeChecks has already judged the same lists.
+const shortText = (value, max = 200) => {
+  if (value === null || value === undefined) return null;
+  const text = String(value).replace(/[\x00-\x1f\x7f]+/g, " ");
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+const workflowRunId = (url) => {
+  const id = /\/actions\/runs\/(\d+)(?:\/|$|\?)/.exec(String(url ?? ""))?.[1];
+  return id ? Number(id) : null;
+};
+export function pendingEvidence(checkRuns, statuses, max = LAND_LIMITS.evidenceItems) {
+  const runs = checkRuns.filter((run) => run?.status !== "completed");
+  const waiting = statuses.filter((item) => item?.state !== "success");
+  return {
+    checks: runs.slice(0, max).map((run) => ({ app: shortText(run?.app?.slug, 60), name: shortText(run?.name, 120), status: shortText(run?.status, 30),
+      run_id: workflowRunId(run?.details_url) ?? workflowRunId(run?.html_url), url: shortText(run?.details_url ?? run?.html_url) })),
+    checks_total: runs.length,
+    statuses: waiting.slice(0, max).map((item) => ({ context: shortText(item?.context, 120), state: shortText(item?.state, 30), url: shortText(item?.target_url) })),
+    statuses_total: waiting.length,
+  };
 }
 
 // SHU-442: the coordinator workflow's reconcile job is a dry-run read of the
@@ -631,6 +662,9 @@ async function checkState(gh, { repo, number, head, branch, settled, policy, ext
     const blockedBy = pull.mergeable_state === "blocked" && reviewed && decision !== "REVIEW_REQUIRED" && decision !== "CHANGES_REQUESTED"
       ? unresolvedThreads(threadsResponse, threads) : null;
     return { green: false, note: `the pull request reads mergeable_state ${pull.mergeable_state ?? "unknown"}`,
+      // Its checks are green but main moved past it: only a carry of main can
+      // make it mergeable.
+      ...(pull.mergeable_state === "behind" ? { behind: true } : {}),
       ...(blockedBy?.length ? { unresolved: blockedBy, viewer: threads.data.viewer?.login } : {}) };
   }
   // The SHU-259 consumer holds for good on any unresolved review thread, so a
@@ -662,11 +696,25 @@ function unresolvedThreads(threadsResponse, threads) {
 // M10: review, when given, is handed every unresolved thread of a read held
 // only by threads. It may end the wait with an outcome, and once it resolved
 // threads the wait runs long enough for green to hold again.
-async function waitForGreen(io, gh, target, limits, settle, review) {
+// carry, when true, ends the wait with BEHIND on a read whose checks are
+// green but whose pull request is behind main, so the landing carries main
+// again rather than wait out its bound.
+async function waitForGreen(io, gh, target, limits, settle, review, carry = false) {
   let deadline = io.now().getTime() + limits.waitMs;
   let streak = 0;
   let last = "no read yet";
+  // What the last read that was not green found still running, if anything.
+  let pending = null;
+  // The landing's absolute ceiling, when it has one: no read starts at or
+  // past it, no pause runs past it, and no read that comes back past it is
+  // taken as green. Without one the wait is as before.
+  const ceiling = Number.isFinite(limits.ceilingAt) ? limits.ceilingAt : Infinity;
+  // The timeout says which deadline it ended at, so the landing reports the
+  // wait it really gave (a review extension included).
+  const timeout = (why = last) => ({ outcome: "CI_TIMEOUT", reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${why}`,
+    last: why, pending, deadline: Math.min(deadline, ceiling) });
   for (;;) {
+    if (io.now().getTime() >= ceiling) return timeout();
     let state;
     try { state = await checkState(gh, target); } catch (error) {
       if (error.landOutcome) throw error;
@@ -675,9 +723,11 @@ async function waitForGreen(io, gh, target, limits, settle, review) {
     if (state.identity) stop("LAND_ERROR", `the repaired pull request changed during the wait: ${state.identity}`);
     if (state.moved) stop("LAND_HEAD_MISMATCH", `the pull request head moved to ${state.sha} after the review passed ${target.head}`);
     if (state.red) return { outcome: "PR_OPENED_CI_RED", reason: `red: ${state.red.join(", ")}` };
+    if (state.behind && carry) return { outcome: "BEHIND", reason: state.note };
+    if (state.green && io.now().getTime() >= ceiling) return timeout("a green read came back only after the landing's ceiling");
     streak = state.green ? streak + 1 : 0;
     if (streak >= limits.greenReads) return { outcome: "GREEN", ...(state.advisory ? { advisory: state.advisory } : {}) };
-    if (!state.green) last = state.note;
+    if (!state.green) { last = state.note; pending = state.pending ?? null; }
     if (state.open && settle) {
       const step = await settle(state.open, state.viewer);
       if (step.outcome) return step;
@@ -687,10 +737,15 @@ async function waitForGreen(io, gh, target, limits, settle, review) {
       const step = await review(state.unresolved, deadline - io.now().getTime());
       if (step.outcome) return step;
       if (step.note) last = step.note;
-      if (step.resolved) deadline = Math.max(deadline, io.now().getTime() + (limits.greenReads + 1) * limits.pollMs);
+      // The extension for green to hold again never passes the landing's
+      // absolute ceiling, when the landing has one (ceilingAt).
+      if (step.resolved) {
+        const extended = io.now().getTime() + (limits.greenReads + 1) * limits.pollMs;
+        deadline = Math.max(deadline, Number.isFinite(limits.ceilingAt) ? Math.min(limits.ceilingAt, extended) : extended);
+      }
     }
-    if (io.now().getTime() >= deadline) return { outcome: "CI_TIMEOUT", reason: `not green within ${Math.round(limits.waitMs / 60000)} minutes: ${last}` };
-    io.sleep(limits.pollMs);
+    if (io.now().getTime() >= deadline) return timeout();
+    io.sleep(Math.min(limits.pollMs, Math.max(0, ceiling - io.now().getTime())));
   }
 }
 
@@ -789,10 +844,22 @@ const sameFiles = (a, b) => a.size === b.size && [...a].every(([name, blob]) => 
 // The passed head's own files are the review's; a head is taken only when it
 // merges main into `current` and keeps exactly those blobs. Returns the head
 // to land.
-async function updateFromMain(io, gh, { repo, number, branch, passed, current, limits }) {
+// `deadline`, when given, is the one wait's absolute end: no update is sent
+// once it has passed, and the wait for the new head ends with it; either way
+// the landing stops CI_TIMEOUT.
+async function updateFromMain(io, gh, { repo, number, branch, passed, current, limits, deadline }) {
+  // Every await below can run past the one wait: once it has ended, nothing
+  // more is read or sent for this landing.
+  const late = () => deadline !== undefined && io.now().getTime() >= deadline;
+  const before = () => {
+    if (late()) stop("CI_TIMEOUT", `the landing's wait ended before main was carried into pull request #${number}; nothing was updated`);
+  };
+  before();
   const at = await mainAt(gh, repo, current);
   if (at.fresh) return current;
+  before();
   const own = await ownFiles(gh, repo, at.main, passed);
+  before();
   // What main changed since the pull request's base, read the other way; a
   // list too long to read is left to the check after the update.
   const { files: theirs } = await compare(gh, repo, current, "main");
@@ -800,6 +867,7 @@ async function updateFromMain(io, gh, { repo, number, branch, passed, current, l
   if (touched) {
     stop("LAND_DELTA_CHANGED", `main changed ${touched.filename}, which pull request #${number} changes too; nothing was updated, and its head needs a review with main's change`);
   }
+  before();
   // Sent once, conditional on the head: a lost answer is read back below.
   let sent = null;
   try {
@@ -810,27 +878,54 @@ async function updateFromMain(io, gh, { repo, number, branch, passed, current, l
     stop("LAND_CONFLICT", `main does not merge cleanly into pull request #${number}: ${sent.message}; the landing never resolves a conflict`);
   }
   if (sent && sent.status !== 202) stop("LAND_ERROR", `pull request #${number} was not updated from main (HTTP ${sent.status}${sent.message ? `: ${sent.message}` : ""})`);
-  const until = io.now().getTime() + limits.updateWaitMs;
+  if (late()) {
+    stop("CI_TIMEOUT", `the landing's wait ended while pull request #${number} was being updated from main; nothing more was read`);
+  }
+  const ownUntil = io.now().getTime() + limits.updateWaitMs;
+  // The one wait caps this wait whenever it ends no later, equal included:
+  // then the landing's wait is what ran out.
+  const capped = deadline !== undefined && deadline <= ownUntil;
+  const until = capped ? deadline : ownUntil;
   let pull;
+  const outlasted = () => stop(capped ? "CI_TIMEOUT" : "LAND_ERROR", `pull request #${number} did not move from ${current} within ${Math.round((until - (ownUntil - limits.updateWaitMs)) / 1000)} s of its update from main`);
   for (;;) {
+    // No read starts once the wait is over, the first included.
+    if (io.now().getTime() >= until) outlasted();
     const response = await gh("GET", `https://api.github.com/repos/${repo}/pulls/${number}`);
     pull = await response.json();
-    if (response.ok && pull?.head?.sha && pull.head.sha !== current) break;
-    if (io.now().getTime() >= until) stop("LAND_ERROR", `pull request #${number} did not move from ${current} within ${Math.round(limits.updateWaitMs / 1000)} s of its update from main`);
-    io.sleep(limits.updatePollMs);
+    if (response.ok && pull?.head?.sha && pull.head.sha !== current) {
+      // A head read only after the one wait has ended is not taken: nothing
+      // more runs for this landing.
+      if (capped && io.now().getTime() >= until) {
+        stop("CI_TIMEOUT", `pull request #${number} moved from ${current} only after the landing's wait had ended; nothing more was done`);
+      }
+      break;
+    }
+    if (io.now().getTime() >= until) outlasted();
+    io.sleep(Math.min(limits.updatePollMs, Math.max(0, until - io.now().getTime())));
   }
   const head = pull.head.sha;
   if (!SHA_RE.test(head) || !headMatches(pull, { repo, branch, head })) stop("LAND_HEAD_MISMATCH", `pull request #${number} moved to ${head} in a way its update from main cannot`);
+  const checkedLate = () => {
+    if (late()) stop("CI_TIMEOUT", `pull request #${number} moved to ${head}, but the landing's wait ended while that update was being checked; nothing more was done`);
+  };
+  checkedLate();
   const commitResponse = await gh("GET", `https://api.github.com/repos/${repo}/commits/${head}`);
   const commit = await commitResponse.json();
+  checkedLate();
   const parents = Array.isArray(commit?.parents) ? commit.parents.map((parent) => parent?.sha) : [];
   if (!commitResponse.ok || parents.length !== 2 || parents[0] !== current || !SHA_RE.test(parents[1] ?? "")) {
     stop("LAND_HEAD_MISMATCH", `${head} is not a merge of main into ${current}`);
   }
   // The other parent is main's, and the new head holds main.
   const merged = await compare(gh, repo, parents[1], "main");
+  checkedLate();
   if (!["ahead", "identical"].includes(merged.status) || merged.merge_base_commit.sha !== parents[1]) stop("LAND_HEAD_MISMATCH", `${head} merged ${parents[1]}, which is not on main`);
-  if (!sameFiles(await ownFiles(gh, repo, parents[1], head), await ownFiles(gh, repo, parents[1], passed))) {
+  const headFiles = await ownFiles(gh, repo, parents[1], head);
+  checkedLate();
+  const passedFiles = await ownFiles(gh, repo, parents[1], passed);
+  checkedLate();
+  if (!sameFiles(headFiles, passedFiles)) {
     stop("LAND_DELTA_CHANGED", `the update of pull request #${number} from main changed its own files from the blobs the review passed at ${passed}; ${head} needs a review with main's change`);
   }
   return head;
@@ -922,7 +1017,7 @@ function takeLandLock(io, file, until, limits) {
 // M15 W4: `parallel` (more than one card worker) updates the pull request
 // from main and takes `landLock` around the merge step; see above.
 export async function landCard({ io, plan, config, credentials, landToken, pausePath, limits = LAND_LIMITS, adjudicate = null,
-  parallel = false, landLock = LAND_LOCK }) {
+  parallel = false, landLock = LAND_LOCK, onProgress = null }) {
   // M15 W4: a caller's limits from before W4 keep its bounds.
   limits = { ...LAND_LIMITS, ...limits };
   // SHU-310: what settling did, on every outcome, when it is on.
@@ -941,6 +1036,13 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
   const repo = config?.pilot_repo;
   // Self-repair B2: the repair this landing finishes, or null.
   const repair = plan.repair ?? null;
+  // Landing recovery (card-recover.mjs): the stopped landing this one
+  // finishes, or null. It lands the run's own pull request, read by number at
+  // the head its recovery proved, as a landing with more than one worker
+  // does: brought up to main by the exact-blobs rule and merged under the
+  // host-wide landing lock, so it is serialised with every final landing.
+  const recover = plan.recover ?? null;
+  if (recover) parallel = true;
   let repairHeld = null;
   const activationId = plan.record.activation_id;
   const paused = () => Boolean(pausePath) && io.fs.existsSync(pausePath);
@@ -960,7 +1062,9 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
   let landHead = null;
   let release = null;
   try {
-    if (paused()) return result("LAND_PAUSED", { reason: `${pausePath} exists; nothing was opened` });
+    // before_work: nothing was read or written yet, so a caller may treat
+    // this landing as never begun (a landing recovery gives its attempt back).
+    if (paused()) return result("LAND_PAUSED", { reason: `${pausePath} exists; nothing was opened`, before_work: true });
     policy = settlePolicy(config);
     const review = threadReviewPolicy(config);
     if (review?.error) stop("LAND_ERROR", review.error);
@@ -971,19 +1075,31 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     if (!linearToken || !Array.isArray(actorIds) || actorIds.length === 0) stop("LAND_ERROR", "the coordinator's Linear token or trusted receipt actors are missing");
     const issue = (await sendLinear(CARD_LAND_ISSUE_QUERY, { id: card }, linearToken, fetchImpl))?.issue;
     if (!issue?.id || issue.identifier !== card || typeof issue.title !== "string") stop("LAND_ERROR", `${card} cannot be read from Linear`);
-    const before = parseReceiptsFromComments(await fetchIssueComments({ issueId: issue.id, token: linearToken, fetchImpl }), actorIds);
+    // The card's comment thread, its continuations included (comment_continuations):
+    // read across all of them, written on the last.
+    const commentThread = await resolveCommentThread({ identifier: card, linearId: issue.id, config, token: linearToken, fetchImpl });
+    const readCommentThread = () => fetchThreadComments({ issueIds: commentThread.readIds, token: linearToken, fetchImpl });
+    const before = parseReceiptsFromComments(await readCommentThread(), actorIds);
     const { terminal } = passedTerminal(before, { card, repo, branch, activationId });
     head = terminal.target_sha;
 
     const opened = repair ? await repairPull(gh, { repo, branch, number: repair.pr, head, seen: () => { reviewedHead = head; } })
-      : await findOrOpenPull(gh, { repo, branch, card, title: issue.title, activationId, head });
+      : recover ? await repairPull(gh, { repo, branch, number: recover.pr, head: recover.head, seen: () => {} })
+        : await findOrOpenPull(gh, { repo, branch, card, title: issue.title, activationId, head });
     if (repair) gh.repairBinding = { number: repair.pr };
     pr = opened.pr;
-    if (!headMatches(pr, { repo, branch, head })) {
-      stop("LAND_HEAD_MISMATCH", `pull request #${pr?.number} is at ${pr?.head?.sha ?? "an unknown head"}, not the passed ${head}`);
+    // A recovery starts from the head its proof read: the passed head, or a
+    // plain merge of main into it that kept the passed blobs.
+    const startHead = recover ? recover.head : head;
+    if (!headMatches(pr, { repo, branch, head: startHead })) {
+      stop("LAND_HEAD_MISMATCH", `pull request #${pr?.number} is at ${pr?.head?.sha ?? "an unknown head"}, not the ${recover ? "proven" : "passed"} ${startHead}`);
+    }
+    if (recover && startHead !== head) {
+      const why = await updatedHeadHolds(gh, { repo, passed: head, head: startHead });
+      if (why) stop("LAND_HEAD_MISMATCH", `pull request #${pr.number} at ${startHead} does not hold exactly the change reviewed at ${head}: ${why}`);
     }
     reviewedHead = head;
-    landHead = head;
+    landHead = startHead;
     const prFields = { pr: pr.number, opened: opened.opened, head, reviewed_head: head };
     const landed = () => ({ ...prFields, ...(landHead !== head ? { updated_head: landHead } : {}) });
     // Self-repair B2: the repaired head must not have weakened a test.
@@ -995,7 +1111,7 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     // SHU-310: settles review bot threads only when every unresolved thread
     // is settleable and the run stays within its limit.
     const settled = new Map();
-    const ctx = { gh, issue, linearToken, fetchImpl, actorIds, card, prNumber: pr.number, head, audit };
+    const ctx = { gh, issue, commentThread, linearToken, fetchImpl, actorIds, card, prNumber: pr.number, head, audit };
     const settle = policy && (async (open, viewer) => {
       const entries = open.map((node) => classifyThread(node, viewer, policy));
       const blocking = entries.filter((entry) => !entry.settle);
@@ -1078,34 +1194,128 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     // request up to main first, and look at main again under the landing
     // lock; main that moved meanwhile sends the landing round again, all
     // rounds inside the one wait.
+    // A wait that reads the pull request behind main with its checks green
+    // (main is strict, and moved during the wait) carries main again the same
+    // way, by the exact-blobs rule and under the landing lock, one worker or
+    // more: a round of its own, inside the one wait and the baseRounds bound.
+    // The one wait is carried forward, never past its ceiling: a carry that
+    // moved the pull request to a new exact head restarts every required run
+    // there, so the new head is given a full wait of its own (limits.waitMs)
+    // from the moment it was read, when that ends later than what was left.
+    // A carry only follows checks that were green, and the new head must go
+    // green again, every check as before. The ceiling (waitCeilingAt, from
+    // the caller, where its own run's bound already allows one full wait)
+    // and baseRounds keep the landing bounded; without a ceiling the wait
+    // is the one wait it always was.
     const target = { repo, number: pr.number, head, branch, settled, policy, external, reviewed };
-    const waitUntil = io.now().getTime() + limits.waitMs;
+    // A ceiling the caller gives is the hard bound: a landing that starts
+    // late gets only what is left before it, never more.
+    const landStart = io.now().getTime();
+    const waitCeiling = Number.isFinite(limits.waitCeilingAt) ? limits.waitCeilingAt : landStart + limits.waitMs;
+    let waitUntil = Math.min(landStart + limits.waitMs, waitCeiling);
+    let roundStart = landStart;
+    let roundAllowance = waitUntil - landStart;
     // The lock's bound counts from the first time it is wanted, not from
     // before the wait for green.
     let lockUntil = null;
     let checks;
-    for (let round = 1; ; round += 1) {
-      if (parallel) {
-        landHead = await updateFromMain(io, gh, { repo, number: pr.number, branch, passed: head, current: landHead, limits });
+    // `round` counts the landing's rounds, and only a new round carries main:
+    // the pass before it starts one after checking the round bound and the
+    // one wait's deadline. A stale behind read re-waits at the same head and
+    // carries nothing, so no carry ever goes uncounted.
+    let round = 1;
+    let carry = parallel;
+    const moving = () => result("LAND_BASE_MOVING", { ...landed(), reason: `main moved under pull request #${pr.number} in each of ${round} rounds; nothing was handed off or merged` });
+    // GPT #393: a timed-out wait says what it was waiting on, compactly.
+    const seconds = (ms) => Math.max(0, Math.round(ms / 1000));
+    const waitEvidence = (why, pending) => {
+      const now = io.now().getTime();
+      return { head: target.head, round, carried: round > 1 || parallel, elapsed_s: seconds(now - landStart), allowed_s: seconds(waitUntil - landStart),
+        ceiling_s: seconds(waitCeiling - landStart), round_elapsed_s: seconds(now - roundStart), round_allowance_s: seconds(roundAllowance),
+        last: String(why ?? "").slice(0, 200), ...(pending ? { pending } : {}) };
+    };
+    const timedOut = (why, pending = null) => result("CI_TIMEOUT", { ...landed(),
+      reason: `not green within ${Math.round((waitUntil - landStart) / 60000)} minutes: ${why}`, wait: waitEvidence(why, pending) });
+    for (;;) {
+      if (carry) {
+        // The carry sends no update once the one wait has ended, and its own
+        // wait for the new head ends with it.
+        landHead = await updateFromMain(io, gh, { repo, number: pr.number, branch, passed: head, current: landHead, limits, deadline: waitUntil });
+        // Checking the new head took the rest of the one wait: no wait for
+        // green, and no settle step that could write, runs after it.
+        if (io.now().getTime() >= waitUntil) return timedOut("the pull request moved to main's tip only after the one wait had ended");
         target.head = landHead;
+        carry = false;
+        // The new exact head's own runs start now: carry the wait forward.
+        roundStart = io.now().getTime();
+        waitUntil = Math.max(waitUntil, Math.min(waitCeiling, roundStart + limits.waitMs));
+        roundAllowance = waitUntil - roundStart;
+        // The caller's run status is written again here, so the outside watch
+        // (card-watchdog.mjs, staleMs: one landing wait and half an hour)
+        // never reads a landing carried forward as a stuck run: from here no
+        // more than one wait (and the merge step) passes before it ends.
+        // Best effort: a failed write never changes the landing.
+        try { onProgress?.({ round, head: landHead }); } catch { /* the landing goes on */ }
       }
-      const wait = parallel ? { ...limits, waitMs: Math.max(0, waitUntil - io.now().getTime()) } : limits;
-      checks = await waitForGreen(io, gh, target, wait, settle || undefined, judge || undefined);
+      // A caller's ceiling also bounds the wait's own extension after the
+      // review lane resolved threads; without one the wait is as before.
+      const wait = { ...limits, waitMs: Math.max(0, waitUntil - io.now().getTime()),
+        ...(Number.isFinite(limits.waitCeilingAt) ? { ceilingAt: waitCeiling } : {}) };
+      // A wait with nothing left reads nothing and settles nothing: a stale
+      // behind read paced past the one wait's end stops here.
+      if (checks && wait.waitMs <= 0) return timedOut(checks.reason);
+      checks = await waitForGreen(io, gh, target, wait, settle || undefined, judge || undefined, true);
+      if (checks.outcome === "BEHIND") {
+        // GitHub's mergeable_state can lag: a head that already holds main's
+        // tip needs no carry. That read is paced, takes no round, carries
+        // nothing, and the landing ends at the one wait's bound as before.
+        if ((await mainAt(gh, repo, landHead)).fresh) {
+          if (io.now().getTime() >= waitUntil) return timedOut(checks.reason);
+          io.sleep(limits.pollMs);
+          continue;
+        }
+        // No carry starts after the one wait has ended.
+        if (io.now().getTime() >= waitUntil) return timedOut(checks.reason);
+        if (round >= limits.baseRounds) return moving();
+        round += 1;
+        parallel = true;
+        carry = true;
+        continue;
+      }
       if (checks.outcome !== "GREEN" || !parallel) break;
       lockUntil ??= io.now().getTime() + limits.lockWaitMs;
       release = takeLandLock(io, landLock, lockUntil, limits);
       if ((await mainAt(gh, repo, landHead)).fresh) break;
       release();
       release = null;
-      if (round >= limits.baseRounds) {
-        return result("LAND_BASE_MOVING", { ...landed(), reason: `main moved under pull request #${pr.number} in each of ${round} rounds; nothing was handed off or merged` });
+      if (round >= limits.baseRounds) return moving();
+      if (io.now().getTime() >= waitUntil) return timedOut("main moved under the pull request after its checks were green");
+      round += 1;
+      carry = true;
+    }
+    if (checks.outcome === "CI_TIMEOUT" && "last" in checks) {
+      // A review extension may have run the wait past waitUntil (never past
+      // the ceiling): report the wait it really gave.
+      if (Number.isFinite(checks.deadline) && checks.deadline > waitUntil) {
+        waitUntil = checks.deadline;
+        roundAllowance = waitUntil - roundStart;
       }
+      return timedOut(checks.last, checks.pending);
     }
     if (checks.outcome !== "GREEN") return result(checks.outcome, { ...landed(), reason: checks.reason });
     audit.blocking = [];
 
     if (paused()) return result("LAND_PAUSED", { ...landed(), reason: `${pausePath} exists; the pull request stays open and unmerged` });
     if (policy || reviewed?.size) await guardThreads(gh, { repo, number: pr.number }, settled, policy, reviewed ?? undefined);
+
+    // Landing recovery: a merge attempt the stopped landing (or anything
+    // else) already recorded for this PASS at the head being landed is never
+    // resumed; a recovery only ever writes a new attempt, for a new head.
+    if (recover) {
+      const earlier = parseMergeAttemptsFromComments(await readCommentThread(), actorIds).records
+        .find((r) => r.source_attempt_id === terminal.attempt_id && r.approved_head_sha === landHead);
+      if (earlier) stop("LAND_ERROR", `a merge attempt (${earlier.attempt_id}, ${earlier.state}) is already recorded for this PASS at ${landHead}; a landing recovery never resumes one`);
+    }
 
     // The handoff: the terminal PASS plus merge-readiness, the very record the
     // coordinator's own consumer writes, through its writer.
@@ -1116,19 +1326,22 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
       }
     } else {
       if (!validHandoff(handoffReceipt(terminal, head, decision))) stop("LAND_ERROR", "the PASS cannot carry a merge-readiness handoff");
-      await writeHandoffReceipt({ terminal, target: head, decision, issueId: issue.id, linearToken, fetchImpl });
+      await writeHandoffReceipt({ terminal, target: head, decision, issueId: commentThread.writeId, linearToken, fetchImpl });
     }
 
     // What the consumer reads: the trusted thread as it is now, cut to this
     // card's branch, with no handoff but this PASS's own.
-    const after = parseReceiptsFromComments(await fetchIssueComments({ issueId: issue.id, token: linearToken, fetchImpl }), actorIds);
+    const after = parseReceiptsFromComments(await readCommentThread(), actorIds);
     const source = after.find((r) => r.attempt_id === terminal.attempt_id && r.handoff?.action === "merge-readiness" && r.handoff.target_sha === head);
     if (!source) stop("LAND_ERROR", "the handoff did not read back");
     const receipts = after.filter((r) => r.issue_id === card && r.repo === repo && r.branch === branch && (!r.handoff || r === source));
     const lines = [];
     const consumed = await consumeMergeReadiness({
       receipts,
-      issues: [{ id: card, linearId: issue.id }],
+      // Identity and reads from the card and its whole thread; merge records
+      // written on its last comment continuation, if it has one.
+      issues: [{ id: card, linearId: issue.id, ...(commentThread.continuations.length
+        ? { commentIssueId: commentThread.writeId, commentThreadIds: commentThread.readIds } : {}) }],
       linearToken,
       githubToken: landToken,
       config: { ...config, routine_merge_authority: { ...config.routine_merge_authority, enabled: true } },
@@ -1154,7 +1367,7 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     });
     if (consumed.error) stop("LAND_ERROR", consumed.error);
 
-    const thread = await fetchIssueComments({ issueId: issue.id, token: linearToken, fetchImpl });
+    const thread = await readCommentThread();
     const parsed = parseMergeAttemptsFromComments(thread, actorIds);
     const record = parsed.records.find((r) => r.source_attempt_id === terminal.attempt_id && r.approved_head_sha === landHead);
     if (!record || parsed.conflicts.has(record.attempt_id)) stop("LAND_ERROR", `no merge attempt was recorded${lines.length ? `: ${lines.at(-1)}` : ""}`);
@@ -1178,7 +1391,7 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     if (!commented) {
       const body = [marker, `Merged by card run ${activationId}: pull request #${pr.number} landed on main as ${record.merge_commit_sha}.`,
         ...(checks.advisory ? [`${checks.advisory[0].toUpperCase()}${checks.advisory.length > 300 ? `${checks.advisory.slice(1, 299)}…` : checks.advisory.slice(1)}.`] : [])].join("\n");
-      const posted = await sendLinear(LINEAR_COMMENT_CREATE_MUTATION, { issueId: issue.id, body }, linearToken, fetchImpl);
+      const posted = await sendLinear(LINEAR_COMMENT_CREATE_MUTATION, { issueId: commentThread.writeId, body }, linearToken, fetchImpl);
       commented = posted?.commentCreate?.success === true;
     }
     return result("MERGED", { ...landed(), merge_commit: record.merge_commit_sha, attempt_id: record.attempt_id, commented,

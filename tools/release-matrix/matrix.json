@@ -124,10 +124,17 @@
     "U-03": {
       "lane": "access",
       "subject": "`/account` \u2014 account and local session security",
+      "served": [
+        {
+          "route": "/account",
+          "test": "apps/gateway/test/access-account.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): /profile/access shows grants; no session list or sign-out-everywhere page"
+          "state": "done",
+          "evidence": "PR #740 at c5b90158d47ed5400b4b7283ebb429ae4801c0b7"
         },
         "verified": {
           "state": "open"
@@ -185,10 +192,17 @@
     "U-07": {
       "lane": "shell",
       "subject": "`/error/:kind`, wildcard \u2014 accessible failure states",
+      "served": [
+        {
+          "route": "/error/:kind",
+          "test": "apps/gateway/test/error-pages.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): Not found and error pages exist per route; no shared /error/:kind page"
+          "state": "done",
+          "evidence": "PR #756 at b1ff53a246afc73daf2c6e57f40ca830ffa03a71"
         },
         "verified": {
           "state": "open"
@@ -348,10 +362,23 @@
     "C-07": {
       "lane": "recruit",
       "subject": "`/applications`, `/applications/:id` \u2014 applications/request detail",
+      "served": [
+        {
+          "route": "/recruit/open-requests",
+          "test": "apps/gateway/test/recruit-request-applications-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/open-requests/:id",
+          "test": "apps/gateway/test/recruit-request-applications-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): apply exists; no page listing the person's own applications"
+          "state": "done",
+          "evidence": "My applications list (?applied=1) and request detail with the application status, proven by checkServed and REC7B_MY_APPLICATIONS; page from PR #524 at c1576639",
+          "note": "served at /recruit/open-requests?applied=1 (My applications) and /recruit/open-requests/:id (the request with the application status); the subject's /applications and /applications/:id are legacy paths, not served and not aliased"
         },
         "verified": {
           "state": "open"
@@ -361,10 +388,23 @@
     "C-08": {
       "lane": "recruit",
       "subject": "`/invitations`, `/invitations/:id`",
+      "served": [
+        {
+          "route": "/recruit/invitations",
+          "test": "apps/gateway/test/recruit-invitations-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/invitations/:id",
+          "test": "apps/gateway/test/recruit-invitation-detail.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/invitations list with accept/decline; no invitation detail page"
+          "state": "done",
+          "evidence": "invitations list and invitation detail pages with tests, proven by checkServed; PR #717 at ea46221e",
+          "note": "served at /recruit/invitations and /recruit/invitations/:id; the subject's /invitations and /invitations/:id are legacy paths, not served and not aliased"
         },
         "verified": {
           "state": "open"
@@ -374,10 +414,23 @@
     "C-09": {
       "lane": "recruit",
       "subject": "`/interviews`, `/interviews/:id`",
+      "served": [
+        {
+          "route": "/recruit/my-interviews",
+          "test": "apps/gateway/test/recruit-interviews-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/interviews/:id",
+          "test": "apps/gateway/test/recruit-interview-detail.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/my-interviews list; no interview detail page"
+          "state": "done",
+          "evidence": "my interviews list and interview detail pages with tests, proven by checkServed; PR #729 at 1d576abf and PR #741 at 37c19029",
+          "note": "served at /recruit/my-interviews and /recruit/interviews/:id; the subject's /interviews and /interviews/:id are legacy paths, not served and not aliased"
         },
         "verified": {
           "state": "open"
@@ -507,10 +560,17 @@
     "C-15": {
       "lane": "people",
       "subject": "`/profile/bank`",
+      "served": [
+        {
+          "route": "/profile/bank",
+          "test": "apps/gateway/test/bank-details-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): bank details preview/confirm API, no page"
+          "state": "done",
+          "evidence": "PR #767 at 125238e07456c2c528d7af67715733b3ad4bcaf9"
         },
         "verified": {
           "state": "open"
@@ -520,10 +580,22 @@
     "C-16": {
       "lane": "people",
       "subject": "`/profile/certificates`, `/profile/certificates/:id`",
+      "served": [
+        {
+          "route": "/profile/certificates",
+          "test": "apps/gateway/test/certificate-detail.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/profile/certificates/:id",
+          "test": "apps/gateway/test/certificate-detail.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): certificate PDF and ID card page; no certificates list page"
+          "state": "done",
+          "evidence": "certificates list and certificate detail pages with tests, proven by checkServed; PR #754 at 60bd9160"
         },
         "verified": {
           "state": "open"
@@ -553,10 +625,17 @@
     "O-02": {
       "lane": "organizations",
       "subject": "`/organization/:orgId` \u2014 overview/read model",
+      "served": [
+        {
+          "route": "/organization/:orgId",
+          "test": "apps/gateway/test/organization-overview-page.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): organization profile API, no overview page"
+          "state": "done",
+          "evidence": "company overview page with tests, proven by checkServed; PR #632 at 6e122265"
         },
         "verified": {
           "state": "open"
@@ -566,10 +645,17 @@
     "O-03": {
       "lane": "organizations",
       "subject": "`/organization/:orgId/edit`",
+      "served": [
+        {
+          "route": "/organization/:orgId/edit",
+          "test": "apps/gateway/test/organization-edit-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): profile preview/confirm API, no edit page"
+          "state": "done",
+          "evidence": "owner edit page with preview and confirm, proven by checkServed; PR #647 at 34bd7928"
         },
         "verified": {
           "state": "open"
@@ -599,10 +685,23 @@
     "O-05": {
       "lane": "organizations",
       "subject": "`/organization/:orgId/stores`, `/stores/:storeId`",
+      "served": [
+        {
+          "route": "/organization/:orgId/stores",
+          "test": "apps/gateway/test/organization-stores-page.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/organization/:orgId/stores/:storeId",
+          "test": "apps/gateway/test/organization-store-detail.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): stores API, no page"
+          "state": "done",
+          "evidence": "stores list and store detail pages with tests, proven by checkServed; PR #645 at 58511221 and PR #737 at 699cd5a0",
+          "note": "served at /organization/:orgId/stores and /organization/:orgId/stores/:storeId; a bare /stores/:storeId is not served and not aliased"
         },
         "verified": {
           "state": "open"
@@ -612,10 +711,22 @@
     "O-06": {
       "lane": "organizations",
       "subject": "`/organization/:orgId/notes`",
+      "served": [
+        {
+          "route": "/organization/:orgId/notes",
+          "test": "apps/gateway/test/organization-notes-page.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/organization/:orgId/notes/:noteId",
+          "test": "apps/gateway/test/organization-note-detail.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): notes API, no page"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02): notes list PR #667 at 0ee0a92912, note detail PR #791 at 56615ad031"
         },
         "verified": {
           "state": "open"
@@ -625,10 +736,23 @@
     "O-07": {
       "lane": "people",
       "subject": "`/organization/:orgId/candidates`, `/candidates/:id`",
+      "served": [
+        {
+          "route": "/organization/:orgId/candidates",
+          "test": "apps/gateway/test/organization-candidates-page.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/organization/:orgId/candidates/:personId",
+          "test": "apps/gateway/test/organization-candidates-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): person view through a request link only"
+          "state": "done",
+          "evidence": "company candidates list and person page through the gateway, proven by checkServed; PR #771 at dbf08c58",
+          "note": "served at /organization/:orgId/candidates and /organization/:orgId/candidates/:personId (the subject's /candidates/:id is not served and not aliased); shows name, store and placement dates only, profile fields wait on an agreed company projection"
         },
         "verified": {
           "state": "open"
@@ -663,10 +787,17 @@
     "O-09": {
       "lane": "recruit",
       "subject": "`/requests/:id/matches` \u2014 suggestions/invitations",
+      "served": [
+        {
+          "route": "/recruit/requests/:requestId/matches",
+          "test": "apps/gateway/test/recruit-request-matches.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): request people view; no suggestions page"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02): /recruit/requests/:requestId/matches; code PR #806 at 2a8915d1c0b9de4a38935e0783f0175e3b01fac3, landed from PR #806 at a1b16d62457c8a9fcd3773c3941b2af7bcaa9ec3 (merge b247285e)"
         },
         "verified": {
           "state": "open"
@@ -676,10 +807,18 @@
     "O-10": {
       "lane": "recruit",
       "subject": "`/organization/:orgId/interviews`",
+      "served": [
+        {
+          "route": "/organization/:orgId/interviews",
+          "test": "apps/gateway/test/organization-interviews-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-22): per-request interviews page /recruit/requests/:requestId/interviews only; no organization-wide interviews list"
+          "state": "done",
+          "evidence": "company interviews list through the gateway, proven by checkServed; PR #780 at 0656f0a8",
+          "note": "served at /organization/:orgId/interviews, 100 a page with ?page=; staff and the company's own readers; person, position (linked to /recruit/requests/:requestId/interviews for evaluations), store, Kuwait time, status and outcome only, never a rating, note or location; paused people hidden from the company"
         },
         "verified": {
           "state": "open"
@@ -709,10 +848,17 @@
     "O-12": {
       "lane": "pay",
       "subject": "`/organization/:orgId/contracts`",
+      "served": [
+        {
+          "route": "/organization/:orgId/contracts",
+          "test": "apps/gateway/test/organization-contracts-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): pay contracts API, no page"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02); PR #789 at 11b4498501"
         },
         "verified": {
           "state": "open"
@@ -722,10 +868,17 @@
     "O-13": {
       "lane": "pay",
       "subject": "`/organization/:orgId/transfers`, `/transfers/:id`",
+      "served": [
+        {
+          "route": "/organization/:orgId/transfers",
+          "test": "apps/gateway/test/billing-transfers-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "not started (audit 2026-11-20): pay lane: transfers"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed; PR #689 at 33b4f3e9"
         },
         "verified": {
           "state": "open"
@@ -735,10 +888,17 @@
     "O-14": {
       "lane": "pay",
       "subject": "`/organization/:orgId/statements`",
+      "served": [
+        {
+          "route": "/organization/:orgId/statements",
+          "test": "apps/gateway/test/billing-invoices-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "not started (audit 2026-11-20): pay lane: statements"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed; PR #673 at d275d51d"
         },
         "verified": {
           "state": "open"
@@ -773,10 +933,22 @@
     "M-02": {
       "lane": "people",
       "subject": "`/store/:storeId/candidates`, `/store/:storeId/candidates/:id`",
+      "served": [
+        {
+          "route": "/workspace/stores/:storeId/candidates",
+          "test": "apps/gateway/test/store-candidates-page.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/workspace/stores/:storeId/candidates/:personId",
+          "test": "apps/gateway/test/store-candidates-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): store manager sees people through work pages only"
+          "state": "done",
+          "evidence": "PR #782 at 3f870f53192e295ac76867f5e4a85fbc2445e819"
         },
         "verified": {
           "state": "open"
@@ -831,10 +1003,17 @@
     "M-05": {
       "lane": "people",
       "subject": "`/store/:storeId/candidates/:id/documents`",
+      "served": [
+        {
+          "route": "/workspace/stores/:storeId/candidates/:personId/documents",
+          "test": "apps/gateway/test/store-documents-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): employer document delivery by signed link; no store page"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02); served at /workspace/stores/:storeId/candidates/:personId/documents, the subject's /store/... path is not aliased; PR #793 at 3b64f27b89"
         },
         "verified": {
           "state": "open"
@@ -844,10 +1023,32 @@
     "A-01": {
       "lane": "people",
       "subject": "`/people/candidates`, `/:id`",
+      "served": [
+        {
+          "route": "/workspace/people",
+          "test": "apps/gateway/test/people-directory.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/workspace/people/:personId",
+          "test": "apps/gateway/test/people-detail.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/staff/fulltimers",
+          "test": "apps/gateway/test/recruit-fulltimers-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/staff/fulltimers/:fulltimerId",
+          "test": "apps/gateway/test/recruit-fulltimers-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-22): /workspace/people list only; no candidate detail or full-timer view"
+          "state": "done",
+          "evidence": "pages and tests on main, proven by checkServed (2026-12-02): candidate list /workspace/people PR #493 at efe4a3fdd2d19761d4398bfc2c55c8861dc2ddc0 and detail /workspace/people/:personId PR #781 at c3d54fa5bb0bb75981f66ab6c502e35fe06042cc; full-timer list and view (legacy ADM-B041..042) /recruit/staff/fulltimers and /:fulltimerId PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3"
         },
         "verified": {
           "state": "open"
@@ -857,10 +1058,22 @@
     "A-02": {
       "lane": "people",
       "subject": "`/people/candidates/:id/lifecycle`",
+      "served": [
+        {
+          "route": "/workspace/people/:personId/lifecycle",
+          "test": "apps/gateway/test/person-lifecycle.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/workspace/people/:personId/merge",
+          "test": "apps/gateway/test/person-merge.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): pause and resume only"
+          "state": "done",
+          "evidence": "pause and resume (audit 2026-11-20); warnings and tags PR #795 at eac4769b; merge and restore PR #800 at a377a830 (history linked, not moved, agreed by GPT on #393 7318303318; the subject's /people/candidates/:id/lifecycle is served at /workspace/people/:personId/lifecycle and /merge, not aliased)"
         },
         "verified": {
           "state": "open"
@@ -870,10 +1083,17 @@
     "A-03": {
       "lane": "people",
       "subject": "`/people/candidate-documents/:id`",
+      "served": [
+        {
+          "route": "/workspace/people/:personId/documents",
+          "test": "apps/gateway/test/person-documents.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-22): /workspace/civil-ids review queue only; no per-candidate documents page"
+          "state": "done",
+          "evidence": "page and test on main, proven by checkServed (re-audit 2026-12-02); served at /workspace/people/:personId/documents, the subject's /people/candidate-documents/:id path is not aliased; PR #786 at 9e9fbd5568"
         },
         "verified": {
           "state": "open"
@@ -923,10 +1143,17 @@
     "A-06": {
       "lane": "organizations",
       "subject": "`/organizations/:orgId/admin`",
+      "served": [
+        {
+          "route": "/workspace/companies/:orgId/admin",
+          "test": "apps/gateway/test/organization-admin-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): status, terms, approved-to-hire, account manager, deletion APIs; no admin page"
+          "state": "done",
+          "evidence": "PR #769 at e3554b0b093b55ffde1b7953286ca5ca9cd2c021"
         },
         "verified": {
           "state": "open"
@@ -936,10 +1163,17 @@
     "A-07": {
       "lane": "organizations",
       "subject": "`/reference-data/:catalogue`",
+      "served": [
+        {
+          "route": "/reference-data/:catalogue",
+          "test": "apps/gateway/test/reference-data-page.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): catalogue API, no page"
+          "state": "done",
+          "evidence": "page and tests on main, proven by checkServed (re-audit 2026-12-02): catalogue pages PR #663 at a4f27d1f06, entry pages PR #792 at de0e3032e4, add, change and remove with preview and confirm PR #808 at a2546dfba8b8e46509a914a1d753616f0b4253f7 (merge 098b8fe9, test apps/gateway/test/reference-data-writes.test.ts); bank payment details and currency details stay API-only"
         },
         "verified": {
           "state": "open"
@@ -949,10 +1183,27 @@
     "A-08": {
       "lane": "recruit",
       "subject": "`/recruiting/requests`, `/recruiting/requests/:id`, `/stories/:id`",
+      "served": [
+        {
+          "route": "/recruit/staff/requests",
+          "test": "apps/gateway/test/recruit-requests-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/staff/requests/:requestId",
+          "test": "apps/gateway/test/recruit-pipeline-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/recruit/staff/my-requests",
+          "test": "apps/gateway/test/recruit-my-requests-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/staff/requests list and pipeline exist; no stories/:id page"
+          "note": "partly built (2026-12-02): request list /recruit/staff/requests (recruit-requests-http.test.ts) and the story view's pipeline (recruit-pipeline-http.test.ts) (assignment, cards, invitations, notes) at /recruit/staff/requests/:requestId are on main, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; a recruiter's active story (legacy /story/active-story and /story/all-old-stories) is served as My requests at /recruit/staff/my-requests (recruit-my-requests-http.test.ts, postgres-recruit-my-requests.test.ts); My requests landed in PR #819 at 9edb2ad45f4c4a66fbe723cb4a660d3a4bf9c78a; the lead's story list (/story/list) is covered by /recruit/staff/requests with its status filter; the legacy story status workflow (/story/change-story-status: free status, StoryActivity, time spent, one story at a time) is agreed out of v1 on #393 (GPT 2026-12-02, issue comment 7351561586) with pipeline stages and request status as rough analogies, not migration equivalences; it is entered in the contract as EX-08, whose decision gate is open; this row stays open until EX-08 is decided"
         },
         "verified": {
           "state": "open"
@@ -982,10 +1233,22 @@
     "A-10": {
       "lane": "recruit",
       "subject": "`/recruiting/matches`, `/recruiting/jobs`",
+      "served": [
+        {
+          "route": "/recruit/staff/matches",
+          "test": "apps/gateway/test/recruit-matches.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/recruit/staff/jobs",
+          "test": "apps/gateway/test/recruit-matches.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-22): /recruit/staff/jobs exists; no matches page"
+          "state": "done",
+          "evidence": "pages and test on main, proven by checkServed (re-audit 2026-12-02): /recruiting/matches is /recruit/staff/matches and /recruiting/jobs is /recruit/staff/jobs; PR #796 at ee64ac5c8972cf5da7c25a622ddd5aede27f9629"
         },
         "verified": {
           "state": "open"
@@ -995,10 +1258,18 @@
     "A-11": {
       "lane": "recruit",
       "subject": "`/recruiting/interviews`, `/evaluations`",
+      "served": [
+        {
+          "route": "/recruit/staff/interviews",
+          "test": "apps/gateway/test/recruit-staff-interviews.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): interview cancel/evaluate actions; no staff interviews page"
+          "state": "done",
+          "evidence": "staff interviews list through its handler, proven by checkServed; PR #790 at af2a0169",
+          "note": "served at /recruit/staff/interviews (the subject's /recruiting/interviews and /evaluations are not served and not aliased): every company's interviews for operator staff, 100 a page with ?page=, with outcome and latest rating as the evaluation column; notes and recording an evaluation stay on /recruit/requests/:requestId/interviews; paused people hidden before paging for non-internal callers"
         },
         "verified": {
           "state": "open"
@@ -1061,7 +1332,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (audit 2026-11-20): sessions and stand-up done; leave and expenses wait on pay"
+          "note": "partly built (re-audit 2026-12-02): sessions and stand-up on main; leave and expenses wait on the pay lane"
         },
         "verified": {
           "state": "open"
@@ -1111,10 +1382,18 @@
     "A-17": {
       "lane": "pay",
       "subject": "`/finance/contracts`",
+      "served": [
+        {
+          "route": "/finance/contracts",
+          "test": "apps/gateway/test/billing-finance-contracts-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "backend only (audit 2026-11-20): pay contracts API, no staff page"
+          "state": "done",
+          "evidence": "read-only Finance contracts list and detail with tests, proven by checkServed; PR #759 at de90fab0",
+          "note": "built covers the central Finance reader with the company projection only; contract changes stay with the pay contracts API, and deployment and live acceptance stay open"
         },
         "verified": {
           "state": "open"
@@ -1124,10 +1403,22 @@
     "A-18": {
       "lane": "pay",
       "subject": "`/finance/transfers`, `/:id`",
+      "served": [
+        {
+          "route": "/finance/transfers",
+          "test": "apps/gateway/test/billing-finance-transfers-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/finance/transfers/:id",
+          "test": "apps/gateway/test/billing-finance-transfers-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "not started (audit 2026-11-20): pay lane: transfers"
+          "state": "done",
+          "evidence": "read-only Finance transfers list and detail with tests, proven by checkServed; PR #748 at 524c65d4"
         },
         "verified": {
           "state": "open"
@@ -1140,7 +1431,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): pay lane: bank files"
+          "note": "not started (re-audit 2026-12-02): bank files stay with the pay lane"
         },
         "verified": {
           "state": "open"
@@ -1150,10 +1441,18 @@
     "A-20": {
       "lane": "pay",
       "subject": "`/finance/settled`",
+      "served": [
+        {
+          "route": "/finance/settled",
+          "test": "apps/gateway/test/billing-finance-settled-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "not started (audit 2026-11-20): pay lane: settled"
+          "state": "done",
+          "evidence": "read-only Finance invoices and balances with tests, proven by checkServed; PR #757 at f210e99c",
+          "note": "built covers the central Finance reader only; the admin:read-only + finance:read-settled reader, expense views, deployment and live acceptance stay open, so this is not full A-20 parity"
         },
         "verified": {
           "state": "open"
@@ -1187,7 +1486,7 @@
       "gates": {
         "built": {
           "state": "done",
-          "evidence": "PR #666 at 967c74e",
+          "evidence": "PR #666 at 703933a",
           "note": "UTM campaigns only; the email-campaign half of A-22 was dropped 2026-10-04. Signups and revenue show as not available (access and pay lanes)."
         },
         "verified": {
@@ -1201,7 +1500,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): webhooks only if staging table has rows (SHU-210), undecided"
+          "note": "not started (re-audit 2026-12-02): comms lane, gated on the SHU-210 staging webhook count (build only if rows exist)"
         },
         "verified": {
           "state": "open"
@@ -1271,10 +1570,17 @@
     "A-27": {
       "lane": "platform",
       "subject": "`/platform/integrations`",
+      "served": [
+        {
+          "route": "/platform/integrations",
+          "test": "apps/gateway/test/platform-integrations.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "not started (audit 2026-11-20): platform integrations page"
+          "state": "done",
+          "evidence": "PR #775 at 7c85b7ccdcb34f86642b41e0dfc366853f5a960a"
         },
         "verified": {
           "state": "open"
@@ -1284,10 +1590,17 @@
     "A-28": {
       "lane": "platform",
       "subject": "`/platform/operations`",
+      "served": [
+        {
+          "route": "/platform/operations",
+          "test": "apps/gateway/test/platform-operations.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): /admin/jobs and /admin/outbox pages"
+          "state": "done",
+          "evidence": "PR #760 at 0c91a99d042f631edd6a7aa0804b77d782950cd4"
         },
         "verified": {
           "state": "open"
@@ -1300,7 +1613,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): platform events page"
+          "note": "not started (re-audit 2026-12-02): comms lane, gated on decisions D-OP1 and D5"
         },
         "verified": {
           "state": "open"
@@ -1310,10 +1623,37 @@
     "A-30": {
       "lane": "recruit",
       "subject": "`/candidate-evaluations`",
+      "served": [
+        {
+          "route": "/candidate-evaluations",
+          "test": "apps/gateway/test/candidate-evaluations-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/people/:personId",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/evaluations/:evaluationId",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/evaluations/:evaluationId/pdf",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/reports",
+          "test": "apps/gateway/test/candidate-evaluation-reports-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (audit 2026-11-20): candidate evaluations"
+          "note": "slices 1 to 5 of 5 (comms and reports lane, 2026-12-03): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Staff write an evaluation for a person at /candidate-evaluations/people/:personId (one department, a period, every live question of that department rated 1 to 10 with an answer, saved in one transaction) and read it at /candidate-evaluations/evaluations/:evaluationId. Operator admins list every evaluation written at /candidate-evaluations/reports, newest first, 50 a page, filtered by the staff member who wrote it, the person and the department (legacy admin candidate-evaluation-report-list). Staff download an evaluation as an A4 PDF at /candidate-evaluations/evaluations/:evaluationId/pdf (legacy actionPdf); text in a script the standard PDF fonts lack prints its Latin part with a note pointing to the page. All five slices built, but the PDF is not yet at legacy parity: legacy printed Arabic, and this PDF prints only the Latin part of an Arabic line with that note (an Arabic-only answer prints as the note alone). This gate stays open until the evaluation PDF prints shaped Arabic, tracked as SHU-840."
         },
         "verified": {
           "state": "open"
@@ -1323,10 +1663,18 @@
     "A-31": {
       "lane": "reports",
       "subject": "`/reports/revenue`",
+      "served": [
+        {
+          "route": "/reports/revenue",
+          "test": "apps/gateway/test/revenue-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "not started (audit 2026-11-20): revenue roll-ups (P-4)"
+          "state": "done",
+          "evidence": "PR #675 at 179aea7",
+          "note": "P-4, live from pay transfer lines, operator admins only. Staff salaries, expenses and net profit show as not available."
         },
         "verified": {
           "state": "open"
@@ -1335,11 +1683,18 @@
     },
     "G-01": {
       "lane": "access",
-      "subject": "`/access/grants/catalogue` \u2014 roles, capabilities, scopes, versions",
+      "subject": "`/admin/access/catalogue` \u2014 roles, capabilities, scopes, versions",
+      "served": [
+        {
+          "route": "/admin/access/catalogue",
+          "test": "apps/gateway/test/access-admin.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): admin access page; no grant catalogue page"
+          "state": "done",
+          "evidence": "PR #715 at 1289672d6a1d5c95054ed89fbf646884cf68b6d4"
         },
         "verified": {
           "state": "open"
@@ -1348,11 +1703,23 @@
     },
     "G-02": {
       "lane": "access",
-      "subject": "`/access/grants/assign` \u2014 principal/org/store search, effective preview, assign/revoke",
+      "subject": "`/admin/access/people/:principalId` \u2014 principal/org/store search, effective preview, assign/revoke",
+      "served": [
+        {
+          "route": "/admin/access/people/:principalId",
+          "test": "apps/gateway/test/access-admin.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/admin/access/store-preview",
+          "test": "apps/gateway/test/access-store-grants.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): admin access assigns; no effective preview"
+          "state": "done",
+          "evidence": "PR #746 at 7eef4f0cc96709413b28919b288b6a50f7d37923"
         },
         "verified": {
           "state": "open"
@@ -1361,11 +1728,18 @@
     },
     "G-03": {
       "lane": "access",
-      "subject": "`/access/grants/audit` \u2014 effective grants, provenance, history, next-request result",
+      "subject": "`/admin/access/people/:principalId/audit` \u2014 effective grants, provenance, history, next-request result",
+      "served": [
+        {
+          "route": "/admin/access/people/:principalId/audit",
+          "test": "apps/gateway/test/access-admin.test.ts",
+          "via": "gateway"
+        }
+      ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (audit 2026-11-20): authz audit API; no audit page"
+          "state": "done",
+          "evidence": "PR #731 at d4eaeb4bb549b5678f34cb8afe3bfc131e683455"
         },
         "verified": {
           "state": "open"
@@ -1431,6 +1805,15 @@
     "EX-07": {
       "lane": "cutover",
       "subject": "Plugn external menu link",
+      "gates": {
+        "decision": {
+          "state": "open"
+        }
+      }
+    },
+    "EX-08": {
+      "lane": "cutover",
+      "subject": "Recruiter story status workflow: free story status (unstarted, started, finished, delivered, rejected, accepted, rework, stopped, cancelled), story activity log, time spent and the \"one story at a time\" rule",
       "gates": {
         "decision": {
           "state": "open"
@@ -2887,7 +3270,8 @@
       "subject": "requirement r1",
       "gates": {
         "built": {
-          "state": "open"
+          "state": "done",
+          "evidence": "profile snapshots PR #686 at ed49440c, staging run step PR #688 at 3bf7da4e, contact mapper PR #693 at c77c1780, contact store PR #694 at bf144d1a, verified address PR #700 at ebe56efc, contact run step PR #704 at 246910c2, promotion PR #709 at a5038515, promote mode PR #712 at c723d98d"
         },
         "dryRun": {
           "state": "open"
@@ -2906,7 +3290,8 @@
       "subject": "requirement r1",
       "gates": {
         "built": {
-          "state": "open"
+          "state": "done",
+          "evidence": "mapper PR #722 at 1808d7f2, object check PR #733 at c6b6207b, doccheck PR #742 at 2e44a223, generation marker PR #747 at edf8d594, copy core PR #758 at 12628528, doccopy PR #761 at 2e5c5fc1, per-owner store PR #764 at 1b63ca39, docpromote PR #768 at b705a44d, sweep and handover checks PR #770 at 540da87b, operator wrapper keeps the docpromote settings PR #779 at 2b93b26f"
         },
         "dryRun": {
           "state": "open"
@@ -2925,7 +3310,8 @@
       "subject": "requirement r1",
       "gates": {
         "built": {
-          "state": "open"
+          "state": "done",
+          "evidence": "link report and m4 linkreport PR #716 at 5b66ff55"
         },
         "dryRun": {
           "state": "open"
@@ -2944,7 +3330,8 @@
       "subject": "requirement r1",
       "gates": {
         "built": {
-          "state": "open"
+          "state": "done",
+          "evidence": "catalogue PR #578 at aa54b257, organizations PR #586 at 0e876b1c, stores and brand links PR #620 at 1d8f57e0, contacts PR #626 at a1dc5f13, whole-run CLI PR #659 at 0c8a612c, staging-bound protected launch PR #662 at 64359c41"
         },
         "dryRun": {
           "state": "open"

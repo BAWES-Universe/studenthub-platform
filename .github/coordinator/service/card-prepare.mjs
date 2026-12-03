@@ -562,11 +562,40 @@ export const RUN_OUTCOME_TEXT = Object.freeze({
   // 2026-11-14: a card worker's run whose process died; its next start reverted it.
   DIED: "the run's process died before it finished; the worker's next start reverted it and released its lock",
   REPAIR_TEST_WEAKENED: "the repair skipped, removed or loosened a test, or changed how tests run; nothing was handed off or merged",
+  // Landing recovery (card-recover.mjs)
+  LANDING_RECOVERY: "a passed card whose landing stopped was tried again, once, at a head proven to hold exactly the reviewed change; its Landing line says whether it merged",
 });
 
 // How a held merge recovers: the attempt's HOLD is final, so only a new
 // installed revision runs the card again; a crashed run's lock is cleared by hand.
 export const MERGE_HOLD_RECOVERY = "A merge-attempt HOLD is terminal for its attempt: a new installed revision re-arms the card, and a stale /run/lock/shu-card-run.lock is cleared by hand.";
+
+// GPT #393: what a timed-out landing wait was waiting on, bounded. One line
+// for the wait, then one line for each of the first few pending check runs
+// and statuses, each field cut to its own budget so the workflow run id and
+// the count left out always survive.
+export const REPORT_WAIT_ITEMS = 3;
+const cut = (value, max) => {
+  const text = plainReason(value ?? "?");
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+function landingWaitLines(wait) {
+  if (!wait || typeof wait !== "object") return [];
+  const minutes = (s) => (Number.isFinite(s) ? `${Math.round(s / 60)} min` : "?");
+  const lines = [`Landing wait: head ${cut(wait.head, 40)}; round ${cut(wait.round, 4)}; ${minutes(wait.elapsed_s)} of ${minutes(wait.allowed_s)}; `
+    + `this head ${minutes(wait.round_elapsed_s)} of ${minutes(wait.round_allowance_s)}`];
+  const pending = wait.pending ?? {};
+  const listed = (items, total, label, plural, render) => {
+    const shown = (Array.isArray(items) ? items : []).slice(0, REPORT_WAIT_ITEMS);
+    for (const item of shown) lines.push(`Landing wait ${label}: ${render(item)}`);
+    const all = Number.isInteger(total) ? total : shown.length;
+    if (all > shown.length) lines.push(`Landing wait ${plural} not listed: ${all - shown.length}`);
+  };
+  listed(pending.checks, pending.checks_total, "pending check", "pending checks", (c) =>
+    `${cut(c.app, 40)}/${cut(c.name, 120)} ${cut(c.status, 20)}${Number.isInteger(c.run_id) ? ` run ${c.run_id}` : ""}`);
+  listed(pending.statuses, pending.statuses_total, "pending status", "pending statuses", (st) => `${cut(st.context, 120)} ${cut(st.state, 20)}`);
+  return lines;
+}
 
 function landingLines(land) {
   const code = land.outcome === "MERGE_HOLD" && land.hold_code ? `MERGE_HOLD ${plainReason(land.hold_code)}` : land.outcome;
@@ -575,8 +604,12 @@ function landingLines(land) {
     Number.isInteger(land.pr) ? `pull request #${land.pr}${land.opened ? " (opened by this run)" : ""}` : null,
     /^[0-9a-f]{40}$/.test(land.merge_commit ?? "") ? `merge commit ${land.merge_commit}` : null,
   ].filter(Boolean);
-  if (where.length) lines.push(`Landed: ${where.join("; ")}.`);
+  // "Landed:" only for a merge. Any other outcome names its pull request
+  // without claiming its state: an error after the merge call can leave it
+  // merged, and only a MERGED outcome is a confirmed merge.
+  if (where.length) lines.push(land.outcome === "MERGED" ? `Landed: ${where.join("; ")}.` : `Merge not confirmed: ${where.join("; ")}; this landing did not confirm a merge.`);
   if (land.reason) lines.push(`Landing reason: ${plainReason(land.reason)}`);
+  lines.push(...landingWaitLines(land.wait));
   for (const thread of land.threads?.settled ?? []) {
     lines.push(`Settled review thread: ${plainReason(`${thread.bot} ${thread.severity} ${thread.url}`)}`);
   }
@@ -612,6 +645,10 @@ export function renderRunReport(result) {
   if (result.repair) {
     lines.push(`Landing repair of pull request #${result.repair.pr}: one revise of ${result.repair.failed_head} after episode ${plainReason(result.repair.repair_of)}, from ${result.repair.check_runs?.length ?? 0} failing check run(s).`);
   }
+  // Landing recovery: which pull request, from which stopped landing.
+  if (result.recover) {
+    lines.push(`Landing recovery of pull request #${result.recover.pr}: the PASS of episode ${plainReason(result.recover.recover_of)} at ${result.recover.reviewed_head}, whose landing stopped (${plainReason(result.recover.stopped_land)}), tried again from ${result.recover.head}.`);
+  }
   if (result.reason) lines.push(`Reason: ${plainReason(result.reason)}`);
   // Self-heal: a refused start whose run was given back says so.
   if (Number.isInteger(result.retry?.attempt)) {
@@ -626,6 +663,11 @@ export function renderRunReport(result) {
       : `${branch.branch} was already at ${branch.base ? `main at ${branch.base}` : "the revision"}`) : null,
   ].filter(Boolean);
   if (before.length) lines.push(`Before arming: ${before.join("; ")}.`);
+  if (result.outcome === "LANDING_RECOVERY") {
+    if (result.land) lines.push(...landingLines(result.land));
+    lines.push("Nothing was armed: a landing recovery only lands the pull request the review passed.");
+    return lines.join("\n");
+  }
   if (result.outcome === "REPAIR_INTERRUPTED") {
     lines.push("Nothing was armed by this start; the interrupted repair is never run again at this revision.");
     return lines.join("\n");

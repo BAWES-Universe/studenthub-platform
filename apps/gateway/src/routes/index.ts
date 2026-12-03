@@ -1,7 +1,7 @@
 import type { GatewayRoute } from "./context.js";
 import { catalogueRoute, referenceDataPageRoute } from "./catalogue.js";
 import { candidateDocumentsRoute, organizationDocumentsRoute } from "./documents.js";
-import { profileEditPageRoute, profileEditRoute, profileBrowserEditRoute, languagePreferencePageRoute, languagePreferenceRoute, bankDetailsRoute, profileRecordsRoute, peopleDirectoryRoute, civilIdReviewRoute } from "./profile.js";
+import { profileEditPageRoute, profileEditRoute, profileBrowserEditRoute, languagePreferencePageRoute, languagePreferenceRoute, bankDetailsRoute, profileRecordsRoute, peopleDirectoryRoute, personDetailRoute, personDocumentsRoute, personLifecycleRoute, personMergeRoute, civilIdReviewRoute } from "./profile.js";
 import { organizationProfileRoute, organizationStatusRoute, organizationCommercialTermsRoute, organizationApprovedToHireRoute, organizationNotesRoute, organizationBrandsRoute, organizationStoresRoute, organizationDeletionRoute, organizationCreationRoute, organizationAccountManagerPageRoute, organizationAccountManagerRoute, organizationPagesRoute } from "./organizations.js";
 import { payContractsRoute } from "./pay-contracts.js";
 import { invoicesRoute } from "./billing.js";
@@ -55,6 +55,9 @@ const idCardsRoute: GatewayRoute = { name: "id-cards", handle: (ctx) => handleId
 const areaRoute: GatewayRoute = { name: "area", handle: (ctx) => handleArea(ctx.request, ctx.response, ctx.login?.area) };
 
 import { workRoute } from "./work.js";
+import { handlePlatformOperations } from "../platform/operations-page.js";
+import { handlePlatformIntegrations } from "../platform/integrations-page.js";
+const platformOperationsRoute: GatewayRoute = { name: "platform-operations", handle: async (ctx) => await handlePlatformOperations(ctx) || handlePlatformIntegrations(ctx) };
 
 export const ROUTES: readonly GatewayRoute[] = [
   abuseGateRoute,
@@ -90,6 +93,10 @@ export const ROUTES: readonly GatewayRoute[] = [
   civilIdSuggestionRoute,
   areaRoute,
   peopleDirectoryRoute,
+  personDetailRoute,
+  personDocumentsRoute,
+  personLifecycleRoute,
+  personMergeRoute,
   civilIdReviewRoute,
   accessRoute,
   staffViewRoute,
@@ -112,6 +119,7 @@ export const ROUTES: readonly GatewayRoute[] = [
   listExportsRoute,
   idCardsRoute,
   invoicesRoute,
+  platformOperationsRoute,
 ];
 
 export { runRoutes } from "./context.js";

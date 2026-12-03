@@ -60,6 +60,15 @@ const guards = [
   ["pay_transfer_lifecycle_history", "pay_transfer_lifecycle_history_no_truncate"],
   // Transfer invoices (invoices lane) cascade from pay_transfers and organizations.
   ["transfer_invoice", "transfer_invoice_no_truncate"],
+  ["transfer_invoice_credit", "transfer_invoice_credit_no_truncate"],
+  // Bank result files (invoices lane) cascade from principals and pay_transfer_lines.
+  ["bank_result_files", "bank_result_files_no_truncate"],
+  ["bank_result_rows", "bank_result_rows_no_truncate"],
+  ["bank_result_confirmations", "bank_result_confirmations_no_truncate"],
+  // Legacy pay history (cutover lane, M-5) cascades from principals, organizations and stores.
+  ["legacy_pay_history_transfers", "legacy_pay_history_transfers_no_truncate"],
+  ["legacy_pay_history_children", "legacy_pay_history_children_no_truncate"],
+  ["legacy_pay_history_lines", "legacy_pay_history_lines_no_truncate"],
 ] as const;
 
 export async function resetPayAwareFixture(pool: pg.Pool, statement: string): Promise<void> {

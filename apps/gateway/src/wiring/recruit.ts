@@ -51,6 +51,11 @@ export function wireRecruit(settings: WiringSettings, access: Access, placement:
     managedStores: (principalId) => storeManagers.managedStores(principalId),
     paused,
     pipelineAuthority: (principalId, assignee, rows) => pipelineAuthority(principalId, assignee, pipelineLeadDecision(rows, operators), pipelineRecruiterEligible(rows, operators)),
+    // The matches page (O-09) is the company's own view: the company's grants only, as for its interviews.
+    companyDecision: (rows, orgId, ancestors) => interviewCompanyDecision(rows, orgId, ancestors, operators),
+    // A recruiter's own assigned requests (A-08, legacy active story); a lead reads anyone's.
+    leadDecision: (rows) => pipelineLeadDecision(rows, operators),
+    recruiterEligible: (rows) => pipelineRecruiterEligible(rows, operators),
   });
   const pipeline = new PostgresRecruitPipelineStore({
     pool,

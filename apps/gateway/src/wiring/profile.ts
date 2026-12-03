@@ -1,9 +1,11 @@
 import pg from "pg";
 import { createBrowserWriteTokens } from "@studenthub/safe-write-contract";
 import { PostgresBankDetailsStore, PostgresLegacyLinkStore, PostgresPersonLocationStore, PostgresPersonProfileStore, PostgresSafeWriteStore, safeWritePrincipalRef } from "@studenthub/db/profile";
-import { readLiveLoginSessionPerson } from "@studenthub/db/access";
+import { PostgresAccessPausesStore, PostgresPersonLifecycleStore, PostgresPersonMergeStore, readLiveLoginSessionPerson } from "@studenthub/db/access";
+import { decidePause } from "../../../../packages/access/src/index.js";
 import type { SessionStore } from "@studenthub/login-contract";
 import { PostgresFinanceReferenceResolver } from "@studenthub/db/pay-contracts";
+import { PostgresCatalogueStore } from "@studenthub/db/catalogue";
 import { CivilIdVault, OwnProfileRepository, createArea, createCivilId, createPersonImportedFallbackReader, kuwaitDate, type ApprovedProfileAdapter, type CivilIdOcrStore, type CivilIdStore, type OwnProfileReader } from "@studenthub/profile";
 import { createPeopleDirectory } from "../people-directory.js";
 import { createBankDetails } from "../bank-details.js";
@@ -103,11 +105,17 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
   const personLocations = new PostgresPersonLocationStore({ pool:profileReadPool });
   const PeopleDirectoryStore=(PostgresPersonProfileStore as typeof PostgresPersonProfileStore&{PeopleDirectoryStore:new(options:{pool:pg.Pool})=>import("@studenthub/profile").PeopleDirectoryStore}).PeopleDirectoryStore;
   const people=createPeopleDirectory({sessions:access.loginStore.sessions,authz:access.authzStore,store:new PeopleDirectoryStore({pool:profileReadPool}),choices:()=>profileChoices.readOriginChoices()});
+  // A-02: staff warnings and tags on a person page; the store re-reads the caller's grants in each transaction.
+  const lifecycle={sessions:access.loginStore.sessions,store:new PostgresPersonLifecycleStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
+  // A-02 slice 2: merge a duplicate account into another (an access pause plus a link) and restore it.
+  const personMerge={sessions:access.loginStore.sessions,store:new PostgresPersonMergeStore({pool:profileReadPool,pauses:new PostgresAccessPausesStore({pool:profileReadPool}),decide:(caller,request,snapshot)=>decidePause(caller,request,snapshot),staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
   const area = createArea({ store: personLocations });
   const profiles = composeOwnProfiles({ principals: access.authzStore, source: profileSource, safeWrites, personProfiles, civilId, area });
   // SHU-182: a candidate's own bank details, behind the same signing key.
   const bankDetailsStore = safeWriteKey ? new PostgresBankDetailsStore({ connectionString: databaseUrl }) : undefined;
   const banks = safeWriteKey ? new PostgresFinanceReferenceResolver({ connectionString: databaseUrl }) : undefined;
+  // C-15: the bank choice on /profile/bank, read-only, on the existing read pool.
+  const bankCatalogue = new PostgresCatalogueStore(profileReadPool);
   const sessions = browserSessionPool ? {
     put: access.loginStore.sessions.put,
     delete: access.loginStore.sessions.delete,
@@ -173,7 +181,8 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
       } : {}),
       ...(personProfiles && safeWriteKey ? { profileEdit: createProfileEdit({ sessions: access.loginStore.sessions, store: personProfiles, secret: safeWriteKey }) } : {}),
       ...(bankDetailsStore && banks && safeWriteKey
-        ? { bankDetails: createBankDetails({ sessions: access.loginStore.sessions, store: bankDetailsStore, banks, secret: safeWriteKey }) }
+        ? { bankDetails: createBankDetails({ sessions: access.loginStore.sessions, store: bankDetailsStore, banks, secret: safeWriteKey,
+          choices: async () => (await bankCatalogue.listActive("bank", undefined, 500)).map(({ id, name }) => ({ id, name })) }) }
         : {}),
       ...(legacyLink ? { legacyLink } : {}),
       ...(civilId ? { civilId } : {}),
@@ -181,6 +190,8 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
       ...(civilIdReview ? { civilIdReview } : {}),
       area: { area, sessions: access.loginStore.sessions, origin: settings.callbackUrl ? new URL(settings.callbackUrl).origin : "" },
       people,
+      lifecycle,
+      personMerge,
       }, web: { profiles: webProfiles, ...(personProfiles && civilId ? { profileCompleteness: { choices: () => personProfiles.readOriginChoices(), civilId } } : {}) }, browserSessionPool, sessions,
     },
     async close() { await Promise.all([browserSessionPool?.end(), safeWrites?.close(), personProfiles?.close(), profileReadPool.end(), bankDetailsStore?.close(), banks?.close(), legacyStore?.close(), civilStore?.close(), civilSuggestionStore?.close()]); },

@@ -47,12 +47,12 @@ export function parseInvitationCreate(value: unknown): { personId: string } | un
 }
 
 export interface InvitationRow {
-  readonly id: string; readonly request_id: string; readonly status: InvitationStatus; readonly org_name: string; readonly store_name: string;
+  readonly id: string; readonly request_id: string; readonly status: InvitationStatus; readonly org_name: string; readonly store_name: string | null;
   readonly position_title: string; readonly position_type: string; readonly period_start: string | null; readonly period_end: string | null;
   readonly compensation_text: string; readonly pay_model: string | null; readonly location: string | null; readonly created_at: string | Date;
 }
 export interface InvitationView {
-  readonly invitationId: string; readonly status: InvitationStatus; readonly company: string; readonly store: string; readonly positionTitle: string;
+  readonly invitationId: string; readonly status: InvitationStatus; readonly company: string; readonly store: string | null; readonly positionTitle: string;
   readonly positionType: string; readonly period: { readonly start: string; readonly end: string } | null; readonly pay: string; readonly payModel: string | null;
   readonly location: string | null; readonly invitedAt: string; readonly canAnswer: boolean;
 }

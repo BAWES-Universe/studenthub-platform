@@ -58,8 +58,9 @@ export interface CatalogueStore {
   listActive(type: CatalogueType, after: CatalogueSortKey | undefined, limit: number): Promise<readonly CatalogueItem[]>;
   resolveById(type: CatalogueType, id: string): Promise<CatalogueItem | undefined>;
   createItem(input: CatalogueItem & { readonly actorRef: string }): Promise<CatalogueItem>;
-  updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string }): Promise<CatalogueItem | undefined>;
-  softDeleteItem(type: CatalogueType, id: string, actorRef: string, now: string): Promise<CatalogueItem | undefined>;
+  /** With expectedUpdatedAt, writes only while the active entry still carries that version, in the same statement as the write. */
+  updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string; readonly expectedUpdatedAt?: string }): Promise<CatalogueItem | undefined>;
+  softDeleteItem(type: CatalogueType, id: string, actorRef: string, now: string, expectedUpdatedAt?: string): Promise<CatalogueItem | undefined>;
   readBankPaymentDetails(bankId: string): Promise<BankPaymentDetails | undefined>;
   writeBankPaymentDetails(bankId: string, details: Omit<BankPaymentDetails, "bankId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }): Promise<BankPaymentDetails | undefined>;
   readCurrencyDetails(currencyId: string): Promise<CurrencyDetails | undefined>;

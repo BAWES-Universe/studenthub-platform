@@ -30,7 +30,7 @@ export interface RecruitJobInput {
   readonly gender: "any" | "male" | "female" | "other"; readonly availableFrom: string | null; readonly availableTo: string | null; readonly status: JobStatus; readonly skills: readonly string[];
 }
 export interface RecruitJobRecord {
-  readonly id: string; readonly request_id: string; readonly org_name: string; readonly store_name: string; readonly area_id: string | null; readonly area_name: string | null; readonly position: string; readonly position_ar: string | null;
+  readonly id: string; readonly request_id: string; readonly org_name: string; readonly store_name: string | null; readonly area_id: string | null; readonly area_name: string | null; readonly position: string; readonly position_ar: string | null;
   readonly description: string | null; readonly description_ar: string | null; readonly hours_per_day: number | null; readonly days_per_week: number | null; readonly compensation_type: string | null;
   readonly compensation_amount: string | null; readonly compensation_description: string | null; readonly compensation_description_ar: string | null; readonly min_age: number | null; readonly max_age: number | null;
   readonly gender: "any" | "male" | "female" | "other"; readonly available_from: string | null; readonly available_to: string | null; readonly status: JobStatus; readonly skills: string[]; readonly created_at: string;
@@ -45,7 +45,7 @@ export type RecruitDecideResult = { kind: "decided"; status: ApplicationStatus }
 const JOB_COLUMNS = `j.id, j.request_id, o.name AS org_name, s.name AS store_name, j.area_id, ai.name::text AS area_name, j.position, j.position_ar, j.description, j.description_ar,
  j.hours_per_day, j.days_per_week, j.compensation_type, j.compensation_amount, j.compensation_description, j.compensation_description_ar, j.min_age, j.max_age, j.gender,
  to_char(j.available_from,'YYYY-MM-DD') AS available_from, to_char(j.available_to,'YYYY-MM-DD') AS available_to, j.status, j.skills, j.created_at`;
-const JOB_FROM = `recruit_jobs j JOIN recruit_requests r ON r.id = j.request_id JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id
+const JOB_FROM = `recruit_jobs j JOIN recruit_requests r ON r.id = j.request_id JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
  LEFT JOIN catalogue_items ai ON ai.id = j.area_id`;
 
 export class PostgresRecruitJobsStore {

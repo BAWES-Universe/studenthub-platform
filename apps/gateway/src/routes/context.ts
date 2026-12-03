@@ -45,6 +45,8 @@ export type GatewayRouteLogin = BrowserLoginApplication & {
   readonly civilIdReview?: CivilIdReviewHttpService;
   readonly area?: AreaHttp;
   readonly people?: PeopleDirectoryPage;
+  readonly lifecycle?: import("../person-lifecycle.js").PersonLifecycleHttp;
+  readonly personMerge?: import("../person-merge.js").PersonMergeHttp;
   readonly organizationProfile?: OrganizationProfile;
   readonly organizationStatus?: OrganizationStatus;
   readonly organizationCommercialTerms?: OrganizationCommercialTerms;
@@ -77,6 +79,14 @@ export type GatewayRouteLogin = BrowserLoginApplication & {
   readonly staffMessages?: StaffMessagesHttpService;
   readonly invoices?: import("../billing/invoices-http.js").InvoicesHttp;
   readonly payHistory?: import("../billing/pay-history-http.js").PayHistoryHttp;
+  readonly bankResults?: import("../billing/bank-results-http.js").BankResultsHttp;
+  readonly financeTransfers?: import("../billing/finance-transfers-http.js").FinanceTransfersHttp;
+  readonly financeSettled?: import("../billing/finance-settled-http.js").FinanceSettledHttp;
+  readonly financeContracts?: import("../billing/finance-contracts-http.js").FinanceContractsHttp;
+  readonly platformOperations?: import("../platform/operations-page.js").PlatformOperations;
+  readonly storeDocumentViews?: import("../../../../packages/private-documents/src/store-delivery.js").StoreDocumentAuditPort;
+  readonly referenceData?: import("../reference-data-page.js").ReferenceDataWrites;
+  readonly platformIntegrations?: import("../platform/integrations-page.js").PlatformIntegrations;
 };
 
 export interface GatewayRouteContext {

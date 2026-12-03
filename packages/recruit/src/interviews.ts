@@ -149,8 +149,8 @@ export function interviewView(row: InterviewRow, seesInternal: boolean): Intervi
   return seesInternal ? { ...base, internalNote: row.internal_note } : base;
 }
 
-export interface PersonInterviewRow { readonly id: string; readonly org_name: string; readonly store_name: string; readonly position_title: string; readonly scheduled_at: string | Date; readonly duration_minutes: number; readonly mode: InterviewMode; readonly location: string | null; readonly status: InterviewStatus; readonly outcome: InterviewOutcome | null }
+export interface PersonInterviewRow { readonly id: string; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly scheduled_at: string | Date; readonly duration_minutes: number; readonly mode: InterviewMode; readonly location: string | null; readonly status: InterviewStatus; readonly outcome: InterviewOutcome | null }
 /** What the person sees: when, where, and the outcome; never a rating or any note. */
-export function personInterviewView(row: PersonInterviewRow): { readonly interviewId: string; readonly company: string; readonly store: string; readonly positionTitle: string; readonly scheduledAt: string; readonly kuwaitTime: string; readonly durationMinutes: number; readonly mode: InterviewMode; readonly location: string | null; readonly status: InterviewStatus; readonly outcome: InterviewOutcome | null } {
+export function personInterviewView(row: PersonInterviewRow): { readonly interviewId: string; readonly company: string; readonly store: string | null; readonly positionTitle: string; readonly scheduledAt: string; readonly kuwaitTime: string; readonly durationMinutes: number; readonly mode: InterviewMode; readonly location: string | null; readonly status: InterviewStatus; readonly outcome: InterviewOutcome | null } {
   return { interviewId: row.id, company: row.org_name, store: row.store_name, positionTitle: row.position_title, scheduledAt: iso(row.scheduled_at), kuwaitTime: kuwaitWallClock(row.scheduled_at), durationMinutes: row.duration_minutes, mode: row.mode, location: row.location, status: row.status, outcome: row.outcome };
 }

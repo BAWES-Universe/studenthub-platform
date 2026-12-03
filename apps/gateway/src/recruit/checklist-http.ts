@@ -9,6 +9,7 @@ import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, isObject,
 //   POST /recruit/admin/checklist/<id>/update     same fields
 //   POST /recruit/admin/checklist/<id>/remove
 //   GET  /recruit/staff/requests/<id>/notes       notes and checklist progress (JSON or HTML)
+//   GET  /recruit/staff/requests/<id>/notes/<id>  one read-only note
 //   POST /recruit/staff/requests/<id>/notes       {type, text, checklistItemId?, cardId?}
 //   POST /recruit/staff/notes/<id>/edit           {type, text}
 //   POST /recruit/staff/notes/<id>/remove
@@ -133,24 +134,38 @@ export function renderRequestNotes(body: RequestNotesBody): string {
   return `<main id="main" class="profile-main"><h1>${html(body.title)}: notes<span class="accent">.</span></h1><section><h2>Checklist</h2>${steps ? `<ul>${steps}</ul><p>${body.requiredRemaining} required step${body.requiredRemaining === 1 ? "" : "s"} left.</p>` : "<p>No checklist steps are set up.</p>"}</section><section><h2>Add a note</h2><form method="post" action="/recruit/staff/requests/${html(body.requestId)}/notes"><p><label for="type">Type</label> <select id="type" name="type">${NOTE_TYPES.map((t) => `<option value="${t}">${html(TYPE_LABEL[t])}</option>`).join("")}</select></p><p><label for="checklistItemId">Checklist step</label> ${select("checklistItemId", body.checklist.map((s) => [s.itemId, s.nameEn]), "None")}</p>${cards.length ? `<p><label for="cardId">Person</label> ${select("cardId", cards.map((c) => [c.cardId, c.name ?? "Unnamed person"]), "The whole request")}</p>` : ""}<p><label for="text">Note</label><br><textarea id="text" name="text" required maxlength="5000"></textarea></p><button class="button primary" type="submit">Add note</button></form></section><section><h2>Notes</h2>${notes ? `<ol>${notes}</ol>` : "<p>No notes yet.</p>"}</section><p><a class="text-link" href="/recruit/staff/requests/${html(body.requestId)}">Back to the pipeline</a></p></main>`;
 }
 
+function renderRequestNote(body: RequestNotesBody, note: NoteView): string {
+  return `<main id="main" class="profile-main"><h1>${html(body.title)}: note<span class="accent">.</span></h1><p><strong>${html(TYPE_LABEL[note.type])}</strong>${note.checklistName ? ` · ${html(note.checklistName)}` : ""}${note.personName ? ` · ${html(note.personName)}` : ""} · <time datetime="${html(note.createdAt)}">${html(when(note.createdAt))}</time>${note.author ? ` by ${html(note.author)}` : ""}${note.edited ? " (edited)" : ""}</p><p style="white-space:pre-wrap">${html(note.text)}</p><p><a class="text-link" href="/recruit/staff/requests/${html(body.requestId)}/notes">Back to the request notes</a></p></main>`;
+}
+
 const ADMIN = "/recruit/admin/checklist", CREATE = "/recruit/admin/checklist/create";
-const ITEM = /^\/recruit\/admin\/checklist\/([^/]+)\/(update|remove)$/, NOTES = /^\/recruit\/staff\/requests\/([^/]+)\/notes$/, NOTE = /^\/recruit\/staff\/notes\/([^/]+)\/(edit|remove)$/;
+const ITEM = /^\/recruit\/admin\/checklist\/([^/]+)\/(update|remove)$/, NOTES = /^\/recruit\/staff\/requests\/([^/]+)\/notes$/, NOTE_DETAIL = /^\/recruit\/staff\/requests\/([^/]+)\/notes\/([^/]+)$/, NOTE_DETAIL_ID = /^\/recruit\/staff\/requests\/[^/]+\/notes\/([^/]+)$/, NOTE = /^\/recruit\/staff\/notes\/([^/]+)\/(edit|remove)$/;
 
 export async function handleRecruitChecklist(req: IncomingMessage, res: ServerResponse, s: RecruitChecklist | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const path = new URL(req.url ?? "/", "http://x").pathname;
-  const item = ITEM.exec(path), notes = NOTES.exec(path), note = NOTE.exec(path);
-  if (path !== ADMIN && path !== CREATE && !item && !notes && !note) return false;
-  const back = notes ? { href: `/recruit/staff/requests/${encodeURIComponent(decodeSegment(notes))}`, label: "Back to the pipeline" } : { href: "/workspace", label: "Back to your workspace" };
+  const item = ITEM.exec(path), notes = NOTES.exec(path), noteDetail = NOTE_DETAIL.exec(path), note = NOTE.exec(path);
+  if (path !== ADMIN && path !== CREATE && !item && !notes && !note && !(noteDetail && req.method === "GET")) return false;
+  const requestMatch = notes ?? noteDetail;
+  const back = requestMatch ? { href: `/recruit/staff/requests/${encodeURIComponent(decodeSegment(requestMatch))}`, label: "Back to the pipeline" } : { href: "/workspace", label: "Back to your workspace" };
   try {
     if (!s || !origin) { wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } }); return true; }
     const session = sessionCookie(req.headers.cookie);
-    if (req.method === "GET" && (path === ADMIN || notes)) {
+    if (req.method === "GET" && (path === ADMIN || notes || noteDetail)) {
       if (path === ADMIN) {
         const r = await s.items(session);
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Request checklist", renderChecklistAdmin(r.body.items)); else errorPage(write, r.status, back);
-      } else {
+      } else if (notes) {
         const r = await s.notes(session, decodeSegment(notes!));
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, `${r.body.title}: notes`, renderRequestNotes(r.body)); else errorPage(write, r.status, back);
+      } else {
+        const noteId = decodeSegment(NOTE_DETAIL_ID.exec(path)!);
+        if (!isRecruitId(noteId)) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+        const r = await s.notes(session, decodeSegment(noteDetail!));
+        if (r.status !== 200) { wantsHtml ? errorPage(write, r.status, back) : sendJson(res, r); return true; }
+        const selected = r.body.notes.find((candidate) => candidate.noteId === noteId.toLowerCase());
+        if (!selected) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+        const detail = { requestId: r.body.requestId, title: r.body.title, note: selected };
+        if (!wantsHtml) sendJson(res, { status: 200, body: detail }); else write(200, `${r.body.title}: note`, renderRequestNote(r.body, selected));
       }
       return true;
     }

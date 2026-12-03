@@ -65,6 +65,7 @@ function world() {
     orgAncestors: ancestors(request.orgId),
     current: grants.find((grant) => grant.principalId === request.targetPrincipalId && grant.orgId === request.orgId && grant.role === request.role)?.scope ?? null,
     adminCount: grants.filter((grant) => grant.orgId === request.orgId && grant.role === "admin").length,
+    targetGrants: grants.filter((grant) => grant.principalId === request.targetPrincipalId).map(({ orgId, role, scope }) => ({ orgId, role, scope })),
   });
   const store: AccessGrantWriteStore = {
     async snapshot(callerId, request) { return snapshot(callerId, request); },
@@ -124,11 +125,12 @@ test("A1_READ_SITES a signed-out visitor, a non-admin and an unknown person all 
   const http = await serve(t, ports);
   for (const accept of ["text/html", "application/json"]) {
     for (const principalId of [undefined, "candidate-1", "owner-1", "staff-self"]) {
-      for (const path of ["/admin/access", "/admin/access?q=dana%40example.invalid", "/admin/access/people/candidate-1"]) {
+      for (const path of ["/admin/access", "/admin/access?q=dana%40example.invalid", "/admin/access/people/candidate-1", "/admin/access/people/candidate-1/audit"]) {
         await sameAsUnknown(await http.get(path, principalId, accept), await http.get("/definitely-unknown", principalId, accept), `${principalId ?? "signed out"} ${path} ${accept}`);
       }
     }
     await sameAsUnknown(await http.get("/admin/access/people/nobody", "admin-1", accept), await http.get("/definitely-unknown", "admin-1", accept), `unknown person ${accept}`);
+    await sameAsUnknown(await http.get("/admin/access/people/nobody/audit", "admin-1", accept), await http.get("/definitely-unknown", "admin-1", accept), `unknown person audit ${accept}`);
     await sameAsUnknown(await http.get("/admin/access/people/nobody%00x", "admin-1", accept), await http.get("/definitely-unknown", "admin-1", accept), `NUL in a person id ${accept}`);
     await sameAsUnknown(await http.get("/profile/access", undefined, accept), await http.get("/definitely-unknown", undefined, accept), `own list signed out ${accept}`);
   }
@@ -142,7 +144,31 @@ test("A1_READ_SITES a signed-out visitor, a non-admin and an unknown person all 
   // Unconfigured: the paths do not exist.
   const off = await serve(t, undefined);
   await sameAsUnknown(await off.get("/admin/access", "admin-1"), await off.get("/definitely-unknown", "admin-1"), "unconfigured");
+  await sameAsUnknown(await off.get("/admin/access/people/candidate-1/audit", "admin-1"), await off.get("/definitely-unknown", "admin-1"), "unconfigured audit");
   assert.equal(events.length, 0);
+});
+
+test("G01_CATALOGUE_PAGE operator admins and subtree staff read the grant catalogue; everyone else gets the unknown-path 404", async (t) => {
+  const { ports, grants } = world();
+  const http = await serve(t, ports);
+  for (const principalId of [undefined, "candidate-1", "owner-1", "staff-self"]) {
+    await sameAsUnknown(await http.get("/admin/access/catalogue", principalId), await http.get("/definitely-unknown", principalId), `${principalId ?? "signed out"} catalogue`);
+  }
+  // The same staff member, now at subtree scope, may open the Access pages.
+  grants.find((grant) => grant.principalId === "staff-self")!.scope = "subtree";
+  for (const principalId of ["admin-1", "staff-self"]) {
+    const page = await http.get("/admin/access/catalogue", principalId);
+    assert.equal(page.status, 200, principalId);
+    const html = await page.text();
+    assert.match(html, /CATALOGUE VERSION 1/);
+    assert.match(html, /<caption>Roles on StudentHub itself<\/caption>/);
+    assert.match(html, /<caption>Roles on a company<\/caption>/);
+    assert.match(html, /<th scope="row">Finance<\/th><td>This organization and its sub-companies<\/td><td>StudentHub administrators<\/td><td><ul><li>Finance reports<\/li><li>See company contacts<\/li><\/ul><\/td>/);
+    assert.match(html, /<th scope="row">Recruiter<\/th><td>This organization only<\/td><td>StudentHub staff and administrators<\/td><td><ul><li>See company contacts<\/li><\/ul><\/td>/);
+  }
+  assert.match(await (await http.get("/admin/access", "admin-1")).text(), /href="\/admin\/access\/catalogue"/);
+  const post = await http.post("/admin/access/catalogue", "admin-1", {});
+  await sameAsUnknown(post, await http.get("/definitely-unknown", "admin-1"), "POST catalogue");
 });
 
 test("A1_READ_SITES each person reads their own roles on Your access, with no granter or reason", async (t) => {
@@ -253,6 +279,24 @@ test("A1_READ_SITES the workspace shows the Access link to operator admins and s
   assert.doesNotMatch(render({ orgId: "root", role: "admin", organizationName: "StudentHub" }, false), /\/admin\/access/);
 });
 
+test("U03_ACCOUNT_LINK the workspace and the profile menu link to Account wherever the sessions store is wired, for every role", async () => {
+  const { renderWorkspace } = await import("../src/web-ui.js");
+  const { CONTRIBUTIONS } = await import("../src/contributions/index.js");
+  const { ports } = world();
+  const account = {} as never;
+  const render = (active: { orgId: string; role: string; organizationName: string } | null, login: unknown) =>
+    renderWorkspace({ status: 200, body: { contexts: active ? [active] : [], active } } as never, login as never);
+  for (const active of [null, { orgId: "acme", role: "candidate", organizationName: "Acme" }, { orgId: "root", role: "admin", organizationName: "StudentHub" }]) {
+    assert.match(render(active, { access: { ...ports, account } }), /<a class="nav-item" href="\/account">Account<\/a>/, JSON.stringify(active));
+    assert.doesNotMatch(render(active, { access: ports }), /href="\/account"/, "no link where the sessions store is not wired");
+    assert.doesNotMatch(render(active, {}), /href="\/account"/);
+  }
+  const entry = CONTRIBUTIONS.navigation.find((item) => item.key === "account")!;
+  assert.equal(entry.href, "/account");
+  assert.equal(entry.visible({ access: { ...ports, account } } as never), true);
+  assert.equal(entry.visible({ access: ports } as never), false);
+});
+
 test("A1_GUARDS a confirm that fails with an unknown outcome never claims nothing changed", async (t) => {
   const { ports } = world();
   const failing: AccessPorts = { ...ports, writes: { ...ports.writes!, confirm: async () => { throw new Error("connection lost after COMMIT"); } } };
@@ -263,4 +307,105 @@ test("A1_GUARDS a confirm that fails with an unknown outcome never claims nothin
   const html = await response.text();
   assert.match(html, /The change may or may not have been made/);
   assert.doesNotMatch(html, /Nothing was changed/);
+});
+
+test("G02_PREVIEW_EFFECT the review page says what the change opens or closes for the person, their other roles counted", async (t) => {
+  const { ports, events } = world();
+  const http = await serve(t, ports);
+  // Staff on StudentHub itself opens nothing here; widening to the sub-companies opens the staff abilities.
+  const widen = await (await http.post("/admin/access/preview", "admin-1", { ...grantForm, targetPrincipalId: "staff-self", orgId: "root", role: "staff", scope: "subtree" })).text();
+  assert.match(widen, /<h2>What changes for them<\/h2><p>Sam Staff will be able to:<\/p><ul><li>Open the Access pages<\/li><li>Review company sign-ups<\/li><li>Pause a person and view as them<\/li><li>Operations reports<\/li><li>Give company roles<\/li><li>Give company roles in sub-companies<\/li><li>See company contacts<\/li><li>Change company contacts<\/li><li>Manage store managers<\/li><\/ul><\/section>/);
+  // Taking an owner's role away closes what it opened.
+  const revoke = await (await http.post("/admin/access/preview", "admin-1", { ...grantForm, targetPrincipalId: "owner-1", role: "org-owner", scope: "subtree", action: "revoke" })).text();
+  assert.match(revoke, /Omar Owner will no longer be able to:<\/p><ul><li>See company contacts<\/li><li>Change company contacts<\/li><li>Manage store managers<\/li><\/ul>/);
+  assert.doesNotMatch(revoke, /will be able to:/);
+  assert.match(revoke, /<p>In the companies below Acme &lt;Trading&gt;, Omar Owner will no longer be able to:<\/p><ul><li>See company contacts<\/li><li>Change company contacts<\/li><li>Manage store managers<\/li><\/ul>/);
+  // Widening a company role reaches the companies below it; at the company itself nothing changes.
+  const below = await (await http.post("/admin/access/preview", "admin-1", { ...grantForm, role: "finance", scope: "subtree" })).text();
+  assert.match(below, /<h2>What changes for them<\/h2><p>In the companies below Acme &lt;Trading&gt;, Dana Candidate will be able to:<\/p><ul><li>See company contacts<\/li><\/ul><p class="sidebar-note">“Companies below” shows what this role’s scope reaches\. In a particular sub-company, another role Dana Candidate holds there may still give the same\.<\/p><\/section>/);
+  // A role whose abilities the person already has opens nothing new.
+  const covered = await (await http.post("/admin/access/preview", "admin-1", grantForm)).text();
+  assert.match(covered, /Nothing in the <a class="text-link" href="\/admin\/access\/catalogue">grant catalogue<\/a> changes for Dana Candidate: their other roles already decide it\./);
+  assert.doesNotMatch(covered, /will (no longer )?be able to:/);
+  // The effect comes from the preview's own snapshot, never from a second read of the person's grants.
+  // A second read that disagrees (grants refused, ancestry emptied) cannot skew it.
+  const stale = { ...ports, reads: { ...ports.reads,
+    async grants() { throw new Error("the preview must not re-read grants"); },
+    async organization(orgId: string) { const org = await ports.reads.organization(orgId); return org && { ...org, ancestors: ["skewed"] }; } } };
+  const fromSnapshot = await (await (await serve(t, stale)).post("/admin/access/preview", "admin-1", grantForm)).text();
+  assert.match(fromSnapshot, /Nothing in the <a class="text-link" href="\/admin\/access\/catalogue">grant catalogue<\/a> changes for Dana Candidate/);
+  // The same with coverage that only the ancestry gives: finance on StudentHub and below,
+  // nothing held on Acme itself. A skewed ancestry would show contacts as newly opened.
+  const inherited = world();
+  inherited.grants.splice(inherited.grants.findIndex((grant) => grant.principalId === "candidate-1"), 1,
+    { principalId: "candidate-1", orgId: "root", role: "finance", scope: "subtree" });
+  const skewed = { ...inherited.ports, reads: { ...inherited.ports.reads,
+    async grants() { throw new Error("the preview must not re-read grants"); },
+    async organization(orgId: string) { const org = await inherited.ports.reads.organization(orgId); return org && { ...org, ancestors: ["skewed"] }; } } };
+  const fromAncestry = await (await (await serve(t, skewed)).post("/admin/access/preview", "admin-1", grantForm)).text();
+  assert.match(fromAncestry, /Nothing in the <a class="text-link" href="\/admin\/access\/catalogue">grant catalogue<\/a> changes for Dana Candidate/);
+  assert.doesNotMatch(fromAncestry, /See company contacts/);
+  // Nothing to change: no effect section.
+  assert.doesNotMatch(await (await http.post("/admin/access/preview", "admin-1", { ...grantForm, role: "finance" })).text(), /What changes for them/);
+  assert.equal(events.length, 0, "previews write nothing");
+});
+
+test("G03_AUDIT_PAGE an administrator sees what a person's access does now and why; everyone else gets the unknown-path 404", async (t) => {
+  const { ports } = world();
+  const http = await serve(t, ports);
+  for (const principalId of [undefined, "candidate-1", "owner-1", "staff-self"]) {
+    await sameAsUnknown(await http.get("/admin/access/people/owner-1/audit", principalId), await http.get("/definitely-unknown", principalId), `${principalId ?? "signed out"} audit`);
+  }
+  await sameAsUnknown(await http.get("/admin/access/people/nobody/audit", "admin-1"), await http.get("/definitely-unknown", "admin-1"), "unknown person audit");
+  assert.equal((await http.post("/admin/access/people/owner-1/audit", "admin-1", {})).status, 404, "the audit page is read-only");
+  const page = await http.get("/admin/access/people/owner-1/audit", "admin-1");
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /What Omar Owner’s access does now/);
+  // Observed when read, not promised for a later request.
+  assert.match(html, /This is what their roles opened when this page was read\. Roles are read again on every request, so a change made since then is not shown here\./);
+  assert.doesNotMatch(html, /next request gets/);
+  assert.match(html, /<section><h2>Everywhere on StudentHub<\/h2><p>These do not depend on an organization\.<\/p><p class="empty-contexts">Nothing in the <a class="text-link" href="\/admin\/access\/catalogue">grant catalogue<\/a>\.<\/p><\/section>/);
+  assert.match(html, /<section><h2>On StudentHub itself<\/h2><p class="empty-contexts">Nothing in the <a class="text-link" href="\/admin\/access\/catalogue">grant catalogue<\/a>\.<\/p><\/section>/);
+  assert.match(html, /<h2>On Acme &lt;Trading&gt;<\/h2>.*<tr><th scope="row">Change company contacts<\/th><td><ul><li>Organization owner on Acme &lt;Trading&gt;, this organization and its sub-companies<\/li><\/ul><\/td><\/tr>/);
+  // A subtree company grant reaches the companies below; a self one does not.
+  assert.match(html, /<h3>In the companies below Acme &lt;Trading&gt;<\/h3>.*<tr><th scope="row">Manage store managers<\/th><td><ul><li>Organization owner on Acme &lt;Trading&gt;, this organization and its sub-companies<\/li><\/ul><\/td><\/tr>/);
+  assert.match(html, /<p class="sidebar-note">“Companies below” is asked of a company directly below with no roles of its own: it shows what each role’s scope reaches\. In a particular company, another role Omar Owner holds there may give more\.<\/p>/);
+  assert.doesNotMatch(await (await http.get("/admin/access/people/candidate-1/audit", "admin-1")).text(), /In the companies below/);
+  // An operator administrator: what holds everywhere is listed once, each with its grant.
+  const admin = await (await http.get("/admin/access/people/admin-1/audit", "admin-1")).text();
+  assert.match(admin, /<h2>Everywhere on StudentHub<\/h2>.*<tr><th scope="row">Manage blocked addresses<\/th><td><ul><li>Administrator on StudentHub, this organization and its sub-companies<\/li><\/ul><\/td><\/tr>.*<h2>On StudentHub itself<\/h2>/);
+  assert.equal(admin.match(/Manage blocked addresses/g)?.length, 1, "listed once");
+  assert.match(admin, /<h2>On StudentHub itself<\/h2><div class="directory-table"><table><caption>On StudentHub itself<\/caption><thead><tr><th>Ability<\/th><th>Because of<\/th><\/tr><\/thead><tbody><tr><th scope="row">Give StudentHub roles<\/th>/);
+  assert.match(admin, /<h3>In the companies below StudentHub<\/h3>.*<tr><th scope="row">Give company roles<\/th>/);
+  // Staff on StudentHub itself only: StudentHub-wide abilities, nothing below.
+  assert.doesNotMatch(await (await http.get("/admin/access/people/staff-self/audit", "admin-1")).text(), /In the companies below/);
+  // The person page links to it.
+  assert.match(await (await http.get("/admin/access/people/owner-1", "admin-1")).text(), /href="\/admin\/access\/people\/owner-1\/audit">What their access does now →<\/a>/);
+});
+
+test("G03_AUDIT_ROOTS with two operators, each is shown at itself and what holds everywhere is never claimed for one of them", async (t) => {
+  const { ports } = world();
+  const orgs: Record<string, string> = { root: "StudentHub", root2: "Second Hub" };
+  const held = [
+    { orgId: "root", role: "finance", scope: "subtree" },
+    { orgId: "root2", role: "staff", scope: "subtree" },
+  ] as const;
+  const two: AccessPorts = { ...ports, operatorOrgIds: ["root", "root2"], reads: { ...ports.reads,
+    async grants(principalId: string) {
+      return principalId !== "candidate-1" ? ports.reads.grants(principalId) : held.map((grant) => ({ ...grant, orgName: orgs[grant.orgId]!, grantedBy: null, grantedAt: null, reason: null }));
+    },
+    async organizations(orgIds: readonly string[]) { return orgIds.filter((orgId) => orgId in orgs).map((orgId) => ({ orgId, name: orgs[orgId]!, ancestors: [] })); } } };
+  const html = await (await (await serve(t, two)).get("/admin/access/people/candidate-1/audit", "admin-1")).text();
+  // Finance reports: once, under everywhere, from the finance grant.
+  assert.equal(html.match(/Finance reports/g)?.length, 1);
+  assert.match(html, /<h2>Everywhere on StudentHub<\/h2>.*<tr><th scope="row">Finance reports<\/th><td><ul><li>Finance on StudentHub, this organization and its sub-companies<\/li><\/ul><\/td><\/tr>.*<h2>On StudentHub itself<\/h2>/);
+  // The second operator's companies show what the staff grant reaches there, and nothing from the finance grant.
+  const second = html.slice(html.indexOf("<h2>On Second Hub itself</h2>"));
+  assert.match(second, /<h3>In the companies below Second Hub<\/h3>.*<tr><th scope="row">Give company roles<\/th><td><ul><li>Staff on Second Hub, this organization and its sub-companies<\/li><\/ul><\/td><\/tr>/);
+  assert.doesNotMatch(second, /Finance|Operations reports|Open the Access pages/);
+  // The first operator's companies: only what the finance grant reaches.
+  const first = html.slice(html.indexOf("<h2>On StudentHub itself</h2>"), html.indexOf("<h2>On Second Hub itself</h2>"));
+  assert.match(first, /<h3>In the companies below StudentHub<\/h3>.*<tr><th scope="row">See company contacts<\/th><td><ul><li>Finance on StudentHub, this organization and its sub-companies<\/li><\/ul><\/td><\/tr><\/tbody>/);
+  assert.doesNotMatch(first, /Staff on Second Hub/);
 });

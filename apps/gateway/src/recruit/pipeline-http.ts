@@ -2,9 +2,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
 import { PIPELINE_STAGES, isRecruitId, parsePipelineStage, pipelineView, type PipelineCardRow, type PipelineCardView, type PipelineEventRow, type PipelineStage, type RequestStatus } from "../../../../packages/recruit/src/index.js";
 import { html, type RecruitPageWriter } from "./requests-http.js";
+import { storeText } from "./http-common.js";
 
 // Recruit R2: the staff pipeline.
 //   GET  /recruit/staff/requests/<id>          pipeline page (JSON or HTML)
+//   GET  /recruit/staff/requests/<id>/cards/<card>  one card's page (JSON or HTML)
 //   POST /recruit/staff/requests/<id>/assign   {recruiterId}
 //   POST /recruit/staff/requests/<id>/cards    {personId} or {fulltimerId}
 //   POST /recruit/staff/cards/<id>/move        {to}
@@ -16,13 +18,13 @@ export interface RecruitPipelineStore {
   addFulltimerCard(principalId: string, requestId: string, fulltimerId: string): Promise<{ kind: "added"; cardId: string } | { kind: "duplicate"; cardId: string } | { kind: "not_found" | "request_not_open" }>;
   move(principalId: string, cardId: string, to: PipelineStage): Promise<{ kind: "moved"; stage: PipelineStage } | { kind: "refused"; stage: PipelineStage } | { kind: "placement_refused"; code: string } | { kind: "subject_unavailable" } | { kind: "not_found" }>;
   view(principalId: string, requestId: string): Promise<{
-    request: { id: string; org_name: string; store_name: string; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | Date | null };
+    request: { id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | Date | null };
     cards: readonly PipelineCardRow[]; events: readonly PipelineEventRow[]; canAssign: boolean; canMove: boolean; canPlacePeople: boolean; recruiters: readonly { principal_id: string; name: string | null }[];
   } | null>;
 }
 
 export interface PipelinePageBody {
-  readonly request: { requestId: string; organizationName: string; storeName: string; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null };
+  readonly request: { requestId: string; organizationName: string; storeName: string | null; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null };
   readonly stages: Readonly<Record<PipelineStage, readonly PipelineCardView[]>>;
   readonly canAssign: boolean;
   readonly canMove: boolean;
@@ -112,14 +114,22 @@ export function renderPipelinePage(body: PipelinePageBody): string {
       const moves = card.allowedMoves.map((to) => `<form method="post" action="/recruit/staff/cards/${html(card.cardId)}/move"><input type="hidden" name="requestId" value="${html(r.requestId)}"><input type="hidden" name="to" value="${to}"><button class="button" type="submit">${html(STAGE_LABEL[to])}</button></form>`).join("");
       const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
       const name = html(card.personName ?? "Unnamed person");
-      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
+      const detail = isRecruitId(card.cardId) ? ` <a class="text-link" href="/recruit/staff/requests/${html(encodeURIComponent(r.requestId))}/cards/${html(encodeURIComponent(card.cardId))}">Details</a>` : "";
+      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${detail}${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
     }).join("");
     return `<section><h2>${html(STAGE_LABEL[stage])} (${body.stages[stage].length})</h2>${cards ? `<ul>${cards}</ul>` : "<p>None.</p>"}</section>`;
   }).join("");
-  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><p>${html(r.organizationName)} · ${html(r.storeName)} · ${r.headcount} needed · ${html(r.status)}</p><p>Recruiter: ${recruiter}${r.assignedAt ? ` (first assigned ${html(when(r.assignedAt))})` : ""}</p>${assign}${add}${columns}<p><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/notes">Notes and checklist</a> · <a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/invitations">Invitations</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a> · <a class="text-link" href="/recruit/staff/jobs?request=${html(r.requestId)}">Jobs</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}">Request details and activity</a> · <a class="text-link" href="/recruit/staff/requests">All requests</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><p>${html(r.organizationName)} · ${html(storeText(r.storeName))} · ${r.headcount} needed · ${html(r.status)}</p><p>Recruiter: ${recruiter}${r.assignedAt ? ` (first assigned ${html(when(r.assignedAt))})` : ""}</p>${assign}${add}${columns}<p><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/notes">Notes and checklist</a> · <a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/invitations">Invitations</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a> · <a class="text-link" href="/recruit/staff/jobs?request=${html(r.requestId)}">Jobs</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}">Request details and activity</a> · <a class="text-link" href="/recruit/staff/requests">All requests</a> · <a class="text-link" href="/recruit/staff/my-requests">My requests</a></p></main>`;
 }
 
-const VIEW = /^\/recruit\/staff\/requests\/([^/]+)$/, ASSIGN = /^\/recruit\/staff\/requests\/([^/]+)\/assign$/, CARDS = /^\/recruit\/staff\/requests\/([^/]+)\/cards$/, MOVE = /^\/recruit\/staff\/cards\/([^/]+)\/move$/, LIMIT = 4096;
+function renderPipelineCardPage(request: PipelinePageBody["request"], card: PipelineCardView): string {
+  const name = html(card.personName === null ? "Unnamed person" : card.personName);
+  const person = card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name;
+  const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
+  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p><dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(storeText(request.storeName))}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
+}
+
+const VIEW = /^\/recruit\/staff\/requests\/([^/]+)$/, CARD_VIEW = /^\/recruit\/staff\/requests\/([^/]+)\/cards\/([^/]+)$/, ASSIGN = /^\/recruit\/staff\/requests\/([^/]+)\/assign$/, CARDS = /^\/recruit\/staff\/requests\/([^/]+)\/cards$/, MOVE = /^\/recruit\/staff\/cards\/([^/]+)\/move$/, LIMIT = 4096;
 
 function cookie(header: string | undefined) {
   for (const item of header?.split(";") ?? []) {
@@ -148,14 +158,14 @@ async function readBody(req: IncomingMessage): Promise<{ form: boolean; value: u
 
 export async function handleRecruitPipeline(req: IncomingMessage, res: ServerResponse, s: RecruitPipeline | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const path = new URL(req.url ?? "/", "http://x").pathname;
-  const view = VIEW.exec(path), assign = ASSIGN.exec(path), cards = CARDS.exec(path), move = MOVE.exec(path);
-  if (!view && !assign && !cards && !move) return false;
+  const view = VIEW.exec(path), cardView = CARD_VIEW.exec(path), assign = ASSIGN.exec(path), cards = CARDS.exec(path), move = MOVE.exec(path);
+  if (!view && !cardView && !assign && !cards && !move) return false;
   const send = (r: { status: number; body: unknown }) => {
     res.writeHead(r.status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", vary: "Accept" });
     res.end(JSON.stringify(r.body));
   };
   const pageError = (status: number) => write(status, "Pipeline", status === 401 ? "" : `<main id="main" class="error-page"><h1>${status === 404 ? "This request isn’t available to you." : status === 409 ? "That change isn’t allowed any more." : status === 400 ? "Some details were missing or not valid." : "The pipeline is unavailable. Please try again in a moment."}</h1><p><a class="text-link" href="/recruit/staff/requests">All requests</a></p></main>`);
-  const id = (m: RegExpExecArray) => { try { return decodeURIComponent(m[1]!); } catch { return ""; } };
+  const id = (m: RegExpExecArray, index = 1) => { try { return decodeURIComponent(m[index]!); } catch { return ""; } };
   try {
     if (!s || !origin) { wantsHtml ? pageError(503) : send({ status: 503, body: { error: "recruit_unavailable" } }); return true; }
     const session = cookie(req.headers.cookie);
@@ -165,6 +175,18 @@ export async function handleRecruitPipeline(req: IncomingMessage, res: ServerRes
       if (!wantsHtml) send(r);
       else if (r.status === 200) write(200, r.body.request.positionTitle, renderPipelinePage(r.body));
       else pageError(r.status);
+      return true;
+    }
+    if (cardView) {
+      if (req.method !== "GET") { send(NOT_FOUND); return true; }
+      const cardId = id(cardView, 2);
+      if (!isRecruitId(cardId)) { wantsHtml ? pageError(404) : send(NOT_FOUND); return true; }
+      const r = await s.view(session, id(cardView));
+      if (r.status !== 200) { wantsHtml ? pageError(r.status) : send(r); return true; }
+      const card = PIPELINE_STAGES.flatMap((stage) => r.body.stages[stage]).find((candidate) => candidate.cardId === cardId.toLowerCase());
+      if (!card) { wantsHtml ? pageError(404) : send(NOT_FOUND); return true; }
+      if (wantsHtml) write(200, card.personName ?? "Unnamed person", renderPipelineCardPage(r.body.request, card));
+      else send({ status: 200, body: { request: r.body.request, card } });
       return true;
     }
     if (req.method !== "POST") { send(NOT_FOUND); return true; }

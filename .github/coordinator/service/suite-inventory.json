@@ -65,6 +65,7 @@
     ".github/coordinator/test/ci-before-review.test.mjs",
     ".github/coordinator/test/claude-contract.test.mjs",
     ".github/coordinator/test/codex-contract.test.mjs",
+    ".github/coordinator/test/comment-continuations.test.mjs",
     ".github/coordinator/test/disk-prune.test.mjs",
     ".github/coordinator/test/dispatch-durability.test.mjs",
     ".github/coordinator/test/durable-handoff.test.mjs",
@@ -2253,6 +2254,7 @@
     "SHU-321 R7: the claim records the pull request, its head and base, the run and every file's blob, and never reads as a landing",
     "SHU-321 R8: a GitHub read that fails is a skip that claims nothing",
     "M18 G1 R1: a box PASS sets pending then success on the exact reviewed head, posts one PASS comment, and writes one metrics line",
+    "COMMENT_CONTINUATIONS R1: the review card's terminal receipt on its continuation (SHU-711) still confirms the verdict, read after the card's own thread",
     "M18 G1 R1b: a PASS ending on the coordinator's generic line is published only when the receipt confirms PASS at the armed head",
     "M18 G1 R2: a box BLOCK sets failure with the findings' first line, and its comment is headed BLOCK at the full SHA",
     "M18 G1 R3: a review that ends with no verdict posts no comment and never success, and is a dropped metrics line",
@@ -2360,8 +2362,9 @@
     "SHU-222: authoritative recheck catches a claim race before reservation",
     "SHU-222: authoritative recheck catches a new active receipt before reservation",
     "a rate-limited tick dispatches NOTHING and exits cleanly instead of failing the service",
-    "a quota-exceeded Linear write after launch HOLDs the tick and keeps the launch intent",
-    "isLinearRateLimited: quota and usage-limit answers are rate limits; other errors are not",
+    "a quota refusal that states its reset after launch HOLDs the tick for that wait and keeps the launch intent",
+    "LINEAR_QUOTA_UNCLASSIFIED: a reset-less quota refusal of a comment write on a thread not known to be full fails the tick by code and alias, never a HOLD",
+    "isLinearRateLimited: only a 429, a RATELIMITED code, explicit retry timing, or a budget refusal with a spent bucket is a rate limit",
     "landing-verdict-consumed-exactly-once",
     "BLOCK-routes-to-writer",
     "duplicate-consumption",
@@ -2425,6 +2428,10 @@
     "SHU-225 I1/I2: without an armed activation the parking rule is byte-for-byte unchanged",
     "SHU-225 I1/I2: the SAME receipts DO continue once the episode's successor is supplied",
     "SHU71_ONE_REVIEW_AT_A_TIME: a review successor waits while another card's review runs",
+    "SHU71_ENDED_EPISODE_REVIEW_HOLDS_THE_GATE: an old review still holds the gate, and the gate names it",
+    "SHU71_ENDED_EPISODE_REVIEW_DUE: only another card's review from an ended card-run episode is asked about",
+    "SHU71_ENDED_EPISODE_REVIEW_DISPOSITION: the replayed SHU-304 receipt is released only on the supervisor's positive evidence",
+    "SHU71_ENDED_EPISODE_BOUND: the bound covers a card run's window, its grace and the unit's own limit",
     "SHU-225 I2 (M1): a terminal receipt on ANOTHER card never becomes selectable",
     "SHU-225 I3: a successor never takes a second slot \u2014 capacity stays global",
     "SHU-225 I3: a successor is only selectable once its predecessor's receipt is terminal",
@@ -2433,6 +2440,7 @@
     "SHU-225 I8 (M7): a spent episode is never re-selectable",
     "SHU-225 I8: exhaustion and capped failures still end the episode (termination unchanged)",
     "a review that failed before running (busy reviewer sandbox) routes the same review again",
+    "REVIEW_RETRY_FRESH_ATTEMPT: a review that found the sandbox busy relaunches under a new attempt id each round, and the retry cap ends it",
     "SHU-225 I4: the successor is the same issue as the activation target and the committed scope",
     "SHU-225 I5: a fresh BUILD_READY with no review receipt routes exactly ONE bootstrapped review",
     "SHU-225 I5: with no bootstrap declared the routing still holds visibly (no behaviour change)",
@@ -2591,6 +2599,12 @@
     "blocked-head-prepared-upgrade-red-true",
     "blocked-head-prepared-upgrade-red-false",
     "strict-server-rejects-base-race",
+    "delayed-visibility-readback-recovers-with-one-create-and-one-merge",
+    "readback-read-failures-are-retried-read-only",
+    "unresolved-readback-fails-closed-before-merge",
+    "conflicting-readback-fails-at-once-before-merge",
+    "singleton-conflicting-readback-fails-at-once-before-merge",
+    "rate-limited-readback-is-raised-as-a-hold-before-merge",
     "binding-pre-merge-pr_number",
     "binding-pre-merge-base_ref",
     "binding-recovery-pr_number",
@@ -2771,6 +2785,16 @@
     "foreign review receipt: another PR's review the supervisor finished or holds no record of is released, never read as STALE_HEAD",
     "foreign review receipt: a run the supervisor reports live, an inconclusive answer, or a supervisor that cannot be asked keeps the slot and writes nothing",
     "foreign review receipt: the armed episode's own receipt, or one at the approved head, keeps the pull-request check",
+    "SHU71_ENDED_EPISODE_REVIEW_SETTLED: another card's review from an ended episode is released only on the supervisor's positive evidence",
+    "SHU71_ENDED_EPISODE_OWNING_SUPERVISOR: the worker that ran the review answers for it, whichever worker ticks",
+    "COMMENT_CONTINUATIONS_FIXTURE: b760441e's history stays on the full SHU-304, one terminal receipt lands on SHU-711, a re-tick writes nothing, and a real 429 still backs off",
+    "SHU71_ENDED_EPISODE_REVIEW_HELD: without positive evidence the review keeps the gate and nothing is written",
+    "CROSS_CARD_HOLD_ID: the HOLD's comment id is a stable UUID v4 bound to card, attempt and head",
+    "CROSS_CARD_SETTLE_RACE: two card workers settling the same ended review at once publish exactly one HOLD",
+    "CROSS_CARD_SETTLE_LOST_BEFORE_VISIBLE: a HOLD committed but not yet visible is never published a second time",
+    "CROSS_CARD_SETTLE_UNCERTAIN_PUBLISH: a HOLD write that lands and then fails is read back as published, never written twice",
+    "CROSS_CARD_PUBLISH_UNACKNOWLEDGED: success false, another comment id, or no comment id never frees the slot",
+    "CROSS_CARD_PUBLISH_MISMATCHED_READBACK: the HOLD's id on the thread with another attempt, head or stage never frees the slot",
     "SHU-303 mutation M22 put the PR's branch name in the reviewer's prompt",
     "SHU-303 mutation M23 treat a malformed review_lanes as a review-only run",
     "SHU-303 E3: a malformed review_lanes is a named stop: in the episode, the activation and a whole tick",
@@ -4676,6 +4700,33 @@
     "M15 W4: a conflict, or main changing the pull request's own files, stops the landing with its own outcome and nothing merged",
     "M15 W4: a landing lock another worker holds is waited for, and past its bound the landing stops with nothing merged",
     "M15 W4: one worker lands as before: no update from main, no landing lock, and a moved main holds the merge",
+    "Re-carry: one worker whose pull request reads behind main with green checks carries main, waits at the new head and merges it under the landing lock",
+    "Re-carry: a behind read with checks not yet green never carries, and a fresh head is never updated",
+    "Re-carry: main that keeps moving during the wait stops the landing after baseRounds, nothing handed off or merged",
+    "Re-carry: a stale behind read on a head that already holds main is paced, takes no round, and ends at the wait's bound",
+    "Re-carry: a stale behind read never lets a carry go uncounted; main that moves after it is still bounded by baseRounds",
+    "Re-carry: a behind read that comes after the one wait has ended starts no carry and ends CI_TIMEOUT",
+    "Re-carry: a carry whose reads before the update outlast the one wait sends no update and ends CI_TIMEOUT",
+    "Re-carry: a carry whose wait for the new head ends exactly with the one wait ends CI_TIMEOUT, not LAND_ERROR",
+    "Re-carry: a carry whose new head is read only after the one wait has ended ends CI_TIMEOUT and goes no further",
+    "Re-carry: a carry whose checks of the new head outlast the one wait ends CI_TIMEOUT before any wait for green",
+    "Re-carry: an update whose answer comes back after the one wait has ended reads nothing more and ends CI_TIMEOUT",
+    "Re-carry: a wait for the new head that a poll's pause ends starts no further read and ends CI_TIMEOUT",
+    "Re-carry: a stale behind read paced past the one wait's end reads and settles nothing more and ends CI_TIMEOUT",
+    "Landing wait: the pull request copy green and the same-head push copy still running is not green, and the evidence tells the two apart",
+    "Landing wait: a carry late in the one wait carries the wait forward, and the new head lands once both copies are green",
+    "Landing wait: without a ceiling the wait is the one wait it always was, and its timeout names the head, round and pending push copy",
+    "Landing wait: the carried wait never passes its ceiling, and a timeout at the ceiling says so",
+    "Landing wait: a carried head whose push copy goes red stops red at once, with nothing handed off or merged",
+    "Landing wait: a landing carried forward past the watch's staleMs writes the run's status at each carry, so the watch never reads it stuck",
+    "Landing wait: a review lane that resolves threads at the ceiling gets no extension past it; with room left it still lands",
+    "Landing wait: a landing that starts late gets only what is left before the caller's ceiling, and no read or pause runs past it",
+    "Landing wait: a green read that comes back only after the ceiling is not taken as green",
+    "Landing wait: a timeout after the review lane's extension reports the wait it really gave",
+    "Landing wait: the report gives each field its own budget, so the run id and the count left out always survive",
+    "Landing wait: the run gives the landing a ceiling where its own bound already ends one full wait",
+    "Re-carry: a carry that changes the pull request's own blobs, or conflicts, stops as before with nothing merged",
+    "Report: \"Landed:\" is written only for a merge; any other landing outcome names its pull request without claiming its state",
     "M15 W4: the landing lock, the updates and their reads keep the run inside TimeoutStartSec",
     "M15 W5: timer-install puts each card worker's timer on the host with its state directories and resident drop-ins; timer-remove takes them all off",
     "M15 W5: auto --worker N runs as card worker N, and a worker the config turns off skips",
@@ -4689,6 +4740,28 @@
     "M15: two card workers run two cards at once through main auto and auto --worker 2, each on its own units, and neither reverts the other",
     "M15 W9: a claim is published whole, so another worker never reads it empty",
     "M15 W8: the committed config runs two card workers, and a queued card that shares another's files waits for it",
+    "Landing recovery: a passed run stopped on CI_TIMEOUT lands its own pull request once, at the head main updated it to, under the landing lock",
+    "Landing recovery: a passed run stopped on LAND_ERROR lands the same way; a stop of any other kind is never recovered",
+    "Landing recovery: with landing_repair off, a stopped card stays stopped and nothing is read, so the unchanged plan still sees it",
+    "Landing recovery: a head anyone moved counts only as a plain merge of main that keeps the reviewed blobs; otherwise it needs a new review and is never reset",
+    "Landing recovery: a newer verdict, another owner, a delegate, another claiming pull request, a closed pull request or the pause each stop it before it lands anything",
+    "Landing recovery: one bounded attempt per passed head: a duplicate wake, a finished record or one never finished is never run again",
+    "Landing recovery: a merge attempt already recorded for the PASS at the head being landed is never resumed",
+    "Landing recovery: with two workers a fresh card still dispatches beside a stopped card, whether its recovery is running, finished or not needed",
+    "Landing recovery: a recovery writes its finished status and exits like a landed run, so the outside watch never reads it as a run that died",
+    "Landing recovery: a proof that can never pass for this head is recorded once, so with two workers the cards queued after it still dispatch",
+    "Landing recovery: the run lock is held until the recovery's record and its finished status are written, as every card run holds it",
+    "Landing recovery: a read that fails while proving the pull requests or the carried head is retried on a later start, never recorded as a refusal",
+    "Landing recovery: a worker's start that finds its recovery died while landing recovers the worker and leaves the stopped claim and the record as they are",
+    "Landing recovery: a recovery's status binds a dead lock only when its record belongs to the dead run; a later ordinary run that died keeps the fail-closed handling",
+    "Landing recovery: a landing token that cannot be used is reported before the one attempt is claimed, so a later start with the token recovers",
+    "Landing recovery: a pause that lands between the claim and the landing's first step leaves the one attempt for a later start",
+    "Landing recovery: the pull request listed at another head than it was read at is retried, never recorded; a competing pull request stays a refusal",
+    "Landing recovery: with two workers a proof that cannot be read now passes the card over for this start only; a card queued after it still waits",
+    "Landing recovery: a passed run stopped under an earlier installed revision, with no claim at this one, is recovered once and never run again",
+    "Landing recovery: a stop under an earlier revision is recovered when this revision's own claim is a start that was refused",
+    "Landing recovery: across several earlier revisions only the newest stopped run is recovered, and with two workers it runs beside other cards",
+    "Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before",
     "SHU-86 mutation M146 never call a running unit's silent run stale",
     "SHU-86 mutation M147 call a run stale at the limit itself",
     "SHU-86 mutation M148 measure staleness from an earlier run's status",
@@ -4856,6 +4929,32 @@
     "SHU-86 mutation M339 recover a lock that a new run took before the marker",
     "SHU-86 mutation M340 read a dead recovery's marker as one in progress",
     "SHU-86 mutation M341 report a dead run recovered when the claim its status names was never marked",
+    "SHU-86 mutation M342 wait out the landing bound on a pull request behind main with green checks",
+    "SHU-86 mutation M343 carry main without bound while main keeps moving",
+    "SHU-86 mutation M345 spend a round on a stale behind read of a head that holds main",
+    "SHU-86 mutation M346 let a stale behind read carry main without counting a round",
+    "SHU-86 mutation M347 start a carry after the one wait has ended",
+    "SHU-86 mutation M348 say an unconfirmed landing left its pull request open",
+    "SHU-86 mutation M349 send a carry's update after the one wait has ended",
+    "SHU-86 mutation M350 report a carry's wait that ends with the one wait as LAND_ERROR",
+    "SHU-86 mutation M351 take a carried head read only after the one wait has ended",
+    "SHU-86 mutation M352 read on after a carried head's commit read outlasts the one wait",
+    "SHU-86 mutation M353 read and settle a stale behind pull request after the one wait has ended",
+    "SHU-86 mutation M354 read on after an update answered only after the one wait has ended",
+    "SHU-86 mutation M355 start a read for the new head after its wait has ended",
+    "SHU-86 mutation M356 keep the one wait after a carry to a new head",
+    "SHU-86 mutation M357 carry the wait forward past its ceiling",
+    "SHU-86 mutation M358 report a timed-out wait by what was left of it, with no evidence",
+    "SHU-86 mutation M359 leave the workflow run out of a pending check's evidence",
+    "SHU-86 mutation M360 give the landing no ceiling from the run",
+    "SHU-86 mutation M361 leave the run's status unwritten at a carry",
+    "SHU-86 mutation M363 let a late landing's one wait enlarge the caller's ceiling",
+    "SHU-86 mutation M364 pause a whole poll past the ceiling",
+    "SHU-86 mutation M365 start a read at or past the ceiling",
+    "SHU-86 mutation M366 take a green read that came back past the ceiling",
+    "SHU-86 mutation M367 report a review-extended wait by its stale allowance",
+    "SHU-86 mutation M368 list every pending item in the report with no count left out",
+    "SHU-86 mutation M344 report an unmerged landing as landed",
     "2026-11-14: a card worker's start that finds its lock held by a dead pid reverts the worker, records the run DIED and releases the lock",
     "2026-11-14: a live lock holder, worker 1's lock and a lock with no pid still skip LOCKED and touch nothing",
     "2026-11-15: a dead run whose status names no unfinished run cannot tell which same-pid claim is its own, so it keeps the lock and writes the pause file",
@@ -4964,7 +5063,28 @@
     "CI before review: a failing advisory third-party check neither holds nor revises the head; the landing's external policy decides",
     "CI before review: a failing third-party check the policy names as required still mints a CI revise",
     "CI before review: after max_ci_revise CI revises a red head is reviewed, and the revises spent no review round",
-    "CI before review: the committed config.json turns the gate on, and its settings send a red build head back to the writer"
+    "CI before review: the committed config.json turns the gate on, and its settings send a red build head back to the writer",
+    "COMMENT_CONTINUATIONS config: the committed config continues SHU-304 on SHU-711, and a malformed map is refused",
+    "COMMENT_CONTINUATIONS merge: the original's comments come first, a receipt carried twice is kept once, and conflicting copies fail closed",
+    "COMMENT_CONTINUATIONS board: a card's thread reads across its continuations in order, writes go to the last, and continuations are never cards",
+    "COMMENT_CONTINUATIONS board: a continuation off the open board is read on its own; one Linear cannot find fails the card closed with no write target",
+    "COMMENT_CONTINUATIONS board: an empty or missing list is a no-op, request for request and field for field",
+    "COMMENT_CONTINUATIONS thread: resolveCommentThread costs nothing without continuations and names the last one as the write target",
+    "COMMENT_CONTINUATIONS tick: every receipt is written on the continuation, read back across the card's whole thread, and the continuation is never dispatched",
+    "COMMENT_CONTINUATIONS tick: a pause marker on the card's own (full) thread still pauses its adapter",
+    "COMMENT_CONTINUATIONS tick: a continuation Linear cannot find prevents dispatch and writes nothing anywhere",
+    "COMMENT_CONTINUATIONS tick: a malformed comment_continuations refuses the tick before any read",
+    "LINEAR_HOLD_LINE: the hold line keeps retry_after first and adds source, status and code; card-run reads every form",
+    "LINEAR_QUOTA_CLASSIFICATION: a reset-less quota refusal is the comment cap only on a comment write with a cap code; anything else is unclassified, and no message carries Linear's words",
+    "LINEAR_COMMENT_CAP tick: a reset-less refusal of a write to a thread this tick read at Linear's cap is named the comment cap, by alias",
+    "COMMENT_CONTINUATIONS merge readiness: a card with a continuation binds its own identifier, finds the PASS on its own thread, records its attempt on the continuation, and lands once",
+    "LINEAR_THROTTLE_CLASSIFICATION: a comment-cap refusal and an ambiguous quota refusal with budget left and ordinary reset headers never HOLD",
+    "LINEAR_THROTTLE_CLASSIFICATION: a spent requests bucket and a spent complexity bucket each HOLD until their own bucket's reset",
+    "SHU-226 CONTINUATION: a confirmed marker older than the last 250 comments of a long original thread is still found, so nothing is rewritten",
+    "SHU-226 CONTINUATION: an unreadable continuation writes nothing and leaves the episode stopped",
+    "COMMENT_CONTINUATIONS completeness: a continued thread page without pageInfo or a boolean hasNextPage fails closed on the board, in the tick and in the strict read; an uncontinued card is unchanged",
+    "COMMENT_CONTINUATIONS completeness: merge readiness on a continued card whose thread page lacks pageInfo or a boolean hasNextPage records no attempt and merges nothing",
+    "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker"
   ],
   "requirements": [
     {
@@ -19329,6 +19449,10 @@
       "capabilities": []
     },
     {
+      "name": "COMMENT_CONTINUATIONS R1: the review card's terminal receipt on its continuation (SHU-711) still confirms the verdict, read after the card's own thread",
+      "capabilities": []
+    },
+    {
       "name": "M18 G1 R1b: a PASS ending on the coordinator's generic line is published only when the receipt confirms PASS at the armed head",
       "capabilities": []
     },
@@ -20198,11 +20322,15 @@
       "capabilities": []
     },
     {
-      "name": "a quota-exceeded Linear write after launch HOLDs the tick and keeps the launch intent",
+      "name": "a quota refusal that states its reset after launch HOLDs the tick for that wait and keeps the launch intent",
       "capabilities": []
     },
     {
-      "name": "isLinearRateLimited: quota and usage-limit answers are rate limits; other errors are not",
+      "name": "LINEAR_QUOTA_UNCLASSIFIED: a reset-less quota refusal of a comment write on a thread not known to be full fails the tick by code and alias, never a HOLD",
+      "capabilities": []
+    },
+    {
+      "name": "isLinearRateLimited: only a 429, a RATELIMITED code, explicit retry timing, or a budget refusal with a spent bucket is a rate limit",
       "capabilities": []
     },
     {
@@ -20470,6 +20598,38 @@
       ]
     },
     {
+      "name": "SHU71_ENDED_EPISODE_REVIEW_HOLDS_THE_GATE: an old review still holds the gate, and the gate names it",
+      "capabilities": [
+        {
+          "name": "shell_toolchain"
+        }
+      ]
+    },
+    {
+      "name": "SHU71_ENDED_EPISODE_REVIEW_DUE: only another card's review from an ended card-run episode is asked about",
+      "capabilities": [
+        {
+          "name": "shell_toolchain"
+        }
+      ]
+    },
+    {
+      "name": "SHU71_ENDED_EPISODE_REVIEW_DISPOSITION: the replayed SHU-304 receipt is released only on the supervisor's positive evidence",
+      "capabilities": [
+        {
+          "name": "shell_toolchain"
+        }
+      ]
+    },
+    {
+      "name": "SHU71_ENDED_EPISODE_BOUND: the bound covers a card run's window, its grace and the unit's own limit",
+      "capabilities": [
+        {
+          "name": "shell_toolchain"
+        }
+      ]
+    },
+    {
       "name": "SHU-225 I2 (M1): a terminal receipt on ANOTHER card never becomes selectable",
       "capabilities": [
         {
@@ -20527,6 +20687,14 @@
     },
     {
       "name": "a review that failed before running (busy reviewer sandbox) routes the same review again",
+      "capabilities": [
+        {
+          "name": "shell_toolchain"
+        }
+      ]
+    },
+    {
+      "name": "REVIEW_RETRY_FRESH_ATTEMPT: a review that found the sandbox busy relaunches under a new attempt id each round, and the retry cap ends it",
       "capabilities": [
         {
           "name": "shell_toolchain"
@@ -21411,6 +21579,30 @@
     },
     {
       "name": "strict-server-rejects-base-race",
+      "capabilities": []
+    },
+    {
+      "name": "delayed-visibility-readback-recovers-with-one-create-and-one-merge",
+      "capabilities": []
+    },
+    {
+      "name": "readback-read-failures-are-retried-read-only",
+      "capabilities": []
+    },
+    {
+      "name": "unresolved-readback-fails-closed-before-merge",
+      "capabilities": []
+    },
+    {
+      "name": "conflicting-readback-fails-at-once-before-merge",
+      "capabilities": []
+    },
+    {
+      "name": "singleton-conflicting-readback-fails-at-once-before-merge",
+      "capabilities": []
+    },
+    {
+      "name": "rate-limited-readback-is-raised-as-a-hold-before-merge",
       "capabilities": []
     },
     {
@@ -22376,6 +22568,46 @@
     },
     {
       "name": "foreign review receipt: the armed episode's own receipt, or one at the approved head, keeps the pull-request check",
+      "capabilities": []
+    },
+    {
+      "name": "SHU71_ENDED_EPISODE_REVIEW_SETTLED: another card's review from an ended episode is released only on the supervisor's positive evidence",
+      "capabilities": []
+    },
+    {
+      "name": "SHU71_ENDED_EPISODE_OWNING_SUPERVISOR: the worker that ran the review answers for it, whichever worker ticks",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS_FIXTURE: b760441e's history stays on the full SHU-304, one terminal receipt lands on SHU-711, a re-tick writes nothing, and a real 429 still backs off",
+      "capabilities": []
+    },
+    {
+      "name": "SHU71_ENDED_EPISODE_REVIEW_HELD: without positive evidence the review keeps the gate and nothing is written",
+      "capabilities": []
+    },
+    {
+      "name": "CROSS_CARD_HOLD_ID: the HOLD's comment id is a stable UUID v4 bound to card, attempt and head",
+      "capabilities": []
+    },
+    {
+      "name": "CROSS_CARD_SETTLE_RACE: two card workers settling the same ended review at once publish exactly one HOLD",
+      "capabilities": []
+    },
+    {
+      "name": "CROSS_CARD_SETTLE_LOST_BEFORE_VISIBLE: a HOLD committed but not yet visible is never published a second time",
+      "capabilities": []
+    },
+    {
+      "name": "CROSS_CARD_SETTLE_UNCERTAIN_PUBLISH: a HOLD write that lands and then fails is read back as published, never written twice",
+      "capabilities": []
+    },
+    {
+      "name": "CROSS_CARD_PUBLISH_UNACKNOWLEDGED: success false, another comment id, or no comment id never frees the slot",
+      "capabilities": []
+    },
+    {
+      "name": "CROSS_CARD_PUBLISH_MISMATCHED_READBACK: the HOLD's id on the thread with another attempt, head or stage never frees the slot",
       "capabilities": []
     },
     {
@@ -34176,6 +34408,114 @@
       "capabilities": []
     },
     {
+      "name": "Re-carry: one worker whose pull request reads behind main with green checks carries main, waits at the new head and merges it under the landing lock",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a behind read with checks not yet green never carries, and a fresh head is never updated",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: main that keeps moving during the wait stops the landing after baseRounds, nothing handed off or merged",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a stale behind read on a head that already holds main is paced, takes no round, and ends at the wait's bound",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a stale behind read never lets a carry go uncounted; main that moves after it is still bounded by baseRounds",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a behind read that comes after the one wait has ended starts no carry and ends CI_TIMEOUT",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a carry whose reads before the update outlast the one wait sends no update and ends CI_TIMEOUT",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a carry whose wait for the new head ends exactly with the one wait ends CI_TIMEOUT, not LAND_ERROR",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a carry whose new head is read only after the one wait has ended ends CI_TIMEOUT and goes no further",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a carry whose checks of the new head outlast the one wait ends CI_TIMEOUT before any wait for green",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: an update whose answer comes back after the one wait has ended reads nothing more and ends CI_TIMEOUT",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a wait for the new head that a poll's pause ends starts no further read and ends CI_TIMEOUT",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a stale behind read paced past the one wait's end reads and settles nothing more and ends CI_TIMEOUT",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: the pull request copy green and the same-head push copy still running is not green, and the evidence tells the two apart",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: a carry late in the one wait carries the wait forward, and the new head lands once both copies are green",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: without a ceiling the wait is the one wait it always was, and its timeout names the head, round and pending push copy",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: the carried wait never passes its ceiling, and a timeout at the ceiling says so",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: a carried head whose push copy goes red stops red at once, with nothing handed off or merged",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: a landing carried forward past the watch's staleMs writes the run's status at each carry, so the watch never reads it stuck",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: a review lane that resolves threads at the ceiling gets no extension past it; with room left it still lands",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: a landing that starts late gets only what is left before the caller's ceiling, and no read or pause runs past it",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: a green read that comes back only after the ceiling is not taken as green",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: a timeout after the review lane's extension reports the wait it really gave",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: the report gives each field its own budget, so the run id and the count left out always survive",
+      "capabilities": []
+    },
+    {
+      "name": "Landing wait: the run gives the landing a ceiling where its own bound already ends one full wait",
+      "capabilities": []
+    },
+    {
+      "name": "Re-carry: a carry that changes the pull request's own blobs, or conflicts, stops as before with nothing merged",
+      "capabilities": []
+    },
+    {
+      "name": "Report: \"Landed:\" is written only for a merge; any other landing outcome names its pull request without claiming its state",
+      "capabilities": []
+    },
+    {
       "name": "M15 W4: the landing lock, the updates and their reads keep the run inside TimeoutStartSec",
       "capabilities": []
     },
@@ -34225,6 +34565,94 @@
     },
     {
       "name": "M15 W8: the committed config runs two card workers, and a queued card that shares another's files waits for it",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a passed run stopped on CI_TIMEOUT lands its own pull request once, at the head main updated it to, under the landing lock",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a passed run stopped on LAND_ERROR lands the same way; a stop of any other kind is never recovered",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: with landing_repair off, a stopped card stays stopped and nothing is read, so the unchanged plan still sees it",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a head anyone moved counts only as a plain merge of main that keeps the reviewed blobs; otherwise it needs a new review and is never reset",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a newer verdict, another owner, a delegate, another claiming pull request, a closed pull request or the pause each stop it before it lands anything",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: one bounded attempt per passed head: a duplicate wake, a finished record or one never finished is never run again",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a merge attempt already recorded for the PASS at the head being landed is never resumed",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: with two workers a fresh card still dispatches beside a stopped card, whether its recovery is running, finished or not needed",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a recovery writes its finished status and exits like a landed run, so the outside watch never reads it as a run that died",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a proof that can never pass for this head is recorded once, so with two workers the cards queued after it still dispatch",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: the run lock is held until the recovery's record and its finished status are written, as every card run holds it",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a read that fails while proving the pull requests or the carried head is retried on a later start, never recorded as a refusal",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a worker's start that finds its recovery died while landing recovers the worker and leaves the stopped claim and the record as they are",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a recovery's status binds a dead lock only when its record belongs to the dead run; a later ordinary run that died keeps the fail-closed handling",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a landing token that cannot be used is reported before the one attempt is claimed, so a later start with the token recovers",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a pause that lands between the claim and the landing's first step leaves the one attempt for a later start",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: the pull request listed at another head than it was read at is retried, never recorded; a competing pull request stays a refusal",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: with two workers a proof that cannot be read now passes the card over for this start only; a card queued after it still waits",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a passed run stopped under an earlier installed revision, with no claim at this one, is recovered once and never run again",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a stop under an earlier revision is recovered when this revision's own claim is a start that was refused",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: across several earlier revisions only the newest stopped run is recovered, and with two workers it runs beside other cards",
+      "capabilities": []
+    },
+    {
+      "name": "Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before",
       "capabilities": []
     },
     {
@@ -34896,6 +35324,110 @@
       "capabilities": []
     },
     {
+      "name": "SHU-86 mutation M342 wait out the landing bound on a pull request behind main with green checks",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M343 carry main without bound while main keeps moving",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M345 spend a round on a stale behind read of a head that holds main",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M346 let a stale behind read carry main without counting a round",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M347 start a carry after the one wait has ended",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M348 say an unconfirmed landing left its pull request open",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M349 send a carry's update after the one wait has ended",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M350 report a carry's wait that ends with the one wait as LAND_ERROR",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M351 take a carried head read only after the one wait has ended",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M352 read on after a carried head's commit read outlasts the one wait",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M353 read and settle a stale behind pull request after the one wait has ended",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M354 read on after an update answered only after the one wait has ended",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M355 start a read for the new head after its wait has ended",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M356 keep the one wait after a carry to a new head",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M357 carry the wait forward past its ceiling",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M358 report a timed-out wait by what was left of it, with no evidence",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M359 leave the workflow run out of a pending check's evidence",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M360 give the landing no ceiling from the run",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M361 leave the run's status unwritten at a carry",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M363 let a late landing's one wait enlarge the caller's ceiling",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M364 pause a whole poll past the ceiling",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M365 start a read at or past the ceiling",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M366 take a green read that came back past the ceiling",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M367 report a review-extended wait by its stale allowance",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M368 list every pending item in the report with no count left out",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-86 mutation M344 report an unmerged landing as landed",
+      "capabilities": []
+    },
+    {
       "name": "2026-11-14: a card worker's start that finds its lock held by a dead pid reverts the worker, records the run DIED and releases the lock",
       "capabilities": []
     },
@@ -35353,6 +35885,90 @@
     },
     {
       "name": "CI before review: the committed config.json turns the gate on, and its settings send a red build head back to the writer",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS config: the committed config continues SHU-304 on SHU-711, and a malformed map is refused",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS merge: the original's comments come first, a receipt carried twice is kept once, and conflicting copies fail closed",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS board: a card's thread reads across its continuations in order, writes go to the last, and continuations are never cards",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS board: a continuation off the open board is read on its own; one Linear cannot find fails the card closed with no write target",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS board: an empty or missing list is a no-op, request for request and field for field",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS thread: resolveCommentThread costs nothing without continuations and names the last one as the write target",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS tick: every receipt is written on the continuation, read back across the card's whole thread, and the continuation is never dispatched",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS tick: a pause marker on the card's own (full) thread still pauses its adapter",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS tick: a continuation Linear cannot find prevents dispatch and writes nothing anywhere",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS tick: a malformed comment_continuations refuses the tick before any read",
+      "capabilities": []
+    },
+    {
+      "name": "LINEAR_HOLD_LINE: the hold line keeps retry_after first and adds source, status and code; card-run reads every form",
+      "capabilities": []
+    },
+    {
+      "name": "LINEAR_QUOTA_CLASSIFICATION: a reset-less quota refusal is the comment cap only on a comment write with a cap code; anything else is unclassified, and no message carries Linear's words",
+      "capabilities": []
+    },
+    {
+      "name": "LINEAR_COMMENT_CAP tick: a reset-less refusal of a write to a thread this tick read at Linear's cap is named the comment cap, by alias",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS merge readiness: a card with a continuation binds its own identifier, finds the PASS on its own thread, records its attempt on the continuation, and lands once",
+      "capabilities": []
+    },
+    {
+      "name": "LINEAR_THROTTLE_CLASSIFICATION: a comment-cap refusal and an ambiguous quota refusal with budget left and ordinary reset headers never HOLD",
+      "capabilities": []
+    },
+    {
+      "name": "LINEAR_THROTTLE_CLASSIFICATION: a spent requests bucket and a spent complexity bucket each HOLD until their own bucket's reset",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-226 CONTINUATION: a confirmed marker older than the last 250 comments of a long original thread is still found, so nothing is rewritten",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-226 CONTINUATION: an unreadable continuation writes nothing and leaves the episode stopped",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS completeness: a continued thread page without pageInfo or a boolean hasNextPage fails closed on the board, in the tick and in the strict read; an uncontinued card is unchanged",
+      "capabilities": []
+    },
+    {
+      "name": "COMMENT_CONTINUATIONS completeness: merge readiness on a continued card whose thread page lacks pageInfo or a boolean hasNextPage records no attempt and merges nothing",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker",
       "capabilities": []
     }
   ],

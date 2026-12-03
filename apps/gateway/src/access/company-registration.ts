@@ -24,6 +24,7 @@ import { escapeHtml, readForm, sessionCookie } from "./admin-access.js";
  * GET  /companies/register                  the form, and the person's own registrations
  * POST /companies/register                  submit one (at most one pending per person)
  * GET  /admin/access/registrations          the staff review queue (operator staff and admins)
+ * GET  /admin/access/registrations/{id}     one registration, read-only
  * POST /admin/access/registrations/{id}     approve or reject, with a reason
  *
  * The queue answers the unknown-path 404 to everyone else.
@@ -67,13 +68,20 @@ export function renderRegisterForm(mine: readonly CompanyRegistration[], notice?
   return layout(`<div class="profile-heading"><h1>Register a company<span class="accent">.</span></h1></div><p>Tell us about your company. StudentHub reviews every registration; once it’s approved, the company is created and you become its owner. You’ll add your commercial licence when you activate the company.</p>${notice ? `<section class="notice context-notice" role="status"><strong>${e(notice)}</strong></section>` : ""}${form}${list}`, false);
 }
 
+// Only an id the detail route serves gets a link, so every link opens.
+const detailLink = (row: CompanyRegistration) => REVIEW.test(`${QUEUE}/${row.id}`) ? ` <a class="text-link" href="${QUEUE}/${e(row.id)}">Details</a>` : "";
+
 export function renderRegistrationQueue(queue: { readonly pending: readonly CompanyRegistration[]; readonly decided: readonly CompanyRegistration[] }, notice?: string): string {
   const reason = (id: string) => `<label for="${id}">Reason (shown to the person if you reject)</label><textarea id="${id}" name="reason" minlength="3" maxlength="${REASON_MAX}" required></textarea>`;
   const pending = queue.pending.length === 0 ? `<p class="empty-contexts" role="status">No registration is waiting.</p>`
-    : queue.pending.map((row, index) => `<article class="context-card"><h3>${e(row.companyName)}</h3><dl><dt>Sent by</dt><dd>${e(row.submitter.displayName ?? row.submitter.email ?? "Unknown")} (${e(row.submitter.email ?? "no email address")})</dd><dt>Contact</dt><dd>${e(row.contactName)}${row.contactPosition ? `, ${e(row.contactPosition)}` : ""}</dd><dt>Phone</dt><dd>${e(row.phoneNumber)}</dd><dt>Company email</dt><dd>${e(row.companyEmail)}</dd>${row.requestingFor ? `<dt>Hiring for</dt><dd>${e(row.requestingFor)}</dd>` : ""}<dt>Sent</dt><dd>${e(day(row.submittedAt))}</dd></dl><form method="post" action="${QUEUE}/${e(row.id)}"><input type="hidden" name="registrationId" value="${e(row.id)}">${reason(`review-reason-${index}`)}<button class="button primary" type="submit" name="action" value="approve">Approve and create the company</button> <button class="sign-out" type="submit" name="action" value="reject">Reject</button></form></article>`).join("");
+    : queue.pending.map((row, index) => `<article class="context-card"><h3>${e(row.companyName)}${detailLink(row)}</h3><dl><dt>Sent by</dt><dd>${e(row.submitter.displayName ?? row.submitter.email ?? "Unknown")} (${e(row.submitter.email ?? "no email address")})</dd><dt>Contact</dt><dd>${e(row.contactName)}${row.contactPosition ? `, ${e(row.contactPosition)}` : ""}</dd><dt>Phone</dt><dd>${e(row.phoneNumber)}</dd><dt>Company email</dt><dd>${e(row.companyEmail)}</dd>${row.requestingFor ? `<dt>Hiring for</dt><dd>${e(row.requestingFor)}</dd>` : ""}<dt>Sent</dt><dd>${e(day(row.submittedAt))}</dd></dl><form method="post" action="${QUEUE}/${e(row.id)}"><input type="hidden" name="registrationId" value="${e(row.id)}">${reason(`review-reason-${index}`)}<button class="button primary" type="submit" name="action" value="approve">Approve and create the company</button> <button class="sign-out" type="submit" name="action" value="reject">Reject</button></form></article>`).join("");
   const decided = queue.decided.length === 0 ? "" : `<section><h2>Recently decided</h2><div class="directory-table"><table><caption>Decided registrations (latest ${queue.decided.length})</caption><thead><tr><th>Company</th><th>Decision</th><th>When</th><th>Reason</th></tr></thead><tbody>${queue.decided.map((row) =>
-    `<tr><th scope="row">${e(row.companyName)}</th><td>${STATUS_TEXT[row.status]}</td><td>${e(day(row.reviewedAt ?? row.submittedAt))}</td><td>${e(row.reviewReason ?? "")}</td></tr>`).join("")}</tbody></table></div></section>`;
+    `<tr><th scope="row">${e(row.companyName)}${detailLink(row)}</th><td>${STATUS_TEXT[row.status]}</td><td>${e(day(row.reviewedAt ?? row.submittedAt))}</td><td>${e(row.reviewReason ?? "")}</td></tr>`).join("")}</tbody></table></div></section>`;
   return layout(`<div class="profile-heading"><h1>Company sign-ups<span class="accent">.</span></h1></div><p>Approving creates the company as active and approved to hire, and makes the person who sent it the owner.</p>${notice ? `<section class="notice context-notice" role="status"><strong>${e(notice)}</strong></section>` : ""}<section><h2>Waiting for review (${queue.pending.length})</h2>${pending}</section>${decided}`, true);
+}
+
+function renderRegistrationDetail(row: CompanyRegistration): string {
+  return layout(`<div class="profile-heading"><h1>${e(row.companyName)}<span class="accent">.</span></h1></div><p><a class="text-link" href="${QUEUE}">Back to company sign-ups</a></p><dl><dt>Status</dt><dd>${STATUS_TEXT[row.status]}</dd><dt>Sent by</dt><dd>${e(row.submitter.displayName ?? row.submitter.email ?? "Unknown")} (${e(row.submitter.email ?? "no email address")})</dd><dt>Contact</dt><dd>${e(row.contactName)}${row.contactPosition ? `, ${e(row.contactPosition)}` : ""}</dd><dt>Phone</dt><dd>${e(row.phoneNumber)}</dd><dt>Company email</dt><dd>${e(row.companyEmail)}</dd>${row.requestingFor ? `<dt>Hiring for</dt><dd>${e(row.requestingFor)}</dd>` : ""}<dt>Sent</dt><dd>${e(day(row.submittedAt))}</dd>${row.status !== "pending" && row.reviewedAt ? `<dt>Reviewed</dt><dd>${e(day(row.reviewedAt))}</dd>` : ""}${row.status !== "pending" && row.reviewReason ? `<dt>Reason</dt><dd>${e(row.reviewReason)}</dd>` : ""}</dl>`, true);
 }
 
 const REFUSALS: Readonly<Record<ReviewRefusal | "invalid_request" | "unavailable", [number, string]>> = Object.freeze({
@@ -111,7 +119,7 @@ export async function handleCompanyRegistration(
   const review = REVIEW.exec(path);
   if (path !== REGISTER && path !== QUEUE && !review) return false;
   if (req.method !== "GET" && req.method !== "POST") return false;
-  if ((path === QUEUE && req.method !== "GET") || (review && req.method !== "POST")) return false;
+  if ((path === QUEUE && req.method !== "GET") || (review && req.method !== "GET" && req.method !== "POST")) return false;
   const session = sessionCookie(req.headers.cookie);
   const caller = session ? (await ports.sessions.get(session))?.personId : undefined;
 
@@ -147,17 +155,28 @@ export async function handleCompanyRegistration(
 
   // The staff queue: the unknown-path 404 for anyone without the right.
   if (!caller || !mayReviewRegistrations(await ports.reads.callerGrants(caller), ports.operatorOrgIds)) return false;
-  if (req.method === "GET") {
-    const done = url.searchParams.get("done");
-    write(200, "Company sign-ups", renderRegistrationQueue(await ports.registrations.queue(),
-      done === "approved" ? "The company was created and its owner can use it now." : done === "rejected" ? "The registration was rejected." : undefined));
-    return true;
-  }
   const refuse = (key: keyof typeof REFUSALS) => {
     const [status, text] = REFUSALS[key];
     write(status, "Company sign-ups", layout(`<div class="profile-heading"><h1>Nothing was changed<span class="accent">.</span></h1></div><p>${e(text)}</p><p><a class="button primary" href="${QUEUE}">Back to company sign-ups</a></p>`, true));
     return true;
   };
+  if (req.method === "GET") {
+    if (review) {
+      try {
+        const queue = await ports.registrations.queue();
+        const registration = [...queue.pending, ...queue.decided].find((row) => row.id === review[1]);
+        if (!registration) return refuse("unknown_registration");
+        write(200, registration.companyName, renderRegistrationDetail(registration));
+        return true;
+      } catch {
+        return refuse("unavailable");
+      }
+    }
+    const done = url.searchParams.get("done");
+    write(200, "Company sign-ups", renderRegistrationQueue(await ports.registrations.queue(),
+      done === "approved" ? "The company was created and its owner can use it now." : done === "rejected" ? "The registration was rejected." : undefined));
+    return true;
+  }
   if (!sameOrigin(req, origin)) {
     req.resume();
     return refuse("invalid_request");

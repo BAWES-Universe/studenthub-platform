@@ -23,7 +23,13 @@ export interface WorkImportResult {
   readonly refused: readonly { readonly legacyRef: string; readonly code: WorkImportRefusal }[];
 }
 /** `unknown_digest`: the row was imported before digests were kept (0508), so it is held, never compared or overwritten. */
-export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest";
+/** `paused`: a new current or future placement for a person whose account is paused (or merged away); nothing is written. */
+/** `day_mismatch`: a day decision whose day holds other imported sessions than the run named. */
+export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest" | "paused" | "day_mismatch";
+/** One imported session's share of its day, for the day totals check. */
+export interface CandidateSessionTotal {
+  readonly legacyRef: string; readonly workDate: IsoDate; readonly status: "pending" | "approved" | "rejected"; readonly seconds: number;
+}
 export interface WorkImportPlacement {
   readonly legacyRef: string; readonly personId: string; readonly orgId: string; readonly storeId: string;
   readonly startDate: IsoDate; readonly endDate: IsoDate | null; readonly payContractId: string | null;
@@ -40,6 +46,11 @@ export interface WorkImportDecision {
   readonly scope: "session" | "day";
   /** The session a session-scope decision names; day decisions name the day's imported sessions. */
   readonly sessionLegacyRef: string | null;
+  /**
+   * For a day decision, the legacy refs of exactly the imported sessions the day must hold; when given, a day
+   * holding any other imported session (or missing one) is refused `day_mismatch` and nothing is written.
+   */
+  readonly daySessionLegacyRefs?: readonly string[];
   readonly outcome: "approved" | "rejected"; readonly reason: string | null; readonly note: string | null; readonly rating: number | null;
   readonly notePublic: boolean; readonly decidedBy: string | null; readonly legacyDecidedBy: string | null; readonly decidedAt: string | null;
 }
@@ -86,6 +97,11 @@ export interface StaffImportReconciliation {
   readonly clean: boolean;
 }
 
+/** The candidate history tables the importer writes (placements, sessions, decisions). */
+export type CandidateImportTable = "work_assignments" | "work_sessions" | "work_decisions";
+/** The same reconciliation as the staff tables, for a candidate history table. */
+export type CandidateImportReconciliation = Omit<StaffImportReconciliation, "table"> & { readonly table: CandidateImportTable };
+
 /** sha256 of canonical JSON (keys sorted at every level). */
 export function workImportDigest(value: unknown): string {
   const canonical = (v: unknown): unknown => Array.isArray(v) ? v.map(canonical)
@@ -109,15 +125,27 @@ class Tally {
   }
 }
 
+/** The per-principal advisory lock key PostgresAuthzStore, placements, pauses and merges take. */
+const PRINCIPAL_LOCK_KEY = 5959;
+/** A principal id the lock query can be sent (Postgres text holds no NUL). */
+const lockablePrincipal = (v: unknown): v is string => typeof v === "string" && v !== "" && !v.includes("\u0000");
+
 const STAFF_IMPORT_TABLES: readonly StaffImportTable[] = ["work_staff_sessions", "work_standup_questions", "work_standup_answers", "work_staff_hours_per_day"];
+const CANDIDATE_IMPORT_TABLES: readonly CandidateImportTable[] = ["work_assignments", "work_sessions", "work_decisions"];
 
 export class PostgresWorkImportStore {
   readonly #db: PoolOwner;
   constructor(poolOrConfig: PgPool | PoolConfig) { this.#db = new PoolOwner(poolOrConfig); }
   async close(): Promise<void> { await this.#db.close(); }
 
+  /**
+   * Each person's principal lock (the one placements, pauses and merges take) is held to commit: a pause
+   * or merge that won it is seen by the `paused` check, and one that comes later sees the inserted row.
+   */
   async importPlacements(rows: readonly WorkImportPlacement[]): Promise<WorkImportResult> {
     return this.#batch("work_assignments", rows, async (client, row, tally) => {
+      // A person id the principal lock could not take (so none was taken) is refused before any query.
+      if (!lockablePrincipal(row.personId)) { tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" }); return; }
       const digest = workImportDigest({ ...row, endDate: null });
       const { rows: held } = await client.query<{ id: string; legacy_digest: string; end_date: string | null }>(
         "SELECT id, legacy_digest, to_char(end_date,'YYYY-MM-DD') AS end_date FROM work_assignments WHERE legacy_ref = $1 FOR UPDATE", [row.legacyRef]);
@@ -134,13 +162,17 @@ export class PostgresWorkImportStore {
         tally.updated++;
         return;
       }
+      // A paused (or merged) person gets no current or future placement; a past one is history and is kept.
+      const { rowCount: paused } = await client.query(`SELECT 1 FROM account_pauses WHERE principal_id = $1 AND resumed_at IS NULL
+        AND ($2::date IS NULL OR $2::date >= (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)`, [row.personId, row.endDate]);
+      if (paused) { tally.refused.push({ legacyRef: row.legacyRef, code: "paused" }); return; }
       await guarded(client, () => client.query(`INSERT INTO work_assignments(id, person_principal_id, org_id, store_id, pay_contract_id, contract_resolution,
         start_date, end_date, source, legacy_ref, legacy_digest) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::date,$8::date,'import',$9,$10)`,
       [randomUUID(), row.personId, row.orgId, row.storeId, row.payContractId,
         JSON.stringify({ version: "studenthub.pay-rate-resolution.v1", steps: ["imported_from_legacy"], matchedContractIds: row.payContractId ? [row.payContractId] : [], contractId: row.payContractId }),
         row.startDate, row.endDate, row.legacyRef, digest]));
       tally.inserted++;
-    });
+    }, undefined, [], (r) => r.personId);
   }
 
   async importSessions(rows: readonly WorkImportSession[]): Promise<WorkImportResult> {
@@ -167,10 +199,26 @@ export class PostgresWorkImportStore {
    * latest decision naming it with its own legacy status.
    */
   async importDecisions(rows: readonly WorkImportDecision[]): Promise<WorkImportResult> {
+    // The sessions named by the decisions this batch accepted (written, or stored with the same content): the relink
+    // below touches only these, so a session outside the batch's accepted decisions (one a run held) never changes.
+    const named = new Set<string>();
     const result = await this.#batch("work_decisions", rows, async (client, row, tally) => {
       const digest = workImportDigest(row);
-      const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM work_decisions WHERE legacy_ref = $1", [row.legacyRef]);
-      if (held[0]) { this.#same(tally, row.legacyRef, held[0].legacy_digest, digest); return; }
+      // A day decision names exactly the imported sessions its day holds now, checked before anything else: a stored
+      // decision with the same content is not accepted either while its day holds another imported session.
+      if (row.scope === "day" && row.daySessionLegacyRefs !== undefined) {
+        const { rows: day } = await client.query<{ legacy_ref: string | null }>(`SELECT legacy_ref FROM work_sessions WHERE source = 'import' AND person_principal_id = $1
+            AND org_id = $4 AND store_id = $2 AND work_date = $3::date AND deleted_at IS NULL`, [row.personId, row.storeId, row.workDate, row.orgId]);
+        const stored = day.map((x) => x.legacy_ref ?? "").sort().join("\n"), expected = [...new Set(row.daySessionLegacyRefs)].sort().join("\n");
+        if (stored !== expected) { tally.refused.push({ legacyRef: row.legacyRef, code: "day_mismatch" }); return; }
+      }
+      const { rows: held } = await client.query<{ legacy_digest: string; session_ids: string[] }>(
+        "SELECT legacy_digest, session_ids::text[] AS session_ids FROM work_decisions WHERE legacy_ref = $1", [row.legacyRef]);
+      if (held[0]) {
+        this.#same(tally, row.legacyRef, held[0].legacy_digest, digest);
+        if (held[0].legacy_digest === digest) for (const id of held[0].session_ids) named.add(id);
+        return;
+      }
       // The decision's company must own its store, or a day decision could name another company's sessions.
       const { rows: owned } = await client.query("SELECT 1 FROM organization_stores WHERE id = $1::uuid AND org_id = $2", [row.storeId, row.orgId]);
       if (owned.length === 0) { tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" }); return; }
@@ -186,18 +234,20 @@ export class PostgresWorkImportStore {
         VALUES($1,$2,$3,$4,$5::date,$6,$7,$8::uuid[],$9,$10,$11,$12,$13,coalesce($14::timestamptz, clock_timestamp()),$15,$16,$17)`,
       [randomUUID(), row.orgId, row.storeId, row.personId, row.workDate, row.scope, row.outcome, sessions.map((s) => s.id), row.reason, row.note, row.rating,
         row.notePublic, row.decidedBy, row.decidedAt, row.legacyRef, digest, row.legacyDecidedBy]));
+      for (const x of sessions) named.add(x.id);
       tally.inserted++;
     }, async (client) => {
+      if (named.size === 0) return;
       await client.query(`WITH pick AS (
           SELECT DISTINCT ON (s.id) s.id AS session_id, d.id AS decision_id FROM work_sessions s
           JOIN work_decisions d ON s.id = ANY(d.session_ids) AND d.outcome = s.status AND d.legacy_ref IS NOT NULL
             -- Only a decision on the session's own day: one stored for another company, store or person is never linked.
             AND d.org_id = s.org_id AND d.store_id = s.store_id AND d.person_principal_id = s.person_principal_id AND d.work_date = s.work_date
           -- Only sessions in force: a replaced original keeps its history and is never relinked.
-          WHERE s.source = 'import' AND s.status <> 'pending' AND s.deleted_at IS NULL AND work_session_in_force(s.id)
+          WHERE s.source = 'import' AND s.id = ANY($1::uuid[]) AND s.status <> 'pending' AND s.deleted_at IS NULL AND work_session_in_force(s.id)
           ORDER BY s.id, d.decided_at DESC, d.id DESC)
         UPDATE work_sessions s SET decision_id = p.decision_id FROM pick p WHERE s.id = p.session_id AND s.decision_id IS DISTINCT FROM p.decision_id
-          AND (s.decision_id IS NULL OR EXISTS (SELECT 1 FROM work_decisions cur WHERE cur.id = s.decision_id AND cur.legacy_ref IS NOT NULL))`);
+          AND (s.decision_id IS NULL OR EXISTS (SELECT 1 FROM work_decisions cur WHERE cur.id = s.decision_id AND cur.legacy_ref IS NOT NULL))`, [[...named]]);
     });
     return result;
   }
@@ -336,6 +386,30 @@ export class PostgresWorkImportStore {
    */
   async reconcileStaffImport(table: StaffImportTable, legacyRefs: readonly string[], reportedRefs: readonly string[] = [], heldRefs: readonly string[] = []): Promise<StaffImportReconciliation> {
     if (!STAFF_IMPORT_TABLES.includes(table)) throw new TypeError("unknown staff import table");
+    return Object.freeze({ ...(await this.#reconcile(table, legacyRefs, reportedRefs, heldRefs)), table });
+  }
+
+  /** `reconcileStaffImport`'s rule for the candidate history tables (placements, sessions, decisions). */
+  /**
+   * The imported sessions in force for these legacy refs, closed and not deleted: day, status and whole
+   * seconds, for the day totals check against legacy `candidate_working_date`. Reads only.
+   */
+  async candidateSessionTotals(legacyRefs: readonly string[]): Promise<readonly CandidateSessionTotal[]> {
+    if (legacyRefs.length === 0) return [];
+    const { rows } = await this.#db.pool.query<{ legacy_ref: string; work_date: string; status: CandidateSessionTotal["status"]; seconds: number }>(
+      `SELECT legacy_ref, to_char(work_date, 'YYYY-MM-DD') AS work_date, status, duration_seconds AS seconds FROM work_sessions
+        WHERE source = 'import' AND legacy_ref = ANY($1::text[]) AND deleted_at IS NULL AND ended_at IS NOT NULL AND work_session_in_force(id)
+        ORDER BY legacy_ref`, [[...legacyRefs]]);
+    return rows.map((r) => Object.freeze({ legacyRef: r.legacy_ref, workDate: r.work_date, status: r.status, seconds: Number(r.seconds) }));
+  }
+
+  async reconcileCandidateImport(table: CandidateImportTable, legacyRefs: readonly string[], reportedRefs: readonly string[] = [], heldRefs: readonly string[] = []): Promise<CandidateImportReconciliation> {
+    if (!CANDIDATE_IMPORT_TABLES.includes(table)) throw new TypeError("unknown candidate import table");
+    return Object.freeze({ ...(await this.#reconcile(table, legacyRefs, reportedRefs, heldRefs)), table });
+  }
+
+  /** Only ever called with a table name from the two fixed lists above. */
+  async #reconcile(table: string, legacyRefs: readonly string[], reportedRefs: readonly string[], heldRefs: readonly string[]): Promise<Omit<StaffImportReconciliation, "table">> {
     const { rows } = await this.#db.pool.query<{ legacy_ref: string; unknown: boolean }>(
       `SELECT legacy_ref, legacy_digest IS NULL AS unknown FROM ${table} WHERE legacy_ref IS NOT NULL ORDER BY legacy_ref`);
     const here = new Set(rows.map((r) => r.legacy_ref));
@@ -347,7 +421,7 @@ export class PostgresWorkImportStore {
     const missing = absent.filter((r) => !reported.has(r)), skipped = absent.filter((r) => reported.has(r));
     const extra = [...here].filter((r) => !there.has(r)).sort();
     return Object.freeze({
-      table, legacy: there.size, imported: here.size,
+      legacy: there.size, imported: here.size,
       missing: Object.freeze(missing), skipped: Object.freeze(skipped), extra: Object.freeze(extra),
       covered: covered.length, held: Object.freeze(held), verified: covered.length - held.length,
       clean: held.length === 0 && absent.length === 0 && extra.length === 0,
@@ -359,7 +433,7 @@ export class PostgresWorkImportStore {
   }
 
   async #batch<R extends { readonly legacyRef: string }>(table: string, rows: readonly R[], each: (client: PoolClient, row: R, tally: Tally) => Promise<void>,
-    after?: (client: PoolClient) => Promise<void>, extraLocks: readonly string[] = []): Promise<WorkImportResult> {
+    after?: (client: PoolClient) => Promise<void>, extraLocks: readonly string[] = [], principalOf?: (row: R) => unknown): Promise<WorkImportResult> {
     // A ref the tables could never hold (the legacy_ref rule; a NUL can't even be sent) is refused
     // before any query touches it.
     const refused = rows.filter((r) => !LEGACY_REF.test(r.legacyRef));
@@ -371,6 +445,17 @@ export class PostgresWorkImportStore {
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended($1 || ':' || r, 0) AS k FROM unnest($2::text[]) r) t ORDER BY k`,
         // Extra keys contain a space, which no legacy_ref may, so they never share a lock with a ref.
         [table, [...rows.map((r) => r.legacyRef), ...extraLocks]]);
+      // Then the principal locks, only for the rows admitted above and only for an id the lock query can take
+      // (a row with any other id is refused by `each` before it touches the database), so a rejected row never
+      // locks a person or fails the batch. They are taken sorted by principal id, one at a time, as the grant
+      // and invitation stores take theirs. A caller that locks two principals in another order (a merge locks
+      // source, then destination) can still meet a batch in a cycle; Postgres then aborts one transaction with a
+      // deadlock error (40P01), nothing of it is written, and the import is re-run (each row is keyed by its
+      // legacy ref, so a re-run writes only what is missing).
+      const principals = principalOf ? rows.map(principalOf).filter(lockablePrincipal) : [];
+      for (const principal of [...new Set(principals)].sort()) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", [principal, PRINCIPAL_LOCK_KEY]);
+      }
       const tally = new Tally();
       for (const row of refused) tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" });
       for (const row of rows) {

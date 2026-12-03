@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { M4_SOURCES, readM4Sources, receiptSafe, runM4, sourceSql, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
-import { receipt } from "../src/m4-cli.js";
+import { errorCode, receipt } from "../src/m4-cli.js";
 import { bind } from "../src/twin/staging.js";
 
 // Synthetic legacy rows only. SECRET marks every value that must never reach a report.
@@ -45,7 +45,7 @@ test("a plan maps every step in order, writes nothing, and its report and receip
   assert.equal(report.ok, true);
   assert.deepEqual(report.steps.map((s) => s.step), [
     "catalogue.country", "catalogue.currency", "catalogue.bank", "catalogue.tag", "catalogue.brand", "catalogue.mall",
-    "catalogue.university", "catalogue.area", "company", "brand_company", "store", "company_contact"]);
+    "catalogue.university", "catalogue.area", "company", "brand_company", "store", "company_contact", "candidate", "candidate_contact"]);
   const by = new Map(report.steps.map((s) => [s.step, s]));
   // A row with no usable id is counted under its rule but has no id to list.
   assert.deepEqual([by.get("company")!.legacy, by.get("company")!.mapped, by.get("company")!.rules, by.get("company")!.issueIds],
@@ -67,6 +67,8 @@ test("write mode calls each store once, in dependency order, and the report keep
     brandLinks: async (rows) => { calls.push("brand_company"); return { inserted: 1, unchanged: 0, conflicts: [], refused: rows.slice(1).map((r) => ({ legacyId: r.brandLegacyId, code: "no_organization" })) }; },
     stores: async (rows) => { calls.push("store"); return done(rows.length); },
     contacts: async (rows) => { calls.push("company_contact"); return { inserted: 0, unchanged: 0, conflicts: rows.map((r) => ({ legacyId: r.legacyId, existingDigest: "a".repeat(64), incomingDigest: "b".repeat(64) })), refused: [] }; },
+    people: async (rows) => { calls.push("candidate"); return done(rows.length); },
+    personContacts: async (rows) => { calls.push("candidate_contact"); return done(rows.length); },
   };
   const report = await runM4(sources(), writers, "2026-11-23T00:00:00.000Z");
   assert.deepEqual(calls, report.steps.map((s) => s.step));
@@ -83,4 +85,25 @@ test("a writer result that would carry free text into the report is refused", as
     companies: async () => ({ inserted: 0, unchanged: 0, conflicts: [], refused: [{ legacyId: `${SECRET} name`, code: "invalid" }] }),
   } as unknown as M4Writers;
   await assert.rejects(runM4(sources(), writers, "2026-11-23T00:00:00.000Z"), (e: Error) => e.message === "m4.report.unsafeRefusal");
+});
+
+test("the CLI prints our own codes as they are, camel case included, and masks any other error", () => {
+  for (const code of ["m4.read.store", "m4.badSourceName", "m4.report.unsafeRefusal", "m4.report.unsafe"]) assert.equal(errorCode(new Error(code)), code);
+  for (const other of [`${SECRET} value`, "m4.read.store: Secret", "m4.", "m4..x", "duplicate key value (secret@example.com)"]) assert.equal(errorCode(new Error(other)), "m4.failed");
+  assert.equal(errorCode("m4.read.store"), "m4.failed");
+});
+
+test("the run reads M-1's people and contact columns through the same allowlist, and nothing else", async () => {
+  const { M1_SOURCES } = await import("../src/m1-people.js");
+  for (const [table, columns] of Object.entries(M1_SOURCES)) {
+    const listed = M4_SOURCES[table as M4Table] as readonly string[];
+    for (const column of columns) assert.ok(listed.includes(column), `${table}.${column}`);
+  }
+  // Exactly the two slices' columns: the contact values are read on purpose (staged apart, the
+  // civil ID sealed, the address only as an HMAC); a password hash or bank detail never is.
+  const { M1_CONTACT_SOURCES } = await import("../src/m1-contact.js");
+  assert.deepEqual([...M4_SOURCES.candidate].sort(), [...new Set([...M1_SOURCES.candidate, ...M1_CONTACT_SOURCES.candidate])].sort());
+  for (const column of ["candidate_password_hash", "candidate_iban", "candidate_auth_key", "candidate_password_reset_token"]) {
+    assert.ok(!(M4_SOURCES.candidate as readonly string[]).includes(column), column);
+  }
 });

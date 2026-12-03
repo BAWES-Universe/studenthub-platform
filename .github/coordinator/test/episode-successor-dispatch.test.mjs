@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import * as reconcile from "../reconcile.mjs";
 import { roleForReceipt } from "../launch-vocabulary.mjs";
+import { SUPERVISOR_PROTOCOL_VERSION } from "../supervisor.mjs";
 import * as routing from "../review-routing.mjs";
 import * as activation from "../single-run-activation.mjs";
 import { createEpisodeHarness, SHA_INPUT, SHA_WRITE, SHA_REVISED, REVISION } from "./fixture/episode-harness.mjs";
@@ -136,6 +137,84 @@ test("SHU71_ONE_REVIEW_AT_A_TIME: a review successor waits while another card's 
   assert.equal(select([built, running], [readyIssue()], new Map([[TARGET, { successor: revise }]])).candidate?.id, TARGET, "SHU71_WRITER_NOT_HELD_BY_A_REVIEW");
 });
 
+// SHU-71, 23 Nov: with two card workers, SHU-304's review receipt stuck at
+// LAUNCH_UNKNOWN in episode shu-304-run-20261123T110018Z (a Linear quota error
+// mid-launch) was reconciled by no worker, so from 18:18Z it held the SHU-698 and
+// SHU-699 reviews behind "a review is already running" for their whole window.
+// Age makes it due for a status-only settlement; only positive evidence from
+// the supervisor releases it, and the gate itself never looks at age.
+const STUCK_EPISODE = "shu-304-run-20261123T110018Z";
+const stuckReview = (over = {}) => ({ ...receipt({ issue: OTHER, attempt: ATTEMPT("rereview"), worker: "claude-verifier", stage: "LAUNCH_UNKNOWN", verdict: undefined, identity: null }),
+  episode_id: STUCK_EPISODE, external_run_id: null, ...over });
+const supervisorSaid = (r, over = {}) => ({ version: SUPERVISOR_PROTOCOL_VERSION, ok: true, durable: true, attempt_id: r.attempt_id, target_sha: r.target_sha, stage: "COMPLETED", ...over });
+const AFTER_EPISODE = new Date(Date.parse("2026-11-23T11:00:18Z") + 8 * 60 * 60 * 1000 + 1000);
+
+test("SHU71_ENDED_EPISODE_REVIEW_HOLDS_THE_GATE: an old review still holds the gate, and the gate names it", () => {
+  const built = receipt({ stage: "COMPLETED", verdict: "BUILD_READY", result: SHA_WRITE });
+  const select = (receipts) => reconcile.selectNextReservation({ ready: [readyIssue()], config: { max_dispatch: 2 }, receipts,
+    episodeContinuations: new Map([[TARGET, { successor: successorOrder() }]]) });
+  for (const [label, held] of [["LAUNCH_UNKNOWN", stuckReview()], ["RUNNING", stuckReview({ stage: "RUNNING", external_run_id: "supervisor_1", identity: "claude:1" })]]) {
+    assert.equal(roleForReceipt(held), "review");
+    const selection = select([built, held]);
+    assert.equal(selection.candidate, null, `SHU71_OLD_${label}_STILL_HOLDS`);
+    assert.ok(selection.skipped.at(-1).reason.endsWith(`(held by ${OTHER} attempt ${ATTEMPT("rereview")} ${held.stage} in episode ${STUCK_EPISODE})`), "SHU71_GATE_NAMES_ITS_HOLDER");
+  }
+  assert.equal(select([built, stuckReview({ stage: "HOLD" })]).candidate?.id, TARGET, "SHU71_RELEASED_REVIEW_FREES_THE_GATE");
+  assert.equal(reconcile.reviewHoldsSandbox(receipt({ issue: OTHER, stage: "RUNNING", verdict: undefined })), false, "SHU71_BUILD_NEVER_HOLDS");
+});
+
+test("SHU71_ENDED_EPISODE_REVIEW_DUE: only another card's review from an ended card-run episode is asked about", () => {
+  const stuck = stuckReview();
+  const before = new Date(Date.parse("2026-11-23T11:00:18Z") + 8 * 60 * 60 * 1000 - 1000);
+  assert.equal(reconcile.endedEpisodeReviewDue(stuck, [], AFTER_EPISODE), true, "SHU71_ENDED_REVIEW_IS_DUE");
+  assert.equal(reconcile.endedEpisodeReviewDue(stuck, [stuck], AFTER_EPISODE), false, "SHU71_OWN_SCOPE_KEEPS_ITS_OWN_PATH");
+  assert.equal(reconcile.endedEpisodeReviewDue(stuck, [], before), false, "SHU71_INSIDE_ITS_BOUND_NOT_DUE");
+  assert.equal(reconcile.endedEpisodeReviewDue(stuck, [], null), false, "SHU71_NO_CLOCK_NOT_DUE");
+  assert.equal(reconcile.endedEpisodeReviewDue(stuckReview({ episode_id: undefined }), [], AFTER_EPISODE), false, "SHU71_NO_EPISODE_ID_NOT_DUE");
+  assert.equal(reconcile.endedEpisodeReviewDue(stuckReview({ episode_id: "shu71-card-1" }), [], AFTER_EPISODE), false, "SHU71_NON_CARD_RUN_EPISODE_NOT_DUE");
+  assert.equal(reconcile.endedEpisodeReviewDue(stuckReview({ stage: "HOLD" }), [], AFTER_EPISODE), false, "SHU71_TERMINAL_NOT_DUE");
+  assert.equal(reconcile.endedEpisodeReviewDue(receipt({ issue: OTHER, stage: "RUNNING", verdict: undefined }), [], AFTER_EPISODE), false, "SHU71_BUILD_NOT_DUE");
+});
+
+test("SHU71_ENDED_EPISODE_REVIEW_DISPOSITION: the replayed SHU-304 receipt is released only on the supervisor's positive evidence", () => {
+  const stuck = stuckReview();
+  const release = (r, answer) => reconcile.endedEpisodeReviewDisposition(r, answer).verdict;
+  assert.equal(release(stuck, supervisorSaid(stuck)), "release", "SHU71_DURABLE_COMPLETED_RELEASES");
+  assert.equal(release(stuck, supervisorSaid(stuck, { stage: "FAILED" })), "release", "SHU71_DURABLE_FAILED_RELEASES");
+  assert.equal(release(stuck, { ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", detail_code: "NO_RECORDS" }), "release", "SHU71_REFUSED_UNACKNOWLEDGED_LAUNCH_RELEASES");
+  assert.match(reconcile.endedEpisodeReviewDisposition(stuck, supervisorSaid(stuck)).evidence, /durable COMPLETED record for this attempt and head/);
+  const holds = [
+    ["bare MISSING_CLAIM (another worker's supervisor, or unreadable records)", { ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", reason: "supervisor attempt unavailable" }],
+    ["live RUNNING", supervisorSaid(stuck, { stage: "RUNNING" })],
+    ["ACCEPTED", supervisorSaid(stuck, { stage: "ACCEPTED" })],
+    ["not durable", supervisorSaid(stuck, { durable: false })],
+    ["another attempt", supervisorSaid(stuck, { attempt_id: ATTEMPT("review") })],
+    ["another head", supervisorSaid(stuck, { target_sha: "b".repeat(40) })],
+    ["another protocol version", supervisorSaid(stuck, { version: "0.0.1" })],
+    ["transport fault", { ok: false, stage: "HOLD", reason: "supervisor configuration unavailable: ENOENT" }],
+    ["no answer", null],
+  ];
+  for (const [label, answer] of holds) assert.equal(release(stuck, answer), "hold", `SHU71_AMBIGUOUS_LAUNCH_UNKNOWN_HOLDS: ${label}`);
+  const running = stuckReview({ stage: "RUNNING", external_run_id: "supervisor_1", identity: "claude:1" });
+  assert.equal(release(running, { ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", detail_code: "NO_RECORDS" }), "hold", "SHU71_OLD_RUNNING_NOT_RELEASED_BY_A_REFUSAL");
+  assert.equal(release(running, supervisorSaid(running, { stage: "RUNNING" })), "hold", "SHU71_OLD_RUNNING_STILL_RUNNING_HOLDS");
+  assert.equal(release(running, supervisorSaid(running)), "release", "SHU71_OLD_RUNNING_FINISHED_RELEASES");
+  const discovered = stuckReview({ external_run_id: "supervisor_2" });
+  assert.equal(release(discovered, { ok: false, stage: "HOLD", hold_code: "MISSING_CLAIM", detail_code: "NO_RECORDS" }), "hold", "SHU71_DISCOVERED_RUN_NOT_RELEASED_BY_A_REFUSAL");
+});
+
+test("SHU71_ENDED_EPISODE_BOUND: the bound covers a card run's window, its grace and the unit's own limit", async () => {
+  const cardRun = await import("../service/card-run.mjs");
+  const { runMs, workerGraceMs } = cardRun.CARD_RUN_LIMITS;
+  assert.ok(reconcile.CARD_RUN_EPISODE_MAX_MS >= runMs + workerGraceMs, "SHU71_BOUND_COVERS_WINDOW_AND_GRACE");
+  assert.ok(reconcile.CARD_RUN_EPISODE_MAX_MS >= cardRun.AUTO_TIMEOUT_START_MS, "SHU71_BOUND_COVERS_THE_UNIT_TIMEOUT");
+  const stamp = (d) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  const at = new Date("2026-11-23T18:00:13.456Z");
+  const episode = { stage: "LAUNCH_UNKNOWN", episode_id: `shu-698-run-${stamp(at)}` };
+  assert.equal(reconcile.cardRunEpisodeOver(episode, at.getTime() + reconcile.CARD_RUN_EPISODE_MAX_MS - 1000), false, "SHU71_STAMP_PARSES_AS_CARD_RUN_WRITES_IT");
+  assert.equal(reconcile.cardRunEpisodeOver(episode, at.getTime() + reconcile.CARD_RUN_EPISODE_MAX_MS + 1000), true);
+});
+
 test("SHU-225 I2 (M1): a terminal receipt on ANOTHER card never becomes selectable", () => {
   const selection = reconcile.selectNextReservation({
     ready: [readyIssue(OTHER)],
@@ -232,6 +311,71 @@ test("a review that failed before running (busy reviewer sandbox) routes the sam
   assert.equal(verdict.ended, false, "a retryable review failure does not end the card");
   assert.equal(verdict.successor?.role, "review", "the next step is the same review");
   assert.equal(verdict.successor?.target_sha, SHA_WRITE, "at the same built head");
+});
+
+// 26 Nov: a review on the box found the reviewer sandbox held by another card's
+// review (REVIEW_SANDBOX_BUSY) and was "retried" every few minutes from 14:59Z
+// to 18:30Z under its one attempt id. The supervisor binds an attempt id to one
+// durable run, answered every resubmission with the failed run, and nothing ever
+// launched again; folded by attempt id, the card held one FAILED, so the cap of
+// three never ended it. This adapter keeps the supervisor's binding: a second
+// submission of a known attempt is answered with its stored run.
+test("REVIEW_RETRY_FRESH_ATTEMPT: a review that found the sandbox busy relaunches under a new attempt id each round, and the retry cap ends it", async () => {
+  const h = createEpisodeHarness();
+  const runs = new Map(); // attempt_id -> run id, never rebound
+  const submissions = [];
+  h.adapters["claude-code"] = {
+    async launchBuilder(o) {
+      submissions.push(o.attempt_id);
+      if (!runs.has(o.attempt_id)) {
+        runs.set(o.attempt_id, `supervisor_${o.attempt_id}`);
+        h.launched.push({ lane: "claude-code", attempt_id: o.attempt_id, target_sha: o.target_sha });
+      }
+      return { stage: "RUNNING", external_run_id: runs.get(o.attempt_id) };
+    },
+    async monitorRun() { return { stage: "FAILED", error_code: "REVIEW_SANDBOX_BUSY" }; },
+  };
+  const reviews = () => h.launched.filter((l) => l.lane === "claude-code");
+  try {
+    await h.runTick();
+    const build = h.latestFor("codex-builder");
+    await h.runTick();
+    h.postCallback({ attemptId: build.attempt_id, stage: "BUILD_READY", targetSha: SHA_INPUT, resultSha: SHA_WRITE });
+    h.completeRun(build.external_run_id);
+    await h.runTick();
+    assert.equal(h.receiptFor(build.attempt_id).verdict_stage, "BUILD_READY");
+
+    const routed = routing.freshAttempt(build.attempt_id, "review", 1);
+    const expected = [routed, routing.freshAttempt(routed, routing.RETRY_ATTEMPT_STAGE, 1), routing.freshAttempt(routed, routing.RETRY_ATTEMPT_STAGE, 2)];
+    for (const [round, attempt] of expected.entries()) {
+      let t = await h.runTick();
+      assert.equal(reviews().length, round + 1, `REVIEW_RETRY_RELAUNCHES round ${round + 1}\n${t.text}`);
+      assert.equal(reviews()[round].attempt_id, attempt, `REVIEW_RETRY_NEW_ATTEMPT round ${round + 1}`);
+      t = await h.runTick();
+      assert.equal(h.receiptFor(attempt).stage, "FAILED", t.text);
+      assert.equal(h.receiptFor(attempt).error_code, "REVIEW_SANDBOX_BUSY");
+    }
+    assert.equal(new Set(submissions).size, submissions.length, "REVIEW_RETRY_NEVER_RESUBMITS_AN_ATTEMPT");
+    assert.equal(h.receipts().filter((r) => r.stage === "FAILED").length, 3, "every round is a FAILED of its own");
+
+    // The third FAILED is the cap: the episode ends and nothing launches again.
+    for (let i = 0; i < 3; i++) {
+      const t = await h.runTick();
+      assert.match(t.text, /retryable failures exhausted \(3\/3\)/, "REVIEW_RETRY_CAP_ENDS_THE_EPISODE");
+    }
+    assert.equal(reviews().length, 3, "REVIEW_RETRY_CAPPED");
+    assert.equal(submissions.length, 3);
+  } finally {
+    h.cleanup();
+  }
+  // The id is the routed one until that attempt FAILED, and never a FAILED one.
+  const order = { ...successorOrder() };
+  assert.equal(routing.retryAttemptFor(order, []), order);
+  const failedOnce = [receipt({ attempt: order.attempt_id, stage: "FAILED", verdict: null })];
+  const retried = routing.retryAttemptFor(order, failedOnce);
+  assert.equal(retried.attempt_id, routing.freshAttempt(order.attempt_id, "retry", 1));
+  assert.equal(routing.retryAttemptFor(retried, failedOnce), retried, "re-applied on the same receipts it names the same attempt");
+  assert.equal(routing.retryAttemptFor(order, [{ ...failedOnce[0], stage: "RUNNING" }]), order, "only a FAILED attempt is retried under a new id");
 });
 
 test("SHU-225 I4: the successor is the same issue as the activation target and the committed scope", () => {

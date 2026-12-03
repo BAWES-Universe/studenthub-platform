@@ -35,9 +35,16 @@ export interface RecruitInvitationsStoreOptions {
 export type RecruitInviteResult = { kind: "invited"; invitationId: string } | { kind: "not_found" } | { kind: "request_not_open" } | { kind: "duplicate"; invitationId: string };
 export type RecruitInvitationAnswerResult = { kind: "done"; status: Status; cardId: string | null } | { kind: "not_found" } | { kind: "refused"; status: Status } | { kind: "request_not_open" } | { kind: "card_withdrawn" };
 export interface RecruitInvitationRecord {
-  id: string; request_id: string; status: Status; org_name: string; store_name: string; position_title: string; position_type: string;
+  id: string; request_id: string; status: Status; org_name: string; store_name: string | null; position_title: string; position_type: string;
   period_start: string | null; period_end: string | null; compensation_text: string; pay_model: string | null; location: string | null; created_at: string;
 }
+/** An open match across requests (staff matches page): a suggestion still at "suggested", or an invitation not yet answered. */
+export interface RecruitOpenMatchRecord {
+  kind: "suggested" | "invited"; request_id: string; person_principal_id: string; person_name: string | null; org_name: string; store_name: string | null;
+  position_title: string; status: string; at: string | Date;
+}
+/** How many open matches the staff matches page lists, newest first. */
+export const RECRUIT_OPEN_MATCHES_LIMIT = 200;
 export interface RecruitRequestInvitationRecord { id: string; person_principal_id: string; person_name: string | null; status: Status; created_at: string; answered_at: string | null }
 
 type Locked = { id: string; status: RequestStatus; assigned_recruiter_principal_id: string | null };
@@ -166,8 +173,28 @@ export class PostgresRecruitInvitationsStore {
     return (await this.#pool.query<RecruitInvitationRecord>(
       `SELECT i.id, i.request_id, i.status, o.name AS org_name, s.name AS store_name, r.position_title, r.position_type,
         to_char(r.period_start, 'YYYY-MM-DD') AS period_start, to_char(r.period_end, 'YYYY-MM-DD') AS period_end, r.compensation_text, r.pay_model, r.location, i.created_at
-       FROM recruit_invitations i JOIN recruit_requests r ON r.id = i.request_id JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id
+       FROM recruit_invitations i JOIN recruit_requests r ON r.id = i.request_id JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        WHERE i.person_principal_id = $1::text ORDER BY i.created_at DESC, i.id LIMIT 200`, [principalId])).rows;
+  }
+
+  /**
+   * Open matches on open requests for staff who may read requests, newest first: pipeline cards
+   * still at "suggested" and invitations still sent or seen. At most RECRUIT_OPEN_MATCHES_LIMIT
+   * rows, and `more` when older ones exist. Null when refused. Read only.
+   */
+  async openMatches(principalId: string): Promise<{ rows: RecruitOpenMatchRecord[]; more: boolean } | null> {
+    if (!this.options.staffDecision(await this.#grants(this.#pool, principalId))) return null;
+    const rows = (await this.#pool.query<RecruitOpenMatchRecord & { id: string }>(
+      `SELECT m.kind, m.request_id, m.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, o.name AS org_name, s.name AS store_name,
+        r.position_title, m.status, m.at, m.id
+       FROM (SELECT 'suggested'::text AS kind, c.id, c.request_id, c.person_principal_id, c.stage AS status, c.created_at AS at FROM recruit_pipeline_cards c WHERE c.stage = 'suggested'
+             UNION ALL
+             SELECT 'invited'::text, i.id, i.request_id, i.person_principal_id, i.status, i.created_at FROM recruit_invitations i WHERE i.status IN ('sent','seen')) m
+       JOIN recruit_requests r ON r.id = m.request_id AND r.status IN ('open','filling')
+       JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
+       JOIN principals p ON p.id = m.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = m.person_principal_id
+       ORDER BY m.at DESC, m.id LIMIT $1`, [RECRUIT_OPEN_MATCHES_LIMIT + 1])).rows;
+    return { rows: rows.slice(0, RECRUIT_OPEN_MATCHES_LIMIT).map(({ id: _id, ...row }) => row), more: rows.length > RECRUIT_OPEN_MATCHES_LIMIT };
   }
 
   /** A request's invitations for staff who may read requests; null when refused. */
