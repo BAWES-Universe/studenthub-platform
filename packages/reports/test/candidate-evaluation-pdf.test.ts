@@ -26,6 +26,12 @@ test("EVALPDF_WRAP lines fit the width, paragraphs stay, and a word too long for
   assert.ok(dashes.length > 1 && dashes.every(l => textWidth(l, 10.5) <= A4_PORTRAIT.width - 112), "80 em dashes wrap inside the page");
 });
 
+test("EVALPDF_WRAP a decomposed accent stays on its letter when a long word breaks: the text wrapped is the text checked, in NFC", () => {
+  // 48 W, l, l: just fits the line; "i" plus a combining acute is wider as í than as i, so the break falls at that letter.
+  const pdf = candidateEvaluationPdf({ ...EVALUATION, answers: [{ question: "Greets customers", rating: 9, answer: `${"W".repeat(48)}lli\u0301` }] });
+  assert.ok(pdf.toString("latin1").includes("(\\355) Tj"), "the í moves to the next line whole");
+});
+
 test("EVALPDF_LAYOUT the evaluation as legacy printed it: department, person, period, writer, then each question's rating and answer", () => {
   const pdf = candidateEvaluationPdf(EVALUATION);
   assert.equal(pdf.subarray(0, 5).toString(), "%PDF-");
