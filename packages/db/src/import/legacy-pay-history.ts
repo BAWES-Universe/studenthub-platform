@@ -55,10 +55,19 @@ export interface LegacyPayHistoryImportResult {
   readonly conflicts: readonly { readonly legacyRef: string; readonly existingDigest: string; readonly incomingDigest: string }[];
   readonly refused: readonly { readonly legacyRef: string; readonly code: LegacyPayHistoryRefusal }[];
 }
-/** The stored read model as `reconcilePayHistory` takes it: refs and digests, and each line's persisted amounts and settlement. */
+/**
+ * The stored read model as `reconcilePayHistory` takes it, from the persisted rows: refs and digests, each transfer's
+ * children (id, organization, status) and each line's parent ref, amounts and settlement. Grouping is read, not inferred.
+ */
 export interface LegacyPayHistoryStored {
-  readonly transfers: readonly { readonly legacyRef: string; readonly digest: string }[];
-  readonly lines: readonly { readonly legacyRef: string; readonly digest: string; readonly candidateTotal: string; readonly companyTotal: string; readonly settled: boolean }[];
+  readonly transfers: readonly {
+    readonly legacyRef: string; readonly digest: string;
+    readonly children: readonly { readonly legacyTransferId: string; readonly orgId: string; readonly legacyStatus: LegacyPayStatus }[];
+  }[];
+  readonly lines: readonly {
+    readonly legacyRef: string; readonly digest: string; readonly transferRef: string;
+    readonly candidateTotal: string; readonly companyTotal: string; readonly settled: boolean;
+  }[];
 }
 
 const REF = /^lht:[1-9][0-9]{0,18}$/;
@@ -152,10 +161,13 @@ export class PostgresLegacyPayHistoryStore {
     try {
       // One snapshot for both reads, so a batch committing between them never shows lines without their transfer.
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const { rows: transfers } = await client.query<{ legacyRef: string; digest: string }>(
-        `SELECT legacy_ref AS "legacyRef", digest FROM legacy_pay_history_transfers ORDER BY legacy_ref`);
-      const { rows: lines } = await client.query<{ legacyRef: string; digest: string; candidateTotal: string; companyTotal: string; settled: boolean }>(
-        `SELECT legacy_ref AS "legacyRef", digest, candidate_total::text AS "candidateTotal", company_total::text AS "companyTotal", settled
+      const { rows: transfers } = await client.query<LegacyPayHistoryStored["transfers"][number]>(
+        `SELECT t.legacy_ref AS "legacyRef", t.digest,
+           COALESCE((SELECT json_agg(json_build_object('legacyTransferId', c.legacy_transfer_id, 'orgId', c.org_id, 'legacyStatus', c.legacy_status)
+                     ORDER BY c.legacy_transfer_id) FROM legacy_pay_history_children c WHERE c.transfer_ref = t.legacy_ref), '[]'::json) AS children
+         FROM legacy_pay_history_transfers t ORDER BY t.legacy_ref`);
+      const { rows: lines } = await client.query<LegacyPayHistoryStored["lines"][number]>(
+        `SELECT legacy_ref AS "legacyRef", digest, transfer_ref AS "transferRef", candidate_total::text AS "candidateTotal", company_total::text AS "companyTotal", settled
          FROM legacy_pay_history_lines ORDER BY legacy_ref`);
       await client.query("COMMIT");
       return Object.freeze({ transfers: Object.freeze(transfers), lines: Object.freeze(lines) });

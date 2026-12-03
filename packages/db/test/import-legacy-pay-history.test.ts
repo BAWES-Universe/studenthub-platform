@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import pg from "pg";
 import { runMigrations } from "@studenthub/db";
-import { PostgresLegacyPayHistoryStore, type LegacyPayHistoryTransferRow } from "../src/import/legacy-pay-history.js";
+import { PostgresLegacyPayHistoryStore, type LegacyPayHistoryStored, type LegacyPayHistoryTransferRow } from "../src/import/legacy-pay-history.js";
 import { planPayHistory, reconcilePayHistory, type M5PaySources, type PayHistoryPlan } from "../../../tools/legacy-import/src/m5-pay.js";
 
 // Synthetic rows only: every id below is invented and unique per run.
@@ -52,15 +52,11 @@ const grouped = () => {
     transfer_candidate: [line(id(), p), line(id(), p, { candidate_id: 2, store_id: 20, company_id: 8 })],
   });
 };
-const only = (p: PayHistoryPlan, refs: readonly string[]) => {
-  const want = new Set(refs);
-  const stored = { transfers: [] as { legacyRef: string; digest: string }[], lines: [] as { legacyRef: string; digest: string; candidateTotal: string; companyTotal: string; settled: boolean }[] };
-  return store.stored().then((s) => {
-    stored.transfers = s.transfers.filter((t) => want.has(t.legacyRef));
-    const lineRefs = new Set(p.transfers.filter((t) => want.has(t.legacyRef)).flatMap((t) => t.lines.map((l) => l.legacyRef)));
-    stored.lines = s.lines.filter((l) => lineRefs.has(l.legacyRef));
-    return stored;
-  });
+/** The stored model narrowed to this run's planned transfers and their lines (the database is shared by other tests). */
+const only = async (p: PayHistoryPlan, refs: readonly string[]): Promise<LegacyPayHistoryStored> => {
+  const want = new Set(refs), s = await store.stored();
+  const lineRefs = new Set(p.transfers.filter((t) => want.has(t.legacyRef)).flatMap((t) => t.lines.map((l) => l.legacyRef)));
+  return { transfers: s.transfers.filter((t) => want.has(t.legacyRef)), lines: s.lines.filter((l) => lineRefs.has(l.legacyRef)) };
 };
 
 test("M5_PAY_STORE: a planned transfer is written whole, a replay is unchanged, and the stored model reconciles exactly", async () => {
@@ -137,4 +133,25 @@ test("M5_PAY_STORE_APART: no pay table references the read model and the read mo
     WHERE n.nspname = 'public' AND strpos(p.prosrc, 'legacy_pay_history') > 0
     UNION ALL SELECT c.relname FROM pg_class c JOIN pg_rewrite w ON w.ev_class = c.oid WHERE c.relkind = 'v' AND strpos(pg_get_viewdef(c.oid), 'legacy_pay_history') > 0`);
   assert.deepEqual(uses, []);
+});
+
+test("M5_PAY_STORE_GROUPING: grouping is read from persisted parents and children, so copied digests and equal totals never certify it", async () => {
+  // Two transfers planned together; stored with one line under the other transfer, every digest copied from the plan.
+  const a = id(), b = id(), la = id(), lb = id();
+  const p = plan({ transfer: [transfer(a), transfer(b)], transfer_candidate: [line(la, a), line(lb, b)] });
+  const [ta, tb] = [p.transfers.find((t) => t.legacyRef === `lht:${a}`)!, p.transfers.find((t) => t.legacyRef === `lht:${b}`)!];
+  const moved = await store.importTransfers([{ ...ta, lines: [] }, { ...tb, lines: [...tb.lines, ...ta.lines] }]);
+  assert.equal(moved.inserted, 2);
+  // A grouped transfer stored with its child under another status, digest copied.
+  const g = grouped(), tg = g.transfers[0]!;
+  assert.equal((await store.importTransfers([{ ...tg, children: tg.children.map((c) => ({ ...c, legacyStatus: "locked" as const })) }])).inserted, 1);
+  // The whole stored model, unfiltered: other runs' rows are extra, and this run's grouping is still named exactly.
+  const all = await store.stored();
+  const r = reconcilePayHistory(p, all), rg = reconcilePayHistory(g, all);
+  assert.deepEqual([r.transfers.changed, r.lines.changed, r.lines.amountDiffers, r.lines.settlementDiffers], [[], [], [], []]);
+  assert.deepEqual([r.lines.groupingDiffers, r.transfers.childrenDiffer, r.storeMatchesPlan], [[`lhl:${la}`], [], false]);
+  assert.deepEqual([rg.transfers.changed, rg.lines.groupingDiffers, rg.transfers.childrenDiffer, rg.storeMatchesPlan], [[], [], [tg.legacyRef], false]);
+  // And the stored rows themselves name the persisted parent and child.
+  assert.equal(all.lines.find((l) => l.legacyRef === `lhl:${la}`)!.transferRef, `lht:${b}`);
+  assert.deepEqual(all.transfers.find((t) => t.legacyRef === tg.legacyRef)!.children.map((c) => c.legacyStatus), ["locked"]);
 });
