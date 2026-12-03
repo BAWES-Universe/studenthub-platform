@@ -18,7 +18,7 @@ test("the screen contract ledger is a complete, gap-free partition of the five a
   const contract = parseContract(markdown);
   assert.deepEqual(contract.declaredTotals, { ADM: 105, MOB: 66, WEB: 69, EMP: 51, STAFF: 91 });
   assert.equal([...contract.targets.values()].filter((t) => t.kind === "screen").length, 77);
-  assert.equal([...contract.targets.values()].filter((t) => t.kind === "exclusion").length, 7);
+  assert.equal([...contract.targets.values()].filter((t) => t.kind === "exclusion").length, 8);
   assert.deepEqual(checkContract(contract), []);
 });
 

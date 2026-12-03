@@ -1790,6 +1790,15 @@
           "state": "open"
         }
       }
+    },
+    "EX-08": {
+      "lane": "cutover",
+      "subject": "Recruiter story status workflow: free story status (unstarted, started, finished, delivered, rejected, accepted, rework, stopped, cancelled), story activity log, time spent and the \"one story at a time\" rule",
+      "gates": {
+        "decision": {
+          "state": "open"
+        }
+      }
     }
   },
   "mobile": {
