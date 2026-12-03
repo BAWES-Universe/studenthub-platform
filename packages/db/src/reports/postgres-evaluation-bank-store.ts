@@ -186,16 +186,22 @@ export class PostgresEvaluationBankStore {
   // ---- Reports list (slice 4) ----
 
   /** Evaluations matching every given filter, newest first, one page of them, and how many match in all. */
+  /**
+   * One page of every evaluation, newest first, with the count across all pages. The count and the page come from
+   * one statement, so one snapshot: an evaluation saved meanwhile is in both or in neither. A page past the end is
+   * empty and still carries the count.
+   */
   async reports(filter: { staff: string | null; person: string | null; department: number | null }, limit: number, offset: number): Promise<{ total: number; rows: EvaluationReportRow[] }> {
     const where = "($1::text IS NULL OR e.staff_principal_id = $1) AND ($2::text IS NULL OR e.person_principal_id = $2) AND ($3::smallint IS NULL OR e.department = $3)";
-    const params = [filter.staff, filter.person, filter.department];
-    const total = (await this.#pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM candidate_evaluations e WHERE ${where}`, params)).rows[0]!.n;
-    const rows = (await this.#pool.query<EvaluationReportRow>(
-      `SELECT x.*, e.person_principal_id AS "personId", COALESCE(pp.display_name, p.display_name) AS "personName"
-       FROM (${SUMMARY} WHERE ${where} ORDER BY e.created_at DESC, e.id LIMIT $4 OFFSET $5) x JOIN candidate_evaluations e ON e.id = x.id::uuid
-       LEFT JOIN principals p ON p.id = e.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = e.person_principal_id
-       ORDER BY e.created_at DESC, e.id`, [...params, limit, offset])).rows;
-    return { total, rows };
+    const { rows: [found] } = await this.#pool.query<{ total: number; rows: EvaluationReportRow[] }>(
+      `WITH page AS (
+         SELECT x.*, e.person_principal_id AS "personId", COALESCE(pp.display_name, p.display_name) AS "personName", e.created_at AS at, e.id AS eid
+         FROM (${SUMMARY} WHERE ${where} ORDER BY e.created_at DESC, e.id LIMIT $4 OFFSET $5) x JOIN candidate_evaluations e ON e.id = x.id::uuid
+         LEFT JOIN principals p ON p.id = e.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = e.person_principal_id)
+       SELECT (SELECT count(*)::int FROM candidate_evaluations e WHERE ${where}) AS total,
+         COALESCE((SELECT json_agg(to_jsonb(page) - 'at' - 'eid' ORDER BY page.at DESC, page.eid) FROM page), '[]'::json) AS rows`,
+      [filter.staff, filter.person, filter.department, limit, offset]);
+    return { total: found!.total, rows: found!.rows };
   }
 
   /** Who the filters offer: staff who wrote an evaluation and people who have one, by name and then id. */

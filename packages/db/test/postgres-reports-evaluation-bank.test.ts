@@ -247,6 +247,13 @@ test("EVALREPORT_STORE every evaluation newest first, each filter narrowing and 
   assert.deepEqual(await ids({ staff: writer, department: 2 }), [2, [e3, e1]], "writer and department combine");
   assert.deepEqual(await ids({ staff: writer, person: b, department: 2 }), [1, [e1]], "all three combine");
   assert.deepEqual(await ids({ staff: writer }, 1, 1), [3, [e2]], "a page keeps the full count");
+  assert.deepEqual(await ids({ staff: writer }, 50, 50), [3, []], "a page past the end is empty and keeps the count");
+  assert.deepEqual(await ids({ staff: `evr-nobody-${randomUUID()}` }), [0, []], "a well-formed id with no evaluations: none, not an error");
+  // The count and the page are read in one statement, so from one snapshot: a save between them cannot skew the pages.
+  let statements = 0;
+  const counted = new PostgresEvaluationBankStore({ pool: { query: (...args: unknown[]) => { statements++; return (pool.query as (...a: unknown[]) => unknown).apply(pool, args); } } as unknown as typeof pool });
+  assert.deepEqual((await counted.reports({ staff: writer, person: null, department: null }, 1, 5)).total, 3);
+  assert.equal(statements, 1, "EVALREPORT_SNAPSHOT count and page in one statement, including a page past the end");
   const all = await store.reports({ staff: null, person: null, department: null }, 2, 0);
   assert.deepEqual(all.rows.map(r => r.id), [unsigned, e3], "no filter: everything, newest first");
   const [row] = (await store.reports({ staff: writer, person: b, department: 2 }, 50, 0)).rows;
