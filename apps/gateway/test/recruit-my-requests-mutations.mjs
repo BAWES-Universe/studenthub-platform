@@ -16,6 +16,8 @@ const mutations = [
   ["print a role title unescaped", "MYREQ_OWN", '">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText', '">${r.positionTitle}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText'],
   ["drop the recruiter from a lead's links", "MYREQ_LEAD", "...(b.mine ? {} : { recruiter: b.recruiterId })", "...{}"],
   ["show the extra row a page reads ahead", "MYREQ_PAST", "const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];\n            return { status: 200, body: {\n                    recruiterId", "const shown = assigned.rows, last = assigned.rows[REQUEST_PAGE_SIZE - 1];\n            return { status: 200, body: {\n                    recruiterId"],
+  ["check the caller's own id against the query grammar", "MYREQ_IDS", '(params.has("recruiter") && !PRINCIPAL.test(recruiterId))', "!PRINCIPAL.test(recruiterId)"],
+  ["refuse a + in a named recruiter", "MYREQ_IDS", "PRINCIPAL = /^[A-Za-z0-9@._:+-]{1,256}$/", "PRINCIPAL = /^[A-Za-z0-9@._:-]{1,256}$/"],
   ["send a recruiter-only caller to the all-staff queue", "MYREQ_OWN", "${b.seesAllRequests ? ` · <a", "${true ? ` · <a"],
   ["drop My requests from the workspace", "MYREQ_PATH", "return \"\"; return `<a class=\"nav-item\" href=\"/recruit/staff/my-requests\">My requests</a>`;", "return \"\"; return \"\";", web],
   ["show My requests in a company's workspace", "MYREQ_PATH", "|| !DEFAULT_OPERATOR_ORG_IDS.includes(active.orgId))\n    return \"\"; return `<a class=\"nav-item\" href=\"/recruit/staff/my-requests\"", ")\n    return \"\"; return `<a class=\"nav-item\" href=\"/recruit/staff/my-requests\"", web],
