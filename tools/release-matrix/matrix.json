@@ -1640,6 +1640,11 @@
           "via": "handler"
         },
         {
+          "route": "/candidate-evaluations/evaluations/:evaluationId/pdf",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
+        },
+        {
           "route": "/candidate-evaluations/reports",
           "test": "apps/gateway/test/candidate-evaluation-reports-http.test.ts",
           "via": "handler"
@@ -1648,7 +1653,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "slices 1 to 4 of 5 (comms and reports lane, 2026-12-03): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Staff write an evaluation for a person at /candidate-evaluations/people/:personId (one department, a period, every live question of that department rated 1 to 10 with an answer, saved in one transaction) and read it at /candidate-evaluations/evaluations/:evaluationId. Operator admins list every evaluation written at /candidate-evaluations/reports, newest first, 50 a page, filtered by the staff member who wrote it, the person and the department (legacy admin candidate-evaluation-report-list). Still open: the evaluation PDF."
+          "note": "slices 1 to 5 of 5 (comms and reports lane, 2026-12-03): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Staff write an evaluation for a person at /candidate-evaluations/people/:personId (one department, a period, every live question of that department rated 1 to 10 with an answer, saved in one transaction) and read it at /candidate-evaluations/evaluations/:evaluationId. Operator admins list every evaluation written at /candidate-evaluations/reports, newest first, 50 a page, filtered by the staff member who wrote it, the person and the department (legacy admin candidate-evaluation-report-list). Staff download an evaluation as an A4 PDF at /candidate-evaluations/evaluations/:evaluationId/pdf (legacy actionPdf); text in a script the standard PDF fonts lack prints its Latin part with a note pointing to the page. All five slices built; this gate closes with the PR that lands slice 5."
         },
         "verified": {
           "state": "open"

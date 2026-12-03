@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { EVALUATION_DEPARTMENTS, type EvaluationBankPage, type EvaluationQuestionInput, type EvaluationQuestionRecord, type EvaluationQuestionRefusal, type EvaluationQuestionWriteResult } from "../../../../packages/reports/src/candidate-evaluations.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
+import { candidateEvaluationPdf } from "../../../../packages/reports/src/candidate-evaluation-pdf.js";
 import { EVALUATION_ANSWER_MAX, EVALUATION_QUESTIONS_MAX, type EvaluationDetail, type EvaluationFormPage, type EvaluationInput, type EvaluationRefusal, type PersonEvaluationsPage } from "../../../../packages/reports/src/candidate-evaluation-records.js";
 import type { EvaluationReportChoice, EvaluationReportQuery, EvaluationReportRefusal, EvaluationReportsPage } from "../../../../packages/reports/src/candidate-evaluation-reports.js";
 
@@ -16,11 +17,10 @@ import type { EvaluationReportChoice, EvaluationReportQuery, EvaluationReportRef
  * Staff also write evaluations: GET /candidate-evaluations/people/<person> lists a person's
  * evaluations with a department picker, and with `?department=N` the form for that department's
  * questions; POST there (same origin) saves it. GET /candidate-evaluations/evaluations/<id> shows
- * one.
+ * one, and GET /candidate-evaluations/evaluations/<id>/pdf downloads it as a PDF.
  *
  * Operator admins also get GET /candidate-evaluations/reports: every evaluation, newest first, 50 a
- * page, narrowed by `staff`, `person` and `department`. Everyone else gets the same not found. The
- * PDF is a later slice.
+ * page, narrowed by `staff`, `person` and `department`. Everyone else gets the same not found.
  */
 export interface CandidateEvaluationsHttpService {
   bank(viewer: string): Promise<EvaluationBankPage | undefined>;
@@ -216,6 +216,7 @@ function evaluationHtml(e: EvaluationDetail): string {
     + `<dt>Period</dt><dd>${esc(e.startDate)} to ${esc(e.endDate)}</dd><dt>Average rating</dt><dd>${esc(e.averageRating)}</dd>`
     + `<dt>Written by</dt><dd>${e.staffName === null ? "Unknown" : esc(e.staffName)}</dd><dt>Written (Kuwait time)</dt><dd>${esc(e.createdAt)}</dd></dl>`
     + `<table><thead><tr><th scope="col">Question</th><th scope="col">Rating</th><th scope="col">Answer</th></tr></thead><tbody>${answers}</tbody></table>`
+    + `<p><a href="${EVALUATIONS}${esc(e.id)}/pdf">Download as PDF</a></p>`
     + `<p><a href="${personPath(e.personId)}">All evaluations of this person</a></p></main>`;
 }
 
@@ -252,7 +253,9 @@ async function handleRecords(req: IncomingMessage, res: ServerResponse, service:
   const person = service ? await viewer() : undefined;
   // Authorization first: everyone who is not staff gets the same not found, whatever the method or path.
   let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
-  const rest = path.startsWith(PEOPLE) ? path.slice(PEOPLE.length) : path.slice(EVALUATIONS.length);
+  let rest = path.startsWith(PEOPLE) ? path.slice(PEOPLE.length) : path.slice(EVALUATIONS.length);
+  const asPdf = path.startsWith(EVALUATIONS) && rest.endsWith("/pdf");
+  if (asPdf) rest = rest.slice(0, -"/pdf".length);
   let id: string | null = null; try { id = decodeURIComponent(rest); } catch { /* malformed: not found */ }
   if (!service || !person || !allowed || !id || id.includes("/") || id.length > 200 || /[\u0000-\u001f\u007f]/.test(id)) { if (posting) req.resume(); return notFound(req, res); }
   if (path.startsWith(EVALUATIONS)) {
@@ -260,6 +263,12 @@ async function handleRecords(req: IncomingMessage, res: ServerResponse, service:
     if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
     const e = await service.evaluation(person, id);
     if (!e) return notFound(req, res);
+    if (asPdf) {
+      const bytes = candidateEvaluationPdf(e);
+      res.writeHead(200, { "content-type": "application/pdf", "content-disposition": `attachment; filename="candidate-evaluation-${e.id}.pdf"`, "content-length": String(bytes.length),
+        "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
+      res.end(bytes); return true;
+    }
     if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", evaluation: e });
     writeHtml(res, 200, pageDocument("Candidate evaluation", evaluationHtml(e)), { "cache-control": "no-store" });
     return true;

@@ -19,3 +19,4 @@ export * from "./candidate-statistics.js";
 export * from "./candidate-evaluations.js";
 export * from "./candidate-evaluation-records.js";
 export * from "./candidate-evaluation-reports.js";
+export * from "./candidate-evaluation-pdf.js";
