@@ -385,6 +385,8 @@ Changes from legacy:
 - Each answer keeps the question's wording as asked, and its position in the form.
 - The departments stay legacy's fixed five, named in code.
 
-Next slices: managing the bank (create, edit, assign departments, retire); writing an evaluation for a candidate; the department reports list with staff, candidate and department filters; the evaluation PDF.
+Slice 2 lets operator admins (legacy's admin app) manage the bank on the same page: add a question, reword it, set the departments that ask it (none is allowed, as in legacy), and retire it. A POST from a staff member who is not an admin gets 405 and changes nothing; writes must come from the same origin. An edit and a retire of the same question take its row lock, so they never interleave, and a question's departments are replaced in the same transaction as its wording.
+
+Next slices: writing an evaluation for a candidate; the department reports list with staff, candidate and department filters; the evaluation PDF.
 
 Files: migration `0359_candidate_evaluations.sql`, `packages/reports/src/candidate-evaluations.ts`, `packages/db/src/reports/postgres-evaluation-bank-store.ts`, `apps/gateway/src/reports/candidate-evaluations-http.ts`; one dispatch line in `id-cards-http.ts`, the service in `comms/wiring.ts`, the `./reports` subpath assertion.
