@@ -93,8 +93,9 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   const revenue = new RevenueService(new PostgresRevenueStore({ pool }), finance);
   // A person's own statistics read the pay lane's lines and the recruit lane's interviews, never write.
   const candidateStatistics = new CandidateStatisticsService(new PostgresCandidateStatisticsStore({ pool }));
-  // A-30: the candidate evaluation question bank, read-only, for StudentHub staff.
-  const evaluationBank = new EvaluationBankService(new PostgresEvaluationBankStore({ pool }), authority);
+  // A-30: the candidate evaluation question bank: StudentHub staff read it, operator admins (legacy's admin app) change it.
+  const evaluationBank = new EvaluationBankService(new PostgresEvaluationBankStore({ pool }), { isStaff: authority.isStaff,
+    isAdmin: async viewer => isOperatorAdmin(await options.authzStore.listGrantsForPrincipal(viewer)) });
   return { http: { isStaff: authority.isStaff, send: (sender, input) => service.send(sender, input),
     deliveryLog: (person, offset, limit) => emails.deliveryLog(person, offset, limit),
     morningSummary: { today: viewer => summary.today(viewer), subscribe: (viewer, on) => summary.subscribe(viewer, on) },
@@ -105,7 +106,8 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
         recruiters: (viewer, range) => recruiters.page(viewer, range), operations: viewer => operations.page(viewer) },
       campaigns: { campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
         campaignUpdate: (viewer, id, input) => campaigns.update(viewer, id, input), campaignRetire: (viewer, id) => campaigns.retire(viewer, id) },
-      revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer) }, publicPhoto: (token, key, client) => idCards.publicPhoto(token, key, client),
+      revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer), mayManage: viewer => evaluationBank.mayManage(viewer),
+        create: (viewer, input) => evaluationBank.create(viewer, input), update: (viewer, id, version, input) => evaluationBank.update(viewer, id, version, input), retire: (viewer, id, version) => evaluationBank.retire(viewer, id, version) }, publicPhoto: (token, key, client) => idCards.publicPhoto(token, key, client),
       // The public check is limited per client address, read behind the same trusted proxies as the abuse gate.
       publicLimit: options.idCardVerifyKey && env ? publicCheckLimit({ trustedProxies: blockListOf(parseTrustedProxies(env.GATEWAY_TRUSTED_PROXIES)),
         // A key derived from the verification key, so the recorded client hash is the same across gateway processes and restarts.
