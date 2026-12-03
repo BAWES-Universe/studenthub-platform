@@ -92,10 +92,12 @@ test("EV_SERIAL_CHANGE_FIRST a write racing an address change waits for it and i
   try {
     await change.query("BEGIN");
     await change.query("UPDATE principals SET email = 'race-b@example.com' WHERE id = $1", [id]);
-    const write = record(id, "race-a@example.com", true);
+    // Settle the write at once: a refusal that lands while the change is still
+    // open must fail this test by assertion, never as an unhandled rejection.
+    const write = record(id, "race-a@example.com", true).then(() => undefined, (error: unknown) => error);
     await new Promise((resolve) => setTimeout(resolve, 200));
     await change.query("COMMIT");
-    await assert.doesNotReject(write, "the write waited for the change, saw the new address and skipped");
+    assert.equal(await write, undefined, "the write waited for the change, saw the new address and skipped");
   } finally {
     change.release();
   }
