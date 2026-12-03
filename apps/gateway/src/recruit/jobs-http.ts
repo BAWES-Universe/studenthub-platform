@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
 import { JOB_GENDERS, JOB_PAGE_SIZE, JOB_STATUSES, isRecruitId, jobView, parseApplication, parseJob, parseJobQuery, type ApplicationStatus, type JobFields, type JobRow, type JobStatus, type JobView } from "../../../../packages/recruit/src/index.js";
-import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, readBody, redirect, sameOrigin, sendJson, sessionCookie, when, type RecruitPageWriter, type RecruitResult } from "./http-common.js";
+import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, storeText, readBody, redirect, sameOrigin, sendJson, sessionCookie, when, type RecruitPageWriter, type RecruitResult } from "./http-common.js";
 
 // Recruit R7: job board (legacy, decision SHU-207).
 //   GET  /recruit/jobs                         active jobs, ?q=, ?applied=1 for "My applications", ?page=
@@ -120,12 +120,12 @@ function facts(v: JobView): string {
   const period = v.availableFrom || v.availableTo ? `${v.availableFrom ?? "now"} to ${v.availableTo ?? "open"}` : null;
   const age = v.criteria.minAge || v.criteria.maxAge ? `${v.criteria.minAge ?? "any"} to ${v.criteria.maxAge ?? "any"}` : null;
   const row = (label: string, value: string | null) => (value ? `<div><dt>${label}</dt><dd>${html(value)}</dd></div>` : "");
-  return `<dl>${row("Company", `${v.company} · ${v.store}`)}${row("Area", v.area)}${row("Pay", pay || null)}${row("Pay details", v.compensation.description)}${row("Schedule", schedule || null)}${row("Period", period)}${row("Preferred age", age)}${v.criteria.gender !== "any" ? row("Preferred", GENDER[v.criteria.gender] ?? v.criteria.gender) : ""}${row("Skills", v.skills.join(", ") || null)}</dl>`;
+  return `<dl>${row("Company", `${v.company} · ${storeText(v.store)}`)}${row("Area", v.area)}${row("Pay", pay || null)}${row("Pay details", v.compensation.description)}${row("Schedule", schedule || null)}${row("Period", period)}${row("Preferred age", age)}${v.criteria.gender !== "any" ? row("Preferred", GENDER[v.criteria.gender] ?? v.criteria.gender) : ""}${row("Skills", v.skills.join(", ") || null)}</dl>`;
 }
 
 export function renderBoard(b: { jobs: readonly JobView[]; total: number; page: number; pageSize: number; q: string | null; applied: boolean }): string {
   const qs = (page: number) => new URLSearchParams({ ...(b.q ? { q: b.q } : {}), ...(b.applied ? { applied: "1" } : {}), ...(page > 1 ? { page: String(page) } : {}) }).toString();
-  const item = (v: JobView) => `<li><h2><a class="text-link" href="/recruit/jobs/${html(v.jobId)}">${html(v.position)}</a>${v.application ? ` <span class="badge">${APPLICATION[v.application]}</span>` : ""}${v.status === "closed" ? ' <span class="badge">Closed</span>' : ""}</h2><p>${html(v.company)} · ${html(v.store)}${v.area ? ` · ${html(v.area)}` : ""}</p></li>`;
+  const item = (v: JobView) => `<li><h2><a class="text-link" href="/recruit/jobs/${html(v.jobId)}">${html(v.position)}</a>${v.application ? ` <span class="badge">${APPLICATION[v.application]}</span>` : ""}${v.status === "closed" ? ' <span class="badge">Closed</span>' : ""}</h2><p>${html(v.company)} · ${html(storeText(v.store))}${v.area ? ` · ${html(v.area)}` : ""}</p></li>`;
   const pages = b.total > b.page * b.pageSize || b.page > 1 ? `<nav aria-label="Pages">${b.page > 1 ? `<a class="text-link" href="/recruit/jobs?${html(qs(b.page - 1))}">Previous</a> ` : ""}${b.total > b.page * b.pageSize ? `<a class="text-link" href="/recruit/jobs?${html(qs(b.page + 1))}">Next</a>` : ""}</nav>` : "";
   return `<main id="main" class="profile-main"><h1>${b.applied ? "My applications" : "Jobs"}<span class="accent">.</span></h1><p>${b.applied ? '<a class="text-link" href="/recruit/jobs">Browse jobs</a>' : '<a class="text-link" href="/recruit/jobs?applied=1">My applications</a>'} · <a class="text-link" href="/recruit/open-requests">Open positions</a></p><form method="get" action="/recruit/jobs" role="search">${b.applied ? '<input type="hidden" name="applied" value="1">' : ""}<label for="q">Search</label> <input id="q" name="q" maxlength="100" value="${html(b.q ?? "")}"> <button class="button" type="submit">Search</button></form>${b.jobs.length ? `<ol class="plain">${b.jobs.map(item).join("")}</ol>` : `<p>${b.applied ? "You have not applied to a job yet." : "No jobs match right now."}</p>`}${pages}</main>`;
 }
@@ -150,20 +150,20 @@ ${select("status", "Status", JOB_STATUSES, STATUS, v?.status ?? "draft")}<button
 }
 
 export function renderStaffJobs(jobs: readonly StaffJobView[], requestId: string | null): string {
-  const rows = jobs.map((v) => `<li><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">${html(v.position)}</a> · ${html(v.company)} · ${html(v.store)} · ${STATUS[v.status]} · ${v.applications} applied</li>`).join("");
+  const rows = jobs.map((v) => `<li><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">${html(v.position)}</a> · ${html(v.company)} · ${html(storeText(v.store))} · ${STATUS[v.status]} · ${v.applications} applied</li>`).join("");
   return `<main id="main" class="profile-main"><h1>Jobs<span class="accent">.</span></h1><p>${JOB_STATUSES.map((s) => `<a class="text-link" href="/recruit/staff/jobs?status=${s}">${STATUS[s]}</a>`).join(" · ")} · <a class="text-link" href="/recruit/staff/jobs">All</a> · <a class="text-link" href="/recruit/staff/matches">Matches</a></p>${rows ? `<ol>${rows}</ol>` : "<p>No jobs yet.</p>"}<h2>New job</h2>${jobForm("/recruit/staff/jobs", null, requestId)}</main>`;
 }
 
 export function renderStaffJob(v: StaffJobView, applications: readonly ApplicationView[]): string {
   const action = (a: ApplicationView, to: "shortlist" | "reject", label: string) => `<form method="post" action="/recruit/staff/applications/${html(a.applicationId)}/${to}"><input type="hidden" name="jobId" value="${html(v.jobId)}"><button class="button" type="submit">${label}</button></form>`;
   const rows = applications.map((a) => `<li>${html(a.personName ?? "Unnamed person")} · ${APPLICATION[a.status]} · <time datetime="${html(a.appliedAt)}">${html(when(a.appliedAt))}</time>${a.note ? `<p style="white-space:pre-wrap">${html(a.note)}</p>` : ""}${a.status === "interested" ? action(a, "shortlist", "Shortlist") : ""}${a.status !== "rejected" ? action(a, "reject", "Reject") : ""}</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>${html(v.position)}<span class="accent">.</span></h1><p>${html(v.company)} · ${html(v.store)} · ${STATUS[v.status]} · <a class="text-link" href="/recruit/staff/requests/${html(v.requestId)}">Pipeline</a></p><h2>Applications</h2>${rows ? `<ol>${rows}</ol>` : "<p>No one has applied yet.</p>"}<h2>Edit</h2>${jobForm(`/recruit/staff/jobs/${html(v.jobId)}`, v, null)}<p><a class="text-link" href="/recruit/staff/jobs">All jobs</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(v.position)}<span class="accent">.</span></h1><p>${html(v.company)} · ${html(storeText(v.store))} · ${STATUS[v.status]} · <a class="text-link" href="/recruit/staff/requests/${html(v.requestId)}">Pipeline</a></p><h2>Applications</h2>${rows ? `<ol>${rows}</ol>` : "<p>No one has applied yet.</p>"}<h2>Edit</h2>${jobForm(`/recruit/staff/jobs/${html(v.jobId)}`, v, null)}<p><a class="text-link" href="/recruit/staff/jobs">All jobs</a></p></main>`;
 }
 
 function renderJobApplication(v: StaffJobView, application: ApplicationView): string {
   const decided = application.decidedAt ? `<div><dt>Decided</dt><dd><time datetime="${html(application.decidedAt)}">${html(when(application.decidedAt))}</time></dd></div>` : "";
   const note = application.note ? `<h2>Note</h2><p style="white-space:pre-wrap">${html(application.note)}</p>` : "";
-  return `<main id="main" class="profile-main"><h1>${html(application.personName ?? "Unnamed person")}<span class="accent">.</span></h1><dl><div><dt>Job</dt><dd>${html(v.position)}</dd></div><div><dt>Company</dt><dd>${html(v.company)}</dd></div><div><dt>Store</dt><dd>${html(v.store)}</dd></div><div><dt>Status</dt><dd>${APPLICATION[application.status]}</dd></div><div><dt>Applied</dt><dd><time datetime="${html(application.appliedAt)}">${html(when(application.appliedAt))}</time></dd></div>${decided}</dl>${note}<p><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">Back to job</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(application.personName ?? "Unnamed person")}<span class="accent">.</span></h1><dl><div><dt>Job</dt><dd>${html(v.position)}</dd></div><div><dt>Company</dt><dd>${html(v.company)}</dd></div><div><dt>Store</dt><dd>${html(storeText(v.store))}</dd></div><div><dt>Status</dt><dd>${APPLICATION[application.status]}</dd></div><div><dt>Applied</dt><dd><time datetime="${html(application.appliedAt)}">${html(when(application.appliedAt))}</time></dd></div>${decided}</dl>${note}<p><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">Back to job</a></p></main>`;
 }
 
 const BOARD = "/recruit/jobs", JOB = /^\/recruit\/jobs\/([^/]+)$/, APPLY = /^\/recruit\/jobs\/([^/]+)\/apply$/, STAFF = "/recruit/staff/jobs", STAFF_JOB = /^\/recruit\/staff\/jobs\/([^/]+)$/, STAFF_JOB_APPLICATION = /^\/recruit\/staff\/jobs\/([^/]+)\/applications\/([^/]+)$/, DECIDE = /^\/recruit\/staff\/applications\/([^/]+)\/(shortlist|reject)$/;

@@ -44,7 +44,7 @@ export interface RecruitRequestApplicationsStoreOptions {
 }
 
 export interface RecruitOpenRequestRecord {
-  readonly id: string; readonly org_name: string; readonly store_name: string; readonly position_title: string; readonly description: string; readonly position_type: string;
+  readonly id: string; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly description: string; readonly position_type: string;
   readonly compensation_text: string; readonly pay_model: string | null; readonly period_start: string | null; readonly period_end: string | null; readonly location: string | null;
   readonly status: RequestStatus; readonly created_at: string; readonly application_id: string | null; readonly application_status: Status | null;
 }
@@ -57,7 +57,7 @@ export type RecruitRequestApplicationDecideResult = { kind: "decided"; status: S
 
 const OPEN_COLUMNS = `r.id, o.name AS org_name, s.name AS store_name, r.position_title, r.description, r.position_type, r.compensation_text, r.pay_model,
  to_char(r.period_start, 'YYYY-MM-DD') AS period_start, to_char(r.period_end, 'YYYY-MM-DD') AS period_end, r.location, r.status, r.created_at, a.id AS application_id, a.status AS application_status`;
-const OPEN_FROM = `recruit_requests r JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id
+const OPEN_FROM = `recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
  LEFT JOIN recruit_request_applications a ON a.request_id = r.id AND a.person_principal_id = $1::text`;
 // A company being deleted or set inactive does not advertise.
 const LIVE = `NOT EXISTS (SELECT 1 FROM organization_deletions d WHERE d.org_id = r.org_id) AND NOT EXISTS (SELECT 1 FROM organization_status_overrides x WHERE x.org_id = r.org_id AND x.status = 'inactive')`;
