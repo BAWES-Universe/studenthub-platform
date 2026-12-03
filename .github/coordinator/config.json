@@ -55,7 +55,8 @@
   "dispatch_scope": {
     "issue_ids": [
       "SHU-828",
-      "SHU-829"
+      "SHU-829",
+      "SHU-834"
     ]
   },
   "adapter_pause_map": {},
@@ -10714,6 +10715,23 @@
         "apps/gateway/test/billing-finance-settled-company.test.ts",
         "apps/gateway/test/billing-finance-settled-company-mutations.mjs",
         "apps/gateway/test/billing-finance-settled-http.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-834",
+      "authorization_ref": "SHU-834",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), background records detail half: the read-only record page at /profile/background/:kind/:id over the existing profile records background(), the owner always the session's person, an education record's university, degree and major named from the catalogue as the background page names them; legacy candidate GET v1/candidate-education|experience|link/<id>; no form; edits only profile-records-http.ts and its own tests, adds no route. Re-queues SHU-821, whose review passed but whose landing stopped when main moved under it in every round, a stop with no landing recovery, and whose education detail printed raw catalogue ids because its contract banned every options call (now allowed for an education record and pinned); SHU-821 never lands. It waits on nothing and shares no path with SHU-828 or SHU-829.",
+      "initial_build_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
       ]
     }
   ],

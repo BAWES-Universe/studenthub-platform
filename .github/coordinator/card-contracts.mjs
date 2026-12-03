@@ -8874,7 +8874,46 @@ const RECUT_813_CONTRACTS = (() => {
   const paths = Object.freeze([...base.initial_build_paths, RECUT_813_LIST_TEST]);
   return Object.freeze({ [to]: Object.freeze({ workspace_mode: base.workspace_mode, initial_build_paths: paths, revision_paths: paths, acceptance: `${edited}${requeue}`, brief }) });
 })();
-export const CARD_CONTRACTS = Object.freeze({ ...CARD_CONTRACTS_546, ...RECUT_549_CONTRACTS, ...SHU563_CONTRACT, ...SHU564_CONTRACT, ...RECUT_560_CONTRACTS, ...RECUT_559_CONTRACTS, ...RECUT_566_CONTRACTS, ...SPLIT_570_CONTRACTS, ...SHU579_CONTRACT, ...RECUT_577_CONTRACTS, ...RECUT_575_CONTRACTS, ...RECUT_581_CONTRACTS, ...RECUT_584_CONTRACTS, ...RECUT_586_CONTRACTS, ...RECUT_588_CONTRACTS, ...RECUT_590_CONTRACTS, ...RECUT_592_CONTRACTS, ...RECUT_596_CONTRACTS, ...SPLIT_600_CONTRACTS, ...RECUT_604_CONTRACTS, ...RECUT_611_CONTRACTS, ...SHU620_CONTRACT, ...RECUT_617_CONTRACTS, ...RECUT_618_CONTRACTS, ...RECUT_624_CONTRACTS, ...SPLIT_622_CONTRACTS, ...RECUT_628_CONTRACTS, ...RECUT_630_CONTRACTS, ...RECUT_634_CONTRACTS, ...RECUT_635_CONTRACTS, ...RECUT_640_CONTRACTS, ...RECUT_643_CONTRACTS, ...COMPANY_PAGES_CONTRACTS, ...RECUT_667_CONTRACTS, ...BOX_BATCH_685_CONTRACTS, ...RECRUIT_DETAIL_CONTRACTS, ...RECUT_699_CONTRACTS, ...CERTIFICATE_DETAIL_CONTRACTS, ...LANE1_READ_PAGES_CONTRACTS, ...OVERNIGHT_READ_PAGES_CONTRACTS, ...RECUT_735_CONTRACTS, ...SHU771_CONTRACT, ...RECUT_748_CONTRACTS, ...COMPANION_PAGES_CONTRACTS, ...NEXT_COMPANION_PAGES_CONTRACTS, ...STAFF_DETAIL_PAGES_CONTRACTS, ...BILLING_DETAIL_PAGES_CONTRACTS, ...RECUT_804_CONTRACTS, ...RECUT_807_CONTRACTS, ...RECUT_812_CONTRACTS, ...RECUT_813_CONTRACTS });
+// RECUT_821: SHU-821 re-queued as SHU-834. Its review passed at 8f2e6949 on
+// pull request #832, but its landing stopped (LAND_BASE_MOVING: main moved
+// under it in all three rounds), a stop with no landing recovery, and
+// coordinator/SHU-821 carries commits of its own, which card-prepare never
+// moves. GPT (#393, 7367774905) held the landing on the review-bot finding
+// that the education detail printed the stored university, degree and major
+// ids where the background page names them: the contract forbade every
+// options call, so the card could not read the catalogue. The contract is
+// SHU-821's with the id changed, the catalogue reads allowed for an education
+// record exactly as GET /profile/background makes them, the names pinned in
+// RECORDDET_SHOW with one listed-education fixture and one more mutant, the
+// sibling sentence naming the cards queued beside it, and a re-queue sentence.
+const RECUT_821_FROM = "SHU-821";
+const RECUT_821_TO = "SHU-834";
+const RECUT_821_EDITS = Object.freeze([
+  ["(education: university, degree, major and years;", "(education: university, degree, major and years, the university, degree and major named from the catalogue exactly as the background page's describe() names them, a typed school name or major shown as typed, never a raw catalogue id, even when a catalogue read fails, where each name falls back exactly as describe() falls back (the school as 'Listed university', a degree or major left out); the test pins one listed education record whose university, degree and major are all catalogue entries and asserts that all three names appear and none of the three ids does, beside a typed (custom) education record and the same listed record with every catalogue read failing, which shows no id;"],
+  ["create, update, remove, restore, replaceSkills and options are never called;", "create, update, remove, restore and replaceSkills are never called and no ProfileRecords options read is made; for an education record only, the catalogue reads runtime.options(\"university\"), runtime.options(\"degree\") and runtime.options(\"major\") are each made once, each with .catch(() => []), exactly as GET /profile/background makes them, and never for another kind;"],
+  ["render a link URL as an <a href> on the record page (RECORDDET_SHOW),", "render a link URL as an <a href> on the record page (RECORDDET_SHOW), print the stored degreeId instead of its catalogue name on an education record (RECORDDET_SHOW),"],
+]);
+const RECUT_821_SIBLINGS = Object.freeze(["The Finance transfer line card (SHU-811) edits apps/gateway/src/billing/finance-transfers-http.ts, the company transfer line card (SHU-812) edits apps/gateway/src/billing/invoices-http.ts and the settled company card (SHU-813) edits apps/gateway/src/billing/finance-settled-http.ts beside you; none shares a path with you.", "The company transfer line card (SHU-828) edits apps/gateway/src/billing/invoices-http.ts and the settled company card (SHU-829) edits apps/gateway/src/billing/finance-settled-http.ts beside you; neither shares a path with you."]);
+const RECUT_821_REASON = "because its review passed but its landing stopped when main moved under it in every round, a stop with no landing recovery, and the review held its education detail for printing raw catalogue ids, which its contract's ban on every options call forced, so the catalogue reads are now allowed for an education record and the names pinned in RECORDDET_SHOW";
+const RECUT_821_CONTRACTS = (() => {
+  const from = RECUT_821_FROM;
+  const to = RECUT_821_TO;
+  const base = RECUT_804_CONTRACTS[from];
+  const recut = (text) => text.replace(new RegExp(`\\b${from}\\b`, "g"), to);
+  const requeue0 = / SHU-821 is SHU-804's contract re-queued under a fresh id [^;]*; SHU-804 never lands\.$/;
+  if (!requeue0.test(base.acceptance)) throw new Error(`${from}'s acceptance must end with its own re-queue sentence`);
+  const acceptance0 = recut(base.acceptance.replace(requeue0, ""));
+  const edited = RECUT_821_EDITS.reduce((text, [anchor, next], index) => replaceOnce(text, anchor, next, `${to} acceptance edit ${index + 1}`), acceptance0);
+  const requeue = ` ${to} is ${from}'s contract re-queued under a fresh id ${RECUT_821_REASON}; ${from} never lands.`;
+  let brief = base.brief.replace(base.acceptance, "\u0000");
+  brief = recut(brief);
+  brief = replaceOnce(brief, RECUT_821_SIBLINGS[0].replace(/SHU-821/g, to), RECUT_821_SIBLINGS[1], `${to} sibling`);
+  brief = replaceOnce(brief, "\u0000", `${edited}${requeue}`, `${to} acceptance`);
+  if (!brief.startsWith(`Card ${to}:`)) throw new Error(`the re-cut brief for ${to} must name its own card`);
+  if (!brief.endsWith(`${edited}${requeue}`)) throw new Error(`the re-cut brief for ${to} must end with its acceptance`);
+  return Object.freeze({ [to]: Object.freeze({ workspace_mode: base.workspace_mode, initial_build_paths: base.initial_build_paths, revision_paths: base.revision_paths, acceptance: `${edited}${requeue}`, brief }) });
+})();
+export const CARD_CONTRACTS = Object.freeze({ ...CARD_CONTRACTS_546, ...RECUT_549_CONTRACTS, ...SHU563_CONTRACT, ...SHU564_CONTRACT, ...RECUT_560_CONTRACTS, ...RECUT_559_CONTRACTS, ...RECUT_566_CONTRACTS, ...SPLIT_570_CONTRACTS, ...SHU579_CONTRACT, ...RECUT_577_CONTRACTS, ...RECUT_575_CONTRACTS, ...RECUT_581_CONTRACTS, ...RECUT_584_CONTRACTS, ...RECUT_586_CONTRACTS, ...RECUT_588_CONTRACTS, ...RECUT_590_CONTRACTS, ...RECUT_592_CONTRACTS, ...RECUT_596_CONTRACTS, ...SPLIT_600_CONTRACTS, ...RECUT_604_CONTRACTS, ...RECUT_611_CONTRACTS, ...SHU620_CONTRACT, ...RECUT_617_CONTRACTS, ...RECUT_618_CONTRACTS, ...RECUT_624_CONTRACTS, ...SPLIT_622_CONTRACTS, ...RECUT_628_CONTRACTS, ...RECUT_630_CONTRACTS, ...RECUT_634_CONTRACTS, ...RECUT_635_CONTRACTS, ...RECUT_640_CONTRACTS, ...RECUT_643_CONTRACTS, ...COMPANY_PAGES_CONTRACTS, ...RECUT_667_CONTRACTS, ...BOX_BATCH_685_CONTRACTS, ...RECRUIT_DETAIL_CONTRACTS, ...RECUT_699_CONTRACTS, ...CERTIFICATE_DETAIL_CONTRACTS, ...LANE1_READ_PAGES_CONTRACTS, ...OVERNIGHT_READ_PAGES_CONTRACTS, ...RECUT_735_CONTRACTS, ...SHU771_CONTRACT, ...RECUT_748_CONTRACTS, ...COMPANION_PAGES_CONTRACTS, ...NEXT_COMPANION_PAGES_CONTRACTS, ...STAFF_DETAIL_PAGES_CONTRACTS, ...BILLING_DETAIL_PAGES_CONTRACTS, ...RECUT_804_CONTRACTS, ...RECUT_807_CONTRACTS, ...RECUT_812_CONTRACTS, ...RECUT_813_CONTRACTS, ...RECUT_821_CONTRACTS });
 
 // SHU-303: a review-only card has no writer. Each run of it reviews one open
 // pull request of the pilot repository at the exact head its single-run
