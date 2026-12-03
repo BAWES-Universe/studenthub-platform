@@ -52,8 +52,8 @@ class Memory implements StaffRequestStore {
   async decideExpense(id: string, revision: number, status: "approved" | "cancelled", by: string, at: Date) {
     return this.#update(id, (e) => e.revision === revision && e.status === "pending", (e) => ({ ...e, status, decidedBy: by, decidedAt: at.toISOString() }));
   }
-  async closeExpense(id: string, status: "reimbursed" | "cancelled", by: string, at: Date) {
-    return this.#update(id, (e) => e.status === "approved" && (status === "cancelled" || e.reimbursable), (e) => ({ ...e, status, closedBy: by, closedAt: at.toISOString() }));
+  async closeExpense(id: string, revision: number, status: "reimbursed" | "cancelled", by: string, at: Date) {
+    return this.#update(id, (e) => e.revision === revision && e.status === "approved" && (status === "cancelled" || e.reimbursable), (e) => ({ ...e, status, closedBy: by, closedAt: at.toISOString() }));
   }
 }
 
@@ -213,25 +213,60 @@ test("STAFF_EXPENSE an admin approves the revision they read; an approved expens
   assert.deepEqual(await svc.editExpense("staff", id, 2, EXPENSE), { kind: "refused", code: "not_pending" });
   assert.deepEqual(await svc.withdrawExpense("staff", id, 2), { kind: "refused", code: "not_pending" });
   assert.deepEqual(await svc.decideExpense("admin", id, 2, "approved"), { kind: "refused", code: "not_pending" });
+  assert.deepEqual(await svc.cancelApprovedExpense("staff", id, 2), FORBIDDEN);
   // An admin can still cancel an approved expense; the approval is kept beside it.
-  const cancelled = await svc.decideExpense("admin", id, 2, "cancelled");
+  const cancelled = await svc.cancelApprovedExpense("admin", id, 2);
   assert.deepEqual(cancelled.kind === "decided" && [cancelled.expense.status, cancelled.expense.decidedBy, cancelled.expense.closedBy], ["cancelled", "admin", "admin"]);
-  assert.deepEqual(await svc.reimburseExpense("admin", id), { kind: "refused", code: "not_pending" });
+  assert.deepEqual(await svc.reimburseExpense("admin", id, 2), { kind: "refused", code: "not_approved" });
+  assert.deepEqual(await svc.cancelApprovedExpense("admin", id, 2), { kind: "refused", code: "not_approved" });
 });
 
 test("STAFF_EXPENSE_REIMBURSE admin or operator finance reimburses an approved reimbursable expense once", async () => {
   const { svc } = service();
   const a = await svc.fileExpense("staff", EXPENSE), b = await svc.fileExpense("staff", { ...EXPENSE, reimbursable: false });
   const paid = a.kind === "filed" ? a.expense.id : assert.fail(), card = b.kind === "filed" ? b.expense.id : assert.fail();
-  assert.deepEqual(await svc.reimburseExpense("finance", paid), { kind: "refused", code: "not_pending" });
+  assert.deepEqual(await svc.reimburseExpense("finance", paid, 1), { kind: "refused", code: "not_approved" });
   await svc.decideExpense("admin", paid, 1, "approved");
   await svc.decideExpense("admin", card, 1, "approved");
-  for (const who of ["staff", "companyFinance", "owner"]) assert.deepEqual(await svc.reimburseExpense(who, paid), FORBIDDEN, who);
-  assert.deepEqual(await svc.reimburseExpense("finance", card), { kind: "refused", code: "not_reimbursable" });
-  const done = await svc.reimburseExpense("finance", paid);
+  for (const who of ["staff", "companyFinance", "owner"]) assert.deepEqual(await svc.reimburseExpense(who, paid, 1), FORBIDDEN, who);
+  assert.deepEqual(await svc.reimburseExpense("finance", card, 1), { kind: "refused", code: "not_reimbursable" });
+  const done = await svc.reimburseExpense("finance", paid, 1);
   assert.deepEqual(done.kind === "decided" && [done.expense.status, done.expense.decidedBy, done.expense.closedBy], ["reimbursed", "admin", "finance"]);
-  assert.deepEqual(await svc.reimburseExpense("admin", paid), { kind: "refused", code: "not_pending" });
-  assert.deepEqual(await svc.decideExpense("admin", paid, 1, "cancelled"), { kind: "refused", code: "not_pending" });
+  assert.deepEqual(await svc.reimburseExpense("admin", paid, 1), { kind: "refused", code: "not_approved" });
+  assert.deepEqual(await svc.cancelApprovedExpense("admin", paid, 1), { kind: "refused", code: "not_approved" });
+});
+
+test("STAFF_EXPENSE_STATE each action keeps the state and revision the admin saw", async () => {
+  const { store, svc } = service();
+  const filed = await svc.fileExpense("staff", EXPENSE);
+  const id = filed.kind === "filed" ? filed.expense.id : assert.fail();
+  // The admin's page showed it pending at revision 1; meanwhile it was approved at that revision.
+  await svc.decideExpense("admin", id, 1, "approved");
+  // A pending cancel against an approved expense is refused, never turned into cancelling the approval.
+  assert.deepEqual(await svc.decideExpense("admin", id, 1, "cancelled"), { kind: "refused", code: "not_pending" });
+  assert.equal((await store.expense(id))?.status, "approved");
+
+  // Edited to revision 2, then approved there; a pending cancel at the newer revision is refused too.
+  const second = await svc.fileExpense("staff", EXPENSE);
+  const id2 = second.kind === "filed" ? second.expense.id : assert.fail();
+  await svc.editExpense("staff", id2, 1, { ...EXPENSE, amount: "20" });
+  await svc.decideExpense("admin", id2, 2, "approved");
+  for (const revision of [1, 2]) assert.deepEqual(await svc.decideExpense("admin", id2, revision, "cancelled"), { kind: "refused", code: "not_pending" }, String(revision));
+  assert.equal((await store.expense(id2))?.status, "approved");
+
+  // An approved-expense action read at an older revision is stale; at the current one it cancels.
+  assert.deepEqual(await svc.cancelApprovedExpense("admin", id2, 1), { kind: "refused", code: "stale" });
+  assert.deepEqual(await svc.reimburseExpense("finance", id2, 1), { kind: "refused", code: "stale" });
+  assert.equal((await store.expense(id2))?.status, "approved");
+  const cancelled = await svc.cancelApprovedExpense("admin", id2, 2);
+  assert.deepEqual(cancelled.kind === "decided" && [cancelled.expense.status, cancelled.expense.revision, cancelled.expense.decidedBy, cancelled.expense.closedBy], ["cancelled", 2, "admin", "admin"]);
+
+  // An approved action that lost a race to another close says the approval is gone.
+  const third = await svc.fileExpense("staff", EXPENSE);
+  const id3 = third.kind === "filed" ? third.expense.id : assert.fail();
+  await svc.decideExpense("admin", id3, 1, "approved");
+  store.beforeWrite = () => { const i = store.expenseRows.findIndex((e) => e.id === id3); store.expenseRows[i] = { ...store.expenseRows[i]!, status: "reimbursed", closedBy: "finance", closedAt: "2026-12-03T07:59:00.000Z" }; };
+  assert.deepEqual(await svc.cancelApprovedExpense("admin", id3, 1), { kind: "refused", code: "not_approved" });
 });
 
 test("STAFF_EXPENSE_LIST admin and operator finance read everyone's; others nothing", async () => {

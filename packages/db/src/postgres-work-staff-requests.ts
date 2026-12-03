@@ -150,10 +150,10 @@ export class PostgresWorkStaffRequestStore {
     return rows[0] ? expenseFromRow(rows[0]) : undefined;
   }
 
-  async closeExpense(id: string, status: "reimbursed" | "cancelled", by: string, at: Date): Promise<WorkStaffExpenseRecord | undefined> {
+  async closeExpense(id: string, revision: number, status: "reimbursed" | "cancelled", by: string, at: Date): Promise<WorkStaffExpenseRecord | undefined> {
     const { rows } = await this.#db.pool.query<ExpenseRow>(
-      `UPDATE work_staff_expenses SET status = $2, closed_by = $3, closed_at = $4, updated_at = greatest($4::timestamptz, updated_at)
-       WHERE id = $1 AND status = 'approved' AND ($2 = 'cancelled' OR reimbursable) RETURNING ${EXPENSE_COLUMNS}`, [id, status, by, at]);
+      `UPDATE work_staff_expenses SET status = $3, closed_by = $4, closed_at = $5, updated_at = greatest($5::timestamptz, updated_at)
+       WHERE id = $1 AND revision = $2 AND status = 'approved' AND ($3 = 'cancelled' OR reimbursable) RETURNING ${EXPENSE_COLUMNS}`, [id, revision, status, by, at]);
     return rows[0] ? expenseFromRow(rows[0]) : undefined;
   }
 }

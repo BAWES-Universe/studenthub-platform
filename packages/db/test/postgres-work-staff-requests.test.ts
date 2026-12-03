@@ -86,9 +86,10 @@ test("STAFF_REQUESTS_PG expenses: numeric amounts, revisions, approve, reimburse
   assert.equal(approved.kind === "decided" && approved.expense.status, "approved");
   const read = await svc.expenses(finance, { staffId: staff });
   assert.deepEqual(read.kind === "expenses" && read.expenses.map((e) => e.id), [expense.id]);
-  const paid = await svc.reimburseExpense(finance, expense.id);
+  assert.deepEqual(await svc.reimburseExpense(finance, expense.id, 1), { kind: "refused", code: "stale" });
+  const paid = await svc.reimburseExpense(finance, expense.id, 2);
   assert.deepEqual(paid.kind === "decided" && [paid.expense.status, paid.expense.decidedBy, paid.expense.closedBy], ["reimbursed", admin, finance]);
-  assert.deepEqual(await svc.reimburseExpense(admin, expense.id), { kind: "refused", code: "not_pending" });
+  assert.deepEqual(await svc.reimburseExpense(admin, expense.id, 2), { kind: "refused", code: "not_approved" });
 });
 
 test("STAFF_REQUESTS_PG two parallel decisions on one pending expense: one wins", async () => {
@@ -98,6 +99,17 @@ test("STAFF_REQUESTS_PG two parallel decisions on one pending expense: one wins"
   const id = filed.kind === "filed" ? filed.expense.id : assert.fail();
   const results = await Promise.all([store.decideExpense(id, 1, "approved", admin, new Date()), store.decideExpense(id, 1, "cancelled", staff, new Date())]);
   assert.equal(results.filter(Boolean).length, 1);
+  // A close binds the revision as well as the approved state, in the one UPDATE.
+  const approvedAt = (await store.expense(id))!;
+  if (approvedAt.status === "approved") {
+    assert.equal(await store.closeExpense(id, 2, "cancelled", admin, new Date()), undefined);
+    assert.equal((await store.expense(id))?.status, "approved");
+    assert.equal((await store.closeExpense(id, 1, "cancelled", admin, new Date()))?.status, "cancelled");
+  } else {
+    assert.equal(await store.closeExpense(id, 1, "cancelled", admin, new Date()), undefined);
+  }
+  // A pending decision against an approved or cancelled expense changes nothing.
+  assert.equal(await store.decideExpense(id, 1, "cancelled", admin, new Date()), undefined);
   // An edit that read the pending revision changes nothing once it is decided.
   assert.equal(await store.editExpense(id, 1, { supplier: "Lulu", category: "travel", purchaseDate: "2031-05-30", amount: "1.000", currencyCode: "KWD", vat: null, reimbursable: true, description: null }, new Date()), undefined);
 });

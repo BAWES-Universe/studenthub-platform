@@ -96,12 +96,12 @@ export interface StaffRequestStore {
   editExpense(id: string, revision: number, content: ExpenseContent, at: Date): Promise<StaffExpense | undefined>;
   /** pending -> approved | cancelled at `revision`; undefined when it moved first. */
   decideExpense(id: string, revision: number, status: "approved" | "cancelled", by: string, at: Date): Promise<StaffExpense | undefined>;
-  /** approved -> reimbursed | cancelled; undefined when it is no longer approved. */
-  closeExpense(id: string, status: "reimbursed" | "cancelled", by: string, at: Date): Promise<StaffExpense | undefined>;
+  /** approved -> reimbursed | cancelled at `revision`; undefined when it is no longer approved at that revision. */
+  closeExpense(id: string, revision: number, status: "reimbursed" | "cancelled", by: string, at: Date): Promise<StaffExpense | undefined>;
 }
 
 export const STAFF_REQUEST_PAGE_SIZE = 50;
-export type StaffRequestRefusal = "forbidden" | "invalid_input" | "not_found" | "not_pending" | "stale" | "not_reimbursable";
+export type StaffRequestRefusal = "forbidden" | "invalid_input" | "not_found" | "not_pending" | "not_approved" | "stale" | "not_reimbursable";
 type Refused = { readonly kind: "refused"; readonly code: StaffRequestRefusal };
 const refused = (code: StaffRequestRefusal): Refused => ({ kind: "refused", code });
 
@@ -288,7 +288,7 @@ export class StaffRequestService {
     if (expense.status !== "pending") return refused("not_pending");
     if (expense.revision !== revision) return refused("stale");
     const edited = await this.#store.editExpense(id, revision as number, content, this.#now());
-    return edited ? { kind: "edited", expense: edited } : this.#moved(id);
+    return edited ? { kind: "edited", expense: edited } : this.#moved(id, "pending");
   }
 
   /** The staff member cancels their own pending expense (legacy deleted it). */
@@ -301,18 +301,15 @@ export class StaffRequestService {
   }
 
   /**
-   * An operator admin decides: a pending expense at the revision they read is
-   * approved or cancelled; an approved one can still be cancelled.
+   * An operator admin decides a pending expense at the revision they read:
+   * approved or cancelled. An expense that is no longer pending is refused,
+   * never turned into another step (see `cancelApprovedExpense`).
    */
   async decideExpense(actorId: string, id: unknown, revision: unknown, decision: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
     if (!isUuid(id) || !Number.isSafeInteger(revision) || (decision !== "approved" && decision !== "cancelled")) return refused("invalid_input");
     if (!(await this.#who(actorId)).admin) return refused("forbidden");
     const expense = await this.#store.expense(id);
     if (!expense) return refused("not_found");
-    if (expense.status === "approved" && decision === "cancelled") {
-      const closed = await this.#store.closeExpense(id, "cancelled", actorId, this.#now());
-      return closed ? { kind: "decided", expense: closed } : this.#moved(id);
-    }
     return this.#decideExpense(expense, revision as number, decision, actorId);
   }
 
@@ -320,25 +317,40 @@ export class StaffRequestService {
     if (expense.status !== "pending") return refused("not_pending");
     if (expense.revision !== revision) return refused("stale");
     const decided = await this.#store.decideExpense(expense.id, revision, status, by, this.#now());
-    return decided ? { kind: "decided", expense: decided } : this.#moved(expense.id);
+    return decided ? { kind: "decided", expense: decided } : this.#moved(expense.id, "pending");
   }
 
-  /** An operator admin or operator finance records that an approved reimbursable expense was paid back. */
-  async reimburseExpense(actorId: string, id: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
-    if (!isUuid(id)) return refused("invalid_input");
+  /** An operator admin cancels an approved expense they read approved at `revision`; the approval is kept beside it. */
+  async cancelApprovedExpense(actorId: string, id: unknown, revision: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
+    if (!isUuid(id) || !Number.isSafeInteger(revision)) return refused("invalid_input");
+    if (!(await this.#who(actorId)).admin) return refused("forbidden");
+    const expense = await this.#store.expense(id);
+    if (!expense) return refused("not_found");
+    return this.#closeExpense(expense, revision as number, "cancelled", actorId);
+  }
+
+  /** An operator admin or operator finance records that an approved reimbursable expense, read at `revision`, was paid back. */
+  async reimburseExpense(actorId: string, id: unknown, revision: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
+    if (!isUuid(id) || !Number.isSafeInteger(revision)) return refused("invalid_input");
     const who = await this.#who(actorId);
     if (!who.admin && !who.finance) return refused("forbidden");
     const expense = await this.#store.expense(id);
     if (!expense) return refused("not_found");
-    if (expense.status !== "approved") return refused("not_pending");
-    if (!expense.reimbursable) return refused("not_reimbursable");
-    const closed = await this.#store.closeExpense(id, "reimbursed", actorId, this.#now());
-    return closed ? { kind: "decided", expense: closed } : this.#moved(id);
+    if (expense.status === "approved" && !expense.reimbursable) return refused("not_reimbursable");
+    return this.#closeExpense(expense, revision as number, "reimbursed", actorId);
   }
 
-  /** A write lost a race: say whether the expense was decided or edited first. */
-  async #moved(id: string): Promise<Refused> {
+  async #closeExpense(expense: StaffExpense, revision: number, status: "reimbursed" | "cancelled", by: string): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
+    if (expense.status !== "approved") return refused("not_approved");
+    if (expense.revision !== revision) return refused("stale");
+    const closed = await this.#store.closeExpense(expense.id, revision, status, by, this.#now());
+    return closed ? { kind: "decided", expense: closed } : this.#moved(expense.id, "approved");
+  }
+
+  /** A write lost a race: stale when it is still in the state the caller saw (so the revision moved), else that state is gone. */
+  async #moved(id: string, expected: "pending" | "approved"): Promise<Refused> {
     const now = await this.#store.expense(id);
-    return refused(now && now.status === "pending" ? "stale" : "not_pending");
+    if (now && now.status === expected) return refused("stale");
+    return refused(expected === "pending" ? "not_pending" : "not_approved");
   }
 }
