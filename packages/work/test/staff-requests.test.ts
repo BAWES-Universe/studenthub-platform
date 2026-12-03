@@ -63,6 +63,7 @@ const GRANTS: Record<string, WorkGrant[]> = {
   "staff-2": [{ orgId: "root", role: "staff", scope: "subtree" }],
   finance: [{ orgId: "root", role: "finance", scope: "subtree" }],
   companyFinance: [{ orgId: "company", role: "finance", scope: "subtree" }],
+  selfFinance: [{ orgId: "root", role: "finance", scope: "self" }],
   groupStaff: [{ orgId: "group", role: "staff", scope: "subtree" }],
   owner: [{ orgId: "company", role: "org-owner", scope: "self" }],
 };
@@ -228,7 +229,7 @@ test("STAFF_EXPENSE_REIMBURSE admin or operator finance reimburses an approved r
   assert.deepEqual(await svc.reimburseExpense("finance", paid, 1), { kind: "refused", code: "not_approved" });
   await svc.decideExpense("admin", paid, 1, "approved");
   await svc.decideExpense("admin", card, 1, "approved");
-  for (const who of ["staff", "companyFinance", "owner"]) assert.deepEqual(await svc.reimburseExpense(who, paid, 1), FORBIDDEN, who);
+  for (const who of ["staff", "companyFinance", "selfFinance", "owner"]) assert.deepEqual(await svc.reimburseExpense(who, paid, 1), FORBIDDEN, who);
   assert.deepEqual(await svc.reimburseExpense("finance", card, 1), { kind: "refused", code: "not_reimbursable" });
   const done = await svc.reimburseExpense("finance", paid, 1);
   assert.deepEqual(done.kind === "decided" && [done.expense.status, done.expense.decidedBy, done.expense.closedBy], ["reimbursed", "admin", "finance"]);
@@ -282,7 +283,7 @@ test("STAFF_EXPENSE_LIST admin and operator finance read everyone's; others noth
     const read = all.kind === "expenses" ? all.expenses[0]!.id : assert.fail();
     assert.equal((await svc.expense(who, read)).kind, "expense", who);
   }
-  for (const who of ["owner", "companyFinance", "groupStaff"]) assert.deepEqual(await svc.expenses(who), FORBIDDEN, who);
+  for (const who of ["owner", "companyFinance", "selfFinance", "groupStaff"]) assert.deepEqual(await svc.expenses(who), FORBIDDEN, who);
   assert.deepEqual(await svc.fileExpense("finance", EXPENSE), FORBIDDEN);
   assert.deepEqual(await svc.fileExpense("staff", { ...EXPENSE, staffId: "staff-2" }), FORBIDDEN);
 });

@@ -105,9 +105,9 @@ export type StaffRequestRefusal = "forbidden" | "invalid_input" | "not_found" | 
 type Refused = { readonly kind: "refused"; readonly code: StaffRequestRefusal };
 const refused = (code: StaffRequestRefusal): Refused => ({ kind: "refused", code });
 
-/** Finance on an operator organization: reads expenses and records reimbursements. */
+/** Finance on an operator organization, subtree-scoped like the other operator predicates: reads expenses and records reimbursements. */
 export function isOperatorFinance(grants: readonly WorkGrant[]): boolean {
-  return grants.some((g) => g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId));
+  return grants.some((g) => g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId) && g.scope === "subtree");
 }
 
 const AMOUNT = /^(0|[1-9][0-9]{0,8})(\.[0-9]{1,3})?$/;
