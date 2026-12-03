@@ -82,6 +82,24 @@ test("EVALREC_VIEW staff read one evaluation with its answers as asked", async (
   assert.equal((await x.get(`/evaluations/${E1}`, "s-staff", "application/json", "POST")).status, 405, "EVALREC_VIEW read only");
 });
 
+test("EVALREC_PDF staff download one evaluation as a PDF; everyone else gets the same not found", async (t) => {
+  const x = await rig(t);
+  assert.match(await (await x.get(`/evaluations/${E1}`, "s-staff", "text/html")).text(), new RegExp(`<a href="/candidate-evaluations/evaluations/${E1}/pdf">Download as PDF</a>`), "EVALREC_PDF link");
+  const res = await x.get(`/evaluations/${E1}/pdf`, "s-staff", "*/*");
+  assert.equal(res.status, 200, "EVALREC_PDF download");
+  assert.deepEqual([res.headers.get("content-type"), res.headers.get("content-disposition"), res.headers.get("cache-control"), res.headers.get("x-content-type-options")],
+    ["application/pdf", `attachment; filename="candidate-evaluation-${E1}.pdf"`, "no-store", "nosniff"], "EVALREC_PDF download");
+  const bytes = Buffer.from(await res.arrayBuffer());
+  assert.equal(bytes.subarray(0, 5).toString(), "%PDF-", "EVALREC_PDF download");
+  assert.equal(res.headers.get("content-length"), String(bytes.length), "EVALREC_PDF download");
+  assert.match(bytes.toString("latin1"), /\(About: Alia <A>\) Tj/, "EVALREC_PDF the evaluation's own content");
+  for (const [path, session, method] of [[`/evaluations/${E1}/pdf`, "s-alia", "GET"], [`/evaluations/${E1}/pdf`, undefined, "GET"], ["/evaluations/00000000-0000-4000-8000-00000000ffff/pdf", "s-staff", "GET"],
+    [`/evaluations/${E1}/pdf/pdf`, "s-staff", "GET"], ["/people/alia/pdf", "s-staff", "GET"]] as const) {
+    assert.equal((await x.get(path, session, "application/json", method)).status, 404, `EVALREC_PDF not found ${path} ${session ?? "signed out"}`);
+  }
+  assert.equal((await x.get(`/evaluations/${E1}/pdf`, "s-staff", "application/json", "POST")).status, 405, "EVALREC_PDF read only");
+});
+
 test("EVALREC_HIDDEN everyone but staff gets the same not found on every path and method, and nothing is written", async (t) => {
   const x = await rig(t);
   for (const [path, session, method] of [["/people/alia", undefined, "GET"], ["/people/alia", "s-alia", "GET"], [`/evaluations/${E1}`, "s-alia", "GET"], ["/people/alia", "s-alia", "PUT"]] as const) {

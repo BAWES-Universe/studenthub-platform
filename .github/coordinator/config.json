@@ -54,9 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-828",
-      "SHU-829",
-      "SHU-834"
+      "SHU-842",
+      "SHU-843",
+      "SHU-844"
     ]
   },
   "adapter_pause_map": {},
@@ -10732,6 +10732,57 @@
         "apps/gateway/src/profile-records-http.ts",
         "apps/gateway/test/profile-record-detail.test.ts",
         "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-842",
+      "authorization_ref": "SHU-842",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), campaigns detail half: the read-only campaign page at /communications/campaigns/:id over the existing campaignsPage(), staff only as on the campaigns page; legacy admin CampaignController::actionView; no form; edits only reports/campaigns-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-843 or SHU-844.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/campaigns-http.ts",
+        "apps/gateway/test/campaigns-campaign-detail.test.ts",
+        "apps/gateway/test/campaigns-campaign-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/campaigns-http.ts",
+        "apps/gateway/test/campaigns-campaign-detail.test.ts",
+        "apps/gateway/test/campaigns-campaign-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-843",
+      "authorization_ref": "SHU-843",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), staff activity detail half: the read-only page for one staff member at /workspace/statistics/recruiters/:principalId over the existing recruiters() for the same from and to range, staff only as on the recruiters page; legacy admin staff view totals (admin/models/Staff.php); no form but the range form; edits only reports/statistics-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-842 or SHU-844.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-recruiter-detail.test.ts",
+        "apps/gateway/test/statistics-recruiter-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-recruiter-detail.test.ts",
+        "apps/gateway/test/statistics-recruiter-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-844",
+      "authorization_ref": "SHU-844",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 5 (platform), integration register detail half: the read-only page for one register entry at /platform/integrations/:id over the existing open(), operator admins only and the gateway's unknown-path answer for everyone else, as on the register page; never a credential; edits only platform/integrations-page.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-842 or SHU-843.",
+      "initial_build_paths": [
+        "apps/gateway/src/platform/integrations-page.ts",
+        "apps/gateway/test/platform-integration-detail.test.ts",
+        "apps/gateway/test/platform-integration-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/platform/integrations-page.ts",
+        "apps/gateway/test/platform-integration-detail.test.ts",
+        "apps/gateway/test/platform-integration-detail-mutations.mjs"
       ]
     }
   ],

@@ -29,6 +29,10 @@ const LINKS = new Map([["1", "person-1"], ["2", "person-2"]]);
 const STORES = new Map([["10", { storeId: "store-10", orgId: "org-7" }], ["20", { storeId: "store-20", orgId: "org-8" }]]);
 const COMPANIES = new Map([["7", "org-7"], ["8", "org-8"]]);
 const plan = (s: M5PaySources) => planPayHistory(s, LINKS, STORES, COMPANIES);
+/** The store's view of a plan, as persisted: children per transfer and each line's parent ref. */
+const storedTransfer = (t: PayHistoryPlan["transfers"][number]) => ({ legacyRef: t.legacyRef, digest: t.digest, children: t.children.map((c) => ({ ...c })) });
+const storedLines = (t: PayHistoryPlan["transfers"][number]) => t.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, transferRef: t.legacyRef,
+  candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }));
 const held = (p: PayHistoryPlan) => [...p.held.transfers, ...p.held.lines].map((i) => `${i.legacyRef}:${i.code}`);
 const tracked = (p: PayHistoryPlan) => p.tracked.map((i) => `${i.legacyRef}:${i.code}`);
 // A parent of company 7 with a child for sub-company 8: lines of both companies sit on the parent.
@@ -206,18 +210,18 @@ test("the same rows plan the same digests, and any change to a line moves its di
 test("reconciliation compares per line and in aggregate, and a replay of the same plan is clean", () => {
   const p = plan(withChild());
   const stored = {
-    transfers: p.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest })),
-    lines: p.transfers.flatMap((t) => t.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }))),
+    transfers: p.transfers.map(storedTransfer),
+    lines: p.transfers.flatMap(storedLines),
   };
   const ok = reconcilePayHistory(p, stored);
   assert.deepEqual([ok.storeMatchesPlan, ok.sourceComplete], [true, true]);
   assert.deepEqual(ok.totals.planned, { candidate: "43.000", company: "60.000", settledCandidate: "43.000" });
   const drift = reconcilePayHistory(p, {
     transfers: stored.transfers,
-    lines: [{ ...stored.lines[0]!, digest: "x" }, { legacyRef: "lhl:9", digest: "y", candidateTotal: "1.000", companyTotal: "1.000", settled: false }],
+    lines: [{ ...stored.lines[0]!, digest: "x" }, { legacyRef: "lhl:9", digest: "y", transferRef: "lht:9", candidateTotal: "1.000", companyTotal: "1.000", settled: false }],
   });
   assert.equal(drift.storeMatchesPlan, false);
-  assert.deepEqual(drift.lines, { missing: ["lhl:1001"], extra: ["lhl:9"], changed: ["lhl:1000"], duplicated: [], badAmount: [], amountDiffers: [], settlementDiffers: [] });
+  assert.deepEqual(drift.lines, { missing: ["lhl:1001"], extra: ["lhl:9"], changed: ["lhl:1000"], duplicated: [], badAmount: [], amountDiffers: [], settlementDiffers: [], groupingDiffers: [] });
   assert.deepEqual(drift.totals.stored, { candidate: "22.500", company: "31.000", settledCandidate: "21.500" });
   // An empty read model against an empty plan is clean; against a plan it lists everything missing.
   assert.equal(reconcilePayHistory(plan(sources({ transfer: [], transfer_candidate: [] })), { transfers: [], lines: [] }).storeMatchesPlan, true);
@@ -226,8 +230,8 @@ test("reconciliation compares per line and in aggregate, and a replay of the sam
 
 test("reconciliation checks each line's persisted amounts and settlement exactly, so offsetting differences never pass", () => {
   const p = plan(withChild());
-  const transfers = p.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest }));
-  const lines = p.transfers[0]!.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }));
+  const transfers = p.transfers.map(storedTransfer);
+  const lines = storedLines(p.transfers[0]!);
   const th = (v: string) => Math.round(Number(v) * 1000);
   const shift = (v: string, by: number) => ((th(v) + by) / 1000).toFixed(3);
   // One line up by 1.000, the other down by 1.000, digests untouched: every total is unchanged, and it must not pass.
@@ -278,8 +282,8 @@ test("a grouped parent counts each sub-company line once, owned by its child's c
   assert.deepEqual(t.lines.map((l) => [l.legacyRef, l.orgId]), [["lhl:1000", "org-7"], ["lhl:1001", "org-8"]]);
   assert.deepEqual(Object.keys(t.children[0]!).sort(), ["legacyStatus", "legacyTransferId", "orgId"]);
   assert.deepEqual([t.candidateTotal, t.companyTotal], ["43.000", "60.000"]);
-  const stored = { transfers: p.transfers.map((x) => ({ legacyRef: x.legacyRef, digest: x.digest })),
-    lines: t.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled })) };
+  const stored = { transfers: p.transfers.map(storedTransfer),
+    lines: storedLines(t) };
   assert.deepEqual(reconcilePayHistory(p, stored).totals.planned, { candidate: "43.000", company: "60.000", settledCandidate: "43.000" });
   // A sub-company line with no child for its company is held, not counted under the parent's company.
   const noChild = sources({ transfer: [transfer(100, { total: "43.000", company_total: "60.000" })],
@@ -338,8 +342,8 @@ test("a line under a child id holds the child's parent on every refusal, and con
 
 test("reconciliation never certifies duplicated stored refs or unreadable stored money, and reports source coverage apart", () => {
   const p = plan(withChild());
-  const lines = p.transfers[0]!.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }));
-  const transfers = p.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest }));
+  const lines = storedLines(p.transfers[0]!);
+  const transfers = p.transfers.map(storedTransfer);
   const dup = reconcilePayHistory(p, { transfers: [...transfers, ...transfers], lines: [...lines, lines[1]!] });
   assert.equal(dup.storeMatchesPlan, false);
   assert.deepEqual([dup.transfers.duplicated, dup.lines.duplicated], [["lht:100"], ["lhl:1001"]]);
@@ -347,7 +351,34 @@ test("reconciliation never certifies duplicated stored refs or unreadable stored
   assert.deepEqual([bad.storeMatchesPlan, bad.lines.badAmount, bad.totals.stored.candidate], [false, ["lhl:1001"], "21.500"]);
   // A store that matches a plan with held rows matches the plan, but the source is not complete.
   const partial = plan(sources({ transfer: [transfer(100), transfer(200, { transfer_status: 10 })], transfer_candidate: [line(1000, 100), line(2000, 200)] }));
-  const r = reconcilePayHistory(partial, { transfers: partial.transfers.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest })),
-    lines: partial.transfers[0]!.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled })) });
+  const r = reconcilePayHistory(partial, { transfers: partial.transfers.map(storedTransfer),
+    lines: storedLines(partial.transfers[0]!) });
   assert.deepEqual([r.storeMatchesPlan, r.sourceComplete], [true, false]);
+});
+
+test("reconciliation checks grouping from persisted parents and children, so copied digests and equal totals never certify it", () => {
+  const p = plan(sources({ transfer: [transfer(100, { total: "43.000", company_total: "60.000" }), transfer(101, { parent_transfer_id: 100, company_id: 8, start_date: null, end_date: null }), transfer(200)],
+    transfer_candidate: [line(1000, 100), line(1001, 100, { candidate_id: 2, store_id: 20, company_id: 8 }), line(2000, 200)] }));
+  assert.deepEqual(p.transfers.map((t) => t.legacyRef), ["lht:100", "lht:200"]);
+  const transfers = p.transfers.map(storedTransfer), lines = p.transfers.flatMap(storedLines);
+  assert.equal(reconcilePayHistory(p, { transfers, lines }).storeMatchesPlan, true);
+  // A line persisted under the other transfer: digests, amounts, settlement and every total still agree.
+  const moved = reconcilePayHistory(p, { transfers, lines: lines.map((l) => l.legacyRef === "lhl:1000" ? { ...l, transferRef: "lht:200" } : l) });
+  assert.deepEqual(moved.totals.stored, moved.totals.planned);
+  assert.deepEqual([moved.lines.changed, moved.lines.amountDiffers, moved.lines.groupingDiffers, moved.storeMatchesPlan], [[], [], ["lhl:1000"], false]);
+  // A child missing, added, moved to another organization, or with another status; or no children read at all.
+  const kids = (f: (t: (typeof transfers)[number]) => unknown) => reconcilePayHistory(p, { transfers: transfers.map((t) => ({ ...t, children: f(t) as never })), lines });
+  const child = transfers[0]!.children[0]!;
+  for (const [why, f] of [
+    ["missing", (t: (typeof transfers)[number]) => t.legacyRef === "lht:100" ? [] : t.children],
+    ["added", (t: (typeof transfers)[number]) => t.legacyRef === "lht:200" ? [child] : t.children],
+    ["other organization", (t: (typeof transfers)[number]) => t.legacyRef === "lht:100" ? [{ ...child, orgId: "org-7" }] : t.children],
+    ["other status", (t: (typeof transfers)[number]) => t.legacyRef === "lht:100" ? [{ ...child, legacyStatus: "locked" }] : t.children],
+    ["not read", (t: (typeof transfers)[number]) => t.legacyRef === "lht:100" ? undefined : t.children],
+  ] as const) {
+    const r = kids(f);
+    assert.equal(r.storeMatchesPlan, false, why);
+    assert.deepEqual(r.transfers.childrenDiffer, [why === "added" ? "lht:200" : "lht:100"], why);
+    assert.deepEqual(r.transfers.changed, [], why);
+  }
 });
