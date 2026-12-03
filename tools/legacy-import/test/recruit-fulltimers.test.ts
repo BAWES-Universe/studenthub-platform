@@ -93,6 +93,9 @@ test("each form rule a record fails is reported by its own code", () => {
   assert.deepEqual(one({ fulltimer_gender: 7 }), [`ft:${U1}:unmapped_gender`]);
   assert.deepEqual(one({ fulltimer_employed: 3 }), [`ft:${U1}:unmapped_yes_no`]);
   assert.deepEqual(one({ currency_code: "KW" }), [`ft:${U1}:bad_currency`]);
+  // An item the form refuses is a bad item, not an over-long list.
+  assert.deepEqual(codes(sources({ fulltimer_tags: [{ fulltimer_tags_id: 1, fulltimer_uuid: U1, tag: "x".repeat(101) }] })), [`ft:${U1}:bad_list_item`]);
+  assert.deepEqual(codes(sources({ fulltimer_experience: [{ fulltimer_experience_id: "1", fulltimer_uuid: U1, experience: "a\u0007b", deleted: 0 }] })), [`ft:${U1}:bad_list_item`]);
   const many = Array.from({ length: 31 }, (_, i) => ({ fulltimer_tags_id: i, fulltimer_uuid: U1, tag: `t${i}` }));
   assert.deepEqual(codes(sources({ fulltimer_tags: many })), [`ft:${U1}:too_many_list_items`]);
   // Legacy's zero date and empty values stay unknown rather than failing.
@@ -106,6 +109,11 @@ test("records sharing a uuid, a name or a phone are all reported, and staff deci
   assert.deepEqual([name.fulltimers, name.issues.map((i) => `${i.legacyRef}:${i.code}`)], [[], [`ft:${U1}:duplicate_name`, `ft:${U2}:duplicate_name`]]);
   const phone = plan(sources({ fulltimer: [ft(U1), ft(U2, { fulltimer_name: "Other Person", fulltimer_phone: "0096550000001" })] }));
   assert.deepEqual(phone.issues.map((i) => `${i.legacyRef}:${i.code}`), [`ft:${U1}:duplicate_phone`, `ft:${U2}:duplicate_phone`]);
+  // A sharer that also fails another rule is still reported as a sharer, and neither record is planned.
+  const both = plan(sources({ fulltimer: [ft(U1), ft(U2, { fulltimer_phone: "12", fulltimer_name: "TEST person" })] }));
+  assert.deepEqual([both.fulltimers, both.issues.map((i) => `${i.legacyRef}:${i.code}`)], [[], [`ft:${U1}:duplicate_name`, `ft:${U2}:bad_phone`, `ft:${U2}:duplicate_name`]]);
+  const badPhoneShared = plan(sources({ fulltimer: [ft(U1), ft(U2, { fulltimer_name: "Other Person", fulltimer_birth_date: "2030-01-01", fulltimer_phone: "00 965 5000 0001" })] }));
+  assert.deepEqual(badPhoneShared.issues.map((i) => `${i.legacyRef}:${i.code}`), [`ft:${U1}:duplicate_phone`, `ft:${U2}:bad_birth_date`, `ft:${U2}:duplicate_phone`]);
   const unusable = plan(sources({ fulltimer: [ft(U1), ft("  ")] }));
   assert.deepEqual([unusable.fulltimers.length, unusable.unaccounted.fulltimers], [1, 1]);
 });
@@ -118,8 +126,19 @@ test("list rows naming no known full-timer are counted; digests move with any fi
   assert.notEqual(a, b);
 });
 
+test("a skill or experience row whose deleted flag is unknown holds its owner and is not counted as deleted", () => {
+  for (const deleted of [null, undefined, 2, "yes", "", -1]) {
+    const p = plan(sources({ fulltimer_skill: [{ fulltimer_skill_id: "1", fulltimer_uuid: U1, skill: "Excel", deleted }] }));
+    assert.deepEqual([p.fulltimers, p.issues.map((i) => `${i.legacyRef}:${i.code}`), p.listRowsDeleted], [[], [`ft:${U1}:bad_list_deleted`], 0], String(deleted));
+  }
+  const ok = plan(sources({ fulltimer_skill: [{ fulltimer_skill_id: "1", fulltimer_uuid: U1, skill: "A", deleted: "0" }, { fulltimer_skill_id: "2", fulltimer_uuid: U1, skill: "B", deleted: true }, { fulltimer_skill_id: "3", fulltimer_uuid: U1, skill: "C", deleted: "1" }] }));
+  assert.deepEqual([ok.issues, ok.fulltimers[0]!.fields.skills, ok.listRowsDeleted], [[], ["A"], 2]);
+  const exp = plan(sources({ fulltimer_experience: [{ fulltimer_experience_id: "1", fulltimer_uuid: U1, experience: "x", deleted: "maybe" }] }));
+  assert.deepEqual(exp.issues.map((i) => i.code), ["bad_list_deleted"]);
+});
+
 test("issues and receipt counts carry refs, codes and numbers only", () => {
-  const p = plan(sources({ fulltimer: [ft(U1), ft(U2, { fulltimer_phone: "12" })] }));
+  const p = plan(sources({ fulltimer: [ft(U1), ft(U2, { fulltimer_name: "Other Person", fulltimer_phone: "12" })] }));
   for (const i of p.issues) assert.deepEqual(Object.keys(i).sort(), ["code", "legacyRef"]);
   const counts = fulltimerCounts(p);
   assert.deepEqual(counts, { planned: 1, issues: { bad_phone: 1 }, unaccounted: { fulltimers: 0, listRows: 0 }, listRowsDeleted: 1 });

@@ -23,7 +23,7 @@ import { createHash } from "node:crypto";
 
 import type { LegacyReader } from "./twin/journey.js";
 import { kuwaitInstant } from "./m4-catalogue.js";
-import { fulltimerNameKey, parseFulltimer, type FulltimerFields } from "../../../packages/recruit/src/fulltimers.js";
+import { fulltimerNameKey, normalizePhone, parseFulltimer, type FulltimerFields } from "../../../packages/recruit/src/fulltimers.js";
 import { legacyFulltimerGender, legacyYesNo } from "../../../packages/recruit/src/legacy-maps.js";
 
 type Row = Readonly<Record<string, unknown>>;
@@ -119,7 +119,13 @@ const CATALOGUE_COLUMNS: readonly (readonly [FulltimerCatalogueTable, string, Ca
 export type FulltimerIssueCode = "duplicate_ref"
   /** The record fails a rule of the recruit lane's form; the code names the first one found. */
   | "no_name" | "bad_phone" | "bad_email" | "bad_birth_date" | "bad_location" | "unmapped_gender" | "unmapped_yes_no" | "bad_currency"
-  | "too_many_list_items" | "invalid_fields"
+  /** A list over its item limit (tags 30, skills 50, experience 30). */
+  | "too_many_list_items"
+  /** A list item the form refuses (too long, control characters, not text). */
+  | "bad_list_item"
+  /** A skill or experience row whose `deleted` flag is neither live (0) nor deleted (1): the owner is held. */
+  | "bad_list_deleted"
+  | "invalid_fields"
   /** A nationality, country, university or area id the M-4 catalogue map does not hold. */
   | "no_catalogue_item"
   /** Two or more records with one name or one phone: the target, as legacy, holds one of each. */
@@ -162,8 +168,12 @@ const legacyDate = (v: unknown): string | null | undefined => {
 const smallInt = (v: unknown): number | null | undefined =>
   v === null || v === undefined || v === "" ? null : typeof v === "number" && Number.isSafeInteger(v) ? v : typeof v === "string" && /^\d{1,3}$/.test(v.trim()) ? Number(v) : undefined;
 const textOrNull = (v: unknown) => v === null || v === undefined ? null : typeof v === "number" ? String(v) : v;
-/** Deleted skill or experience rows: anything but an explicit 0 is out, as a list entry is not history. */
-const listLive = (v: unknown) => v === null || v === undefined || v === 0 || v === "0" || v === false;
+/** A skill or experience row's `deleted` flag: live, deleted, or unknown (held, never guessed). */
+const listState = (v: unknown): "live" | "deleted" | "unknown" =>
+  v === 0 || v === "0" || v === false ? "live" : v === 1 || v === "1" || v === true ? "deleted" : "unknown";
+/** The identity keys legacy and the target's unique indexes hold one of each, read before any other rule. */
+const rawNameKey = (v: unknown) => typeof v === "string" && v.trim() ? fulltimerNameKey(v) : null;
+const rawPhoneKey = (v: unknown) => typeof v === "string" || typeof v === "number" ? normalizePhone(String(v)) ?? null : null;
 
 /** Maps every full-timer through the recruit lane's form rules, with lists and catalogue items resolved. */
 export function planFulltimers(sources: RecruitFulltimerSources, catalogue: CatalogueMap, today: string): FulltimerPlan {
@@ -177,13 +187,18 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
   const known = new Set([...seen.keys()]);
 
   // Lists by full-timer, in legacy id order so the stored order is stable.
+  const badDeleted = new Set<string>();
   const lists = { tags: new Map<string, string[]>(), skills: new Map<string, string[]>(), experience: new Map<string, string[]>() };
   const collect = (rows: readonly Row[], idKey: string, valueKey: string, into: Map<string, string[]>, soft: boolean) => {
     const ordered = [...rows].sort((a, b) => String(a[idKey]).localeCompare(String(b[idKey]), "en", { numeric: true }));
     for (const row of ordered) {
       const owner = rawRef(row.fulltimer_uuid);
       if (!owner || !known.has(owner)) { unaccounted.listRows++; continue; }
-      if (soft && !listLive(row.deleted)) { listRowsDeleted++; continue; }
+      if (soft) {
+        const state = listState(row.deleted);
+        if (state === "unknown") { badDeleted.add(owner); continue; }
+        if (state === "deleted") { listRowsDeleted++; continue; }
+      }
       const value = row[valueKey];
       into.set(owner, [...(into.get(owner) ?? []), typeof value === "string" ? value : String(value ?? "")]);
     }
@@ -191,6 +206,18 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
   collect(sources.fulltimer_tags, "fulltimer_tags_id", "tag", lists.tags, false);
   collect(sources.fulltimer_skill, "fulltimer_skill_id", "skill", lists.skills, true);
   collect(sources.fulltimer_experience, "fulltimer_experience_id", "experience", lists.experience, true);
+
+  // One name and one phone per record, as legacy and the target's unique indexes hold. Sharers are found on the
+  // raw identity before any other rule, so a sharer that also fails a rule is still reported, and all are held.
+  const shared = new Set<string>();
+  const sharers = (key: (row: Row) => string | null, code: FulltimerIssueCode) => {
+    const keyed = sources.fulltimer.map((row, i) => ({ uuid: uuids[i], k: uuids[i] && seen.get(uuids[i]!) === 1 ? key(row) : null }));
+    const n = new Map<string, number>();
+    for (const { k } of keyed) if (k !== null) n.set(k, (n.get(k) ?? 0) + 1);
+    for (const { uuid, k } of keyed) if (k !== null && n.get(k)! > 1) { issues.push({ legacyRef: fulltimerRef(uuid!), code }); shared.add(uuid!); }
+  };
+  sharers((row) => rawNameKey(row.fulltimer_name), "duplicate_name");
+  sharers((row) => rawPhoneKey(row.fulltimer_phone), "duplicate_phone");
 
   const planned: FulltimerImportRow[] = [];
   const refs: string[] = [];
@@ -201,6 +228,7 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
     refs.push(ref);
     const report = (code: FulltimerIssueCode) => { issues.push({ legacyRef: ref, code }); };
     if (seen.get(uuid)! > 1) return report("duplicate_ref");
+    if (badDeleted.has(uuid)) return report("bad_list_deleted");
 
     const refsOut: Partial<Record<CatalogueField, string | null>> = {};
     for (const [table, column, field] of CATALOGUE_COLUMNS) {
@@ -228,23 +256,16 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
     };
     const fields = parseFulltimer(candidate, today);
     if (!fields) return report(whyNot(candidate, today));
+    if (shared.has(uuid)) return;
     const body = { legacyRef: ref, legacyUuid: uuid, fields, nameKey: fulltimerNameKey(fields.name),
       createdAt: kuwaitInstant(row.fulltimer_created_datetime), updatedAt: kuwaitInstant(row.fulltimer_updated_datetime) };
     planned.push({ ...body, digest: digestOf(body) });
   });
 
-  // One name and one phone per record, as legacy and the target's unique indexes hold: all sharers are reported.
-  const sharers = (key: (r: FulltimerImportRow) => string | null, code: FulltimerIssueCode) => {
-    const n = new Map<string, number>();
-    for (const r of planned) { const k = key(r); if (k !== null) n.set(k, (n.get(k) ?? 0) + 1); }
-    return new Set(planned.filter((r) => { const k = key(r); return k !== null && n.get(k)! > 1; }).map((r) => { issues.push({ legacyRef: r.legacyRef, code }); return r.legacyRef; }));
-  };
-  const shared = new Set([...sharers((r) => r.nameKey, "duplicate_name"), ...sharers((r) => r.fields.phone, "duplicate_phone")]);
-
   const byRef = <T extends { legacyRef: string }>(a: T, b: T) => a.legacyRef.localeCompare(b.legacyRef);
   return {
     revision: RECRUIT_FULLTIMER_REVISION,
-    fulltimers: planned.filter((r) => !shared.has(r.legacyRef)).sort(byRef),
+    fulltimers: planned.sort(byRef),
     issues: issues.sort((a, b) => a.legacyRef.localeCompare(b.legacyRef) || a.code.localeCompare(b.code)),
     unaccounted, listRowsDeleted, legacyRefs: refs.sort(),
   };
@@ -261,7 +282,13 @@ function whyNot(candidate: Record<string, unknown>, today: string): FulltimerIss
   if (fails(["birthDate"])) return "bad_birth_date";
   if (fails(["latitude", "longitude"])) return "bad_location";
   if (fails(["currencyCode"])) return "bad_currency";
-  if (fails(["tags", "skills", "experience"])) return "too_many_list_items";
+  // An item the form refuses on its own is a bad item; a list whose items all pass is over its count.
+  for (const k of ["tags", "skills", "experience"]) {
+    const items = candidate[k];
+    if (!Array.isArray(items)) { if (fails([k])) return "bad_list_item"; continue; }
+    if (items.some((item) => parseFulltimer({ ...blank, [k]: [item] }, today) === undefined)) return "bad_list_item";
+    if (fails([k])) return "too_many_list_items";
+  }
   return "invalid_fields";
 }
 
