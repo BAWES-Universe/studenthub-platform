@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
 import { OPEN_REQUEST_PAGE_SIZE, isRecruitId, openRequestView, parseOpenRequestQuery, type OpenRequestRow, type OpenRequestView, type RequestApplicationStatus } from "../../../../packages/recruit/src/index.js";
-import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, isObject, readBody, redirect, sameOrigin, sendJson, sessionCookie, when, type RecruitPageWriter, type RecruitResult } from "./http-common.js";
+import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, storeText, isObject, readBody, redirect, sameOrigin, sendJson, sessionCookie, when, type RecruitPageWriter, type RecruitResult } from "./http-common.js";
 
 // Recruit R7b: applications to open requests (legacy RequestApplication).
 //   GET  /recruit/open-requests                      open requests, ?q=, ?type=, ?applied=1 for "My applications", ?page=
@@ -88,7 +88,7 @@ const pay = (v: OpenRequestView) => `Pay: ${html(v.pay)}${v.payModel ? ` (${html
 
 export function renderOpenRequests(b: { requests: readonly OpenRequestView[]; total: number; page: number; pageSize: number; q: string | null; type: string | null; applied: boolean }): string {
   const qs = (page: number) => new URLSearchParams({ ...(b.q ? { q: b.q } : {}), ...(b.type ? { type: b.type } : {}), ...(b.applied ? { applied: "1" } : {}), ...(page > 1 ? { page: String(page) } : {}) }).toString();
-  const item = (v: OpenRequestView) => `<li><h2><a class="text-link" href="/recruit/open-requests/${html(v.requestId)}">${html(v.positionTitle)}</a>${v.application ? ` <span class="badge">${STATUS[v.application.status]}</span>` : ""}</h2><p>${html(v.company)} · ${html(v.store)}</p><p>${facts(v)}</p></li>`;
+  const item = (v: OpenRequestView) => `<li><h2><a class="text-link" href="/recruit/open-requests/${html(v.requestId)}">${html(v.positionTitle)}</a>${v.application ? ` <span class="badge">${STATUS[v.application.status]}</span>` : ""}</h2><p>${html(v.company)} · ${html(storeText(v.store))}</p><p>${facts(v)}</p></li>`;
   const pages = b.total > b.page * b.pageSize || b.page > 1 ? `<nav aria-label="Pages">${b.page > 1 ? `<a class="text-link" href="/recruit/open-requests?${html(qs(b.page - 1))}">Previous</a> ` : ""}${b.total > b.page * b.pageSize ? `<a class="text-link" href="/recruit/open-requests?${html(qs(b.page + 1))}">Next</a>` : ""}</nav>` : "";
   const types = `<select id="type" name="type"><option value="">Any type</option>${Object.entries(TYPE).map(([k, l]) => `<option value="${k}"${b.type === k ? " selected" : ""}>${l}</option>`).join("")}</select>`;
   return `<main id="main" class="profile-main"><h1>${b.applied ? "My applications" : "Open positions"}<span class="accent">.</span></h1><p>${b.applied ? '<a class="text-link" href="/recruit/open-requests">Browse open positions</a>' : '<a class="text-link" href="/recruit/open-requests?applied=1">My applications</a>'} · <a class="text-link" href="/recruit/invitations">Invitations</a></p><form method="get" action="/recruit/open-requests" role="search">${b.applied ? '<input type="hidden" name="applied" value="1">' : ""}<label for="q">Search</label> <input id="q" name="q" maxlength="100" value="${html(b.q ?? "")}"> <label for="type">Type</label> ${types} <button class="button" type="submit">Search</button></form>${b.requests.length ? `<ol class="plain">${b.requests.map(item).join("")}</ol>` : `<p>${b.applied ? "You have not applied to a position yet." : "No open positions match right now."}</p>`}${pages}</main>`;
@@ -97,7 +97,7 @@ export function renderOpenRequests(b: { requests: readonly OpenRequestView[]; to
 export function renderOpenRequest(v: OpenRequestView): string {
   const action = v.canApply ? `<form method="post" action="/recruit/open-requests/${html(v.requestId)}/apply"><button class="button primary" type="submit">Apply</button></form>`
     : v.application ? `<p><span class="badge">${STATUS[v.application.status]}</span></p>` : "<p>This position is not taking applications.</p>";
-  return `<main id="main" class="profile-main"><h1>${html(v.positionTitle)}<span class="accent">.</span></h1><p>${html(v.company)} · ${html(v.store)}</p><p>${facts(v)}</p><p>${pay(v)}</p><p style="white-space:pre-wrap">${html(v.description)}</p><p class="muted">Posted <time datetime="${html(v.postedAt)}">${html(when(v.postedAt))}</time></p>${action}<p><a class="text-link" href="/recruit/open-requests">All open positions</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(v.positionTitle)}<span class="accent">.</span></h1><p>${html(v.company)} · ${html(storeText(v.store))}</p><p>${facts(v)}</p><p>${pay(v)}</p><p style="white-space:pre-wrap">${html(v.description)}</p><p class="muted">Posted <time datetime="${html(v.postedAt)}">${html(when(v.postedAt))}</time></p>${action}<p><a class="text-link" href="/recruit/open-requests">All open positions</a></p></main>`;
 }
 
 export function renderRequestApplicants(requestId: string, applications: readonly RequestApplicantView[], canDecide: boolean): string {

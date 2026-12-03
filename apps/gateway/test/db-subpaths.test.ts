@@ -13,7 +13,7 @@ const expected = {
   ops: ["DEFAULT_DATABASE_URL", "PostgresExportsStore", "PostgresJobRunsStore", "bootstrapAdmin", "databaseUrl", "runMigrations"],
   documents: [],
   notifications: ["EMAIL_CLAIM_LEASE_SECONDS", "PostgresEmailOutboxStore", "PostgresNotificationsStore", "recordOrganizationStatusChanged"],
-  recruit: ["PostgresRecruitChecklistStore", "PostgresRecruitFulltimersStore", "PostgresRecruitInterviewsStore", "PostgresRecruitInvitationsStore", "PostgresRecruitJobsStore", "PostgresRecruitPeopleSearchStore", "PostgresRecruitPipelineStore", "PostgresRecruitRequestApplicationsStore", "PostgresRecruitRequestsStore", "RECRUIT_SYSTEM_ACTOR_REF"],
+  recruit: ["PostgresRecruitChecklistStore", "PostgresRecruitFulltimersStore", "PostgresRecruitImportStore", "PostgresRecruitInterviewsStore", "PostgresRecruitInvitationsStore", "PostgresRecruitJobsStore", "PostgresRecruitPeopleSearchStore", "PostgresRecruitPipelineStore", "PostgresRecruitRequestApplicationsStore", "PostgresRecruitRequestsStore", "RECRUIT_SYSTEM_ACTOR_REF"],
 } as const;
 
 async function moduleFor(specifier: string): Promise<Record<string, unknown>> {
@@ -50,7 +50,7 @@ test("PREP_EXPORTS explicit database area exports resolve with their assigned va
   // Reports is subpath-only too (reports lane, migrations 0600 to 0649).
   assert.deepEqual(manifest.exports["./reports"], { types: "./dist/reports/index.d.ts", import: "./dist/reports/index.js" });
   const reports = await moduleFor("@studenthub/db/reports");
-  assert.deepEqual(Object.keys(reports).sort(), ["PostgresCampaignsStore", "PostgresCandidateStatisticsStore", "PostgresCatalogueListStore", "PostgresEvaluationBankStore", "PostgresFiringSpikeStore", "PostgresIdCardsStore", "PostgresMorningSummaryStore", "PostgresRevenueStore", "PostgresStatisticsStore", "idCardAssigned", "idCardExpiredCount", "idCardNeedsCount"]);
+  assert.deepEqual(Object.keys(reports).sort(), ["EVALUATION_BANK_LOCK", "PostgresCampaignsStore", "PostgresCandidateStatisticsStore", "PostgresCatalogueListStore", "PostgresEvaluationBankStore", "PostgresFiringSpikeStore", "PostgresIdCardsStore", "PostgresMorningSummaryStore", "PostgresRevenueStore", "PostgresStatisticsStore", "idCardAssigned", "idCardExpiredCount", "idCardNeedsCount"]);
   // Universe embed is subpath-only too (E2): the root golden stays unchanged.
   assert.deepEqual(manifest.exports["./universe"], {
     types: "./dist/universe/index.d.ts", import: "./dist/universe/index.js",

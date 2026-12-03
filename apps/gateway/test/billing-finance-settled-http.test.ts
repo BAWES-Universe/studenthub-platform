@@ -56,7 +56,7 @@ test("FINANCE_SETTLED_GATE sign in first; a company's own finance user and a bad
   assert.equal(refused.status, 404); assert.equal(bad.status, 404);
   assert.deepEqual(await refused.json(), await bad.json());
   const before = x.calls.length;
-  for (const path of ["/finance/settled?status=Paid", "/finance/settled?page=0", "/finance/settled?page=1&page=2", "/finance/settled?sort=x", "/finance/settled/P"]) {
+  for (const path of ["/finance/settled?status=Paid", "/finance/settled?page=0", "/finance/settled?page=1&page=2", "/finance/settled?sort=x", "/finance/settled/%E0%A4%A", "/finance/settled/a%20b"]) {
     assert.equal((await x.call(path, FIN)).status, 404, path);
   }
   assert.equal(x.calls.length, before + 0, "bad input never reaches the reads");

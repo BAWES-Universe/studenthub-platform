@@ -1203,7 +1203,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (2026-12-02): request list /recruit/staff/requests (recruit-requests-http.test.ts) and the story view's pipeline (recruit-pipeline-http.test.ts) (assignment, cards, invitations, notes) at /recruit/staff/requests/:requestId are on main, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; a recruiter's active story (legacy /story/active-story and /story/all-old-stories) is served as My requests at /recruit/staff/my-requests (recruit-my-requests-http.test.ts, postgres-recruit-my-requests.test.ts); My requests landed in PR #819 at 9edb2ad45f4c4a66fbe723cb4a660d3a4bf9c78a; the lead's story list (/story/list) is covered by /recruit/staff/requests with its status filter; the legacy story status workflow (/story/change-story-status: free status, StoryActivity, time spent, one story at a time) is agreed out of v1 on #393 (GPT 2026-12-02, issue comment 7351561586) with pipeline stages and request status as rough analogies, not migration equivalences; the row stays open until that exclusion is entered in the contract's exclusion list"
+          "note": "partly built (2026-12-02): request list /recruit/staff/requests (recruit-requests-http.test.ts) and the story view's pipeline (recruit-pipeline-http.test.ts) (assignment, cards, invitations, notes) at /recruit/staff/requests/:requestId are on main, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; a recruiter's active story (legacy /story/active-story and /story/all-old-stories) is served as My requests at /recruit/staff/my-requests (recruit-my-requests-http.test.ts, postgres-recruit-my-requests.test.ts); My requests landed in PR #819 at 9edb2ad45f4c4a66fbe723cb4a660d3a4bf9c78a; the lead's story list (/story/list) is covered by /recruit/staff/requests with its status filter; the legacy story status workflow (/story/change-story-status: free status, StoryActivity, time spent, one story at a time) is agreed out of v1 on #393 (GPT 2026-12-02, issue comment 7351561586) with pipeline stages and request status as rough analogies, not migration equivalences; it is entered in the contract as EX-08, whose decision gate is open; this row stays open until EX-08 is decided"
         },
         "verified": {
           "state": "open"
@@ -1628,12 +1628,22 @@
           "route": "/candidate-evaluations",
           "test": "apps/gateway/test/candidate-evaluations-http.test.ts",
           "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/people/:personId",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/candidate-evaluations/evaluations/:evaluationId",
+          "test": "apps/gateway/test/candidate-evaluation-records-http.test.ts",
+          "via": "handler"
         }
       ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "slices 1 and 2 of 5 (comms and reports lane, 2026-12-02): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Still open: writing an evaluation for a candidate, the department reports list with staff, candidate and department filters, and the evaluation PDF."
+          "note": "slices 1 to 3 of 5 (comms and reports lane, 2026-12-02): migration 0359 adds the question bank, department links, evaluations and answers matched to legacy candidate_eval_ques, candidate_eval_dept_ques, candidate_evaluation and candidate_evaluation_answer; /candidate-evaluations lists the bank by department for StudentHub staff, and operator admins add, edit, assign departments and retire questions there (retired, never deleted). Staff write an evaluation for a person at /candidate-evaluations/people/:personId (one department, a period, every live question of that department rated 1 to 10 with an answer, saved in one transaction) and read it at /candidate-evaluations/evaluations/:evaluationId. Still open: the department reports list with staff, candidate and department filters, and the evaluation PDF."
         },
         "verified": {
           "state": "open"
@@ -1785,6 +1795,15 @@
     "EX-07": {
       "lane": "cutover",
       "subject": "Plugn external menu link",
+      "gates": {
+        "decision": {
+          "state": "open"
+        }
+      }
+    },
+    "EX-08": {
+      "lane": "cutover",
+      "subject": "Recruiter story status workflow: free story status (unstarted, started, finished, delivered, rejected, accepted, rework, stopped, cancelled), story activity log, time spent and the \"one story at a time\" rule",
       "gates": {
         "decision": {
           "state": "open"

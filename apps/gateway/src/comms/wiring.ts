@@ -6,7 +6,7 @@ import { PostgresEmailOutboxStore } from "@studenthub/db/notifications";
 import { PostgresWorkStaffTimeStore } from "@studenthub/db/work";
 import { PostgresCampaignsStore, PostgresCandidateStatisticsStore, PostgresEvaluationBankStore, PostgresRevenueStore, PostgresFiringSpikeStore, PostgresIdCardsStore, PostgresMorningSummaryStore, PostgresStatisticsStore } from "@studenthub/db/reports";
 import { DEFAULT_OPERATOR_ORG_IDS, type OrganizationDirectory } from "@studenthub/organizations";
-import { CampaignsService, CandidateStatisticsService, EvaluationBankService, RevenueService, CertificatesService, IdCardsService, IdCardVerifier, MorningSummaryService, OperationsService, RecruiterActivityService, StatisticsService, FiringHitMapService, type IdCardPhotoSource, type StatisticsCompanies, type IdCardPublicPhotoSource } from "../../../../packages/reports/src/index.js";
+import { CampaignsService, CandidateEvaluationsService, CandidateStatisticsService, EvaluationBankService, RevenueService, CertificatesService, IdCardsService, IdCardVerifier, MorningSummaryService, OperationsService, RecruiterActivityService, StatisticsService, FiringHitMapService, type IdCardPhotoSource, type StatisticsCompanies, type IdCardPublicPhotoSource } from "../../../../packages/reports/src/index.js";
 import { openPersonalPhotoSourceFromEnv } from "../../../../packages/private-documents/src/personal-photo-source.js";
 import { StaffMessagesService } from "../../../../packages/comms/src/staff-messages.js";
 import { blockListOf, mayViewFinanceReports, parseTrustedProxies } from "../../../../packages/access/src/index.js";
@@ -94,8 +94,11 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   // A person's own statistics read the pay lane's lines and the recruit lane's interviews, never write.
   const candidateStatistics = new CandidateStatisticsService(new PostgresCandidateStatisticsStore({ pool }));
   // A-30: the candidate evaluation question bank: StudentHub staff read it, operator admins (legacy's admin app) change it.
-  const evaluationBank = new EvaluationBankService(new PostgresEvaluationBankStore({ pool }), { isStaff: authority.isStaff,
+  const evaluationStore = new PostgresEvaluationBankStore({ pool });
+  const evaluationBank = new EvaluationBankService(evaluationStore, { isStaff: authority.isStaff,
     isAdmin: async viewer => isOperatorAdmin(await options.authzStore.listGrantsForPrincipal(viewer)) });
+  // Staff evaluate candidates against the bank (legacy's staff app).
+  const evaluations = new CandidateEvaluationsService(evaluationStore, authority);
   return { http: { isStaff: authority.isStaff, send: (sender, input) => service.send(sender, input),
     deliveryLog: (person, offset, limit) => emails.deliveryLog(person, offset, limit),
     morningSummary: { today: viewer => summary.today(viewer), subscribe: (viewer, on) => summary.subscribe(viewer, on) },
@@ -107,7 +110,9 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
       campaigns: { campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
         campaignUpdate: (viewer, id, input) => campaigns.update(viewer, id, input), campaignRetire: (viewer, id) => campaigns.retire(viewer, id) },
       revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer), mayManage: viewer => evaluationBank.mayManage(viewer),
-        create: (viewer, input) => evaluationBank.create(viewer, input), update: (viewer, id, version, input) => evaluationBank.update(viewer, id, version, input), retire: (viewer, id, version) => evaluationBank.retire(viewer, id, version) }, publicPhoto: (token, key, client) => idCards.publicPhoto(token, key, client),
+        create: (viewer, input) => evaluationBank.create(viewer, input), update: (viewer, id, version, input) => evaluationBank.update(viewer, id, version, input), retire: (viewer, id, version) => evaluationBank.retire(viewer, id, version),
+        forPerson: (viewer, person) => evaluations.forPerson(viewer, person), form: (viewer, person, department) => evaluations.form(viewer, person, department),
+        evaluation: (viewer, id) => evaluations.get(viewer, id), createEvaluation: (viewer, person, input) => evaluations.create(viewer, person, input) }, publicPhoto: (token, key, client) => idCards.publicPhoto(token, key, client),
       // The public check is limited per client address, read behind the same trusted proxies as the abuse gate.
       publicLimit: options.idCardVerifyKey && env ? publicCheckLimit({ trustedProxies: blockListOf(parseTrustedProxies(env.GATEWAY_TRUSTED_PROXIES)),
         // A key derived from the verification key, so the recorded client hash is the same across gateway processes and restarts.

@@ -18,6 +18,10 @@ const cases = [
     "if (!caller || !mayReviewRegistrations(await ports.reads.callerGrants(caller), ports.operatorOrgIds))", "if (!caller || false)"],
   ["turn an unavailable detail into not found", "REGDET_UNAVAILABLE a failed", "REGDET_UNAVAILABLE thrown queue is a 503",
     'unavailable: [503, "Company sign-ups are unavailable right now. Please try again in a moment."],', 'unavailable: [404, "Company sign-ups are unavailable right now. Please try again in a moment."],'],
+  ["drop the queue's detail link", "REGDET_LINK the queue", "REGDET_LINK each queued row links to its detail page",
+    '<th scope="row">${e(row.companyName)}${detailLink(row)}</th>', '<th scope="row">${e(row.companyName)}</th>'],
+  ["link an id the detail route refuses", "REGDET_LINK the queue", "REGDET_LINK no link for an id the detail route refuses",
+    "const detailLink = (row) => REVIEW.test(`${QUEUE}/${row.id}`) ?", "const detailLink = (row) => true ?"],
 ];
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

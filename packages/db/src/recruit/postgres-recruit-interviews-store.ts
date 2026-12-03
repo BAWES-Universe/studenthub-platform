@@ -47,17 +47,17 @@ export interface RecruitInterviewRecord {
 }
 export interface RecruitInterviewCardOption { readonly id: string; readonly person_name: string | null; readonly stage: string }
 export interface RecruitRequestInterviews {
-  readonly request: { readonly id: string; readonly position_title: string; readonly store_name: string; readonly org_name: string };
+  readonly request: { readonly id: string; readonly position_title: string; readonly store_name: string | null; readonly org_name: string };
   readonly interviews: readonly RecruitInterviewRecord[];
   readonly cards: readonly RecruitInterviewCardOption[];
   readonly canWrite: boolean;
   readonly seesInternal: boolean;
 }
-export interface RecruitPersonInterviewRecord { readonly id: string; readonly org_name: string; readonly store_name: string; readonly position_title: string; readonly scheduled_at: string; readonly duration_minutes: number; readonly mode: Mode; readonly location: string | null; readonly status: Status; readonly outcome: Outcome | null }
+export interface RecruitPersonInterviewRecord { readonly id: string; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly scheduled_at: string; readonly duration_minutes: number; readonly mode: Mode; readonly location: string | null; readonly status: Status; readonly outcome: Outcome | null }
 
 /** One interview on a company's interviews page (O-10): when, where, who and the result; never a rating or a note. */
 export interface RecruitOrganizationInterviewRecord {
-  readonly id: string; readonly request_id: string; readonly position_title: string; readonly store_name: string; readonly person_name: string | null;
+  readonly id: string; readonly request_id: string; readonly position_title: string; readonly store_name: string | null; readonly person_name: string | null;
   readonly scheduled_at: string; readonly duration_minutes: number; readonly mode: Mode; readonly status: Status; readonly outcome: Outcome | null;
 }
 export interface RecruitOrganizationInterviews {
@@ -230,9 +230,9 @@ export class PostgresRecruitInterviewsStore {
   }
 
   async #forRequest(c: pg.PoolClient, principalId: string, requestId: string): Promise<{ page: RecruitRequestInterviews; people: readonly { id: string; person_principal_id: string }[] } | null> {
-    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null; position_title: string; store_name: string; org_name: string }>(
+    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null; position_title: string; store_name: string | null; org_name: string }>(
       `SELECT r.id, r.org_id, r.assigned_recruiter_principal_id, r.position_title, s.name AS store_name, o.name AS org_name
-       FROM recruit_requests r JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id WHERE r.id = $1::uuid`, [requestId])).rows[0];
+       FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id WHERE r.id = $1::uuid`, [requestId])).rows[0];
     if (!request) return null;
     const access = await this.#access(c, principalId, request);
     if (!access.read) return null;
@@ -287,7 +287,7 @@ export class PostgresRecruitInterviewsStore {
                i.scheduled_at, i.duration_minutes, i.mode, i.status,
                (SELECT outcome FROM recruit_interview_evaluations WHERE interview_id = i.id ORDER BY version DESC LIMIT 1) AS outcome
              FROM recruit_interviews i JOIN recruit_pipeline_cards c ON c.id = i.card_id JOIN recruit_requests r ON r.id = c.request_id
-             JOIN organization_stores s ON s.id = r.store_id
+             LEFT JOIN organization_stores s ON s.id = r.store_id
              LEFT JOIN principals p ON p.id = c.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = c.person_principal_id LEFT JOIN recruit_fulltimers f ON f.id = c.fulltimer_id
              WHERE r.org_id = $1::text
                AND ($4::boolean OR c.person_principal_id IS NULL
@@ -328,7 +328,7 @@ export class PostgresRecruitInterviewsStore {
           `SELECT i.id, r.id AS request_id, r.position_title, r.org_id, o.name AS org_name, s.name AS store_name, COALESCE(pp.display_name, p.display_name, f.name) AS person_name,
              i.scheduled_at, i.duration_minutes, i.mode, i.status, e.outcome, e.rating
            FROM recruit_interviews i JOIN recruit_pipeline_cards c ON c.id = i.card_id JOIN recruit_requests r ON r.id = c.request_id
-           JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id
+           JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
            LEFT JOIN principals p ON p.id = c.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = c.person_principal_id LEFT JOIN recruit_fulltimers f ON f.id = c.fulltimer_id
            LEFT JOIN LATERAL (SELECT outcome, rating FROM recruit_interview_evaluations WHERE interview_id = i.id ORDER BY version DESC LIMIT 1) e ON true
            WHERE ($3::boolean OR c.person_principal_id IS NULL
@@ -354,7 +354,7 @@ export class PostgresRecruitInterviewsStore {
       `SELECT i.id, o.name AS org_name, s.name AS store_name, r.position_title, i.scheduled_at, i.duration_minutes, i.mode, i.location, i.status,
         (SELECT outcome FROM recruit_interview_evaluations WHERE interview_id = i.id ORDER BY version DESC LIMIT 1) AS outcome
        FROM recruit_interviews i JOIN recruit_pipeline_cards c ON c.id = i.card_id JOIN recruit_requests r ON r.id = c.request_id
-       JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id
+       JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        WHERE c.person_principal_id = $1::text ORDER BY i.scheduled_at DESC, i.id LIMIT 200`, [personId])).rows;
   }
 }
