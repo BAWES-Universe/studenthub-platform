@@ -87,6 +87,7 @@ function conflictHtml(current: EvaluationQuestionRecord, action: "update" | "ret
 
 function bankHtml(page: EvaluationBankPage, alert?: string): string {
   const departments = page.departments.map(d => `<section><h2>${esc(d.name)}</h2>`
+    + (d.questions.length > EVALUATION_QUESTIONS_MAX ? `<p role="alert">${d.questions.length} questions: an evaluation holds at most ${EVALUATION_QUESTIONS_MAX}, so staff cannot evaluate this department until some are retired or moved.</p>` : "")
     + (d.questions.length ? list(d.questions) : `<p>No questions for this department yet.</p>`) + `</section>`).join("");
   const unassigned = page.unassigned.length ? `<section><h2>Not asked in any department</h2>${list(page.unassigned)}</section>` : "";
   return `<main><h1>Candidate evaluations</h1><p>The questions staff answer when they evaluate a candidate, by department. `
@@ -190,6 +191,8 @@ function personHtml(page: PersonEvaluationsPage, form?: EvaluationFormPage, aler
 
 function formHtml(form: EvaluationFormPage): string {
   if (!form.questions.length) return `<p>${esc(departmentName(form.department))} has no questions yet, so it cannot be evaluated.</p>`;
+  if (form.questions.length > EVALUATION_QUESTIONS_MAX) return `<p role="alert">${esc(departmentName(form.department))} asks ${form.questions.length} questions, more than the ${EVALUATION_QUESTIONS_MAX} an evaluation holds, so it cannot be evaluated yet. `
+    + `An operator admin needs to retire some of its questions, or take them out of this department, in the <a href="${CANDIDATE_EVALUATIONS_PATH}">question bank</a>.</p>`;
   const questions = form.questions.map((q, i) => `<fieldset><legend>${i + 1}. ${esc(q.question)}</legend>`
     + `<input type="hidden" name="version:${esc(q.id)}" value="${esc(q.version)}">`
     + `<label>Rating (1 to 10) <input type="number" name="rating:${esc(q.id)}" min="1" max="10" required></label> `

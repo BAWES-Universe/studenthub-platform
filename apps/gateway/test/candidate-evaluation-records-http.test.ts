@@ -174,6 +174,12 @@ test("EVALREC_LIMIT the largest form a browser sends fits the request limit; an 
   const largest = `department=1&startDate=2026-12-01&endDate=2026-12-31&` + x.bank.map(q => `version:${q.id}=${q.version}&rating:${q.id}=10&answer:${q.id}=${answer}`).join("&");
   const res = await x.post("/people/alia", "s-staff", largest);
   assert.equal(res.status, 201, `EVALREC_LIMIT the largest form fits (${largest.length} bytes)`);
+  const full = await (await x.get("/people/alia?department=1", "s-staff", "text/html")).text();
+  assert.equal(full.match(/name="rating:/g)?.length, 200, "EVALREC_LIMIT 200 questions get the form");
+  x.bank.push({ id: id(2000), question: "One too many", departments: [1], version: "1" });
+  const over = await (await x.get("/people/alia?department=1", "s-staff", "text/html")).text();
+  assert.match(over, /<p role="alert">Sales Associate asks 201 questions, more than the 200 an evaluation holds, so it cannot be evaluated yet\. An operator admin needs to retire some of its questions, or take them out of this department, in the <a href="\/candidate-evaluations">question bank<\/a>\.<\/p>/, "EVALREC_LIMIT 201 questions: told why, no form");
+  assert.doesNotMatch(over, /name="rating:|Save evaluation/, "EVALREC_LIMIT 201 questions: told why, no form");
 });
 
 test("EVALREC_ORIGIN a cross-site or originless evaluation is forbidden and nothing is written", async (t) => {

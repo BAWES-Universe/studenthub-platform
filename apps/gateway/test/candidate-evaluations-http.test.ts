@@ -205,6 +205,14 @@ test("EVALBANK_EMPTY an empty bank says so, in the singular when there is one qu
   assert.match(await (await one.call("s-staff", "text/html")).text(), /1 question in the bank\./, "EVALBANK_EMPTY singular");
 });
 
+test("EVALBANK_TOO_MANY a department past the 200 questions an evaluation holds is flagged for the admins who can fix it", async (t) => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `q${i}`, question: `Q${i}`, departments: [2], version: "1" }));
+  const ok = await (await (await rig(t, many(200))).call("s-admin", "text/html")).text();
+  assert.doesNotMatch(ok, /an evaluation holds at most/, "EVALBANK_TOO_MANY 200 is fine");
+  const over = await (await (await rig(t, many(201))).call("s-admin", "text/html")).text();
+  assert.match(over, /<h2>IT<\/h2><p role="alert">201 questions: an evaluation holds at most 200, so staff cannot evaluate this department until some are retired or moved\.<\/p>/, "EVALBANK_TOO_MANY 201 flagged");
+});
+
 test("EVALBANK_OTHER other paths are left to the next handler", async (t) => {
   const x = await rig(t);
   const res = await fetch(`${x.base}/x`, { headers: { cookie: "__Host-studenthub_session=s-staff" } });

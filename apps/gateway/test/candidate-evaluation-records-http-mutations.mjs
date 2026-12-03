@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 const dist = new URL("../../../dist/apps/gateway/", import.meta.url), page = new URL("src/reports/candidate-evaluations-http.js", dist);
 const suite = fileURLToPath(new URL("test/candidate-evaluation-records-http.test.js", dist)), hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
+  [page, "offer a form the server will refuse", "EVALREC_LIMIT", "EVALREC_LIMIT 201 questions: told why, no form", "if (form.questions.length > EVALUATION_QUESTIONS_MAX)", "if (false)"],
   [page, "drop the version from the form", "EVALREC_LIST", "EVALREC_LIST form", '+ `<input type="hidden" name="version:${esc(q.id)}" value="${esc(q.version)}">`', ""],
   [page, "lose the answer limit on the form", "EVALREC_STALE", "EVALREC_STALE answers limited as the server checks", 'maxlength="${EVALUATION_ANSWER_MAX}"', 'maxlength="10000"'],
   [page, "show evaluations to everyone signed in", "EVALREC_HIDDEN", "EVALREC_HIDDEN /people/alia s-alia PUT", "if (!service || !person || !allowed || !id ||", "if (!service || !person || !id ||"],

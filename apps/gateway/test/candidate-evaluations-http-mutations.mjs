@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 const dist = new URL("../../../dist/apps/gateway/", import.meta.url), page = new URL("src/reports/candidate-evaluations-http.js", dist);
 const suite = fileURLToPath(new URL("test/candidate-evaluations-http.test.js", dist)), hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
+  [page, "hide a department past the limit", "EVALBANK_TOO_MANY", "EVALBANK_TOO_MANY 201 flagged", "(d.questions.length > EVALUATION_QUESTIONS_MAX ?", "(false ?"],
   [page, "show the bank to everyone signed in", "EVALBANK_HIDDEN", "EVALBANK_HIDDEN s-alia POST", "if (!service || !person || !allowed)", "if (!service || !person)"],
   [page, "let staff write to the bank", "EVALBANK_METHOD", "EVALBANK_METHOD read only", "if (!manager) {", "if (false) {"],
   [page, "answer any method", "EVALBANK_METHOD", "EVALBANK_METHOD other methods", 'if (req.method !== "GET") {\n        res.writeHead(405, { allow: "GET, POST" });\n        res.end();\n        return true;\n    }\n    const page = await service.bank(person);', "const page = await service.bank(person);"],
