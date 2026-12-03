@@ -1,14 +1,18 @@
 import { deflateSync, inflateSync } from "node:zlib";
+import { isArabicScript, visualLine } from "./arabic-text.js";
+import { NOTO_NASKH_ARABIC_BOLD, NOTO_NASKH_ARABIC_REGULAR } from "./fonts/noto-naskh-arabic.js";
 
 /**
  * A small PDF writer for StudentHub's own documents (ID cards, certificates): pages of filled
  * rectangles and circles, text in the PDF standard Helvetica fonts, and JPEG or PNG images. It
  * has no dependencies and writes PDF 1.4.
  *
- * Text is encoded in WinAnsi (Latin-1 plus a few signs), the only encoding the standard fonts
- * have without embedding a font. A character outside it is left out, and `encodable` tells a
- * caller whether a string survives whole, so it can choose another field. Arabic text needs an
- * embedded font and shaping, which this writer does not do.
+ * Latin text is encoded in WinAnsi (Latin-1 plus a few signs), the only encoding the standard
+ * fonts have without embedding a font; `encodable` tells a caller whether a string survives whole
+ * in it. Arabic is drawn in an embedded Noto Naskh Arabic (regular or bold, matching the Helvetica
+ * weight), shaped and ordered right to left by `arabic-text.ts`; the font is embedded only in a
+ * document that uses it, so a PDF without Arabic is unchanged. `writable` tells whether a string
+ * survives whole in either. Any other character is left out.
  */
 export type PdfFont = "regular" | "bold";
 export type Rgb = readonly [number, number, number];
@@ -38,10 +42,96 @@ export const encodable = (text: string): boolean => [...text.normalize("NFC")].e
 
 function encode(text: string): number[] { return [...text.normalize("NFC")].flatMap(ch => { const b = winAnsi(ch); return b === undefined ? [] : [b]; }); }
 
-/** Width of `text` at `size` points. Characters past ASCII count as the width of "n", near enough for layout. */
-export function textWidth(text: string, size: number, font: PdfFont = "regular"): number {
+/** An embedded TrueType font: its file, glyph ids by character, advance widths and the metrics a font descriptor needs. */
+interface TrueType {
+  readonly name: string; readonly file: Buffer; readonly glyphs: ReadonlyMap<number, number>; readonly advances: readonly number[];
+  /** The horizontal middle of each glyph's outline, to centre a mark on its letter. */
+  readonly middles: readonly number[];
+  readonly unitsPerEm: number; readonly ascent: number; readonly descent: number; readonly bbox: readonly [number, number, number, number];
+}
+function readTrueType(name: string, file: Buffer): TrueType {
+  const tables = new Map<string, number>();
+  for (let i = 0, n = file.readUInt16BE(4); i < n; i++) tables.set(file.toString("latin1", 12 + i * 16, 16 + i * 16), file.readUInt32BE(20 + i * 16));
+  const at = (tag: string) => { const o = tables.get(tag); if (o === undefined) throw new Error(`font has no ${tag} table`); return o; };
+  const head = at("head"), hhea = at("hhea"), hmtx = at("hmtx"), cmap = at("cmap");
+  // The Windows Unicode BMP subtable (platform 3, encoding 1), format 4.
+  let sub = -1;
+  for (let i = 0, n = file.readUInt16BE(cmap + 2); i < n; i++) {
+    const rec = cmap + 4 + i * 8;
+    if (file.readUInt16BE(rec) === 3 && file.readUInt16BE(rec + 2) === 1) sub = cmap + file.readUInt32BE(rec + 4);
+  }
+  if (sub < 0 || file.readUInt16BE(sub) !== 4) throw new Error("font has no format 4 Unicode cmap");
+  const segments = file.readUInt16BE(sub + 6) / 2, ends = sub + 14, starts = ends + segments * 2 + 2, deltas = starts + segments * 2, ranges = deltas + segments * 2;
+  const glyphs = new Map<number, number>();
+  for (let s = 0; s < segments; s++) {
+    const end = file.readUInt16BE(ends + s * 2), start = file.readUInt16BE(starts + s * 2), delta = file.readInt16BE(deltas + s * 2), range = file.readUInt16BE(ranges + s * 2);
+    for (let c = start; c <= end && c !== 0xffff; c++) {
+      const g = range === 0 ? (c + delta) & 0xffff : file.readUInt16BE(ranges + s * 2 + range + (c - start) * 2);
+      const glyph = range === 0 || g === 0 ? g : (g + delta) & 0xffff;
+      if (glyph) glyphs.set(c, glyph);
+    }
+  }
+  const metrics = file.readUInt16BE(hhea + 34), count = file.readUInt16BE(at("maxp") + 4), advances: number[] = [];
+  for (let g = 0; g < count; g++) advances.push(file.readUInt16BE(hmtx + Math.min(g, metrics - 1) * 4));
+  const loca = at("loca"), glyf = at("glyf"), long = file.readInt16BE(head + 50) === 1, middles: number[] = [];
+  for (let g = 0; g < count; g++) {
+    const start = long ? file.readUInt32BE(loca + g * 4) : file.readUInt16BE(loca + g * 2) * 2, end = long ? file.readUInt32BE(loca + g * 4 + 4) : file.readUInt16BE(loca + g * 2 + 2) * 2;
+    middles.push(end > start ? (file.readInt16BE(glyf + start + 2) + file.readInt16BE(glyf + start + 6)) / 2 : 0);
+  }
+  return {
+    name, file, glyphs, advances, middles, unitsPerEm: file.readUInt16BE(head + 18), ascent: file.readInt16BE(hhea + 4), descent: file.readInt16BE(hhea + 6),
+    bbox: [file.readInt16BE(head + 36), file.readInt16BE(head + 38), file.readInt16BE(head + 40), file.readInt16BE(head + 42)],
+  };
+}
+const ARABIC_SOURCES: Readonly<Record<PdfFont, readonly [string, string]>> = {
+  regular: ["STUDHA+NotoNaskhArabic-Regular", NOTO_NASKH_ARABIC_REGULAR], bold: ["STUDHB+NotoNaskhArabic-Bold", NOTO_NASKH_ARABIC_BOLD],
+};
+const arabicFonts = new Map<PdfFont, TrueType>();
+/** The Arabic font of a weight, read once. */
+function arabicFont(font: PdfFont): TrueType {
+  let found = arabicFonts.get(font);
+  if (!found) { const [name, data] = ARABIC_SOURCES[font]; found = readTrueType(name, inflateSync(Buffer.from(data, "base64"))); arabicFonts.set(font, found); }
+  return found;
+}
+const hasArabic = (text: string) => [...text].some(ch => isArabicScript(ch.codePointAt(0)!));
+
+/** Whether every character of `text` can be drawn: WinAnsi in Helvetica, or Arabic in the embedded font. */
+export const writable = (text: string): boolean => [...text.normalize("NFC")].every(ch => winAnsi(ch) !== undefined || (isArabicScript(ch.codePointAt(0)!) && arabicFont("regular").glyphs.has(ch.codePointAt(0)!)));
+
+/** A line with Arabic as drawn, left to right: runs of Helvetica bytes and of Arabic glyphs (with the text each glyph stands for). */
+type Glyph = { readonly id: number; readonly source: string; readonly mark: boolean };
+type Run = { readonly arabic: false; readonly bytes: number[] } | { readonly arabic: true; readonly glyphs: Glyph[] };
+function runs(text: string, font: PdfFont, direction?: "ltr" | "rtl"): Run[] {
+  const arabic = arabicFont(font), out: Run[] = [];
+  const items = visualLine(text.normalize("NFC"), direction);
+  const inArabic = (i: number) => { const cp = items[i]?.out.codePointAt(0); return cp !== undefined && isArabicScript(cp) && arabic.glyphs.has(cp); };
+  for (const [i, item] of items.entries()) {
+    // A space between two Arabic words is drawn in the Arabic font, so the words stay one run.
+    const cp = item.out.codePointAt(0)!, between = cp === 0x20 && inArabic(i - 1) && inArabic(i + 1);
+    const id = isArabicScript(cp) || between ? arabic.glyphs.get(cp) : undefined, last = out.at(-1);
+    if (id !== undefined) {
+      const glyph = { id, source: item.source, mark: arabic.advances[id] === 0 };
+      if (last?.arabic) last.glyphs.push(glyph); else out.push({ arabic: true, glyphs: [glyph] });
+      continue;
+    }
+    const byte = winAnsi(item.out);
+    if (byte === undefined) continue;
+    if (last && !last.arabic) last.bytes.push(byte); else out.push({ arabic: false, bytes: [byte] });
+  }
+  return out;
+}
+const helveticaWidth = (bytes: readonly number[], font: PdfFont) => {
   const table = font === "bold" ? HELVETICA_BOLD : HELVETICA;
-  return encode(text).reduce((sum, b) => sum + (b >= 32 && b <= 126 ? table[b - 32]! : table["n".charCodeAt(0) - 32]!), 0) * size / 1000;
+  return bytes.reduce((sum, b) => sum + (b >= 32 && b <= 126 ? table[b - 32]! : table["n".charCodeAt(0) - 32]!), 0);
+};
+const runWidth = (run: Run, font: PdfFont) => run.arabic
+  ? run.glyphs.reduce((sum, g) => sum + arabicFont(font).advances[g.id]! * 1000 / arabicFont(font).unitsPerEm, 0)
+  : helveticaWidth(run.bytes, font);
+
+/** Width of `text` at `size` points. Latin characters past ASCII count as the width of "n", near enough for layout. */
+export function textWidth(text: string, size: number, font: PdfFont = "regular"): number {
+  if (!hasArabic(text)) return helveticaWidth(encode(text), font) * size / 1000;
+  return runs(text, font).reduce((sum, run) => sum + runWidth(run, font), 0) * size / 1000;
 }
 
 /** `text` at the largest size from `size` down to `minSize` that fits `width`; cut with an ellipsis if even `minSize` is too wide. */
@@ -69,17 +159,43 @@ const circlePath = (cx: number, cy: number, r: number) => {
 export class PdfPage {
   readonly width: number; readonly height: number;
   readonly #ops: string[] = []; readonly images: PdfImage[] = [];
+  /** Arabic glyphs drawn on this page, by weight, with the text each stands for. */
+  readonly arabicGlyphs = new Map<PdfFont, Map<number, string>>();
   constructor(width: number, height: number) {
     if (!(width > 0 && height > 0 && width <= 14400 && height <= 14400)) throw new RangeError("invalid page size");
     this.width = width; this.height = height;
   }
   rect(x: number, y: number, w: number, h: number, fill: Rgb): this { this.#ops.push(`${color(fill)} rg ${num(x)} ${num(y)} ${num(w)} ${num(h)} re f`); return this; }
   circle(cx: number, cy: number, r: number, fill: Rgb): this { this.#ops.push(`${color(fill)} rg ${circlePath(cx, cy, r)} f`); return this; }
-  /** Text with its baseline at `y`; `align` places it left of, centred on or right of `x`. */
-  text(x: number, y: number, text: string, size: number, fill: Rgb, font: PdfFont = "regular", align: "left" | "center" | "right" = "left"): this {
-    const bytes = encode(text); if (!bytes.length) return this;
+  /**
+   * Text with its baseline at `y`; `align` places it left of, centred on or right of `x`. Text with
+   * Arabic is ordered by its first strong letter unless `direction` is given.
+   */
+  text(x: number, y: number, text: string, size: number, fill: Rgb, font: PdfFont = "regular", align: "left" | "center" | "right" = "left", direction?: "ltr" | "rtl"): this {
     const w = textWidth(text, size, font), left = align === "left" ? x : align === "center" ? x - w / 2 : x - w;
-    this.#ops.push(`BT /${font === "bold" ? "F2" : "F1"} ${num(size)} Tf ${color(fill)} rg ${num(left)} ${num(y)} Td ${pdfString(bytes)} Tj ET`);
+    if (!hasArabic(text)) {
+      const bytes = encode(text); if (!bytes.length) return this;
+      this.#ops.push(`BT /${font === "bold" ? "F2" : "F1"} ${num(size)} Tf ${color(fill)} rg ${num(left)} ${num(y)} Td ${pdfString(bytes)} Tj ET`);
+      return this;
+    }
+    const parts = runs(text, font, direction); if (!parts.length) return this;
+    let used = this.arabicGlyphs.get(font);
+    if (!used) { used = new Map(); this.arabicGlyphs.set(font, used); }
+    const shows = parts.map(run => {
+      if (!run.arabic) return `/${font === "bold" ? "F2" : "F1"} ${num(size)} Tf ${pdfString(run.bytes)} Tj`;
+      // A mark (no advance) is drawn centred over the letter before it, then the pen returns to after that letter.
+      const tt = arabicFont(font), scale = 1000 / tt.unitsPerEm, hex = (id: number) => `<${id.toString(16).padStart(4, "0")}>`, parts: string[] = [];
+      let letter: number | undefined;
+      for (const g of run.glyphs) {
+        if (!used.has(g.id)) used.set(g.id, g.source);
+        if (g.mark && letter !== undefined) {
+          const back = (tt.advances[letter]! / 2 + tt.middles[g.id]!) * scale - (tt.middles[letter]! - tt.advances[letter]! / 2) * scale;
+          parts.push(num(back), hex(g.id), num(-back));
+        } else { parts.push(hex(g.id)); if (!g.mark) letter = g.id; }
+      }
+      return `/${font === "bold" ? "A2" : "A1"} ${num(size)} Tf [${parts.join(" ")}] TJ`;
+    });
+    this.#ops.push(`BT ${color(fill)} rg ${num(left)} ${num(y)} Td ${shows.join(" ")} ET`);
     return this;
   }
   /** An image scaled to cover the box (cropped, not stretched), optionally clipped to the circle inside it. */
@@ -106,17 +222,39 @@ export function buildPdf(pages: readonly PdfPage[], title: string): Buffer {
   const objects: Buffer[] = [];
   const add = (body: Buffer | string) => objects.push(typeof body === "string" ? Buffer.from(body, "latin1") : body);
   const stream = (dict: string, data: Buffer) => Buffer.concat([Buffer.from(`<< ${dict} /Length ${data.length} >>\nstream\n`, "latin1"), data, Buffer.from("\nendstream", "latin1")]);
-  // 1 catalog, 2 pages, 3 and 4 fonts, 5 info; then per page: page, content, images.
+  // 1 catalog, 2 pages, 3 and 4 fonts, 5 info; then the Arabic fonts if drawn; then per page: page, content, images.
   add("<< /Type /Catalog /Pages 2 0 R >>");
   add("");
   add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
   add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
   add(`<< /Title ${pdfString(encode(title))} /Producer (StudentHub) >>`);
+  // The Arabic fonts, only when a page draws Arabic: each a Type 0 font over the embedded TrueType, with a ToUnicode map.
+  const arabicResources: string[] = [];
+  for (const font of ["regular", "bold"] as const) {
+    const used = new Map<number, string>();
+    for (const page of pages) for (const [id, source] of page.arabicGlyphs.get(font) ?? []) if (!used.has(id)) used.set(id, source);
+    if (!used.size) continue;
+    const tt = arabicFont(font), type0 = objects.length + 1, scale = 1000 / tt.unitsPerEm, ids = [...used.keys()].sort((a, b) => a - b);
+    add(`<< /Type /Font /Subtype /Type0 /BaseFont /${tt.name} /Encoding /Identity-H /DescendantFonts [${type0 + 1} 0 R] /ToUnicode ${type0 + 4} 0 R >>`);
+    add(`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${tt.name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${type0 + 2} 0 R /CIDToGIDMap /Identity /DW 1000 /W [${ids.map(id => `${id} [${num(tt.advances[id]! * scale)}]`).join(" ")}] >>`);
+    add(`<< /Type /FontDescriptor /FontName /${tt.name} /Flags 4 /FontBBox [${tt.bbox.map(v => num(v * scale)).join(" ")}] /ItalicAngle 0 /Ascent ${num(tt.ascent * scale)} /Descent ${num(tt.descent * scale)} /CapHeight ${num(tt.ascent * scale)} /StemV 80 /FontFile2 ${type0 + 3} 0 R >>`);
+    add(stream(`/Length1 ${tt.file.length} /Filter /FlateDecode`, deflateSync(tt.file)));
+    const hex = (text: string) => [...text].flatMap(ch => { const c = ch.codePointAt(0)!; return c > 0xffff ? [0xd800 + ((c - 0x10000) >> 10), 0xdc00 + ((c - 0x10000) & 0x3ff)] : [c]; }).map(u => u.toString(16).padStart(4, "0")).join("");
+    const chars: string[] = [];
+    for (let i = 0; i < ids.length; i += 100) {
+      const block = ids.slice(i, i + 100);
+      chars.push(`${block.length} beginbfchar\n${block.map(id => `<${id.toString(16).padStart(4, "0")}> <${hex(used.get(id)!)}>`).join("\n")}\nendbfchar`);
+    }
+    add(stream("", Buffer.from(["/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap", "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+      "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def", "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange", ...chars,
+      "endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"].join("\n"), "latin1")));
+    arabicResources.push(`/${font === "bold" ? "A2" : "A1"} ${type0} 0 R`);
+  }
   const kids: number[] = [];
   for (const page of pages) {
     const pageId = objects.length + 1, contentId = pageId + 1, firstImage = pageId + 2;
     const xobjects = page.images.map((_, i) => `/Im${i + 1} ${firstImage + i} 0 R`).join(" ");
-    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${num(page.width)} ${num(page.height)}] /Contents ${contentId} 0 R /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${xobjects ? ` /XObject << ${xobjects} >>` : ""} >> >>`);
+    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${num(page.width)} ${num(page.height)}] /Contents ${contentId} 0 R /Resources << /Font << /F1 3 0 R /F2 4 0 R${arabicResources.map(r => ` ${r}`).join("")} >>${xobjects ? ` /XObject << ${xobjects} >>` : ""} >> >>`);
     add(stream("", Buffer.from(page.content(), "latin1")));
     for (const image of page.images) add(stream(`/Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace ${image.colorSpace} /BitsPerComponent ${image.bits} /Filter /${image.filter}${image.decodeParms ? ` /DecodeParms ${image.decodeParms}` : ""}`, image.data));
     kids.push(pageId);
