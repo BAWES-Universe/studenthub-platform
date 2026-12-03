@@ -4,7 +4,7 @@ import { after, before, test } from "node:test";
 import pg from "pg";
 import { createPrincipal } from "@studenthub/contracts";
 import { PostgresAuthzStore, runMigrations } from "@studenthub/db";
-import { PostgresEvaluationBankStore } from "@studenthub/db/reports";
+import { EVALUATION_BANK_LOCK, PostgresEvaluationBankStore } from "@studenthub/db/reports";
 
 const URL = process.env.DATABASE_URL ?? "";
 let pool: pg.Pool, store: PostgresEvaluationBankStore, staff: string, person: string;
@@ -127,15 +127,18 @@ test("EVALBANK_RACE a retire and an edit from the same form never both land", as
   else assert.deepEqual(results[0], { conflict: { id: made.id, question: "Race edited", departments: [2, 3], version: await version(made.id) } });
 });
 
+const answer = async (questionId: string, rating: number, text: string) => ({ questionId, version: await version(questionId), rating, answer: text });
+const retireDepartment = (dept: number) => pool.query("UPDATE candidate_evaluation_questions q SET retired_at = clock_timestamp() FROM candidate_evaluation_question_departments d WHERE d.question_id = q.id AND d.department = $1 AND q.retired_at IS NULL", [dept]);
+
 test("EVALREC_STORE an evaluation saves with the department's questions in bank order, keeps their wording, and lists newest first", async () => {
   const dept = 4;
-  await pool.query("UPDATE candidate_evaluation_questions q SET retired_at = clock_timestamp() FROM candidate_evaluation_question_departments d WHERE d.question_id = q.id AND d.department = $1 AND q.retired_at IS NULL", [dept]);
+  await retireDepartment(dept);
   const a = await store.create({ question: "First asked", departments: [dept] }, staff);
   const b = await store.create({ question: "Second asked", departments: [dept, 1] }, staff);
-  assert.deepEqual(await store.departmentQuestions(dept), [{ id: a.id, question: "First asked" }, { id: b.id, question: "Second asked" }]);
+  assert.deepEqual(await store.departmentQuestions(dept), [{ id: a.id, question: "First asked", version: await version(a.id) }, { id: b.id, question: "Second asked", version: await version(b.id) }]);
   assert.deepEqual(await store.person(person), { name: null });
   assert.equal(await store.person(`missing-${randomUUID()}`), undefined);
-  const values = { department: dept, startDate: "2026-11-01", endDate: "2026-11-30", answers: [{ questionId: b.id, rating: 6, answer: "Fine" }, { questionId: a.id, rating: 9, answer: "Great" }] };
+  const values = { department: dept, startDate: "2026-11-01", endDate: "2026-11-30", answers: [await answer(b.id, 6, "Fine"), await answer(a.id, 9, "Great")] };
   const made = await store.createEvaluation(person, values, staff);
   assert.ok("id" in made);
   assert.equal(await store.update(a.id, await version(a.id), { question: "First asked, reworded", departments: [dept] }), true);
@@ -144,7 +147,7 @@ test("EVALREC_STORE an evaluation saves with the department's questions in bank 
     id: made.id, department: dept, startDate: "2026-11-01", endDate: "2026-11-30", staffName: null, createdAt: "x", averageRating: "7.5", personId: person, personName: null,
     answers: [{ question: "First asked", rating: 9, answer: "Great" }, { question: "Second asked", rating: 6, answer: "Fine" }],
   });
-  const later = await store.createEvaluation(person, { ...values, answers: [{ questionId: b.id, rating: 10, answer: "Better" }, { questionId: a.id, rating: 10, answer: "Best" }] }, staff);
+  const later = await store.createEvaluation(person, { ...values, answers: [await answer(b.id, 10, "Better"), await answer(a.id, 10, "Best")] }, staff);
   assert.ok("id" in later);
   assert.deepEqual((await store.forPerson(person)).filter(e => [made.id, later.id].includes(e.id)).map(e => [e.id, e.averageRating]), [[later.id, "10.0"], [made.id, "7.5"]]);
   assert.equal(await store.get(randomUUID()), undefined);
@@ -152,17 +155,68 @@ test("EVALREC_STORE an evaluation saves with the department's questions in bank 
 
 test("EVALREC_GUARD an evaluation needs exactly the department's live questions and a known person; refusals write nothing", async () => {
   const dept = 5;
-  await pool.query("UPDATE candidate_evaluation_questions q SET retired_at = clock_timestamp() FROM candidate_evaluation_question_departments d WHERE d.question_id = q.id AND d.department = $1 AND q.retired_at IS NULL", [dept]);
+  await retireDepartment(dept);
   const a = await store.create({ question: "Only question", departments: [dept] }, staff);
   const other = await store.create({ question: "Elsewhere", departments: [2] }, staff);
   const base = { department: dept, startDate: "2026-11-01", endDate: "2026-11-02" };
   const count = async () => (await pool.query("SELECT count(*)::int AS n FROM candidate_evaluations WHERE department = $1", [dept])).rows[0].n as number;
   const before = await count();
   assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [] }, staff), { refused: "questions_changed" }, "nothing answered");
-  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [{ questionId: other.id, rating: 5, answer: "x" }] }, staff), { refused: "questions_changed" }, "another department's question");
-  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [{ questionId: a.id, rating: 5, answer: "x" }, { questionId: other.id, rating: 5, answer: "x" }] }, staff), { refused: "questions_changed" }, "an extra question");
-  assert.deepEqual(await store.createEvaluation(`missing-${randomUUID()}`, { ...base, answers: [{ questionId: a.id, rating: 5, answer: "x" }] }, staff), { refused: "unknown_person" });
-  assert.equal(await store.retire(a.id, await version(a.id)), true);
-  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [{ questionId: a.id, rating: 5, answer: "x" }] }, staff), { refused: "questions_changed" }, "a question retired while the form was open");
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [await answer(other.id, 5, "x")] }, staff), { refused: "questions_changed" }, "another department's question");
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [await answer(a.id, 5, "x"), await answer(other.id, 5, "x")] }, staff), { refused: "questions_changed" }, "an extra question");
+  assert.deepEqual(await store.createEvaluation(`missing-${randomUUID()}`, { ...base, answers: [await answer(a.id, 5, "x")] }, staff), { refused: "unknown_person" });
+  const shown = await answer(a.id, 5, "x");
+  assert.equal(await store.retire(a.id, shown.version), true);
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: [shown] }, staff), { refused: "questions_changed" }, "a question retired while the form was open");
   assert.equal(await count(), before, "refusals wrote nothing");
 });
+
+test("EVALREC_STALE a question reworded while the form was open refuses the save and writes nothing; the form as now shown saves", async () => {
+  const dept = 3;
+  await retireDepartment(dept);
+  const a = await store.create({ question: "Handles complaints", departments: [dept] }, staff);
+  const b = await store.create({ question: "Keeps call notes", departments: [dept] }, staff);
+  const shown = [await answer(a.id, 8, "Calmly"), await answer(b.id, 7, "Usually")];
+  assert.equal(await store.update(a.id, shown[0]!.version, { question: "Handles complaints within a day", departments: [dept] }), true, "reworded, same departments");
+  const base = { department: dept, startDate: "2026-11-01", endDate: "2026-11-02" };
+  const count = async () => (await pool.query("SELECT count(*)::int AS n FROM candidate_evaluations WHERE department = $1", [dept])).rows[0].n as number;
+  const before = await count();
+  assert.deepEqual(await store.createEvaluation(person, { ...base, answers: shown }, staff), { refused: "questions_changed" }, "stale wording refused");
+  assert.equal(await count(), before, "nothing written");
+  const fresh = await store.createEvaluation(person, { ...base, answers: [await answer(a.id, 8, "Calmly"), shown[1]!] }, staff);
+  assert.ok("id" in fresh, "the form as now shown saves");
+  assert.deepEqual((await store.get(fresh.id))!.answers.map(x => x.question), ["Handles complaints within a day", "Keeps call notes"], "with the wording shown");
+});
+
+test("EVALREC_LOCK a bank change and an evaluation save never overlap: a new question waits for the save, and the save waits for a bank change", async () => {
+  const dept = 2;
+  await retireDepartment(dept);
+  const a = await store.create({ question: "Explains the product", departments: [dept] }, staff);
+  const settled = async (p: Promise<unknown>) => Promise.race([p.then(() => true, () => true), new Promise(r => setTimeout(() => r(false), 300))]);
+  // An evaluation save in progress holds the bank lock shared: a question joining the department waits.
+  const saving = await pool.connect(), changing = await pool.connect();
+  try {
+    await saving.query("BEGIN"); await saving.query("SELECT pg_advisory_xact_lock_shared($1)", [EVALUATION_BANK_LOCK]);
+    const joining = store.create({ question: "Upsells accessories", departments: [dept] }, staff);
+    const moving = store.update(a.id, await version(a.id), { question: "Explains the product", departments: [dept, 1] });
+    const joined = await settled(joining), moved = await settled(moving);
+    await saving.query("COMMIT");
+    assert.equal(joined, false, "a new question waits for the save");
+    assert.equal(moved, false, "an edit waits for the save");
+    await joining; assert.equal(await moving, true);
+    // A bank change in progress holds it exclusively: a save waits, then sees the new question and refuses the stale form.
+    const shown = [await answer(a.id, 6, "Clearly")];
+    await changing.query("BEGIN"); await changing.query("SELECT pg_advisory_xact_lock($1)", [EVALUATION_BANK_LOCK]);
+    const joins = randomUUID();
+    await changing.query("INSERT INTO candidate_evaluation_questions(id, question) VALUES($1, 'Joins mid-save')", [joins]);
+    await changing.query("INSERT INTO candidate_evaluation_question_departments(question_id, department) VALUES($1, $2)", [joins, dept]);
+    const save = store.createEvaluation(person, { department: dept, startDate: "2026-11-01", endDate: "2026-11-02", answers: shown }, staff);
+    const waited = !(await settled(save));
+    await changing.query("COMMIT");
+    assert.ok(waited, "the save waits for the bank change");
+    assert.deepEqual(await save, { refused: "questions_changed" }, "and then refuses: a question joined the department");
+  } finally {
+    for (const c of [saving, changing]) { await c.query("ROLLBACK").catch(() => undefined); c.release(); }
+  }
+});
+

@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 const dist = new URL("../../../dist/apps/gateway/", import.meta.url), page = new URL("src/reports/candidate-evaluations-http.js", dist);
 const suite = fileURLToPath(new URL("test/candidate-evaluation-records-http.test.js", dist)), hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
+  [page, "drop the version from the form", "EVALREC_LIST", "EVALREC_LIST form", '+ `<input type="hidden" name="version:${esc(q.id)}" value="${esc(q.version)}">`', ""],
+  [page, "lose the answer limit on the form", "EVALREC_STALE", "EVALREC_STALE answers limited as the server checks", 'maxlength="${EVALUATION_ANSWER_MAX}"', 'maxlength="10000"'],
   [page, "show evaluations to everyone signed in", "EVALREC_HIDDEN", "EVALREC_HIDDEN /people/alia s-alia PUT", "if (!service || !person || !allowed || !id ||", "if (!service || !person || !id ||"],
   [page, "answer nested paths", "EVALREC_HIDDEN", "EVALREC_HIDDEN nested path", '|| id.includes("/") ||', "||"],
   [page, "drop the person name escaping", "EVALREC_LIST", "EVALREC_LIST escaped name", 'const nameOf = (name) => esc(name ?? "Unnamed person");', 'const nameOf = (name) => name ?? "Unnamed person";'],

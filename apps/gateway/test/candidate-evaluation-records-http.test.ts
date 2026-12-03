@@ -11,6 +11,7 @@ const E1 = "00000000-0000-4000-8000-0000000000e1";
 const BANK = [{ id: Q1, question: "Greets <customers>", departments: [1], version: "1" }, { id: Q2, question: "Knows the range", departments: [1], version: "1" }, { id: Q3, question: "Answers calls", departments: [3], version: "1" }];
 
 async function rig(t: TestContext) {
+  const live = BANK.map(q => ({ ...q }));
   const saved = new Map<string, EvaluationDetail>();
   saved.set(E1, { id: E1, personId: "alia", personName: "Alia <A>", department: 1, startDate: "2026-11-01", endDate: "2026-11-30", staffName: "Sara", createdAt: "2026-12-01 10:00", averageRating: "8.5",
     answers: [{ question: "Greets <customers>", rating: 9, answer: "Always\nwarm" }, { question: "Knows the range", rating: 8, answer: "Mostly" }] });
@@ -19,15 +20,15 @@ async function rig(t: TestContext) {
     async person(id) { return id === "alia" ? { name: "Alia <A>" } : id === "a b" ? { name: "Spaced" } : id === "a/b" ? { name: "Slashed" } : undefined; },
     async forPerson(id) { return [...saved.values()].filter(e => e.personId === id).map(({ answers: _a, personId: _p, personName: _n, ...s }) => s); },
     async get(id) { return saved.get(id); },
-    async departmentQuestions(d) { return BANK.filter(q => q.departments.includes(d)).map(({ id, question }) => ({ id, question })); },
+    async departmentQuestions(d) { return live.filter(q => q.departments.includes(d)).map(({ id, question, version }) => ({ id, question, version })); },
     async createEvaluation(personId, v: EvaluationValues, staff) {
       writes++;
       if (personId !== "alia") return { refused: "unknown_person" };
-      const live = BANK.filter(q => q.departments.includes(v.department));
-      if (live.length !== v.answers.length || live.some(q => !v.answers.some(a => a.questionId === q.id))) return { refused: "questions_changed" };
+      const asked = live.filter(q => q.departments.includes(v.department));
+      if (asked.length !== v.answers.length || asked.some(q => !v.answers.some(a => a.questionId === q.id && a.version === q.version))) return { refused: "questions_changed" };
       const id = `00000000-0000-4000-8000-${String(saved.size + 1).padStart(12, "0")}`;
       saved.set(id, { id, personId, personName: "Alia <A>", department: v.department, startDate: v.startDate, endDate: v.endDate, staffName: staff, createdAt: "2026-12-02 10:00", averageRating: "0.0",
-        answers: live.map(q => ({ question: q.question, rating: v.answers.find(a => a.questionId === q.id)!.rating, answer: v.answers.find(a => a.questionId === q.id)!.answer })) });
+        answers: asked.map(q => ({ question: q.question, rating: v.answers.find(a => a.questionId === q.id)!.rating, answer: v.answers.find(a => a.questionId === q.id)!.answer })) });
       return { id };
     },
   };
@@ -47,9 +48,9 @@ async function rig(t: TestContext) {
     fetch(`${root}${path}`, { method, headers: { ...(session ? { cookie: `__Host-studenthub_session=${session}` } : {}), accept } });
   const post = (path: string, session: string | undefined, body: string, headers: Record<string, string> = {}) => fetch(`${root}${path}`, { method: "POST", redirect: "manual", body,
     headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://studenthub.example", accept: "application/json", ...(session ? { cookie: `__Host-studenthub_session=${session}` } : {}), ...headers } });
-  return { get, post, saved, writes: () => writes };
+  return { get, post, saved, bank: live, root, writes: () => writes };
 }
-const FULL = `department=1&startDate=2026-12-01&endDate=2026-12-31&rating:${Q1}=9&answer:${Q1}=Warm&rating:${Q2}=7&answer:${Q2}=Learning`;
+const FULL = `department=1&startDate=2026-12-01&endDate=2026-12-31&version:${Q1}=1&rating:${Q1}=9&answer:${Q1}=Warm&version:${Q2}=1&rating:${Q2}=7&answer:${Q2}=Learning`;
 
 test("EVALREC_LIST staff see a person's evaluations, escaped, with the department picker and the chosen department's form", async (t) => {
   const x = await rig(t);
@@ -61,7 +62,7 @@ test("EVALREC_LIST staff see a person's evaluations, escaped, with the departmen
   assert.doesNotMatch(html, /name="rating:/, "EVALREC_LIST no form until a department is chosen");
   const form = await (await x.get("/people/alia?department=1", "s-staff", "text/html")).text();
   assert.match(form, /<option value="1" selected>Sales Associate<\/option>/, "EVALREC_LIST form");
-  assert.match(form, new RegExp(`<legend>1\\. Greets &lt;customers&gt;</legend><label>Rating \\(1 to 10\\) <input type="number" name="rating:${Q1}"`), "EVALREC_LIST form");
+  assert.match(form, new RegExp(`<legend>1\\. Greets &lt;customers&gt;</legend><input type="hidden" name="version:${Q1}" value="1"><label>Rating \\(1 to 10\\) <input type="number" name="rating:${Q1}"`), "EVALREC_LIST form");
   assert.match(form, new RegExp(`name="answer:${Q2}"`), "EVALREC_LIST form");
   assert.doesNotMatch(form, new RegExp(Q3), "EVALREC_LIST form only asks the department's questions");
   const empty = await (await x.get("/people/alia?department=2", "s-staff", "text/html")).text();
@@ -119,8 +120,10 @@ test("EVALREC_REFUSE bad evaluations are refused, say why, and keep the form", a
     [FULL.replace(`rating:${Q1}=9`, `rating:${Q1}=11`), { status: "invalid", field: "invalid_rating" }],
     [FULL.replace(`rating:${Q1}=9`, `rating:${Q1}=0`), { status: "invalid", field: "invalid_rating" }],
     [FULL.replace(`answer:${Q1}=Warm`, `answer:${Q1}=+`), { status: "invalid", field: "invalid_answer" }],
-    [FULL.replace(`&rating:${Q2}=7&answer:${Q2}=Learning`, ""), { status: "invalid", field: "questions_changed" }],
-    [`${FULL}&rating:${Q3}=5&answer:${Q3}=Extra`, { status: "invalid", field: "questions_changed" }],
+    [FULL.replace(`&version:${Q2}=1&rating:${Q2}=7&answer:${Q2}=Learning`, ""), { status: "invalid", field: "questions_changed" }],
+    [`${FULL}&version:${Q3}=1&rating:${Q3}=5&answer:${Q3}=Extra`, { status: "invalid", field: "questions_changed" }],
+    [FULL.replace(`version:${Q1}=1&`, ""), { status: "invalid", field: "questions_changed" }],
+    [FULL.replace(`answer:${Q1}=Warm`, `answer:${Q1}=${"x".repeat(1001)}`), { status: "invalid", field: "invalid_answer" }],
     [`${FULL}&department=2`, { status: "invalid", field: "form" }],
     [`${FULL}&other=1`, { status: "invalid", field: "form" }],
   ];
@@ -137,6 +140,40 @@ test("EVALREC_REFUSE bad evaluations are refused, say why, and keep the form", a
   assert.match(html, new RegExp(`name="rating:${Q1}"`), "EVALREC_REFUSE html keeps the form");
   const unknown = await x.post("/people/nobody", "s-staff", FULL);
   assert.equal(unknown.status, 404, "EVALREC_REFUSE unknown person");
+});
+
+test("EVALREC_STALE the form carries each question's version; a question reworded meanwhile refuses the save, and the form as now shown saves", async (t) => {
+  const x = await rig(t);
+  const form = await (await x.get("/people/alia?department=1", "s-staff", "text/html")).text();
+  assert.match(form, new RegExp(`<input type="hidden" name="version:${Q1}" value="1"><label>Rating \\(1 to 10\\) <input type="number" name="rating:${Q1}"`), "EVALREC_STALE form carries the version");
+  assert.match(form, new RegExp(`<textarea name="answer:${Q1}" maxlength="1000" required>`), "EVALREC_STALE answers limited as the server checks");
+  x.bank[0]!.question = "Greets customers by name"; x.bank[0]!.version = "2";
+  const stale = await x.post("/people/alia", "s-staff", FULL);
+  assert.equal(stale.status, 400, "EVALREC_STALE refused");
+  assert.deepEqual(await stale.json(), { status: "invalid", field: "questions_changed" }, "EVALREC_STALE refused");
+  assert.equal(x.saved.size, 1, "EVALREC_STALE nothing written");
+  const again = await x.post("/people/alia", "s-staff", FULL, { accept: "text/html" });
+  assert.match(await again.text(), /<p role="alert">The department&#39;s questions changed while the form was open\. Start the evaluation again\.<\/p>.*Greets customers by name.*name="version:[^"]+" value="2"/s, "EVALREC_STALE the fresh form");
+  const fresh = await x.post("/people/alia", "s-staff", FULL.replace(`version:${Q1}=1`, `version:${Q1}=2`));
+  assert.equal(fresh.status, 201, "EVALREC_STALE the form as now shown saves");
+  const { id } = await fresh.json() as { id: string };
+  assert.equal(x.saved.get(id)!.answers[0]!.question, "Greets customers by name", "EVALREC_STALE saved with the wording shown");
+});
+
+test("EVALREC_LIMIT the largest form a browser sends fits the request limit; an oversized one, chunked or not, gets 400", async (t) => {
+  const x = await rig(t);
+  const big = new TextEncoder().encode(FULL.replace(`answer:${Q1}=Warm`, `answer:${Q1}=${"x".repeat(2_000_000)}`));
+  const chunked = await fetch(`${x.root}/people/alia`, { method: "POST", body: new ReadableStream({ start(c) { for (let i = 0; i < big.length; i += 65536) c.enqueue(big.slice(i, i + 65536)); c.close(); } }), duplex: "half",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://studenthub.example", accept: "application/json", cookie: "__Host-studenthub_session=s-staff" } } as RequestInit);
+  assert.equal(chunked.status, 400, "EVALREC_LIMIT oversized chunked");
+  assert.deepEqual(await chunked.json(), { status: "invalid", field: "form" }, "EVALREC_LIMIT oversized chunked");
+  // Two hundred questions, each answer 1,000 three-byte characters, every byte percent-encoded.
+  const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  x.bank.splice(0, x.bank.length, ...Array.from({ length: 200 }, (_, i) => ({ id: id(1000 + i), question: `Q${i}`, departments: [1], version: "12345678901234567890" })));
+  const answer = encodeURIComponent("\u20ac".repeat(1000));
+  const largest = `department=1&startDate=2026-12-01&endDate=2026-12-31&` + x.bank.map(q => `version:${q.id}=${q.version}&rating:${q.id}=10&answer:${q.id}=${answer}`).join("&");
+  const res = await x.post("/people/alia", "s-staff", largest);
+  assert.equal(res.status, 201, `EVALREC_LIMIT the largest form fits (${largest.length} bytes)`);
 });
 
 test("EVALREC_ORIGIN a cross-site or originless evaluation is forbidden and nothing is written", async (t) => {

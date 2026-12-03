@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { EVALUATION_DEPARTMENTS, type EvaluationBankPage, type EvaluationQuestionInput, type EvaluationQuestionRecord, type EvaluationQuestionRefusal, type EvaluationQuestionWriteResult } from "../../../../packages/reports/src/candidate-evaluations.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
-import type { EvaluationDetail, EvaluationFormPage, EvaluationInput, EvaluationRefusal, PersonEvaluationsPage } from "../../../../packages/reports/src/candidate-evaluation-records.js";
+import { EVALUATION_ANSWER_MAX, EVALUATION_QUESTIONS_MAX, type EvaluationDetail, type EvaluationFormPage, type EvaluationInput, type EvaluationRefusal, type PersonEvaluationsPage } from "../../../../packages/reports/src/candidate-evaluation-records.js";
 
 /**
  * GET /candidate-evaluations: the candidate evaluation question bank (contract A-30), for
@@ -166,10 +166,11 @@ const EVALUATION_REFUSAL: { readonly [K in EvaluationRefusal]: string } = {
   invalid_department: "Choose a department from the list.",
   invalid_dates: "Enter a start and end date; the period cannot end before it starts.",
   invalid_rating: "Rate every question from 1 to 10.",
-  invalid_answer: "Answer every question, in at most 10,000 characters.",
+  invalid_answer: `Answer every question, in at most ${EVALUATION_ANSWER_MAX.toLocaleString("en")} characters.`,
   duplicate_question: "Each question can be answered once.",
   unknown_person: "That person no longer exists.",
   questions_changed: "The department's questions changed while the form was open. Start the evaluation again.",
+  too_many_questions: `An evaluation holds at most ${EVALUATION_QUESTIONS_MAX} questions; retire some of this department's questions first.`,
 };
 const departmentName = (code: number) => EVALUATION_DEPARTMENTS.find(d => d.code === code)?.name ?? "Unknown department";
 const personPath = (personId: string) => `${PEOPLE}${encodeURIComponent(personId)}`;
@@ -190,8 +191,9 @@ function personHtml(page: PersonEvaluationsPage, form?: EvaluationFormPage, aler
 function formHtml(form: EvaluationFormPage): string {
   if (!form.questions.length) return `<p>${esc(departmentName(form.department))} has no questions yet, so it cannot be evaluated.</p>`;
   const questions = form.questions.map((q, i) => `<fieldset><legend>${i + 1}. ${esc(q.question)}</legend>`
+    + `<input type="hidden" name="version:${esc(q.id)}" value="${esc(q.version)}">`
     + `<label>Rating (1 to 10) <input type="number" name="rating:${esc(q.id)}" min="1" max="10" required></label> `
-    + `<label>Answer <textarea name="answer:${esc(q.id)}" maxlength="10000" required></textarea></label></fieldset>`).join("");
+    + `<label>Answer <textarea name="answer:${esc(q.id)}" maxlength="${EVALUATION_ANSWER_MAX}" required></textarea></label></fieldset>`).join("");
   return `<form method="post" action="${personPath(form.personId)}"><h3>${esc(departmentName(form.department))}</h3>`
     + `<input type="hidden" name="department" value="${form.department}">`
     + `<label>From <input type="date" name="startDate" required></label> <label>To <input type="date" name="endDate" required></label>`
@@ -207,23 +209,26 @@ function evaluationHtml(e: EvaluationDetail): string {
     + `<p><a href="${personPath(e.personId)}">All evaluations of this person</a></p></main>`;
 }
 
-// Up to 100 answers of 10,000 3-byte characters, percent-encoded, would be far larger; 2 MiB covers a full department form with room.
-const EVALUATION_LIMIT = 2 * 1024 * 1024;
-const ANSWER_KEY = /^(rating|answer):([0-9a-f-]{36})$/i;
+// The largest form a browser sends: the most questions an evaluation holds, each answer at its
+// length limit in 3-byte characters, every byte percent-encoded (9 characters a UTF-16 unit), plus
+// each question's three keys, its rating and version, and the department and dates.
+const EVALUATION_LIMIT = EVALUATION_QUESTIONS_MAX * (EVALUATION_ANSWER_MAX * 9 + 3 * 46 + 2 + 20) + 1024;
+const ANSWER_KEY = /^(rating|answer|version):([0-9a-f-]{36})$/i;
 /** The POST body as an evaluation, or null when it is not a single well-formed urlencoded form of the known keys, each once. */
 async function evaluationBody(req: IncomingMessage): Promise<EvaluationInput | null> {
   if (!/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "") || Number(req.headers["content-length"]) > EVALUATION_LIMIT) { req.resume(); return null; }
-  req.setEncoding("utf8"); let raw = "";
-  for await (const chunk of req) { raw += chunk; if (Buffer.byteLength(raw) > EVALUATION_LIMIT) return null; }
+  req.setEncoding("utf8"); let raw = "", size = 0, over = false;
+  for await (const chunk of req) { if (over) continue; size += Buffer.byteLength(chunk); if (size > EVALUATION_LIMIT) { over = true; raw = ""; } else raw += chunk; }
+  if (over) return null;
   const params = new URLSearchParams(raw), keys = [...params.keys()];
   if (new Set(keys).size !== keys.length) return null;
-  const answers = new Map<string, { rating: string; answer: string }>();
+  const answers = new Map<string, { rating: string; answer: string; version: string }>();
   for (const key of keys) {
     if (key === "department" || key === "startDate" || key === "endDate") continue;
     const m = ANSWER_KEY.exec(key);
     if (!m) return null;
-    const entry = answers.get(m[2]!.toLowerCase()) ?? { rating: "", answer: "" };
-    entry[m[1]!.toLowerCase() as "rating" | "answer"] = params.get(key)!;
+    const entry = answers.get(m[2]!.toLowerCase()) ?? { rating: "", answer: "", version: "" };
+    entry[m[1]!.toLowerCase() as "rating" | "answer" | "version"] = params.get(key)!;
     answers.set(m[2]!.toLowerCase(), entry);
   }
   return { department: params.get("department") ?? "", startDate: params.get("startDate") ?? "", endDate: params.get("endDate") ?? "",

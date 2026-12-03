@@ -16,9 +16,16 @@ export type EvaluationQuestionWriteRefusal = { refused: "unknown" | "retired" } 
 const VERSION_SQL = "(floor(extract(epoch FROM q.updated_at) * 1000000))::bigint::text";
 // Every write moves updated_at strictly forward, even if the clock stalls, so a version never repeats.
 const NEXT_UPDATED_AT = "GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')";
+/**
+ * The bank's lock: every change to the bank (a question added, reworded, moved or retired) holds it
+ * exclusively, and saving an evaluation holds it shared, so the department's set of questions and
+ * their versions cannot change between the save's check and its insert, including by a new
+ * question joining the department. Taken first in each transaction, before any row lock.
+ */
+export const EVALUATION_BANK_LOCK = 3_059_000_001;
 export interface EvaluationWrite {
   readonly department: number; readonly startDate: string; readonly endDate: string;
-  readonly answers: readonly { readonly questionId: string; readonly rating: number; readonly answer: string }[];
+  readonly answers: readonly { readonly questionId: string; readonly version: string; readonly rating: number; readonly answer: string }[];
 }
 export interface EvaluationSummaryRow {
   readonly id: string; readonly department: number; readonly startDate: string; readonly endDate: string;
@@ -93,6 +100,7 @@ export class PostgresEvaluationBankStore {
   async create(values: EvaluationQuestionWrite, actor: string): Promise<{ id: string }> {
     const id = randomUUID();
     await this.#transaction(async c => {
+      await c.query("SELECT pg_advisory_xact_lock($1)", [EVALUATION_BANK_LOCK]);
       await c.query("INSERT INTO candidate_evaluation_questions(id, question, created_by_principal_id) VALUES($1::uuid, $2, $3)", [id, values.question, actor]);
       await this.#departments(c, id, values.departments);
     });
@@ -101,6 +109,7 @@ export class PostgresEvaluationBankStore {
 
   async update(id: string, version: string, values: EvaluationQuestionWrite): Promise<true | EvaluationQuestionWriteRefusal> {
     return this.#transaction(async c => {
+      await c.query("SELECT pg_advisory_xact_lock($1)", [EVALUATION_BANK_LOCK]);
       const refused = await this.#lock(c, id, version);
       if (refused) return refused;
       await c.query(`UPDATE candidate_evaluation_questions SET question = $2, updated_at = ${NEXT_UPDATED_AT} WHERE id = $1::uuid`, [id, values.question]);
@@ -111,6 +120,7 @@ export class PostgresEvaluationBankStore {
 
   async retire(id: string, version: string): Promise<true | EvaluationQuestionWriteRefusal> {
     return this.#transaction(async c => {
+      await c.query("SELECT pg_advisory_xact_lock($1)", [EVALUATION_BANK_LOCK]);
       const refused = await this.#lock(c, id, version);
       if (refused) return refused;
       await c.query(`UPDATE candidate_evaluation_questions SET retired_at = clock_timestamp(), updated_at = ${NEXT_UPDATED_AT} WHERE id = $1::uuid`, [id]);
@@ -140,26 +150,27 @@ export class PostgresEvaluationBankStore {
     return { ...row, answers };
   }
 
-  async departmentQuestions(department: number): Promise<{ id: string; question: string }[]> {
-    return (await this.#pool.query<{ id: string; question: string }>(
-      `SELECT q.id::text AS id, q.question FROM candidate_evaluation_questions q JOIN candidate_evaluation_question_departments d ON d.question_id = q.id
+  async departmentQuestions(department: number): Promise<{ id: string; question: string; version: string }[]> {
+    return (await this.#pool.query<{ id: string; question: string; version: string }>(
+      `SELECT q.id::text AS id, q.question, ${VERSION_SQL} AS version FROM candidate_evaluation_questions q JOIN candidate_evaluation_question_departments d ON d.question_id = q.id
        WHERE d.department = $1 AND q.retired_at IS NULL ORDER BY q.created_at, q.id`, [department])).rows;
   }
 
   /**
-   * Writes the evaluation and its answers in one transaction. The department's live questions are
-   * read under a share lock, so a retire or edit waits until the evaluation is saved, and the
-   * answers must be exactly those questions; each answer keeps the wording it was asked with,
-   * in bank order.
+   * Writes the evaluation and its answers in one transaction, holding the bank's lock shared so no
+   * question can join, leave or change in the department meanwhile. The answers must be exactly the
+   * department's live questions, each at the version the form showed; each answer keeps the wording
+   * it was asked with, in bank order.
    */
   async createEvaluation(personId: string, values: EvaluationWrite, staff: string): Promise<{ id: string } | { refused: "unknown_person" | "questions_changed" }> {
     return this.#transaction(async c => {
+      await c.query("SELECT pg_advisory_xact_lock_shared($1)", [EVALUATION_BANK_LOCK]);
       if (!(await c.query("SELECT 1 FROM principals WHERE id = $1::text FOR SHARE", [personId])).rowCount) return { refused: "unknown_person" as const };
-      const live = (await c.query<{ id: string; question: string }>(
-        `SELECT q.id::text AS id, q.question FROM candidate_evaluation_questions q JOIN candidate_evaluation_question_departments d ON d.question_id = q.id
-         WHERE d.department = $1 AND q.retired_at IS NULL ORDER BY q.created_at, q.id FOR SHARE OF q`, [values.department])).rows;
+      const live = (await c.query<{ id: string; question: string; version: string }>(
+        `SELECT q.id::text AS id, q.question, ${VERSION_SQL} AS version FROM candidate_evaluation_questions q JOIN candidate_evaluation_question_departments d ON d.question_id = q.id
+         WHERE d.department = $1 AND q.retired_at IS NULL ORDER BY q.created_at, q.id`, [values.department])).rows;
       const given = new Map(values.answers.map(a => [a.questionId, a]));
-      if (live.length === 0 || live.length !== given.size || live.some(q => !given.has(q.id))) return { refused: "questions_changed" as const };
+      if (live.length === 0 || live.length !== given.size || live.some(q => given.get(q.id)?.version !== q.version)) return { refused: "questions_changed" as const };
       const id = randomUUID();
       await c.query("INSERT INTO candidate_evaluations(id, person_principal_id, department, start_date, end_date, staff_principal_id) VALUES($1::uuid, $2, $3, $4::date, $5::date, $6)",
         [id, personId, values.department, values.startDate, values.endDate, staff]);
