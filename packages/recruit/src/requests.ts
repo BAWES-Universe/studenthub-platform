@@ -192,8 +192,8 @@ export interface RequestRow {
   readonly id: string;
   readonly org_id: string;
   readonly org_name: string;
-  readonly store_id: string;
-  readonly store_name: string;
+  readonly store_id: string | null;
+  readonly store_name: string | null;
   readonly position_title: string;
   readonly description: string;
   readonly compensation_text: string;
@@ -225,7 +225,7 @@ export interface RequestSummaryView {
   readonly requestId: string;
   readonly orgId: string;
   readonly organizationName: string;
-  readonly storeName: string;
+  readonly storeName: string | null;
   readonly positionTitle: string;
   readonly headcount: number;
   readonly status: RequestStatus;
@@ -233,7 +233,7 @@ export interface RequestSummaryView {
   readonly lastChange: string;
 }
 export interface RequestView extends RequestSummaryView {
-  readonly storeId: string;
+  /** Null only for an imported company-level request. */ readonly storeId: string | null;
   readonly description: string;
   readonly compensationText: string;
   readonly positionType: PositionType;

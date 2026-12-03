@@ -32,6 +32,13 @@ Lease extension, 2026-11-17 (coordinator, for decision SHU-200 employer document
 - Store-manager sight codes against the access lane's A4 read port (`managedStores(principalId)` on `PostgresAccessStoreManagersStore`), which the recruit wiring passes on the recruit pool; the db test `REC5_STORE_MANAGER` covers own-store sight, sibling and other-company refusal and a revoked store grant
 - Paused people (access lane A6, `paused(personIds)` on `PostgresAccessPausesStore`): a required `paused` port on the requests, interviews and request-applications stores hides a paused person from the company and store managers (profile, request page, interviews, applicants); operator staff and the pipeline authority still see them (`REC5_PAUSED`, `REC6_PAUSED`, `REC7B_PAUSED`)
 
+Lease extension, 2026-12-03b (orchestrator, recruit import keys and company-level requests; GPT design AMEND on #393 7366653719), additive except where named. The recruit lane thread closed on 11-19; the cutover lane owns this slice:
+- migration 0460 (after 0459, full-timer digest): text legacy keys `legacy_request_uuid`, `legacy_suggestion_uuid`, `legacy_invitation_uuid`, `legacy_interview_uuid`, `legacy_evaluation_uuid` beside the bigint ones; `recruit_requests.store_id` nullable only with a legacy request key; `enforce_recruit_request` replaced with null-safe comparisons
+- the recruit stores' readers (`packages/db/src/recruit/postgres-recruit-*-store.ts`) join stores with LEFT JOIN, and `store_name` / `store_id` are nullable in their records, in `packages/recruit/src` row and view types and in `apps/gateway/src/recruit/*-http.ts`, where pages show "Company-wide" (`storeText`)
+- `person()` gives a store manager no sight of a storeless request; the pipeline refuses `placed` on one (`request_has_no_store`) before the work lane is asked
+- `packages/db/test/postgres-recruit-import-*.test.ts` (new), and the two typed helpers in `postgres-recruit-requests.test.ts` and `postgres-recruit-invitations.test.ts` that read `store_name`
+- Native creation is unchanged and still names a store. Imported rows are history: no outbox event, audit row or notice.
+
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
 Excludes: workflows, `.github/coordinator/**`, `apps/gateway/src/index.ts`, `web-ui.ts`, any payroll path (GPT pay lease), any other lane's package.
