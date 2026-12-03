@@ -47,7 +47,8 @@ export function wrapText(text: string, width: number, size: number, font: PdfFon
 
 /** The text in characters the PDF can draw (Latin and Arabic), and whether anything had to be left out. */
 function printable(raw: string): { readonly text: string; readonly cut: boolean } {
-  const text = raw.replace(/\t/g, " ");
+  // NFC first, so the text wrapped and drawn is the text checked (a decomposed accent stays with its letter).
+  const text = raw.replace(/\t/g, " ").normalize("NFC");
   if (writable(text.replace(/\n/g, " "))) return { text, cut: false };
   const kept = [...text.normalize("NFC")].filter(ch => ch === "\n" || writable(ch)).join("").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
   return { text: kept, cut: true };

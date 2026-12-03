@@ -77,6 +77,9 @@ test("REPORTS_PDF_ARABIC Arabic embeds Noto Naskh Arabic once, with widths and a
 test("REPORTS_PDF widths follow the font metrics; long text shrinks, then is cut with an ellipsis", () => {
   assert.equal(textWidth("Hi", 10), (722 + 222) / 100);
   assert.equal(textWidth("Hi", 10, "bold"), (722 + 278) / 100);
+  assert.equal(textWidth("—", 10), 10, "an em dash is a full em, not the width of n");
+  assert.equal(textWidth("ßé", 10, "bold"), (611 + 556) / 100, "Latin-1 letters by their own widths");
+  assert.equal(textWidth("€", 10), 5.56, "WinAnsi signs past Latin-1 too");
   assert.deepEqual(fitText("Short", 100, 12, 6), { text: "Short", size: 12 });
   const shrunk = fitText("A rather long company name", 100, 12, 6);
   assert.ok(shrunk.size < 12 && shrunk.size >= 6 && textWidth(shrunk.text, shrunk.size) <= 100); assert.equal(shrunk.text, "A rather long company name");

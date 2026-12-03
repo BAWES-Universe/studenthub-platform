@@ -22,6 +22,8 @@ test("EVALPDF_WRAP lines fit the width, paragraphs stay, and a word too long for
   assert.ok(long.length > 1 && long.every(l => textWidth(l, 10) <= 100), "a long word is broken to fit");
   assert.equal(long.join(""), "x".repeat(300), "nothing lost when breaking");
   assert.deepEqual(wrapText("trailing\n\n", 1000, 10), ["trailing"]);
+  const dashes = wrapText("—".repeat(80), A4_PORTRAIT.width - 112, 10.5);
+  assert.ok(dashes.length > 1 && dashes.every(l => textWidth(l, 10.5) <= A4_PORTRAIT.width - 112), "80 em dashes wrap inside the page");
 });
 
 test("EVALPDF_LAYOUT the evaluation as legacy printed it: department, person, period, writer, then each question's rating and answer", () => {

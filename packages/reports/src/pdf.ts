@@ -28,6 +28,15 @@ const HELVETICA = [278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 2
 const HELVETICA_BOLD = [278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
   975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
   333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584];
+// Advance widths of WinAnsi 0x80 to 0xFF (0 where WinAnsi has no character), from the same AFM files.
+const HELVETICA_HIGH = [556, 0, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 0, 611, 0, 0, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 0, 500, 667,
+  278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+  667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+  556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, 556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500];
+const HELVETICA_BOLD_HIGH = [556, 0, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 0, 611, 0, 0, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 0, 500, 667,
+  278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+  722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+  556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278, 611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556];
 // WinAnsi's 0x80 to 0x9F signs that Unicode places elsewhere.
 const WIN_ANSI_EXTRA: Readonly<Record<string, number>> = { "€": 0x80, "‚": 0x82, "ƒ": 0x83, "„": 0x84, "…": 0x85, "†": 0x86, "‡": 0x87, "ˆ": 0x88, "‰": 0x89, "Š": 0x8a, "‹": 0x8b, "Œ": 0x8c, "Ž": 0x8e,
   "‘": 0x91, "’": 0x92, "“": 0x93, "”": 0x94, "•": 0x95, "–": 0x96, "—": 0x97, "˜": 0x98, "™": 0x99, "š": 0x9a, "›": 0x9b, "œ": 0x9c, "ž": 0x9e, "Ÿ": 0x9f };
@@ -121,14 +130,14 @@ function runs(text: string, font: PdfFont, direction?: "ltr" | "rtl"): Run[] {
   return out;
 }
 const helveticaWidth = (bytes: readonly number[], font: PdfFont) => {
-  const table = font === "bold" ? HELVETICA_BOLD : HELVETICA;
-  return bytes.reduce((sum, b) => sum + (b >= 32 && b <= 126 ? table[b - 32]! : table["n".charCodeAt(0) - 32]!), 0);
+  const [low, high] = font === "bold" ? [HELVETICA_BOLD, HELVETICA_BOLD_HIGH] : [HELVETICA, HELVETICA_HIGH];
+  return bytes.reduce((sum, b) => sum + (b >= 32 && b <= 126 ? low[b - 32]! : b >= 128 ? high[b - 128]! : 0), 0);
 };
 const runWidth = (run: Run, font: PdfFont) => run.arabic
   ? run.glyphs.reduce((sum, g) => sum + arabicFont(font).advances[g.id]! * 1000 / arabicFont(font).unitsPerEm, 0)
   : helveticaWidth(run.bytes, font);
 
-/** Width of `text` at `size` points. Latin characters past ASCII count as the width of "n", near enough for layout. */
+/** Width of `text` at `size` points, from the fonts' own metrics. */
 export function textWidth(text: string, size: number, font: PdfFont = "regular"): number {
   if (!hasArabic(text)) return helveticaWidth(encode(text), font) * size / 1000;
   return runs(text, font).reduce((sum, run) => sum + runWidth(run, font), 0) * size / 1000;
