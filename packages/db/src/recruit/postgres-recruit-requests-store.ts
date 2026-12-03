@@ -73,7 +73,19 @@ export interface RecruitRequestsStoreOptions {
   readonly transitionAllowed: (from: Status, to: Status) => boolean;
   /** The company side of a request: readers through the company's own grants, operator grants not counted. Without it the matches page refuses everyone. */
   readonly companyDecision?: Decision;
+  /** A recruiting lead (the pipeline's lead rule). With `recruiterEligible`, enables the assigned-requests list; without both it refuses everyone. */
+  readonly leadDecision?: (rows: readonly Grant[]) => boolean;
+  /** A person who may be a request's recruiter (the pipeline's recruiter rule). */
+  readonly recruiterEligible?: (rows: readonly Grant[]) => boolean;
 }
+
+/** Which of a recruiter's requests: those still being worked (open or filling), or those done (filled or closed). */
+export type RecruitAssignedState = "active" | "past";
+export interface RecruitAssignedQuery { readonly recruiterId: string; readonly state: RecruitAssignedState; readonly cursor?: { readonly createdAt: string; readonly id: string }; readonly limit: number }
+/** Non-withdrawn pipeline cards of a request, per stage. */
+export interface RecruitAssignedCardCounts { readonly suggested: number; readonly contacted: number; readonly interviewing: number; readonly offered: number; readonly placed: number }
+export type RecruitAssignedRecord = RecruitRequestRecord & { readonly assigned_at: string; readonly cards: RecruitAssignedCardCounts };
+export interface RecruitAssignedPage { readonly recruiter: { readonly id: string; readonly name: string | null }; readonly rows: readonly RecruitAssignedRecord[]; /** whether the caller may also open the all-staff request queue */ readonly seesAllRequests: boolean }
 
 /** One suggestion or invitation on a request, as the company sees it (matches page). */
 export type RecruitRequestMatchRecord = { readonly kind: "suggested" | "invited"; readonly person_principal_id: string | null; readonly person_name: string | null; readonly status: string; readonly at: string | Date };
@@ -309,6 +321,42 @@ export class PostgresRecruitRequestsStore {
        ORDER BY r.created_at DESC, r.id DESC LIMIT $5::int`,
       [orgId, query.status ?? null, query.cursor?.createdAt ?? null, query.cursor?.id ?? null, query.limit],
     )).rows;
+  }
+
+  /**
+   * One recruiter's assigned requests, newest first (legacy staff `story/active-story` and `story/all-old-stories`):
+   * "active" is open or filling, "past" is filled or closed. A recruiter reads their own list while they still hold
+   * a recruiter grant; a lead reads anyone's. Everyone else, and an unknown recruiter, is null. Read only.
+   */
+  async listAssigned(principalId: string, query: RecruitAssignedQuery): Promise<RecruitAssignedPage | null> {
+    const { leadDecision, recruiterEligible } = this.options;
+    if (!leadDecision || !recruiterEligible) return null;
+    const grants = await this.#grants(this.#pool, principalId);
+    if (!leadDecision(grants) && !(query.recruiterId === principalId && recruiterEligible(grants))) return null;
+    const target = (await this.#pool.query<{ id: string; name: string | null; assigned: boolean }>(
+      `SELECT p.id, COALESCE(pp.display_name, p.display_name) AS name,
+         EXISTS (SELECT 1 FROM recruit_requests a WHERE a.assigned_recruiter_principal_id = p.id) AS assigned
+       FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = $1::text`,
+      [query.recruiterId])).rows[0];
+    if (!target) return null;
+    // A lead names another person: only a current recruiter, or a former one who still holds assignments, has a list.
+    // The check does not depend on the tab or cursor, so any other principal is the same not found.
+    if (query.recruiterId !== principalId && !target.assigned && !recruiterEligible(await this.#grants(this.#pool, query.recruiterId))) return null;
+    const recruiter = { id: target.id, name: target.name };
+    const statuses = query.state === "active" ? ["open", "filling"] : ["filled", "closed"];
+    const rows = (await this.#pool.query<RecruitRequestRecord & { assigned_at: string; suggested: number; contacted: number; interviewing: number; offered: number; placed: number }>(
+      `SELECT ${COLUMNS}, r.assigned_at,
+         count(c.id) FILTER (WHERE c.stage = 'suggested')::int AS suggested, count(c.id) FILTER (WHERE c.stage = 'contacted')::int AS contacted,
+         count(c.id) FILTER (WHERE c.stage = 'interviewing')::int AS interviewing, count(c.id) FILTER (WHERE c.stage = 'offered')::int AS offered,
+         count(c.id) FILTER (WHERE c.stage = 'placed')::int AS placed
+       FROM ${FROM} LEFT JOIN recruit_pipeline_cards c ON c.request_id = r.id
+       WHERE r.assigned_recruiter_principal_id = $1::text AND r.status = ANY($2::text[])
+         AND ($3::timestamptz IS NULL OR (r.created_at, r.id) < ($3::timestamptz, $4::uuid))
+       GROUP BY r.id, o.name, s.name
+       ORDER BY r.created_at DESC, r.id DESC LIMIT $5::int`,
+      [query.recruiterId, statuses, query.cursor?.createdAt ?? null, query.cursor?.id ?? null, query.limit],
+    )).rows;
+    return { recruiter, seesAllRequests: this.options.staffDecision(grants), rows: rows.map(({ suggested, contacted, interviewing, offered, placed, ...row }) => ({ ...row, cards: { suggested, contacted, interviewing, offered, placed } })) };
   }
 
   /** Every company's requests for staff, drafts excluded, newest first; null when the caller is not staff. */

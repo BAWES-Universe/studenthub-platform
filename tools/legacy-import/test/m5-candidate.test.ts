@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  M5_CANDIDATE_SOURCES, M5CandidateInputError, candidateLookupIds, m5CandidateSourceSql, placementRef, planCandidateWork,
+  M5_CANDIDATE_SOURCES, M5CandidateInputError, candidateLookupIds, checkCandidateDays, m5CandidateSourceSql, placementRef, planCandidateWork,
   readM5CandidateSources, runCandidateWork, type M5CandidateSources, type MappedStore,
 } from "../src/m5-candidate.js";
 import type { LegacyReader } from "../src/twin/journey.js";
@@ -273,4 +273,55 @@ test("a session goes only under a placement this run accepted; a held placement'
   assert.deepEqual(out.refs.work_decisions.issues, { session_not_accepted: ["cwlf:f-1"] });
   assert.equal(out.people, 1, "only the person whose placement was accepted is counted");
   assert.equal(out.complete, false);
+});
+
+test("day totals compare legacy days of linked candidates at mapped stores with the sessions the store reads back, per status", async () => {
+  const day = (uuid: string, candidate: number, store: number, date: string, time: number, a: number, p: number, r: number) =>
+    ({ cwd_uuid: uuid, candidate_id: candidate, store_id: store, date, total_time: time, total_approved: a, total_pending: p, total_rejected: r });
+  const rows = sources({
+    candidate_working_hour: [hour("h-1", 1, 10, "2026-11-01"), hour("h-1b", 1, 10, "2026-11-01", { start_time: "2026-11-01 11:00:00", end_time: "2026-11-01 11:30:00", total_time: 1800, status: 2 }),
+      hour("h-3", 1, 10, "2026-11-03"), hour("h-2", 2, 10, "2026-11-01")],
+    candidate_working_date: [day("w-1", 1, 10, "2026-11-01", 5400, 1, 0, 1), day("w-2", 1, 10, "2026-11-02", 600, 0, 1, 0),
+      day("w-9", 9, 10, "2026-11-01", 60, 1, 0, 0), day("w-u", 1, 99, "2026-11-01", 60, 1, 0, 0), day("w-x", 1, 10, "not a date", 60, 1, 0, 0),
+      { ...day("w-n", 1, 10, "2026-11-01", 60, 1, 0, 0), candidate_id: null },
+      // No usable day id, an id two rows share, and shape-valid non-dates: none is compared.
+      day("", 1, 10, "2026-11-06", 60, 1, 0, 0), { ...day("x", 1, 10, "2026-11-06", 60, 1, 0, 0), cwd_uuid: undefined },
+      day("w-d", 1, 10, "2026-11-07", 60, 1, 0, 0), day("w-d", 1, 10, "2026-11-08", 60, 1, 0, 0),
+      day("w-31", 1, 10, "2026-02-31", 60, 1, 0, 0), day("w-13", 1, 10, "2026-13-01", 60, 1, 0, 0),
+      // Store 20 appears only in the day table: it is still looked up, mapped and compared.
+      day("w-20", 1, 20, "2026-11-05", 900, 1, 0, 0)],
+  });
+  assert.ok(candidateLookupIds(rows).stores.includes("20"), "a store only the day table names is looked up");
+  const plan = planCandidateWork(rows, new Map([["1", "p1"], ["2", "p2"]]), STORES);
+  assert.deepEqual([plan.days.map((d) => d.cwd_uuid), plan.daysNotCompared], [["w-1", "w-2", "w-20"], 10], "unlinked, unmapped, unusable or shared ids and non-dates are counted, not compared");
+  const asked: string[][] = [];
+  const store = { candidateSessionTotals: async (refs: readonly string[]) => {
+    asked.push([...refs]);
+    const back: Record<string, { workDate: string; status: "approved" | "pending" | "rejected"; seconds: number }> = {
+      "cwh:h-1": { workDate: "2026-11-01", status: "approved", seconds: 3600 }, "cwh:h-1b": { workDate: "2026-11-01", status: "rejected", seconds: 1800 },
+      "cwh:h-3": { workDate: "2026-11-03", status: "approved", seconds: 3600 },
+    };
+    return refs.filter((r) => back[r]).map((legacyRef) => ({ legacyRef, ...back[legacyRef]! }));
+  } };
+  // h-2 was declined by this run (say, held): it is not read back even though the store would return it.
+  const { counts, drift } = await checkCandidateDays(store, plan, ["cwh:h-3", "cwh:h-1", "cwh:h-1b", "cwh:h-1", "cwh:unknown"]);
+  assert.deepEqual(asked, [["cwh:h-1", "cwh:h-1b", "cwh:h-3"]], "only sessions this run accepted are read back, once each");
+  assert.deepEqual(drift.map((d) => [d.legacyId, d.workDate, d.field]),
+    [["w-2", "2026-11-02", "missing_here"], [null, "2026-11-03", "missing_in_legacy"], ["w-20", "2026-11-05", "missing_here"]],
+    "1 November matches across statuses; a legacy day with nothing here and a day here legacy lacks are both listed");
+  assert.deepEqual(counts, { compared: 3, notCompared: 10, drift: { missing_here: 2, missing_in_legacy: 1 }, clean: false });
+});
+
+test("a session day whose legacy row is held out for its id is not reported missing in legacy", async () => {
+  const day = (uuid: string, date: string) =>
+    ({ cwd_uuid: uuid, candidate_id: 1, store_id: 10, date, total_time: 3600, total_approved: 1, total_pending: 0, total_rejected: 0 });
+  const plan = planCandidateWork(sources({
+    candidate_working_hour: [hour("h-a", 1, 10, "2026-11-01"), hour("h-b", 1, 10, "2026-11-02"), hour("h-c", 1, 10, "2026-11-03")],
+    candidate_working_date: [day("", "2026-11-01"), day("w-s", "2026-11-02"), day("w-s", "2026-11-02")],
+  }), new Map([["1", "p1"]]), STORES);
+  const back = (r: string) => ({ legacyRef: r, workDate: `2026-11-0${{ "cwh:h-a": 1, "cwh:h-b": 2, "cwh:h-c": 3 }[r]}`, status: "approved" as const, seconds: 3600 });
+  const { counts, drift } = await checkCandidateDays({ candidateSessionTotals: async (refs) => refs.map(back) }, plan, ["cwh:h-a", "cwh:h-b", "cwh:h-c"]);
+  assert.deepEqual(drift.map((d) => [d.workDate, d.field]), [["2026-11-03", "missing_in_legacy"]],
+    "blank and shared ids hold their days out without calling them absent; a day legacy really lacks is still listed");
+  assert.deepEqual([counts.compared, counts.notCompared], [0, 3]);
 });
