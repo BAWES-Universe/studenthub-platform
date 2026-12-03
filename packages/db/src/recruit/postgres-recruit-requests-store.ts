@@ -31,7 +31,7 @@ export interface RecruitRequestInput {
   readonly draft: boolean;
 }
 export interface RecruitRequestRecord {
-  id: string; org_id: string; org_name: string; store_id: string; store_name: string;
+  id: string; org_id: string; org_name: string; /** Null only for an imported company-level request (legacy `request` names no store). */ store_id: string | null; store_name: string | null;
   position_title: string; description: string; compensation_text: string; position_type: "full_time" | "part_time";
   headcount: number; period_start: string | null; period_end: string | null; pay_model: "hourly" | "fixed_price" | "monthly_salary" | null;
   gender: "any" | "male" | "female" | "other"; location: string | null; priority: number;
@@ -96,7 +96,7 @@ const COLUMNS = `r.id, r.org_id, o.name AS org_name, r.store_id, s.name AS store
  r.position_type, r.headcount, to_char(r.period_start,'YYYY-MM-DD') AS period_start, to_char(r.period_end,'YYYY-MM-DD') AS period_end,
  r.pay_model, r.gender, r.location, r.priority, r.status, r.close_reason, (r.assigned_recruiter_principal_id IS NOT NULL) AS assigned,
  r.created_at, r.updated_at, to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at`;
-const FROM = "recruit_requests r JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id";
+const FROM = "recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id";
 
 export class PostgresRecruitRequestsStore {
   readonly #pool: pg.Pool;
@@ -243,12 +243,14 @@ export class PostgresRecruitRequestsStore {
    * or an invitation on it; the caller then decides with the injected rule whether the link still gives sight.
    */
   async person(principalId: string, requestId: string, personId: string): Promise<RecruitRequestPersonDetail | null> {
-    const request = (await this.#pool.query<{ org_id: string; store_id: string; assignee: string | null }>(
+    const request = (await this.#pool.query<{ org_id: string; store_id: string | null; assignee: string | null }>(
       "SELECT org_id, store_id, assigned_recruiter_principal_id AS assignee FROM recruit_requests WHERE id = $1::uuid", [requestId])).rows[0];
     if (!request) return null;
     const [read, staff, internal] = await this.#allowed(this.#pool, principalId, request.org_id, [this.options.readDecision, (rows) => this.options.staffDecision(rows), this.#seesPaused(principalId, request.assignee)]);
-    // A store manager sees the people of requests for the stores they manage, and no other.
-    const manages = !read && !staff && (await this.options.managedStores(principalId)).some((s) => s.orgId === request.org_id && s.storeId === request.store_id);
+    // A store manager sees the people of requests for the stores they manage, and no other. A company-level request
+    // (imported, no store) belongs to no store, so no store manager sees it through this rule.
+    const manages = !read && !staff && request.store_id !== null
+      && (await this.options.managedStores(principalId)).some((s) => s.orgId === request.org_id && s.storeId === request.store_id);
     if (!read && !staff && !manages) return null;
     // A paused person's profile is hidden from employers (access lane A6); operator staff and the pipeline authority still see it.
     if (!internal && (await this.options.paused([personId])).has(personId)) return null;
@@ -283,10 +285,10 @@ export class PostgresRecruitRequestsStore {
    * invitation except a withdrawn one. Null unless the caller reads the request through
    * the company's own grants. Paused people are left out, as everywhere a company looks. Read only.
    */
-  async matches(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: Status }; rows: RecruitRequestMatchRecord[]; more: boolean } | null> {
+  async matches(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string | null; status: Status }; rows: RecruitRequestMatchRecord[]; more: boolean } | null> {
     const company = this.options.companyDecision;
     if (!company) return null;
-    const request = (await this.#pool.query<{ id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: Status }>(
+    const request = (await this.#pool.query<{ id: string; position_title: string; org_id: string; org_name: string; store_name: string | null; status: Status }>(
       `SELECT r.id, r.position_title, r.org_id, o.name AS org_name, s.name AS store_name, r.status FROM ${FROM} WHERE r.id = $1::uuid`, [requestId])).rows[0];
     if (!request) return null;
     const [allowed] = await this.#allowed(this.#pool, principalId, request.org_id, [company]);

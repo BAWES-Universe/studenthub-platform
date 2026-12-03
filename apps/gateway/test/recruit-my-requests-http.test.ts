@@ -6,7 +6,7 @@ import { createRecruitRequests, handleRecruitRequests, renderRequestList, type A
 import { decodeRequestCursor } from "../../../packages/recruit/src/index.js";
 
 // A-08: a recruiter's assigned requests (legacy staff story/active-story and story/all-old-stories). Synthetic data only.
-const ORIGIN = "https://studenthub.example.invalid", SESSION = "d".repeat(43), LEAD = "l".repeat(43), STORE = "123e4567-e89b-42d3-a456-426614174000";
+const ORIGIN = "https://studenthub.example.invalid", SESSION = "d".repeat(43), LEAD = "l".repeat(43), ODD = "o".repeat(43), STORE = "123e4567-e89b-42d3-a456-426614174000";
 const calls: string[] = [];
 const row = (i: number, over: Partial<AssignedRow> = {}): AssignedRow => ({
   id: `${String(i).padStart(8, "0")}-e89b-42d3-a456-426614174000`, org_id: "co", org_name: "Co <b>", store_id: STORE, store_name: "Avenues",
@@ -27,7 +27,7 @@ const store = (withList = true): RecruitRequestsStore => ({
   listCompany: async () => null, listStaff: async () => [],
   ...(withList ? { listAssigned: (caller: string, q: Parameters<NonNullable<RecruitRequestsStore["listAssigned"]>>[1]) => assigned!(caller, q) } : {}),
 });
-const service = (withList = true) => createRecruitRequests({ sessions: { get: async (id) => (id === SESSION ? { id, personId: "rana" } : id === LEAD ? { id, personId: "lead" } : undefined) }, store: store(withList) });
+const service = (withList = true) => createRecruitRequests({ sessions: { get: async (id) => (id === SESSION ? { id, personId: "rana" } : id === LEAD ? { id, personId: "lead" } : id === ODD ? { id, personId: "odd id/ü" } : undefined) }, store: store(withList) });
 
 async function call(path: string, options: { method?: string; session?: string; html?: boolean; withList?: boolean } = {}) {
   const req = Readable.from([]) as IncomingMessage;
@@ -131,4 +131,11 @@ test("MYREQ_PATH a recruiter-only operator reaches My requests from the workspac
   await handleRecruitPipeline(req, {} as ServerResponse, pipeline, ORIGIN, (s, _t, body) => { page = { status: s, body }; }, true);
   assert.equal(page?.status, 200);
   assert.ok(page!.body.includes('<a class="text-link" href="/recruit/staff/my-requests">My requests</a>'), "the pipeline links back to My requests");
+});
+
+test("MYREQ_IDS any principal opens their own list without naming it; a lead may name an id in the access grammar, including +", async () => {
+  calls.length = 0;
+  assert.equal((await call("/recruit/staff/my-requests", { session: ODD })).status, 200, "an own id outside the query grammar still opens their own list");
+  assert.equal((await call("/recruit/staff/my-requests?recruiter=rana%2Bkw@example.invalid", { session: LEAD })).status, 200, "a + in a named id is accepted");
+  assert.deepEqual(calls, ["assigned:odd id/ü:odd id/ü:active::51", "assigned:lead:rana+kw@example.invalid:active::51"]);
 });

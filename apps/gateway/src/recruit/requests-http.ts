@@ -7,6 +7,7 @@ import {
   type RequestEventView, type RequestSummaryView, type RequestView,
 } from "../../../../packages/recruit/src/index.js";
 import { writeNotFound } from "../shell/error-pages.js";
+import { storeText } from "./http-common.js";
 
 // Recruit R1: HTTP surface and pages for requests.
 //   GET  /recruit/requests?org=<orgId>[&status=][&cursor=]   company list (JSON, or HTML for a browser)
@@ -27,7 +28,7 @@ export interface RecruitRequestsStore {
   listCompany(principalId: string, orgId: string, query: { status?: RequestStatus; cursor?: RequestCursor; limit: number }): Promise<readonly RequestRow[] | null>;
   listStaff(principalId: string, query: { status?: RequestStatus; cursor?: RequestCursor; limit: number }): Promise<readonly RequestRow[] | null>;
   /** A request's suggestions and invitations for its own company, newest first; null when refused. */
-  matches?(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string; status: RequestStatus }; rows: readonly RequestMatchRow[]; more: boolean } | null>;
+  matches?(principalId: string, requestId: string): Promise<{ request: { id: string; position_title: string; org_id: string; org_name: string; store_name: string | null; status: RequestStatus }; rows: readonly RequestMatchRow[]; more: boolean } | null>;
   /** One recruiter's assigned requests, newest first: the caller's own while they may recruit, anyone's for a lead; null when refused or unknown. */
   listAssigned?(principalId: string, query: { recruiterId: string; state: AssignedState; cursor?: RequestCursor; limit: number }): Promise<{ recruiter: { id: string; name: string | null }; rows: readonly AssignedRow[]; seesAllRequests: boolean } | null>;
 }
@@ -38,7 +39,7 @@ export type AssignedRequestView = RequestSummaryView & { readonly assignedAt: st
 export type AssignedPage = { readonly recruiterId: string; readonly recruiterName: string | null; readonly mine: boolean; readonly state: AssignedState; readonly requests: readonly AssignedRequestView[]; readonly nextCursor: string | null; readonly seesAllRequests: boolean };
 export interface RequestMatchRow { readonly kind: "suggested" | "invited"; readonly person_principal_id: string | null; readonly person_name: string | null; readonly status: string; readonly at: string | Date }
 export interface RequestMatchView { readonly kind: "suggested" | "invited"; readonly personId: string | null; readonly personName: string | null; readonly status: string; readonly at: string }
-export interface RequestMatches { readonly requestId: string; readonly positionTitle: string; readonly orgId: string; readonly company: string; readonly store: string; readonly status: RequestStatus; readonly matches: readonly RequestMatchView[]; readonly more: boolean }
+export interface RequestMatches { readonly requestId: string; readonly positionTitle: string; readonly orgId: string; readonly company: string; readonly store: string | null; readonly status: RequestStatus; readonly matches: readonly RequestMatchView[]; readonly more: boolean }
 
 export type RecruitPage = { readonly requests: readonly RequestSummaryView[]; readonly nextCursor: string | null; readonly status: RequestStatus | null };
 export type RecruitResult<T> = { status: 200; body: T } | { status: 400 | 401 | 404 | 409 | 503; body: { error: string; status?: RequestStatus } };
@@ -56,7 +57,7 @@ export interface RecruitRequests {
   listAssigned(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<AssignedPage>>;
 }
 
-const ORG = /^[A-Za-z0-9._:-]{1,256}$/, PRINCIPAL = /^[A-Za-z0-9._:@-]{1,256}$/;
+const ORG = /^[A-Za-z0-9._:-]{1,256}$/, PRINCIPAL = /^[A-Za-z0-9@._:+-]{1,256}$/;
 const object = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const BAD = { status: 400 as const, body: { error: "invalid_request" } };
 const UNAUTHORIZED = { status: 401 as const, body: { error: "unauthorized" } };
@@ -160,7 +161,7 @@ export function createRecruitRequests(p: { sessions: Pick<SessionStore, "get">; 
       for (const key of new Set(params.keys())) if (!["state", "recruiter", "cursor"].includes(key) || params.getAll(key).length !== 1) return BAD;
       const state = params.get("state") ?? "active", recruiterId = params.get("recruiter") ?? id, rawCursor = params.get("cursor");
       const cursor = rawCursor ? decodeRequestCursor(rawCursor) : undefined;
-      if ((state !== "active" && state !== "past") || !PRINCIPAL.test(recruiterId) || (rawCursor && !cursor)) return BAD;
+      if ((state !== "active" && state !== "past") || (params.has("recruiter") && !PRINCIPAL.test(recruiterId)) || (rawCursor && !cursor)) return BAD;
       const assigned = await p.store.listAssigned(id, { recruiterId, state, ...(cursor ? { cursor } : {}), limit: REQUEST_PAGE_SIZE + 1 });
       if (!assigned) return NOT_FOUND;
       const shown = assigned.rows.slice(0, REQUEST_PAGE_SIZE), last = shown[shown.length - 1];
@@ -191,7 +192,7 @@ export function renderRequestList(title: string, body: RecruitPage, base: string
     const current = (body.status ?? "") === status;
     return `<a class="text-link"${current ? ' aria-current="page"' : ""} href="${html(href)}">${status ? STATUS_LABEL[status as RequestStatus] : "All"}</a>`;
   }).join(" · ");
-  const rows = body.requests.map((r) => `<tr><td><a class="text-link" href="${html(rowBase)}/${html(r.requestId)}">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${r.headcount}</td><td>${html(statusText(r.status, r.closeReason))}</td><td><time datetime="${html(r.lastChange)}">${html(when(r.lastChange))}</time></td></tr>`).join("");
+  const rows = body.requests.map((r) => `<tr><td><a class="text-link" href="${html(rowBase)}/${html(r.requestId)}">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(storeText(r.storeName))}</td><td>${r.headcount}</td><td>${html(statusText(r.status, r.closeReason))}</td><td><time datetime="${html(r.lastChange)}">${html(when(r.lastChange))}</time></td></tr>`).join("");
   const next = body.nextCursor ? `<p><a class="text-link" href="${html(`${base}?${new URLSearchParams({ ...extra, ...(body.status ? { status: body.status } : {}), cursor: body.nextCursor })}`)}">Next page</a></p>` : "";
   return `<main id="main" class="profile-main"><h1>${html(title)}<span class="accent">.</span></h1>${createHref ? `<p><a class="button primary" href="${html(createHref)}">New request</a></p>` : ""}<nav aria-label="Filter by status"><p>${filters}</p></nav>${rowBase === "/recruit/staff/requests" ? '<p><a class="text-link" href="/recruit/staff/interviews">All interviews</a> · <a class="text-link" href="/recruit/staff/my-requests">My requests</a></p>' : ""}${body.requests.length ? `<table><thead><tr><th scope="col">Role</th><th scope="col">Company</th><th scope="col">Store</th><th scope="col">People</th><th scope="col">Status</th><th scope="col">Last change</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No requests yet.</p>"}${next}</main>`;
 }
@@ -204,7 +205,7 @@ export function renderAssignedRequests(b: AssignedPage): string {
   const query = (over: Record<string, string>) => `${MINE}?${new URLSearchParams({ ...(b.mine ? {} : { recruiter: b.recruiterId }), ...over })}`;
   const tabs = (["active", "past"] as const).map((state) => `<a class="text-link"${b.state === state ? ' aria-current="page"' : ""} href="${html(state === "active" && b.mine ? MINE : query(state === "active" ? {} : { state }))}">${state === "active" ? "Working on" : "Finished"}</a>`).join(" · ");
   const cards = (c: CardCounts) => CARD_STAGES.filter((stage) => c[stage] > 0).map((stage) => `${c[stage]} ${CARD_LABEL[stage]}`).join(" · ") || "No one yet";
-  const rows = b.requests.map((r) => `<tr><td><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(r.storeName)}</td><td>${html(statusText(r.status, r.closeReason))}</td>`
+  const rows = b.requests.map((r) => `<tr><td><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}">${html(r.positionTitle)}</a></td><td>${html(r.organizationName)}</td><td>${html(storeText(r.storeName))}</td><td>${html(statusText(r.status, r.closeReason))}</td>`
     + `<td>${html(cards(r.cards))} of ${r.headcount}</td><td><time datetime="${html(r.assignedAt)}">${html(when(r.assignedAt))}</time></td></tr>`).join("");
   const next = b.nextCursor ? `<p><a class="text-link" href="${html(query({ ...(b.state === "past" ? { state: "past" } : {}), cursor: b.nextCursor }))}">Next page</a></p>` : "";
   const title = b.mine ? "My requests" : `Requests of ${b.recruiterName ?? "an unnamed recruiter"}`;
@@ -223,7 +224,7 @@ export function renderRequestPage(body: { request: RequestView; activity: readon
   const r = body.request;
   const row = (label: string, value: string) => `<div><dt>${html(label)}</dt><dd>${value}</dd></div>`;
   const facts = [
-    row("Company", html(r.organizationName)), row("Store", html(r.storeName)), row("Status", html(statusText(r.status, r.closeReason))),
+    row("Company", html(r.organizationName)), row("Store", html(storeText(r.storeName))), row("Status", html(statusText(r.status, r.closeReason))),
     row("People needed", String(r.headcount)), row("Position type", POSITION_LABEL[r.positionType]),
     row("Period", r.periodStart && r.periodEnd ? `${html(r.periodStart)} to ${html(r.periodEnd)}` : "Not set"),
     row("Pay model", r.payModel ? PAY_LABEL[r.payModel] : "Not set"), row("Compensation", html(r.compensationText)),
@@ -242,7 +243,7 @@ const MATCH_LABEL: Readonly<Record<string, string>> = { suggested: "Suggested", 
 export function renderRequestMatches(b: RequestMatches): string {
   const rows = b.matches.map((m) => `<tr><th scope="row">${m.personId ? `<a class="text-link" href="/recruit/requests/${html(b.requestId)}/people/${html(encodeURIComponent(m.personId))}">${html(m.personName ?? "Unnamed person")}</a>` : `${html(m.personName ?? "Unnamed person")} (full-timer)`}</th>`
     + `<td>${html(MATCH_LABEL[m.kind === "suggested" ? "suggested" : m.status] ?? m.status)}</td><td><time datetime="${html(m.at)}">${html(when(m.at))}</time></td></tr>`).join("");
-  return `<main id="main" class="profile-main"><h1>Matches<span class="accent">.</span></h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(b.store)} · ${html(STATUS_LABEL[b.status])}</p>`
+  return `<main id="main" class="profile-main"><h1>Matches<span class="accent">.</span></h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(storeText(b.store))} · ${html(STATUS_LABEL[b.status])}</p>`
     + `<p>People suggested for this request, and people invited to it, newest first.</p>`
     + (b.more ? `<p role="status">Only the ${b.matches.length} newest matches are shown.</p>` : "")
     + (rows ? `<table><thead><tr><th scope="col">Person</th><th scope="col">Match</th><th scope="col">Since</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No one has been suggested or invited yet.</p>")
