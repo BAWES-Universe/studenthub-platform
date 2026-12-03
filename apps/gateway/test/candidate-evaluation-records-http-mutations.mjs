@@ -10,6 +10,8 @@ const cases = [
   [page, "offer a form the server will refuse", "EVALREC_LIMIT", "EVALREC_LIMIT 201 questions: told why, no form", "if (form.questions.length > EVALUATION_QUESTIONS_MAX)", "if (false)"],
   [page, "drop the version from the form", "EVALREC_LIST", "EVALREC_LIST form", '+ `<input type="hidden" name="version:${esc(q.id)}" value="${esc(q.version)}">`', ""],
   [page, "lose the answer limit on the form", "EVALREC_STALE", "EVALREC_STALE answers limited as the server checks", 'maxlength="${EVALUATION_ANSWER_MAX}"', 'maxlength="10000"'],
+  [page, "answer the PDF with the page", "EVALREC_PDF", "EVALREC_PDF download", "if (asPdf) {", "if (false) {"],
+  [page, "serve a PDF under a person", "EVALREC_PDF", "EVALREC_PDF not found /people/alia/pdf s-staff", 'const asPdf = path.startsWith(EVALUATIONS) && rest.endsWith("/pdf");', 'const asPdf = rest.endsWith("/pdf");'],
   [page, "show evaluations to everyone signed in", "EVALREC_HIDDEN", "EVALREC_HIDDEN /people/alia s-alia PUT", "if (!service || !person || !allowed || !id ||", "if (!service || !person || !id ||"],
   [page, "answer nested paths", "EVALREC_HIDDEN", "EVALREC_HIDDEN nested path", '|| id.includes("/") ||', "||"],
   [page, "drop the person name escaping", "EVALREC_LIST", "EVALREC_LIST escaped name", 'const nameOf = (name) => esc(name ?? "Unnamed person");', 'const nameOf = (name) => name ?? "Unnamed person";'],
