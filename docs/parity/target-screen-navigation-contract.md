@@ -189,6 +189,7 @@ An exclusion is not approved by this document. These rows are the required input
 | `EX-05` | Direct legacy password, OTP, Google, Apple, Auth0, and auth-key login mechanisms | ADM-B006..007; MOB-B054..062,064..065; WEB-B003..007,069; EMP-B005..011,050 | Their screens map to `U-02` or `A-16`, but the mechanisms are excluded. Preserve only linkage/import evidence under I8; Universe/Authentik is the target authority. |
 | `EX-06` | MOCI civil-ID scraper | MOB-B050 sub-action; WEB-B068 dead service | No target call. Route to SHU-213: unreachable, brittle government-site scraping; civil verification is `C-05`. |
 | `EX-07` | Plugn external menu link | EMP-B051 dead-link register | No StudentHub target screen. Route to SHU-213 for explicit confirm/drop; cross-product launch belongs to Universe navigation, not this app. |
+| `EX-08` | Recruiter story status workflow: free story status (unstarted, started, finished, delivered, rejected, accepted, rework, stopped, cancelled), story activity log, time spent and the "one story at a time" rule | STAFF-B051 sub-action (`story/change-story-status`); STAFF-B012 active and old story lists | No target command. Route to SHU-213: R2 replaced stories with the checked pipeline, where request status follows only pipeline stages. A recruiter's active and finished stories are served read-only as My requests in `A-08`. Pipeline stages and request status are rough analogies, not migration equivalences; legacy activity and time evidence is dispositioned separately if anyone relies on it. The one-at-a-time gate is recommended dropped unless Recruiting Ops names a current dependency; if Ops still needs one current focus item, a lead-visible "currently working" marker is a separate decision, not a second request lifecycle. Design agreement: GPT on desk PR #393, comment 7351561586 (2026-12-02). |
 
 ## 6. Complete legacy disposition ledger
 
@@ -373,7 +374,7 @@ The key `APP-Bnnn` means the nth data row, top to bottom, in section B of the na
 | STAFF-B046..048 | company contacts/list/detail/form | `A-06`, `O-04` |
 | STAFF-B049 | note view | `A-06`, `O-06` |
 | STAFF-B050 | suggestion view | `A-10` |
-| STAFF-B051 | story view | `A-08`, `A-10` |
+| STAFF-B051 | story view | `A-08`, `A-10`; story status sub-action `EX-08` |
 | STAFF-B052 | job form/interest filter | `A-10` |
 | STAFF-B053..056 | transfer list/view/forms/import/rates/chart | `A-17..20` |
 | STAFF-B057 | candidate notes | `A-01`, `O-06` |

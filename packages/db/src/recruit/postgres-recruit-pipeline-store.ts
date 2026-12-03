@@ -55,7 +55,7 @@ export type RecruitMoveResult = { kind: "moved"; stage: Stage } | { kind: "not_f
 export interface RecruitPipelineCardRecord { id: string; person_principal_id: string | null; fulltimer_id: string | null; person_name: string | null; stage: Stage; updated_at: string }
 export interface RecruitPipelineEventRecord { card_id: string; from_stage: Stage | null; to_stage: Stage; actor_name: string | null; at: string }
 export interface RecruitPipelineDetail {
-  readonly request: { id: string; org_id: string; org_name: string; store_name: string; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null };
+  readonly request: { id: string; org_id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null };
   readonly cards: readonly RecruitPipelineCardRecord[];
   readonly events: readonly RecruitPipelineEventRecord[];
   readonly canAssign: boolean;
@@ -65,7 +65,7 @@ export interface RecruitPipelineDetail {
   readonly recruiters: readonly { principal_id: string; name: string | null }[];
 }
 
-type Locked = { id: string; org_id: string; store_id: string; status: RequestStatus; headcount: number; assigned_recruiter_principal_id: string | null; period_start: string | null; period_end: string | null };
+type Locked = { id: string; org_id: string; store_id: string | null; status: RequestStatus; headcount: number; assigned_recruiter_principal_id: string | null; period_start: string | null; period_end: string | null };
 const LOCK_REQUEST = "SELECT id, org_id, store_id, status, headcount, assigned_recruiter_principal_id, to_char(period_start,'YYYY-MM-DD') AS period_start, to_char(period_end,'YYYY-MM-DD') AS period_end FROM recruit_requests WHERE id = $1::uuid FOR UPDATE";
 
 export class PostgresRecruitPipelineStore {
@@ -182,6 +182,8 @@ export class PostgresRecruitPipelineStore {
       let assignmentId: string | null = null;
       // A full-timer has no account to pay: "placed" records the hire without a work assignment.
       if (to === "placed" && card.person_principal_id !== null) {
+        // An imported company-level request has no store to place into: refused before the work lane is asked.
+        if (request.store_id === null) return { rollback: { kind: "placement_refused", code: "request_has_no_store" } };
         const placed = await this.options.placement.placeFromRecruit(principalId, {
           recruitCardId: cardId, requestId: request.id, personId: card.person_principal_id, storeId: request.store_id, startDate: request.period_start, endDate: request.period_end,
         });
@@ -204,13 +206,14 @@ export class PostgresRecruitPipelineStore {
     const canAssign = this.options.assignDecision(grants), isLead = this.options.leadDecision(grants), isRecruiter = this.options.recruiterEligible(grants);
     // Staff who assign see every pipeline; a recruiter (with no staff grant) sees the one they are assigned to.
     if (!canAssign && !isRecruiter) return null;
-    const request = (await this.#pool.query<RecruitPipelineDetail["request"]>(
-      `SELECT r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
+    const found = (await this.#pool.query<RecruitPipelineDetail["request"] & { has_store: boolean }>(
+      `SELECT r.store_id IS NOT NULL AS has_store, r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
         COALESCE(pp.display_name, p.display_name) AS recruiter_name, r.assigned_at
-       FROM recruit_requests r JOIN organizations o ON o.id = r.org_id JOIN organization_stores s ON s.id = r.store_id
+       FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        LEFT JOIN principals p ON p.id = r.assigned_recruiter_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = r.assigned_recruiter_principal_id
        WHERE r.id = $1::uuid`, [requestId])).rows[0];
-    if (!request) return null;
+    if (!found) return null;
+    const { has_store: hasStore, ...request } = found;
     const canMove = this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter);
     if (!canAssign && !canMove) return null;
     const [cards, events, recruiters] = await Promise.all([
@@ -233,7 +236,8 @@ export class PostgresRecruitPipelineStore {
     if (canAssign) for (const row of recruiters.rows) if (this.options.recruiterEligible([row])) eligible.set(row.principal_id, row.name);
     return {
       request, cards: cards.rows, events: events.rows, canAssign: canAssign && request.status !== "closed", canMove,
-      canPlacePeople: this.options.placement.available !== false,
+      // An imported company-level request has no store to place into, so "placed" is not offered for people there.
+      canPlacePeople: this.options.placement.available !== false && hasStore,
       recruiters: [...eligible].map(([principal_id, name]) => ({ principal_id, name })),
     };
   }
