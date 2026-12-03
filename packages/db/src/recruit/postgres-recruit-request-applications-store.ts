@@ -117,7 +117,8 @@ export class PostgresRecruitRequestApplicationsStore {
   async board(personId: string, query: RecruitOpenRequestQuery): Promise<{ requests: RecruitOpenRequestRecord[]; total: number } | null> {
     if (!this.options.candidateDecision(await this.#grants(this.#pool, personId))) return null;
     const like = query.q ? `%${query.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%` : null;
-    const where = `WHERE ${query.applied ? "a.id IS NOT NULL" : `r.status IN ('open','filling') AND a.id IS NULL AND ${LIVE}`}
+    // An imported request is legacy history (0462): never advertised, whatever its status.
+    const where = `WHERE ${query.applied ? "a.id IS NOT NULL" : `r.status IN ('open','filling') AND r.legacy_request_uuid IS NULL AND a.id IS NULL AND ${LIVE}`}
       AND ($2::text IS NULL OR r.position_title ILIKE $2 OR r.description ILIKE $2 OR o.name ILIKE $2) AND ($3::text IS NULL OR r.position_type = $3)`;
     const [rows, total] = await Promise.all([
       this.#pool.query<RecruitOpenRequestRecord>(`SELECT ${OPEN_COLUMNS} FROM ${OPEN_FROM} ${where} ORDER BY ${query.applied ? "a.created_at" : "r.created_at"} DESC, r.id LIMIT $4 OFFSET $5`,
@@ -130,9 +131,10 @@ export class PostgresRecruitRequestApplicationsStore {
   /** One request as a person sees it: open at a live company, or one they applied to. */
   async openRequest(personId: string, requestId: string): Promise<RecruitOpenRequestRecord | null> {
     if (!this.options.candidateDecision(await this.#grants(this.#pool, personId))) return null;
-    const row = (await this.#pool.query<RecruitOpenRequestRecord & { live: boolean }>(`SELECT ${OPEN_COLUMNS}, ${LIVE} AS live FROM ${OPEN_FROM} WHERE r.id = $2::uuid`, [personId, requestId])).rows[0];
-    if (!row || !(row.application_id || (row.live && this.options.takesApplications(row.status)))) return null;
-    const { live: _live, ...rest } = row;
+    const row = (await this.#pool.query<RecruitOpenRequestRecord & { live: boolean; imported: boolean }>(
+      `SELECT ${OPEN_COLUMNS}, ${LIVE} AS live, r.legacy_request_uuid IS NOT NULL AS imported FROM ${OPEN_FROM} WHERE r.id = $2::uuid`, [personId, requestId])).rows[0];
+    if (!row || !(row.application_id || (row.live && !row.imported && this.options.takesApplications(row.status)))) return null;
+    const { live: _live, imported: _imported, ...rest } = row;
     return rest;
   }
 
@@ -140,14 +142,15 @@ export class PostgresRecruitRequestApplicationsStore {
     return this.#transaction<RecruitRequestApplyResult>(async (c) => {
       // Decided on the person's own grants read FOR SHARE: a revoked candidate grant either commits first or waits.
       if (!this.options.candidateDecision(await this.#grants(c, personId, true))) return { rollback: { kind: "not_found" } };
-      const request = (await c.query<{ org_id: string; status: RequestStatus; assigned_recruiter_principal_id: string | null }>(
-        "SELECT org_id, status, assigned_recruiter_principal_id FROM recruit_requests WHERE id = $1::uuid FOR SHARE", [requestId])).rows[0];
+      const request = (await c.query<{ org_id: string; status: RequestStatus; assigned_recruiter_principal_id: string | null; imported: boolean }>(
+        "SELECT org_id, status, assigned_recruiter_principal_id, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid FOR SHARE", [requestId])).rows[0];
       const existing = (await c.query<{ id: string }>("SELECT id FROM recruit_request_applications WHERE request_id = $1::uuid AND person_principal_id = $2::text", [requestId, personId])).rows[0];
       if (existing) return { rollback: { kind: "duplicate", applicationId: existing.id } };
       if (!request || request.status === "draft") return { rollback: { kind: "not_found" } };
       const inactive = (await c.query("SELECT 1 FROM organization_status_overrides WHERE org_id = $1::text AND status = 'inactive'", [request.org_id])).rowCount;
       if (!(await organizationLive(c, request.org_id, true)) || inactive) return { rollback: { kind: "not_found" } };
-      if (!this.options.takesApplications(request.status)) return { rollback: { kind: "request_not_open" } };
+      // An imported request is legacy history (0462): it takes no new application, whatever its status.
+      if (!this.options.takesApplications(request.status) || request.imported) return { rollback: { kind: "request_not_open" } };
       const id = randomUUID();
       const inserted = await c.query("INSERT INTO recruit_request_applications(id, request_id, person_principal_id) VALUES($1::uuid, $2::uuid, $3::text) ON CONFLICT (request_id, person_principal_id) DO NOTHING", [id, requestId, personId]);
       if (inserted.rowCount !== 1) {
@@ -208,10 +211,12 @@ export class PostgresRecruitRequestApplicationsStore {
     return this.#transaction<RecruitRequestApplicationDecideResult>(async (c) => {
       const located = (await c.query<{ request_id: string }>("SELECT request_id FROM recruit_request_applications WHERE id = $1::uuid", [applicationId])).rows[0];
       if (!located) return { rollback: { kind: "not_found" } };
-      const request = (await c.query<{ id: string; org_id: string; status: RequestStatus; assigned_recruiter_principal_id: string | null }>(
-        "SELECT id, org_id, status, assigned_recruiter_principal_id FROM recruit_requests WHERE id = $1::uuid FOR UPDATE", [located.request_id])).rows[0]!;
+      const request = (await c.query<{ id: string; org_id: string; status: RequestStatus; assigned_recruiter_principal_id: string | null; imported: boolean }>(
+        "SELECT id, org_id, status, assigned_recruiter_principal_id, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid FOR UPDATE", [located.request_id])).rows[0]!;
       const application = (await c.query<{ status: Status; person_principal_id: string }>("SELECT status, person_principal_id FROM recruit_request_applications WHERE id = $1::uuid FOR UPDATE", [applicationId])).rows[0]!;
       if (!(await this.#access(c, principalId, request, true)).write) return { rollback: { kind: "not_found" } };
+      // An imported request's applications are legacy history (0462): none is decided here.
+      if (request.imported) return { rollback: { kind: "request_not_open" } };
       if (!this.options.transitionAllowed(application.status, to)) return { rollback: { kind: "refused", status: application.status } };
       let cardId: string | null = null;
       if (to === "accepted") {

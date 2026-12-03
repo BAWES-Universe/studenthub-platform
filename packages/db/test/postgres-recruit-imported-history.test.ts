@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import pg from "pg";
+import { createOrganization, createPrincipal } from "@studenthub/contracts";
+import { organizationStoreReadDecision, organizationStoreWriteDecision } from "@studenthub/organizations";
+import {
+  PostgresAccessPausesStore, PostgresAuthzStore, PostgresOrganizationStoresStore, PostgresRecruitInterviewsStore, PostgresRecruitInvitationsStore, PostgresRecruitJobsStore,
+  PostgresRecruitPipelineStore, PostgresRecruitRequestApplicationsStore, PostgresRecruitRequestsStore, runMigrations,
+} from "@studenthub/db";
+import {
+  acceptCardEffect, applicationOutbox, applicationTransitionAllowed, evaluationAllowed, interviewCompanyDecision, interviewOutbox, interviewStageAllowed, interviewTransitionAllowed,
+  internalNoteDecision, invitationOutbox, invitationTransitionAllowed, jobAcceptsApplications, jobCandidateDecision, jobStaffDecision, pipelineAssignDecision, pipelineAuthority,
+  pipelineLeadDecision, pipelineRecruiterEligible, pipelineTransitionAllowed, recruitNotesDecision, recruitStaffDecision, requestAcceptsCards, requestApplicationOutbox,
+  requestApplicationTransitionAllowed, requestCreateDecision, requestReadDecision, requestStatusAfterPipeline, requestTakesApplications, requestTransitionAllowed, requestTransitionDecision,
+} from "../../recruit/src/index.js";
+
+// Migration 0462: a request or pipeline card the importer wrote is legacy history. It takes no new card, move,
+// assignment, application, invitation, interview or job, and nothing on it changes; the stores refuse with their
+// usual answers and the table triggers hold the rule for any other writer. Native requests are the control.
+// Synthetic rows only.
+const URL = process.env.DATABASE_URL ?? "";
+const OPS_ORG = `rhist-ops-${randomUUID()}`;
+const OPS = [OPS_ORG];
+const paused = (pool: pg.Pool) => (ids: readonly string[]) => new PostgresAccessPausesStore({ pool }).paused(ids);
+let pool: pg.Pool, authz: PostgresAuthzStore, stores: PostgresOrganizationStoresStore, requests: PostgresRecruitRequestsStore, pipeline: PostgresRecruitPipelineStore;
+let applications: PostgresRecruitRequestApplicationsStore, invitations: PostgresRecruitInvitationsStore, interviews: PostgresRecruitInterviewsStore, jobs: PostgresRecruitJobsStore;
+
+before(async () => {
+  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
+  pool = new pg.Pool({ connectionString: URL });
+  await runMigrations(pool);
+  authz = new PostgresAuthzStore(pool);
+  await authz.upsertOrganization(createOrganization({ id: OPS_ORG, name: "Operator" }));
+  stores = new PostgresOrganizationStoresStore({ pool, writeDecision: organizationStoreWriteDecision, readDecision: organizationStoreReadDecision });
+  const authority = (p: string, a: string | null, r: Parameters<typeof pipelineLeadDecision>[0]) => pipelineAuthority(p, a, pipelineLeadDecision(r, OPS), pipelineRecruiterEligible(r, OPS));
+  requests = new PostgresRecruitRequestsStore({
+    pool, createDecision: (r, o, a) => requestCreateDecision(r, o, a, OPS), readDecision: (r, o, a) => requestReadDecision(r, o, a, OPS),
+    transitionDecision: (r, o, a) => requestTransitionDecision(r, o, a, OPS), staffDecision: (r) => recruitStaffDecision(r, OPS), transitionAllowed: requestTransitionAllowed,
+    managedStores: async () => [], paused: paused(pool), pipelineAuthority: authority, companyDecision: (r, o, a) => interviewCompanyDecision(r, o, a, OPS),
+  });
+  pipeline = new PostgresRecruitPipelineStore({
+    pool, assignDecision: (r) => pipelineAssignDecision(r, OPS), leadDecision: (r) => pipelineLeadDecision(r, OPS), recruiterEligible: (r) => pipelineRecruiterEligible(r, OPS), candidateDecision: jobCandidateDecision,
+    authority: pipelineAuthority, transitionAllowed: pipelineTransitionAllowed, acceptsCards: requestAcceptsCards, requestStatusAfter: requestStatusAfterPipeline,
+    placement: { placeFromRecruit: async () => ({ kind: "placed", assignmentId: randomUUID(), created: true }) }, operatorOrgIds: OPS,
+  });
+  applications = new PostgresRecruitRequestApplicationsStore({
+    pool, companyDecision: (r, o, a) => interviewCompanyDecision(r, o, a, OPS), staffDecision: (r) => recruitStaffDecision(r, OPS), leadDecision: (r) => pipelineLeadDecision(r, OPS),
+    recruiterEligible: (r) => pipelineRecruiterEligible(r, OPS), candidateDecision: jobCandidateDecision, authority: pipelineAuthority, takesApplications: requestTakesApplications,
+    transitionAllowed: requestApplicationTransitionAllowed, acceptCardEffect, requestStatusAfter: requestStatusAfterPipeline, outbox: requestApplicationOutbox, pageSize: 50, paused: paused(pool),
+  });
+  invitations = new PostgresRecruitInvitationsStore({
+    pool, leadDecision: (r) => pipelineLeadDecision(r, OPS), recruiterEligible: (r) => pipelineRecruiterEligible(r, OPS), staffDecision: (r) => recruitNotesDecision(r, OPS), authority: pipelineAuthority,
+    acceptsCards: requestAcceptsCards, transitionAllowed: invitationTransitionAllowed, acceptCardEffect, requestStatusAfter: requestStatusAfterPipeline, candidateDecision: jobCandidateDecision, outbox: invitationOutbox,
+  });
+  interviews = new PostgresRecruitInterviewsStore({
+    pool, companyDecision: (r, o, a) => interviewCompanyDecision(r, o, a, OPS), staffDecision: (r) => recruitStaffDecision(r, OPS), leadDecision: (r) => pipelineLeadDecision(r, OPS),
+    recruiterEligible: (r) => pipelineRecruiterEligible(r, OPS), authority: pipelineAuthority, internalDecision: (r) => internalNoteDecision(r, OPS), stageAllowed: interviewStageAllowed,
+    transitionAllowed: interviewTransitionAllowed, evaluationAllowed, outbox: interviewOutbox, paused: paused(pool),
+  });
+  jobs = new PostgresRecruitJobsStore({ pool, staffDecision: (r) => jobStaffDecision(r, OPS), candidateDecision: jobCandidateDecision, acceptsApplications: jobAcceptsApplications, transitionAllowed: applicationTransitionAllowed, outbox: applicationOutbox, pageSize: 50 });
+});
+after(async () => pool.end());
+
+async function person(grants: { orgId: string; role: string; scope: "self" | "subtree" }[] = []) {
+  const id = `rhist-person-${randomUUID()}`;
+  await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` }));
+  await authz.grantMany(id, grants.length ? grants : [{ orgId: OPS_ORG, role: "candidate", scope: "self" }]);
+  return id;
+}
+async function setup() {
+  const orgId = `rhist-org-${randomUUID()}`;
+  await authz.upsertOrganization(createOrganization({ id: orgId, name: `Company ${orgId}`, parentOrgId: OPS_ORG }));
+  const owner = await person([{ orgId, role: "org-owner", scope: "self" }]);
+  const storeId = ((await stores.create(owner, orgId, { name: "Avenues", location: null, brandId: null, mallId: null })) as { storeId: string }).storeId;
+  const lead = await person([{ orgId: OPS_ORG, role: "admin", scope: "subtree" }, { orgId: OPS_ORG, role: "staff", scope: "subtree" }]);
+  const recruiter = await person([{ orgId: OPS_ORG, role: "recruiter", scope: "subtree" }]);
+  return { orgId, owner, storeId, lead, recruiter };
+}
+const DIGEST = "d".repeat(64);
+/** An imported company-level request as the importer writes it (0460, 0461), optionally with the recruiter legacy recorded. */
+async function imported(orgId: string, status = "filling", recruiter: string | null = null) {
+  const id = randomUUID();
+  await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, close_reason,
+      assigned_recruiter_principal_id, assigned_at, legacy_request_uuid, legacy_digest)
+    VALUES($1, $2, NULL, 'Cashier', 'Front till', '3 KWD an hour', 'part_time', 2, $3, $4, $5, $6, $7, $8)`,
+  [id, orgId, status, status === "closed" ? "fulfilled" : null, recruiter, recruiter ? "2024-03-01T07:00:00Z" : null, `rq-${randomUUID()}`, DIGEST]);
+  return id;
+}
+async function importedCard(requestId: string, personId: string, stage = "offered") {
+  const id = randomUUID();
+  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, $4, $5)", [id, requestId, personId, stage, `sg-${randomUUID()}`]);
+  return id;
+}
+async function native(s: Awaited<ReturnType<typeof setup>>) {
+  const r = await requests.create(s.owner, s.orgId, { storeId: s.storeId, positionTitle: "Cashier", description: "d", compensationText: "c", positionType: "part_time", headcount: 2,
+    periodStart: null, periodEnd: null, payModel: null, gender: "any", location: null, priority: 0, draft: false });
+  return (r as { requestId: string }).requestId;
+}
+const code = (want: string, message?: RegExp) => (e: unknown) => (e as { code?: string }).code === want && (!message || message.test((e as Error).message));
+const job = (requestId: string) => ({
+  requestId, areaId: null, position: "Cashier", positionAr: null, description: null, descriptionAr: null, hoursPerDay: 6, daysPerWeek: 5, compensationType: "hourly" as const, compensationAmount: "3 KWD",
+  compensationDescription: null, compensationDescriptionAr: null, minAge: 18, maxAge: 30, gender: "female" as const, availableFrom: null, availableTo: null, status: "active" as const, skills: [],
+});
+
+test("RECRUIT_HISTORY_PIPELINE: an imported request takes no card, move or assignment, and its page says it is history", async () => {
+  const s = await setup();
+  const req = await imported(s.orgId, "filling", s.recruiter), candidate = await person();
+  const cardId = await importedCard(req, candidate);
+  for (const who of [s.lead, s.recruiter]) {
+    assert.deepEqual(await pipeline.addCard(who, req, await person()), { kind: "request_not_open" });
+    for (const to of ["placed", "withdrawn"] as const) assert.deepEqual(await pipeline.move(who, cardId, to), { kind: "refused", stage: "offered" });
+  }
+  const fulltimer = randomUUID();
+  await pool.query("INSERT INTO recruit_fulltimers(id, name, name_key) VALUES($1, $2, $2)", [fulltimer, `ft-${fulltimer}`]);
+  assert.deepEqual(await pipeline.addFulltimerCard(s.lead, req, fulltimer), { kind: "request_not_open" });
+  assert.deepEqual(await pipeline.assign(s.lead, req, s.recruiter), { kind: "request_closed" });
+  // Someone without authority still learns nothing.
+  assert.deepEqual(await pipeline.move(await person(), cardId, "withdrawn"), { kind: "not_found" });
+  const view = (await pipeline.view(s.lead, req))!;
+  assert.deepEqual([view.request.imported, view.canMove, view.canAssign, view.cards.length], [true, false, false, 1]);
+  // The recruiter legacy recorded is read, with its legacy time, and gives no authority to act.
+  assert.deepEqual([view.request.assigned_recruiter_principal_id, new Date(view.request.assigned_at!).toISOString()], [s.recruiter, "2024-03-01T07:00:00.000Z"]);
+  assert.equal((await pipeline.view(s.recruiter, req))?.canMove, false);
+  const rows = (await pool.query("SELECT stage FROM recruit_pipeline_cards WHERE request_id = $1", [req])).rows;
+  assert.deepEqual(rows.map((r) => r.stage), ["offered"]);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM recruit_pipeline_events e JOIN recruit_pipeline_cards c ON c.id = e.card_id WHERE c.request_id = $1", [req])).rows[0].n, 0);
+  // A request's status does not move, closing included, so no cancel cascade runs.
+  assert.deepEqual(await requests.transition(s.owner, req, "closed", "cancelled"), { kind: "refused", status: "filling" });
+  // Control: a native request of the same company still takes cards and moves.
+  const own = await native(s);
+  const added = await pipeline.addCard(s.lead, own, candidate);
+  assert.equal(added.kind, "added");
+  assert.equal((await pipeline.move(s.lead, (added as { cardId: string }).cardId, "contacted")).kind, "moved");
+  assert.equal((await pipeline.view(s.lead, own))?.request.imported, false);
+});
+
+test("RECRUIT_HISTORY_PEOPLE: an imported request is never advertised and takes no application, invitation, interview or job", async () => {
+  const s = await setup(), candidate = await person();
+  for (const status of ["open", "filling"]) {
+    const req = await imported(s.orgId, status);
+    const board = (await applications.board(candidate, { q: null, positionType: null, applied: false, page: 1 }))!;
+    assert.ok(!board.requests.some((r) => r.id === req), "not on the board");
+    assert.equal(await applications.openRequest(candidate, req), null);
+    assert.deepEqual(await applications.apply(candidate, req), { kind: "request_not_open" });
+    assert.deepEqual(await invitations.invite(s.lead, req, candidate), { kind: "request_not_open" });
+    const cardId = await importedCard(req, await person(), "contacted");
+    assert.deepEqual(await interviews.schedule(s.lead, req, { cardId, scheduledAt: "2030-01-01T09:00:00.000Z", durationMinutes: 30, mode: "in_person", location: "Gate 3" }), { kind: "stage_refused", stage: "contacted" });
+    assert.deepEqual(await jobs.create(s.lead, job(req)), { kind: "request_locked" });
+    const matches = (await invitations.openMatches(s.lead))!;
+    assert.ok(!matches.rows.some((m) => m.request_id === req), "not in the staff open-matches queue");
+  }
+  // Control: a native open request is advertised and takes an application and a job.
+  const own = await native(s);
+  assert.notEqual(await applications.openRequest(candidate, own), null);
+  assert.equal((await applications.apply(candidate, own)).kind, "applied");
+  assert.equal((await jobs.create(s.lead, job(own))).kind, "saved");
+});
+
+test("RECRUIT_HISTORY_TABLES: the triggers refuse any other writer, and native rows are untouched", async () => {
+  const s = await setup(), candidate = await person();
+  const req = await imported(s.orgId, "filling", s.recruiter), own = await native(s);
+  const cardId = await importedCard(req, candidate, "contacted");
+  // The request itself: no status, field or assignment change; a deleted recruiter is still forgotten.
+  for (const sql of ["UPDATE recruit_requests SET status = 'closed', close_reason = 'cancelled' WHERE id = $1", "UPDATE recruit_requests SET priority = 9 WHERE id = $1",
+    "UPDATE recruit_requests SET assigned_at = clock_timestamp() WHERE id = $1"]) {
+    await assert.rejects(pool.query(sql, [req]), code("23514", /imported recruit request is read-only/));
+  }
+  await assert.rejects(pool.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = $2 WHERE id = $1", [req, s.lead]), code("23514", /read-only/));
+  await pool.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = NULL WHERE id = $1", [req]);
+  // A native row never joins an imported request.
+  await assert.rejects(pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'suggested')", [randomUUID(), req, await person()]),
+    code("23514", /takes no new recruit_pipeline_cards row/));
+  await assert.rejects(pool.query("INSERT INTO recruit_request_applications(id, request_id, person_principal_id) VALUES($1, $2, $3)", [randomUUID(), req, candidate]),
+    code("23514", /takes no new recruit_request_applications row/));
+  await assert.rejects(pool.query("INSERT INTO recruit_invitations(id, request_id, person_principal_id, invited_by_principal_id) VALUES($1, $2, $3, $4)", [randomUUID(), req, candidate, s.lead]),
+    code("23514", /takes no new recruit_invitations row/));
+  await assert.rejects(pool.query(`INSERT INTO recruit_interviews(id, card_id, scheduled_at, duration_minutes, mode, location, scheduled_by_principal_id)
+    VALUES($1, $2, '2030-01-01T09:00:00Z', 30, 'in_person', 'Gate 3', $3)`, [randomUUID(), cardId, s.lead]), code("23514", /takes no new interview/));
+  const jobId = ((await jobs.create(s.lead, job(own))) as { jobId: string }).jobId;
+  await assert.rejects(pool.query("UPDATE recruit_jobs SET request_id = $2 WHERE id = $1", [jobId, req]), code("23514", /takes no new recruit_jobs row/));
+  // An imported card is read-only and sits only on an imported request.
+  for (const sql of ["UPDATE recruit_pipeline_cards SET stage = 'withdrawn' WHERE id = $1", "UPDATE recruit_pipeline_cards SET updated_at = clock_timestamp() WHERE id = $1"]) {
+    await assert.rejects(pool.query(sql, [cardId]), code("23514", /imported pipeline card is read-only/));
+  }
+  await assert.rejects(pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, 'suggested', $4)",
+    [randomUUID(), own, await person(), `sg-${randomUUID()}`]), code("23514", /belongs to an imported request/));
+  // Native rows on a native request are untouched by the rule.
+  const nativeCard = randomUUID();
+  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'suggested')", [nativeCard, own, candidate]);
+  await pool.query("UPDATE recruit_pipeline_cards SET stage = 'contacted' WHERE id = $1", [nativeCard]);
+  await pool.query("UPDATE recruit_requests SET priority = 3 WHERE id = $1", [own]);
+});

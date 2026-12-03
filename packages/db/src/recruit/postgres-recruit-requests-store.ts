@@ -195,13 +195,14 @@ export class PostgresRecruitRequestsStore {
 
   async transition(principalId: string, requestId: string, to: Status, closeReason: CloseReason | null): Promise<RecruitRequestTransitionResult> {
     return this.#transaction<RecruitRequestTransitionResult>(async (c) => {
-      const current = (await c.query<{ org_id: string; status: Status }>(
-        "SELECT org_id, status FROM recruit_requests WHERE id = $1::uuid FOR UPDATE", [requestId],
+      const current = (await c.query<{ org_id: string; status: Status; imported: boolean }>(
+        "SELECT org_id, status, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid FOR UPDATE", [requestId],
       )).rows[0];
       if (!current) return { rollback: { kind: "not_found" } };
       const [allowed] = await this.#allowed(c, principalId, current.org_id, [this.options.transitionDecision], true);
       if (!allowed) return { rollback: { kind: "not_found" } };
-      if (!this.options.transitionAllowed(current.status, to) || (to === "closed") !== (closeReason !== null)) {
+      // An imported request is legacy history (0462): its status does not move here.
+      if (current.imported || !this.options.transitionAllowed(current.status, to) || (to === "closed") !== (closeReason !== null)) {
         return { rollback: { kind: "refused", status: current.status } };
       }
       const updated = await c.query(
