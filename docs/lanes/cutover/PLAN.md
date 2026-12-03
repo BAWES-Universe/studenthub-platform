@@ -6,7 +6,7 @@ Lane in the full-migration plan agreed on the desk (PR #393, 2026-11-17): verifi
 
 | | |
 |---|---|
-| Paths | new `tools/release-matrix/**`; new `docs/lanes/cutover/**`; `tools/legacy-import/**` (additive; the pay lane reads it); new `packages/db/src/import/**` and `packages/db/test/import-*.test.ts`; one additive `./import` export in `packages/db/package.json` when the first store lands; the platform side of the mobile compatibility layer under new `apps/gateway/src/mobile-compat/**` (its one wiring seam is reserved separately, later) |
+| Paths | new `tools/release-matrix/**`; new `docs/lanes/cutover/**`; `tools/legacy-import/**` (additive; the pay lane reads it); new `packages/db/src/import/**` and `packages/db/test/import-*.test.ts`; one additive `./import` export in `packages/db/package.json` when the first store lands. The platform side of the mobile compatibility layer (`apps/gateway/src/mobile-compat/**` and its one wiring seam) moved to the access lane on 2 Dec 2026; this lane keeps the inventory and the matrix rows |
 | Migrations | 0650 to 0699 |
 | Excluded | gateway `index.ts`, `routes/`, `wiring/`, `web-ui.ts`, `login-runtime.ts`; workflows; `.github/coordinator/**`; every other lane's paths |
 
