@@ -372,3 +372,19 @@ Changes from legacy, by the rule that legacy prod is the benchmark and best prac
 - The reconciliation and the months are read in one read-only repeatable-read transaction, so a payment recorded while the page loads shows in both views or neither. Amounts leave the database as exact scale-3 numeric text with no integer width limit.
 
 Files: `packages/reports/src/revenue.ts`, `packages/db/src/reports/postgres-revenue-store.ts`, `apps/gateway/src/reports/revenue-http.ts`; one dispatch line in `id-cards-http.ts`, the service in `comms/wiring.ts`, the `./reports` subpath assertion. No migration.
+
+## A-30 candidate evaluations, slice 1: the question bank
+
+Legacy (`CandidateEvaluationController.php` in admin and staff; tables `candidate_eval_ques`, `candidate_eval_dept_ques`, `candidate_evaluation`, `candidate_evaluation_answer`): admins keep a bank of questions, each asked in one or more of five fixed departments; staff evaluate a candidate for one department over a period, rating each question 1 to 10 with a written answer, and download the evaluation as a PDF.
+
+Slice 1 adds the whole data model (migration 0359) and a read-only page, `/candidate-evaluations`, listing the bank by department for StudentHub staff. Everyone else gets the same not found, whatever the method.
+
+Changes from legacy:
+- A question is retired, never deleted, because answers already given refer to it. Legacy deleted it outright.
+- A department asks a question once (legacy's link table had no key and could hold the same pair twice).
+- Each answer keeps the question's wording as asked, and its position in the form.
+- The departments stay legacy's fixed five, named in code.
+
+Next slices: managing the bank (create, edit, assign departments, retire); writing an evaluation for a candidate; the department reports list with staff, candidate and department filters; the evaluation PDF.
+
+Files: migration `0359_candidate_evaluations.sql`, `packages/reports/src/candidate-evaluations.ts`, `packages/db/src/reports/postgres-evaluation-bank-store.ts`, `apps/gateway/src/reports/candidate-evaluations-http.ts`; one dispatch line in `id-cards-http.ts`, the service in `comms/wiring.ts`, the `./reports` subpath assertion.

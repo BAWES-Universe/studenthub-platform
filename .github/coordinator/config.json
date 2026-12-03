@@ -54,9 +54,11 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-807",
-      "SHU-808",
-      "SHU-809"
+      "SHU-811",
+      "SHU-812",
+      "SHU-813",
+      "SHU-821",
+      "SHU-824"
     ]
   },
   "adapter_pause_map": {},
@@ -10594,6 +10596,91 @@
         "apps/gateway/src/recruit/jobs-http.ts",
         "apps/gateway/test/recruit-job-application-detail.test.ts",
         "apps/gateway/test/recruit-job-application-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-811",
+      "authorization_ref": "SHU-811",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix A-18 companion (line detail half): the read-only Finance transfer line page at /finance/transfers/:transferId/lines/:lineId over the existing transfer() read, inheriting the transfer page authorization (StudentHub finance only, not found for everyone else); legacy admin TransferCandidateController::actionView; no form; edits only finance-transfers-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-812 or SHU-813.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/finance-transfers-http.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/finance-transfers-http.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-finance-transfer-line-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-812",
+      "authorization_ref": "SHU-812",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix O-13 companion (company line detail half): the read-only company transfer line page at /organization/:orgId/transfers/:transferId/lines/:lineId over the existing transfer() read, inheriting the company transfer page authorization; shows what the company owes, never the salary; legacy company TransferController::actionView and status TransferCandidateController::actionView; no form; edits only invoices-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-811 or SHU-813.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/invoices-http.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail.test.ts",
+        "apps/gateway/test/billing-company-transfer-line-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-813",
+      "authorization_ref": "SHU-813",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "invoices lane, release matrix A-20 companion (company half): the read-only settled company page at /finance/settled/:orgId over the existing settled() read, inheriting the settled page authorization (StudentHub finance only); balances only, a deleted company named without a link; legacy admin CompanyController::actionView; no form; edits only finance-settled-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-811 or SHU-812.",
+      "initial_build_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/billing/finance-settled-http.ts",
+        "apps/gateway/test/billing-finance-settled-company.test.ts",
+        "apps/gateway/test/billing-finance-settled-company-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-821",
+      "authorization_ref": "SHU-821",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 1 (organizations and profile/people), background records detail half: the read-only record page at /profile/background/:kind/:id over the existing profile records background(), the owner always the session's person; legacy candidate GET v1/candidate-education|experience|link/<id>; no form; edits only profile-records-http.ts and its own tests, adds no route. Re-queues SHU-804, whose run stopped after a review that held on two unpinned acceptance cases (now pinned) and whose branch carries commits card-prepare never moves; SHU-804 never lands. It waits on nothing and shares no path with SHU-811, SHU-812 or SHU-813.",
+      "initial_build_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/profile-records-http.ts",
+        "apps/gateway/test/profile-record-detail.test.ts",
+        "apps/gateway/test/profile-record-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-824",
+      "authorization_ref": "SHU-824",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane, release matrix O-01 companion (staff detail half): the read-only company sign-up page at /admin/access/registrations/:registrationId over the existing registrations queue(), inheriting the queue authorization (mayReviewRegistrations, unknown-path 404 for everyone else); legacy staff GET v1/companies/<id>; no form, the review POST unchanged; edits only company-registration.ts and its own tests, adds no route. Re-queues SHU-807, whose review passed but whose landing stopped and whose one landing recovery ended on a review-bot thread no independent lane judged, and whose branch carries commits card-prepare never moves; SHU-807 never lands. It waits on nothing and shares no path with SHU-811, SHU-812, SHU-813 or SHU-821.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/company-registration.ts",
+        "apps/gateway/test/company-registration-detail.test.ts",
+        "apps/gateway/test/company-registration-detail-mutations.mjs"
       ]
     }
   ],
