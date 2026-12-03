@@ -116,8 +116,8 @@ import { M2_DOCUMENT_MAPPER_REVISION, type DocumentIssueRule } from "./m2-docume
 import { M2InputError, planM2, readM2Sources } from "./m2-run.js";
 import { M5_STAFF_REVISION, M5_STAFF_TABLES, M5InputError, planStaffWork, readM5StaffSources, resolveStaff, runStaffWork, staffCandidates, STAFF_MATCH_SQL,
   type StaffMatcher, type StaffUnresolved, type StaffWorkOutcome } from "./m5-staff.js";
-import { CANDIDATE_LINK_SQL, M5_CANDIDATE_REVISION, M5_CANDIDATE_TABLES, M5CandidateInputError, STORE_MAP_SQL, candidateLookupIds, planCandidateWork, readM5CandidateSources,
-  runCandidateWork, type CandidateLinkLookup, type CandidateWorkOutcome, type MappedStore, type StoreLookup } from "./m5-candidate.js";
+import { CANDIDATE_LINK_SQL, M5_CANDIDATE_REVISION, M5_CANDIDATE_TABLES, M5CandidateInputError, STORE_MAP_SQL, candidateLookupIds, checkCandidateDays, planCandidateWork, readM5CandidateSources,
+  runCandidateWork, type CandidateDayCounts, type CandidateLinkLookup, type CandidateWorkOutcome, type MappedStore, type StoreLookup } from "./m5-candidate.js";
 import { PostgresWorkImportStore } from "@studenthub/db/work";
 import { DocumentPromotionError, LegacyDocumentPromotion, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
 import { PostgresDocumentPartitions, R2Objects } from "../../../packages/private-documents/src/r2-storage.js";
@@ -251,6 +251,8 @@ export interface CandidateWorkCounts {
   readonly candidates: { readonly looked: number; readonly linked: number; readonly people: number; readonly unplaced: number; readonly unplacedUnlinked: number };
   readonly stores: { readonly looked: number; readonly mapped: number };
   readonly tables: CandidateWorkOutcome["tables"];
+  /** The day totals check against legacy `candidate_working_date`: days compared and not, drift per field. */
+  readonly days: CandidateDayCounts;
   readonly clean: boolean;
   readonly complete: boolean;
 }
@@ -497,7 +499,7 @@ export interface WriteTarget {
   staffMatcher(): StaffMatcher;
   /** The work lane's import store on the lock-holding session; only after claimWriter. */
   workImport(): Pick<PostgresWorkImportStore, "importStandupQuestions" | "importStaffSessions" | "importStandupAnswers" | "importStaffHours" | "reconcileStaffImport"
-    | "importPlacements" | "importSessions" | "importDecisions" | "reconcileCandidateImport">;
+    | "importPlacements" | "importSessions" | "importDecisions" | "reconcileCandidateImport" | "candidateSessionTotals">;
   /** Whether the work tables and import digests (0500 to 0504), the account links (0215) and the id maps (0650) are migrated. */
   candidateWorkReady(): Promise<boolean>;
   /** Legacy candidate ids to the principals that linked them; ids only. */
@@ -1638,19 +1640,25 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   let outcome: CandidateWorkOutcome;
   try { outcome = await runCandidateWork(target.workImport(), plan); } catch { return fail(await target.stillHeld() ? "m5.candidate.write" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");
+  // Reads only: legacy day totals against the imported sessions now in force.
+  let days: Awaited<ReturnType<typeof checkCandidateDays>>;
+  try { days = await checkCandidateDays(target.workImport(), plan, outcome.acceptedSessions); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
+  // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
+  if (!await target.stillHeld()) return fail("m4.writerLost");
 
   const counts: CandidateWorkCounts = {
     candidates: { looked: ids.candidates.length, linked: links.size, people: outcome.people, unplaced: plan.unplaced.length, unplacedUnlinked: plan.unplacedUnlinked.length },
     stores: { looked: ids.stores.length, mapped: stores.size },
-    tables: outcome.tables, clean: outcome.clean, complete: outcome.complete,
+    tables: outcome.tables, days: days.counts, clean: outcome.clean, complete: outcome.complete,
   };
   writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "candidatework", at: deps.now().toISOString(), ...bound,
-    revisions: { candidate: M5_CANDIDATE_REVISION }, unplaced: plan.unplaced, unplacedUnlinked: plan.unplacedUnlinked, tables: outcome.refs });
+    revisions: { candidate: M5_CANDIDATE_REVISION }, unplaced: plan.unplaced, unplacedUnlinked: plan.unplacedUnlinked, tables: outcome.refs, dayDrift: days.drift });
   bind(bound, counts);
   publish(outcome.complete ? "ok" : "incomplete");
   for (const [table, t] of Object.entries(outcome.tables)) {
     deps.log(`candidatework ${table} legacy=${t.legacy} inserted=${t.inserted} unchanged=${t.unchanged} updated=${t.updated} conflicts=${t.conflicts} skipped=${t.skipped} missing=${t.missing} extra=${t.extra} held=${t.held} clean=${t.clean}`);
   }
+  deps.log(`candidatework days compared=${days.counts.compared} notCompared=${days.counts.notCompared} drift=${Object.values(days.counts.drift).reduce((a, b) => a + (b ?? 0), 0)} clean=${days.counts.clean}`);
   deps.log(`m4 candidatework ${outcome.complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} linked=${links.size} people=${outcome.people} unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
   return outcome.complete ? 0 : 3;
 }
