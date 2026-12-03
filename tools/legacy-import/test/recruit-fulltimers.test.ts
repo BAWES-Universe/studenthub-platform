@@ -101,6 +101,13 @@ test("each form rule a record fails is reported by its own code", () => {
   for (const v of [2, "2", 3, -1, "yes"]) assert.deepEqual(one({ fulltimer_employed: v }), [`ft:${U1}:unmapped_employed`], String(v));
   for (const v of [0, "0", 3, "yes"]) assert.deepEqual(one({ fulltimer_driving_license: v }), [`ft:${U1}:unmapped_driving_licence`], String(v));
   assert.deepEqual(one({ currency_code: "KW" }), [`ft:${U1}:bad_currency`]);
+  // A present but zero, ambiguous or malformed legacy time holds the record; none stays unknown.
+  for (const v of ["0000-00-00 00:00:00", "2025-02-30 10:00:00", "2025-01-01 24:00:00", "2025-01-01T10:00:00Z", "yesterday", 0, new Date(NaN)]) {
+    assert.deepEqual(one({ fulltimer_created_datetime: v }), [`ft:${U1}:bad_timestamp`], `created ${String(v)}`);
+    assert.deepEqual(one({ fulltimer_updated_datetime: v }), [`ft:${U1}:bad_timestamp`], `updated ${String(v)}`);
+  }
+  const untimed = plan(sources({ fulltimer: [ft(U1, { fulltimer_created_datetime: null, fulltimer_updated_datetime: "" })] }));
+  assert.deepEqual([untimed.issues, untimed.fulltimers[0]!.createdAt, untimed.fulltimers[0]!.updatedAt], [[], null, null]);
   // An item the form refuses is a bad item, not an over-long list.
   assert.deepEqual(codes(sources({ fulltimer_tags: [{ fulltimer_tags_id: 1, fulltimer_uuid: U1, tag: "x".repeat(101) }] })), [`ft:${U1}:bad_list_item`]);
   assert.deepEqual(codes(sources({ fulltimer_experience: [{ fulltimer_experience_id: "1", fulltimer_uuid: U1, experience: "a\u0007b", deleted: 0 }] })), [`ft:${U1}:bad_list_item`]);

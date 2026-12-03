@@ -126,6 +126,8 @@ export type FulltimerIssueCode = "duplicate_ref"
   /** A skill or experience row whose `deleted` flag is neither live (0) nor deleted (1): the owner is held. */
   | "bad_list_deleted"
   | "invalid_fields"
+  /** A created or updated time that is present but zero, ambiguous or malformed (none stays unknown). */
+  | "bad_timestamp"
   /** A nationality, country, university or area id the M-4 catalogue map does not hold. */
   | "no_catalogue_item"
   /** Two or more records with one name or one phone: the target, as legacy, holds one of each. */
@@ -170,6 +172,8 @@ const smallInt = (v: unknown): number | null | undefined =>
 /** `fulltimer_employed`, a Yii boolean column: 0 no, 1 yes, empty unknown; anything else is not mapped. */
 const legacyEmployed = (v: unknown): { readonly value: boolean | null } | undefined =>
   v === null || v === undefined || v === "" ? { value: null } : v === 1 || v === "1" || v === true ? { value: true } : v === 0 || v === "0" || v === false ? { value: false } : undefined;
+/** A legacy datetime as a Kuwait instant; null when legacy has none; undefined when present but not one wall time. */
+const legacyTime = (v: unknown): string | null | undefined => v === null || v === undefined || v === "" ? null : kuwaitInstant(v) ?? undefined;
 const textOrNull = (v: unknown) => v === null || v === undefined ? null : typeof v === "number" ? String(v) : v;
 /** A skill or experience row's `deleted` flag: live, deleted, or unknown (held, never guessed). */
 const listState = (v: unknown): "live" | "deleted" | "unknown" =>
@@ -254,6 +258,9 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
     if (!licence || licence.kind === "unmapped") return report("unmapped_driving_licence");
     const birthDate = legacyDate(row.fulltimer_birth_date);
     if (birthDate === undefined) return report("bad_birth_date");
+    // Legacy times: none (null or empty) stays unknown; a zero, ambiguous or malformed value holds the record (data map: HOLD).
+    const createdAt = legacyTime(row.fulltimer_created_datetime), updatedAt = legacyTime(row.fulltimer_updated_datetime);
+    if (createdAt === undefined || updatedAt === undefined) return report("bad_timestamp");
 
     const candidate = {
       name: textOrNull(row.fulltimer_name), phone: textOrNull(row.fulltimer_phone), email: textOrNull(row.fulltimer_email),
@@ -267,7 +274,7 @@ export function planFulltimers(sources: RecruitFulltimerSources, catalogue: Cata
     if (!fields) return report(whyNot(candidate, today));
     if (shared.has(uuid)) return;
     const body = { legacyRef: ref, legacyUuid: uuid, fields, nameKey: fulltimerNameKey(fields.name),
-      createdAt: kuwaitInstant(row.fulltimer_created_datetime), updatedAt: kuwaitInstant(row.fulltimer_updated_datetime) };
+      createdAt, updatedAt };
     planned.push({ ...body, digest: digestOf(body) });
   });
 

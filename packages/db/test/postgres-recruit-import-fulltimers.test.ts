@@ -109,6 +109,24 @@ test("RECRUIT_IMPORT_FULLTIMERS_RECONCILE: the receipt and live parity are separ
   assert.deepEqual([twice.legacy, twice.held], [2, [b.fulltimer_uuid]]);
 });
 
+test("RECRUIT_IMPORT_FULLTIMERS_PRECISION: a coordinate finer than six decimals is refused, never rounded; refused rows leave no open savepoint", async () => {
+  const a = legacy(), b = legacy(), c = legacy();
+  const planned = planOf([a, b, c]).fulltimers, pick = (u: string) => planned.find((r) => r.legacyUuid === u)!;
+  const [ra, rb, rc] = [pick(a.fulltimer_uuid), pick(b.fulltimer_uuid), pick(c.fulltimer_uuid)];
+  const fine = { ...ra!, fields: { ...ra!.fields, latitude: 29.1234567 } };
+  const res = await store.importFulltimers([fine, { ...rb!, fields: { ...rb!.fields, longitude: 47.12345678 } }, rc!]);
+  assert.deepEqual([res.inserted, res.refused], [1, [{ legacyUuid: a.fulltimer_uuid, code: "invalid" }, { legacyUuid: b.fulltimer_uuid, code: "invalid" }]]);
+  const { rows } = await pool.query("SELECT count(*)::int AS n FROM recruit_fulltimers WHERE legacy_fulltimer_uuid = ANY($1)", [[a.fulltimer_uuid, b.fulltimer_uuid]]);
+  assert.equal(rows[0].n, 0);
+  // Six decimals is held exactly and reconciles live.
+  const d = legacy();
+  const [rd] = planOf([d]).fulltimers;
+  const six = { ...rd!, fields: { ...rd!.fields, latitude: 29.123456, longitude: -47.654321 } };
+  assert.equal((await store.importFulltimers([six])).inserted, 1);
+  const r = await store.reconcileFulltimers([rc!, six]);
+  assert.deepEqual([r.missing, r.edited, r.liveMatchesPlan], [[], [], true]);
+});
+
 test("RECRUIT_IMPORT_FULLTIMERS_RECONCILE_INPUT: input that contradicts itself is refused, never reconciled clean", async () => {
   const a = legacy();
   const plan = planOf([a]);

@@ -78,6 +78,7 @@ export class RecruitImportInputError extends Error {
   readonly code: "planned_ref_repeated" | "planned_ref_reported";
   constructor(code: "planned_ref_repeated" | "planned_ref_reported") { super(code); this.name = "RecruitImportInputError"; this.code = code; }
 }
+const sixDecimals = (n: number | null) => n === null || (Number.isFinite(n) && Number(n.toFixed(6)) === n);
 const code = (e: unknown) => (e as { code?: string }).code ?? "";
 const constraint = (e: unknown) => (e as { constraint?: string }).constraint ?? "";
 
@@ -95,9 +96,10 @@ export class PostgresRecruitImportStore {
     const refused: { legacyUuid: string; code: RecruitImportRefusal }[] = [];
     const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
     let inserted = 0, unchanged = 0;
-    // A uuid or digest the table could never hold is refused before any query touches it.
+    // A uuid, digest or coordinate the table could never hold as given is refused before any query touches it.
     const usable = rows.filter((r) => {
-      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest);
+      // A coordinate finer than the column's six decimals would be rounded on insert: a repair, so refused.
+      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest) && sixDecimals(r.fields.latitude) && sixDecimals(r.fields.longitude);
       if (!ok) refused.push({ legacyUuid: r.legacyUuid, code: "invalid" });
       return ok;
     });
@@ -129,6 +131,7 @@ export class PostgresRecruitImportStore {
           inserted++;
         } catch (e) {
           await client.query("ROLLBACK TO SAVEPOINT recruit_import_row");
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
           if (code(e) === "23505" && constraint(e) === "recruit_fulltimers_name_key") refused.push({ legacyUuid: row.legacyUuid, code: "duplicate_name" });
           else if (code(e) === "23505" && constraint(e) === "recruit_fulltimers_phone_key") refused.push({ legacyUuid: row.legacyUuid, code: "duplicate_phone" });
           else if (["23514", "23503", "22021", "22P02", "22003", "22007", "22008"].includes(code(e))) refused.push({ legacyUuid: row.legacyUuid, code: "invalid" });
