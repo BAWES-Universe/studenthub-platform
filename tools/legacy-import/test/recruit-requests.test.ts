@@ -75,9 +75,16 @@ test("a request the form would refuse is reported with the first rule it fails",
   assert.deepEqual(one({ request_location: "a\nb" }), [`rq:${U1}:bad_location`]);
   assert.deepEqual(one({ request_priority: 11 }), [`rq:${U1}:bad_priority`]);
   assert.deepEqual(one({ request_priority: -1 }), [`rq:${U1}:bad_priority`]);
-  // Empty location and priority are the form's own defaults.
-  const p = planRequests([rq(U1, { request_location: "", request_priority: null })], COMPANIES).requests[0]!.fields;
-  assert.deepEqual([p.location, p.priority], [null, 0]);
+  // Malformed is refused, never defaulted; a malformed priority on an otherwise bad request reports the first rule.
+  for (const p of ["high", 1.5, "2.0", true]) assert.deepEqual(one({ request_priority: p }), [`rq:${U1}:bad_priority`]);
+  assert.deepEqual(one({ request_priority: "high", request_position_title: "" }), [`rq:${U1}:bad_title`]);
+  assert.deepEqual(one({ request_number_of_employees: "x", request_position_title: "" }), [`rq:${U1}:bad_title`]);
+  assert.equal(planRequests([rq(U1, { request_priority: "high" })], COMPANIES).requests.length, 0);
+  // Valid zero is zero; blank takes the form's default 0.
+  const pr = (v: unknown) => planRequests([rq(U1, { request_priority: v })], COMPANIES).requests[0]!.fields.priority;
+  assert.deepEqual([pr(0), pr("0"), pr(""), pr(null), pr(" 7 ")], [0, 0, 0, 0, 7]);
+  // An empty location is the form's own default.
+  assert.equal(planRequests([rq(U1, { request_location: "" })], COMPANIES).requests[0]!.fields.location, null);
 });
 
 test("counts carry codes and numbers only", () => {
@@ -86,7 +93,7 @@ test("counts carry codes and numbers only", () => {
   assert.doesNotMatch(JSON.stringify(requestCounts(plan)), /Cashier|Salmiya|r1111111/);
 });
 
-test("the read takes fixed columns only and refuses a table that changed during the read", async () => {
+test("the read takes fixed columns only and refuses a read whose row count differs from the table's before or after it", async () => {
   assert.equal(recruitRequestSourceSql(), `SELECT JSON_OBJECT(${RECRUIT_REQUEST_COLUMNS.map((c) => `'${c}', \`${c}\``).join(", ")}) FROM \`request\``);
   const reader = (counts: number[], rows: Record<string, unknown>[], fail = false): LegacyReader => ({
     rows: async (sql: string) => {

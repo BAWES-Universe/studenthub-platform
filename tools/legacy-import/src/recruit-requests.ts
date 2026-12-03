@@ -6,7 +6,8 @@
 // legacy copy.
 //
 // - The read: `request`, counted before and after one fixed-column read (`recruit.inputIncomplete`).
-//   Only the columns the target holds are read.
+//   Only the columns the target holds are read. Equal counts prove the read has the table's row count,
+//   not that the table was unchanged: a run is activated only on an immutable source or with snapshot proof.
 // - Legacy `request` names a company and no store, so an imported request is company-level (0460): the
 //   company's readers see it, store managers do not, and nothing that needs a store runs on it.
 // - The company resolves through the M-4 organization map; a company the map does not hold is reported
@@ -60,7 +61,7 @@ async function count(reader: LegacyReader): Promise<number> {
   return n;
 }
 
-/** Reads `request` whole; refuses unless the read is the whole table, unchanged during the read. */
+/** Reads `request` whole; refuses unless the read has as many rows as the table had before and after it (cardinality, not a snapshot). */
 export async function readRecruitRequestSources(reader: LegacyReader): Promise<readonly Row[]> {
   const before = await count(reader);
   let rows: readonly Row[];
@@ -148,6 +149,8 @@ const legacyInt = (v: unknown): number | null | undefined =>
   v === null || v === undefined || v === "" ? null
     : typeof v === "number" ? (Number.isSafeInteger(v) ? v : undefined)
       : typeof v === "string" && /^-?\d{1,9}$/.test(v.trim()) ? Number(v.trim()) : undefined;
+/** A legacy integer as a number where it is one; otherwise the raw value, so the form's own rule refuses it in its order. */
+const intOrRaw = (v: unknown): unknown => legacyInt(v) ?? v;
 const POSITION_TYPES = new Map<number, PositionType>([[1, "full_time"], [2, "part_time"]]);
 /** Legacy's form leaves gender unset as "any" (GENDER_ANY 0); an empty column is that same default. */
 const GENDERS = new Map<number | null, Gender>([[null, "any"], [0, "any"], [1, "male"], [2, "female"], [3, "other"]]);
@@ -185,12 +188,11 @@ export function planRequests(rows: readonly Row[], companies: RequestCompanyMap)
 
     const candidate: Record<string, unknown> = {
       storeId: NO_STORE, positionTitle: row.request_position_title, description: row.request_job_description,
-      compensationText: row.request_compensation, positionType, headcount: legacyInt(row.request_number_of_employees) ?? undefined,
+      compensationText: row.request_compensation, positionType, headcount: intOrRaw(row.request_number_of_employees),
       periodStart: null, periodEnd: null, payModel: null, gender, location: row.request_location,
-      priority: legacyInt(row.request_priority) ?? 0, draft: false,
+      // Only a blank priority takes the form's default 0; a malformed one goes to the form as it is and is refused.
+      priority: legacyInt(row.request_priority) === null ? 0 : intOrRaw(row.request_priority), draft: false,
     };
-    // A headcount that is empty or not an integer fails the form's own rule, as any other value it refuses.
-    if (candidate.headcount === undefined) return report("bad_headcount");
     const parsed = parseRequestFields(candidate);
     if (!parsed) return report(whyNot(candidate));
     const fields: RequestImportFields = {
