@@ -24,7 +24,7 @@ export interface RecruitPipelineStore {
 }
 
 export interface PipelinePageBody {
-  readonly request: { requestId: string; organizationName: string; storeName: string | null; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null; imported: boolean };
+  readonly request: { requestId: string; organizationName: string; storeName: string | null; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null; imported?: true };
   readonly stages: Readonly<Record<PipelineStage, readonly PipelineCardView[]>>;
   readonly canAssign: boolean;
   readonly canMove: boolean;
@@ -59,7 +59,7 @@ export function createRecruitPipeline(p: { sessions: Pick<SessionStore, "get">; 
       if (!r) return NOT_FOUND;
       return { status: 200, body: {
         request: { requestId: r.request.id, organizationName: r.request.org_name, storeName: r.request.store_name, positionTitle: r.request.position_title, headcount: r.request.headcount,
-          status: r.request.status, recruiter: r.request.assigned_recruiter_principal_id ? { personId: r.request.assigned_recruiter_principal_id, name: r.request.recruiter_name } : null, assignedAt: iso(r.request.assigned_at), imported: r.request.imported === true },
+          status: r.request.status, recruiter: r.request.assigned_recruiter_principal_id ? { personId: r.request.assigned_recruiter_principal_id, name: r.request.recruiter_name } : null, assignedAt: iso(r.request.assigned_at), ...(r.request.imported === true ? { imported: true as const } : {}) },
         stages: pipelineView(r.cards, r.events, r.canMove, { requestClosed: r.request.status === "closed", people: r.canPlacePeople }), canAssign: r.canAssign, canMove: r.canMove,
         recruiters: r.recruiters.map((x) => ({ personId: x.principal_id, name: x.name })),
       } };

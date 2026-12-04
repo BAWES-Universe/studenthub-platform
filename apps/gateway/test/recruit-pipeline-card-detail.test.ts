@@ -65,7 +65,7 @@ test("PIPECARD_SHOW the selected full-timer card renders as HTML and JSON", asyn
   assert.ok(unnamed.page?.body.includes(">Unnamed person</a> (full-timer)</h1>"));
   const json = await call(path);
   assert.equal(json.status, 200);
-  assert.deepEqual(json.json, { request: { requestId: REQUEST, organizationName: row.request.org_name, storeName: row.request.store_name, positionTitle: row.request.position_title, headcount: 1, status: "filling", recruiter: null, assignedAt: null, imported: false }, card: { cardId: CARD, personId: null, fulltimerId: FULLTIMER, personName: row.cards[1]!.person_name, stage: "contacted", allowedMoves: ["interviewing", "offered", "withdrawn"], history: [{ from: null, to: "suggested", actor: null, at: "2026-02-01T10:15:00.000Z" }, { from: "suggested", to: "contacted", actor: "Recruiter & One", at: "2026-02-02T12:30:00.000Z" }] } });
+  assert.deepEqual(json.json, { request: { requestId: REQUEST, organizationName: row.request.org_name, storeName: row.request.store_name, positionTitle: row.request.position_title, headcount: 1, status: "filling", recruiter: null, assignedAt: null }, card: { cardId: CARD, personId: null, fulltimerId: FULLTIMER, personName: row.cards[1]!.person_name, stage: "contacted", allowedMoves: ["interviewing", "offered", "withdrawn"], history: [{ from: null, to: "suggested", actor: null, at: "2026-02-01T10:15:00.000Z" }, { from: "suggested", to: "contacted", actor: "Recruiter & One", at: "2026-02-02T12:30:00.000Z" }] } });
 });
 
 test("PIPECARD_LINK each pipeline card links to a detail page that opens", async () => {
@@ -144,7 +144,11 @@ test("PIPE_IMPORTED an imported request's page says it is legacy history and off
   assert.ok(shown.page?.body.includes("Imported from legacy StudentHub. This is read-only history"));
   for (const action of ["/assign\"", "/cards\"", "/move\""]) assert.ok(!shown.page?.body.includes(action), `no ${action} form`);
   const json = await call(`/recruit/staff/requests/${REQUEST}`, { service: service(store) });
-  assert.equal((json.json as { request: { imported: boolean } }).request.imported, true);
+  assert.equal((json.json as { request: { imported?: boolean } }).request.imported, true);
   const native = await call(`/recruit/staff/requests/${REQUEST}`, { html: true });
   assert.ok(!native.page?.body.includes("Imported from legacy"));
+  // A native request keeps the JSON shape it had before 0462: no imported key at all.
+  const nativeJson = await call(`/recruit/staff/requests/${REQUEST}`, {});
+  assert.equal(nativeJson.status, 200);
+  assert.equal(Object.hasOwn((nativeJson.json as { request: object }).request, "imported"), false);
 });
