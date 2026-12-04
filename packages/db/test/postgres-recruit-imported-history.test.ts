@@ -217,6 +217,10 @@ test("RECRUIT_HISTORY_PROVENANCE: provenance is fixed at insert, and notes on an
   await assert.rejects(pool.query("UPDATE recruit_interviews SET legacy_interview_uuid = $2 WHERE id = $1", [interview, `in-${randomUUID()}`]), code("23514", /provenance cannot change on recruit_interviews/));
   const ownNote = ((await checklist.addNote(s.lead, own, { type: "internal_note", text: "Called", checklistItemId: null, cardId: null })) as { noteId: string }).noteId;
   await assert.rejects(pool.query("UPDATE recruit_request_notes SET legacy_note_uuid = $2 WHERE id = $1", [ownNote, `nt-${randomUUID()}`]), code("23514", /provenance cannot change on recruit_request_notes/));
+  const application = ((await applications.apply(candidate, own)) as { applicationId: string }).applicationId;
+  await assert.rejects(pool.query("UPDATE recruit_request_applications SET legacy_application_uuid = $2 WHERE id = $1", [application, `ap-${randomUUID()}`]), code("23514", /provenance cannot change on recruit_request_applications/));
+  const jobId = ((await jobs.create(s.lead, job(own))) as { jobId: string }).jobId;
+  await assert.rejects(pool.query("UPDATE recruit_jobs SET legacy_job_uuid = $2 WHERE id = $1", [jobId, `jb-${randomUUID()}`]), code("23514", /provenance cannot change on recruit_jobs/));
   // Notes on an imported request: none is added, and one the importer wrote is not edited or removed.
   assert.deepEqual(await checklist.addNote(s.lead, req, { type: "internal_note", text: "Called", checklistItemId: null, cardId: null }), { kind: "not_found" });
   await assert.rejects(pool.query("INSERT INTO recruit_request_notes(id, request_id, note_type, note_text, author_principal_id) VALUES($1, $2, 'internal_note', 'x', $3)", [randomUUID(), req, s.lead]),
@@ -225,6 +229,8 @@ test("RECRUIT_HISTORY_PROVENANCE: provenance is fixed at insert, and notes on an
   await pool.query("INSERT INTO recruit_request_notes(id, request_id, note_type, note_text, author_principal_id, legacy_note_uuid) VALUES($1, $2, 'phone_call', 'Legacy call', $3, $4)",
     [note, req, s.lead, `nt-${randomUUID()}`]);
   assert.deepEqual(await checklist.editNote(s.lead, note, "email", "Changed"), { kind: "not_found" });
+  // The notes page reads the request as imported, so it offers no way to change them.
+  assert.deepEqual([(await checklist.requestNotes(s.lead, req))?.imported, (await checklist.requestNotes(s.lead, own))?.imported], [true, false]);
   assert.deepEqual(await checklist.removeNote(s.lead, note), { kind: "not_found" });
   for (const sql of ["UPDATE recruit_request_notes SET note_text = 'Changed' WHERE id = $1", "UPDATE recruit_request_notes SET removed_at = clock_timestamp() WHERE id = $1"]) {
     await assert.rejects(pool.query(sql, [note]), code("23514", /imported recruit request is read-only/));

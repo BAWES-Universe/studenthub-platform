@@ -128,9 +128,10 @@ export class PostgresRecruitChecklistStore {
   }
 
   /** A request's notes (oldest first) and the checklist items any note has ticked, in three queries; null when refused or unknown. */
-  async requestNotes(principalId: string, requestId: string): Promise<{ title: string; notes: RecruitNoteRecord[]; items: RecruitChecklistItemRecord[]; doneItemIds: string[]; cards: { id: string; person_name: string | null }[] } | null> {
+  async requestNotes(principalId: string, requestId: string): Promise<{ title: string; imported: boolean; notes: RecruitNoteRecord[]; items: RecruitChecklistItemRecord[]; doneItemIds: string[]; cards: { id: string; person_name: string | null }[] } | null> {
     if (!this.options.notesDecision(await this.#grants(this.#pool, principalId))) return null;
-    const request = (await this.#pool.query<{ position_title: string }>("SELECT position_title FROM recruit_requests WHERE id = $1::uuid", [requestId])).rows[0];
+    // An imported request's notes are read-only history (0462): the page shows them without any way to change them.
+    const request = (await this.#pool.query<{ position_title: string; imported: boolean }>("SELECT position_title, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid", [requestId])).rows[0];
     if (!request) return null;
     const [notes, items, cards] = await Promise.all([
       this.#pool.query<RecruitNoteRecord>(
@@ -149,6 +150,6 @@ export class PostgresRecruitChecklistStore {
          WHERE c.request_id = $1::uuid ORDER BY c.created_at, c.id`, [requestId]),
     ]);
     const done = [...new Set(notes.rows.map((n) => n.checklist_item_id).filter((id): id is string => id !== null))];
-    return { title: request.position_title, notes: notes.rows, items: items.rows, doneItemIds: done, cards: cards.rows };
+    return { title: request.position_title, imported: request.imported, notes: notes.rows, items: items.rows, doneItemIds: done, cards: cards.rows };
   }
 }
