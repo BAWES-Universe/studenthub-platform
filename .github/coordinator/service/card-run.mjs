@@ -621,6 +621,12 @@ export async function nextCard(io, paths, config, revision, { landing = null, re
     if (!explicit.ok) explicitNotes.push(`landing_recoveries refused: ${explicit.reason}`);
     for (const entry of explicit.entries) {
       if (passOver?.has(entry.card)) continue;
+      // The entry's card need not be queued (a parked card is not): whether it
+      // landed, by any proof, including a merge GitHub made from a head an
+      // earlier attempt submitted, is read here as for a queued card. A card
+      // that landed is never tried again.
+      const landed = await cardLanded(io, paths, entry.card, { ...(landing ?? {}), record });
+      if (landed.landed) { explicitNotes.push(`${entry.recovery_id} not started: ${entry.card} already landed (${landed.by})`); continue; }
       const step = explicitRecoverStep(io, paths, config, entry, { live: (round) => parallel && claimLive(io, paths, round) });
       if (step.next) return step.next;
       if (step.note) explicitNotes.push(step.note);

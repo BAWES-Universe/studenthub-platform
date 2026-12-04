@@ -194,6 +194,18 @@ async function proveAndClaim({ io, paths, config, id, claim, credentials, fetchI
   }
   if (read.status === 404) recoverSkip("RECOVER_NOT_ELIGIBLE", `pull request #${claim.pr} is not in ${repo}`);
   if (!read.ok || !read.body) recoverSkip("RECOVER_UNREADABLE", `pull request #${claim.pr} cannot be read (HTTP ${read.status})`);
+  // An explicit attempt after one that submitted a head: GitHub must say, now,
+  // that the pull request is open and not merged (a pull request merges once,
+  // and then is closed). Otherwise nothing is submitted and nothing is
+  // recorded: a merge is reconciled as the card's landing (card-landed.mjs),
+  // and anything less certain waits for a later start or the owner.
+  if (explicit) {
+    const submitted = submittedAttempts(io, paths, id, claim.reviewed_head, explicit.recovery_id);
+    const pull = read.body;
+    if (submitted.length && !(pull.state === "open" && pull.merged === false && pull.merged_at == null && pull.number === claim.pr)) {
+      recoverSkip("RECOVER_ENTRY_STALE", `RECOVER_UNRECONCILED: an earlier attempt submitted a head for merge (${submitted.join(", ")}), and #${claim.pr} is not proven open and unmerged now (${pull.merged === true ? "merged" : pull.state ?? "unknown state"}); never resubmitted`);
+    }
+  }
   const wrong = repairPullIdentity(read.body, { repo, number: claim.pr, branch });
   if (wrong) recoverSkip("RECOVER_NOT_ELIGIBLE", wrong);
   const head = read.body.head?.sha;
@@ -404,6 +416,21 @@ function earlierAttemptProblem(io, paths, entry) {
     if (round.land === "MERGED") return { code: "RECOVER_NOT_ELIGIBLE", reason: `the earlier explicit attempt ${each.recovery_id} merged: ${each.file}` };
   }
   return null;
+}
+
+// Every earlier attempt for this card and head, the spent built-in one
+// included, that submitted a head for merge and does not say MERGED. A
+// terminal local record is not proof: a landing can end in an error after
+// GitHub accepted the merge. Each needs GitHub's affirmative word that the
+// pull request did not merge before another attempt may submit.
+function submittedAttempts(io, paths, id, reviewedHead, recoveryId) {
+  const files = [recoverRecordPath(paths, id, reviewedHead),
+    ...(explicitRecordFiles(io, paths) ?? []).filter((each) => each.card === id && each.reviewed_head === reviewedHead && each.recovery_id !== recoveryId).map((each) => each.file)];
+  return files.filter((file) => {
+    if (!io.fs.existsSync(file)) return false;
+    const round = readRound(io, file);
+    return !!round && round.land !== "MERGED" && SHA_RE.test(round.submitted_head ?? "");
+  });
 }
 
 // The exact head about to be merged, written into the round before the merge

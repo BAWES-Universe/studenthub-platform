@@ -4773,6 +4773,8 @@
     "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
     "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
     "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
+    "Explicit landing recovery: a merge GitHub accepted at the carried head, written down finished after a lost readback, is reconciled from the explicit path with the card outside dispatch_scope; never resubmitted",
+    "Explicit landing recovery: after an attempt that submitted a head, a new id goes on only while the pull request is proven open and unmerged; unreadable or not open stops it and nothing is submitted",
     "SHU-86 mutation M146 never call a running unit's silent run stale",
     "SHU-86 mutation M147 call a run stale at the limit itself",
     "SHU-86 mutation M148 measure staleness from an earlier run's status",
@@ -34708,6 +34710,14 @@
     },
     {
       "name": "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a merge GitHub accepted at the carried head, written down finished after a lost readback, is reconciled from the explicit path with the card outside dispatch_scope; never resubmitted",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: after an attempt that submitted a head, a new id goes on only while the pull request is proven open and unmerged; unreadable or not open stops it and nothing is submitted",
       "capabilities": []
     },
     {

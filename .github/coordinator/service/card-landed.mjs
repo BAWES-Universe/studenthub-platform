@@ -103,9 +103,9 @@ function recoveryRounds(io, paths, id) {
   }
   return rounds;
 }
-// Landing recovery: every recovery record for this card that never finished
-// but wrote down the exact head it submitted for merge. Its outcome is unknown
-// locally; GitHub's merge of the pull request at that head (proven below like
+// Landing recovery: every recovery record for this card that wrote down the
+// exact head it submitted for merge and does not say MERGED, finished or not.
+// Its outcome is not known for certain locally; GitHub's merge of the pull request at that head (proven below like
 // any hand landing) reconciles it, and nothing is retried.
 function submittedRecoveries(io, paths, id) {
   const name = new RegExp(`^card-recover-([0-9a-f]{40})-${id}(?:-LR-[1-9][0-9]{0,5})?\\.json$`);
@@ -115,7 +115,10 @@ function submittedRecoveries(io, paths, id) {
     if (!match) continue;
     try {
       const round = JSON.parse(io.fs.readFileSync(path.join(paths.stateDir, file), "utf8"));
-      if (round?.card !== id || round.reviewed_head !== match[1] || round.state === "finished" || !SHA_RE.test(round.submitted_head ?? "")) continue;
+      // Finished or not: a landing can end in an error after GitHub accepted
+      // the merge (the consumer's readback failed), and a record that says
+      // MERGED is counted above already.
+      if (round?.card !== id || round.reviewed_head !== match[1] || round.land === "MERGED" || !SHA_RE.test(round.submitted_head ?? "")) continue;
       claims.push({ outcome: "PASS", land: "CI_TIMEOUT", repo: round.repo, pr: round.pr, reviewed_head: round.reviewed_head,
         ...(round.submitted_head !== round.reviewed_head ? { updated_head: round.submitted_head } : {}), revision: round.revision ?? null });
     } catch { /* an unreadable record proves nothing */ }
