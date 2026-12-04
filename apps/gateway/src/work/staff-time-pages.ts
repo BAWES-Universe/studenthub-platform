@@ -1,7 +1,8 @@
 // Internal staff time screens (legacy staff_work_session):
 // - /me/work: a staff member starts and ends their day and answers the
 //   stand-up (standup-pages.ts) while it is in progress (the session and
-//   stand-up parts of A-14; leave and expenses wait on the pay lane);
+//   stand-up parts of A-14; leave and expenses are staff-request-pages.ts,
+//   linked from here when switched on);
 // - /work/staff-time: operator admins see every staff member's days over a
 //   range and who has not started on a date (legacy admin list and
 //   list-inactive).
@@ -13,6 +14,7 @@ import { kuwaitDate, type StaffDay, type StaffDayCursor, type StaffSession } fro
 import type { WorkHttpServices } from "./http.js";
 import { docLanguage, esc, notice, plain, readForm, redirect, sessionCookie, tooLarge, write } from "./pages.js";
 import { pageDocument } from "../web-ui.js";
+import { staffRequestLinks } from "./staff-request-pages.js";
 import { standupCard, standupRefused, STANDUP_FORM_LIMIT, STANDUP_PAGE } from "./standup-pages.js";
 import { WORK_COPY, workCopyFor, type WorkCopy } from "./copy.js";
 import { teamCopy } from "./team-copy.js";
@@ -50,7 +52,7 @@ export async function renderMine(services: WorkHttpServices, actor: string, mess
     : `<p>${esc(t.noDays)}</p>`;
   const standup = await standupCard(services, actor, open !== undefined, c);
   return shell(t.mineTitle, `${message ? notice(message.kind, message.text) : ""}<section class="p-card" aria-labelledby="today-heading"><h2 id="today-heading">${esc(c.longDate(today.workDate))}</h2>${list}${action}</section>
-${standup}<section class="p-card" aria-labelledby="recent-heading"><h2 id="recent-heading">${esc(t.recent)}</h2>${days}</section>`, c);
+${standup}<section class="p-card" aria-labelledby="recent-heading"><h2 id="recent-heading">${esc(t.recent)}</h2>${days}</section>${services.staffRequests ? staffRequestLinks(c) : ""}`, c);
 }
 
 /** Handles /me/work and /me/work/{start,end}; false for any other path. */

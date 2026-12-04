@@ -20,6 +20,7 @@ const standupPages = "apps/gateway/src/work/standup-pages.js", standupPagesSuite
 const copyFile = "apps/gateway/src/work/copy.js", teamCopyFile = "apps/gateway/src/work/team-copy.js";
 const exportsFile = "apps/gateway/src/work/exports.js", exportsSuite = "apps/gateway/test/work-exports.test.js";
 const requests = "packages/work/src/staff-requests.js", requestsSuite = "packages/work/test/staff-requests.test.js";
+const requestPages = "apps/gateway/src/work/staff-request-pages.js", requestPagesSuite = "apps/gateway/test/work-staff-request-pages.test.js";
 const mutations = [
   ["leave and expenses are filed by operator staff", 'return who.staff ? actorId : refused("forbidden");', "return actorId;", "STAFF_LEAVE", requests, requestsSuite],
   ["only an admin files for someone else", 'if (!who.admin)\n            return refused("forbidden");\n        return isOperatorStaff', "return isOperatorStaff", "STAFF_LEAVE", requests, requestsSuite],
@@ -162,6 +163,14 @@ const mutations = [
   ["negative hours per day are reported", " || hours < 0 ||", " ||", "LEGACY_STAFF_HOURS", legacyStaff, legacyStaffSuite],
   ["hours per day keep the staff: ref", "`staff:${staff}`", "`${staff}`", "LEGACY_STAFF_HOURS", legacyStaff, legacyStaffSuite],
   ["non-numeric hours stay out of the issue", "Number.isFinite(hours) ? String(hours) : undefined", "String(raw)", "LEGACY_STAFF_HOURS", legacyStaff, legacyStaffSuite],
+  ["leave and expense forms need the same origin", 'if (req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {', "if (false) {", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["My leave lists only their own", "leaves(actor, { mine: true, after })", "leaves(actor, { after })", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["My expenses lists only their own", "expenses(actor, { mine: true, after })", "expenses(actor, { after })", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["an expense page opens only their own", "if (read.expense.staffId !== actor)", "if (false)", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["leave and expense pages follow the saved language", "c = await workCopyFor(services.language, actor, req);", "c = await workCopyFor(undefined, actor, req);", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["a revision from the form is a plain count", "/^[1-9][0-9]{0,8}$/.test(value) ? Number(value)", "value !== \"\" ? Number(value)", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["a stale edit shows the expense as it is now", 'result.code === "invalid_input" ? form : null', "form", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["/me/work links to leave and expenses only when switched on", 'services.staffRequests ? staffRequestLinks(c) : ""', "staffRequestLinks(c)", "STAFF_REQUEST_PAGES", staffTimePages, requestPagesSuite],
 ];
 
 const root = new URL("../../../", import.meta.url);

@@ -1329,10 +1329,27 @@
     "A-14": {
       "lane": "work",
       "subject": "`/me/work` \u2014 standup, leave, expense, session",
+      "served": [
+        {
+          "route": "/me/work",
+          "test": "apps/gateway/test/work-staff-time-pages.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/me/work/leave",
+          "test": "apps/gateway/test/work-staff-request-pages.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/me/work/expenses",
+          "test": "apps/gateway/test/work-staff-request-pages.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built (re-audit 2026-12-02): sessions and stand-up on main; leave and expenses wait on the pay lane"
+          "note": "partly built: sessions and stand-up on main; leave and expense store in review; leave and expense pages in the next PR (done cited at its head)"
         },
         "verified": {
           "state": "open"
