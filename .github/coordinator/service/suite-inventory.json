@@ -4769,6 +4769,10 @@
     "Explicit landing recovery: main moving through the landing stops it with nothing merged, and the recovery id is spent",
     "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
     "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
+    "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+    "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
+    "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
+    "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
     "SHU-86 mutation M146 never call a running unit's silent run stale",
     "SHU-86 mutation M147 call a run stale at the limit itself",
     "SHU-86 mutation M148 measure staleness from an earlier run's status",
@@ -34688,6 +34692,22 @@
     },
     {
       "name": "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
       "capabilities": []
     },
     {

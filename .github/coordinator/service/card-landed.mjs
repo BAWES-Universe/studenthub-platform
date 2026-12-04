@@ -103,6 +103,25 @@ function recoveryRounds(io, paths, id) {
   }
   return rounds;
 }
+// Landing recovery: every recovery record for this card that never finished
+// but wrote down the exact head it submitted for merge. Its outcome is unknown
+// locally; GitHub's merge of the pull request at that head (proven below like
+// any hand landing) reconciles it, and nothing is retried.
+function submittedRecoveries(io, paths, id) {
+  const name = new RegExp(`^card-recover-([0-9a-f]{40})-${id}(?:-LR-[1-9][0-9]{0,5})?\\.json$`);
+  const claims = [];
+  for (const file of io.fs.readdirSync(paths.stateDir)) {
+    const match = name.exec(file);
+    if (!match) continue;
+    try {
+      const round = JSON.parse(io.fs.readFileSync(path.join(paths.stateDir, file), "utf8"));
+      if (round?.card !== id || round.reviewed_head !== match[1] || round.state === "finished" || !SHA_RE.test(round.submitted_head ?? "")) continue;
+      claims.push({ outcome: "PASS", land: "CI_TIMEOUT", repo: round.repo, pr: round.pr, reviewed_head: round.reviewed_head,
+        ...(round.submitted_head !== round.reviewed_head ? { updated_head: round.submitted_head } : {}), revision: round.revision ?? null });
+    } catch { /* an unreadable record proves nothing */ }
+  }
+  return claims;
+}
 const mergedByRecovery = (round) => round.land === "MERGED" && SHA_RE.test(round.merge_commit ?? "");
 // A recovery that did not merge, as the claim it stands for: the reviewed
 // head, and the head it landed from or updated to when that is another.
@@ -211,7 +230,8 @@ export async function cardLanded(io, paths, id, { repo = null, gh = null, record
   if (recordedHandLanding(io, paths, id)) return { landed: true, by: "hand" };
   const candidates = [...claims.filter((claim) => handLandCandidate(claim, repo)),
     ...rounds.filter((round) => repairHandLandCandidate(round, repo)).map(roundAsClaim),
-    ...recoveries.filter(recoveryCandidate).map(recoveryAsClaim).filter((claim) => handLandCandidate(claim, repo))];
+    ...recoveries.filter(recoveryCandidate).map(recoveryAsClaim).filter((claim) => handLandCandidate(claim, repo)),
+    ...submittedRecoveries(io, paths, id).filter((claim) => handLandCandidate(claim, repo))];
   if (!candidates.length || !gh) return { landed: false };
   let reason = null;
   for (const claim of candidates) {

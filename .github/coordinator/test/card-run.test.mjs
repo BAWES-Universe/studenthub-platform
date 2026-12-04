@@ -9111,3 +9111,138 @@ test("Explicit landing recovery: with one worker, an entry that cannot be read n
   assert.equal(explicitRecord(refused)?.refused, "RECOVER_NOT_ELIGIBLE");
   assert.deepEqual(await nextCard(refused.io, LAND_PATHS, refusedConfig, REV), { id: "SHU-305" });
 });
+
+test("Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried", async () => {
+  const LR2 = Object.freeze({ ...EXPLICIT_ENTRY, recovery_id: "LR-2" });
+  const earlier = (host, fields) => host.files.set(explicitFile("LR-1"), { text: `${JSON.stringify({ card: "SHU-301", reviewed_head: PASSED, recovery_id: "LR-1",
+    recover_of: EPISODE, repo: REPO, pr: 77, claimed_at: "2026-10-10T00:00:00.000Z", ...fields })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  // LR-1 (an earlier install's entry) died claimed: the next install's LR-2 selects nothing and writes nothing.
+  for (const [label, fields] of [["claimed, nothing submitted", { state: "claimed" }], ["claimed after submitting a head", { state: "claimed", submitted_head: PASSED }],
+    ["armed", { state: "armed" }]]) {
+    const host = explicitHost({ entries: [LR2] });
+    earlier(host, fields);
+    const result = await recoverStart(host);
+    assert.notEqual(result.outcome, "LANDING_RECOVERY", `${label}: ${JSON.stringify(result)}`);
+    assert.match(result.reason ?? "", /LR-2 not started \(RECOVER_UNRECONCILED: the earlier explicit attempt LR-1/, label);
+    assert.equal(host.files.has(explicitFile("LR-2")), false, `${label}: nothing recorded for LR-2`);
+    assert.equal(host.land.merges, 0, label);
+  }
+  // An unreadable earlier record is an unknown outcome too.
+  const garbled = explicitHost({ entries: [LR2] });
+  garbled.files.set(explicitFile("LR-1"), { text: "{", mode: 0o600, uid: 0, gid: 0 });
+  assert.match((await recoverStart(garbled)).reason ?? "", /RECOVER_UNRECONCILED: the earlier explicit attempt LR-1 .*\(an unreadable record\)/);
+  // The same guard holds under the claim boundary itself.
+  const { claimRecovery } = await import("../service/card-recover.mjs");
+  const direct = explicitHost({ entries: [LR2] });
+  earlier(direct, { state: "claimed" });
+  const config = JSON.parse(direct.files.get(B2_CONFIG_FILE).text);
+  await assert.rejects(claimRecovery({ io: direct.io, paths: LAND_PATHS, config, id: "SHU-301", claim: recoverClaim(), credentials: { GITHUB_TOKEN: "gh-secret-value", LINEAR_API_TOKEN: "lin-secret-value" },
+    fetchImpl: direct.io.fetch, gh: null, explicit: LR2 }), { code: "RECOVER_ENTRY_STALE", message: /RECOVER_UNRECONCILED/ });
+  assert.equal(direct.files.has(explicitFile("LR-2")), false);
+  // LR-1 merged: never retried under a new id.
+  const merged = explicitHost({ entries: [LR2] });
+  earlier(merged, { state: "finished", land: "MERGED", merge_commit: MERGE_SHA });
+  // The card counts as landed by LR-1's merge, and LR-2 itself would select nothing.
+  assert.equal((await cardLanded(merged.io, LAND_PATHS, "SHU-301", { repo: REPO })).landed, true);
+  const { explicitRecoverStep } = await import("../service/card-recover.mjs");
+  assert.match(explicitRecoverStep(merged.io, LAND_PATHS, JSON.parse(merged.files.get(B2_CONFIG_FILE).text), LR2).note,
+    /LR-2 not started \(RECOVER_NOT_ELIGIBLE: the earlier explicit attempt LR-1 merged/);
+  await recoverStart(merged);
+  assert.equal(merged.land.merges, 0);
+  assert.equal(merged.files.has(explicitFile("LR-2")), false);
+  // Affirmative evidence: LR-1 finished without a merge, so the newly approved LR-2 may run, once.
+  const finished = explicitHost({ entries: [LR2] });
+  earlier(finished, { state: "finished", land: "PR_OPENED_CI_RED" });
+  const history = finished.files.get(explicitFile("LR-1")).text;
+  const ran = await recoverStart(finished);
+  assert.equal(ran.outcome, "LANDING_RECOVERY", JSON.stringify(ran));
+  assert.equal(ran.land.outcome, "MERGED", JSON.stringify(ran.land));
+  assert.equal(explicitRecord(finished, "LR-2").state, "finished");
+  assert.equal(finished.files.get(explicitFile("LR-1")).text, history, "the earlier attempt's history is only read");
+});
+
+test("Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back", async () => {
+  const { claimRecovery } = await import("../service/card-recover.mjs");
+  const LR2 = Object.freeze({ ...EXPLICIT_ENTRY, recovery_id: "LR-2" });
+  const host = explicitHost({ entries: [LR2] });
+  const config = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+  // While LR-2 proves itself, a worker on another install claims LR-1 first.
+  const fetch = host.io.fetch;
+  let raced = false;
+  host.io.fetch = async (url, options) => {
+    if (!raced) {
+      raced = true;
+      host.files.set(explicitFile("LR-1"), { text: `${JSON.stringify({ card: "SHU-301", reviewed_head: PASSED, recovery_id: "LR-1", state: "claimed",
+        claimed_at: "2000-01-01T00:00:00.000Z" })}\n`, mode: 0o600, uid: 0, gid: 0 });
+    }
+    return fetch(url, options);
+  };
+  await assert.rejects(claimRecovery({ io: host.io, paths: LAND_PATHS, config, id: "SHU-301", claim: recoverClaim(),
+    credentials: { GITHUB_TOKEN: "gh-secret-value", LINEAR_API_TOKEN: "lin-secret-value" }, fetchImpl: host.io.fetch, gh: null, explicit: LR2 }),
+  { code: "RECOVER_CLAIMED", message: /LR-1/ });
+  assert.equal(host.files.has(explicitFile("LR-2")), false, "the later claim is given back before any landing work");
+  assert.equal(host.land.merges, 0);
+});
+
+test("Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it", async () => {
+  const { explicitEntryProblem, explicitBindingPath, claimRecovery } = await import("../service/card-recover.mjs");
+  // The first attempt binds LR-1 to its tuple before its record.
+  const host = explicitHost();
+  const result = await recoverStart(host);
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  const binding = JSON.parse(host.files.get(explicitBindingPath(LAND_PATHS, "LR-1")).text);
+  assert.deepEqual({ ...binding, bound_at: null }, { ...EXPLICIT_ENTRY, bound_at: null });
+  // A later revision points LR-1 elsewhere: refused, by the binding and by the history.
+  const repointed = { ...EXPLICIT_ENTRY, recover_of: "shu-301-run-20261012T000000Z" };
+  const later = explicitHost({ entries: [repointed] });
+  later.files.set(explicitBindingPath(LAND_PATHS, "LR-1"), host.files.get(explicitBindingPath(LAND_PATHS, "LR-1")));
+  const config = JSON.parse(later.files.get(B2_CONFIG_FILE).text);
+  assert.match(explicitEntryProblem(later.io, LAND_PATHS, config, repointed).reason, /LR-1 is already bound to SHU-301 #77 .* never repointed/);
+  await assert.rejects(claimRecovery({ io: later.io, paths: LAND_PATHS, config, id: "SHU-301", claim: recoverClaim(),
+    credentials: { GITHUB_TOKEN: "gh-secret-value", LINEAR_API_TOKEN: "lin-secret-value" }, fetchImpl: later.io.fetch, gh: null, explicit: repointed }),
+  { code: "RECOVER_ENTRY_STALE" });
+  // Without a binding, an attempt recorded under that id for another head refuses it too.
+  const other = explicitHost();
+  other.files.set(`${LAND_PATHS.stateDir}/card-recover-${"2".repeat(40)}-SHU-301-LR-1.json`, { text: `${JSON.stringify({ state: "finished" })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  const otherConfig = JSON.parse(other.files.get(B2_CONFIG_FILE).text);
+  assert.match(explicitEntryProblem(other.io, LAND_PATHS, otherConfig, EXPLICIT_ENTRY).reason, /LR-1 already has an attempt for SHU-301 at 2{40}/);
+  assert.equal((await recoverStart(other)).outcome === "LANDING_RECOVERY", false);
+  assert.equal(other.land.merges, 0);
+});
+
+test("Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried", async () => {
+  // The record carries the head that was submitted.
+  const host = explicitHost();
+  const result = await recoverStart(host);
+  assert.equal(result.land.outcome, "MERGED", JSON.stringify(result.land));
+  assert.equal(explicitRecord(host).submitted_head, host.land.mergedHead);
+  assert.deepEqual(explicitRecord(host).submitted_heads, [host.land.mergedHead]);
+  // A head that cannot be written down is never submitted.
+  const failing = explicitHost();
+  const rename = failing.io.fs.renameSync;
+  failing.io.fs.renameSync = (from, to) => {
+    if (to === explicitFile() && !JSON.parse(failing.files.get(from).text).state.startsWith("finished")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    return rename(from, to);
+  };
+  const stopped = await recoverStart(failing);
+  assert.equal(failing.land.merges, 0, "nothing merged without the head written down");
+  assert.match(stopped.land?.reason ?? "", /could not be recorded before the merge/);
+  // The start died after submitting a freshly carried head; GitHub merged #77 at it.
+  const crashed = updatedGitHub(fakeHost({ config: queueConfig() }));
+  const record = path.join(PATHS.stateDir, `card-recover-${PASSED}-SHU-301-LR-1.json`);
+  crashed.files.set(record, { text: `${JSON.stringify({ card: "SHU-301", reviewed_head: PASSED, recovery_id: "LR-1", repo: COMMITTED.pilot_repo, pr: HAND_PR,
+    revision: REV, state: "claimed", submitted_head: UPDATED, submitted_heads: [UPDATED] })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  const landing = { repo: COMMITTED.pilot_repo, gh: (method, url) => crashed.io.fetch(url, { method }) };
+  const landed = await cardLanded(crashed.io, PATHS, "SHU-301", { ...landing, record: true });
+  assert.deepEqual(landed, { landed: true, by: "hand", pr: HAND_PR, merge: HAND_MERGE });
+  assert.equal(JSON.parse(crashed.files.get(handLandRecord(PATHS, "SHU-301")).text).updated_head, UPDATED);
+  assert.equal(JSON.parse(crashed.files.get(record).text).state, "claimed", "the record is only read");
+  assert.ok(crashed.githubCalls.every((call) => call.startsWith("GET ")), "GitHub is only read");
+  // Merged at any other head, or nothing submitted: not landed.
+  const elsewhere = updatedGitHub(fakeHost({ config: queueConfig() }), { head: "6".repeat(40) });
+  elsewhere.files.set(record, crashed.files.get(record));
+  assert.equal((await cardLanded(elsewhere.io, PATHS, "SHU-301", { repo: COMMITTED.pilot_repo, gh: (method, url) => elsewhere.io.fetch(url, { method }) })).landed, false);
+  const unsent = updatedGitHub(fakeHost({ config: queueConfig() }));
+  unsent.files.set(record, { text: `${JSON.stringify({ card: "SHU-301", reviewed_head: PASSED, recovery_id: "LR-1", repo: COMMITTED.pilot_repo, pr: HAND_PR, state: "claimed" })}\n`, mode: 0o600, uid: 0, gid: 0 });
+  assert.equal((await cardLanded(unsent.io, PATHS, "SHU-301", { repo: COMMITTED.pilot_repo, gh: (method, url) => unsent.io.fetch(url, { method }) })).landed, false);
+});

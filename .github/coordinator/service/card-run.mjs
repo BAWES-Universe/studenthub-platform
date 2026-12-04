@@ -97,7 +97,7 @@ import { familyForLane } from "../launch-vocabulary.mjs";
 import { prepareRun, postRunReport, readCoordinatorCredentials, retryableRefusal, COORDINATOR_ENV } from "./card-prepare.mjs";
 import { landCard, readLandToken, boundedFetch, github, updatedHeadHolds, CARD_LAND_ENV, LAND_LIMITS, LAND_LOCK } from "./card-land.mjs";
 import { cardLanded } from "./card-landed.mjs";
-import { recoverCandidate, recoverStep, recoverRecordPath, claimRecovery, carriedRecoverStep, landingRecoveries, explicitRecoverStep } from "./card-recover.mjs";
+import { recoverCandidate, recoverStep, recoverRecordPath, claimRecovery, carriedRecoverStep, landingRecoveries, explicitRecoverStep, noteSubmittedHead } from "./card-recover.mjs";
 import { threadReviewer } from "./card-threads.mjs";
 import { selfInstall, RUNTIME_TEST_MODULES, INSTALL_LOCK, installLockHeld } from "./card-install.mjs";
 import { WORKSPACE_STATE_DIR, workerWorkspaceStateDir, SUPERVISOR_STORE_DIRNAME, workerUnitsFromInstalled } from "./units.mjs";
@@ -1916,7 +1916,7 @@ async function autoRecover({ io, paths, limits, config, revision, next, skip }) 
       const plan = { id, kind: "card", branch: `coordinator/${id}`, record: { activation_id: next.recover.activation_id },
         recover: { pr: next.recover.pr, head: claimed.head } };
       land = await landCard({ io, plan, config, credentials, landToken: custody.token, pausePath: paths.pause, landLock: paths.landLock ?? LAND_LOCK,
-        onProgress: landing,
+        onProgress: landing, onMergeHead: (head) => noteSubmittedHead(io, holder.round, head),
         limits: { ...LAND_LIMITS, waitMs: limits.landWaitMs ?? LAND_LIMITS.waitMs, pollMs: limits.landPollMs ?? LAND_LIMITS.pollMs, requestTimeoutMs: timeoutMs,
           waitCeilingAt: landWaitCeiling(startedAt, limits) } });
       // A pause that came after the proof and stopped the landing before any

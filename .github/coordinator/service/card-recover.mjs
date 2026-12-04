@@ -258,6 +258,17 @@ async function proveAndClaim({ io, paths, config, id, claim, credentials, fetchI
   if (!eligible.ok) recoverSkip("RECOVER_NOT_ELIGIBLE", `${id}: ${eligible.reason}`);
   // The owner may have paused while GitHub and Linear were read; the pause wins.
   if (io.fs.existsSync(paths.pause)) recoverSkip("PAUSED", `${paths.pause} exists`);
+  if (explicit) {
+    // The id's binding, exclusively, before its first attempt; an existing
+    // one must be this very tuple.
+    const bindingFile = explicitBindingPath(paths, explicit.recovery_id);
+    try {
+      io.fs.writeFileSync(bindingFile, `${JSON.stringify({ ...bindingOf(explicit), bound_at: io.now().toISOString() })}\n`, { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if (error.code !== "EEXIST") recoverSkip("RECOVER_UNREADABLE", `${explicit.recovery_id}'s binding cannot be written (${error.code ?? error.message})`);
+      if (!sameBinding(readRound(io, bindingFile), explicit)) recoverSkip("RECOVER_ENTRY_STALE", `${explicit.recovery_id} is bound to another tuple: ${bindingFile}`);
+    }
+  }
   let round;
   try {
     round = claimRound(io, file, { card: id, revision: claim.revision ?? null,
@@ -268,6 +279,23 @@ async function proveAndClaim({ io, paths, config, id, claim, credentials, fetchI
   } catch (error) {
     if (error.code === "REPAIR_CLAIMED") recoverSkip("RECOVER_CLAIMED", `a landing recovery is already recorded: ${file}`);
     throw error;
+  }
+  if (explicit) {
+    // The episode's exclusive boundary: two workers may each claim a
+    // different id for this card and head at once. Every attempt not yet
+    // finished is ordered by (claimed at, recovery id); only the first goes
+    // on, and any other gives its record back before any landing work. An
+    // attempt that cannot be read wins over this one.
+    const mine = round.record;
+    const records = explicitRecordFiles(io, paths) ?? [];
+    const ahead = records.filter((each) => each.card === id && each.reviewed_head === claim.reviewed_head && each.recovery_id !== explicit.recovery_id)
+      .map((each) => ({ each, other: readRound(io, each.file) }))
+      .find(({ other }) => !other || (other.state !== "finished" && (String(other.claimed_at ?? "") < String(mine.claimed_at)
+        || (String(other.claimed_at ?? "") === String(mine.claimed_at) && String(other.recovery_id ?? "") < explicit.recovery_id))));
+    if (ahead) {
+      try { io.fs.unlinkSync(file); } catch { /* kept: never run again, and the stop says so */ }
+      recoverSkip("RECOVER_CLAIMED", `another explicit attempt for ${id} at ${claim.reviewed_head} is ahead of ${explicit.recovery_id}: ${ahead.each.file}`);
+    }
   }
   if (holder) holder.round = round;
   return { round, head };
@@ -305,7 +333,18 @@ async function proveAndClaim({ io, paths, config, id, claim, credentials, fetchI
 // Its own record, card-recover-<head>-<card>-<recovery id>.json, is written
 // exclusively before any landing work: at most one attempt per recovery id,
 // however often a start wakes, and an attempt that never finished is never
-// run again. A new attempt needs a new approved id.
+// run again. A new attempt needs a new approved id, and an earlier attempt
+// for the same card and head whose outcome is unknown stops every new id
+// until it is reconciled; the exact head submitted for merge is written into
+// the record before the merge call, so card-landed.mjs reconciles a merge
+// GitHub made from that head. A recovery id is bound to its tuple, once and
+// for good (card-recover-binding-<id>.json), so a later config revision can
+// never repoint it.
+//
+// The entry is an owner's decision, not a self-service switch: approval_ref
+// is an audit reference only (its shape is checked, not who approved), and
+// the installer refuses any config change to landing_recoveries, so an entry
+// reaches the host only through a separate owner-approved manual install.
 export const RECOVERY_ID_RE = /^LR-[1-9][0-9]{0,5}$/;
 const CARD_ID_RE = /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/;
 const APPROVAL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.\/#-]{1,180}$/;
@@ -313,6 +352,73 @@ export const LANDING_RECOVERY_KEYS = Object.freeze(["approval_ref", "card", "pr"
 export const LANDING_RECOVERIES_MAX = 8;
 export const explicitRecoverPath = (paths, id, reviewedHead, recoveryId) => path.join(paths.stateDir, `card-recover-${reviewedHead}-${id}-${recoveryId}.json`);
 export const explicitActivationId = (id, reviewedHead, recoveryId) => `${String(id).toLowerCase()}-recover-${reviewedHead.slice(0, 12)}-${String(recoveryId).toLowerCase()}`;
+
+// A recovery id's binding: written exclusively before its first attempt and
+// never rewritten, so an id once bound to a tuple can never be repointed by a
+// later config revision, whatever the config says then.
+export const explicitBindingPath = (paths, recoveryId) => path.join(paths.stateDir, `card-recover-binding-${recoveryId}.json`);
+const bindingOf = (entry) => Object.fromEntries(LANDING_RECOVERY_KEYS.map((key) => [key, entry[key]]));
+const sameBinding = (bound, entry) => !!bound && LANDING_RECOVERY_KEYS.every((key) => bound[key] === entry[key]);
+const EXPLICIT_FILE_RE = /^card-recover-([0-9a-f]{40})-([A-Z][A-Z0-9]*-[1-9][0-9]*)-(LR-[1-9][0-9]{0,5})\.json$/;
+
+// Every explicit attempt recorded for any card and head, or null when the
+// state directory cannot be read.
+function explicitRecordFiles(io, paths) {
+  let files;
+  try { files = io.fs.readdirSync(paths.stateDir); } catch { return null; }
+  const found = [];
+  for (const file of files) {
+    const match = EXPLICIT_FILE_RE.exec(file);
+    if (match) found.push({ file: path.join(paths.stateDir, file), reviewed_head: match[1], card: match[2], recovery_id: match[3] });
+  }
+  return found;
+}
+
+// What the id's binding and its history say about this entry, or null.
+function bindingProblem(io, paths, entry) {
+  const file = explicitBindingPath(paths, entry.recovery_id);
+  if (io.fs.existsSync(file)) {
+    const bound = readRound(io, file);
+    if (!bound) return { code: "RECOVER_UNREADABLE", reason: `${entry.recovery_id}'s binding cannot be read: ${file}` };
+    if (!sameBinding(bound, entry)) return { code: "RECOVER_NOT_ELIGIBLE", reason: `${entry.recovery_id} is already bound to ${bound.card} #${bound.pr} at ${bound.reviewed_head} (episode ${bound.recover_of}); an approved id is never repointed (${file})` };
+  }
+  const records = explicitRecordFiles(io, paths);
+  if (records === null) return { code: "RECOVER_UNREADABLE", reason: "the recovery records cannot be read" };
+  const elsewhere = records.find((each) => each.recovery_id === entry.recovery_id && (each.card !== entry.card || each.reviewed_head !== entry.reviewed_head));
+  if (elsewhere) return { code: "RECOVER_NOT_ELIGIBLE", reason: `${entry.recovery_id} already has an attempt for ${elsewhere.card} at ${elsewhere.reviewed_head}; an approved id is never repointed (${elsewhere.file})` };
+  return null;
+}
+
+// The episode's other explicit attempts: any whose outcome is unknown (never
+// finished, or unreadable) stops every new id for this card and head until it
+// is reconciled; one that merged stops it for good. History is only read.
+function earlierAttemptProblem(io, paths, entry) {
+  const records = explicitRecordFiles(io, paths);
+  if (records === null) return { code: "RECOVER_UNREADABLE", reason: "the recovery records cannot be read" };
+  for (const each of records) {
+    if (each.card !== entry.card || each.reviewed_head !== entry.reviewed_head || each.recovery_id === entry.recovery_id) continue;
+    const round = readRound(io, each.file);
+    if (round?.state !== "finished") {
+      return { code: "RECOVER_UNRECONCILED", reason: `the earlier explicit attempt ${each.recovery_id} for ${entry.card} at ${entry.reviewed_head} never finished (${round ? `state ${round.state}` : "an unreadable record"}); its outcome is reconciled first (from GitHub at its submitted head, or by the owner), never retried: ${each.file}` };
+    }
+    if (round.land === "MERGED") return { code: "RECOVER_NOT_ELIGIBLE", reason: `the earlier explicit attempt ${each.recovery_id} merged: ${each.file}` };
+  }
+  return null;
+}
+
+// The exact head about to be merged, written into the round before the merge
+// call, state unchanged: an attempt that dies after submitting can be
+// reconciled from GitHub at that head (card-landed.mjs), never retried blind.
+export function noteSubmittedHead(io, round, head) {
+  if (!round || !SHA_RE.test(head ?? "")) throw new Error("no round or head to record");
+  const heads = Array.isArray(round.record.submitted_heads) ? round.record.submitted_heads : [];
+  const record = { ...round.record, submitted_head: head, submitted_heads: heads.includes(head) ? heads : [...heads, head], submitted_at: io.now().toISOString() };
+  const temporary = `${round.file}.tmp`;
+  io.fs.writeFileSync(temporary, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  io.fs.renameSync(temporary, round.file);
+  round.record = record;
+  return record;
+}
 
 // The committed entries, whole or not at all: one bad entry refuses the list.
 export function landingRecoveries(config) {
@@ -368,6 +474,10 @@ export function explicitEntryProblem(io, paths, config, entry, claim = null) {
   if (!committed.entries.some((listed) => LANDING_RECOVERY_KEYS.every((key) => listed[key] === entry[key]))) {
     return { code: "RECOVER_NOT_ELIGIBLE", reason: `${entry.recovery_id} is not in the committed landing_recoveries` };
   }
+  const bound = bindingProblem(io, paths, entry);
+  if (bound) return bound;
+  const earlier = earlierAttemptProblem(io, paths, entry);
+  if (earlier) return earlier;
   const spentFile = recoverRecordPath(paths, entry.card, entry.reviewed_head);
   if (!io.fs.existsSync(spentFile)) return { code: "RECOVER_NOT_SPENT", reason: `${entry.card}'s built-in landing recovery for ${entry.reviewed_head} has not run (${spentFile}); an explicit recovery is only for a spent one` };
   const spent = readRound(io, spentFile);
