@@ -220,3 +220,47 @@ test("EVALREC_LOCK a bank change and an evaluation save never overlap: a new que
   }
 });
 
+test("EVALREPORT_STORE every evaluation newest first, each filter narrowing and combining, paged with the full count; the filters offer who has evaluations", async () => {
+  const authz = new PostgresAuthzStore(pool);
+  const writer = `evr-staff-${randomUUID()}`, b = `evr-person-b-${randomUUID()}`, c = `evr-person-c-${randomUUID()}`;
+  for (const id of [writer, b, c]) await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` }));
+  await pool.query("UPDATE principals SET display_name = $2 WHERE id = $1", [writer, "Zed Writer"]);
+  await pool.query("UPDATE principals SET display_name = $2 WHERE id = $1", [b, "Bea"]);
+  const q = await question("Reports question", [], "2026-12-01T13:00:00Z");
+  const evaluation = async (who: string, department: number, at: string, ratings: number[] = [], by: string | null = writer) => {
+    const id = randomUUID();
+    await pool.query("INSERT INTO candidate_evaluations(id, person_principal_id, department, start_date, end_date, staff_principal_id, created_at) VALUES($1,$2,$3,'2026-11-01','2026-11-30',$4,$5)", [id, who, department, by, at]);
+    for (const [i, r] of ratings.entries()) await pool.query("INSERT INTO candidate_evaluation_answers(evaluation_id, position, question_id, question, answer, rating) VALUES($1,$2,$3,'Reports question','Fine',$4)", [id, i + 1, i === 0 ? q : await question(`Reports question ${i}`, [], "2026-12-01T13:00:00Z"), r]);
+    return id;
+  };
+  const e1 = await evaluation(b, 2, "2030-01-01T10:00:00Z", [7, 8]);
+  const e2 = await evaluation(b, 4, "2030-01-02T10:00:00Z");
+  const e3 = await evaluation(c, 2, "2030-01-03T10:00:00Z");
+  const unsigned = await evaluation(c, 2, "2030-01-04T10:00:00Z", [], null);
+  const ids = async (f: { staff?: string; person?: string; department?: number }, limit = 50, offset = 0) => {
+    const found = await store.reports({ staff: f.staff ?? null, person: f.person ?? null, department: f.department ?? null }, limit, offset);
+    return [found.total, found.rows.map(r => r.id)];
+  };
+  assert.deepEqual(await ids({ staff: writer }), [3, [e3, e2, e1]], "by writer, newest first");
+  assert.deepEqual(await ids({ person: b }), [2, [e2, e1]], "by person");
+  assert.deepEqual(await ids({ person: c }), [2, [unsigned, e3]], "by person, with an evaluation whose writer is gone");
+  assert.deepEqual(await ids({ staff: writer, department: 2 }), [2, [e3, e1]], "writer and department combine");
+  assert.deepEqual(await ids({ staff: writer, person: b, department: 2 }), [1, [e1]], "all three combine");
+  assert.deepEqual(await ids({ staff: writer }, 1, 1), [3, [e2]], "a page keeps the full count");
+  assert.deepEqual(await ids({ staff: writer }, 50, 50), [3, []], "a page past the end is empty and keeps the count");
+  assert.deepEqual(await ids({ staff: `evr-nobody-${randomUUID()}` }), [0, []], "a well-formed id with no evaluations: none, not an error");
+  // The count and the page are read in one statement, so from one snapshot: a save between them cannot skew the pages.
+  let statements = 0;
+  const counted = new PostgresEvaluationBankStore({ pool: { query: (...args: unknown[]) => { statements++; return (pool.query as (...a: unknown[]) => unknown).apply(pool, args); } } as unknown as typeof pool });
+  assert.deepEqual((await counted.reports({ staff: writer, person: null, department: null }, 1, 5)).total, 3);
+  assert.equal(statements, 1, "EVALREPORT_SNAPSHOT count and page in one statement, including a page past the end");
+  const all = await store.reports({ staff: null, person: null, department: null }, 2, 0);
+  assert.deepEqual(all.rows.map(r => r.id), [unsigned, e3], "no filter: everything, newest first");
+  const [row] = (await store.reports({ staff: writer, person: b, department: 2 }, 50, 0)).rows;
+  assert.deepEqual({ ...row, createdAt: row!.createdAt.length }, { id: e1, department: 2, startDate: "2026-11-01", endDate: "2026-11-30", staffName: "Zed Writer", createdAt: 16, averageRating: "7.5", personId: b, personName: "Bea" });
+  const choices = await store.reportChoices();
+  assert.deepEqual(choices.staff.filter(s => s.id === writer), [{ id: writer, name: "Zed Writer" }], "a writer is offered once, by name");
+  assert.ok(!choices.staff.some(s => s.id === null), "an evaluation with no writer offers no blank writer");
+  assert.deepEqual(choices.people.filter(p => p.id === b || p.id === c), [{ id: b, name: "Bea" }, ...(choices.people.filter(p => p.id === c))], "people with evaluations, named first");
+  assert.equal(choices.people.filter(p => p.id === c).length, 1, "a person is offered once");
+});
