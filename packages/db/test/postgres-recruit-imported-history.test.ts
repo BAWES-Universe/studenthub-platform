@@ -147,13 +147,25 @@ test("RECRUIT_HISTORY_PEOPLE: an imported request is never advertised and takes 
     assert.deepEqual(await applications.apply(candidate, req), { kind: "request_not_open" });
     assert.deepEqual(await invitations.invite(s.lead, req, candidate), { kind: "request_not_open" });
     const cardId = await importedCard(req, await person(), "contacted");
+    // A suggested card is what the open-matches queue would list: it must still not appear for an imported request.
+    await importedCard(req, await person(), "suggested");
     assert.deepEqual(await interviews.schedule(s.lead, req, { cardId, scheduledAt: "2030-01-01T09:00:00.000Z", durationMinutes: 30, mode: "in_person", location: "Gate 3" }), { kind: "stage_refused", stage: "contacted" });
     assert.deepEqual(await jobs.create(s.lead, job(req)), { kind: "request_locked" });
     const matches = (await invitations.openMatches(s.lead))!;
     assert.ok(!matches.rows.some((m) => m.request_id === req), "not in the staff open-matches queue");
+    // The pages read it as history: no status change and no schedule form offered.
+    const detail = (await requests.get(s.lead, req))!;
+    assert.deepEqual([detail.imported, detail.canTransition], [true, false]);
+    assert.equal((await interviews.forRequest(s.lead, req))?.canWrite, false);
   }
-  // Control: a native open request is advertised and takes an application and a job.
+  // Control: a native open request is advertised and takes an application and a job, its suggested card is in the
+  // open-matches queue, and its pages offer status changes and scheduling.
   const own = await native(s);
+  assert.equal((await pipeline.addCard(s.lead, own, await person())).kind, "added");
+  assert.ok((await invitations.openMatches(s.lead))!.rows.some((m) => m.request_id === own), "native suggested card listed");
+  const ownDetail = (await requests.get(s.lead, own))!;
+  assert.deepEqual([ownDetail.imported, ownDetail.canTransition], [false, true]);
+  assert.equal((await interviews.forRequest(s.lead, own))?.canWrite, true);
   assert.notEqual(await applications.openRequest(candidate, own), null);
   assert.equal((await applications.apply(candidate, own)).kind, "applied");
   assert.equal((await jobs.create(s.lead, job(own))).kind, "saved");

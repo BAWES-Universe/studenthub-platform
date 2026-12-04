@@ -231,8 +231,8 @@ export class PostgresRecruitInterviewsStore {
   }
 
   async #forRequest(c: pg.PoolClient, principalId: string, requestId: string): Promise<{ page: RecruitRequestInterviews; people: readonly { id: string; person_principal_id: string }[] } | null> {
-    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null; position_title: string; store_name: string | null; org_name: string }>(
-      `SELECT r.id, r.org_id, r.assigned_recruiter_principal_id, r.position_title, s.name AS store_name, o.name AS org_name
+    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null; position_title: string; store_name: string | null; org_name: string; imported: boolean }>(
+      `SELECT r.id, r.org_id, r.assigned_recruiter_principal_id, r.position_title, s.name AS store_name, o.name AS org_name, r.legacy_request_uuid IS NOT NULL AS imported
        FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id WHERE r.id = $1::uuid`, [requestId])).rows[0];
     if (!request) return null;
     const access = await this.#access(c, principalId, request);
@@ -250,7 +250,8 @@ export class PostgresRecruitInterviewsStore {
       request: { id: request.id, position_title: request.position_title, store_name: request.store_name, org_name: request.org_name },
       interviews: interviews.rows.map((row) => (access.internal ? row : { ...row, internal_note: null })),
       cards: cards.rows.filter((card) => this.options.stageAllowed(card.stage)),
-      canWrite: access.write, seesInternal: access.internal,
+      // An imported request takes no new interview (0462), so the page offers no schedule form there.
+      canWrite: access.write && !request.imported, seesInternal: access.internal,
     }, people };
   }
 
