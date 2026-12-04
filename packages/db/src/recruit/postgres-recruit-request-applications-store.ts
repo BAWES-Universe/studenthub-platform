@@ -195,7 +195,8 @@ export class PostgresRecruitRequestApplicationsStore {
   }
 
   async #forRequest(c: pg.PoolClient, principalId: string, requestId: string): Promise<{ applications: RecruitRequestApplicationRecord[]; canDecide: boolean; internal: boolean } | null> {
-    const request = (await c.query<{ org_id: string; assigned_recruiter_principal_id: string | null }>("SELECT org_id, assigned_recruiter_principal_id FROM recruit_requests WHERE id = $1::uuid", [requestId])).rows[0];
+    const request = (await c.query<{ org_id: string; assigned_recruiter_principal_id: string | null; imported: boolean }>(
+      "SELECT org_id, assigned_recruiter_principal_id, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid", [requestId])).rows[0];
     if (!request) return null;
     const access = await this.#access(c, principalId, request);
     if (!access.read) return null;
@@ -204,7 +205,8 @@ export class PostgresRecruitRequestApplicationsStore {
        FROM recruit_request_applications a JOIN principals p ON p.id = a.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = a.person_principal_id
        LEFT JOIN recruit_pipeline_cards c ON c.request_id = a.request_id AND c.person_principal_id = a.person_principal_id
        WHERE a.request_id = $1::uuid ORDER BY a.created_at DESC, a.id`, [requestId])).rows;
-    return { applications: rows, canDecide: access.write, internal: access.internal };
+    // An imported request's applications are legacy history (0462): none is decided here, so no control is offered.
+    return { applications: rows, canDecide: access.write && !request.imported, internal: access.internal };
   }
 
   async decide(principalId: string, applicationId: string, to: "accepted" | "rejected"): Promise<RecruitRequestApplicationDecideResult> {
