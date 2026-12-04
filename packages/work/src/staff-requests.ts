@@ -350,6 +350,12 @@ export class StaffRequestService {
     return closed ? { kind: "decided", expense: closed } : this.#moved(expense.id, "approved");
   }
 
+  /** What the actor may do on the review screens: an operator admin decides; an operator admin or operator finance records a reimbursement. */
+  async reviewer(actorId: string): Promise<{ readonly admin: boolean; readonly finance: boolean }> {
+    const who = await this.#who(actorId);
+    return { admin: who.admin, finance: who.finance };
+  }
+
   /** A write lost a race: stale when it is still in the state the caller saw (so the revision moved), else that state is gone. */
   async #moved(id: string, expected: "pending" | "approved"): Promise<Refused> {
     const now = await this.#store.expense(id);

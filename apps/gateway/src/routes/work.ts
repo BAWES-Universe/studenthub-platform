@@ -3,6 +3,7 @@ import { handleWorkPages } from "../work/pages.js";
 import { handleReviewPages } from "../work/review-pages.js";
 import { handleStaffPages } from "../work/staff-pages.js";
 import { handleStaffRequestPages } from "../work/staff-request-pages.js";
+import { handleStaffRequestReviewPages } from "../work/staff-request-review-pages.js";
 import { handleMyWorkPages, handleStaffTimePages } from "../work/staff-time-pages.js";
 import { handleStandupPages } from "../work/standup-pages.js";
 import { handleStoreCandidatesPage } from "../work/store-candidates-page.js";
@@ -16,6 +17,7 @@ export const workRoute: GatewayRoute = {
     || await handleStoreCandidatesPage(ctx)
     || await handleWork(ctx.request, ctx.response, ctx.login?.work, ctx.login?.web?.origin)
     || await handleStaffRequestPages(ctx.request, ctx.response, ctx.login?.work, ctx.login?.web?.origin)
+    || await handleStaffRequestReviewPages(ctx.request, ctx.response, ctx.login?.work, ctx.login?.web?.origin)
     || await handleMyWorkPages(ctx.request, ctx.response, ctx.login?.work, ctx.login?.web?.origin)
     || await handleStaffTimePages(ctx.request, ctx.response, ctx.login?.work)
     || await handleStandupPages(ctx.request, ctx.response, ctx.login?.work, ctx.login?.web?.origin)

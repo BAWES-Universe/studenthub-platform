@@ -311,3 +311,10 @@ test("STAFF_EXPENSE a write that lost a race says stale or not pending", async (
   store.beforeWrite = () => { store.expenseRows[0] = { ...store.expenseRows[0]!, status: "cancelled", decidedBy: "staff", decidedAt: "2026-12-03T07:59:00.000Z" }; };
   assert.deepEqual(await svc.editExpense("staff", id, 2, EXPENSE), { kind: "refused", code: "not_pending" });
 });
+
+test("STAFF_REVIEWER says who decides and who records a reimbursement", async () => {
+  const { svc } = service();
+  assert.deepEqual(await svc.reviewer("admin"), { admin: true, finance: false });
+  assert.deepEqual(await svc.reviewer("finance"), { admin: false, finance: true });
+  for (const who of ["staff", "selfFinance", "companyFinance", "nobody"]) assert.deepEqual(await svc.reviewer(who), { admin: false, finance: false }, who);
+});

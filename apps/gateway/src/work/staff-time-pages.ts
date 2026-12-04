@@ -15,6 +15,7 @@ import type { WorkHttpServices } from "./http.js";
 import { docLanguage, esc, notice, plain, readForm, redirect, sessionCookie, tooLarge, write } from "./pages.js";
 import { pageDocument } from "../web-ui.js";
 import { staffRequestLinks } from "./staff-request-pages.js";
+import { staffReviewLinks } from "./staff-request-review-pages.js";
 import { standupCard, standupRefused, STANDUP_FORM_LIMIT, STANDUP_PAGE } from "./standup-pages.js";
 import { WORK_COPY, workCopyFor, type WorkCopy } from "./copy.js";
 import { teamCopy } from "./team-copy.js";
@@ -140,7 +141,7 @@ ${inactive.staffIds.length ? `<ul>${inactive.staffIds.map((id) => `<li>${who(id)
   const exportQuery = new URLSearchParams({ from, to, ...(staffId ? { staff: staffId } : {}) }).toString();
   const exportForm = `<form method="post" action="/exports/work-staff-sessions?${esc(exportQuery)}" class="p-card" aria-label="${esc(t.exportLabel)}"><button type="submit">${esc(t.exportButton)}</button></form>`;
   const standup = services.standup ? `<nav class="p-card"><a href="${STANDUP_PAGE}?date=${esc(inactive.workDate)}">${esc(t.standupLink)}</a></nav>` : "";
-  return { status: 200, html: shell(t.adminTitle, `${filter}${exportForm}<section class="p-card">${table}</section>${more}${absent}${standup}`, c) };
+  return { status: 200, html: shell(t.adminTitle, `${filter}${exportForm}<section class="p-card">${table}</section>${more}${absent}${standup}${services.staffRequests ? staffReviewLinks(c) : ""}`, c) };
 }
 
 /** Handles /work/staff-time; false for any other path. */

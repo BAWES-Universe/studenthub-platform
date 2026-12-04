@@ -120,8 +120,9 @@ export function staffRequestLinks(c: WorkCopy): string {
   return `<nav class="p-card" aria-label="${esc(t.leaveLink)}"><a href="${LEAVE}">${esc(t.leaveLink)}</a> · <a href="${EXPENSES}">${esc(t.expensesLink)}</a></nav>`;
 }
 
-const cursorText = (cursor: StaffRequestCursor) => `${cursor.date}~${cursor.id}`;
-function parseCursor(value: string | null): StaffRequestCursor | null | undefined {
+export const cursorText = (cursor: StaffRequestCursor) => `${cursor.date}~${cursor.id}`;
+/** A list's `after`: absent is the first page, undefined a broken link. */
+export function parseCursor(value: string | null): StaffRequestCursor | null | undefined {
   if (value === null || value === "") return null;
   const m = /^(\d{4}-\d{2}-\d{2})~([0-9a-f-]{36})$/.exec(value);
   return m ? { date: m[1]!, id: m[2]! } : undefined;
@@ -180,6 +181,15 @@ const valuesOf = (e: StaffExpense): Values => ({
   vat: e.vat ?? "", reimbursable: e.reimbursable ? "yes" : "", description: e.description ?? "",
 });
 
+/** An expense's content and status as a definition list; `extra` adds rows before the status. */
+export function expenseFacts(e: StaffExpense, c: WorkCopy, extra = ""): string {
+  const t = requestCopy(c);
+  return `<dl><dt>${esc(t.supplier)}</dt><dd>${esc(e.supplier)}</dd><dt>${esc(t.category)}</dt><dd>${esc(t.categories[e.category])}</dd>
+<dt>${esc(t.purchaseDate)}</dt><dd>${esc(c.longDate(e.purchaseDate))}</dd><dt>${esc(t.amount)}</dt><dd>${esc(t.money(e.amount, e.currencyCode))}</dd>
+${e.vat !== null ? `<dt>${esc(t.vat)}</dt><dd>${esc(t.money(e.vat, e.currencyCode))}</dd>` : ""}<dt>${esc(t.reimbursableLabel)}</dt><dd>${esc(e.reimbursable ? t.yes : t.no)}</dd>
+${e.description ? `<dt>${esc(t.description)}</dt><dd>${esc(e.description)}</dd>` : ""}${extra}<dt>${esc(t.expenseColumns[4]!)}</dt><dd>${esc(t.expenseStatus[e.status])}</dd></dl>`;
+}
+
 export async function renderExpense(services: WorkHttpServices, actor: string, id: string, message: Message, values: Values | null, c: WorkCopy): Promise<{ status: number; html: string }> {
   const t = requestCopy(c);
   const read = await services.staffRequests!.expense(actor, id);
@@ -187,10 +197,7 @@ export async function renderExpense(services: WorkHttpServices, actor: string, i
   // Their own only: an admin or finance reader opens other people's claims on the review screen.
   if (read.expense.staffId !== actor) return { status: 404, html: plain(404, ...t.notFound, c)[1] };
   const e = read.expense;
-  const facts = `<dl><dt>${esc(t.supplier)}</dt><dd>${esc(e.supplier)}</dd><dt>${esc(t.category)}</dt><dd>${esc(t.categories[e.category])}</dd>
-<dt>${esc(t.purchaseDate)}</dt><dd>${esc(c.longDate(e.purchaseDate))}</dd><dt>${esc(t.amount)}</dt><dd>${esc(t.money(e.amount, e.currencyCode))}</dd>
-${e.vat !== null ? `<dt>${esc(t.vat)}</dt><dd>${esc(t.money(e.vat, e.currencyCode))}</dd>` : ""}<dt>${esc(t.reimbursableLabel)}</dt><dd>${esc(e.reimbursable ? t.yes : t.no)}</dd>
-${e.description ? `<dt>${esc(t.description)}</dt><dd>${esc(e.description)}</dd>` : ""}<dt>${esc(t.expenseColumns[4]!)}</dt><dd>${esc(t.expenseStatus[e.status])}</dd></dl>`;
+  const facts = expenseFacts(e, c);
   const revision = `<input type="hidden" name="revision" value="${e.revision}">`;
   const actions = e.status === "pending"
     ? `<form method="post" action="${EXPENSES}/${esc(e.id)}" class="p-card" aria-labelledby="edit-heading"><h2 id="edit-heading">${esc(t.edit)}</h2>${revision}${expenseFields(t, values ?? valuesOf(e))}<button class="p-button" type="submit">${esc(t.save)}</button></form>
