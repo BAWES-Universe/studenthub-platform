@@ -197,9 +197,26 @@ test("RECRUIT_IMPORT_REQUEST_RECRUITER: the recruiter legacy recorded is kept as
   assert.deepEqual(await pipeline.assign(lead, id, lead), { kind: "request_closed" });
   await assert.rejects(pool.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = $2 WHERE id = $1", [id, lead]), (e) => (e as { code?: string }).code === "23514");
   await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = $2 WHERE id = $1", [id, lead]), (e) => (e as { code?: string }).code === "23514");
-  // The legacy recruiter is forgotten like any deleted person (ON DELETE SET NULL): the rule lets that through.
-  await pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = NULL WHERE id = $1", [id]);
-  assert.deepEqual((await store.reconcileRequests([...rows, closed])).recruiterForgotten, [rows[0]!.legacyUuid, rows[3]!.legacyUuid].sort());
+  // History is not cleared while the person exists, by any writer.
+  await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = NULL WHERE id = $1", [id]),
+    (e) => (e as { code?: string }).code === "23514" && /forgotten only when that person is deleted/.test((e as Error).message));
+  // A missing recruiter whose person still exists is an edit, not a forgetting: parity fails. (Set here with the rules off.)
+  const noGrantRequest = (await stored(rows[2]!.legacyUuid)).id;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN"); await client.query("SET LOCAL session_replication_role = replica");
+    await client.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = NULL WHERE id = $1", [noGrantRequest]);
+    await client.query("COMMIT");
+  } finally { client.release(); }
+  const cleared = await store.reconcileRequests([...rows, closed]);
+  assert.deepEqual([cleared.recruiterForgotten, cleared.edited, cleared.liveMatchesPlan], [[rows[3]!.legacyUuid], [rows[2]!.legacyUuid], false]);
+  // Deleting the person forgets them (ON DELETE SET NULL): proven, so it is not an edit.
+  const kept = (await stored(rows[1]!.legacyUuid)).id;
+  await pool.query("DELETE FROM grants WHERE principal_id = $1", [adminOnly]);
+  await pool.query("DELETE FROM principals WHERE id = $1", [adminOnly]);
+  assert.equal((await pool.query("SELECT legacy_recruiter_principal_id AS who FROM recruit_requests WHERE id = $1", [kept])).rows[0].who, null);
+  const deleted = await store.reconcileRequests([...rows, closed]);
+  assert.deepEqual([deleted.recruiterForgotten, deleted.edited], [[rows[1]!.legacyUuid, rows[3]!.legacyUuid].sort(), [rows[2]!.legacyUuid]]);
   // Only an imported request carries a legacy recruiter.
   const native = randomUUID();
   await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, position_title, description, compensation_text, position_type, headcount, status, legacy_recruiter_principal_id)

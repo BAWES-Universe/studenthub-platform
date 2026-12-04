@@ -167,13 +167,14 @@ test("RECRUIT_HISTORY_TABLES: the triggers refuse any other writer, and native r
   const s = await setup(), candidate = await person();
   const req = await imported(s.orgId, "filling", s.recruiter), own = await native(s);
   const cardId = await importedCard(req, candidate, "offered");
-  // The request itself: no status, field or assignment change; a deleted legacy recruiter is still forgotten.
+  // The request itself: no status, field or assignment change.
   for (const sql of ["UPDATE recruit_requests SET status = 'closed', close_reason = 'cancelled' WHERE id = $1", "UPDATE recruit_requests SET priority = 9 WHERE id = $1",
     "UPDATE recruit_requests SET assigned_at = clock_timestamp() WHERE id = $1"]) {
     await assert.rejects(pool.query(sql, [req]), code("23514", /imported recruit request is read-only/));
   }
   await assert.rejects(pool.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = $2 WHERE id = $1", [req, s.lead]), code("23514", /read-only/));
-  await pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = NULL WHERE id = $1", [req]);
+  // The legacy recruiter is cleared only by that person's deletion (0463), never by a writer while they exist.
+  await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = NULL WHERE id = $1", [req]), code("23514", /forgotten only when that person is deleted/));
   // A native row never joins an imported request.
   await assert.rejects(pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'suggested')", [randomUUID(), req, await person()]),
     code("23514", /takes no new recruit_pipeline_cards row/));

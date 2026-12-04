@@ -111,7 +111,7 @@ const LEGACY_LABEL: Readonly<Record<NonNullable<PipelineCardView["imported"]>["s
  * status and the date the suggestion was created are separate facts: legacy kept no date for the company's decision.
  */
 const legacyLine = (card: PipelineCardView) => card.imported
-  ? `<p>Imported from legacy StudentHub (read-only). Legacy status: ${html(LEGACY_LABEL[card.imported.status])}.${card.imported.suggestedAt ? ` Suggested on <time datetime="${html(card.imported.suggestedAt)}">${html(when(card.imported.suggestedAt))}</time>.` : ""}</p>` : "";
+  ? `<p>Imported from legacy StudentHub (read-only). Legacy status: ${html(LEGACY_LABEL[card.imported.status])}.${card.imported.suggestedAt ? ` Suggestion created on <time datetime="${html(card.imported.suggestedAt)}">${html(when(card.imported.suggestedAt))}</time>.` : ""}</p>` : "";
 const when = (value: string) => new Date(value).toISOString().slice(0, 16).replace("T", " ");
 
 export function renderPipelinePage(body: PipelinePageBody): string {

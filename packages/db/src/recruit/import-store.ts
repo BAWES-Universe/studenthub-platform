@@ -120,7 +120,11 @@ export interface RecruitImportReconciliation {
   /** Business-field parity: every planned record present, unarchived and equal to the plan in each business field (not its times). */
   readonly liveMatchesPlan: boolean;
 }
-/** Requests also list planned uuids whose legacy recruiter was forgotten since (that person was deleted): not an edit. */
+/**
+ * Requests also list planned uuids whose legacy recruiter is held as forgotten, proven by that person no longer
+ * existing (deleted, so ON DELETE SET NULL cleared it, or gone before the import): not an edit. A recruiter missing
+ * while the person still exists is `edited`.
+ */
 export interface RecruitImportRequestReconciliation extends RecruitImportReconciliation {
   readonly recruiterForgotten: readonly string[];
 }
@@ -294,8 +298,8 @@ export class PostgresRecruitImportStore {
    * Imported requests against what the run covered, as `reconcileFulltimers`. Live parity re-reads the persisted
    * business fields, status included: a request staff moved on since the import is `edited`. Requests are never
    * archived, so `archived` stays empty; a request that gained a store is `edited`. The legacy recruiter is compared too:
-   * one forgotten since (the person was deleted) is `recruiterForgotten`, not an edit; any other difference in
-   * recruiter or assignment time is `edited`.
+   * one missing because the person no longer exists is `recruiterForgotten`, not an edit; a missing one whose person
+   * still exists, and any other difference in recruiter or assignment time, is `edited`.
    */
   async reconcileRequests(planned: readonly RecruitImportRequest[], reported: readonly string[] = []): Promise<RecruitImportRequestReconciliation> {
     const seen = new Set<string>();
@@ -309,6 +313,9 @@ export class PostgresRecruitImportStore {
       legacy_recruiter_principal_id AS recruiter, to_char(legacy_recruiter_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS assigned_at,
       assigned_recruiter_principal_id AS live_recruiter
       FROM recruit_requests WHERE legacy_request_uuid IS NOT NULL ORDER BY 1`);
+    // Forgetting is proven, never assumed: read which planned recruiters still exist.
+    const plannedRecruiters = [...new Set(planned.flatMap((row) => row.recruiter ? [row.recruiter.principalId] : []))];
+    const existing = new Set((await this.#pool.query<{ id: string }>("SELECT id FROM principals WHERE id = ANY($1::text[])", [plannedRecruiters])).rows.map((x) => x.id));
     const stored = new Map(rows.map((r) => [r.u, r]));
     const p = new Map(planned.map((row) => [row.legacyUuid, row]));
     const r = new Set(reported);
@@ -318,7 +325,7 @@ export class PostgresRecruitImportStore {
     const held = sorted([...r].filter((u) => stored.has(u)));
     const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
     const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
-    const forgotten = (row: RecruitImportRequest) => !!row.recruiter && stored.get(row.legacyUuid)!.recruiter === null;
+    const forgotten = (row: RecruitImportRequest) => !!row.recruiter && stored.get(row.legacyUuid)!.recruiter === null && !existing.has(row.recruiter.principalId);
     const recruiterForgotten = sorted(receipted.filter(forgotten).map((row) => row.legacyUuid));
     // A live assignee on an imported request is an edit: history never carries one (0463).
     const edited = sorted(receipted.filter((row) => !sameRequest(row, stored.get(row.legacyUuid)!) || stored.get(row.legacyUuid)!.live_recruiter !== null

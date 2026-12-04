@@ -169,7 +169,7 @@ test("PIPE_IMPORTED_CARD an imported card says what legacy recorded, on the pipe
     const shown = await call(path, { html: true, service: service(store) });
     assert.equal(shown.status, 200);
     const body = shown.page?.body ?? "";
-    assert.ok(body.includes('Imported from legacy StudentHub (read-only). Legacy status: Accepted by company. Suggested on <time datetime="2024-03-01T07:00:00.000Z">2024-03-01 07:00</time>.'), path);
+    assert.ok(body.includes('Imported from legacy StudentHub (read-only). Legacy status: Accepted by company. Suggestion created on <time datetime="2024-03-01T07:00:00.000Z">2024-03-01 07:00</time>.'), path);
     // The suggestion's date is never presented as the date of the company's decision.
     assert.ok(!/(Accepted|Rejected) by company on /.test(body), `${path} does not date the decision`);
     assert.ok(!shown.page?.body.includes("/move\""), `${path} offers no move`);

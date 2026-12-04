@@ -27,7 +27,8 @@ ALTER TABLE recruit_requests ADD CONSTRAINT recruit_requests_legacy_recruiter CH
  (legacy_recruiter_principal_id IS NULL AND legacy_recruiter_at IS NULL OR legacy_request_uuid IS NOT NULL)
  AND (legacy_request_uuid IS NULL OR assigned_recruiter_principal_id IS NULL));
 
--- 0462's rule again, with the legacy recruiter forgotten like the creator and the live assignee.
+-- 0462's rule again, with the legacy recruiter forgotten like the creator and the live assignee, and only then:
+-- while that person still exists, the history is not cleared (ON DELETE SET NULL runs after the row is gone).
 CREATE OR REPLACE FUNCTION enforce_recruit_request() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
  forgettable constant text[] := ARRAY['created_by_principal_id', 'assigned_recruiter_principal_id', 'legacy_recruiter_principal_id'];
@@ -41,6 +42,10 @@ BEGIN
   IF NEW.org_id IS DISTINCT FROM OLD.org_id OR NEW.store_id IS DISTINCT FROM OLD.store_id
     OR NEW.legacy_request_uuid IS DISTINCT FROM OLD.legacy_request_uuid THEN
    RAISE EXCEPTION 'recruit request cannot move company or store' USING ERRCODE = '23514';
+  END IF;
+  IF OLD.legacy_recruiter_principal_id IS NOT NULL AND NEW.legacy_recruiter_principal_id IS NULL
+    AND EXISTS (SELECT 1 FROM principals WHERE id = OLD.legacy_recruiter_principal_id) THEN
+   RAISE EXCEPTION 'a legacy recruiter is forgotten only when that person is deleted' USING ERRCODE = '23514';
   END IF;
   -- Untouched: nothing moved but a person forgotten (set to NULL).
   untouched := to_jsonb(NEW) - forgettable IS NOT DISTINCT FROM to_jsonb(OLD) - forgettable
