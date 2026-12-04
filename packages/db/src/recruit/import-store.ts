@@ -308,14 +308,27 @@ export class PostgresRecruitImportStore {
       seen.add(row.legacyUuid);
     }
     if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
-    const { rows } = await this.#pool.query<StoredRequest>(`SELECT legacy_request_uuid AS u, legacy_digest AS digest, org_id, store_id::text, position_title, description,
+    // Requests and principals are read in one snapshot, so a person deleted between the two reads cannot look forgotten.
+    const plannedRecruiters = [...new Set(planned.flatMap((row) => row.recruiter ? [row.recruiter.principalId] : []))];
+    const client = await this.#pool.connect();
+    let rows: StoredRequest[];
+    let existing: Set<string>;
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      rows = (await client.query<StoredRequest>(`SELECT legacy_request_uuid AS u, legacy_digest AS digest, org_id, store_id::text, position_title, description,
       compensation_text, position_type, headcount, period_start::text, period_end::text, pay_model, gender, location, priority, status, close_reason,
       legacy_recruiter_principal_id AS recruiter, to_char(legacy_recruiter_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS assigned_at,
       assigned_recruiter_principal_id AS live_recruiter
-      FROM recruit_requests WHERE legacy_request_uuid IS NOT NULL ORDER BY 1`);
-    // Forgetting is proven, never assumed: read which planned recruiters still exist.
-    const plannedRecruiters = [...new Set(planned.flatMap((row) => row.recruiter ? [row.recruiter.principalId] : []))];
-    const existing = new Set((await this.#pool.query<{ id: string }>("SELECT id FROM principals WHERE id = ANY($1::text[])", [plannedRecruiters])).rows.map((x) => x.id));
+      FROM recruit_requests WHERE legacy_request_uuid IS NOT NULL ORDER BY 1`)).rows;
+      // Forgetting is proven, never assumed: read which planned recruiters still exist.
+      existing = new Set((await client.query<{ id: string }>("SELECT id FROM principals WHERE id = ANY($1::text[])", [plannedRecruiters])).rows.map((x) => x.id));
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
     const stored = new Map(rows.map((r) => [r.u, r]));
     const p = new Map(planned.map((row) => [row.legacyUuid, row]));
     const r = new Set(reported);

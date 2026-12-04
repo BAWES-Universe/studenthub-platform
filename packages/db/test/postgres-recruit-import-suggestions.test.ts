@@ -180,6 +180,26 @@ test("RECRUIT_IMPORT_REQUEST_RECRUITER: the recruiter legacy recorded is kept as
   }
   const rec = await store.reconcileRequests([...rows, closed]);
   assert.deepEqual([rec.recruiterForgotten, rec.edited, rec.missing, rec.changed, rec.liveMatchesPlan], [[rows[3]!.legacyUuid], [], [], [], true]);
+  // One snapshot: a person who appears between the request read and the principal read does not turn forgotten into edited.
+  let raced0 = false;
+  const wrapped = async () => {
+    const c = await pool.connect();
+    const query = c.query.bind(c) as (...a: unknown[]) => Promise<unknown>;
+    // A wrapper, not a patch: the pooled client goes back unchanged.
+    return Object.assign(Object.create(c) as pg.PoolClient, { release: () => c.release(), query: async (...a: unknown[]) => {
+      const out = await query(...a);
+      if (!raced0 && typeof a[0] === "string" && a[0].includes("FROM recruit_requests")) { raced0 = true; await pool.query("INSERT INTO principals(id) VALUES($1)", [gone]); }
+      return out;
+    } });
+  };
+  // Every read goes through `connect`, called with or without a callback (pg's own `query` passes one).
+  const connect = (cb?: (e: Error | undefined, c?: pg.PoolClient, done?: () => void) => void) => cb
+    ? void wrapped().then((c) => cb(undefined, c, () => c.release()), (e: Error) => cb(e)) : wrapped();
+  const racing = new PostgresRecruitImportStore({ pool: Object.assign(Object.create(pool) as pg.Pool, { connect }) });
+  const raced = await racing.reconcileRequests([...rows, closed]);
+  assert.equal(raced0, true);
+  assert.deepEqual([raced.recruiterForgotten, raced.edited], [[rows[3]!.legacyUuid], []]);
+  await pool.query("DELETE FROM principals WHERE id = $1", [gone]);
   // The legacy recruiter reads nothing through it: not the pipeline, not a card on it.
   const id = (await stored(rows[0]!.legacyUuid)).id;
   await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid, legacy_digest, legacy_status) VALUES($1, $2, $3, 'suggested', $4, $5, 1) ",
