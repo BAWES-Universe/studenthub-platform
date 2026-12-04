@@ -288,6 +288,20 @@ test("STAFF_EXPENSE_LIST admin and operator finance read everyone's; others noth
   assert.deepEqual(await svc.fileExpense("staff", { ...EXPENSE, staffId: "staff-2" }), FORBIDDEN);
 });
 
+test("STAFF_EXPENSE a revision is a whole number from 1 in every expense action", async () => {
+  const { svc } = service();
+  const filed = await svc.fileExpense("staff", EXPENSE);
+  const id = filed.kind === "filed" ? filed.expense.id : assert.fail();
+  const bad = { kind: "refused", code: "invalid_input" };
+  for (const revision of [0, -1, 1.5, "1", null]) {
+    assert.deepEqual(await svc.editExpense("staff", id, revision, EXPENSE), bad, `edit ${revision}`);
+    assert.deepEqual(await svc.withdrawExpense("staff", id, revision), bad, `withdraw ${revision}`);
+    assert.deepEqual(await svc.decideExpense("admin", id, revision, "approved"), bad, `decide ${revision}`);
+    assert.deepEqual(await svc.cancelApprovedExpense("admin", id, revision), bad, `cancel ${revision}`);
+    assert.deepEqual(await svc.reimburseExpense("finance", id, revision), bad, `reimburse ${revision}`);
+  }
+});
+
 test("STAFF_EXPENSE a write that lost a race says stale or not pending", async () => {
   const { store, svc } = service();
   const filed = await svc.fileExpense("staff", EXPENSE);

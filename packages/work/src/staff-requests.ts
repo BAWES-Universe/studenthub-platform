@@ -110,6 +110,9 @@ export function isOperatorFinance(grants: readonly WorkGrant[]): boolean {
   return grants.some((g) => g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId) && g.scope === "subtree");
 }
 
+/** A stored revision: a whole number from 1 up. */
+const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1;
+
 const AMOUNT = /^(0|[1-9][0-9]{0,8})(\.[0-9]{1,3})?$/;
 /** A positive amount with at most three decimals, as three-place text; anything else undefined. */
 export function parseAmount(value: unknown, options: { readonly zero?: boolean } = {}): string | undefined {
@@ -278,7 +281,7 @@ export class StaffRequestService {
 
   /** The staff member (or an operator admin) rewrites a pending expense they read at `revision`. */
   async editExpense(actorId: string, id: unknown, revision: unknown, input: Record<string, unknown>): Promise<{ readonly kind: "edited"; readonly expense: StaffExpense } | Refused> {
-    if (!isUuid(id) || !Number.isSafeInteger(revision) || (revision as number) < 1) return refused("invalid_input");
+    if (!isUuid(id) || !isRevision(revision)) return refused("invalid_input");
     const content = parseExpenseContent(input);
     if (!content) return refused("invalid_input");
     const who = await this.#who(actorId);
@@ -293,7 +296,7 @@ export class StaffRequestService {
 
   /** The staff member cancels their own pending expense (legacy deleted it). */
   async withdrawExpense(actorId: string, id: unknown, revision: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
-    if (!isUuid(id) || !Number.isSafeInteger(revision)) return refused("invalid_input");
+    if (!isUuid(id) || !isRevision(revision)) return refused("invalid_input");
     if (!(await this.#who(actorId)).staff) return refused("forbidden");
     const expense = await this.#store.expense(id);
     if (!expense || expense.staffId !== actorId) return refused("not_found");
@@ -306,7 +309,7 @@ export class StaffRequestService {
    * never turned into another step (see `cancelApprovedExpense`).
    */
   async decideExpense(actorId: string, id: unknown, revision: unknown, decision: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
-    if (!isUuid(id) || !Number.isSafeInteger(revision) || (decision !== "approved" && decision !== "cancelled")) return refused("invalid_input");
+    if (!isUuid(id) || !isRevision(revision) || (decision !== "approved" && decision !== "cancelled")) return refused("invalid_input");
     if (!(await this.#who(actorId)).admin) return refused("forbidden");
     const expense = await this.#store.expense(id);
     if (!expense) return refused("not_found");
@@ -322,7 +325,7 @@ export class StaffRequestService {
 
   /** An operator admin cancels an approved expense they read approved at `revision`; the approval is kept beside it. */
   async cancelApprovedExpense(actorId: string, id: unknown, revision: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
-    if (!isUuid(id) || !Number.isSafeInteger(revision)) return refused("invalid_input");
+    if (!isUuid(id) || !isRevision(revision)) return refused("invalid_input");
     if (!(await this.#who(actorId)).admin) return refused("forbidden");
     const expense = await this.#store.expense(id);
     if (!expense) return refused("not_found");
@@ -331,7 +334,7 @@ export class StaffRequestService {
 
   /** An operator admin or operator finance records that an approved reimbursable expense, read at `revision`, was paid back. */
   async reimburseExpense(actorId: string, id: unknown, revision: unknown): Promise<{ readonly kind: "decided"; readonly expense: StaffExpense } | Refused> {
-    if (!isUuid(id) || !Number.isSafeInteger(revision)) return refused("invalid_input");
+    if (!isUuid(id) || !isRevision(revision)) return refused("invalid_input");
     const who = await this.#who(actorId);
     if (!who.admin && !who.finance) return refused("forbidden");
     const expense = await this.#store.expense(id);
