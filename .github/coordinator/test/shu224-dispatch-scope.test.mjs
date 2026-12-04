@@ -1761,3 +1761,11 @@ test("card queue with no armed card: the report names the queue, not INVALID; a 
   const malformed = await dryRunScopeLine({ issue_ids: [pair[0], pair[0]] });
   assert.match(malformed.line, /^dispatch_scope=INVALID \(/);
 });
+
+test("SHU-224: SHU-855's prerequisite PR 864 is on the base: the recruiter detail mutation script binds the isStaff needle SHU-855 relies on", async () => {
+  const { CARD_CONTRACTS: contracts } = await import("../card-contracts.mjs");
+  assert.match(contracts["SHU-855"].brief, /Prerequisite: this card needs PR #864 on its base\. With #864, apps\/gateway\/test\/statistics-recruiter-detail-mutations\.mjs binds its "skip detail isStaff" mutant to the needle !person \|\| !allowed \|\|\. Check this first, before any edit: if the script at the bound head still has the old needle !allowed \|\| \(path === FIRING_HIT_MAP_PATH, stop/, "SHU-224: SHU-855's brief names its #864 prerequisite and stops on the old needle");
+  assert.match(contracts["SHU-855"].brief, /Any change to the FIRING path condition must keep every needle in apps\/gateway\/test\/\*-mutations\.mjs binding exactly once, verified by rebuilding and running those scripts\./, "SHU-224: SHU-855 keeps every mutation needle binding");
+  const script = fs.readFileSync(new URL("../../../apps/gateway/test/statistics-recruiter-detail-mutations.mjs", import.meta.url), "utf8");
+  assert.ok(script.includes('"!person || !allowed ||"'), "SHU-224: prerequisite #864 is not on the base: apps/gateway/test/statistics-recruiter-detail-mutations.mjs must bind its skip detail isStaff mutant to \"!person || !allowed ||\" (not the old \"!allowed || (path === FIRING_HIT_MAP_PATH\") before SHU-855 is queued");
+});
