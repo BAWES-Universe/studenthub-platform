@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { WEBHOOK_EVENTS, WebhooksService, webhookEndpoint, webhookValues, type WebhooksStore } from "../src/webhooks.js";
+import { webhookKey } from "../src/webhook-delivery.js";
 
 test("WEBHOOK_ENDPOINT an https address on a public host is kept, as the URL parser writes it", () => {
   assert.equal(webhookEndpoint("https://hooks.example.com/studenthub?token=abc"), "https://hooks.example.com/studenthub?token=abc");
@@ -48,6 +49,8 @@ test("WEBHOOKS_SERVICE only operator admins read or change webhooks; nothing is 
     async create() { calls.push("create"); return { id: "w1" }; },
     async update() { calls.push("update"); return true; },
     async remove() { calls.push("remove"); return true; },
+    async queueTest() { calls.push("queueTest"); return { delivery: "d1" }; },
+    async deliveryLog() { calls.push("log"); return []; },
   };
   const service = new WebhooksService(store, { isAdmin: async id => id === "admin" }, () => new Date("2026-12-04T10:00:00Z"));
   const input = { event: "Ticket Added", endpoint: "https://hooks.example.com/x", method: "POST" };
@@ -55,11 +58,36 @@ test("WEBHOOKS_SERVICE only operator admins read or change webhooks; nothing is 
   assert.equal(await service.create("staff", input), undefined);
   assert.equal(await service.update("staff", "w1", 1, input), undefined);
   assert.equal(await service.remove("staff", "w1", 1), undefined);
+  assert.equal(await service.test("staff", "w1"), undefined);
   assert.deepEqual(calls, [], "nothing reached the store");
   assert.deepEqual((await service.page("admin"))!.methods, ["POST", "PUT"]);
   assert.deepEqual(await service.create("admin", input), { id: "w1" });
   assert.deepEqual(await service.create("admin", { ...input, endpoint: "https://localhost/x" }), { refused: "invalid_endpoint" });
   assert.equal(await service.update("admin", "w1", 1, input), true);
   assert.equal(await service.remove("admin", "w1", 1), true);
-  assert.deepEqual(calls, ["list", "create", "update", "remove"], "a refused create never reached the store");
+  assert.deepEqual(await service.test("admin", "w1"), { refused: "not_sending" }, "no signing key here: a test call would never go out");
+  assert.deepEqual(calls, ["list", "log", "create", "update", "remove"], "a refused create or test never reached the store");
+});
+
+test("WEBHOOKS_SERVICE with a signing key the page shows each live webhook's key and a test call is queued", async () => {
+  const queued: unknown[][] = [];
+  const live = { id: "w1", event: "Ticket Added", endpoint: "https://hooks.example.com/x", method: "POST", version: 1, removed: false, createdAt: "", updatedAt: "", createdBy: null, updatedBy: null, legacyId: null };
+  const store: WebhooksStore = {
+    async list() { return [live, { ...live, id: "w2", removed: true }]; },
+    async create() { return { id: "x" }; }, async update() { return true; }, async remove() { return true; },
+    async queueTest(...args) { queued.push(args); return { delivery: "d1" }; },
+    async deliveryLog() { return [{ id: "d0", webhookId: "w1", event: "Ticket Added", status: "delivered", attempts: 1, lastResult: "http_204", test: false, queuedAt: "", lastAttemptAt: "", nextAttemptAt: null }]; },
+  };
+  const master = Buffer.alloc(32, 7), at = new Date("2026-12-04T10:00:00Z");
+  const service = new WebhooksService(store, { isAdmin: async id => id === "admin" }, () => at, master);
+  const page = (await service.page("admin"))!;
+  assert.equal(page.sending, true);
+  assert.deepEqual(Object.keys(page.signingKeys), ["w1"], "no key for a removed webhook");
+  assert.equal(page.signingKeys.w1, webhookKey(master, "w1").toString("base64url"));
+  assert.deepEqual(page.deliveries.w1!.map(d => d.lastResult), ["http_204"]);
+  assert.deepEqual(await service.test("admin", "w1"), { delivery: "d1" });
+  const [id, key, body, by, when] = queued[0]!;
+  assert.deepEqual([id, by, when], ["w1", "admin", at]);
+  assert.match(String(key), /^test:[0-9a-f-]{36}$/);
+  assert.deepEqual(JSON.parse(String(body)), { event: "Test event", occurredAt: "2026-12-04T10:00:00.000Z", data: { test: true } });
 });

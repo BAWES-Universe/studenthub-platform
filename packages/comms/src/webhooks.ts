@@ -1,4 +1,7 @@
 import { isIP } from "node:net";
+import { isPublicAddress } from "./webhook-address.js";
+import { testCall, webhookKey, WEBHOOK_MAX_ATTEMPTS } from "./webhook-delivery.js";
+export { isPublicAddress } from "./webhook-address.js";
 
 /**
  * Webhooks (contract A-23, C-6; legacy `common/models/Webhook.php` and the staff app's
@@ -52,19 +55,27 @@ export interface WebhookRecord {
   /** Set for a webhook brought over from legacy. */
   readonly legacyId: number | null;
 }
-export interface WebhooksPage { readonly webhooks: readonly WebhookRecord[]; readonly events: readonly WebhookEvent[]; readonly methods: readonly WebhookMethod[] }
+/** One call to a webhook as the log shows it: what happened, never what was sent. Times are Kuwait time. */
+export interface WebhookDeliveryRecord {
+  readonly id: string; readonly webhookId: string; readonly event: string; readonly status: "pending" | "delivered" | "dead"; readonly attempts: number;
+  /** `http_<code>`, `timeout`, `refused_address`, `network` or `webhook_removed`; null before the first attempt. */
+  readonly lastResult: string | null; readonly test: boolean; readonly queuedAt: string; readonly lastAttemptAt: string | null; readonly nextAttemptAt: string | null;
+}
+export interface WebhooksPage {
+  readonly webhooks: readonly WebhookRecord[]; readonly events: readonly WebhookEvent[]; readonly methods: readonly WebhookMethod[];
+  /** Whether calls are sent here (WEBHOOK_SIGNING_KEY is set); when not, they stay queued. */
+  readonly sending: boolean; readonly maxAttempts: number;
+  /** The latest calls of each webhook, newest first, by webhook id. */
+  readonly deliveries: Readonly<Record<string, readonly WebhookDeliveryRecord[]>>;
+  /** Each live webhook's signing key (base64url) to give its receiver, by webhook id; empty when calls are not sent. */
+  readonly signingKeys: Readonly<Record<string, string>>;
+}
+export const WEBHOOK_LOG_SIZE = 10;
 
-export type WebhookRefusal = "invalid_event" | "invalid_endpoint" | "invalid_method" | "duplicate" | "unknown" | "removed" | "stale";
+export type WebhookRefusal = "invalid_event" | "invalid_endpoint" | "invalid_method" | "duplicate" | "unknown" | "removed" | "stale" | "not_sending";
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\s]/u;
 const LOCAL_SUFFIX = /(^|\.)(localhost|local|internal|localdomain|home\.arpa|invalid|test)$/;
-
-/** Whether an IPv4 address (dotted, already parsed by URL) is one a webhook must not call: private, loopback, link-local, shared, reserved or multicast. */
-function privateV4(host: string): boolean {
-  const [a, b] = host.split(".").map(Number) as [number, number];
-  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && b === 168) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
-}
 
 /** The endpoint as stored (normalized by the URL parser), or null when it is not one a webhook may call. */
 export function webhookEndpoint(raw: string): string | null {
@@ -77,10 +88,8 @@ export function webhookEndpoint(raw: string): string | null {
   if (!/^https:\/\/[^/?#@\\\s]+([/?][^\s\\]*)?$/i.test(value)) return null;
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   if (LOCAL_SUFFIX.test(host) || !host.includes(".") && isIP(host.replace(/^\[|\]$/g, "")) === 0) return null;
-  const bare = host.replace(/^\[|\]$/g, "");
-  if (isIP(bare) === 4 && privateV4(bare)) return null;
-  // IPv6 literals: only global unicast (2000::/3) may be called.
-  if (isIP(bare) === 6 && !/^[23][0-9a-f]{0,3}:/i.test(bare)) return null;
+  // An address typed as the host must be public (IPv6: global unicast only).
+  if (isIP(host.replace(/^\[|\]$/g, "")) !== 0 && !isPublicAddress(host)) return null;
   // Stored as the parser writes it (host in lower case and punycode), so the same endpoint is always the same string.
   return url.href.length <= WEBHOOK_ENDPOINT_MAX ? url.href : null;
 }
@@ -104,19 +113,29 @@ export interface WebhooksStore {
   /** `unknown` for an id that is not a webhook, `removed` for one already removed, `stale` when it changed since `version`, `duplicate` as for create. */
   update(id: string, version: number, values: WebhookValues, by: string, at: Date): Promise<true | { refused: "unknown" | "removed" | "stale" | "duplicate" }>;
   remove(id: string, version: number, by: string, at: Date): Promise<true | { refused: "unknown" | "removed" | "stale" }>;
+  /** Queues a test call to a live webhook; `unknown` or `removed` otherwise. */
+  queueTest(id: string, eventKey: string, body: string, by: string, at: Date): Promise<{ delivery: string } | { refused: "unknown" | "removed" }>;
+  /** The latest `perWebhook` calls of each webhook. */
+  deliveryLog(perWebhook: number): Promise<readonly WebhookDeliveryRecord[]>;
 }
 
 export class WebhooksService {
-  readonly #store: WebhooksStore; readonly #authority: { isAdmin(principalId: string): Promise<boolean> }; readonly #now: () => Date;
-  constructor(store: WebhooksStore, authority: { isAdmin(principalId: string): Promise<boolean> }, now: () => Date = () => new Date()) {
-    this.#store = store; this.#authority = authority; this.#now = now;
+  readonly #store: WebhooksStore; readonly #authority: { isAdmin(principalId: string): Promise<boolean> }; readonly #now: () => Date; readonly #master: Buffer | undefined;
+  /** `master` is WEBHOOK_SIGNING_KEY: without it nothing is sent, no key is shown and a test call is refused. */
+  constructor(store: WebhooksStore, authority: { isAdmin(principalId: string): Promise<boolean> }, now: () => Date = () => new Date(), master?: Buffer) {
+    this.#store = store; this.#authority = authority; this.#now = now; this.#master = master;
   }
   /** Whether the viewer manages webhooks; the page and every change check this first. */
   async mayManage(viewer: string): Promise<boolean> { return this.#authority.isAdmin(viewer); }
   /** Every webhook for an operator admin; undefined for anyone else, before anything is read. */
   async page(viewer: string): Promise<WebhooksPage | undefined> {
     if (!(await this.mayManage(viewer))) return undefined;
-    return { webhooks: await this.#store.list(), events: WEBHOOK_EVENTS, methods: WEBHOOK_METHODS };
+    const [webhooks, log] = await Promise.all([this.#store.list(), this.#store.deliveryLog(WEBHOOK_LOG_SIZE)]);
+    const deliveries: Record<string, WebhookDeliveryRecord[]> = {};
+    for (const d of log) (deliveries[d.webhookId] ??= []).push(d);
+    const master = this.#master;
+    const signingKeys = master ? Object.fromEntries(webhooks.filter(w => !w.removed).map(w => [w.id, webhookKey(master, w.id).toString("base64url")])) : {};
+    return { webhooks, events: WEBHOOK_EVENTS, methods: WEBHOOK_METHODS, sending: Boolean(master), maxAttempts: WEBHOOK_MAX_ATTEMPTS, deliveries, signingKeys };
   }
   async create(viewer: string, input: WebhookInput): Promise<{ id: string } | { refused: WebhookRefusal } | undefined> {
     if (!(await this.mayManage(viewer))) return undefined;
@@ -133,5 +152,12 @@ export class WebhooksService {
   async remove(viewer: string, id: string, version: number): Promise<true | { refused: WebhookRefusal } | undefined> {
     if (!(await this.mayManage(viewer))) return undefined;
     return this.#store.remove(id, version, viewer, this.#now());
+  }
+  /** Queues a test call ("Test event") to a live webhook; refused when calls are not sent here, so a test never sits queued unseen. */
+  async test(viewer: string, id: string): Promise<{ delivery: string } | { refused: WebhookRefusal } | undefined> {
+    if (!(await this.mayManage(viewer))) return undefined;
+    if (!this.#master) return { refused: "not_sending" };
+    const at = this.#now(), call = testCall(at);
+    return this.#store.queueTest(id, call.eventKey, call.body, viewer, at);
   }
 }

@@ -10,6 +10,7 @@ import { CampaignsService, CandidateEvaluationReportsService, CandidateEvaluatio
 import { openPersonalPhotoSourceFromEnv } from "../../../../packages/private-documents/src/personal-photo-source.js";
 import { StaffMessagesService } from "../../../../packages/comms/src/staff-messages.js";
 import { WebhooksService, type WebhooksStore } from "../../../../packages/comms/src/webhooks.js";
+import { webhookSigningKey } from "../../../../packages/comms/src/webhook-delivery.js";
 import { blockListOf, mayViewFinanceReports, parseTrustedProxies } from "../../../../packages/access/src/index.js";
 import { hasOperatorStaffGrant } from "../wiring/profile.js";
 import { isOperatorAdmin } from "../../../../packages/work/src/staff-time.js";
@@ -104,7 +105,8 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   const evaluationReports = new CandidateEvaluationReportsService(evaluationStore, { isAdmin: evaluationIsAdmin });
   // A-23: webhooks, for operator admins only (legacy's "Manage Webhook as Admin"). The annotation checks the db store against the service's store type.
   const webhookStore: WebhooksStore = new PostgresWebhooksStore({ pool });
-  const webhooks = new WebhooksService(webhookStore, { isAdmin: evaluationIsAdmin });
+  // The signing key only shows keys and allows test calls here; the worker sends. Unset (staging) means nothing is sent.
+  const webhooks = new WebhooksService(webhookStore, { isAdmin: evaluationIsAdmin }, undefined, options.env ? webhookSigningKey(options.env) : undefined);
   return { http: { isStaff: authority.isStaff, send: (sender, input) => service.send(sender, input),
     deliveryLog: (person, offset, limit) => emails.deliveryLog(person, offset, limit),
     morningSummary: { today: viewer => summary.today(viewer), subscribe: (viewer, on) => summary.subscribe(viewer, on) },
@@ -114,7 +116,8 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
       statistics: { page: viewer => statistics.page(viewer), firingHitMap: viewer => firings.page(viewer), firingSpikeEmail: (viewer, on) => firings.subscribe(viewer, on),
         recruiters: (viewer, range) => recruiters.page(viewer, range), operations: viewer => operations.page(viewer) },
       webhooks: { mayManage: viewer => webhooks.mayManage(viewer), page: viewer => webhooks.page(viewer), create: (viewer, input) => webhooks.create(viewer, input),
-        update: (viewer, id, version, input) => webhooks.update(viewer, id, version, input), remove: (viewer, id, version) => webhooks.remove(viewer, id, version) },
+        update: (viewer, id, version, input) => webhooks.update(viewer, id, version, input), remove: (viewer, id, version) => webhooks.remove(viewer, id, version),
+        test: (viewer, id) => webhooks.test(viewer, id) },
       campaigns: { campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
         campaignUpdate: (viewer, id, input) => campaigns.update(viewer, id, input), campaignRetire: (viewer, id) => campaigns.retire(viewer, id) },
       revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer), mayManage: viewer => evaluationBank.mayManage(viewer),

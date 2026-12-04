@@ -84,4 +84,70 @@ export class PostgresWebhooksStore {
         WHERE id = $1 AND version = $2 AND removed_at IS NULL`, [id, version, at, by]);
     return result.rowCount ? true : this.#why(id);
   }
+
+  /**
+   * Queues a test call to a live webhook (legacy's admin test). `unknown` or `removed` when it is
+   * not a live webhook. The call is due at once and goes out with the job's next run.
+   */
+  async queueTest(id: string, eventKey: string, body: string, by: string, at: Date): Promise<{ delivery: string } | { refused: "unknown" | "removed" }> {
+    if (!UUID.test(id)) return { refused: "unknown" };
+    const result = await this.#pool.query<{ delivery: string | null; removed: boolean }>(
+      `WITH hook AS (SELECT id, removed_at FROM comms_webhooks WHERE id = $1),
+            queued AS (INSERT INTO comms_webhook_deliveries(id, webhook_id, event, event_key, body, next_attempt_at, queued_by_principal_id, created_at)
+                         SELECT gen_random_uuid(), id, 'Test event', $2, $3, $5, $4, $5 FROM hook WHERE removed_at IS NULL RETURNING id)
+       SELECT (SELECT id FROM queued) AS delivery, (removed_at IS NOT NULL) AS removed FROM hook`, [id, eventKey, body, by, at]);
+    const row = result.rows[0];
+    return !row ? { refused: "unknown" } : row.delivery ? { delivery: row.delivery } : { refused: "removed" };
+  }
+
+  /**
+   * Up to `limit` due calls, oldest due first. Each is leased for `leaseSeconds` (its next attempt
+   * moved past the run) in the statement that picks it, with SKIP LOCKED, so two workers never send
+   * the same call. If a worker dies mid-run the lease runs out and the call is sent again.
+   */
+  async claimDue(limit: number, at: Date, leaseSeconds = 600): Promise<readonly { id: string; webhookId: string; event: string; body: string; attempts: number; endpoint: string | null; method: string | null }[]> {
+    const result = await this.#pool.query<{ id: string; webhookId: string; event: string; body: string; attempts: number; endpoint: string | null; method: string | null }>(
+      `WITH due AS (SELECT id FROM comms_webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= $2 ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED),
+            leased AS (UPDATE comms_webhook_deliveries d SET next_attempt_at = $2::timestamptz + make_interval(secs => $3) FROM due WHERE d.id = due.id
+                         RETURNING d.id, d.webhook_id, d.event, d.body, d.attempts, d.next_attempt_at)
+       SELECT l.id, l.webhook_id AS "webhookId", l.event, l.body, l.attempts,
+              CASE WHEN w.removed_at IS NULL THEN w.endpoint END AS endpoint, CASE WHEN w.removed_at IS NULL THEN w.method END AS method
+         FROM leased l JOIN comms_webhooks w ON w.id = l.webhook_id ORDER BY l.next_attempt_at, l.id`, [Math.max(0, Math.trunc(limit)), at, leaseSeconds]);
+    return result.rows;
+  }
+
+  /** Records what one attempt led to. A call already finished (a second worker after a lapsed lease) is left as it is. */
+  async finish(id: string, outcome: { delivered: string } | { retry: string; at: Date } | { dead: string }, at: Date): Promise<void> {
+    if ("retry" in outcome) {
+      await this.#pool.query(
+        `UPDATE comms_webhook_deliveries SET attempts = attempts + 1, last_attempt_at = $2, last_result = $3, next_attempt_at = $4 WHERE id = $1 AND status = 'pending'`,
+        [id, at, outcome.retry, outcome.at]);
+      return;
+    }
+    const [status, label] = "delivered" in outcome ? ["delivered", outcome.delivered] : ["dead", outcome.dead];
+    // A removed webhook's call is given up without an attempt.
+    const attempted = label !== "webhook_removed";
+    await this.#pool.query(
+      `UPDATE comms_webhook_deliveries SET status = $2, last_result = $3, attempts = attempts + $4::int,
+              last_attempt_at = CASE WHEN $4::int = 1 THEN $5 ELSE last_attempt_at END, body = NULL, next_attempt_at = NULL, finished_at = $5
+        WHERE id = $1 AND status = 'pending'`, [id, status, label, attempted ? 1 : 0, at]);
+  }
+
+  /** The latest `perWebhook` calls of each webhook, newest first: what happened, never what was sent. */
+  async deliveryLog(perWebhook: number): Promise<readonly WebhookDeliveryRow[]> {
+    const result = await this.#pool.query<WebhookDeliveryRow>(
+      `SELECT d.id, d.webhook_id AS "webhookId", d.event, d.status, d.attempts, d.last_result AS "lastResult", (d.queued_by_principal_id IS NOT NULL OR d.event_key LIKE 'test:%') AS test,
+              to_char(d.created_at AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD HH24:MI') AS "queuedAt",
+              to_char(d.last_attempt_at AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD HH24:MI') AS "lastAttemptAt",
+              CASE WHEN d.status = 'pending' THEN to_char(d.next_attempt_at AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD HH24:MI') END AS "nextAttemptAt"
+         FROM comms_webhooks w
+         CROSS JOIN LATERAL (SELECT * FROM comms_webhook_deliveries x WHERE x.webhook_id = w.id ORDER BY x.created_at DESC, x.id DESC LIMIT $1) d
+        ORDER BY d.webhook_id, d.created_at DESC, d.id DESC`, [Math.max(0, Math.trunc(perWebhook))]);
+    return result.rows;
+  }
+}
+
+export interface WebhookDeliveryRow {
+  readonly id: string; readonly webhookId: string; readonly event: string; readonly status: "pending" | "delivered" | "dead"; readonly attempts: number;
+  readonly lastResult: string | null; readonly test: boolean; readonly queuedAt: string; readonly lastAttemptAt: string | null; readonly nextAttemptAt: string | null;
 }
