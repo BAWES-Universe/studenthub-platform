@@ -57,7 +57,9 @@ export interface RecruitPipelineEventRecord { card_id: string; from_stage: Stage
 export interface RecruitPipelineDetail {
   readonly request: { id: string; org_id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null; imported: boolean;
     /** An imported request only (0463): the recruiter legacy recorded, as history. It grants nothing here. */
-    legacy_recruiter_name: string | null; legacy_recruiter_at: string | null };
+    legacy_recruiter_name: string | null; legacy_recruiter_at: string | null;
+    /** Whether that person still exists here: a deleted one is forgotten (ON DELETE SET NULL), one without a name is not. */
+    legacy_recruiter_present: boolean };
   readonly cards: readonly RecruitPipelineCardRecord[];
   readonly events: readonly RecruitPipelineEventRecord[];
   readonly canAssign: boolean;
@@ -214,7 +216,7 @@ export class PostgresRecruitPipelineStore {
     if (!canAssign && !isRecruiter) return null;
     const found = (await this.#pool.query<RecruitPipelineDetail["request"] & { has_store: boolean }>(
       `SELECT r.store_id IS NOT NULL AS has_store, r.legacy_request_uuid IS NOT NULL AS imported, r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
-        COALESCE(pp.display_name, p.display_name) AS recruiter_name, r.assigned_at, COALESCE(lpp.display_name, lp.display_name) AS legacy_recruiter_name, r.legacy_recruiter_at
+        COALESCE(pp.display_name, p.display_name) AS recruiter_name, r.assigned_at, COALESCE(lpp.display_name, lp.display_name) AS legacy_recruiter_name, r.legacy_recruiter_at, r.legacy_recruiter_principal_id IS NOT NULL AS legacy_recruiter_present
        FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        LEFT JOIN principals p ON p.id = r.assigned_recruiter_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = r.assigned_recruiter_principal_id
        LEFT JOIN principals lp ON lp.id = r.legacy_recruiter_principal_id LEFT JOIN person_profiles lpp ON lpp.principal_id = r.legacy_recruiter_principal_id

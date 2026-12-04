@@ -236,6 +236,9 @@ test("RECRUIT_IMPORT_REQUEST_RECRUITER: the recruiter legacy recorded is kept as
   await pool.query("DELETE FROM principals WHERE id = $1", [adminOnly]);
   assert.equal((await pool.query("SELECT legacy_recruiter_principal_id AS who FROM recruit_requests WHERE id = $1", [kept])).rows[0].who, null);
   const deleted = await store.reconcileRequests([...rows, closed]);
+  // The page can tell a forgotten recruiter from one who exists without a name.
+  assert.equal((await pipeline.view(lead, kept))!.request.legacy_recruiter_present, false);
+  assert.equal((await pipeline.view(lead, id))!.request.legacy_recruiter_present, true);
   assert.deepEqual([deleted.recruiterForgotten, deleted.edited], [[rows[1]!.legacyUuid, rows[3]!.legacyUuid].sort(), [rows[2]!.legacyUuid]]);
   // Only an imported request carries a legacy recruiter.
   const native = randomUUID();

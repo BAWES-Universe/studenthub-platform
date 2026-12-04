@@ -147,12 +147,19 @@ test("PIPE_IMPORTED an imported request's page says it is legacy history and off
   assert.equal((json.json as { request: { imported?: boolean } }).request.imported, true);
   assert.equal((json.json as { request: { legacyRecruiter?: unknown } }).request.legacyRecruiter, null);
   // The recruiter legacy recorded is shown for the record, never as the request's recruiter.
-  const withRecruiter = makeStore(async () => ({ ...row, request: { ...row.request, imported: true, legacy_recruiter_name: "Legacy & Recruiter", legacy_recruiter_at: "2024-03-01T06:30:00.000Z" }, canAssign: false, canMove: false }));
+  const withRecruiter = makeStore(async () => ({ ...row, request: { ...row.request, imported: true, legacy_recruiter_name: "Legacy & Recruiter", legacy_recruiter_at: "2024-03-01T06:30:00.000Z", legacy_recruiter_present: true }, canAssign: false, canMove: false }));
   const recorded = await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(withRecruiter) });
   assert.ok(recorded.page?.body.includes("Recruiter in legacy: Legacy &amp; Recruiter (assigned 2024-03-01 06:30), for the record only."));
   assert.ok(recorded.page?.body.includes("<p>Recruiter: No recruiter yet</p>"), "no live recruiter");
   const recordedJson = (await call(`/recruit/staff/requests/${REQUEST}`, { service: service(withRecruiter) })).json as { request: { recruiter: unknown; legacyRecruiter: unknown } };
-  assert.deepEqual([recordedJson.request.recruiter, recordedJson.request.legacyRecruiter], [null, { name: "Legacy & Recruiter", assignedAt: "2024-03-01T06:30:00.000Z" }]);
+  assert.deepEqual([recordedJson.request.recruiter, recordedJson.request.legacyRecruiter], [null, { name: "Legacy & Recruiter", assignedAt: "2024-03-01T06:30:00.000Z", present: true }]);
+  // A recruiter who still exists but has no name is not called gone; only one deleted here is.
+  for (const [present, text] of [[true, "Recruiter in legacy: name unavailable (assigned"], [false, "Recruiter in legacy: a person no longer here (assigned"]] as const) {
+    const unnamed = makeStore(async () => ({ ...row, request: { ...row.request, imported: true, legacy_recruiter_name: null, legacy_recruiter_at: "2024-03-01T06:30:00.000Z", legacy_recruiter_present: present }, canAssign: false, canMove: false }));
+    const page = (await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(unnamed) })).page?.body ?? "";
+    assert.ok(page.includes(text), text);
+    assert.equal(((await call(`/recruit/staff/requests/${REQUEST}`, { service: service(unnamed) })).json as { request: { legacyRecruiter: { present: boolean } } }).request.legacyRecruiter.present, present);
+  }
   const native = await call(`/recruit/staff/requests/${REQUEST}`, { html: true });
   assert.ok(!native.page?.body.includes("Imported from legacy"));
   // A native request keeps the JSON shape it had before 0462: no imported key at all.
