@@ -5,11 +5,11 @@ import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { organizationStoreReadDecision, organizationStoreWriteDecision } from "@studenthub/organizations";
 import {
-  PostgresAccessPausesStore, PostgresAuthzStore, PostgresOrganizationStoresStore, PostgresRecruitInterviewsStore, PostgresRecruitInvitationsStore, PostgresRecruitJobsStore,
+  PostgresAccessPausesStore, PostgresAuthzStore, PostgresOrganizationStoresStore, PostgresRecruitChecklistStore, PostgresRecruitInterviewsStore, PostgresRecruitInvitationsStore, PostgresRecruitJobsStore,
   PostgresRecruitPipelineStore, PostgresRecruitRequestApplicationsStore, PostgresRecruitRequestsStore, runMigrations,
 } from "@studenthub/db";
 import {
-  acceptCardEffect, applicationOutbox, applicationTransitionAllowed, evaluationAllowed, interviewCompanyDecision, interviewOutbox, interviewStageAllowed, interviewTransitionAllowed,
+  acceptCardEffect, applicationOutbox, checklistAdminDecision, applicationTransitionAllowed, evaluationAllowed, interviewCompanyDecision, interviewOutbox, interviewStageAllowed, interviewTransitionAllowed,
   internalNoteDecision, invitationOutbox, invitationTransitionAllowed, jobAcceptsApplications, jobCandidateDecision, jobStaffDecision, pipelineAssignDecision, pipelineAuthority,
   pipelineLeadDecision, pipelineRecruiterEligible, pipelineTransitionAllowed, recruitNotesDecision, recruitStaffDecision, requestAcceptsCards, requestApplicationOutbox,
   requestApplicationTransitionAllowed, requestCreateDecision, requestReadDecision, requestStatusAfterPipeline, requestTakesApplications, requestTransitionAllowed, requestTransitionDecision,
@@ -24,6 +24,7 @@ const OPS_ORG = `rhist-ops-${randomUUID()}`;
 const OPS = [OPS_ORG];
 const paused = (pool: pg.Pool) => (ids: readonly string[]) => new PostgresAccessPausesStore({ pool }).paused(ids);
 let pool: pg.Pool, authz: PostgresAuthzStore, stores: PostgresOrganizationStoresStore, requests: PostgresRecruitRequestsStore, pipeline: PostgresRecruitPipelineStore;
+let checklist: PostgresRecruitChecklistStore;
 let applications: PostgresRecruitRequestApplicationsStore, invitations: PostgresRecruitInvitationsStore, interviews: PostgresRecruitInterviewsStore, jobs: PostgresRecruitJobsStore;
 
 before(async () => {
@@ -58,6 +59,7 @@ before(async () => {
     recruiterEligible: (r) => pipelineRecruiterEligible(r, OPS), authority: pipelineAuthority, internalDecision: (r) => internalNoteDecision(r, OPS), stageAllowed: interviewStageAllowed,
     transitionAllowed: interviewTransitionAllowed, evaluationAllowed, outbox: interviewOutbox, paused: paused(pool),
   });
+  checklist = new PostgresRecruitChecklistStore({ pool, adminDecision: (r) => checklistAdminDecision(r, OPS), notesDecision: (r) => recruitNotesDecision(r, OPS) });
   jobs = new PostgresRecruitJobsStore({ pool, staffDecision: (r) => jobStaffDecision(r, OPS), candidateDecision: jobCandidateDecision, acceptsApplications: jobAcceptsApplications, transitionAllowed: applicationTransitionAllowed, outbox: applicationOutbox, pageSize: 50 });
 });
 after(async () => pool.end());
@@ -193,4 +195,47 @@ test("RECRUIT_HISTORY_TABLES: the triggers refuse any other writer, and native r
   await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'suggested')", [nativeCard, own, candidate]);
   await pool.query("UPDATE recruit_pipeline_cards SET stage = 'contacted' WHERE id = $1", [nativeCard]);
   await pool.query("UPDATE recruit_requests SET priority = 3 WHERE id = $1", [own]);
+});
+
+test("RECRUIT_HISTORY_PROVENANCE: provenance is fixed at insert, and notes on an imported request are read-only", async () => {
+  const s = await setup(), candidate = await person();
+  const req = await imported(s.orgId, "filling"), own = await native(s);
+  const nativeCard = randomUUID();
+  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'suggested')", [nativeCard, own, candidate]);
+  // A native card never becomes an imported one, in place or by moving onto an imported request.
+  await assert.rejects(pool.query("UPDATE recruit_pipeline_cards SET legacy_suggestion_uuid = $2 WHERE id = $1", [nativeCard, `sg-${randomUUID()}`]),
+    code("23514", /provenance cannot change on recruit_pipeline_cards/));
+  await assert.rejects(pool.query("UPDATE recruit_pipeline_cards SET request_id = $2 WHERE id = $1", [nativeCard, req]), code("23514", /takes no new recruit_pipeline_cards row/));
+  // An imported card never loses its key.
+  const cardId = await importedCard(req, await person(), "suggested");
+  await assert.rejects(pool.query("UPDATE recruit_pipeline_cards SET legacy_suggestion_uuid = NULL WHERE id = $1", [cardId]), code("23514"));
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM recruit_pipeline_cards WHERE id = ANY($1) AND legacy_suggestion_uuid IS NOT NULL", [[nativeCard, cardId]])).rows[0].n, 1);
+  // The same holds for invitations, interviews and notes.
+  const invitation = randomUUID();
+  await pool.query("INSERT INTO recruit_invitations(id, request_id, person_principal_id, invited_by_principal_id) VALUES($1, $2, $3, $4)", [invitation, own, candidate, s.lead]);
+  await assert.rejects(pool.query("UPDATE recruit_invitations SET legacy_invitation_uuid = $2 WHERE id = $1", [invitation, `iv-${randomUUID()}`]), code("23514", /provenance cannot change on recruit_invitations/));
+  const interview = randomUUID();
+  await pool.query(`INSERT INTO recruit_interviews(id, card_id, scheduled_at, duration_minutes, mode, location, scheduled_by_principal_id)
+    VALUES($1, $2, '2030-01-01T09:00:00Z', 30, 'in_person', 'Gate 3', $3)`, [interview, nativeCard, s.lead]);
+  await assert.rejects(pool.query("UPDATE recruit_interviews SET legacy_interview_uuid = $2 WHERE id = $1", [interview, `in-${randomUUID()}`]), code("23514", /provenance cannot change on recruit_interviews/));
+  const ownNote = ((await checklist.addNote(s.lead, own, { type: "internal_note", text: "Called", checklistItemId: null, cardId: null })) as { noteId: string }).noteId;
+  await assert.rejects(pool.query("UPDATE recruit_request_notes SET legacy_note_uuid = $2 WHERE id = $1", [ownNote, `nt-${randomUUID()}`]), code("23514", /provenance cannot change on recruit_request_notes/));
+  // Notes on an imported request: none is added, and one the importer wrote is not edited or removed.
+  assert.deepEqual(await checklist.addNote(s.lead, req, { type: "internal_note", text: "Called", checklistItemId: null, cardId: null }), { kind: "not_found" });
+  await assert.rejects(pool.query("INSERT INTO recruit_request_notes(id, request_id, note_type, note_text, author_principal_id) VALUES($1, $2, 'internal_note', 'x', $3)", [randomUUID(), req, s.lead]),
+    code("23514", /takes no new recruit_request_notes row/));
+  const note = randomUUID();
+  await pool.query("INSERT INTO recruit_request_notes(id, request_id, note_type, note_text, author_principal_id, legacy_note_uuid) VALUES($1, $2, 'phone_call', 'Legacy call', $3, $4)",
+    [note, req, s.lead, `nt-${randomUUID()}`]);
+  assert.deepEqual(await checklist.editNote(s.lead, note, "email", "Changed"), { kind: "not_found" });
+  assert.deepEqual(await checklist.removeNote(s.lead, note), { kind: "not_found" });
+  for (const sql of ["UPDATE recruit_request_notes SET note_text = 'Changed' WHERE id = $1", "UPDATE recruit_request_notes SET removed_at = clock_timestamp() WHERE id = $1"]) {
+    await assert.rejects(pool.query(sql, [note]), code("23514", /imported recruit request is read-only/));
+  }
+  // A deleted author is still forgotten (ON DELETE SET NULL).
+  await pool.query("UPDATE recruit_request_notes SET author_principal_id = NULL WHERE id = $1", [note]);
+  assert.deepEqual((await pool.query("SELECT note_type, note_text, removed_at FROM recruit_request_notes WHERE id = $1", [note])).rows, [{ note_type: "phone_call", note_text: "Legacy call", removed_at: null }]);
+  // Control: a note on a native request is still edited and removed.
+  assert.deepEqual(await checklist.editNote(s.lead, ownNote, "email", "Changed"), { kind: "updated" });
+  assert.deepEqual(await checklist.removeNote(s.lead, ownNote), { kind: "removed" });
 });

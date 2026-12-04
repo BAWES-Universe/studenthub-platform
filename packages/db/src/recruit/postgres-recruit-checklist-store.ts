@@ -99,7 +99,8 @@ export class PostgresRecruitChecklistStore {
       if (!this.options.notesDecision(await this.#grants(c, principalId, true))) return { rollback: { kind: "not_found" } };
       // The request, the ticked step and the named card are read FOR SHARE: a step removed at the same moment either
       // commits first (and the note is refused) or waits until the note has committed.
-      if (!(await c.query("SELECT 1 FROM recruit_requests WHERE id = $1::uuid FOR SHARE", [requestId])).rowCount) return { rollback: { kind: "not_found" } };
+      // An imported request is read-only history in this phase (0462): it takes no new note.
+      if (!(await c.query("SELECT 1 FROM recruit_requests WHERE id = $1::uuid AND legacy_request_uuid IS NULL FOR SHARE", [requestId])).rowCount) return { rollback: { kind: "not_found" } };
       if (input.checklistItemId !== null && !(await c.query("SELECT 1 FROM recruit_checklist_items WHERE id = $1::uuid AND status = 'active' FOR SHARE", [input.checklistItemId])).rowCount) return { rollback: { kind: "item_not_found" } };
       if (input.cardId !== null && !(await c.query("SELECT 1 FROM recruit_pipeline_cards WHERE id = $1::uuid AND request_id = $2::uuid FOR SHARE", [input.cardId, requestId])).rowCount) return { rollback: { kind: "card_not_found" } };
       const id = randomUUID();
@@ -113,7 +114,7 @@ export class PostgresRecruitChecklistStore {
   async editNote(principalId: string, noteId: string, type: NoteType, text: string): Promise<RecruitNoteWriteResult> {
     return this.#transaction<RecruitNoteWriteResult>(async (c) => {
       if (!this.options.notesDecision(await this.#grants(c, principalId, true))) return { rollback: { kind: "not_found" } };
-      const r = await c.query("UPDATE recruit_request_notes SET note_type = $2::text, note_text = $3::text, updated_by_principal_id = $4::text, updated_at = clock_timestamp() WHERE id = $1::uuid AND removed_at IS NULL", [noteId, type, text, principalId]);
+      const r = await c.query("UPDATE recruit_request_notes SET note_type = $2::text, note_text = $3::text, updated_by_principal_id = $4::text, updated_at = clock_timestamp() WHERE id = $1::uuid AND removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM recruit_requests r WHERE r.id = recruit_request_notes.request_id AND r.legacy_request_uuid IS NOT NULL)", [noteId, type, text, principalId]);
       return r.rowCount === 1 ? { kind: "updated" } : { rollback: { kind: "not_found" } };
     });
   }
@@ -121,7 +122,7 @@ export class PostgresRecruitChecklistStore {
   async removeNote(principalId: string, noteId: string): Promise<RecruitNoteWriteResult> {
     return this.#transaction<RecruitNoteWriteResult>(async (c) => {
       if (!this.options.notesDecision(await this.#grants(c, principalId, true))) return { rollback: { kind: "not_found" } };
-      const r = await c.query("UPDATE recruit_request_notes SET removed_at = clock_timestamp(), updated_by_principal_id = $2::text, updated_at = clock_timestamp() WHERE id = $1::uuid AND removed_at IS NULL", [noteId, principalId]);
+      const r = await c.query("UPDATE recruit_request_notes SET removed_at = clock_timestamp(), updated_by_principal_id = $2::text, updated_at = clock_timestamp() WHERE id = $1::uuid AND removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM recruit_requests r WHERE r.id = recruit_request_notes.request_id AND r.legacy_request_uuid IS NOT NULL)", [noteId, principalId]);
       return r.rowCount === 1 ? { kind: "removed" } : { rollback: { kind: "not_found" } };
     });
   }

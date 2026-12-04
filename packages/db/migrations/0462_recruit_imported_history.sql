@@ -1,7 +1,7 @@
 -- Recruit import: imported history is read-only (cutover lane, lease extension 2026-12-03 in
 -- docs/lanes/recruit/LEASE.md). A request or pipeline card the importer wrote (a legacy key from
 -- 0460) records what happened in legacy. It takes no new move, card, application, invitation,
--- interview or job here, and nothing on it changes, until a later migration explicitly opens it.
+-- interview, job or note here, and nothing on it changes, until a later migration explicitly opens it.
 -- The stores refuse first with their usual answers; these triggers hold the rule for every writer.
 -- Native requests and cards are untouched.
 
@@ -56,15 +56,52 @@ BEGIN
  END IF;
  RETURN NEW;
 END $$;
-CREATE TRIGGER recruit_pipeline_cards_imported_request BEFORE INSERT ON recruit_pipeline_cards
+-- The rule holds when a row is moved to another request too (a job can be).
+CREATE TRIGGER recruit_pipeline_cards_imported_request BEFORE INSERT OR UPDATE OF request_id ON recruit_pipeline_cards
  FOR EACH ROW EXECUTE FUNCTION refuse_native_row_on_imported_request('legacy_suggestion_uuid');
-CREATE TRIGGER recruit_request_applications_imported_request BEFORE INSERT ON recruit_request_applications
+CREATE TRIGGER recruit_request_applications_imported_request BEFORE INSERT OR UPDATE OF request_id ON recruit_request_applications
  FOR EACH ROW EXECUTE FUNCTION refuse_native_row_on_imported_request('legacy_application_uuid');
-CREATE TRIGGER recruit_invitations_imported_request BEFORE INSERT ON recruit_invitations
+CREATE TRIGGER recruit_invitations_imported_request BEFORE INSERT OR UPDATE OF request_id ON recruit_invitations
  FOR EACH ROW EXECUTE FUNCTION refuse_native_row_on_imported_request('legacy_invitation_uuid');
--- A job can be moved to another request, so the rule holds on that change too.
 CREATE TRIGGER recruit_jobs_imported_request BEFORE INSERT OR UPDATE OF request_id ON recruit_jobs
  FOR EACH ROW EXECUTE FUNCTION refuse_native_row_on_imported_request('legacy_job_uuid');
+-- Notes and checklist ticks stay read-only on imported history in this phase: no new note there.
+CREATE TRIGGER recruit_request_notes_imported_request BEFORE INSERT ON recruit_request_notes
+ FOR EACH ROW EXECUTE FUNCTION refuse_native_row_on_imported_request('legacy_note_uuid');
+
+-- Provenance is fixed at insert: a native row never becomes an imported one, an imported row never
+-- becomes native, and its legacy key never changes. TG_ARGV[0] names the row's legacy key. Applications
+-- and jobs have no legacy key yet (no slice imports them), so every one of them is native.
+CREATE FUNCTION refuse_recruit_provenance_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF to_jsonb(NEW) ->> TG_ARGV[0] IS DISTINCT FROM to_jsonb(OLD) ->> TG_ARGV[0] THEN
+  RAISE EXCEPTION 'recruit import provenance cannot change on %', TG_TABLE_NAME USING ERRCODE = '23514';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER recruit_pipeline_cards_provenance BEFORE UPDATE ON recruit_pipeline_cards
+ FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_suggestion_uuid');
+CREATE TRIGGER recruit_invitations_provenance BEFORE UPDATE ON recruit_invitations
+ FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_invitation_uuid');
+CREATE TRIGGER recruit_interviews_provenance BEFORE UPDATE ON recruit_interviews
+ FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_interview_uuid');
+CREATE TRIGGER recruit_request_notes_provenance BEFORE UPDATE ON recruit_request_notes
+ FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_note_uuid');
+
+-- A note on an imported request is history: only a deleted author or editor is forgotten
+-- (ON DELETE SET NULL); its type, text and removal do not change.
+CREATE FUNCTION refuse_note_change_on_imported_request() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF EXISTS (SELECT 1 FROM recruit_requests WHERE id = OLD.request_id AND legacy_request_uuid IS NOT NULL) AND (
+   to_jsonb(NEW) - 'author_principal_id' - 'updated_by_principal_id' IS DISTINCT FROM to_jsonb(OLD) - 'author_principal_id' - 'updated_by_principal_id'
+   OR (NEW.author_principal_id IS NOT NULL AND NEW.author_principal_id IS DISTINCT FROM OLD.author_principal_id)
+   OR (NEW.updated_by_principal_id IS NOT NULL AND NEW.updated_by_principal_id IS DISTINCT FROM OLD.updated_by_principal_id)) THEN
+  RAISE EXCEPTION 'a note on an imported recruit request is read-only' USING ERRCODE = '23514';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER recruit_request_notes_imported_read_only BEFORE UPDATE ON recruit_request_notes
+ FOR EACH ROW EXECUTE FUNCTION refuse_note_change_on_imported_request();
 
 -- An imported card is history: no stage move, no placement, no change at all.
 CREATE FUNCTION refuse_imported_recruit_card_change() RETURNS trigger LANGUAGE plpgsql AS $$
