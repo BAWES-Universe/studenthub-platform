@@ -161,6 +161,8 @@ test("RECRUIT_HISTORY_PEOPLE: an imported request is never advertised and takes 
     const detail = (await requests.get(s.lead, req))!;
     assert.deepEqual([detail.imported, detail.canTransition], [true, false]);
     assert.equal((await interviews.forRequest(s.lead, req))?.canWrite, false);
+    // The company reads its applicants as history: no Accept or Reject is offered.
+    assert.equal((await applications.forRequest(s.owner, req))?.canDecide, false);
   }
   // Control: a native open request is advertised and takes an application and a job, its suggested card is in the
   // open-matches queue, and its pages offer status changes and scheduling.
@@ -172,6 +174,7 @@ test("RECRUIT_HISTORY_PEOPLE: an imported request is never advertised and takes 
   assert.equal((await interviews.forRequest(s.lead, own))?.canWrite, true);
   assert.notEqual(await applications.openRequest(candidate, own), null);
   assert.equal((await applications.apply(candidate, own)).kind, "applied");
+  assert.equal((await applications.forRequest(s.owner, own))?.canDecide, true);
   assert.equal((await jobs.create(s.lead, job(own))).kind, "saved");
 });
 
