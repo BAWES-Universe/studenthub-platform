@@ -70,8 +70,9 @@ CREATE TRIGGER recruit_request_notes_imported_request BEFORE INSERT ON recruit_r
  FOR EACH ROW EXECUTE FUNCTION refuse_native_row_on_imported_request('legacy_note_uuid');
 
 -- Provenance is fixed at insert: a native row never becomes an imported one, an imported row never
--- becomes native, and its legacy key never changes. TG_ARGV[0] names the row's legacy key. Applications
--- and jobs have no legacy key yet (no slice imports them), so every one of them is native.
+-- becomes native, and its legacy key never changes. TG_ARGV[0] names the row's legacy key (0458 and 0456
+-- define the application and job keys, 0460 the rest). No application, job or interview is imported in this
+-- phase: every one of those is native today, and these triggers keep it so.
 CREATE FUNCTION refuse_recruit_provenance_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF to_jsonb(NEW) ->> TG_ARGV[0] IS DISTINCT FROM to_jsonb(OLD) ->> TG_ARGV[0] THEN
@@ -81,6 +82,10 @@ BEGIN
 END $$;
 CREATE TRIGGER recruit_pipeline_cards_provenance BEFORE UPDATE ON recruit_pipeline_cards
  FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_suggestion_uuid');
+CREATE TRIGGER recruit_request_applications_provenance BEFORE UPDATE ON recruit_request_applications
+ FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_application_uuid');
+CREATE TRIGGER recruit_jobs_provenance BEFORE UPDATE ON recruit_jobs
+ FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_job_uuid');
 CREATE TRIGGER recruit_invitations_provenance BEFORE UPDATE ON recruit_invitations
  FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_invitation_uuid');
 CREATE TRIGGER recruit_interviews_provenance BEFORE UPDATE ON recruit_interviews
