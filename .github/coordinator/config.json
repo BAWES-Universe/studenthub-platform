@@ -54,9 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-842",
-      "SHU-843",
-      "SHU-844"
+      "SHU-849",
+      "SHU-850",
+      "SHU-851"
     ]
   },
   "adapter_pause_map": {},
@@ -10783,6 +10783,57 @@
         "apps/gateway/src/platform/integrations-page.ts",
         "apps/gateway/test/platform-integration-detail.test.ts",
         "apps/gateway/test/platform-integration-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-849",
+      "authorization_ref": "SHU-849",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), ended placements company half: the read-only page for one company at /workspace/statistics/firings/:orgId over the existing firingHitMap(), staff only as on the firings page; no form, the spike email switch stays on the full table; edits only reports/statistics-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-850 or SHU-851.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-firing-company.test.ts",
+        "apps/gateway/test/statistics-firing-company-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-firing-company.test.ts",
+        "apps/gateway/test/statistics-firing-company-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-850",
+      "authorization_ref": "SHU-850",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), revenue month half: the read-only page for one month in one currency at /reports/revenue/:currency/:month over the existing page(), operator admins and operator finance only as on the revenue page; legacy status StatisticController::actionTransfer; no form, never summed across currencies; edits only reports/revenue-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-849 or SHU-851.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/revenue-http.ts",
+        "apps/gateway/test/revenue-month.test.ts",
+        "apps/gateway/test/revenue-month-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/revenue-http.ts",
+        "apps/gateway/test/revenue-month.test.ts",
+        "apps/gateway/test/revenue-month-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-851",
+      "authorization_ref": "SHU-851",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), staff certificate detail half: the read-only page for one person's experience certificate at /workspace/certificates/:assignmentId?person=:personId over the existing staffList(), staff only as on the staff list; the staff mirror of /profile/certificates/:assignmentId; no form; edits only reports/certificates-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-849 or SHU-850.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/certificates-http.ts",
+        "apps/gateway/test/certificates-staff-detail.test.ts",
+        "apps/gateway/test/certificates-staff-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/certificates-http.ts",
+        "apps/gateway/test/certificates-staff-detail.test.ts",
+        "apps/gateway/test/certificates-staff-detail-mutations.mjs"
       ]
     }
   ],
