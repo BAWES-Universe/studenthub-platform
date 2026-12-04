@@ -23387,6 +23387,10 @@
       "capabilities": []
     },
     {
+      "name": "SHU-224: SHU-855's prerequisite PR 864 is on the base: the recruiter detail mutation script binds the isStaff needle SHU-855 relies on",
+      "capabilities": []
+    },
+    {
       "name": "SHU-226 A1: ambiguous review HOLD ends the episode and files one allowlisted incident card",
       "capabilities": []
     },
