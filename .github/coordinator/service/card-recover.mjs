@@ -494,7 +494,7 @@ function allCardClaims(io, paths, id) {
 
 // What stops an entry from selecting its claim, or null when nothing does.
 // `claim`, when given, must be the selected claim itself.
-export function explicitEntryProblem(io, paths, config, entry, claim = null) {
+export function explicitEntryProblem(io, paths, config, entry, claim = null, found = null) {
   const repo = config.pilot_repo ?? null;
   const committed = landingRecoveries(config);
   if (!committed.ok) return { code: "RECOVER_NOT_ELIGIBLE", reason: committed.reason };
@@ -522,6 +522,7 @@ export function explicitEntryProblem(io, paths, config, entry, claim = null) {
   }
   const newer = claims.filter((each) => each !== selected && String(each.claimed_at ?? "") >= String(selected.claimed_at ?? ""));
   if (newer.length) return { code: "RECOVER_NOT_ELIGIBLE", reason: `${entry.card} ran again after episode ${entry.recover_of} (${newer.map((each) => each.activation_id ?? "unknown").join(", ")}): a later verdict supersedes it` };
+  if (found) found.selected = selected;
   return null;
 }
 
@@ -537,8 +538,10 @@ export function explicitRecoverStep(io, paths, config, entry, { live = () => fal
     if (round.refused) return { note: `${entry.recovery_id} was refused (${round.refused}: ${round.reason ?? "no reason"}): ${file}` };
     return { note: `${entry.recovery_id} finished (${round.land ?? "no landing"}): ${file}` };
   }
-  const why = explicitEntryProblem(io, paths, config, entry);
+  // The claim that passed the check is the one selected (a second read of the
+  // history could fail or differ); proveAndClaim proves it again under the run lock.
+  const found = {};
+  const why = explicitEntryProblem(io, paths, config, entry, null, found);
   if (why) return { note: `${entry.recovery_id} not started (${why.code}: ${why.reason})` };
-  const [claim] = allCardClaims(io, paths, entry.card).filter((each) => each.activation_id === entry.recover_of);
-  return { next: { id: entry.card, recover: claim, explicit: entry } };
+  return { next: { id: entry.card, recover: found.selected, explicit: entry } };
 }

@@ -1583,7 +1583,8 @@ export async function autoRun({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
     // and so does one whose entry went stale under the lock: a read that failed
     // records nothing (it would spend the approved id on a GitHub blip), so
     // without this every start would select it again and never walk the queue.
-    const passable = recovered?.skipped === "RECOVER_UNREADABLE" || (recoverNext.explicit && recovered?.skipped === "RECOVER_ENTRY_STALE");
+    const passable = recovered?.skipped === "RECOVER_UNREADABLE"
+      || (recoverNext.explicit && (recovered?.skipped === "RECOVER_ENTRY_STALE" || recovered?.retry_later === "LAND_TOKEN_UNAVAILABLE"));
     if ((parallel || recoverNext.explicit) && passable && !passOver.has(recoverNext.id) && passOver.size < MAX_CARD_QUEUE) {
       const instead = await autoRun({ io, paths, limits, passOver: new Set([...passOver, recoverNext.id]) });
       return instead?.skipped ? { ...recovered, reason: `${recovered.reason}; nothing else to run on this start (${instead.skipped})` } : instead;
@@ -1899,7 +1900,13 @@ async function autoRecover({ io, paths, limits, config, revision, next, skip }) 
       // with a usable token recovers.
       let custody;
       try { custody = readLandToken(io, paths.landEnv); } catch { custody = { token: null, refused: "the landing token file cannot be read" }; }
-      if (custody.refused || !custody.token) return skip("NOT_READY", `the landing recovery of ${id} needs a usable landing token: ${custody.refused ?? custody.reason ?? "no landing token"}`);
+      if (custody.refused || !custody.token) {
+        // An explicit entry is passed over for this start only (autoRun), so a
+        // missing token never stops ordinary cards, which run without it; the
+        // entry stays unspent and a later start with a usable token recovers.
+        const unusable = skip("NOT_READY", `the landing recovery of ${id} needs a usable landing token: ${custody.refused ?? custody.reason ?? "no landing token"}`);
+        return next.explicit ? { ...unusable, retry_later: "LAND_TOKEN_UNAVAILABLE" } : unusable;
+      }
       let claimed;
       try {
         claimed = await claimRecovery({ io, paths, config, id, claim: next.recover, credentials, fetchImpl, gh: github(fetchImpl, credentials.GITHUB_TOKEN),
@@ -2736,9 +2743,14 @@ export async function main(argv, io = defaultIO, paths = CARD_RUN_PATHS) {
         const plan = planRun({ config, revision, now: io.now(), cardId: id });
         queued.push({ id, prepare: await dryPrepare(plan) });
       }
-      const nextPlan = next.id ? planRun({ config, revision, now: io.now(), cardId: next.id }) : {};
+      // An explicit landing recovery's card need not be queued (a parked card
+      // is not), and it prepares nothing: its action is the recovery itself.
+      const previewed = next.id && !next.explicit;
+      const nextPlan = previewed ? planRun({ config, revision, now: io.now(), cardId: next.id }) : {};
       return { code: 0, output: { ...nextPlan, queue: queue.ids, next, busy: busyReasons(io, paths),
-        ...(next.id ? { prepare: queued.find((entry) => entry.id === next.id).prepare } : {}), queued } };
+        ...(previewed ? { prepare: queued.find((entry) => entry.id === next.id)?.prepare ?? null } : {}),
+        ...(next.explicit ? { action: { landing_recovery: next.explicit.recovery_id, card: next.id, pr: next.explicit.pr, reviewed_head: next.explicit.reviewed_head } } : {}),
+        queued } };
     }
     if (command === "timer-install") return { code: 0, output: installTimer(io, paths, { node: io.nodePath?.() ?? process.execPath, provision }) };
     if (command === "timer-remove") return { code: 0, output: removeTimer(io, paths) };

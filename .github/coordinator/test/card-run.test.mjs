@@ -9161,6 +9161,55 @@ test("Explicit landing recovery: an earlier attempt of another id whose outcome 
   assert.equal(finished.files.get(explicitFile("LR-1")).text, history, "the earlier attempt's history is only read");
 });
 
+test("Explicit landing recovery: with no usable landing token, the entry is passed over for this start only, so ordinary cards still run; nothing is recorded", async () => {
+  const host = explicitHost({ onTick: passFor("SHU-305") });
+  const base = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+  const config = { ...base, dispatch_scope: { ...base.dispatch_scope, issue_ids: ["SHU-305", "SHU-301"] } };
+  host.files.set(B2_CONFIG_FILE, { text: JSON.stringify(config), mode: 0o644, uid: 0, gid: 0 });
+  const token = host.files.get(LAND_PATHS.landEnv);
+  host.files.delete(LAND_PATHS.landEnv);
+  const result = await recoverStart(host);
+  assert.equal(result.card, "SHU-305", `the start goes on to the queue: ${JSON.stringify(result)}`);
+  assert.equal(host.files.has(explicitFile()), false, "no token writes no record: the approved id is not spent");
+  assert.equal(host.land.merges, 0);
+  // A later start with a usable token selects the entry again.
+  host.files.set(LAND_PATHS.landEnv, token);
+  assert.equal((await nextCard(host.io, LAND_PATHS, config, REV)).explicit?.recovery_id, "LR-1");
+});
+
+test("Explicit landing recovery: the entry selects the claim its check passed on, so a later failed read of the history cannot throw", async () => {
+  const { explicitRecoverStep, explicitEntryProblem } = await import("../service/card-recover.mjs");
+  const host = explicitHost();
+  const config = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+  const readdir = host.io.fs.readdirSync;
+  let reads = 0;
+  host.io.fs.readdirSync = (dir, ...more) => { if (dir === LAND_PATHS.stateDir) reads += 1; return readdir(dir, ...more); };
+  assert.equal(explicitEntryProblem(host.io, LAND_PATHS, config, EXPLICIT_ENTRY), null);
+  const checkReads = reads;
+  reads = 0;
+  host.io.fs.readdirSync = (dir, ...more) => {
+    if (dir === LAND_PATHS.stateDir && ++reads > checkReads) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    return readdir(dir, ...more);
+  };
+  const step = explicitRecoverStep(host.io, LAND_PATHS, config, EXPLICIT_ENTRY);
+  host.io.fs.readdirSync = readdir;
+  assert.equal(step.next?.explicit?.recovery_id, "LR-1", JSON.stringify(step));
+  assert.equal(step.next.recover.activation_id, EPISODE);
+});
+
+test("Explicit landing recovery: plan shows the recovery as the next action for a parked card outside the queue, without planning that card", async () => {
+  const host = explicitHost();
+  const base = JSON.parse(host.files.get(B2_CONFIG_FILE).text);
+  host.files.set(B2_CONFIG_FILE, { text: JSON.stringify({ ...base, dispatch_scope: { ...base.dispatch_scope, issue_ids: ["SHU-305", "SHU-300"] } }), mode: 0o644, uid: 0, gid: 0 });
+  const { code, output } = await main(["plan"], host.io, LAND_PATHS);
+  assert.equal(code, 0, JSON.stringify(output));
+  assert.equal(output.next.explicit?.recovery_id, "LR-1", JSON.stringify(output.next));
+  assert.deepEqual(output.action, { landing_recovery: "LR-1", card: "SHU-301", pr: 77, reviewed_head: PASSED });
+  assert.equal(Object.hasOwn(output, "prepare"), false, "a recovery prepares nothing");
+  assert.deepEqual(output.queue, ["SHU-305", "SHU-300"], "SHU-301 is outside the queue");
+  assert.equal(host.files.has(explicitFile()), false, "plan is read only");
+});
+
 test("Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back", async () => {
   const { claimRecovery } = await import("../service/card-recover.mjs");
   const LR2 = Object.freeze({ ...EXPLICIT_ENTRY, recovery_id: "LR-2" });

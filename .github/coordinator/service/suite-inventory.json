@@ -4770,6 +4770,9 @@
     "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
     "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
     "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+    "Explicit landing recovery: with no usable landing token, the entry is passed over for this start only, so ordinary cards still run; nothing is recorded",
+    "Explicit landing recovery: the entry selects the claim its check passed on, so a later failed read of the history cannot throw",
+    "Explicit landing recovery: plan shows the recovery as the next action for a parked card outside the queue, without planning that card",
     "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
     "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
     "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
@@ -34698,6 +34701,18 @@
     },
     {
       "name": "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: with no usable landing token, the entry is passed over for this start only, so ordinary cards still run; nothing is recorded",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: the entry selects the claim its check passed on, so a later failed read of the history cannot throw",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: plan shows the recovery as the next action for a parked card outside the queue, without planning that card",
       "capabilities": []
     },
     {
