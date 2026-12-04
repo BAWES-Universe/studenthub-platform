@@ -104,7 +104,10 @@ export type SuggestionIssueCode = "duplicate_ref"
   | "no_person"
   /** A full-timer this run did not accept (absent, refused or held in the R9 plan). */
   | "no_fulltimer"
-  /** One of several suggestions that would be one card (same request and person or full-timer): all are held. */
+  /**
+   * One of several suggestions that would be one card (same request and person or full-timer): all are held. A row
+   * whose own ref is unusable or shared still counts toward the group, so no peer is imported alone.
+   */
   | "duplicate_card"
   /** Legacy 0: never sent to the company. */
   | "pending_not_sent"
@@ -154,10 +157,35 @@ export function planSuggestions(rows: readonly Row[], people: SuggestionPersonMa
   const seen = new Map<string, number>();
   for (const u of uuids) if (u) seen.set(u, (seen.get(u) ?? 0) + 1);
 
-  // First pass: each row's resolved parent and subject, or the first reason it has none.
-  type Resolved = { uuid: string; ref: string; requestUuid: string; requestDigest: string; subject: SuggestionSubject; card: string; row: Row };
-  const resolved: Resolved[] = [];
+  // First pass: every row's parent and subject, or the first reason it has none. This runs for rows whose own ref is
+  // unusable or shared too, so that such a row still holds any card it would share: no peer wins in its place.
+  type Resolved = { requestUuid: string; requestDigest: string; subject: SuggestionSubject; card: string };
+  const resolve = (row: Row): Resolved | SuggestionIssueCode => {
+    const candidate = absent(row.candidate_id) ? null : legacyId(row.candidate_id);
+    const fulltimer = absent(row.fulltimer_uuid) ? null : rawRef(row.fulltimer_uuid);
+    if (candidate === undefined || fulltimer === undefined || (candidate === null) === (fulltimer === null)) return "bad_subject";
+    const requestUuid = rawRef(row.request_uuid), requestDigest = requestUuid ? parents.requests.get(requestUuid) : undefined;
+    if (!requestUuid || !requestDigest) return "no_request";
+    let subject: SuggestionSubject;
+    if (candidate !== null) {
+      const principalId = people.get(candidate);
+      if (!principalId) return "no_person";
+      subject = { kind: "person", principalId };
+    } else {
+      const fulltimerDigest = parents.fulltimers.get(fulltimer!);
+      if (!fulltimerDigest) return "no_fulltimer";
+      subject = { kind: "fulltimer", fulltimerUuid: fulltimer!, fulltimerDigest };
+    }
+    return { requestUuid, requestDigest, subject, card: JSON.stringify([requestUuid, subject.kind, subject.kind === "person" ? subject.principalId : subject.fulltimerUuid]) };
+  };
+  const resolutions = rows.map(resolve);
+  const perCard = new Map<string, number>();
+  for (const r of resolutions) if (typeof r !== "string") perCard.set(r.card, (perCard.get(r.card) ?? 0) + 1);
+
+  // Second pass: each row with a usable ref keeps its own first reason; a card two rows would share holds every one
+  // of them, whatever their status; only then are status and time read.
   const refs: string[] = [];
+  const planned: SuggestionImportRow[] = [];
   const report = (legacyRef: string, code: SuggestionIssueCode) => { issues.push({ legacyRef, code }); };
   rows.forEach((row, i) => {
     const uuid = uuids[i];
@@ -165,41 +193,19 @@ export function planSuggestions(rows: readonly Row[], people: SuggestionPersonMa
     const ref = suggestionRef(uuid);
     refs.push(ref);
     if (seen.get(uuid)! > 1) return report(ref, "duplicate_ref");
-    const candidate = absent(row.candidate_id) ? null : legacyId(row.candidate_id);
-    const fulltimer = absent(row.fulltimer_uuid) ? null : rawRef(row.fulltimer_uuid);
-    if (candidate === undefined || fulltimer === undefined || (candidate === null) === (fulltimer === null)) return report(ref, "bad_subject");
-    const requestUuid = rawRef(row.request_uuid), requestDigest = requestUuid ? parents.requests.get(requestUuid) : undefined;
-    if (!requestUuid || !requestDigest) return report(ref, "no_request");
-    let subject: SuggestionSubject;
-    if (candidate !== null) {
-      const principalId = people.get(candidate);
-      if (!principalId) return report(ref, "no_person");
-      subject = { kind: "person", principalId };
-    } else {
-      const fulltimerDigest = parents.fulltimers.get(fulltimer!);
-      if (!fulltimerDigest) return report(ref, "no_fulltimer");
-      subject = { kind: "fulltimer", fulltimerUuid: fulltimer!, fulltimerDigest };
-    }
-    const card = JSON.stringify([requestUuid, subject.kind, subject.kind === "person" ? subject.principalId : subject.fulltimerUuid]);
-    resolved.push({ uuid, ref, requestUuid, requestDigest, subject, card, row });
-  });
-
-  // Second pass: a card two suggestions would share holds every one of them.
-  const perCard = new Map<string, number>();
-  for (const r of resolved) perCard.set(r.card, (perCard.get(r.card) ?? 0) + 1);
-  const planned: SuggestionImportRow[] = [];
-  for (const r of resolved) {
-    if (perCard.get(r.card)! > 1) { report(r.ref, "duplicate_card"); continue; }
-    const raw = legacyInt(r.row.suggestion_status);
+    const r = resolutions[i]!;
+    if (typeof r === "string") return report(ref, r);
+    if (perCard.get(r.card)! > 1) return report(ref, "duplicate_card");
+    const raw = legacyInt(row.suggestion_status);
     const status = raw === undefined ? undefined : legacySuggestionStage(raw);
-    if (!status || status.kind === "unmapped") { report(r.ref, "unmapped_status"); continue; }
-    if (status.kind === "held") { report(r.ref, status.code); continue; }
-    const suggestedAt = legacyTime(r.row.suggestion_datetime);
-    if (suggestedAt === undefined) { report(r.ref, "bad_timestamp"); continue; }
-    const body = { legacyRef: r.ref, legacyUuid: r.uuid, requestUuid: r.requestUuid, requestDigest: r.requestDigest, subject: r.subject,
+    if (!status || status.kind === "unmapped") return report(ref, "unmapped_status");
+    if (status.kind === "held") return report(ref, status.code);
+    const suggestedAt = legacyTime(row.suggestion_datetime);
+    if (suggestedAt === undefined) return report(ref, "bad_timestamp");
+    const body = { legacyRef: ref, legacyUuid: uuid, requestUuid: r.requestUuid, requestDigest: r.requestDigest, subject: r.subject,
       stage: status.stage, legacyStatus: status.legacyStatus, suggestedAt };
     planned.push({ ...body, digest: digestOf(body) });
-  }
+  });
 
   return {
     revision: RECRUIT_SUGGESTION_REVISION,

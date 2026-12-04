@@ -86,7 +86,7 @@ test("REC2_VIEW cards group by stage, carry their own history oldest first, and 
   assert.deepEqual(m.pipelineView(offered, [], true, { requestClosed: true, people: true }).offered.map((c) => c.allowedMoves), [["withdrawn"], ["withdrawn"]], "a closed request offers no hire");
 });
 
-test("REC2_VIEW_IMPORTED an imported card shows legacy's own status and time and offers no move, even to a lead", () => {
+test("REC2_VIEW_IMPORTED an imported card shows legacy's own status and suggestion date and offers no move, even to a lead; a native card has no imported key", () => {
   const cards = [
     { id: "i1", person_principal_id: "p1", person_name: "Noor", stage: "offered" as const, updated_at: "2026-11-17T10:00:00Z", legacy_status: 3, legacy_at: "2024-03-01T07:00:00Z" },
     { id: "i2", person_principal_id: null, fulltimer_id: "f1", person_name: "Fahad", stage: "withdrawn" as const, updated_at: "2026-11-17T10:00:00Z", legacy_status: 2, legacy_at: null },
@@ -95,9 +95,10 @@ test("REC2_VIEW_IMPORTED an imported card shows legacy's own status and time and
   ];
   const view = m.pipelineView(cards, [], true);
   assert.deepEqual(view.offered.map((c) => [c.cardId, c.imported, c.allowedMoves]), [
-    ["i1", { status: "accepted_by_company", at: "2024-03-01T07:00:00.000Z" }, []],
-    ["n1", null, ["placed", "withdrawn"]],
+    ["i1", { status: "accepted_by_company", suggestedAt: "2024-03-01T07:00:00.000Z" }, []],
+    ["n1", undefined, ["placed", "withdrawn"]],
   ]);
-  assert.deepEqual(view.withdrawn[0]!.imported, { status: "rejected_by_company", at: null });
-  assert.deepEqual([view.suggested[0]!.imported, view.suggested[0]!.allowedMoves], [{ status: "suggested", at: "2024-03-02T07:00:00.000Z" }, []]);
+  assert.deepEqual(view.withdrawn[0]!.imported, { status: "rejected_by_company", suggestedAt: null });
+  assert.equal(Object.hasOwn(view.offered[1]!, "imported"), false);
+  assert.deepEqual([view.suggested[0]!.imported, view.suggested[0]!.allowedMoves], [{ status: "suggested", suggestedAt: "2024-03-02T07:00:00.000Z" }, []]);
 });

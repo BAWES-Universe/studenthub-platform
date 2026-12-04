@@ -55,7 +55,9 @@ export type RecruitMoveResult = { kind: "moved"; stage: Stage } | { kind: "not_f
 export interface RecruitPipelineCardRecord { id: string; person_principal_id: string | null; fulltimer_id: string | null; person_name: string | null; stage: Stage; updated_at: string; legacy_status: number | null; legacy_at: string | null }
 export interface RecruitPipelineEventRecord { card_id: string; from_stage: Stage | null; to_stage: Stage; actor_name: string | null; at: string }
 export interface RecruitPipelineDetail {
-  readonly request: { id: string; org_id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null; imported: boolean };
+  readonly request: { id: string; org_id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null; imported: boolean;
+    /** An imported request only (0463): the recruiter legacy recorded, as history. It grants nothing here. */
+    legacy_recruiter_name: string | null; legacy_recruiter_at: string | null };
   readonly cards: readonly RecruitPipelineCardRecord[];
   readonly events: readonly RecruitPipelineEventRecord[];
   readonly canAssign: boolean;
@@ -212,9 +214,10 @@ export class PostgresRecruitPipelineStore {
     if (!canAssign && !isRecruiter) return null;
     const found = (await this.#pool.query<RecruitPipelineDetail["request"] & { has_store: boolean }>(
       `SELECT r.store_id IS NOT NULL AS has_store, r.legacy_request_uuid IS NOT NULL AS imported, r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
-        COALESCE(pp.display_name, p.display_name) AS recruiter_name, r.assigned_at
+        COALESCE(pp.display_name, p.display_name) AS recruiter_name, r.assigned_at, COALESCE(lpp.display_name, lp.display_name) AS legacy_recruiter_name, r.legacy_recruiter_at
        FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        LEFT JOIN principals p ON p.id = r.assigned_recruiter_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = r.assigned_recruiter_principal_id
+       LEFT JOIN principals lp ON lp.id = r.legacy_recruiter_principal_id LEFT JOIN person_profiles lpp ON lpp.principal_id = r.legacy_recruiter_principal_id
        WHERE r.id = $1::uuid`, [requestId])).rows[0];
     if (!found) return null;
     const { has_store: hasStore, ...request } = found;

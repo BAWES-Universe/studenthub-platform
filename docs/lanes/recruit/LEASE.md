@@ -52,9 +52,9 @@ Lease extension, 2026-12-03c (orchestrator, imported recruit history is read-onl
 - Native requests and their rows are unchanged. Opening imported history to new work needs its own migration and agreement.
 
 Lease extension, 2026-12-03d (orchestrator, recruit import R2: legacy suggestions and each request's recruiter; GPT design AMEND on #393 7390971541), additive except where named. The cutover lane owns this slice:
-- migration 0463: `recruit_pipeline_cards.legacy_digest`, `legacy_status` (1, 2 or 3, matching the stage) and `legacy_at`, present only on imported cards
+- migration 0463: `recruit_pipeline_cards.legacy_digest`, `legacy_status` (1, 2 or 3, matching the stage) and `legacy_at`, present only on imported cards; `recruit_requests.legacy_recruiter_principal_id` (ON DELETE SET NULL) and `legacy_recruiter_at`, present only on imported requests, which carry no live assignee; `enforce_recruit_request` (0462) is replaced so a forgotten legacy recruiter still goes through
 - `legacySuggestionStage` in `packages/recruit/src/pipeline.ts` is replaced (it had no caller): 1 suggested, 2 withdrawn ("Rejected by company"), 3 offered ("Accepted by company", not a placement), 0 held; `pipelineView` gives each imported card its legacy status and time and no move, and `apps/gateway/src/recruit/pipeline-http.ts` shows them; `packages/recruit/test/pipeline.test.ts` and the gateway card test and its mutation needle follow
-- `importSuggestions` / `reconcileSuggestions`, and the recruiter written at insert by `importRequests` (eligible grant checked at the write, `operatorOrgIds` on the store), in `packages/db/src/recruit/import-store.ts`, with their type exports
+- `importSuggestions` / `reconcileSuggestions`, and the legacy recruiter written at insert by `importRequests` (history only, no live assignee, no access; GPT AMEND on #393 7400650075), in `packages/db/src/recruit/import-store.ts`, with their type exports
 - `packages/db/test/postgres-recruit-import-suggestions.test.ts` (new); the imported-card fixtures in the 0460 and 0462 tests carry a digest and legacy status
 
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.

@@ -51,7 +51,7 @@ test("RECRUIT_IMPORT_REQUESTS: a planned request is inserted once, company-level
   const plan = planOf([row]);
   assert.equal(plan.length, 1);
   const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
-  assert.deepEqual(await store.importRequests(plan), { inserted: 1, unchanged: 0, conflicts: [], refused: [], unassigned: [] });
+  assert.deepEqual(await store.importRequests(plan), { inserted: 1, unchanged: 0, conflicts: [], refused: [] });
   const { rows } = await pool.query(`SELECT id, org_id, store_id, created_by_principal_id, assigned_recruiter_principal_id, position_title, position_type, headcount, gender, status,
     close_reason, legacy_request_id, legacy_digest, created_at, updated_at FROM recruit_requests WHERE legacy_request_uuid = $1`, [row.request_uuid]);
   assert.equal(rows.length, 1);
@@ -68,7 +68,7 @@ test("RECRUIT_IMPORT_REQUESTS: a planned request is inserted once, company-level
   const seen = await requests.get(OWNER, id as string);
   assert.equal(seen?.request.store_id ?? null, null);
 
-  assert.deepEqual(await store.importRequests(plan), { inserted: 0, unchanged: 1, conflicts: [], refused: [], unassigned: [] });
+  assert.deepEqual(await store.importRequests(plan), { inserted: 0, unchanged: 1, conflicts: [], refused: [] });
   const changed = planOf([{ ...row, request_priority: 5 }]);
   const again = await store.importRequests(changed);
   assert.deepEqual([again.inserted, again.unchanged, again.refused], [0, 0, []]);

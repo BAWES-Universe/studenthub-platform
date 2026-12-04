@@ -84,7 +84,7 @@ const DIGEST = "d".repeat(64);
 async function imported(orgId: string, status = "filling", recruiter: string | null = null) {
   const id = randomUUID();
   await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, close_reason,
-      assigned_recruiter_principal_id, assigned_at, legacy_request_uuid, legacy_digest)
+      legacy_recruiter_principal_id, legacy_recruiter_at, legacy_request_uuid, legacy_digest)
     VALUES($1, $2, NULL, 'Cashier', 'Front till', '3 KWD an hour', 'part_time', 2, $3, $4, $5, $6, $7, $8)`,
   [id, orgId, status, status === "closed" ? "fulfilled" : null, recruiter, recruiter ? "2024-03-01T07:00:00Z" : null, `rq-${randomUUID()}`, DIGEST]);
   return id;
@@ -112,10 +112,11 @@ test("RECRUIT_HISTORY_PIPELINE: an imported request takes no card, move or assig
   const s = await setup();
   const req = await imported(s.orgId, "filling", s.recruiter), candidate = await person();
   const cardId = await importedCard(req, candidate);
-  for (const who of [s.lead, s.recruiter]) {
-    assert.deepEqual(await pipeline.addCard(who, req, await person()), { kind: "request_not_open" });
-    for (const to of ["placed", "withdrawn"] as const) assert.deepEqual(await pipeline.move(who, cardId, to), { kind: "refused", stage: "offered" });
-  }
+  assert.deepEqual(await pipeline.addCard(s.lead, req, await person()), { kind: "request_not_open" });
+  for (const to of ["placed", "withdrawn"] as const) assert.deepEqual(await pipeline.move(s.lead, cardId, to), { kind: "refused", stage: "offered" });
+  // The recruiter legacy recorded is history, not the assignee (0463): they get no further than a stranger.
+  assert.deepEqual(await pipeline.addCard(s.recruiter, req, await person()), { kind: "not_found" });
+  assert.deepEqual(await pipeline.move(s.recruiter, cardId, "withdrawn"), { kind: "not_found" });
   const fulltimer = randomUUID();
   await pool.query("INSERT INTO recruit_fulltimers(id, name, name_key) VALUES($1, $2, $2)", [fulltimer, `ft-${fulltimer}`]);
   assert.deepEqual(await pipeline.addFulltimerCard(s.lead, req, fulltimer), { kind: "request_not_open" });
@@ -124,9 +125,9 @@ test("RECRUIT_HISTORY_PIPELINE: an imported request takes no card, move or assig
   assert.deepEqual(await pipeline.move(await person(), cardId, "withdrawn"), { kind: "not_found" });
   const view = (await pipeline.view(s.lead, req))!;
   assert.deepEqual([view.request.imported, view.canMove, view.canAssign, view.cards.length], [true, false, false, 1]);
-  // The recruiter legacy recorded is read, with its legacy time, and gives no authority to act.
-  assert.deepEqual([view.request.assigned_recruiter_principal_id, new Date(view.request.assigned_at!).toISOString()], [s.recruiter, "2024-03-01T07:00:00.000Z"]);
-  assert.equal((await pipeline.view(s.recruiter, req))?.canMove, false);
+  // The recruiter legacy recorded is read as history, with its legacy time, and is not the live assignee (0463).
+  assert.deepEqual([view.request.assigned_recruiter_principal_id, new Date(view.request.legacy_recruiter_at!).toISOString()], [null, "2024-03-01T07:00:00.000Z"]);
+  assert.equal(await pipeline.view(s.recruiter, req), null);
   const rows = (await pool.query("SELECT stage FROM recruit_pipeline_cards WHERE request_id = $1", [req])).rows;
   assert.deepEqual(rows.map((r) => r.stage), ["offered"]);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM recruit_pipeline_events e JOIN recruit_pipeline_cards c ON c.id = e.card_id WHERE c.request_id = $1", [req])).rows[0].n, 0);
@@ -166,13 +167,13 @@ test("RECRUIT_HISTORY_TABLES: the triggers refuse any other writer, and native r
   const s = await setup(), candidate = await person();
   const req = await imported(s.orgId, "filling", s.recruiter), own = await native(s);
   const cardId = await importedCard(req, candidate, "offered");
-  // The request itself: no status, field or assignment change; a deleted recruiter is still forgotten.
+  // The request itself: no status, field or assignment change; a deleted legacy recruiter is still forgotten.
   for (const sql of ["UPDATE recruit_requests SET status = 'closed', close_reason = 'cancelled' WHERE id = $1", "UPDATE recruit_requests SET priority = 9 WHERE id = $1",
     "UPDATE recruit_requests SET assigned_at = clock_timestamp() WHERE id = $1"]) {
     await assert.rejects(pool.query(sql, [req]), code("23514", /imported recruit request is read-only/));
   }
   await assert.rejects(pool.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = $2 WHERE id = $1", [req, s.lead]), code("23514", /read-only/));
-  await pool.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = NULL WHERE id = $1", [req]);
+  await pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = NULL WHERE id = $1", [req]);
   // A native row never joins an imported request.
   await assert.rejects(pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'suggested')", [randomUUID(), req, await person()]),
     code("23514", /takes no new recruit_pipeline_cards row/));

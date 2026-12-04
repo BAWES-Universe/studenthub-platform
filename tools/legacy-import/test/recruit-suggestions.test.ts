@@ -69,12 +69,21 @@ test("a shared uuid and every member of a would-be shared card are held; no memb
   // Different requests, or a person and a full-timer, are different cards.
   const p = plan([sg(S1), sg(S2, { request_uuid: RQ2 }), sg(S3, { candidate_id: null, fulltimer_uuid: FT })]);
   assert.deepEqual([p.suggestions.length, p.issues], [3, []]);
-  const unusable = plan([sg(S1), { ...sg(S2), suggestion_uuid: "bad uuid" }, { ...sg(S3), suggestion_uuid: null }]);
-  assert.deepEqual([unusable.unaccounted, unusable.legacyRefs], [2, [`sg:${S1}`]]);
+  // A row whose own ref is shared or unusable still holds the card it would share: the valid peer is not the winner.
+  const S4 = "s4444444-sug-four";
+  assert.deepEqual(codes([sg(S1), sg(S2, { candidate_id: 43 }), sg(S2, { request_uuid: RQ2 })]), [`sg:${S1}:duplicate_card`, `sg:${S2}:duplicate_ref`, `sg:${S2}:duplicate_ref`]);
+  for (const bad of ["bad uuid", null, ""]) {
+    const p = plan([sg(S1), { ...sg(S4, { candidate_id: 43, suggestion_status: 3 }), suggestion_uuid: bad }]);
+    assert.deepEqual([p.suggestions.length, p.issues.map((i) => `${i.legacyRef}:${i.code}`), p.unaccounted], [0, [`sg:${S1}:duplicate_card`], 1], String(bad));
+  }
+  // A row that resolves to no card (no person here) holds no one.
+  assert.deepEqual(plan([sg(S1), sg(S2, { candidate_id: 99 }), { ...sg(S3, { candidate_id: 99 }), suggestion_uuid: "bad uuid" }]).suggestions.map((r) => r.legacyRef), [`sg:${S1}`]);
+  const unusable = plan([sg(S1), { ...sg(S2, { request_uuid: RQ2 }), suggestion_uuid: "bad uuid" }, { ...sg(S3, { request_uuid: RQ2 }), suggestion_uuid: null }]);
+  assert.deepEqual([unusable.unaccounted, unusable.legacyRefs, unusable.suggestions.length], [2, [`sg:${S1}`], 1]);
 });
 
 test("counts carry codes and numbers only", () => {
-  const p = plan([sg(S1), sg(S2, { candidate_id: 99 }), { ...sg(S3), suggestion_uuid: "" }]);
+  const p = plan([sg(S1), sg(S2, { candidate_id: 99 }), { ...sg(S3, { request_uuid: RQ2 }), suggestion_uuid: "" }]);
   assert.deepEqual(suggestionCounts(p), { planned: 1, issues: { no_person: 1 }, unaccounted: 1 });
   assert.doesNotMatch(JSON.stringify(suggestionCounts(p)), /person-41|s1111111/);
 });

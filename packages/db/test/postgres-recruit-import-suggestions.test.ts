@@ -11,8 +11,8 @@ import { planRequests } from "../../../tools/legacy-import/src/recruit-requests.
 import { planSuggestions, suggestionParents } from "../../../tools/legacy-import/src/recruit-suggestions.js";
 
 // Recruit import R2 (0462, 0463): legacy suggestions become read-only cards that record what legacy recorded, bound
-// to the exact request and full-timer the run accepted; the recruiter legacy recorded is written at insert when the
-// person still holds an eligible grant. Synthetic rows only: every name and text below is invented, unique per run.
+// to the exact request and full-timer the run accepted; the recruiter legacy recorded is kept as history, apart from the
+// live assignee, and opens no access. Synthetic rows only: every name and text below is invented, unique per run.
 const URL = process.env.DATABASE_URL ?? "";
 const OPS_ORG = `rsug-ops-${randomUUID()}`;
 const OPS = [OPS_ORG];
@@ -23,7 +23,7 @@ before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   pool = new pg.Pool({ connectionString: URL });
   await runMigrations(pool);
-  store = new PostgresRecruitImportStore({ pool, operatorOrgIds: OPS });
+  store = new PostgresRecruitImportStore({ pool });
   authz = new PostgresAuthzStore(pool);
   await authz.upsertOrganization(createOrganization({ id: OPS_ORG, name: "Operator" }));
   ORG = `rsug-org-${randomUUID()}`;
@@ -159,37 +159,49 @@ test("RECRUIT_IMPORT_SUGGESTIONS_RECONCILE: receipt and live parity, as for requ
   await assert.rejects(store.reconcileSuggestions([plan[0]!], [plan[0]!.legacyUuid]), refused("planned_ref_reported"));
 });
 
-test("RECRUIT_IMPORT_REQUEST_RECRUITER: the recruiter legacy recorded is written at insert with legacy's time when still eligible; otherwise the request is imported unassigned", async () => {
+test("RECRUIT_IMPORT_REQUEST_RECRUITER: the recruiter legacy recorded is kept as history apart from the live assignee, and opens no access, revoked or not", async () => {
   const recruiter = await person([{ orgId: OPS_ORG, role: "recruiter", scope: "subtree" }]);
-  const staff = await person([{ orgId: OPS_ORG, role: "staff", scope: "subtree" }]);
   const adminOnly = await person([{ orgId: OPS_ORG, role: "admin", scope: "subtree" }]);
-  const selfScoped = await person([{ orgId: OPS_ORG, role: "recruiter", scope: "self" }]);
-  const elsewhere = await person([{ orgId: ORG, role: "recruiter", scope: "subtree" }]);
-  const staffMap = new Map([["1", recruiter], ["2", staff], ["3", adminOnly], ["4", selfScoped], ["5", elsewhere], ["6", `missing-${randomUUID()}`]]);
+  const noGrant = await person([]);
+  const lead = await person([{ orgId: OPS_ORG, role: "admin", scope: "subtree" }, { orgId: OPS_ORG, role: "staff", scope: "subtree" }]);
+  const gone = `missing-${randomUUID()}`;
+  const staffMap = new Map([["1", recruiter], ["2", adminOnly], ["3", noGrant], ["4", gone]]);
   const at = "2024-03-01 09:30:00";
-  const rows = ["1", "2", "3", "4", "5", "6"].map((id) => planRequest({ staff_id: id, request_assigned_at: at }, staffMap));
+  const rows = ["1", "2", "3", "4"].map((id) => planRequest({ staff_id: id, request_assigned_at: at }, staffMap));
   const closed = planRequest({ staff_id: "1", request_assigned_at: at, request_status: "finished_by_recruitment" }, staffMap);
-  const r = await store.importRequests([...rows, closed]);
-  assert.equal(r.inserted, 7);
-  assert.deepEqual(r.unassigned.map((u) => u.legacyUuid).sort(), rows.slice(2).map((x) => x.legacyUuid).sort());
-  assert.ok(r.unassigned.every((u) => u.code === "recruiter_ineligible"));
-  const stored = async (uuid: string) => (await pool.query("SELECT assigned_recruiter_principal_id AS who, assigned_at FROM recruit_requests WHERE legacy_request_uuid = $1", [uuid])).rows[0];
-  for (const [row, who] of [[rows[0]!, recruiter], [rows[1]!, staff], [closed, recruiter]] as const) {
+  // History needs no live grant: every request is imported with the recruiter legacy recorded, whatever they hold today.
+  assert.deepEqual(await store.importRequests([...rows, closed]), { inserted: 5, unchanged: 0, conflicts: [], refused: [] });
+  const stored = async (uuid: string) => (await pool.query(`SELECT id, legacy_recruiter_principal_id AS who, legacy_recruiter_at AS at, assigned_recruiter_principal_id AS live, assigned_at
+    FROM recruit_requests WHERE legacy_request_uuid = $1`, [uuid])).rows[0];
+  for (const [row, who] of [[rows[0]!, recruiter], [rows[1]!, adminOnly], [rows[2]!, noGrant], [rows[3]!, null], [closed, recruiter]] as const) {
     const s = await stored(row.legacyUuid);
-    assert.deepEqual([s.who, new Date(s.assigned_at).toISOString()], [who, "2024-03-01T06:30:00.000Z"]);
+    // Never the live assignee; a person no longer here is not written, and legacy's time is kept.
+    assert.deepEqual([s.who, new Date(s.at).toISOString(), s.live, s.assigned_at], [who, "2024-03-01T06:30:00.000Z", null, null], row.legacyUuid);
   }
-  for (const row of rows.slice(2)) assert.deepEqual(await stored(row.legacyUuid), { who: null, assigned_at: null });
-  // Reconcile: the ineligible ones are unassigned, not edited; the receipt holds.
   const rec = await store.reconcileRequests([...rows, closed]);
-  assert.deepEqual([rec.unassigned, rec.edited, rec.missing, rec.changed], [rows.slice(2).map((x) => x.legacyUuid).sort(), [], [], []]);
-  assert.equal(rec.liveMatchesPlan, false);
-  // The recorded assignee is history: the recruiter can read the request but not act on it.
-  const id = (await pool.query("SELECT id FROM recruit_requests WHERE legacy_request_uuid = $1", [rows[0]!.legacyUuid])).rows[0].id;
-  const view = (await pipeline.view(recruiter, id))!;
-  assert.deepEqual([view.request.assigned_recruiter_principal_id, view.request.imported, view.canMove], [recruiter, true, false]);
-  assert.deepEqual(await pipeline.addCard(recruiter, id, await person()), { kind: "request_not_open" });
-  // Without operator organizations, no recruiter is written at all.
-  const bare = new PostgresRecruitImportStore({ pool });
-  const another = planRequest({ staff_id: "1", request_assigned_at: at }, staffMap);
-  assert.deepEqual((await bare.importRequests([another])).unassigned, [{ legacyUuid: another.legacyUuid, code: "recruiter_ineligible" }]);
+  assert.deepEqual([rec.recruiterForgotten, rec.edited, rec.missing, rec.changed, rec.liveMatchesPlan], [[rows[3]!.legacyUuid], [], [], [], true]);
+  // The legacy recruiter reads nothing through it: not the pipeline, not a card on it.
+  const id = (await stored(rows[0]!.legacyUuid)).id;
+  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid, legacy_digest, legacy_status) VALUES($1, $2, $3, 'suggested', $4, $5, 1) ",
+    [randomUUID(), id, await person(), `sg-${randomUUID()}`, "e".repeat(64)]);
+  assert.equal(await pipeline.view(recruiter, id), null);
+  // A lead reads it, with the legacy recruiter shown as history and no live recruiter.
+  const view = (await pipeline.view(lead, id))!;
+  assert.deepEqual([view.request.assigned_recruiter_principal_id, view.request.imported, view.canMove, view.canAssign, new Date(view.request.legacy_recruiter_at!).toISOString()],
+    [null, true, false, false, "2024-03-01T06:30:00.000Z"]);
+  // Revoked: still no access, and the history stays.
+  await pool.query("DELETE FROM grants WHERE principal_id = $1", [recruiter]);
+  assert.equal(await pipeline.view(recruiter, id), null);
+  assert.equal((await stored(rows[0]!.legacyUuid)).who, recruiter);
+  // No writer turns the history into a live assignment, and the importer never could.
+  assert.deepEqual(await pipeline.assign(lead, id, lead), { kind: "request_closed" });
+  await assert.rejects(pool.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = $2 WHERE id = $1", [id, lead]), (e) => (e as { code?: string }).code === "23514");
+  await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = $2 WHERE id = $1", [id, lead]), (e) => (e as { code?: string }).code === "23514");
+  // The legacy recruiter is forgotten like any deleted person (ON DELETE SET NULL): the rule lets that through.
+  await pool.query("UPDATE recruit_requests SET legacy_recruiter_principal_id = NULL WHERE id = $1", [id]);
+  assert.deepEqual((await store.reconcileRequests([...rows, closed])).recruiterForgotten, [rows[0]!.legacyUuid, rows[3]!.legacyUuid].sort());
+  // Only an imported request carries a legacy recruiter.
+  const native = randomUUID();
+  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, position_title, description, compensation_text, position_type, headcount, status, legacy_recruiter_principal_id)
+    VALUES($1, $2, 'Cashier', 'd', 'c', 'part_time', 1, 'open', $3)`, [native, ORG, lead]), (e) => (e as { constraint?: string }).constraint === "recruit_requests_legacy_recruiter");
 });

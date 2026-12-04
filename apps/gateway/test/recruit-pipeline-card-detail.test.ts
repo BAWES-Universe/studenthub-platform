@@ -65,7 +65,7 @@ test("PIPECARD_SHOW the selected full-timer card renders as HTML and JSON", asyn
   assert.ok(unnamed.page?.body.includes(">Unnamed person</a> (full-timer)</h1>"));
   const json = await call(path);
   assert.equal(json.status, 200);
-  assert.deepEqual(json.json, { request: { requestId: REQUEST, organizationName: row.request.org_name, storeName: row.request.store_name, positionTitle: row.request.position_title, headcount: 1, status: "filling", recruiter: null, assignedAt: null }, card: { cardId: CARD, personId: null, fulltimerId: FULLTIMER, personName: row.cards[1]!.person_name, stage: "contacted", allowedMoves: ["interviewing", "offered", "withdrawn"], imported: null, history: [{ from: null, to: "suggested", actor: null, at: "2026-02-01T10:15:00.000Z" }, { from: "suggested", to: "contacted", actor: "Recruiter & One", at: "2026-02-02T12:30:00.000Z" }] } });
+  assert.deepEqual(json.json, { request: { requestId: REQUEST, organizationName: row.request.org_name, storeName: row.request.store_name, positionTitle: row.request.position_title, headcount: 1, status: "filling", recruiter: null, assignedAt: null }, card: { cardId: CARD, personId: null, fulltimerId: FULLTIMER, personName: row.cards[1]!.person_name, stage: "contacted", allowedMoves: ["interviewing", "offered", "withdrawn"], history: [{ from: null, to: "suggested", actor: null, at: "2026-02-01T10:15:00.000Z" }, { from: "suggested", to: "contacted", actor: "Recruiter & One", at: "2026-02-02T12:30:00.000Z" }] } });
 });
 
 test("PIPECARD_LINK each pipeline card links to a detail page that opens", async () => {
@@ -145,6 +145,14 @@ test("PIPE_IMPORTED an imported request's page says it is legacy history and off
   for (const action of ["/assign\"", "/cards\"", "/move\""]) assert.ok(!shown.page?.body.includes(action), `no ${action} form`);
   const json = await call(`/recruit/staff/requests/${REQUEST}`, { service: service(store) });
   assert.equal((json.json as { request: { imported?: boolean } }).request.imported, true);
+  assert.equal((json.json as { request: { legacyRecruiter?: unknown } }).request.legacyRecruiter, null);
+  // The recruiter legacy recorded is shown for the record, never as the request's recruiter.
+  const withRecruiter = makeStore(async () => ({ ...row, request: { ...row.request, imported: true, legacy_recruiter_name: "Legacy & Recruiter", legacy_recruiter_at: "2024-03-01T06:30:00.000Z" }, canAssign: false, canMove: false }));
+  const recorded = await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(withRecruiter) });
+  assert.ok(recorded.page?.body.includes("Recruiter in legacy: Legacy &amp; Recruiter (assigned 2024-03-01 06:30), for the record only."));
+  assert.ok(recorded.page?.body.includes("<p>Recruiter: No recruiter yet</p>"), "no live recruiter");
+  const recordedJson = (await call(`/recruit/staff/requests/${REQUEST}`, { service: service(withRecruiter) })).json as { request: { recruiter: unknown; legacyRecruiter: unknown } };
+  assert.deepEqual([recordedJson.request.recruiter, recordedJson.request.legacyRecruiter], [null, { name: "Legacy & Recruiter", assignedAt: "2024-03-01T06:30:00.000Z" }]);
   const native = await call(`/recruit/staff/requests/${REQUEST}`, { html: true });
   assert.ok(!native.page?.body.includes("Imported from legacy"));
   // A native request keeps the JSON shape it had before 0462: no imported key at all.
@@ -160,7 +168,10 @@ test("PIPE_IMPORTED_CARD an imported card says what legacy recorded, on the pipe
   for (const path of [`/recruit/staff/requests/${REQUEST}`, `/recruit/staff/requests/${REQUEST}/cards/${CARD}`]) {
     const shown = await call(path, { html: true, service: service(store) });
     assert.equal(shown.status, 200);
-    assert.ok(shown.page?.body.includes('Imported from legacy StudentHub: Accepted by company on <time datetime="2024-03-01T07:00:00.000Z">2024-03-01 07:00</time>. Read-only.'), path);
+    const body = shown.page?.body ?? "";
+    assert.ok(body.includes('Imported from legacy StudentHub (read-only). Legacy status: Accepted by company. Suggested on <time datetime="2024-03-01T07:00:00.000Z">2024-03-01 07:00</time>.'), path);
+    // The suggestion's date is never presented as the date of the company's decision.
+    assert.ok(!/(Accepted|Rejected) by company on /.test(body), `${path} does not date the decision`);
     assert.ok(!shown.page?.body.includes("/move\""), `${path} offers no move`);
   }
 });

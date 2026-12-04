@@ -18,6 +18,6 @@ export { PostgresRecruitRequestApplicationsStore } from "./postgres-recruit-requ
 export type { RecruitOpenRequestQuery, RecruitOpenRequestRecord, RecruitRequestApplicationDecideResult, RecruitRequestApplicationRecord, RecruitRequestApplicationsStoreOptions, RecruitRequestApplyResult } from "./postgres-recruit-request-applications-store.js";
 export { PostgresRecruitImportStore } from "./import-store.js";
 export type {
-  RecruitImportFulltimer, RecruitImportReconciliation, RecruitImportRequest, RecruitImportRequestReconciliation, RecruitImportRequestResult, RecruitImportRefusal, RecruitImportResult,
+  RecruitImportFulltimer, RecruitImportReconciliation, RecruitImportRequest, RecruitImportRequestReconciliation, RecruitImportRefusal, RecruitImportResult,
   RecruitImportSuggestion, RecruitImportSuggestionRefusal, RecruitImportSuggestionResult,
 } from "./import-store.js";

@@ -18,14 +18,12 @@
 // - Fields go through the recruit lane's own form rules (`parseRequestFields`), so an imported request
 //   is one a company could have saved. A request that fails them is reported with a rule code, never
 //   repaired or half imported.
-// - The assigned recruiter (`staff_id`, `request_assigned_at`, recruit slice R2) is written at insert,
-//   because an imported request is read-only afterwards (0462). The staff member resolves through the
-//   M-5 one-to-one rule (`resolveStaff`); the import store checks at write time that the person still
-//   holds a recruiter or staff grant (subtree) on the operator organization. Anything else leaves the
-//   request unassigned with a code (`recruiter_unresolved`, `recruiter_no_time`, `recruiter_bad_time`,
-//   and the store's `recruiter_ineligible`), and the request is still imported. A missing legacy
-//   assignment time is never replaced by the current time. The recorded assignee is history: it gives
-//   no authority to act on the request (0462).
+// - The recruiter legacy recorded (`staff_id`, `request_assigned_at`, recruit slice R2) is written at
+//   insert as the request's legacy recruiter (0463), never as its live assignee: it is history and grants
+//   no read or write on the request or its people, whatever the person holds today. The staff member
+//   resolves through the M-5 one-to-one rule (`resolveStaff`). Anything else leaves the request with no
+//   legacy recruiter and a code (`recruiter_unresolved`, `recruiter_no_time`, `recruiter_bad_time`), and
+//   the request is still imported. A missing legacy assignment time is never replaced by the current time.
 // - Not carried here: the request's skills, nationality, contact, fees, follow-up interval, feedback,
 //   additional info and the per-status times. The target has no field for them.
 //
