@@ -1492,10 +1492,17 @@
     "A-23": {
       "lane": "comms",
       "subject": "`/communications/webhooks`",
+      "served": [
+        {
+          "route": "/communications/webhooks",
+          "test": "apps/gateway/test/webhooks-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (re-audit 2026-12-02): comms lane, gated on the SHU-210 staging webhook count (build only if rows exist)"
+          "note": "slice 1 of 2 (comms lane, SHU-858, 2026-12-04): migration 0360 adds comms_webhooks (legacy webhook); operator admins list, create, edit and remove webhooks at /communications/webhooks (legacy staff WebhookController): one of legacy's event names, an HTTPS endpoint on a public host, POST or PUT, removed never deleted, each edit checked against the version its form was made from. Slice 2 (signed outbox delivery, delivery log, test call, legacy rows imported) is next. Gated on the SHU-210 staging webhook count: lands only if the count is above 0; if it is 0, A-23 is dropped."
         },
         "verified": {
           "state": "open"
