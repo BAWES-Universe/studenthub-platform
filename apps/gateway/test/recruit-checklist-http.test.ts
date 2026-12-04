@@ -100,7 +100,7 @@ test("REC2B_HTTP_IMPORTED an imported request's notes read as history: no add or
   assert.equal(page.status, 200);
   assert.ok(page.body.includes("Imported from legacy StudentHub. These notes are read-only history"));
   assert.ok(page.body.includes("Checklist steps legacy notes recorded") && page.body.includes("Brief &lt;store&gt;") && page.body.includes("Legacy meeting"));
-  for (const absent of ["Add a note", `action="/recruit/staff/requests/${ARCH}/notes"`, "/remove\"", "required step", "○", "Optional"]) assert.ok(!page.body.includes(absent), `no ${absent}`);
+  for (const absent of ["Add a note", `action="/recruit/staff/requests/${ARCH}/notes"`, "/remove\"", "required", "○", "Optional"]) assert.ok(!page.body.includes(absent), `no ${absent}`);
   // Writes there are refused, with nothing revealed.
   assert.deepEqual((await call(`/recruit/staff/requests/${ARCH}/notes`, post({ type: "email", text: "New" }))).json, { error: "not_found" });
   assert.deepEqual((await call(`/recruit/staff/notes/${ARCH_NOTE}/edit`, post({ type: "task", text: "Changed" }))).json, { error: "not_found" });

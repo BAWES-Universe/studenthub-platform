@@ -137,7 +137,7 @@ export function renderChecklistAdmin(items: readonly ChecklistItemView[]): strin
 
 export function renderRequestNotes(body: RequestNotesBody): string {
   const cards = body.cards;
-  const steps = body.checklist.map((s) => `<li>${s.done ? "✓" : "○"} ${html(s.nameEn)}${s.nameAr ? ` <span dir="rtl" lang="ar">${html(s.nameAr)}</span>` : ""}${s.required ? " (required)" : ""}</li>`).join("");
+  const steps = body.checklist.map((s) => `<li>${s.done ? "✓" : "○"} ${html(s.nameEn)}${s.nameAr ? ` <span dir="rtl" lang="ar">${html(s.nameAr)}</span>` : ""}${s.required && !body.imported ? " (required)" : ""}</li>`).join("");
   const notes = body.notes.map((n) => `<li><p><strong>${html(TYPE_LABEL[n.type])}</strong>${n.checklistName ? ` · ${html(n.checklistName)}` : ""}${n.personName ? ` · ${html(n.personName)}` : ""} · <time datetime="${html(n.createdAt)}">${html(when(n.createdAt))}</time>${n.author ? ` by ${html(n.author)}` : ""}${n.edited ? " (edited)" : ""}</p><p style="white-space:pre-wrap">${html(n.text)}</p>${body.imported ? "" : `<form method="post" action="/recruit/staff/notes/${html(n.noteId)}/remove"><input type="hidden" name="requestId" value="${html(body.requestId)}"><button class="button" type="submit">Remove</button></form>`}</li>`).join("");
   const select = (name: string, options: readonly [string, string][], blank: string) => `<select id="${name}" name="${name}"><option value="">${html(blank)}</option>${options.map(([v, l]) => `<option value="${html(v)}">${html(l)}</option>`).join("")}</select>`;
   // An imported request's notes are legacy history: no add or remove, and no step left to do.
