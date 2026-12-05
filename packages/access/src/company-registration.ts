@@ -135,6 +135,8 @@ export interface CompanyRegistrationStore {
   submit(principalId: string, request: CompanyRegistrationRequest): Promise<SubmitOutcome>;
   /** The submitter's own registrations, newest first. */
   mine(principalId: string): Promise<readonly CompanyRegistration[]>;
+  /** One registration by id, whatever its status or age; undefined when there is none. */
+  get(id: string): Promise<CompanyRegistration | undefined>;
   /** Pending registrations, oldest first (at most 100), and the latest 25 decided. */
   queue(): Promise<{ readonly pending: readonly CompanyRegistration[]; readonly decided: readonly CompanyRegistration[] }>;
   review(input: {
