@@ -85,8 +85,11 @@ export class PostgresRecruitJobsStore {
     }
   }
 
-  async #checkRefs(c: pg.PoolClient, input: RecruitJobInput): Promise<"not_found" | "area_invalid" | null> {
-    if (!(await c.query("SELECT 1 FROM recruit_requests WHERE id = $1::uuid FOR SHARE", [input.requestId])).rowCount) return "not_found";
+  async #checkRefs(c: pg.PoolClient, input: RecruitJobInput): Promise<"not_found" | "area_invalid" | "request_locked" | null> {
+    const request = (await c.query<{ imported: boolean }>("SELECT legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid FOR SHARE", [input.requestId])).rows[0];
+    if (!request) return "not_found";
+    // An imported request is legacy history (0462): no job is published for it here.
+    if (request.imported) return "request_locked";
     if (input.areaId && !(await c.query("SELECT 1 FROM catalogue_items WHERE id = $1::uuid AND catalogue_type = 'area' FOR SHARE", [input.areaId])).rowCount) return "area_invalid";
     return null;
   }

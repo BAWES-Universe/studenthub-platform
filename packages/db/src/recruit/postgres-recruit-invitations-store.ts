@@ -47,8 +47,8 @@ export interface RecruitOpenMatchRecord {
 export const RECRUIT_OPEN_MATCHES_LIMIT = 200;
 export interface RecruitRequestInvitationRecord { id: string; person_principal_id: string; person_name: string | null; status: Status; created_at: string; answered_at: string | null }
 
-type Locked = { id: string; status: RequestStatus; assigned_recruiter_principal_id: string | null };
-const LOCK_REQUEST = "SELECT id, status, assigned_recruiter_principal_id FROM recruit_requests WHERE id = $1::uuid FOR UPDATE";
+type Locked = { id: string; status: RequestStatus; imported: boolean; assigned_recruiter_principal_id: string | null };
+const LOCK_REQUEST = "SELECT id, status, legacy_request_uuid IS NOT NULL AS imported, assigned_recruiter_principal_id FROM recruit_requests WHERE id = $1::uuid FOR UPDATE";
 type Invitation = { id: string; request_id: string; person_principal_id: string; invited_by_principal_id: string | null; status: Status };
 
 export class PostgresRecruitInvitationsStore {
@@ -97,7 +97,8 @@ export class PostgresRecruitInvitationsStore {
       if (!request) return { rollback: { kind: "not_found" } };
       const callerGrants = await this.#grants(c, principalId, true), isLead = this.options.leadDecision(callerGrants), isRecruiter = this.options.recruiterEligible(callerGrants);
       if (!this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter)) return { rollback: { kind: "not_found" } };
-      if (!this.options.acceptsCards(request.status)) return { rollback: { kind: "request_not_open" } };
+      // An imported request is legacy history (0462): it takes no new invitation, whatever its status.
+      if (!this.options.acceptsCards(request.status) || request.imported) return { rollback: { kind: "request_not_open" } };
       if (!(await c.query("SELECT 1 FROM principals WHERE id = $1::text FOR SHARE", [personId])).rowCount) return { rollback: { kind: "not_found" } };
       if (!this.options.candidateDecision(await this.#grants(c, personId, true))) return { rollback: { kind: "not_found" } };
       const id = randomUUID();
@@ -134,6 +135,8 @@ export class PostgresRecruitInvitationsStore {
         const callerGrants = await this.#grants(c, principalId, true), isLead = this.options.leadDecision(callerGrants), isRecruiter = this.options.recruiterEligible(callerGrants);
         if (!this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter)) return { rollback: { kind: "not_found" } };
       }
+      // An imported request's invitations are legacy history (0462): none changes here.
+      if (request.imported) return { rollback: { kind: "request_not_open" } };
       if (invitation.status === to && to === "seen") return { rollback: { kind: "done", status: "seen", cardId: null } };
       if (!this.options.transitionAllowed(invitation.status, to, actor)) return { rollback: { kind: "refused", status: invitation.status } };
       let cardId: string | null = null;
@@ -190,7 +193,7 @@ export class PostgresRecruitInvitationsStore {
        FROM (SELECT 'suggested'::text AS kind, c.id, c.request_id, c.person_principal_id, c.stage AS status, c.created_at AS at FROM recruit_pipeline_cards c WHERE c.stage = 'suggested'
              UNION ALL
              SELECT 'invited'::text, i.id, i.request_id, i.person_principal_id, i.status, i.created_at FROM recruit_invitations i WHERE i.status IN ('sent','seen')) m
-       JOIN recruit_requests r ON r.id = m.request_id AND r.status IN ('open','filling')
+       JOIN recruit_requests r ON r.id = m.request_id AND r.status IN ('open','filling') AND r.legacy_request_uuid IS NULL
        JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        JOIN principals p ON p.id = m.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = m.person_principal_id
        ORDER BY m.at DESC, m.id LIMIT $1`, [RECRUIT_OPEN_MATCHES_LIMIT + 1])).rows;

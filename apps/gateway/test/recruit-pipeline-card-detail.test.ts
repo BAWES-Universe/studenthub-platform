@@ -136,3 +136,19 @@ test("PIPECARD_UNAVAILABLE detail reports view and configuration failures as una
     assert.equal(absentOrigin.status, 503);
   }
 });
+
+test("PIPE_IMPORTED an imported request's page says it is legacy history and offers no add, move or assign", async () => {
+  const store = makeStore(async () => ({ ...row, request: { ...row.request, imported: true }, canAssign: false, canMove: false, recruiters: [{ principal_id: "r1", name: "R" }] }));
+  const shown = await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(store) });
+  assert.equal(shown.status, 200);
+  assert.ok(shown.page?.body.includes("Imported from legacy StudentHub. This is read-only history"));
+  for (const action of ["/assign\"", "/cards\"", "/move\""]) assert.ok(!shown.page?.body.includes(action), `no ${action} form`);
+  const json = await call(`/recruit/staff/requests/${REQUEST}`, { service: service(store) });
+  assert.equal((json.json as { request: { imported?: boolean } }).request.imported, true);
+  const native = await call(`/recruit/staff/requests/${REQUEST}`, { html: true });
+  assert.ok(!native.page?.body.includes("Imported from legacy"));
+  // A native request keeps the JSON shape it had before 0462: no imported key at all.
+  const nativeJson = await call(`/recruit/staff/requests/${REQUEST}`, {});
+  assert.equal(nativeJson.status, 200);
+  assert.equal(Object.hasOwn((nativeJson.json as { request: object }).request, "imported"), false);
+});
