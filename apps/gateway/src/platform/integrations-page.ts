@@ -60,7 +60,7 @@ export const ROTATION_LABELS: Readonly<Record<RotationState, string>> = {
 function render(v: PlatformIntegrationsView): string {
   const e = escapeHtml, c = v.counts;
   const pending = c.pending === 0 ? "" : `<p class="status-warn" role="status">${c.pending === 1 ? "1 integration is" : `${c.pending} integrations are`} waiting for a decision. Until it is made, the integration is not connected and its old service is not retired.</p>`;
-  const rows = v.integrations.map(i => `<tr><th scope="row">${e(i.name)}</th><td>${i.disposition === "pending" ? `<strong>${e(DISPOSITION_LABELS.pending)}</strong>` : e(DISPOSITION_LABELS[i.disposition])}</td><td>${e(ROTATION_LABELS[i.rotationState])}</td><td>${e(i.notes)}</td></tr>`).join("");
+  const rows = v.integrations.map(i => `<tr><th scope="row">${e(i.name)}</th><td>${i.disposition === "pending" ? `<strong>${e(DISPOSITION_LABELS.pending)}</strong>` : e(DISPOSITION_LABELS[i.disposition])}</td><td>${e(ROTATION_LABELS[i.rotationState])}</td><td>${e(i.notes)}</td></tr><tr class="integration-detail-link"><td colspan="4"><a class="text-link" href="${PLATFORM_INTEGRATIONS_PATH}/${encodeURIComponent(i.id)}">View ${e(i.name)}</a></td></tr>`).join("");
   return `<main id="main" class="profile-main"><h1>Integrations</h1>${pending}
     <p>Every outside service the old platform used, and what happens to it at the move. Credentials are never shown here.</p>
     <dl class="profile-fields">
@@ -69,6 +69,20 @@ function render(v: PlatformIntegrationsView): string {
     </dl>
     <table><caption>Integration register</caption><thead><tr><th scope="col">Integration</th><th scope="col">Plan</th><th scope="col">Credentials</th><th scope="col">Notes</th></tr></thead><tbody>${rows}</tbody></table>
     <p><a class="text-link" href="/platform/operations">Operations</a></p></main>`;
+}
+
+function renderDetail(integration: RegisteredIntegration): string {
+  const e = escapeHtml;
+  const pending = integration.disposition === "pending"
+    ? `<p class="status-warn" role="status">This integration is waiting for a decision and is not connected until the decision is made.</p>`
+    : "";
+  return `<main id="main" class="profile-main"><h1>${e(integration.name)}</h1>${pending}
+    <dl class="profile-fields">
+      <div><dt>Plan</dt><dd>${e(DISPOSITION_LABELS[integration.disposition])}</dd></div>
+      <div><dt>Credential state</dt><dd>${e(ROTATION_LABELS[integration.rotationState])}</dd></div>
+      <div><dt>Notes</dt><dd>${e(integration.notes)}</dd></div>
+    </dl>
+    <p><a class="text-link" href="${PLATFORM_INTEGRATIONS_PATH}">Back to integrations</a></p></main>`;
 }
 
 const sessionCookie = (header: string | undefined) => {
@@ -80,16 +94,32 @@ const sessionCookie = (header: string | undefined) => {
   return undefined;
 };
 
-/** GET or HEAD on `/platform/integrations`; false for any other request or a refused caller. */
+/** GET or HEAD on the integration register or one detail; false for any other request or a refused caller. */
 export async function handlePlatformIntegrations(ctx: GatewayRouteContext): Promise<boolean> {
   const { request, response } = ctx;
   if (request.method !== "GET" && request.method !== "HEAD") return false;
   const url = new URL(request.url ?? "/", "http://gateway.invalid");
-  if (url.pathname !== PLATFORM_INTEGRATIONS_PATH) return false;
+  const prefix = `${PLATFORM_INTEGRATIONS_PATH}/`;
+  const detailSegment = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : undefined;
+  if (url.pathname !== PLATFORM_INTEGRATIONS_PATH && (detailSegment === undefined || detailSegment.includes("/"))) return false;
+  let detailId: string | undefined;
+  if (detailSegment !== undefined) {
+    if ((request.url ?? "").includes("?")) return false;
+    try { detailId = decodeURIComponent(detailSegment); } catch { return false; }
+    if (!/^[A-Z]{3}-[0-9]{2,4}$/.test(detailId)) return false;
+  }
   const service = ctx.login?.platformIntegrations;
   if (!service) return false;
   const view = await service.open(sessionCookie(request.headers.cookie));
   if (!view) return false;
+  const integration = detailId === undefined ? undefined : view.integrations.find(entry => entry.id === detailId);
+  if (detailId !== undefined && !integration) return false;
+  if (integration) {
+    if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(integration.name, renderDetail(integration)), { "cache-control": "no-store", vary: "Accept" }); return true; }
+    response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
+    response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", integration }));
+    return true;
+  }
   if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument("Integrations", render(view)), { "cache-control": "no-store", vary: "Accept" }); return true; }
   response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
   response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", ...view }));
