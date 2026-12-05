@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { RevenuePage } from "../../../../packages/reports/src/revenue.js";
+import type { RevenueMonthRow, RevenuePage } from "../../../../packages/reports/src/revenue.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
 
 /**
@@ -28,7 +28,7 @@ function revenueHtml(page: RevenuePage, staff: boolean): string {
     + `</tbody></table>` : `<p>No payments received yet.</p>`;
   const currencies = [...new Set(page.monthly.map(r => r.currency))];
   const monthly = currencies.map(c => `<h3>${esc(c)}</h3><table><thead><tr><th scope="col">Month</th><th scope="col">Transfers</th><th scope="col">Billed to companies</th><th scope="col">Belonging to candidates</th><th scope="col">Gross profit</th><th scope="col">Payment received</th></tr></thead><tbody>`
-    + page.monthly.filter(r => r.currency === c).map(r => `<tr><th scope="row">${esc(monthName(r.month))}</th><td>${r.transfers}</td><td>${esc(r.companyTotal)}</td><td>${esc(r.candidateTotal)}</td><td>${esc(r.grossProfit)}</td><td>${esc(r.received)}</td></tr>`).join("")
+    + page.monthly.filter(r => r.currency === c).map(r => `<tr><th scope="row">${esc(monthName(r.month))}</th><td>${r.transfers}</td><td>${esc(r.companyTotal)}</td><td>${esc(r.candidateTotal)}</td><td>${esc(r.grossProfit)}</td><td>${esc(r.received)}</td></tr><tr><td colspan="6"><a href="${REVENUE_PATH}/${encodeURIComponent(r.currency)}/${encodeURIComponent(r.month)}">Open ${esc(monthName(r.month))} ${esc(r.currency)}</a></td></tr>`).join("")
     + `</tbody></table>`).join("");
   const recon = page.reconciliation.length ? `<table><thead><tr><th scope="col">Currency</th><th scope="col">Status</th><th scope="col">Transfers</th><th scope="col">Candidate lines</th><th scope="col">Company total</th><th scope="col">Candidate total</th><th scope="col">Difference</th></tr></thead><tbody>`
     + page.reconciliation.map(r => `<tr><td>${esc(r.currency)}</td><td>${esc(STATUS_LABEL[r.status] ?? r.status)}</td><td>${r.transfers}</td><td>${r.lines}</td><td>${esc(r.companyTotal)}</td><td>${esc(r.candidateTotal)}</td><td>${esc(r.grossProfit)}</td></tr>`).join("")
@@ -42,16 +42,42 @@ function revenueHtml(page: RevenuePage, staff: boolean): string {
     + (staff ? `<p><a href="${OPERATIONS_PATH}">Back to operations</a></p>` : "") + `</main>`;
 }
 
+function revenueMonthHtml(day: string, month: RevenueMonthRow): string {
+  return `<main><h1>${esc(monthName(month.month))} — ${esc(month.currency)}</h1>`
+    + `<p>Figures read on ${esc(day)} (Kuwait time). Every amount below is in ${esc(month.currency)} alone.</p>`
+    + `<dl><dt>Transfers</dt><dd>${esc(String(month.transfers))}</dd>`
+    + `<dt>Billed to companies</dt><dd>${esc(month.companyTotal)}</dd>`
+    + `<dt>Belonging to candidates</dt><dd>${esc(month.candidateTotal)}</dd>`
+    + `<dt>Gross profit</dt><dd>${esc(month.grossProfit)}</dd>`
+    + `<dt>Payment received</dt><dd>${esc(month.received)}</dd></dl>`
+    + `<p><a href="${REVENUE_PATH}">Back to revenue</a></p></main>`;
+}
+
 /** Handles the revenue path; false for any other path. `viewer` is the signed-in person, if any. */
 export async function handleRevenue(req: IncomingMessage, res: ServerResponse, service: RevenueHttpService | undefined, path: string, viewer: () => Promise<string | undefined>,
   isStaff: (viewer: string) => Promise<boolean> = async () => false): Promise<boolean> {
-  if (path !== REVENUE_PATH) return false;
+  const detail = /^\/reports\/revenue\/([^/]+)\/([^/]+)$/.exec(path);
+  if (path !== REVENUE_PATH && !detail) return false;
   req.resume();
   const person = service ? await viewer() : undefined;
   // Authorization first: everyone who may not read finance reports gets the same not found, whatever the method.
   let allowed = false; if (service && person) try { allowed = await service.mayViewRevenue(person); } catch { /* treated as not allowed */ }
   if (!service || !person || !allowed) return notFound(req, res);
   if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
+  if (detail) {
+    const currency = detail[1]!, month = detail[2]!;
+    const url = new URL(req.url ?? "/", "http://gateway.invalid");
+    if (!/^[A-Z]{3}$/.test(currency) || !/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(month) || url.search !== "") return notFound(req, res);
+    const page = await service.page(person);
+    const row = page?.monthly.find(r => r.currency === currency && r.month === month);
+    if (!page || !row) return notFound(req, res);
+    if (!wantsHtml(req.headers.accept)) {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept", "x-content-type-options": "nosniff" });
+      res.end(JSON.stringify({ status: "ok", day: page.day, month: row })); return true;
+    }
+    writeHtml(res, 200, pageDocument(`${monthName(row.month)} — ${row.currency}`, revenueMonthHtml(page.day, row)), { "cache-control": "no-store" });
+    return true;
+  }
   const page = await service.page(person);
   if (!page) return notFound(req, res);
   if (!wantsHtml(req.headers.accept)) {
