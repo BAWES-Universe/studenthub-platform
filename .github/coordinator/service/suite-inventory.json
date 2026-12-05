@@ -2966,6 +2966,7 @@
     "SHU-224: every step of the committed queue narrows to one armed card that resolveDispatchScope accepts",
     "SHU-224 MUTATIONS: selection, shape, and receipt-scope bypasses are killed",
     "card queue with no armed card: the report names the queue, not INVALID; a malformed queue still reads INVALID",
+    "SHU-224: SHU-855's prerequisite PR 864 is on the base: the recruiter detail mutation script binds the isStaff needle SHU-855 relies on",
     "SHU-226 A1: ambiguous review HOLD ends the episode and files one allowlisted incident card",
     "SHU-226 A1: a synchronous breaker is reported in the tick that persists it",
     "SHU-226 A2/A3: revision and retryable-failure exhaustion each file all bounded attempts",
@@ -23396,6 +23397,10 @@
     },
     {
       "name": "card queue with no armed card: the report names the queue, not INVALID; a malformed queue still reads INVALID",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-224: SHU-855's prerequisite PR 864 is on the base: the recruiter detail mutation script binds the isStaff needle SHU-855 relies on",
       "capabilities": []
     },
     {

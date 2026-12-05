@@ -56,11 +56,11 @@ async function company() {
   const created = await stores.create(owner, orgId, { name: "Avenues", location: null, brandId: null, mallId: null });
   return { orgId, owner, storeId: (created as { storeId: string }).storeId };
 }
-/** An imported company-level request, written as the importer will: no store, a legacy uuid. */
+/** An imported company-level request, written as the importer will: no store, a legacy uuid and its digest (0461). */
 async function imported(orgId: string, status = "open") {
   const id = randomUUID(), legacy = `req-${randomUUID()}`;
-  await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, close_reason, legacy_request_uuid)
-    VALUES($1, $2, NULL, 'Cashier', 'Front till', '3 KWD an hour', 'part_time', 2, $3, $4, $5)`, [id, orgId, status, status === "closed" ? "fulfilled" : null, legacy]);
+  await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, close_reason, legacy_request_uuid, legacy_digest)
+    VALUES($1, $2, NULL, 'Cashier', 'Front till', '3 KWD an hour', 'part_time', 2, $3, $4, $5, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')`, [id, orgId, status, status === "closed" ? "fulfilled" : null, legacy]);
   return { id, legacy };
 }
 async function native(orgId: string, owner: string, storeId: string) {
@@ -151,11 +151,11 @@ test("RECRUIT_IMPORT_REQUEST_RULES: only an imported request may lack a store; t
   await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_request_uuid = NULL WHERE id = $1", [req.id]), (e) => code(e) === "23514");
   await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_request_uuid = 'other-key' WHERE id = $1", [req.id]), /cannot move/);
   // An imported request with a store still needs the store to be its company's.
-  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid)
-    VALUES($1, $2, $3, 'x', 'x', 'x', 'part_time', 1, 'open', $4)`, [randomUUID(), a.orgId, b.storeId, `req-${randomUUID()}`]), /must belong/);
+  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid, legacy_digest)
+    VALUES($1, $2, $3, 'x', 'x', 'x', 'part_time', 1, 'open', $4, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')`, [randomUUID(), a.orgId, b.storeId, `req-${randomUUID()}`]), /must belong/);
   // Each text key is unique in its table and holds only a usable legacy uuid.
-  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid)
-    VALUES($1, $2, NULL, 'x', 'x', 'x', 'part_time', 1, 'open', $3)`, [randomUUID(), a.orgId, req.legacy]), (e) => code(e) === "23505");
+  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid, legacy_digest)
+    VALUES($1, $2, NULL, 'x', 'x', 'x', 'part_time', 1, 'open', $3, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')`, [randomUUID(), a.orgId, req.legacy]), (e) => code(e) === "23505");
   await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid)
     VALUES($1, $2, NULL, 'x', 'x', 'x', 'part_time', 1, 'open', ' bad')`, [randomUUID(), a.orgId]), (e) => code(e) === "23514");
   const key = `sug-${randomUUID()}`, candidate = await person(), other = await person();

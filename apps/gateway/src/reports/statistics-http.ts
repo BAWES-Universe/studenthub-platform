@@ -79,11 +79,24 @@ function firingsHtml(map: FiringHitMap & { readonly spikeEmail?: boolean | null 
     ? "You get an email when a company's month is marked, once per company and month (checked every morning at 8:00)." : "You do not get an email when a company's month is marked."}</p><button type="submit">${map.spikeEmail ? "Stop the spike emails" : "Email me when a company spikes"}</button></form>` : "";
   const head = map.months.map(m => `<th scope="col">${esc(m)}</th>`).join("");
   const rows = map.companies.map(c => `<tr><th scope="row">${esc(c.name)}</th>${c.cells.map(cell => cell.level
-    ? `<td class="${cell.level}"><strong>${cell.total}</strong> <small>(${LEVEL[cell.level]})</small></td>` : `<td>${cell.total}</td>`).join("")}<td>${c.total}</td><td>${c.average}</td></tr>`).join("");
+    ? `<td class="${cell.level}"><strong>${cell.total}</strong> <small>(${LEVEL[cell.level]})</small></td>` : `<td>${cell.total}</td>`).join("")}<td>${c.total}</td><td>${c.average}</td></tr>`
+    + `<tr><td colspan="15"><a href="${FIRING_HIT_MAP_PATH}/${encodeURIComponent(c.orgId)}">View ${esc(c.name)} ended placements</a></td></tr>`).join("");
   return `<main><h1>Placements ended per company</h1><p>Placements that ended in each of the last 12 months, newest first, counted from the records as of ${esc(map.day)} (Kuwait time). `
     + `Sub-companies count under their company. A month is marked when it has more than the company's 12-month average, or more than twice it.</p>`
     + (map.companies.length ? `<table><thead><tr><th scope="col">Company</th>${head}<th scope="col">12 months</th><th scope="col">Average a month</th></tr></thead><tbody>${rows}</tbody></table>` : `<p>No companies yet.</p>`)
     + toggle + `<p><a href="${STATISTICS_PATH}">Back to statistics</a></p></main>`;
+}
+
+function firingCompanyHtml(map: FiringHitMap, company: FiringHitMap["companies"][number]): string {
+  const rows = map.months.map((month, i) => {
+    const cell = company.cells[i]!;
+    const mark = cell.level ? ` <small>(${LEVEL[cell.level]})</small>` : "";
+    return `<tr><th scope="row">${esc(month)}</th><td>${esc(String(cell.total))}${mark}</td></tr>`;
+  }).join("");
+  return `<main><h1>${esc(company.name)}</h1><p>Placements counted from the records as of ${esc(map.day)} (Kuwait time).</p>`
+    + `<table><thead><tr><th scope="col">Month</th><th scope="col">Placements ended</th></tr></thead><tbody>${rows}</tbody></table>`
+    + `<dl><dt>12-month total</dt><dd>${esc(String(company.total))}</dd><dt>Average a month</dt><dd>${esc(String(company.average))}</dd></dl>`
+    + `<p><a href="${FIRING_HIT_MAP_PATH}">Back to placements ended per company</a></p></main>`;
 }
 
 const REFUSED = { from: "The start is not a real day.", to: "The end is not a real day, or is after today.", order: "The start is after the end.",
@@ -165,16 +178,19 @@ function json(res: ServerResponse, status: number, body: unknown): true {
 /** Handles the statistics paths; false for any other path. `viewer` is the signed-in person, if any; `origin` is this gateway's, for the email form. */
 export async function handleStatistics(req: IncomingMessage, res: ServerResponse, service: StatisticsHttpService | undefined, path: string, viewer: () => Promise<string | undefined>,
   isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<boolean> {
+  const firingPart = path.startsWith(`${FIRING_HIT_MAP_PATH}/`) && !path.slice(FIRING_HIT_MAP_PATH.length + 1).includes("/")
+    ? path.slice(FIRING_HIT_MAP_PATH.length + 1) : null;
+  const firingDetail = firingPart !== null;
   const detailPart = path.startsWith(`${RECRUITERS_PATH}/`) && !path.slice(RECRUITERS_PATH.length + 1).includes("/")
     ? path.slice(RECRUITERS_PATH.length + 1) : null;
   const recruiterDetail = detailPart !== null;
-  if (path !== STATISTICS_PATH && path !== FIRING_HIT_MAP_PATH && path !== RECRUITERS_PATH && path !== OPERATIONS_PATH && !recruiterDetail) return false;
+  if (path !== STATISTICS_PATH && path !== FIRING_HIT_MAP_PATH && path !== RECRUITERS_PATH && path !== OPERATIONS_PATH && !firingDetail && !recruiterDetail) return false;
   const posting = req.method === "POST" && path === FIRING_HIT_MAP_PATH;
   if (!posting) req.resume();
   const person = service ? await viewer() : undefined;
   // Authorization first: everyone who is not staff gets the same not found, whatever the method.
   let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
-  if (!service || !person || !allowed || (path === FIRING_HIT_MAP_PATH && !service.firingHitMap) || ((path === RECRUITERS_PATH || recruiterDetail) && !service.recruiters) || (path === OPERATIONS_PATH && !service.operations)) { if (posting) req.resume(); return notFound(req, res); }
+  if (!service || !person || !allowed || ((path === FIRING_HIT_MAP_PATH || firingDetail) && !service.firingHitMap) || ((path === RECRUITERS_PATH || recruiterDetail) && !service.recruiters) || (path === OPERATIONS_PATH && !service.operations)) { if (posting) req.resume(); return notFound(req, res); }
   if (posting) {
     if (!service.firingSpikeEmail) { req.resume(); res.writeHead(405, { allow: "GET" }); res.end(); return true; }
     if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") { req.resume(); return json(res, 403, { status: "forbidden" }); }
@@ -185,6 +201,17 @@ export async function handleStatistics(req: IncomingMessage, res: ServerResponse
     return json(res, 200, { status: "ok", spikeEmail: email === "on" });
   }
   if (req.method !== "GET") { res.writeHead(405, { allow: path === FIRING_HIT_MAP_PATH && service.firingSpikeEmail ? "GET, POST" : "GET" }); res.end(); return true; }
+  if (firingDetail) {
+    let orgId: string;
+    try { orgId = decodeURIComponent(firingPart!); } catch { return notFound(req, res); }
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(orgId) || new URL(req.url ?? "/", "http://gateway.invalid").search) return notFound(req, res);
+    const map = await service.firingHitMap!(person);
+    const company = map?.companies.find(row => row.orgId === orgId);
+    if (!map || !company) return notFound(req, res);
+    if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", day: map.day, months: map.months, company });
+    writeHtml(res, 200, pageDocument(company.name, firingCompanyHtml(map, company)), { "cache-control": "no-store" });
+    return true;
+  }
   if (recruiterDetail) {
     let principalId: string;
     try { principalId = decodeURIComponent(detailPart!); } catch { return notFound(req, res); }
