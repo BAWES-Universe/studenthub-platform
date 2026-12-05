@@ -21,6 +21,7 @@ An Orca bot works only on a ticket listed here, read fresh from `main`, and only
 | #653 | `comms-readme` | studenthub-universe | 1 | work | `7091954000` | `packages/comms/README.md` only; no migrations | Claude | done | 2026-12-09 18:00 |
 | #654 | `profile-records-readme` | studenthub-universe | 1 | work | `7091954239` | `packages/profile-records/README.md` only; no migrations | Claude | done | 2026-11-30 18:00 |
 | #655 | `recruit-readme` | studenthub-universe | 1 | work | `7091954544` | `packages/recruit/README.md` only; no migrations | Claude | active | 2026-12-11 18:00 |
-| #656 | `work-readme` | studenthub-universe | 1 | work | `7091954789` | `packages/work/README.md` only; no migrations | Claude | active | 2026-12-11 18:00 |
+| #656 | `work-readme` | studenthub-universe | 1 | work | `7091954789` | `packages/work/README.md` only; no migrations | Claude | done | 2026-12-11 18:00 |
 | #657 | `reference-catalogue-readme` | studenthub-universe | 1 | work | `7091955067` | `packages/reference-catalogue/README.md` only; no migrations | Claude | active | 2026-12-11 18:00 |
 | #858 | `comms-readme-bank-reminder` | studenthub-universe | 1 | work | `7396463898` | `packages/comms/README.md` only; no migrations | Claude | active | 2026-12-11 18:00 |
+| #875 | `work-readme-staff-requests` | studenthub-universe | 1 | work | `7443405078` | `packages/work/README.md` only; no migrations | Claude | active | 2026-12-12 18:00 |
