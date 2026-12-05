@@ -56,6 +56,8 @@ const guards = [
   ["work_appeals", "work_appeals_no_truncate"],
   ["work_appeal_updates", "work_appeal_updates_no_truncate"],
   ["work_staff_sessions", "work_staff_sessions_no_truncate"],
+  ["work_staff_leave", "work_staff_leave_no_truncate"],
+  ["work_staff_expenses", "work_staff_expenses_no_truncate"],
   // The lifecycle audit has a statement-level retention guard as well.
   ["pay_transfer_lifecycle_history", "pay_transfer_lifecycle_history_no_truncate"],
   // Transfer invoices (invoices lane) cascade from pay_transfers and organizations.
