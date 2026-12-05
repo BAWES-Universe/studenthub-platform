@@ -218,11 +218,13 @@ export async function renderExpense(services: WorkHttpServices, actor: string, i
   const facts = expenseFacts(e, c);
   const revision = `<input type="hidden" name="revision" value="${e.revision}">`;
   const sent = values?.revision !== undefined ? `<input type="hidden" name="revision" value="${esc(values.revision)}">` : revision;
+  // Typed values the form can no longer take (the expense was decided meanwhile) stay in view, read-only.
+  const lost = attempt ?? (e.status !== "pending" ? values : null);
   const actions = e.status === "pending"
     ? `<form method="post" action="${EXPENSES}/${esc(e.id)}" class="p-card" aria-labelledby="edit-heading"><h2 id="edit-heading">${esc(t.edit)}</h2>${sent}${expenseFields(t, values ?? valuesOf(e))}<button class="p-button" type="submit">${esc(t.save)}</button></form>
 <form method="post" action="${EXPENSES}/${esc(e.id)}/withdraw" class="p-card">${revision}<button type="submit">${esc(t.cancelExpense)}</button></form>`
     : `<p>${esc(t.pendingOnly)}</p>`;
-  return { status: 200, html: shell(t.expenseTitle, `${message ? notice(message.kind, message.text) : ""}<section class="p-card">${facts}</section>${attempt ? attemptCard(t, attempt) : ""}${actions}`, c) };
+  return { status: 200, html: shell(t.expenseTitle, `${message ? notice(message.kind, message.text) : ""}<section class="p-card">${facts}</section>${lost ? attemptCard(t, lost) : ""}${actions}`, c) };
 }
 
 const EXPENSE_FIELDS = ["supplier", "category", "purchaseDate", "amount", "currencyCode", "vat", "reimbursable", "description"] as const;

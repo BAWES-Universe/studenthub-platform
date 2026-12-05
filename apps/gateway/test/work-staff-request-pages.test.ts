@@ -149,6 +149,11 @@ test("STAFF_REQUEST_PAGES claims, edits and cancels an expense at the revision t
   assert.equal(decided.status, 409);
   assert.match(decided.html, /already been decided[\s\S]*Approved[\s\S]*Your changes, not saved[\s\S]*9.250[\s\S]*Only an expense waiting for a decision/);
   assert.doesNotMatch(decided.html, /name="revision"|method="post"/);
+  // Invalid and decided meanwhile (the content check comes first): the typed values still stay in view, with no save.
+  const both = await post(`/me/work/expenses/${EXPENSE_ID}`, typed.replace("amount=9.250", "amount=-1"), { world: { refuse: "invalid_input", status: "approved" } });
+  assert.equal(both.status, 400);
+  assert.match(both.html, /Approved[\s\S]*Your changes, not saved[\s\S]*Typed[\s\S]*-1[\s\S]*My lunch[\s\S]*Only an expense waiting for a decision/);
+  assert.doesNotMatch(both.html, /name="revision"|method="post"/);
   const invalid = await post(`/me/work/expenses/${EXPENSE_ID}`, "revision=3&supplier=Typed&category=meals&purchaseDate=2026-12-02&amount=-1&currencyCode=KWD", { world: { refuse: "invalid_input", current: { revision: 5 } } });
   assert.equal(invalid.status, 400);
   // An invalid edit refills the form at the revision that was sent, not the latest one.

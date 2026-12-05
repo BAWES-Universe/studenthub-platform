@@ -172,6 +172,7 @@ const mutations = [
   ["a revision from the form is a plain count", "/^[1-9][0-9]{0,8}$/.test(value) ? Number(value)", "value !== \"\" ? Number(value)", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
   ["an edit that lost a race keeps the typed changes in view", "invalid ? null : form);", "null);", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
   ["an edit that lost a race is not refilled into the form", "invalid ? form : null, c,", "form, c,", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["an invalid edit on a decided expense keeps the typed changes in view", 'attempt ?? (e.status !== "pending" ? values : null)', "attempt", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
   ["a refilled edit form keeps the revision that was sent", "values?.revision !== undefined ?", "false ?", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
   ["My work notices read only their own messages", "done && Object.hasOwn(t.done, done) ?", "done && t.done[done] ?", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
   ["review notices read only their own messages", "done && Object.hasOwn(t.done, done) ?", "done && t.done[done] ?", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
