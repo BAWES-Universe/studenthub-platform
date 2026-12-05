@@ -54,9 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-855",
-      "SHU-856",
-      "SHU-857"
+      "SHU-860",
+      "SHU-861",
+      "SHU-862"
     ]
   },
   "adapter_pause_map": {},
@@ -10885,6 +10885,57 @@
         "apps/gateway/src/access/admin-access.ts",
         "apps/gateway/test/access-grant-role.test.ts",
         "apps/gateway/test/access-grant-role-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-860",
+      "authorization_ref": "SHU-860",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "reports lane, candidate evaluation question bank department half (A-30 companion): the read-only page for one department at /candidate-evaluations/departments/:code over the existing bank(), StudentHub staff only as on the bank page; no form, the manage forms stay on the bank; edits only reports/candidate-evaluations-http.ts and its own tests, adds no route, and keeps the three candidate evaluation mutation scripts' needles binding exactly once. It waits on nothing and shares no path with SHU-861 or SHU-862.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/candidate-evaluations-http.ts",
+        "apps/gateway/test/candidate-evaluation-department.test.ts",
+        "apps/gateway/test/candidate-evaluation-department-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/candidate-evaluations-http.ts",
+        "apps/gateway/test/candidate-evaluation-department.test.ts",
+        "apps/gateway/test/candidate-evaluation-department-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-861",
+      "authorization_ref": "SHU-861",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), staff request invitation half (A-08 companion): the read-only page for one invitation at /recruit/staff/requests/:requestId/invitations/:invitationId over the existing forRequest(), for the people the request invitations page serves; no form, inviting and withdrawing stay on the list; edits only recruit/invitations-http.ts and its own tests, adds no route, and keeps the invitation detail and matches mutation scripts' needles binding exactly once. It waits on nothing and shares no path with SHU-860 or SHU-862.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/invitations-http.ts",
+        "apps/gateway/test/recruit-request-invitation-detail.test.ts",
+        "apps/gateway/test/recruit-request-invitation-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/invitations-http.ts",
+        "apps/gateway/test/recruit-request-invitation-detail.test.ts",
+        "apps/gateway/test/recruit-request-invitation-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-862",
+      "authorization_ref": "SHU-862",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), request applicant half (A-08 companion): the read-only page for one application at /recruit/requests/:requestId/applications/:applicationId over the existing forRequest(), for the people the applicants page serves; no form, accepting and rejecting stay on the list; edits only recruit/request-applications-http.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-860 or SHU-861.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/request-applications-http.ts",
+        "apps/gateway/test/recruit-request-application-detail.test.ts",
+        "apps/gateway/test/recruit-request-application-detail-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/request-applications-http.ts",
+        "apps/gateway/test/recruit-request-application-detail.test.ts",
+        "apps/gateway/test/recruit-request-application-detail-mutations.mjs"
       ]
     }
   ],
