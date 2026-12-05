@@ -49,8 +49,9 @@ Requests accept new cards only while open or filling. The first card moves an
 open request to filling; reaching headcount in placed cards moves filling to
 filled. The [pipeline store](../db/src/recruit/postgres-recruit-pipeline-store.ts)
 calls its placement port inside the transaction for a person hire, keyed by card
-ID, and refuses placement on a request without a store. Full-timer cards use
-their own subject path. The gateway [runtime](../../apps/gateway/src/login-runtime.ts)
+ID, and refuses person placement on a request without a store. That no-store
+restriction does not apply to full-timer placement; full-timer cards use their
+own subject path. The gateway [runtime](../../apps/gateway/src/login-runtime.ts)
 passes the work placement port to recruit wiring; the wiring's default port
 refuses with `work_unavailable`.
 
@@ -65,7 +66,11 @@ Jobs and requests have distinct application models:
   take applications, which move once from applied to accepted or rejected.
   The [request-applications store](../db/src/recruit/postgres-recruit-request-applications-store.ts)
   permits the company's request readers or pipeline authority to decide;
-  accepting adds or advances the person to contacted in the same transaction.
+  acceptance first requires an open/filling request and an available person
+  (the candidate-grant check). In the same transaction it creates a contacted
+  card if none exists, advances suggested to contacted, keeps a card already at
+  contacted or later, and refuses a withdrawn card, using
+  [acceptCardEffect](src/invitations.ts).
   Operator staff can read applications. Its candidate board does not filter
   requests by gender or skills.
 
@@ -175,7 +180,9 @@ Unknown legacy values return an explicit unmapped result, retaining the raw valu
 - [requests.ts](src/requests.ts): pending → open; started/re_work → filling;
   delivered → filled; finished_by_recruitment → closed/fulfilled;
   cancelled → closed/cancelled.
-- [pipeline.ts](src/pipeline.ts): suggestion 1 → suggested, 3 → placed.
+- [pipeline.ts](src/pipeline.ts): the unused `legacySuggestionStage` helper maps
+  suggestion 1 → suggested and accepted (3) → placed. The accepted → placed
+  helper is not an approved mapping for the R2 import.
 - [checklist.ts](src/checklist.ts): the six recognized legacy note labels map to
   the six note types; generated/other labels remain unmapped.
 - [legacy-maps.ts](src/legacy-maps.ts): invitations 1 → sent/seen according to
