@@ -32,8 +32,9 @@ returns items and a nullable `nextCursor`.
   `catalogueSortKey` applies NFKC normalization and English-locale lowercasing.
 - `submit` permits only candidates and only `university` or `major` proposals.
   `submissions` and `moderate` require staff/admin. Submissions move from pending
-  to approved or rejected; approval creates a catalogue item. Submission pages
-  use submission time and ID, rather than item-name ordering.
+  to approved or rejected; approval creates a catalogue item. The service encodes
+  submission cursors using submission time and ID. PostgreSQL orders and filters
+  submission pages by those values; the in-memory store has the gap described below.
 
 `CatalogueError`, also in [src/catalogue.ts](src/catalogue.ts), carries a code
 and an HTTP-style status (400, 403, 404, 409 or 503). Authorization in this
@@ -48,6 +49,15 @@ Item updates and soft deletes check an optional expected version and advance
 `updatedAt` by at least one millisecond. Historical lookup retains deleted items.
 Moderation accepts only pending submissions; duplicate pending names of the
 same type are rejected.
+
+Submission pagination has a known gap: `listSubmissions` sorts by submission
+time and ID, but its shared `afterKey` helper selects the normalized name for
+named rows. That filter does not match the service's time-based cursor, so later
+pages can repeat rows. The PostgreSQL store compares submission time and ID
+for both filtering and ordering
+([src/memory-store.ts](src/memory-store.ts),
+[src/catalogue.ts](src/catalogue.ts),
+[PostgresCatalogueStore](../db/src/postgres-catalogue-store.ts)).
 
 This store has process-local state. It strips actor/organization metadata from
 the returned domain records. Its detail writers store frozen values directly;
