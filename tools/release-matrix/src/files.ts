@@ -3,11 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseContract, type ContractIssue, type ParsedContract } from "./contract.js";
-import type { Matrix, MobileInventory } from "./matrix.js";
+import type { Matrix } from "./matrix.js";
 
 export const CONTRACT_PATH = "docs/parity/target-screen-navigation-contract.md";
 export const MATRIX_PATH = "tools/release-matrix/matrix.json";
-export const MOBILE_PATH = "tools/release-matrix/data/mobile-endpoints.json";
 
 /** The repository root, found from this file whether it runs from source or dist. */
 export function repoRoot(start = path.dirname(fileURLToPath(import.meta.url))): string {
@@ -24,10 +23,6 @@ const read = (root: string, file: string): string => readFileSync(path.join(root
 
 export function loadContract(root = repoRoot()): ParsedContract {
   return parseContract(read(root, CONTRACT_PATH));
-}
-
-export function loadInventory(root = repoRoot()): MobileInventory {
-  return JSON.parse(read(root, MOBILE_PATH)) as MobileInventory;
 }
 
 export function loadMatrix(root = repoRoot()): Matrix {
@@ -75,10 +70,10 @@ export function duplicateJsonKeys(text: string): string[] {
   return found;
 }
 
-/** Duplicate-key issues for the matrix (when it exists) and the mobile inventory. */
+/** Duplicate-key issues for the matrix (when it exists). */
 export function jsonIssues(root = repoRoot()): ContractIssue[] {
   const issues: ContractIssue[] = [];
-  for (const file of [MATRIX_PATH, MOBILE_PATH]) {
+  for (const file of [MATRIX_PATH]) {
     if (!existsSync(path.join(root, file))) continue;
     for (const key of duplicateJsonKeys(read(root, file))) {
       issues.push({ rule: "json.duplicateKey", detail: `${file} defines ${key} more than once` });

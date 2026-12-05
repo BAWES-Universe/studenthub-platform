@@ -6,7 +6,7 @@ import { createRecruitRequests, handleRecruitRequests, type RecruitRequestsStore
 import { decodeRequestCursor, type RequestRow } from "../../../packages/recruit/src/index.js";
 
 const ORIGIN = "https://studenthub.example.invalid", SESSION = "d".repeat(43);
-const STORE = "123e4567-e89b-42d3-a456-426614174000", REQ = "223e4567-e89b-42d3-a456-426614174000";
+const STORE = "123e4567-e89b-42d3-a456-426614174000", REQ = "223e4567-e89b-42d3-a456-426614174000", IMPORTED = "523e4567-e89b-42d3-a456-426614174000";
 const calls: string[] = [];
 
 const row = (i: number, over: Partial<RequestRow> = {}): RequestRow => ({
@@ -20,7 +20,7 @@ const store: RecruitRequestsStore = {
   stores: async (_p, o) => { calls.push(`stores:${o}`); return o === "refused" ? null : [{ store_id: STORE, name: "Avenues" }]; },
   create: async (_p, o, f) => { calls.push(`create:${o}:${f.positionTitle}:${f.draft}`); return o === "refused" ? { kind: "not_found" } : { kind: "created", requestId: REQ }; },
   transition: async (_p, id, to, reason) => { calls.push(`transition:${id}:${to}:${reason}`); return id === REQ ? (to === "draft" ? { kind: "refused", status: "open" } : { kind: "transitioned", status: to }) : { kind: "not_found" }; },
-  get: async (_p, id) => { calls.push(`get:${id}`); return id === REQ ? { request: row(1, { id: REQ, position_title: "<script>x</script>", description: "a\n<i>b</i>" }), events: [{ from_status: null, to_status: "open", close_reason: null, actor_name: "Dana <x>", at: "2026-11-17T10:00:00.000Z" }], canTransition: true } : null; },
+  get: async (_p, id) => { calls.push(`get:${id}`); if (id === IMPORTED) return { request: row(2, { id: IMPORTED, store_id: null, store_name: null, status: "filling" }), events: [], canTransition: true, imported: true }; return id === REQ ? { request: row(1, { id: REQ, position_title: "<script>x</script>", description: "a\n<i>b</i>" }), events: [{ from_status: null, to_status: "open", close_reason: null, actor_name: "Dana <x>", at: "2026-11-17T10:00:00.000Z" }], canTransition: true } : null; },
   listCompany: async (_p, o, q) => { calls.push(`company:${o}:${q.status ?? ""}:${q.cursor?.id ?? ""}:${q.limit}`); return o === "refused" ? null : Array.from({ length: o === "big" ? 51 : 2 }, (_, i) => row(i + 1)); },
   listStaff: async (_p, q) => { calls.push(`staff:${q.status ?? ""}:${q.limit}`); return q.status === "filled" ? null : [row(1)]; },
 };
@@ -113,4 +113,17 @@ test("REC1_HTTP_PAGE the request page escapes every value and shows the activity
   const form = (await call("/recruit/requests/new?org=co", { html: true })).page!;
   assert.ok(form.body.includes(`<option value="${STORE}">Avenues</option>`));
   assert.equal((await call("/recruit/requests/new?org=refused", { html: true })).page!.status, 404);
+});
+
+test("REC1_HTTP_IMPORTED an imported request's page says it is legacy history and offers no status change, even if the store allowed one", async () => {
+  const json = (await call(`/recruit/requests/${IMPORTED}`)).json as { imported?: boolean; request: { allowedTransitions: string[] } };
+  assert.deepEqual([json.imported, json.request.allowedTransitions], [true, []]);
+  const page = (await call(`/recruit/requests/${IMPORTED}`, { html: true })).page!;
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("Imported from legacy StudentHub. This is read-only history"));
+  assert.ok(!page.body.includes("/transition\""), "no status form");
+  // Native: no imported key, and the forms stay.
+  const native = (await call(`/recruit/requests/${REQ}`)).json as object;
+  assert.equal(Object.hasOwn(native, "imported"), false);
+  assert.ok((await call(`/recruit/requests/${REQ}`, { html: true })).page!.body.includes("/transition\""));
 });

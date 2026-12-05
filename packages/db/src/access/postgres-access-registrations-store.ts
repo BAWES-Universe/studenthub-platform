@@ -51,6 +51,7 @@ type Row = {
 const COLUMNS = `r.id, r.submitter_principal_id, p.display_name, p.email, r.company_name, r.contact_name, r.contact_position,
   r.phone_number, r.company_email, r.requesting_for, r.status, r.submitted_at, r.reviewed_at, r.review_reason, r.org_id`;
 const FROM = "company_registrations r JOIN principals p ON p.id = r.submitter_principal_id";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const registration = (row: Row) => Object.freeze({
   id: row.id,
   submitter: Object.freeze({ principalId: row.submitter_principal_id, displayName: row.display_name, email: row.email }),
@@ -95,6 +96,13 @@ export class PostgresAccessRegistrationsStore {
     const { rows } = await this.#pool.query<Row>(
       `SELECT ${COLUMNS} FROM ${FROM} WHERE r.submitter_principal_id = $1 ORDER BY r.submitted_at DESC, r.id LIMIT 20`, [principalId]);
     return rows.map(registration);
+  }
+
+  /** One registration by id, whatever its status or age. An id that is not a UUID names none. */
+  async get(id: string) {
+    if (!UUID.test(id)) return undefined;
+    const { rows } = await this.#pool.query<Row>(`SELECT ${COLUMNS} FROM ${FROM} WHERE r.id = $1`, [id]);
+    return rows[0] ? registration(rows[0]) : undefined;
   }
 
   async queue() {

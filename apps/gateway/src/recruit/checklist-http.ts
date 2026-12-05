@@ -23,13 +23,20 @@ export interface RecruitChecklistStore {
   editNote(principalId: string, noteId: string, type: NoteType, text: string): Promise<{ kind: "created"; noteId: string } | { kind: "updated" | "removed" | "not_found" | "item_not_found" | "card_not_found" }>;
   removeNote(principalId: string, noteId: string): Promise<{ kind: "created"; noteId: string } | { kind: "updated" | "removed" | "not_found" | "item_not_found" | "card_not_found" }>;
   requestNotes(principalId: string, requestId: string): Promise<{
-    title: string; items: readonly ChecklistItemRow[]; doneItemIds: readonly string[]; cards: readonly { id: string; person_name: string | null }[];
+    title: string; imported?: boolean; items: readonly ChecklistItemRow[]; doneItemIds: readonly string[]; cards: readonly { id: string; person_name: string | null }[];
     notes: readonly { id: string; card_id: string | null; person_name: string | null; checklist_item_id: string | null; checklist_name: string | null; note_type: NoteType; note_text: string; author_name: string | null; created_at: string | Date; updated_at: string | Date }[];
   } | null>;
 }
 
 export interface NoteView { readonly noteId: string; readonly type: NoteType; readonly text: string; readonly cardId: string | null; readonly personName: string | null; readonly checklistItemId: string | null; readonly checklistName: string | null; readonly author: string | null; readonly createdAt: string; readonly edited: boolean }
-export interface RequestNotesBody { readonly requestId: string; readonly title: string; readonly checklist: readonly ChecklistProgress[]; readonly requiredRemaining: number; readonly notes: readonly NoteView[]; readonly cards: readonly { readonly cardId: string; readonly name: string | null }[] }
+export interface RequestNotesBody {
+  readonly requestId: string; readonly title: string; readonly checklist: readonly ChecklistProgress[]; readonly requiredRemaining: number; readonly notes: readonly NoteView[]; readonly cards: readonly { readonly cardId: string; readonly name: string | null }[];
+  /**
+   * An imported request only (0462): its notes are read-only legacy history. The checklist then lists only the steps legacy
+   * notes recorded, and nothing is left to do (requiredRemaining 0); a native request's body has no imported key.
+   */
+  readonly imported?: true;
+}
 export interface ChecklistItemView { readonly itemId: string; readonly nameEn: string; readonly nameAr: string | null; readonly required: boolean; readonly sortOrder: number }
 
 export interface RecruitChecklist {
@@ -86,8 +93,10 @@ export function createRecruitChecklist(p: { sessions: Pick<SessionStore, "get">;
       const r = await p.store.requestNotes(id, requestId.toLowerCase());
       if (!r) return NOT_FOUND;
       const progress = checklistProgress(r.items, new Set(r.doneItemIds));
+      const imported = r.imported === true;
       return { status: 200, body: {
-        requestId: requestId.toLowerCase(), title: r.title, checklist: progress.steps, requiredRemaining: progress.requiredRemaining,
+        requestId: requestId.toLowerCase(), title: r.title, ...(imported ? { imported: true as const } : {}),
+        checklist: imported ? progress.steps.filter((step) => step.done) : progress.steps, requiredRemaining: imported ? 0 : progress.requiredRemaining,
         cards: r.cards.map((c) => ({ cardId: c.id, name: c.person_name })),
         notes: r.notes.map((n) => ({ noteId: n.id, type: n.note_type, text: n.note_text, cardId: n.card_id, personName: n.person_name, checklistItemId: n.checklist_item_id, checklistName: n.checklist_name, author: n.author_name, createdAt: iso(n.created_at), edited: iso(n.updated_at) !== iso(n.created_at) })),
       } };
@@ -128,10 +137,15 @@ export function renderChecklistAdmin(items: readonly ChecklistItemView[]): strin
 
 export function renderRequestNotes(body: RequestNotesBody): string {
   const cards = body.cards;
-  const steps = body.checklist.map((s) => `<li>${s.done ? "✓" : "○"} ${html(s.nameEn)}${s.nameAr ? ` <span dir="rtl" lang="ar">${html(s.nameAr)}</span>` : ""}${s.required ? " (required)" : ""}</li>`).join("");
-  const notes = body.notes.map((n) => `<li><p><strong>${html(TYPE_LABEL[n.type])}</strong>${n.checklistName ? ` · ${html(n.checklistName)}` : ""}${n.personName ? ` · ${html(n.personName)}` : ""} · <time datetime="${html(n.createdAt)}">${html(when(n.createdAt))}</time>${n.author ? ` by ${html(n.author)}` : ""}${n.edited ? " (edited)" : ""}</p><p style="white-space:pre-wrap">${html(n.text)}</p><form method="post" action="/recruit/staff/notes/${html(n.noteId)}/remove"><input type="hidden" name="requestId" value="${html(body.requestId)}"><button class="button" type="submit">Remove</button></form></li>`).join("");
+  const steps = body.checklist.map((s) => `<li>${s.done ? "✓" : "○"} ${html(s.nameEn)}${s.nameAr ? ` <span dir="rtl" lang="ar">${html(s.nameAr)}</span>` : ""}${s.required && !body.imported ? " (required)" : ""}</li>`).join("");
+  const notes = body.notes.map((n) => `<li><p><strong>${html(TYPE_LABEL[n.type])}</strong>${n.checklistName ? ` · ${html(n.checklistName)}` : ""}${n.personName ? ` · ${html(n.personName)}` : ""} · <time datetime="${html(n.createdAt)}">${html(when(n.createdAt))}</time>${n.author ? ` by ${html(n.author)}` : ""}${n.edited ? " (edited)" : ""}</p><p style="white-space:pre-wrap">${html(n.text)}</p>${body.imported ? "" : `<form method="post" action="/recruit/staff/notes/${html(n.noteId)}/remove"><input type="hidden" name="requestId" value="${html(body.requestId)}"><button class="button" type="submit">Remove</button></form>`}</li>`).join("");
   const select = (name: string, options: readonly [string, string][], blank: string) => `<select id="${name}" name="${name}"><option value="">${html(blank)}</option>${options.map(([v, l]) => `<option value="${html(v)}">${html(l)}</option>`).join("")}</select>`;
-  return `<main id="main" class="profile-main"><h1>${html(body.title)}: notes<span class="accent">.</span></h1><section><h2>Checklist</h2>${steps ? `<ul>${steps}</ul><p>${body.requiredRemaining} required step${body.requiredRemaining === 1 ? "" : "s"} left.</p>` : "<p>No checklist steps are set up.</p>"}</section><section><h2>Add a note</h2><form method="post" action="/recruit/staff/requests/${html(body.requestId)}/notes"><p><label for="type">Type</label> <select id="type" name="type">${NOTE_TYPES.map((t) => `<option value="${t}">${html(TYPE_LABEL[t])}</option>`).join("")}</select></p><p><label for="checklistItemId">Checklist step</label> ${select("checklistItemId", body.checklist.map((s) => [s.itemId, s.nameEn]), "None")}</p>${cards.length ? `<p><label for="cardId">Person</label> ${select("cardId", cards.map((c) => [c.cardId, c.name ?? "Unnamed person"]), "The whole request")}</p>` : ""}<p><label for="text">Note</label><br><textarea id="text" name="text" required maxlength="5000"></textarea></p><button class="button primary" type="submit">Add note</button></form></section><section><h2>Notes</h2>${notes ? `<ol>${notes}</ol>` : "<p>No notes yet.</p>"}</section><p><a class="text-link" href="/recruit/staff/requests/${html(body.requestId)}">Back to the pipeline</a></p></main>`;
+  // An imported request's notes are legacy history: no add or remove, and no step left to do.
+  const checklist = body.imported
+    ? `<p>Imported from legacy StudentHub. These notes are read-only history: nothing can be added, edited or removed.</p><section><h2>Checklist steps legacy notes recorded</h2>${steps ? `<ul>${steps}</ul>` : "<p>None.</p>"}</section>`
+    : `<section><h2>Checklist</h2>${steps ? `<ul>${steps}</ul><p>${body.requiredRemaining} required step${body.requiredRemaining === 1 ? "" : "s"} left.</p>` : "<p>No checklist steps are set up.</p>"}</section>`;
+  const addNote = body.imported ? "" : `<section><h2>Add a note</h2><form method="post" action="/recruit/staff/requests/${html(body.requestId)}/notes"><p><label for="type">Type</label> <select id="type" name="type">${NOTE_TYPES.map((t) => `<option value="${t}">${html(TYPE_LABEL[t])}</option>`).join("")}</select></p><p><label for="checklistItemId">Checklist step</label> ${select("checklistItemId", body.checklist.map((s) => [s.itemId, s.nameEn]), "None")}</p>${cards.length ? `<p><label for="cardId">Person</label> ${select("cardId", cards.map((c) => [c.cardId, c.name ?? "Unnamed person"]), "The whole request")}</p>` : ""}<p><label for="text">Note</label><br><textarea id="text" name="text" required maxlength="5000"></textarea></p><button class="button primary" type="submit">Add note</button></form></section>`;
+  return `<main id="main" class="profile-main"><h1>${html(body.title)}: notes<span class="accent">.</span></h1>${checklist}${addNote}<section><h2>Notes</h2>${notes ? `<ol>${notes}</ol>` : "<p>No notes yet.</p>"}</section><p><a class="text-link" href="/recruit/staff/requests/${html(body.requestId)}">Back to the pipeline</a></p></main>`;
 }
 
 function renderRequestNote(body: RequestNotesBody, note: NoteView): string {

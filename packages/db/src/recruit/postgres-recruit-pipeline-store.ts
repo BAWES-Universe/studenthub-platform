@@ -55,7 +55,7 @@ export type RecruitMoveResult = { kind: "moved"; stage: Stage } | { kind: "not_f
 export interface RecruitPipelineCardRecord { id: string; person_principal_id: string | null; fulltimer_id: string | null; person_name: string | null; stage: Stage; updated_at: string }
 export interface RecruitPipelineEventRecord { card_id: string; from_stage: Stage | null; to_stage: Stage; actor_name: string | null; at: string }
 export interface RecruitPipelineDetail {
-  readonly request: { id: string; org_id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null };
+  readonly request: { id: string; org_id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | null; imported: boolean };
   readonly cards: readonly RecruitPipelineCardRecord[];
   readonly events: readonly RecruitPipelineEventRecord[];
   readonly canAssign: boolean;
@@ -65,8 +65,8 @@ export interface RecruitPipelineDetail {
   readonly recruiters: readonly { principal_id: string; name: string | null }[];
 }
 
-type Locked = { id: string; org_id: string; store_id: string | null; status: RequestStatus; headcount: number; assigned_recruiter_principal_id: string | null; period_start: string | null; period_end: string | null };
-const LOCK_REQUEST = "SELECT id, org_id, store_id, status, headcount, assigned_recruiter_principal_id, to_char(period_start,'YYYY-MM-DD') AS period_start, to_char(period_end,'YYYY-MM-DD') AS period_end FROM recruit_requests WHERE id = $1::uuid FOR UPDATE";
+type Locked = { id: string; org_id: string; store_id: string | null; imported: boolean; status: RequestStatus; headcount: number; assigned_recruiter_principal_id: string | null; period_start: string | null; period_end: string | null };
+const LOCK_REQUEST = "SELECT id, org_id, store_id, legacy_request_uuid IS NOT NULL AS imported, status, headcount, assigned_recruiter_principal_id, to_char(period_start,'YYYY-MM-DD') AS period_start, to_char(period_end,'YYYY-MM-DD') AS period_end FROM recruit_requests WHERE id = $1::uuid FOR UPDATE";
 
 export class PostgresRecruitPipelineStore {
   readonly #pool: pg.Pool;
@@ -119,7 +119,8 @@ export class PostgresRecruitPipelineStore {
       if (!this.options.assignDecision(await this.#grants(c, principalId, true))) return { rollback: { kind: "not_found" } };
       const request = (await c.query<Locked>(LOCK_REQUEST, [requestId])).rows[0];
       if (!request) return { rollback: { kind: "not_found" } };
-      if (request.status === "closed") return { rollback: { kind: "request_closed" } };
+      // An imported request keeps the recruiter legacy recorded (0462): it is read-only like a closed one.
+      if (request.status === "closed" || request.imported) return { rollback: { kind: "request_closed" } };
       if (!this.options.recruiterEligible(await this.#grants(c, recruiterId, true))) return { rollback: { kind: "recruiter_ineligible" } };
       await c.query("UPDATE recruit_requests SET assigned_recruiter_principal_id = $2::text, assigned_at = COALESCE(assigned_at, clock_timestamp()), updated_at = clock_timestamp() WHERE id = $1::uuid", [requestId, recruiterId]);
       return { kind: "assigned" };
@@ -141,7 +142,8 @@ export class PostgresRecruitPipelineStore {
       if (!request) return { rollback: { kind: "not_found" } };
       const callerGrants = await this.#grants(c, principalId, true), isLead = this.options.leadDecision(callerGrants), isRecruiter = this.options.recruiterEligible(callerGrants);
       if (!this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter)) return { rollback: { kind: "not_found" } };
-      if (!this.options.acceptsCards(request.status)) return { rollback: { kind: "request_not_open" } };
+      // An imported request is legacy history (0462): it takes no new card, whatever its status.
+      if (!this.options.acceptsCards(request.status) || request.imported) return { rollback: { kind: "request_not_open" } };
       const exists = subject.column === "person_principal_id"
         ? (await c.query("SELECT 1 FROM principals WHERE id = $1::text FOR SHARE", [subject.id])).rowCount === 1 && this.options.candidateDecision(await this.#grants(c, subject.id, true))
         : (await c.query("SELECT 1 FROM recruit_fulltimers WHERE id = $1::uuid AND archived_at IS NULL FOR SHARE", [subject.id])).rowCount === 1;
@@ -169,6 +171,8 @@ export class PostgresRecruitPipelineStore {
       const card = (await c.query<{ stage: Stage; person_principal_id: string | null }>("SELECT stage, person_principal_id FROM recruit_pipeline_cards WHERE id = $1::uuid FOR UPDATE", [cardId])).rows[0]!;
       const callerGrants = await this.#grants(c, principalId, true), isLead = this.options.leadDecision(callerGrants), isRecruiter = this.options.recruiterEligible(callerGrants);
       if (!this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter)) return { rollback: { kind: "not_found" } };
+      // Cards on an imported request are legacy history (0462): no move, withdrawing included.
+      if (request.imported) return { rollback: { kind: "refused", stage: card.stage } };
       if (!this.options.transitionAllowed(card.stage, to)) return { rollback: { kind: "refused", stage: card.stage } };
       // A closed request records no new hire, even from a card left at offered.
       if (to === "placed" && request.status === "closed") return { rollback: { kind: "refused", stage: card.stage } };
@@ -207,15 +211,17 @@ export class PostgresRecruitPipelineStore {
     // Staff who assign see every pipeline; a recruiter (with no staff grant) sees the one they are assigned to.
     if (!canAssign && !isRecruiter) return null;
     const found = (await this.#pool.query<RecruitPipelineDetail["request"] & { has_store: boolean }>(
-      `SELECT r.store_id IS NOT NULL AS has_store, r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
+      `SELECT r.store_id IS NOT NULL AS has_store, r.legacy_request_uuid IS NOT NULL AS imported, r.id, r.org_id, o.name AS org_name, s.name AS store_name, r.position_title, r.headcount, r.status, r.assigned_recruiter_principal_id,
         COALESCE(pp.display_name, p.display_name) AS recruiter_name, r.assigned_at
        FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        LEFT JOIN principals p ON p.id = r.assigned_recruiter_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = r.assigned_recruiter_principal_id
        WHERE r.id = $1::uuid`, [requestId])).rows[0];
     if (!found) return null;
     const { has_store: hasStore, ...request } = found;
-    const canMove = this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter);
-    if (!canAssign && !canMove) return null;
+    const authority = this.options.authority(principalId, request.assigned_recruiter_principal_id, isLead, isRecruiter);
+    if (!canAssign && !authority) return null;
+    // An imported request is read here and changed nowhere (0462).
+    const canMove = authority && !request.imported;
     const [cards, events, recruiters] = await Promise.all([
       this.#pool.query<RecruitPipelineCardRecord>(
         `SELECT c.id, c.person_principal_id, c.fulltimer_id, COALESCE(pp.display_name, p.display_name, f.name) AS person_name, c.stage, c.updated_at
@@ -235,7 +241,7 @@ export class PostgresRecruitPipelineStore {
     const eligible = new Map<string, string | null>();
     if (canAssign) for (const row of recruiters.rows) if (this.options.recruiterEligible([row])) eligible.set(row.principal_id, row.name);
     return {
-      request, cards: cards.rows, events: events.rows, canAssign: canAssign && request.status !== "closed", canMove,
+      request, cards: cards.rows, events: events.rows, canAssign: canAssign && request.status !== "closed" && !request.imported, canMove,
       // An imported company-level request has no store to place into, so "placed" is not offered for people there.
       canPlacePeople: this.options.placement.available !== false && hasStore,
       recruiters: [...eligible].map(([principal_id, name]) => ({ principal_id, name })),
