@@ -83,6 +83,7 @@
     ".github/coordinator/test/merge-readiness.test.mjs",
     ".github/coordinator/test/push-broker-gitconfig.test.mjs",
     ".github/coordinator/test/push-broker.test.mjs",
+    ".github/coordinator/test/queue-self-land.test.mjs",
     ".github/coordinator/test/receipt-clock.test.mjs",
     ".github/coordinator/test/receipt-state.test.mjs",
     ".github/coordinator/test/repo-scope-mutations.test.mjs",
@@ -5085,7 +5086,18 @@
     "SHU-226 CONTINUATION: an unreadable continuation writes nothing and leaves the episode stopped",
     "COMMENT_CONTINUATIONS completeness: a continued thread page without pageInfo or a boolean hasNextPage fails closed on the board, in the tick and in the strict read; an uncontinued card is unchanged",
     "COMMENT_CONTINUATIONS completeness: merge readiness on a continued card whose thread page lacks pageInfo or a boolean hasNextPage records no attempt and merges nothing",
-    "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker"
+    "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker",
+    "Queue self-land Q1: a passed queue config pull request with green checks is squash-merged at its exact head",
+    "Queue self-land Q2: behind main, it is brought up to main and merged at the new head, its own files still the passed blobs",
+    "Queue self-land Q2b: a pull request already carried up to main by an earlier attempt still lands on its passed claim",
+    "Queue self-land Q3: a pull request with coordinator code, or files the review did not pass, is never landed",
+    "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config turns it on",
+    "Queue self-land Q5: red checks end the passed head's attempts, reported once, and nothing is merged",
+    "Queue self-land Q6: main changing one of its own files stops before any update, and a conflict is never resolved",
+    "Queue self-land Q7: a wait that times out leaves a later attempt, at most three per passed head",
+    "Queue self-land Q8: an attempt another worker has in flight is passed over, and a pause stops before anything is claimed",
+    "Queue self-land Q9: main moving between the green read and the merge sends another round, never a stale merge",
+    "Queue self-land Q10: the listing and file rules hold on their own"
   ],
   "requirements": [
     {
@@ -35974,6 +35986,50 @@
     },
     {
       "name": "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q1: a passed queue config pull request with green checks is squash-merged at its exact head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q2: behind main, it is brought up to main and merged at the new head, its own files still the passed blobs",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q2b: a pull request already carried up to main by an earlier attempt still lands on its passed claim",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q3: a pull request with coordinator code, or files the review did not pass, is never landed",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config turns it on",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q5: red checks end the passed head's attempts, reported once, and nothing is merged",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q6: main changing one of its own files stops before any update, and a conflict is never resolved",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q7: a wait that times out leaves a later attempt, at most three per passed head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q8: an attempt another worker has in flight is passed over, and a pause stops before anything is claimed",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q9: main moving between the green read and the merge sends another round, never a stale merge",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q10: the listing and file rules hold on their own",
       "capabilities": []
     }
   ],
