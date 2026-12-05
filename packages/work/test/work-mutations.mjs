@@ -41,7 +41,7 @@ const mutations = [
   ["an approved-expense action names the revision read", 'if (expense.revision !== revision)\n            return refused("stale");\n        const closed = await this.#store.closeExpense(expense.id, revision,', "const closed = await this.#store.closeExpense(expense.id, expense.revision,", "STAFF_EXPENSE_STATE", requests, requestsSuite],
   ["reimbursing is for admins and operator finance", 'if (!who.admin && !who.finance)\n            return refused("forbidden");', "", "STAFF_EXPENSE_REIMBURSE", requests, requestsSuite],
   ["only a reimbursable expense is reimbursed", 'if (expense.status === "approved" && !expense.reimbursable)\n            return refused("not_reimbursable");', "", "STAFF_EXPENSE_REIMBURSE", requests, requestsSuite],
-  ["operator finance needs a subtree grant", '&& OPERATOR_ORG_IDS.includes(g.orgId) && g.scope === "subtree");\n}\nconst AMOUNT', '&& OPERATOR_ORG_IDS.includes(g.orgId));\n}\nconst AMOUNT', "STAFF_EXPENSE", requests, requestsSuite],
+  ["operator finance needs a subtree grant", 'g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId) && g.scope === "subtree");', 'g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId));', "STAFF_EXPENSE", requests, requestsSuite],
   ["finance counts only on the operator organization", 'g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId)', 'g.role === "finance"', "STAFF_EXPENSE", requests, requestsSuite],
   ["VAT is at most the amount", "amountMillis(vat) > amountMillis(amount)", "false", "STAFF_EXPENSE", requests, requestsSuite],
   ["an amount is above zero", "if (!options.zero && /^0$/.test(whole) && /^0*$/.test(fraction))", "if (false)", "STAFF_EXPENSE", requests, requestsSuite],
