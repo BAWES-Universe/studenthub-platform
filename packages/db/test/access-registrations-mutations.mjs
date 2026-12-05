@@ -14,6 +14,8 @@ const mutations = [
     "INSERT INTO organization_status_overrides (org_id, status) VALUES ($1, 'active')", "SELECT $1::text"],
   ["make a paused person an owner", "A7_REVIEW",
     "SELECT 1 FROM account_pauses WHERE principal_id = $1 AND resumed_at IS NULL", "SELECT 1 FROM account_pauses WHERE principal_id = $1 AND false"],
+  ["read the newest registration instead of the one asked for", "A7_GET",
+    "FROM ${FROM} WHERE r.id = $1`", "FROM ${FROM} WHERE $1::uuid IS NOT NULL ORDER BY r.submitted_at DESC LIMIT 1`"],
 ];
 const original = await readFile(store, "utf8");
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
