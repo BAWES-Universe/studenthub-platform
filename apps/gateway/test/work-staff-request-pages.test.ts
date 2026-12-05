@@ -160,6 +160,13 @@ test("STAFF_REQUEST_PAGES claims, edits and cancels an expense at the revision t
   assert.match(invalid.html, /name="revision" value="3">[\s\S]*name="supplier" value="Typed"/);
   assert.doesNotMatch(invalid.html, /Your changes, not saved/);
   assert.equal((await post("/me/work/expenses", "supplier=x&revision=3")).status, 400);
+  // Someone else's claim is never edited from My expenses, even by an admin the service would allow.
+  const theirs: unknown[][] = [];
+  assert.equal((await post(`/me/work/expenses/${OTHERS}`, "revision=3&supplier=Cab&category=meals&purchaseDate=2026-12-02&amount=9&currencyCode=KWD", {}, theirs)).status, 404);
+  assert.deepEqual(theirs.filter((c) => c[0] === "editExpense"), []);
+  // The longest description in any script fits the form limit.
+  const cjk = await post("/me/work/expenses", `supplier=Taxi&category=travel&purchaseDate=2026-12-01&amount=1&currencyCode=KWD&reimbursable=yes&description=${encodeURIComponent("界".repeat(4000))}`);
+  assert.equal(cjk.status, 303);
   assert.equal((await post(`/me/work/expenses/${EXPENSE_ID}`, "revision=3", { origin: "https://evil.test.invalid" })).status, 403);
 });
 
