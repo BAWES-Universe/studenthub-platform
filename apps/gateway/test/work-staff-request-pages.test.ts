@@ -10,12 +10,12 @@ import type { WorkHttpServices } from "../src/work/http.js";
 const SESSION = "t".repeat(43), ORIGIN = "https://studenthub.test.invalid";
 const LEAVE_ID = "11111111-1111-4111-8111-111111111111", EXPENSE_ID = "22222222-2222-4222-8222-222222222222", OTHERS = "33333333-3333-4333-8333-333333333333";
 
-interface World { language?: "en" | "ar"; forbidden?: boolean; refuse?: string; status?: string; more?: boolean }
+interface World { language?: "en" | "ar"; forbidden?: boolean; refuse?: string; status?: string; more?: boolean; current?: Record<string, unknown> }
 function services(calls: unknown[][], world: World = {}): WorkHttpServices {
   const refused = (code = "forbidden") => ({ kind: "refused", code });
   const leave = { id: LEAVE_ID, staffId: "actor", kind: "sick", fromDate: "2026-12-06", toDate: "2026-12-07", note: "Flu <fever>", status: world.status ?? "pending" };
   const expense = (over: Record<string, unknown> = {}) => ({ id: EXPENSE_ID, staffId: "actor", supplier: "Taxi & Co", category: "travel", purchaseDate: "2026-12-01", amount: "12.500", currencyCode: "KWD",
-    vat: null, reimbursable: true, description: "Airport", status: world.status ?? "pending", revision: 3, ...over });
+    vat: null, reimbursable: true, description: "Airport", status: world.status ?? "pending", revision: 3, ...world.current, ...over });
   const answer = (ok: unknown) => async (...a: unknown[]) => { calls.push(a); return world.forbidden ? refused() : world.refuse ? refused(world.refuse) : ok; };
   return {
     personFor: async (id: string) => id === SESSION ? "actor" : undefined,
@@ -99,6 +99,7 @@ test("STAFF_REQUEST_PAGES asks for leave and withdraws it, with a same-origin fo
     ["withdrawLeave", "actor", LEAVE_ID],
   ]);
   assert.match((await request("/me/work/leave?done=withdrawn")).html, /Your leave request was withdrawn\./);
+  for (const key of ["constructor", "toString", "__proto__"]) assert.equal((await request(`/me/work/leave?done=${key}`)).status, 200, key);
   const crossOrigin: unknown[][] = [];
   assert.equal((await post("/me/work/leave", "kind=sick", { origin: "https://evil.test.invalid" }, crossOrigin)).status, 403);
   assert.equal((await post(`/me/work/leave/${LEAVE_ID}/withdraw`, "", { site: "cross-site" }, crossOrigin)).status, 403);
@@ -135,13 +136,24 @@ test("STAFF_REQUEST_PAGES claims, edits and cancels an expense at the revision t
   await post(`/me/work/expenses/${EXPENSE_ID}/withdraw`, "revision=0", {}, odd);
   await post(`/me/work/expenses/${EXPENSE_ID}/withdraw`, "revision=3.0", {}, odd);
   assert.deepEqual(odd.map((c) => c[3]), [undefined, undefined]);
-  const stale = await post(`/me/work/expenses/${EXPENSE_ID}`, "revision=2&supplier=Typed&category=meals&purchaseDate=2026-12-02&amount=9&currencyCode=KWD", { world: { refuse: "stale" } });
+  // Someone changed the amount and description while the form was open: nothing typed is lost or reapplied.
+  const typed = "revision=3&supplier=Typed&category=meals&purchaseDate=2026-12-02&amount=9.250&currencyCode=KWD&description=My+lunch";
+  const stale = await post(`/me/work/expenses/${EXPENSE_ID}`, typed, { world: { refuse: "stale", current: { revision: 4, amount: "15.000", description: "Airport and back" } } });
   assert.equal(stale.status, 409);
-  assert.match(stale.html, /changed since you opened it[\s\S]*name="supplier" value="Taxi &amp; Co"/);
-  assert.doesNotMatch(stale.html, /Typed/);
-  const invalid = await post(`/me/work/expenses/${EXPENSE_ID}`, "revision=3&supplier=Typed&category=meals&purchaseDate=2026-12-02&amount=-1&currencyCode=KWD", { world: { refuse: "invalid_input" } });
+  assert.match(stale.html, /changed since you opened it[\s\S]*KWD 15.000[\s\S]*Airport and back[\s\S]*Your changes, not saved[\s\S]*Typed[\s\S]*Meals[\s\S]*9.250[\s\S]*My lunch/);
+  // The form is the expense as it is now, at its current revision: saving the typed changes again takes a fresh save.
+  assert.match(stale.html, /name="revision" value="4">[\s\S]*name="supplier" value="Taxi &amp; Co"[\s\S]*name="amount" inputmode="decimal" value="15.000"/);
+  assert.doesNotMatch(stale.html, /value="Typed"|value="9.250"|name="revision" value="3"/);
+  // Approved while the form was open: the changes stay visible, and nothing offers to save them.
+  const decided = await post(`/me/work/expenses/${EXPENSE_ID}`, typed, { world: { refuse: "not_pending", status: "approved", current: { revision: 3 } } });
+  assert.equal(decided.status, 409);
+  assert.match(decided.html, /already been decided[\s\S]*Approved[\s\S]*Your changes, not saved[\s\S]*9.250[\s\S]*Only an expense waiting for a decision/);
+  assert.doesNotMatch(decided.html, /name="revision"|method="post"/);
+  const invalid = await post(`/me/work/expenses/${EXPENSE_ID}`, "revision=3&supplier=Typed&category=meals&purchaseDate=2026-12-02&amount=-1&currencyCode=KWD", { world: { refuse: "invalid_input", current: { revision: 5 } } });
   assert.equal(invalid.status, 400);
-  assert.match(invalid.html, /name="supplier" value="Typed"/);
+  // An invalid edit refills the form at the revision that was sent, not the latest one.
+  assert.match(invalid.html, /name="revision" value="3">[\s\S]*name="supplier" value="Typed"/);
+  assert.doesNotMatch(invalid.html, /Your changes, not saved/);
   assert.equal((await post("/me/work/expenses", "supplier=x&revision=3")).status, 400);
   assert.equal((await post(`/me/work/expenses/${EXPENSE_ID}`, "revision=3", { origin: "https://evil.test.invalid" })).status, 403);
 });

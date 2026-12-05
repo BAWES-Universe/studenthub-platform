@@ -198,7 +198,7 @@ export async function handleStaffRequestReviewPages(req: IncomingMessage, res: S
     const reviewer = await svc.reviewer(actor);
     if (leave ? !reviewer.admin : !reviewer.admin && !reviewer.finance) { req.resume(); write(res, ...plain(403, ...(leave ? t.adminsOnly : t.reviewersOnly), c)); return true; }
     const done = url.searchParams.get("done");
-    const success: Message = done && t.done[done] ? { kind: "success", text: t.done[done]! } : null;
+    const success: Message = done && Object.hasOwn(t.done, done) ? { kind: "success", text: t.done[done]! } : null;
 
     if (req.method === "GET") {
       if (leaveStep || expenseStep) { write(res, ...plain(405, ...t.badForm, c)); return true; }

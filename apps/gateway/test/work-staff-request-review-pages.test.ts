@@ -154,6 +154,7 @@ test("STAFF_REQUEST_REVIEW each expense step names its state and the revision re
   assert.equal((await post(`/work/staff-expenses/${EXPENSE_ID}/approve`, "revision=4&status=approved")).status, 400);
   assert.equal((await post(`/work/staff-expenses/${EXPENSE_ID}/reimburse`, "revision=4", { as: FINANCE, origin: "https://evil.test.invalid" })).status, 403);
   assert.match((await request(`/work/staff-expenses/${EXPENSE_ID}?done=reimbursed`)).html, /It was marked as paid back\./);
+  for (const key of ["constructor", "hasOwnProperty"]) assert.equal((await request(`/work/staff-expenses/${EXPENSE_ID}?done=${key}`)).status, 200, key);
 });
 
 test("STAFF_REQUEST_REVIEW the staff time screen links here only when switched on", async () => {

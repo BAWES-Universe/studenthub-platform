@@ -53,6 +53,8 @@ const en = {
   yes: "Yes", no: "No", reimbursableLabel: "Paid back to you",
   edit: "Change this expense", save: "Save changes", cancelExpense: "Cancel this expense",
   pendingOnly: "Only an expense waiting for a decision can be changed or cancelled.",
+  attemptTitle: "Your changes, not saved",
+  attemptNote: "Nothing was saved. Compare them with the expense as it is now above, and save again if you still want them.",
   done: { leave: "Your leave request was sent.", withdrawn: "Your leave request was withdrawn.", expense: "Your expense was sent.", saved: "Your changes were saved.", cancelled: "Your expense was cancelled." } as Record<string, string>,
   refused: {
     forbidden: "Only StudentHub staff ask for leave and claim expenses here.",
@@ -94,6 +96,8 @@ const ar: RequestCopy = {
   yes: "نعم", no: "لا", reimbursableLabel: "يُرد إليك",
   edit: "عدّل هذا المصروف", save: "حفظ التعديلات", cancelExpense: "ألغِ هذا المصروف",
   pendingOnly: "لا يمكن تعديل المصروف أو إلغاؤه إلا وهو بانتظار القرار.",
+  attemptTitle: "تعديلاتك، لم تُحفظ",
+  attemptNote: "لم يُحفظ شيء. قارنها بالمصروف كما هو الآن أعلاه، واحفظ مرة أخرى إن كنت ما زلت تريدها.",
   done: { leave: "تم إرسال طلب الإجازة.", withdrawn: "تم سحب طلب الإجازة.", expense: "تم إرسال المصروف.", saved: "تم حفظ التعديلات.", cancelled: "تم إلغاء المصروف." },
   refused: {
     forbidden: "يطلب موظفو StudentHub فقط الإجازات ويقدّمون المصروفات هنا.",
@@ -190,7 +194,21 @@ ${e.vat !== null ? `<dt>${esc(t.vat)}</dt><dd>${esc(t.money(e.vat, e.currencyCod
 ${e.description ? `<dt>${esc(t.description)}</dt><dd>${esc(e.description)}</dd>` : ""}${extra}<dt>${esc(t.expenseColumns[4]!)}</dt><dd>${esc(t.expenseStatus[e.status])}</dd></dl>`;
 }
 
-export async function renderExpense(services: WorkHttpServices, actor: string, id: string, message: Message, values: Values | null, c: WorkCopy): Promise<{ status: number; html: string }> {
+/** What the person typed in an edit that wasn't saved, shown read-only beside the expense as it is now. */
+function attemptCard(t: RequestCopy, a: Values): string {
+  const row = (label: string, value: string | undefined) => value ? `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>` : "";
+  const category = (EXPENSE_CATEGORIES as readonly string[]).includes(a.category ?? "") ? t.categories[a.category as ExpenseCategory] : a.category;
+  return `<section class="p-card" aria-labelledby="attempt-heading"><h2 id="attempt-heading">${esc(t.attemptTitle)}</h2><p>${esc(t.attemptNote)}</p><dl>`
+    + row(t.supplier, a.supplier) + row(t.category, category) + row(t.purchaseDate, a.purchaseDate) + row(t.amount, a.amount) + row(t.currency, a.currencyCode)
+    + row(t.vat, a.vat) + row(t.reimbursableLabel, a.reimbursable === "yes" ? t.yes : t.no) + row(t.description, a.description) + `</dl></section>`;
+}
+
+/**
+ * One of the person's own expenses. `values` refills the edit form after a refused edit, bound to the revision
+ * that was sent (so saving it again is refused if the expense moved); `attempt` is an edit that lost a race,
+ * shown read-only while the form shows the expense as it is now, so nothing typed is lost or silently reapplied.
+ */
+export async function renderExpense(services: WorkHttpServices, actor: string, id: string, message: Message, values: Values | null, c: WorkCopy, attempt: Values | null = null): Promise<{ status: number; html: string }> {
   const t = requestCopy(c);
   const read = await services.staffRequests!.expense(actor, id);
   if (read.kind === "refused") return read.code === "forbidden" ? { status: 403, html: plain(403, ...t.staffOnly, c)[1] } : { status: 404, html: plain(404, ...t.notFound, c)[1] };
@@ -199,11 +217,12 @@ export async function renderExpense(services: WorkHttpServices, actor: string, i
   const e = read.expense;
   const facts = expenseFacts(e, c);
   const revision = `<input type="hidden" name="revision" value="${e.revision}">`;
+  const sent = values?.revision !== undefined ? `<input type="hidden" name="revision" value="${esc(values.revision)}">` : revision;
   const actions = e.status === "pending"
-    ? `<form method="post" action="${EXPENSES}/${esc(e.id)}" class="p-card" aria-labelledby="edit-heading"><h2 id="edit-heading">${esc(t.edit)}</h2>${revision}${expenseFields(t, values ?? valuesOf(e))}<button class="p-button" type="submit">${esc(t.save)}</button></form>
+    ? `<form method="post" action="${EXPENSES}/${esc(e.id)}" class="p-card" aria-labelledby="edit-heading"><h2 id="edit-heading">${esc(t.edit)}</h2>${sent}${expenseFields(t, values ?? valuesOf(e))}<button class="p-button" type="submit">${esc(t.save)}</button></form>
 <form method="post" action="${EXPENSES}/${esc(e.id)}/withdraw" class="p-card">${revision}<button type="submit">${esc(t.cancelExpense)}</button></form>`
     : `<p>${esc(t.pendingOnly)}</p>`;
-  return { status: 200, html: shell(t.expenseTitle, `${message ? notice(message.kind, message.text) : ""}<section class="p-card">${facts}</section>${actions}`, c) };
+  return { status: 200, html: shell(t.expenseTitle, `${message ? notice(message.kind, message.text) : ""}<section class="p-card">${facts}</section>${attempt ? attemptCard(t, attempt) : ""}${actions}`, c) };
 }
 
 const EXPENSE_FIELDS = ["supplier", "category", "purchaseDate", "amount", "currencyCode", "vat", "reimbursable", "description"] as const;
@@ -232,7 +251,7 @@ export async function handleStaffRequestPages(req: IncomingMessage, res: ServerR
     const forbidden = () => write(res, ...plain(403, ...t.staffOnly, c));
     const [, leave, leaveId, leaveAction, expenses, expenseId, expenseAction] = match;
     const done = url.searchParams.get("done");
-    const success: Message = done && t.done[done] ? { kind: "success", text: t.done[done]! } : null;
+    const success: Message = done && Object.hasOwn(t.done, done) ? { kind: "success", text: t.done[done]! } : null;
 
     if (req.method === "GET") {
       if (leaveAction || expenseAction) { write(res, ...plain(405, ...t.badForm, c)); return true; }
@@ -281,8 +300,10 @@ export async function handleStaffRequestPages(req: IncomingMessage, res: ServerR
       const result = await svc.editExpense(actor, expenseId, revisionOf(form.revision), expenseInput(form));
       if (result.kind === "edited") { redirect(res, `${EXPENSES}/${expenseId}?done=saved`); return true; }
       if (result.code === "forbidden") { forbidden(); return true; }
-      // A stale edit shows the claim as it is now, not the typed values over it.
-      const { html } = await renderExpense(services, actor, expenseId, { kind: "error", text: t.refused[result.code] }, result.code === "invalid_input" ? form : null, c);
+      // An invalid edit refills the form at the revision sent. An edit that lost a race (stale, or decided meanwhile)
+      // shows the expense as it is now with the typed changes beside it, read-only, for a fresh save.
+      const invalid = result.code === "invalid_input";
+      const { html } = await renderExpense(services, actor, expenseId, { kind: "error", text: t.refused[result.code] }, invalid ? form : null, c, invalid ? null : form);
       write(res, statusFor(result.code), html);
       return true;
     }
