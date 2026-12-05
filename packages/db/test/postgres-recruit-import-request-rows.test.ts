@@ -114,9 +114,15 @@ test("RECRUIT_IMPORT_REQUESTS_RECONCILE: the receipt and live parity are separat
   const only = (uuids: string[]) => plan.filter((r) => uuids.includes(r.legacyUuid));
   const ok = await store.reconcileRequests(only([a.request_uuid, b.request_uuid, d.request_uuid]));
   assert.deepEqual([ok.missing, ok.changed, ok.held, ok.edited, ok.archived, ok.present, ok.liveMatchesPlan], [[], [], [], [], [], 3, true]);
-  // The company moves an imported request on: the receipt still matches, live parity does not.
+  // The company cannot move an imported request on (0462); a write that bypasses the rule still shows in live parity,
+  // while the receipt still matches.
   const id = (await pool.query("SELECT id FROM recruit_requests WHERE legacy_request_uuid = $1", [d.request_uuid])).rows[0].id;
-  assert.equal((await requests.transition(OWNER, id, "closed", "cancelled")).kind, "transitioned");
+  assert.deepEqual(await requests.transition(OWNER, id, "closed", "cancelled"), { kind: "refused", status: "open" });
+  const raw = await pool.connect();
+  try {
+    await raw.query("SET session_replication_role = replica");
+    await raw.query("UPDATE recruit_requests SET status = 'closed', close_reason = 'cancelled' WHERE id = $1", [id]);
+  } finally { await raw.query("RESET session_replication_role"); raw.release(); }
   const moved = planOf([{ ...b, request_priority: 4 }]);
   const live = await store.reconcileRequests([...only([a.request_uuid, d.request_uuid]), ...moved]);
   assert.deepEqual([live.missing, live.changed, live.edited, live.liveMatchesPlan], [[], [b.request_uuid], [d.request_uuid], false]);
