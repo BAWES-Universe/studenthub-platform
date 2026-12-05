@@ -70,8 +70,9 @@ async function native(orgId: string, owner: string, storeId: string) {
 /** A card as the importer writes it on an imported request (a legacy key, 0462), or a native one. */
 const card = async (requestId: string, personId: string, stage = "suggested", legacy = false) => {
   const id = randomUUID();
-  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, $4, $5)",
-    [id, requestId, personId, stage, legacy ? `sug-${randomUUID()}` : null]);
+  // An imported card carries its digest and legacy status (0463): 1 suggested, 3 offered.
+  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid, legacy_digest, legacy_status) VALUES($1, $2, $3, $4, $5, $6, $7)",
+    [id, requestId, personId, stage, legacy ? `sug-${randomUUID()}` : null, legacy ? "e".repeat(64) : null, legacy ? ({ suggested: 1, offered: 3 } as Record<string, number>)[stage] ?? null : null]);
   return id;
 };
 
@@ -162,8 +163,9 @@ test("RECRUIT_IMPORT_REQUEST_RULES: only an imported request may lack a store; t
     VALUES($1, $2, NULL, 'x', 'x', 'x', 'part_time', 1, 'open', ' bad')`, [randomUUID(), a.orgId]), (e) => code(e) === "23514");
   const key = `sug-${randomUUID()}`, candidate = await person(), other = await person();
   const first = randomUUID();
-  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, 'suggested', $4)", [first, req.id, candidate, key]);
-  await assert.rejects(pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, 'suggested', $4)", [randomUUID(), req.id, other, key]), (e) => code(e) === "23505");
+  const imp = "INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid, legacy_digest, legacy_status) VALUES($1, $2, $3, 'suggested', $4, 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 1)";
+  await pool.query(imp, [first, req.id, candidate, key]);
+  await assert.rejects(pool.query(imp, [randomUUID(), req.id, other, key]), (e) => code(e) === "23505");
   const cols = (await pool.query<{ table_name: string; column_name: string }>(`SELECT table_name, column_name FROM information_schema.columns
     WHERE column_name IN ('legacy_request_uuid','legacy_suggestion_uuid','legacy_invitation_uuid','legacy_interview_uuid','legacy_evaluation_uuid') ORDER BY 1`)).rows;
   assert.deepEqual(cols.map((c) => `${c.table_name}.${c.column_name}`), [

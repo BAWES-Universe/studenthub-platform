@@ -18,9 +18,14 @@
 // - Fields go through the recruit lane's own form rules (`parseRequestFields`), so an imported request
 //   is one a company could have saved. A request that fails them is reported with a rule code, never
 //   repaired or half imported.
-// - Not carried here: the assigned recruiter (`staff_id`, the pipeline slice R2), the request's skills,
-//   nationality, contact, fees, follow-up interval, feedback, additional info and the per-status times.
-//   The target has no field for them in R1.
+// - The recruiter legacy recorded (`staff_id`, `request_assigned_at`, recruit slice R2) is written at
+//   insert as the request's legacy recruiter (0463), never as its live assignee: it is history and grants
+//   no read or write on the request or its people, whatever the person holds today. The staff member
+//   resolves through the M-5 one-to-one rule (`resolveStaff`). Anything else leaves the request with no
+//   legacy recruiter and a code (`recruiter_unresolved`, `recruiter_no_time`, `recruiter_bad_time`), and
+//   the request is still imported. A missing legacy assignment time is never replaced by the current time.
+// - Not carried here: the request's skills, nationality, contact, fees, follow-up interval, feedback,
+//   additional info and the per-status times. The target has no field for them.
 //
 // Reports and receipts carry legacy references and rule codes only: no title, description or other
 // text. Nothing here sends a notice.
@@ -29,16 +34,18 @@ import { createHash } from "node:crypto";
 
 import type { LegacyReader } from "./twin/journey.js";
 import { kuwaitInstant } from "./m4-catalogue.js";
+import type { StaffResolution } from "./m5-staff.js";
+import { legacyStaffId } from "../../../packages/work/src/legacy-staff.js";
 import { legacyRequestStatus, parseRequestFields, type CloseReason, type Gender, type PayModel, type PositionType, type RequestStatus } from "../../../packages/recruit/src/requests.js";
 
 type Row = Readonly<Record<string, unknown>>;
 
 /** Changes whenever what a run reads, resolves or plans changes. */
-export const RECRUIT_REQUEST_REVISION = "recruit-requests-v1";
+export const RECRUIT_REQUEST_REVISION = "recruit-requests-v2";
 
 export const RECRUIT_REQUEST_COLUMNS = ["request_uuid", "company_id", "request_position_type", "request_position_title", "request_job_description",
   "request_compensation", "request_number_of_employees", "request_location", "request_status", "request_priority", "gender",
-  "request_created_datetime", "request_updated_datetime"] as const;
+  "request_created_datetime", "request_updated_datetime", "staff_id", "request_assigned_at"] as const;
 
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 export function recruitRequestSourceSql(): string {
@@ -84,6 +91,11 @@ const legacyId = (v: unknown): string | undefined => {
   const s = typeof v === "number" && Number.isSafeInteger(v) ? String(v) : typeof v === "string" ? v.trim() : "";
   return LEGACY_ID.test(s) ? s : undefined;
 };
+/** Every legacy staff id named as a request's recruiter, for the M-5 staff resolution. */
+export function requestStaffIds(rows: readonly Row[]): readonly string[] {
+  return [...new Set(rows.map((r) => legacyStaffId(r.staff_id)).filter((id): id is string => id !== undefined))].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+}
+
 /** Every company id the plan will look up. */
 export function requestCompanyIds(rows: readonly Row[]): readonly string[] {
   return [...new Set(rows.map((r) => legacyId(r.company_id)).filter((id): id is string => id !== undefined))].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
@@ -100,7 +112,14 @@ export type RequestIssueCode = "duplicate_ref"
   | "bad_title" | "bad_description" | "bad_compensation" | "bad_headcount" | "bad_location" | "bad_priority"
   | "invalid_fields"
   /** A created or updated time that is present but zero, ambiguous or malformed (none stays the database's own time). */
-  | "bad_timestamp";
+  | "bad_timestamp"
+  /**
+   * Imported anyway, without a recruiter: a staff id the M-5 rule does not resolve one to one, a recruiter with no
+   * legacy assignment time, or an assignment time that is zero, ambiguous or malformed.
+   */
+  | "recruiter_unresolved" | "recruiter_no_time" | "recruiter_bad_time";
+/** Codes reported while the request is still imported. */
+export const REQUEST_NONBLOCKING: ReadonlySet<RequestIssueCode> = new Set(["recruiter_unresolved", "recruiter_no_time", "recruiter_bad_time"]);
 export interface RequestIssue { readonly legacyRef: string; readonly code: RequestIssueCode }
 
 /** A request's business fields as the target holds them. */
@@ -127,6 +146,8 @@ export interface RequestImportRow {
   /** Legacy times as Asia/Kuwait instants; null where legacy has none. */
   readonly createdAt: string | null;
   readonly updatedAt: string | null;
+  /** The recruiter legacy recorded, with legacy's own assignment time; null when legacy had none or it did not resolve. */
+  readonly recruiter: { readonly principalId: string; readonly assignedAt: string } | null;
   /** Over everything above: a re-run with the same digest writes nothing. */
   readonly digest: string;
 }
@@ -157,8 +178,10 @@ const GENDERS = new Map<number | null, Gender>([[null, "any"], [0, "any"], [1, "
 /** Stands for the store the form requires; an imported request keeps none (0460), and this id is never written. */
 const NO_STORE = "00000000-0000-4000-8000-000000000000";
 
-/** Maps every request through the recruit lane's form rules, with its company resolved. */
-export function planRequests(rows: readonly Row[], companies: RequestCompanyMap): RequestPlan {
+const NO_STAFF: Pick<StaffResolution, "principals"> = { principals: new Map() };
+
+/** Maps every request through the recruit lane's form rules, with its company and recruiter resolved. */
+export function planRequests(rows: readonly Row[], companies: RequestCompanyMap, staff: Pick<StaffResolution, "principals"> = NO_STAFF): RequestPlan {
   const issues: RequestIssue[] = [];
   let unaccounted = 0;
   const uuids = rows.map((r) => rawRef(r.request_uuid));
@@ -201,7 +224,19 @@ export function planRequests(rows: readonly Row[], companies: RequestCompanyMap)
       payModel: parsed.payModel, gender: parsed.gender, location: parsed.location, priority: parsed.priority,
       status: status.status, closeReason: status.closeReason,
     };
-    const body = { legacyRef: ref, legacyUuid: uuid, fields, createdAt, updatedAt };
+    let recruiter: RequestImportRow["recruiter"] = null;
+    // Legacy clears the assignee to null; an empty or zero id is the same "nobody".
+    const rawStaff = typeof row.staff_id === "string" ? row.staff_id.trim() : row.staff_id;
+    const blank = rawStaff === null || rawStaff === undefined || rawStaff === "" || rawStaff === 0 || rawStaff === "0";
+    if (!blank) {
+      const principalId = staff.principals.get(legacyStaffId(row.staff_id) ?? "");
+      const assignedAt = legacyTime(row.request_assigned_at);
+      if (!principalId) report("recruiter_unresolved");
+      else if (assignedAt === null) report("recruiter_no_time");
+      else if (assignedAt === undefined) report("recruiter_bad_time");
+      else recruiter = { principalId, assignedAt };
+    }
+    const body = { legacyRef: ref, legacyUuid: uuid, fields, createdAt, updatedAt, recruiter };
     planned.push({ ...body, digest: digestOf(body) });
   });
 
