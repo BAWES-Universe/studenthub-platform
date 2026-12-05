@@ -51,6 +51,7 @@ import {
  *
  * GET  /admin/access                      find a person (exact email or name prefix)
  * GET  /admin/access/catalogue           G-01: every role at every scope, who gives it, what it opens
+ * GET  /admin/access/catalogue/{role}    G-01: one role at every scope
  * GET  /admin/access/people/{principalId} their grants, history, and the grant forms
  * POST /admin/access/preview              review one change, with a single-use token
  * POST /admin/access/confirm              apply it
@@ -88,6 +89,8 @@ const BODY_LIMIT = 8192;
 const PERSON = /^\/admin\/access\/people\/([^/]+)$/;
 const PAUSE = /^\/admin\/access\/people\/([^/]+)\/(pause|resume)$/;
 const AUDIT = /^\/admin\/access\/people\/([^/]+)\/audit$/;
+const CATALOGUE_ROLE = /^\/admin\/access\/catalogue\/([^/]+)$/;
+const ROLE_SLUG = /^[a-z][a-z-]{0,31}$/;
 
 export const ROLE_NAMES: Readonly<Record<string, string>> = Object.freeze({
   candidate: "Candidate", staff: "Staff", admin: "Administrator",
@@ -187,13 +190,13 @@ const personHref = (principalId: string, extra: Record<string, string> = {}): st
 
 const brand = `<a class="brand" href="/" aria-label="StudentHub home"><span class="brand-mark" aria-hidden="true">s</span>studenthub<span class="brand-dot" aria-hidden="true">.</span></a>`;
 
-function layout(main: string, current: "access" | "own" | "account"): string {
+function layout(main: string, current: "access" | "own" | "account", controls = true): string {
   const nav = current === "own"
     ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/access" aria-current="page">Your access</a><a class="nav-item" href="/account">Account</a><a class="nav-item" href="/workspace">Workspaces</a>`
     : current === "account"
     ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/profile/access">Your access</a><a class="nav-item active" href="/account" aria-current="page">Account</a><a class="nav-item" href="/workspace">Workspaces</a>`
     : `<a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/workspace">Workspaces</a><a class="nav-item" href="/workspace/people">People</a><a class="nav-item active" href="/admin/access" aria-current="page">Access</a>`;
-  return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace">${nav}</nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
+  return `<header class="topbar">${brand}${controls ? `<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form>` : ""}</header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace">${nav}</nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
 }
 
 // --- Rendering -----------------------------------------------------------------
@@ -224,7 +227,17 @@ export function renderGrantCatalogue(view: GrantCatalogueView): string {
   const table = (place: "operator" | "company", caption: string) =>
     `<div class="directory-table"><table><caption>${caption}</caption><thead><tr><th>Role</th><th>Scope</th><th>Given by</th><th>Opens</th></tr></thead><tbody>${view.rows.filter((row) => row.place === place).map((row) =>
       `<tr><th scope="row">${e(ROLE_NAMES[row.role] ?? row.role)}</th><td>${e(SCOPE_NAMES[row.scope] ?? row.scope)}</td><td>${e(GIVER_TEXT[row.givenBy])}</td><td>${row.opens.length ? `<ul>${row.opens.map((capability) => `<li>${e(CAPABILITY_TEXT[capability])}</li>`).join("")}</ul>` : "Nothing on these pages"}</td></tr>`).join("")}</tbody></table></div>`;
-  return layout(`<p><a class="text-link" href="/admin/access">← Access</a></p><div class="profile-heading"><div><div class="eyebrow">CATALOGUE VERSION ${view.version}</div><h1>Grant catalogue<span class="accent">.</span></h1><p>Every role at every scope: who can give it here, and what it opens. Each cell is worked out from the same rules the platform enforces.</p></div><span class="badge">Read-only</span></div><section><h2>Roles and scopes</h2><p>Roles: ${view.roles.map((role) => e(ROLE_NAMES[role] ?? role)).join(", ")}.</p><p>Scopes: ${view.scopes.map((scope) => e(SCOPE_NAMES[scope] ?? scope)).join("; ")}.</p></section><section><h2>On StudentHub</h2>${table("operator", "Roles on StudentHub itself")}</section><section><h2>On a company</h2>${table("company", "Roles on a company")}</section><section class="next-note"><p>Company owners can also invite their team from the company’s Team page. A role marked “Not given on the Access pages” is never offered here.</p></section>`, "access");
+  return layout(`<p><a class="text-link" href="/admin/access">← Access</a></p><div class="profile-heading"><div><div class="eyebrow">CATALOGUE VERSION ${view.version}</div><h1>Grant catalogue<span class="accent">.</span></h1><p>Every role at every scope: who can give it here, and what it opens. Each cell is worked out from the same rules the platform enforces.</p></div><span class="badge">Read-only</span></div><section><h2>Roles and scopes</h2><p>Roles: ${view.roles.map((role) => `<a class="text-link" href="/admin/access/catalogue/${encodeURIComponent(role)}">${e(ROLE_NAMES[role] ?? role)}</a>`).join(", ")}.</p><p>Scopes: ${view.scopes.map((scope) => e(SCOPE_NAMES[scope] ?? scope)).join("; ")}.</p></section><section><h2>On StudentHub</h2>${table("operator", "Roles on StudentHub itself")}</section><section><h2>On a company</h2>${table("company", "Roles on a company")}</section><section class="next-note"><p>Company owners can also invite their team from the company’s Team page. A role marked “Not given on the Access pages” is never offered here.</p></section>`, "access");
+}
+
+export function renderGrantRole(view: GrantCatalogueView, role: string): string {
+  const e = escapeHtml;
+  const rows = view.rows.filter((row) => row.role === role);
+  const table = (place: "operator" | "company", caption: string) =>
+    `<div class="directory-table"><table><caption>${e(caption)}</caption><thead><tr><th>Scope</th><th>Given by</th><th>Opens</th></tr></thead><tbody>${rows.filter((row) => row.place === place).map((row) =>
+      `<tr><th scope="row">${e(SCOPE_NAMES[row.scope] ?? row.scope)}</th><td>${e(GIVER_TEXT[row.givenBy])}</td><td>${row.opens.length ? `<ul>${row.opens.map((capability) => `<li>${e(CAPABILITY_TEXT[capability])}</li>`).join("")}</ul>` : "Nothing on these pages"}</td></tr>`).join("")}</tbody></table></div>`;
+  const name = ROLE_NAMES[role] ?? role;
+  return layout(`<p><a class="text-link" href="/admin/access/catalogue">← Grant catalogue</a></p><div class="profile-heading"><div><div class="eyebrow">CATALOGUE VERSION ${e(String(view.version))}</div><h1>${e(name)}<span class="accent">.</span></h1><p>Every scope of this role: who can give it here, and what it opens.</p></div><span class="badge">Read-only</span></div><section><h2>On StudentHub</h2>${table("operator", `${name} on StudentHub itself`)}</section><section><h2>On a company</h2>${table("company", `${name} on a company`)}</section>`, "access", false);
 }
 
 export function renderAccessSearch(query: string, people: readonly AccessPerson[] | undefined): string {
@@ -542,7 +555,14 @@ export async function handleAccess(
   const personMatch = PERSON.exec(path);
   const pauseMatch = PAUSE.exec(path);
   const auditMatch = AUDIT.exec(path);
-  const isAdminPath = path === "/admin/access" || path === "/admin/access/catalogue" || path === "/admin/access/preview" || path === "/admin/access/confirm" || personMatch !== null
+  const catalogueRoleMatch = CATALOGUE_ROLE.exec(path);
+  let catalogueRole: string | undefined;
+  if (catalogueRoleMatch) {
+    if (url.search !== "") return false;
+    try { catalogueRole = decodeURIComponent(catalogueRoleMatch[1]!); } catch { return false; }
+    if (!ROLE_SLUG.test(catalogueRole)) return false;
+  }
+  const isAdminPath = path === "/admin/access" || path === "/admin/access/catalogue" || catalogueRole !== undefined || path === "/admin/access/preview" || path === "/admin/access/confirm" || personMatch !== null
     || auditMatch !== null
     || ((path === "/admin/access/store-preview" || path === "/admin/access/store-confirm") && ports?.stores !== undefined)
     || (pauseMatch !== null && ports?.pauses !== undefined);
@@ -565,6 +585,14 @@ export async function handleAccess(
   if (path === "/admin/access/catalogue") {
     if (req.method !== "GET") return false;
     write(200, "Grant catalogue", renderGrantCatalogue(grantCatalogueView(ports.operatorOrgIds)));
+    return true;
+  }
+
+  if (catalogueRole !== undefined) {
+    if (req.method !== "GET") return false;
+    const view = grantCatalogueView(ports.operatorOrgIds);
+    if (!view.roles.some((role) => role === catalogueRole)) return false;
+    write(200, ROLE_NAMES[catalogueRole] ?? catalogueRole, renderGrantRole(view, catalogueRole));
     return true;
   }
 

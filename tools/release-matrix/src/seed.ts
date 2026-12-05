@@ -1,7 +1,6 @@
 /**
- * Builds the matrix rows from the screen contract and the mobile inventory. Existing
- * gate states are kept while the row's subject (a screen's route, an endpoint's target
- * and disposition, an import or release requirement's revision) is unchanged; when the subject changes, the old evidence no longer
+ * Builds the matrix rows from the screen contract. Existing gate states are kept while
+ * the row's subject (a screen's route, an import or release requirement's revision) is unchanged; when the subject changes, the old evidence no longer
  * applies and the row's gates reopen. Rows that left the source are dropped, so removals
  * show up in review as a data diff.
  */
@@ -10,12 +9,9 @@ import {
   GATES,
   IMPORT_DOMAINS,
   RELEASE_STEPS,
-  mobileKey,
-  mobileSubject,
   requirementSubject,
   type Gates,
   type Matrix,
-  type MobileInventory,
   type ScreenRow,
 } from "./matrix.js";
 
@@ -30,7 +26,7 @@ export const LANES: Matrix["lanes"] = {
   comms: { owner: "Claude (comms and reports lane)", reviewer: "GPT or Codex" },
   reports: { owner: "Claude (comms and reports lane)", reviewer: "GPT or Codex" },
   platform: { owner: "box (platform operations cards)", reviewer: "Codex on the box" },
-  cutover: { owner: "Claude (importer, release matrix and mobile exit lane)", reviewer: "GPT or Codex" },
+  cutover: { owner: "Claude (importer and release matrix lane)", reviewer: "GPT or Codex" },
 };
 
 const SLICE_LANE: Readonly<Record<string, string>> = {
@@ -82,7 +78,7 @@ const RELEASE_LANE: Readonly<Record<string, string>> = {
   "STAFF-HOURS-FALLBACK": "work",
 };
 
-export function seedMatrix(contract: ParsedContract, inventory: MobileInventory, previous?: Matrix): Matrix {
+export function seedMatrix(contract: ParsedContract, previous?: Matrix): Matrix {
   const screens: Record<string, ScreenRow> = {};
   const exclusions: Record<string, ScreenRow> = {};
   for (const target of contract.targets.values()) {
@@ -91,11 +87,6 @@ export function seedMatrix(contract: ParsedContract, inventory: MobileInventory,
     } else {
       exclusions[target.id] = row("cutover", GATES.exclusion, previous?.exclusions[target.id], target.route);
     }
-  }
-  const mobile: Record<string, ScreenRow> = {};
-  for (const endpoint of inventory.endpoints) {
-    const key = mobileKey(endpoint);
-    mobile[key] = row("cutover", GATES.mobile, previous?.mobile[key], mobileSubject(endpoint));
   }
   const imports: Record<string, ScreenRow & { title: string }> = {};
   for (const [id, title] of Object.entries(IMPORT_DOMAINS)) {
@@ -109,7 +100,6 @@ export function seedMatrix(contract: ParsedContract, inventory: MobileInventory,
     version: 1,
     dates: previous?.dates ?? {
       goldenPath: "2026-12-01",
-      mobileInventory: "2026-12-01",
       remainingParity: "2026-12-10",
       releaseCandidate: "2026-12-17",
       fullMigrationLive: "2027-01-01",
@@ -118,7 +108,6 @@ export function seedMatrix(contract: ParsedContract, inventory: MobileInventory,
     gates: GATES,
     screens,
     exclusions,
-    mobile,
     imports,
     release,
   };

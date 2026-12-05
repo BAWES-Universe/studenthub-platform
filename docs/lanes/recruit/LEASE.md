@@ -35,7 +35,7 @@ Lease extension, 2026-11-17 (coordinator, for decision SHU-200 employer document
 Lease extension, 2026-12-03 (orchestrator, recruit import store), additive only. The recruit lane thread closed on 11-19; the cutover lane builds both sides of the recruit import, one PR per slice with its store and importer together, each reviewed by GPT on the desk (#393):
 - `packages/db/src/recruit/import-store*.ts` (new), its two export lines in `packages/db/src/recruit/index.ts`, and the `PostgresRecruitImportStore` name in the recruit area of `apps/gateway/test/db-subpaths.test.ts`
 - `packages/db/test/postgres-recruit-import-*.test.ts` (new)
-- the next free migrations from 0459 upward, for import keys and digests only (0459: full-timer digest)
+- the next free migrations from 0459 upward, for import keys and digests only (0459: full-timer digest; 0461: request digest)
 - Imported rows are history: the import store writes no outbox event, audit row or notice. No other recruit line changes.
 
 Lease extension, 2026-12-03b (orchestrator, recruit import keys and company-level requests; GPT design AMEND on #393 7366653719), additive except where named. The recruit lane thread closed on 11-19; the cutover lane owns this slice:
@@ -44,6 +44,12 @@ Lease extension, 2026-12-03b (orchestrator, recruit import keys and company-leve
 - `person()` gives a store manager no sight of a storeless request; the pipeline refuses `placed` on one (`request_has_no_store`) before the work lane is asked
 - `packages/db/test/postgres-recruit-import-*.test.ts` (new), and the two typed helpers in `postgres-recruit-requests.test.ts` and `postgres-recruit-invitations.test.ts` that read `store_name`, and the two gateway mutation needles that quote a store cell (`recruit-interview-detail-mutations.mjs`, `recruit-my-requests-mutations.mjs`)
 - Native creation is unchanged and still names a store. Imported rows are history: no outbox event, audit row or notice.
+
+Lease extension, 2026-12-03c (orchestrator, imported recruit history is read-only; GPT design AMEND on #393 7390971541, point 2), additive except where named. The cutover lane owns this slice:
+- migration 0462: an imported request (`legacy_request_uuid`) is read-only like a closed one; a native card, application, invitation or job never joins it, and an imported card (`legacy_suggestion_uuid`) sits only on an imported request and never changes; a native interview never joins an imported card; no native note joins an imported request and a note on one is not edited or removed; provenance (each row's legacy key) is fixed at insert on cards, applications, invitations, interviews, jobs and notes, and no card, application or invitation moves onto an imported request (GPT AMEND on #393 7400650075)
+- the recruit stores refuse first with their usual answers: the pipeline (add card, move, assign; its page reads `imported` and offers nothing), request transitions, applications (never on the board, no apply or decision), invitations (no invite or change, not in the open-matches queue), interviews (no schedule) and jobs (`request_locked`); `apps/gateway/src/recruit/pipeline-http.ts` shows the imported notice, and `apps/gateway/test/recruit-pipeline-card-detail.test.ts` reads `imported` only on an imported request (a native response keeps its shape); notes (`postgres-recruit-checklist-store.ts`: no add, edit or removal on an imported request; `apps/gateway/src/recruit/checklist-http.ts` and its test: the notes page shows them read-only, with no add or remove and no step left to do); the request page (`apps/gateway/src/recruit/requests-http.ts`, `get` in the requests store) and the interviews page (`#forRequest`) offer no status change or schedule form on an imported request, with tests
+- `packages/db/test/postgres-recruit-imported-history.test.ts` (new), and the #836 and R1 import tests now write imported cards on imported requests and expect the refusals
+- Native requests and their rows are unchanged. Opening imported history to new work needs its own migration and agreement.
 
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 

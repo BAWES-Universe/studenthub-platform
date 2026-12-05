@@ -9,19 +9,23 @@ const suite = fileURLToPath(new URL("test/company-registration-detail.test.js", 
 const hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
   ["serve the first pending registration", "REGDET_INHERITS selects", "REGDET_INHERITS another registration is not rendered",
-    ".find((row) => row.id === review[1]);", ".find(() => true);"],
+    "await ports.registrations.get(review[1]);", 'await ports.registrations.get("10000000-0000-4000-8000-000000000001");'],
+  ["read the detail from the bounded queue", "REGDET_OLDER a decided", "REGDET_OLDER a decided sign-up outside the queue opens",
+    "await ports.registrations.get(review[1]);", "await ports.registrations.queue().then((queue) => [...queue.pending, ...queue.decided].find((row) => row.id === review[1]));"],
   ["drop company-name escaping", "REGDET_SHOW a reviewer", "REGDET_SHOW company heading is escaped",
     '<h1>${e(row.companyName)}<span class="accent">.</span></h1>', '<h1>${row.companyName}<span class="accent">.</span></h1>'],
   ["render review controls", "REGDET_READONLY a pending", "REGDET_READONLY no form or review control is rendered",
     '${row.status !== "pending" && row.reviewReason ? `<dt>Reason</dt><dd>${e(row.reviewReason)}</dd>` : ""}</dl>`, true);', '${row.status !== "pending" && row.reviewReason ? `<dt>Reason</dt><dd>${e(row.reviewReason)}</dd>` : ""}</dl><form><input name="reason"><button>Approve</button><button>Reject</button></form>`, true);'],
   ["serve a caller without review rights", "REGDET_DENY detail", "REGDET_DENY detail is the unknown-path response",
     "if (!caller || !mayReviewRegistrations(await ports.reads.callerGrants(caller), ports.operatorOrgIds))", "if (!caller || false)"],
-  ["turn an unavailable detail into not found", "REGDET_UNAVAILABLE a failed", "REGDET_UNAVAILABLE thrown queue is a 503",
+  ["turn an unavailable detail into not found", "REGDET_UNAVAILABLE a failed", "REGDET_UNAVAILABLE a thrown read is a 503",
     'unavailable: [503, "Company sign-ups are unavailable right now. Please try again in a moment."],', 'unavailable: [404, "Company sign-ups are unavailable right now. Please try again in a moment."],'],
   ["drop the queue's detail link", "REGDET_LINK the queue", "REGDET_LINK each queued row links to its detail page",
     '<th scope="row">${e(row.companyName)}${detailLink(row)}</th>', '<th scope="row">${e(row.companyName)}</th>'],
   ["link an id the detail route refuses", "REGDET_LINK the queue", "REGDET_LINK no link for an id the detail route refuses",
     "const detailLink = (row) => REVIEW.test(`${QUEUE}/${row.id}`) ?", "const detailLink = (row) => true ?"],
+  ["give every Details link the same name", "REGDET_LINK the queue", "REGDET_LINK each Details link names its company",
+    ' aria-label="Details for ${e(row.companyName)}">Details</a>', '>Details</a>'],
 ];
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

@@ -22,6 +22,7 @@ function world() {
     },
     async mine(principalId) { return rows.filter((row) => row.submitter.principalId === principalId).reverse(); },
     async queue() { return { pending: rows.filter((row) => row.status === "pending"), decided: rows.filter((row) => row.status !== "pending") }; },
+    async get(id) { return rows.find((row) => row.id === id); },
   };
   const service = createCompanyRegistrationService({ operatorOrgIds: ["root"], store: { async review({ callerId, review, decide }) {
     const index = rows.findIndex((row) => row.id === review.registrationId);

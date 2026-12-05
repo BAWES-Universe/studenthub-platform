@@ -4,8 +4,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { checkContract, idsIn, parseContract } from "../src/contract.js";
-import { CONTRACT_PATH, duplicateJsonKeys, gatewaySource, jsonIssues, loadContract, loadInventory, loadMatrix, readRepoFile, repoRoot } from "../src/files.js";
-import { blockers, burndown, checkInventory, checkMatrix, checkServed, citesDecision, citesEvidence, GATES, isSourceLine, mobileKey, requirementSubject, routeParts, type Matrix, type MobileInventory } from "../src/matrix.js";
+import { CONTRACT_PATH, duplicateJsonKeys, gatewaySource, jsonIssues, loadContract, loadMatrix, readRepoFile, repoRoot } from "../src/files.js";
+import { blockers, burndown, checkMatrix, checkServed, citesDecision, citesEvidence, GATES, requirementSubject, routeParts, type Matrix } from "../src/matrix.js";
 import { laneForOwner, seedMatrix } from "../src/seed.js";
 import { isEntryPoint, renderBurndown, renderReport, seedIfValid } from "../src/cli.js";
 
@@ -56,58 +56,34 @@ test("owner cells map to lanes", () => {
   assert.equal(laneForOwner("SHU-234"), "recruit");
 });
 
-test("the mobile inventory names a known target, a source line and a reason for every non-served route", () => {
+test("the committed matrix covers exactly the contract, with no mobile section", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
-  assert.equal(inventory.source.revision, "de3ac8c");
-  assert.equal(inventory.endpoints.length, 120);
-  assert.deepEqual(checkInventory(inventory, contract), []);
-  // The pinned snapshot has the sign-in route; its disposition is a live decision.
-  assert.ok(inventory.endpoints.some((e) => mobileKey(e) === "GET /auth/login"));
-});
-
-test("an inventory that serves an exclusion, retires a screen, or drops its reason fails", () => {
-  const contract = loadContract(root);
-  const inventory = clone(loadInventory(root)) as { endpoints: MobileInventory["endpoints"][number][] } & MobileInventory;
-  const wallet = inventory.endpoints.find((e) => e.path === "/balance/payable-list")!;
-  Object.assign(wallet, { disposition: "serve" });
-  const profile = inventory.endpoints.find((e) => mobileKey(e) === "GET /account/profile")!;
-  Object.assign(profile, { disposition: "retire", note: "x" });
-  const aws = inventory.endpoints.find((e) => e.path === "/aws/config")!;
-  delete (aws as { note?: string }).note;
-  assert.deepEqual(rules(checkInventory(inventory, contract)), [
-    "mobile.noteRequired",
-    "mobile.retireNeedsExclusion",
-    "mobile.serveNeedsScreen",
-  ]);
-});
-
-test("the committed matrix covers exactly the contract and the inventory", () => {
-  const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const matrix = loadMatrix(root);
-  assert.deepEqual(checkMatrix(matrix, contract, inventory), []);
-  assert.deepEqual(seedMatrix(contract, inventory, matrix), matrix, "matrix.json is stale: run cli.js seed");
+  assert.deepEqual(checkMatrix(matrix, contract), []);
+  assert.deepEqual(seedMatrix(contract, matrix), matrix, "matrix.json is stale: run cli.js seed");
+  // There are no mobile apps (Khalid, 3 Dec): no mobile rows, gates or release steps.
+  assert.equal("mobile" in matrix, false);
+  assert.equal("mobile" in matrix.gates, false);
+  assert.deepEqual(Object.keys(matrix.release).filter((id) => id.startsWith("MOBILE")), []);
 });
 
 test("a missing row, an unknown row, or a closed gate without evidence fails the check", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const base = loadMatrix(root);
 
   const missing = clone(base) as { screens: Record<string, unknown> } & Matrix;
   delete missing.screens["C-11"];
-  assert.deepEqual(rules(checkMatrix(missing, contract, inventory)), ["matrix.screens.missing"]);
+  assert.deepEqual(rules(checkMatrix(missing, contract)), ["matrix.screens.missing"]);
 
-  const extra = clone(base) as { mobile: Record<string, unknown> } & Matrix;
-  extra.mobile["GET /made-up"] = clone(base.mobile["GET /chats"]);
-  assert.deepEqual(rules(checkMatrix(extra, contract, inventory)), ["matrix.mobile.unknown"]);
+  const extra = clone(base) as { release: Record<string, unknown> } & Matrix;
+  extra.release["MOBILE-COMPAT"] = clone(base.release["K-1"]);
+  assert.deepEqual(rules(checkMatrix(extra, contract)), ["matrix.release.unknown"]);
 
   const done = clone(base);
   (done.screens["C-11"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "" };
   (done.imports["M-1"]!.gates as Record<string, unknown>).dryRun = { state: "waived", decision: " " };
   (done.release["K-1"]!.gates as Record<string, unknown>).done = { state: "closed" };
-  assert.deepEqual(rules(checkMatrix(done, contract, inventory)), [
+  assert.deepEqual(rules(checkMatrix(done, contract)), [
     "matrix.gate.badState",
     "matrix.gate.doneWithoutEvidence",
     "matrix.gate.waivedWithoutDecision",
@@ -117,7 +93,7 @@ test("a missing row, an unknown row, or a closed gate without evidence fails the
   (unsourced.screens["C-11"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "not-real" };
   (unsourced.screens["C-12"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "merged and verified on staging last week" };
   (unsourced.imports["M-1"]!.gates as Record<string, unknown>).dryRun = { state: "waived", decision: "Khalid said it is fine" };
-  assert.deepEqual(rules(checkMatrix(unsourced, contract, inventory)), ["matrix.gate.decisionUnsourced", "matrix.gate.evidenceUnsourced"]);
+  assert.deepEqual(rules(checkMatrix(unsourced, contract)), ["matrix.gate.decisionUnsourced", "matrix.gate.evidenceUnsourced"]);
 
   const sourced = clone(base);
   (sourced.screens["C-11"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "PR #512 at 1a2b3c4d" };
@@ -126,15 +102,15 @@ test("a missing row, an unknown row, or a closed gate without evidence fails the
     evidence: "journey walked; run https://github.com/BAWES-Universe/studenthub-platform/actions/runs/44245285345",
   };
   (sourced.imports["M-1"]!.gates as Record<string, unknown>).dryRun = { state: "waived", decision: "contracts/decisions-2026-10-27.md, Added 2026-11-17" };
-  assert.deepEqual(rules(checkMatrix(sourced, contract, inventory)), []);
+  assert.deepEqual(rules(checkMatrix(sourced, contract)), []);
 
   const gateless = clone(base);
   delete (gateless.screens["C-11"]!.gates as Record<string, unknown>).verified;
-  assert.deepEqual(rules(checkMatrix(gateless, contract, inventory)), ["matrix.gate.missing"]);
+  assert.deepEqual(rules(checkMatrix(gateless, contract)), ["matrix.gate.missing"]);
 
   const lane = clone(base);
   (lane.screens["C-11"] as { lane: string }).lane = "nobody";
-  assert.deepEqual(rules(checkMatrix(lane, contract, inventory)), ["matrix.lane.unknown"]);
+  assert.deepEqual(rules(checkMatrix(lane, contract)), ["matrix.lane.unknown"]);
 });
 
 test("evidence must name a PR at a head, a run or a run report; a waiver must name its decision", () => {
@@ -157,66 +133,48 @@ test("evidence must name a PR at a head, a run or a run report; a waiver must na
   assert.equal(citesDecision("agreed on a call"), false);
 });
 
-test("blockers count every open gate and every open mobile disposition; evidence closes a gate", () => {
+test("blockers count every open gate; evidence closes a gate", () => {
   // A freshly seeded matrix (every gate open), so the test does not depend on how far
   // the committed matrix has progressed.
-  const base = seedMatrix(loadContract(root), loadInventory(root));
-  // A fixture inventory with one open and one decided endpoint, independent of live decisions.
-  const real = loadInventory(root);
-  const [a, b] = real.endpoints;
-  const fixture: MobileInventory = { source: real.source, endpoints: [{ ...a!, disposition: "open", note: "pending" }, { ...b!, disposition: "serve" }] };
-  const before = blockers(base, fixture);
-  assert.equal(before.filter((x) => x.gate === "disposition").length, 1);
-  const decided: MobileInventory = { ...fixture, endpoints: fixture.endpoints.map((e) => ({ ...e, disposition: "serve" as const })) };
-  assert.equal(blockers(base, decided).filter((x) => x.gate === "disposition").length, 0);
-
+  const base = seedMatrix(loadContract(root));
+  const before = blockers(base);
+  assert.equal(before.filter((x) => x.section === "mobile" || x.gate === "disposition").length, 0);
   const closed = clone(base);
   (closed.screens["C-11"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "PR #999 at abc12345" };
-  assert.equal(blockers(closed, fixture).length, before.length - 1);
-  assert.match(renderReport(before, 10), /\| cutover \| .*mobile/);
+  assert.equal(blockers(closed).length, before.length - 1);
+  assert.match(renderReport(before, 10), /\| cutover \| /);
 });
 
 test("the candidate checkpoint leaves cutover and retirement steps to their own checkpoints", () => {
-  const inventory = loadInventory(root);
-  const base = seedMatrix(loadContract(root), inventory);
+  const base = seedMatrix(loadContract(root));
   const ids = (phase: "candidate" | "cutover" | "retired") =>
-    new Set(blockers(base, inventory, phase).filter((x) => x.section === "release").map((x) => x.id));
+    new Set(blockers(base, phase).filter((x) => x.section === "release").map((x) => x.id));
   const candidate = ids("candidate");
-  for (const later of ["K-6", "K-7", "K-8", "PAY-SHADOW", "SWITCHES", "MOBILE-RETIRE"]) assert.equal(candidate.has(later), false, later);
-  for (const now of ["K-1", "K-4", "K-5", "PAY-REPLAY", "REFRESH", "MOBILE-COMPAT"]) assert.equal(candidate.has(now), true, now);
+  for (const later of ["K-6", "K-7", "K-8", "PAY-SHADOW", "SWITCHES"]) assert.equal(candidate.has(later), false, later);
+  for (const now of ["K-1", "K-4", "K-5", "PAY-REPLAY", "REFRESH"]) assert.equal(candidate.has(now), true, now);
   assert.equal(ids("cutover").has("K-7"), true);
   assert.equal(ids("cutover").has("K-8"), false);
   assert.equal(ids("retired").has("K-8"), true);
-  assert.ok(blockers(base, inventory).length >= blockers(base, inventory, "candidate").length);
+  assert.ok(blockers(base).length >= blockers(base, "candidate").length);
 });
 
-test("evidence recorded for an old route or disposition does not carry over, and check refuses stale rows", () => {
+test("evidence recorded for an old route does not carry over, and check refuses stale rows", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const base = loadMatrix(root);
   const closedScreen = clone(base);
   (closedScreen.screens["U-04"]!.gates as Record<string, unknown>).verified = { state: "done", evidence: "PR #9 at abcdef1" };
   (closedScreen.screens["U-04"] as { subject: string }).subject = "/old-route";
-  assert.deepEqual(rules(checkMatrix(closedScreen, contract, inventory)), ["matrix.row.stale"]);
-  assert.deepEqual(seedMatrix(contract, inventory, closedScreen).screens["U-04"]!.gates.verified, { state: "open" });
+  assert.deepEqual(rules(checkMatrix(closedScreen, contract)), ["matrix.row.stale"]);
+  assert.deepEqual(seedMatrix(contract, closedScreen).screens["U-04"]!.gates.verified, { state: "open" });
 
-  const retired = inventory.endpoints.find((e) => e.disposition === "retire")!;
-  const key = mobileKey(retired);
-  const closedMobile = clone(base);
-  (closedMobile.mobile[key]!.gates as Record<string, unknown>).verified = { state: "done", evidence: "PR #9 at abcdef1" };
-  const served = { ...inventory, endpoints: inventory.endpoints.map((e) => (mobileKey(e) === key ? { ...e, disposition: "open" as const } : e)) };
-  assert.deepEqual(rules(checkMatrix(closedMobile, contract, served)), ["matrix.row.stale"]);
-  assert.deepEqual(seedMatrix(contract, served, closedMobile).mobile[key]!.gates.verified, { state: "open" });
-  assert.deepEqual(seedMatrix(contract, inventory, closedMobile).mobile[key]!.gates.verified, { state: "done", evidence: "PR #9 at abcdef1" });
 });
 
 test("the gate registry is canonical: dropping a required gate everywhere still fails", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const edited = clone(loadMatrix(root)) as Matrix & { gates: { screen: string[] } };
   edited.gates.screen = ["built"];
   for (const row of Object.values(edited.screens)) delete (row.gates as Record<string, unknown>).verified;
-  assert.deepEqual(rules(checkMatrix(edited, contract, inventory)), ["matrix.gate.missing", "matrix.gates.notCanonical"]);
+  assert.deepEqual(rules(checkMatrix(edited, contract)), ["matrix.gate.missing", "matrix.gates.notCanonical"]);
   assert.deepEqual(loadMatrix(root).gates, GATES);
 });
 
@@ -233,11 +191,10 @@ test("a target id defined twice in the contract is reported with both lines", ()
 
 test("seeding keeps recorded evidence and adds rows the contract gains", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const previous = clone(loadMatrix(root));
   (previous.screens["U-01"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "PR #1 at 0123abcd" };
   delete (previous.screens as Record<string, unknown>)["U-02"];
-  const seeded = seedMatrix(contract, inventory, previous);
+  const seeded = seedMatrix(contract, previous);
   assert.deepEqual(seeded.screens["U-01"]!.gates.built, { state: "done", evidence: "PR #1 at 0123abcd" });
   assert.deepEqual(seeded.screens["U-02"]!.gates.built, { state: "open" });
 });
@@ -262,32 +219,11 @@ test("the CLI recognises itself as the entry point through a symlink or a path w
 
 test("a gate that is not an object is a check failure, not a crash", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const nulled = clone(loadMatrix(root));
   (nulled.screens["C-11"]!.gates as Record<string, unknown>).built = null;
-  assert.deepEqual(rules(checkMatrix(nulled, contract, inventory)), ["matrix.gate.badState"]);
+  assert.deepEqual(rules(checkMatrix(nulled, contract)), ["matrix.gate.badState"]);
   (nulled.screens["C-11"]!.gates as Record<string, unknown>).built = "done";
-  assert.deepEqual(rules(checkMatrix(nulled, contract, inventory)), ["matrix.gate.badState"]);
-});
-
-test("the inventory refuses a mistyped method, a source citation that is not a normalized path:line, and a missing source pin", () => {
-  const contract = loadContract(root);
-  const real = loadInventory(root);
-  const [first, ...rest] = real.endpoints;
-  const typo: MobileInventory = { ...real, endpoints: [{ ...first!, method: "GTE" as "GET" }, ...rest] };
-  assert.deepEqual(rules(checkInventory(typo, contract)), ["mobile.badMethod"]);
-  for (const source of ["", "/etc/passwd:1", "src/app.ts:0", "../other/app.ts:3", "src/../app.ts:3", "./src/app.ts:3", "src//app.ts:3", "src\\app.ts:3", "src/app.ts", "src/app.ts:01", "C:/app.ts:3"]) {
-    const bad: MobileInventory = { ...real, endpoints: [{ ...first!, sources: [source] }, ...rest] };
-    assert.deepEqual(rules(checkInventory(bad, contract)), ["mobile.badSource"], source);
-  }
-  for (const source of ["src/app/providers/logged-in/account.service.ts:181", "README.md:1", ".github/workflows/ci.yml:12"]) {
-    assert.equal(isSourceLine(source), true, source);
-  }
-  // Citations are relative to the pinned source repository and revision, which must be recorded.
-  for (const source of [{}, { repository: "studenthub-candidate", revision: "de3ac8c" }, { repository: "BAWES-Universe/studenthub-candidate", revision: "main" }, { repository: "BAWES-Universe/studenthub-candidate", revision: "de3ac8" }]) {
-    assert.deepEqual(rules(checkInventory({ ...real, source: source as MobileInventory["source"] }, contract)), ["mobile.badProvenance"], JSON.stringify(source));
-  }
-  assert.deepEqual(checkInventory(real, contract), []);
+  assert.deepEqual(rules(checkMatrix(nulled, contract)), ["matrix.gate.badState"]);
 });
 
 test("the contract parser refuses, by line, every markdown construct outside the subset it models", () => {
@@ -411,7 +347,7 @@ test("every partition declaration is read, so a second one in another paragraph 
   assert.equal(parseContract(markdown).partitionDeclarations, 1);
 });
 
-test("a key written twice in matrix.json or the inventory is reported, since JSON.parse keeps only the last", () => {
+test("a key written twice in matrix.json is reported, since JSON.parse keeps only the last", () => {
   assert.deepEqual(duplicateJsonKeys('{"a": 1, "a": 2}'), ["a"]);
   assert.deepEqual(duplicateJsonKeys('{"screens": {"U-04": {}, "U-05": {}, "U-04": {"x": 1}}}'), ["screens.U-04"]);
   assert.deepEqual(duplicateJsonKeys('{"endpoints": [{"m": 1, "m": 2}, {"m": 3}]}'), ["endpoints[].m"]);
@@ -425,22 +361,20 @@ test("a key written twice in matrix.json or the inventory is reported, since JSO
 
 test("seed refuses invalid sources, so a mistyped id cannot drop a row and its evidence", () => {
   const contract = parseContract(markdown);
-  const inventory = loadInventory(root);
   const previous = clone(loadMatrix(root));
   (previous.screens["U-04"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "PR #1 at 0123abcd" };
   const lines = markdown.split("\n");
   const at = lines.findIndex((line) => line.trim().startsWith("| `U-04`"));
   const typo = [...lines.slice(0, at), lines[at]!.replace("`U-04`", "`U-09`"), ...lines.slice(at + 1)].join("\n");
-  const refused = seedIfValid(parseContract(typo), inventory, previous);
+  const refused = seedIfValid(parseContract(typo), previous);
   assert.equal(refused.matrix, undefined);
   assert.ok(refused.issues.length > 0);
-  const ok = seedIfValid(contract, inventory, previous);
+  const ok = seedIfValid(contract, previous);
   assert.deepEqual(ok.matrix!.screens["U-04"]!.gates.built, { state: "done", evidence: "PR #1 at 0123abcd" });
 });
 
 test("M-5 is at requirement r3 (the M-5 rules on record), so evidence recorded for r2 is stale", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   assert.equal(requirementSubject("import", "M-5"), "requirement r3");
   assert.equal(requirementSubject("import", "M-4"), "requirement r1");
   const matrix = loadMatrix(root);
@@ -448,24 +382,23 @@ test("M-5 is at requirement r3 (the M-5 rules on record), so evidence recorded f
   const previous = clone(matrix);
   (previous.imports["M-5"] as { subject: string }).subject = "requirement r2";
   (previous.imports["M-5"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "PR #9 at abcdef1" };
-  assert.deepEqual(rules(checkMatrix(previous, contract, inventory)), ["matrix.row.stale"]);
-  assert.deepEqual(seedMatrix(contract, inventory, previous).imports["M-5"]!.gates.built, { state: "open" });
+  assert.deepEqual(rules(checkMatrix(previous, contract)), ["matrix.row.stale"]);
+  assert.deepEqual(seedMatrix(contract, previous).imports["M-5"]!.gates.built, { state: "open" });
 });
 
 test("a changed import or release requirement reopens its gates; a reworded title does not", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const previous = clone(loadMatrix(root));
   (previous.release["SWITCHES"]!.gates as Record<string, unknown>).done = { state: "done", evidence: "PR #9 at abcdef1" };
   (previous.imports["M-1"]!.gates as Record<string, unknown>).built = { state: "done", evidence: "PR #9 at abcdef1" };
   // Same requirement, new wording: evidence stays.
   (previous.release["SWITCHES"] as { title: string }).title = "an older wording";
-  assert.deepEqual(seedMatrix(contract, inventory, previous).release["SWITCHES"]!.gates.done, { state: "done", evidence: "PR #9 at abcdef1" });
+  assert.deepEqual(seedMatrix(contract, previous).release["SWITCHES"]!.gates.done, { state: "done", evidence: "PR #9 at abcdef1" });
   // Recorded against an older requirement revision: stale, and seeding reopens it.
   (previous.release["SWITCHES"] as { subject: string }).subject = "requirement r0";
   (previous.imports["M-1"] as { subject: string }).subject = "requirement r0";
-  assert.deepEqual(rules(checkMatrix(previous, contract, inventory)), ["matrix.row.stale"]);
-  const seeded = seedMatrix(contract, inventory, previous);
+  assert.deepEqual(rules(checkMatrix(previous, contract)), ["matrix.row.stale"]);
+  const seeded = seedMatrix(contract, previous);
   assert.deepEqual(seeded.release["SWITCHES"]!.gates.done, { state: "open" });
   assert.deepEqual(seeded.imports["M-1"]!.gates.built, { state: "open" });
 });
@@ -542,12 +475,11 @@ test("a built screen proves itself: no served route, a deleted page or a silent 
 
 test("seeding keeps where a screen is served while its route holds, and drops it when the route changes", () => {
   const contract = loadContract(root);
-  const inventory = loadInventory(root);
   const previous = clone(loadMatrix(root));
   (previous.screens["C-11"] as unknown as Record<string, unknown>).served = [{ route: "/work/track", test: "apps/gateway/test/work-pages.test.ts", via: "handler" }];
   (previous.screens["C-12"] as unknown as Record<string, unknown>).served = [{ route: "/work/history", test: "apps/gateway/test/work-pages.test.ts", via: "handler" }];
   (previous.screens["C-12"] as unknown as Record<string, unknown>).subject = "an old route";
-  const seeded = seedMatrix(contract, inventory, previous);
+  const seeded = seedMatrix(contract, previous);
   assert.deepEqual(seeded.screens["C-11"]!.served, [{ route: "/work/track", test: "apps/gateway/test/work-pages.test.ts", via: "handler" }]);
   assert.equal(seeded.screens["C-12"]!.served, undefined);
 });
@@ -562,7 +494,7 @@ test("burndown counts closed gates and the rate needed to each date", () => {
   assert.deepEqual(result.rows.find((r) => r.section === "screen" && r.gate === "built"), { section: "screen", gate: "built", done: 1, waived: 1, total: 77 });
   const parity = result.due.find((d) => d.date === matrix.dates.remainingParity)!;
   assert.equal(parity.days, 10);
-  assert.equal(parity.open, 75 + Object.values(matrix.mobile).filter((r) => r.gates.built?.state === "open").length);
+  assert.equal(parity.open, 75);
   const retired = result.due.find((d) => d.date === "after cutover")!;
   assert.equal(retired.days, null);
   assert.match(renderBurndown(result, "2026-11-30"), /\| screen \| built \| 1 \| 1 \| 77 \|/);

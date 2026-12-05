@@ -56,20 +56,22 @@ async function company() {
   const created = await stores.create(owner, orgId, { name: "Avenues", location: null, brandId: null, mallId: null });
   return { orgId, owner, storeId: (created as { storeId: string }).storeId };
 }
-/** An imported company-level request, written as the importer will: no store, a legacy uuid. */
+/** An imported company-level request, written as the importer will: no store, a legacy uuid and its digest (0461). */
 async function imported(orgId: string, status = "open") {
   const id = randomUUID(), legacy = `req-${randomUUID()}`;
-  await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, close_reason, legacy_request_uuid)
-    VALUES($1, $2, NULL, 'Cashier', 'Front till', '3 KWD an hour', 'part_time', 2, $3, $4, $5)`, [id, orgId, status, status === "closed" ? "fulfilled" : null, legacy]);
+  await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, close_reason, legacy_request_uuid, legacy_digest)
+    VALUES($1, $2, NULL, 'Cashier', 'Front till', '3 KWD an hour', 'part_time', 2, $3, $4, $5, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')`, [id, orgId, status, status === "closed" ? "fulfilled" : null, legacy]);
   return { id, legacy };
 }
 async function native(orgId: string, owner: string, storeId: string) {
   const r = await requests.create(owner, orgId, { storeId, positionTitle: "Cashier", description: "d", compensationText: "c", positionType: "part_time", headcount: 2, periodStart: null, periodEnd: null, payModel: null, gender: "any", location: null, priority: 0, draft: false });
   return (r as { requestId: string }).requestId;
 }
-const card = async (requestId: string, personId: string, stage = "suggested") => {
+/** A card as the importer writes it on an imported request (a legacy key, 0462), or a native one. */
+const card = async (requestId: string, personId: string, stage = "suggested", legacy = false) => {
   const id = randomUUID();
-  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, $4)", [id, requestId, personId, stage]);
+  await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage, legacy_suggestion_uuid) VALUES($1, $2, $3, $4, $5)",
+    [id, requestId, personId, stage, legacy ? `sug-${randomUUID()}` : null]);
   return id;
 };
 
@@ -82,7 +84,7 @@ test("RECRUIT_IMPORT_REQUEST_SCOPE: a storeless imported request is read by its 
   const manager = await person([{ orgId: OPS_ORG, role: "candidate", scope: "self" }]);
   managers.set(manager, [{ orgId: a.orgId, storeId: a.storeId }]);
   const candidate = await person();
-  await card(req.id, candidate);
+  await card(req.id, candidate, "suggested", true);
   await card(stored, candidate);
 
   // List: same company (owner, recruiter) sees it, with no store; another company's list never holds it; staff see it.
@@ -123,17 +125,17 @@ test("RECRUIT_IMPORT_REQUEST_SCOPE: a storeless imported request is read by its 
   assert.equal((await pipeline.view(staff, stored))?.canPlacePeople, true, "a request with a store still offers placement");
 });
 
-test("RECRUIT_IMPORT_REQUEST_PLACEMENT: placing a person on a storeless request fails closed before the work lane is asked", async () => {
+test("RECRUIT_IMPORT_REQUEST_PLACEMENT: placing a person on a storeless imported request fails closed before the work lane is asked", async () => {
   const a = await company(), staff = await person([{ orgId: OPS_ORG, role: "admin", scope: "subtree" }]);
   const req = await imported(a.orgId, "filling");
-  const cardId = await card(req.id, await person(), "offered");
+  const cardId = await card(req.id, await person(), "offered", true);
   const before = placements.length;
-  assert.deepEqual(await pipeline.move(staff, cardId, "placed"), { kind: "placement_refused", code: "request_has_no_store" });
+  // An imported request is legacy history (0462): no move at all, so placement is refused before the store check.
+  assert.deepEqual(await pipeline.move(staff, cardId, "placed"), { kind: "refused", stage: "offered" });
   assert.equal(placements.length, before, "the work lane was never asked");
   assert.equal((await pool.query("SELECT stage FROM recruit_pipeline_cards WHERE id = $1", [cardId])).rows[0].stage, "offered");
-  // Moves that need no store still work, and the request still transitions.
-  assert.equal((await pipeline.move(staff, cardId, "withdrawn")).kind, "moved");
-  assert.equal((await requests.transition(a.owner, req.id, "closed", "cancelled")).kind, "transitioned");
+  assert.deepEqual(await pipeline.move(staff, cardId, "withdrawn"), { kind: "refused", stage: "offered" });
+  assert.deepEqual(await requests.transition(a.owner, req.id, "closed", "cancelled"), { kind: "refused", status: "filling" });
 });
 
 test("RECRUIT_IMPORT_REQUEST_RULES: only an imported request may lack a store; the store and the legacy key never move; text keys are unique", async () => {
@@ -151,11 +153,11 @@ test("RECRUIT_IMPORT_REQUEST_RULES: only an imported request may lack a store; t
   await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_request_uuid = NULL WHERE id = $1", [req.id]), (e) => code(e) === "23514");
   await assert.rejects(pool.query("UPDATE recruit_requests SET legacy_request_uuid = 'other-key' WHERE id = $1", [req.id]), /cannot move/);
   // An imported request with a store still needs the store to be its company's.
-  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid)
-    VALUES($1, $2, $3, 'x', 'x', 'x', 'part_time', 1, 'open', $4)`, [randomUUID(), a.orgId, b.storeId, `req-${randomUUID()}`]), /must belong/);
+  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid, legacy_digest)
+    VALUES($1, $2, $3, 'x', 'x', 'x', 'part_time', 1, 'open', $4, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')`, [randomUUID(), a.orgId, b.storeId, `req-${randomUUID()}`]), /must belong/);
   // Each text key is unique in its table and holds only a usable legacy uuid.
-  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid)
-    VALUES($1, $2, NULL, 'x', 'x', 'x', 'part_time', 1, 'open', $3)`, [randomUUID(), a.orgId, req.legacy]), (e) => code(e) === "23505");
+  await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid, legacy_digest)
+    VALUES($1, $2, NULL, 'x', 'x', 'x', 'part_time', 1, 'open', $3, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')`, [randomUUID(), a.orgId, req.legacy]), (e) => code(e) === "23505");
   await assert.rejects(pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status, legacy_request_uuid)
     VALUES($1, $2, NULL, 'x', 'x', 'x', 'part_time', 1, 'open', ' bad')`, [randomUUID(), a.orgId]), (e) => code(e) === "23514");
   const key = `sug-${randomUUID()}`, candidate = await person(), other = await person();

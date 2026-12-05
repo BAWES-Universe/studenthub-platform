@@ -134,3 +134,20 @@ test("A7_APPROVE a staff grant revoked while the review waits decides nothing", 
   assert.equal(outcome.kind, "refused");
   assert.equal((await pool.query("SELECT status FROM company_registrations WHERE id = $1", [id])).rows[0].status, "pending");
 });
+
+test("A7_GET a registration opens by id after it has left the queue's latest 25 decided", async () => {
+  const staff = await person([{ orgId: ROOT, role: "staff", scope: "subtree" }]);
+  const oldest = await submit(await person());
+  assert.deepEqual(await service.review(staff, { registrationId: oldest, action: "reject", reason }), { kind: "rejected" });
+  for (let index = 0; index < 25; index += 1) {
+    const id = await submit(await person());
+    assert.deepEqual(await service.review(staff, { registrationId: id, action: "reject", reason }), { kind: "rejected" });
+  }
+  assert.equal((await store.queue()).decided.some((row) => row.id === oldest), false, "A7_GET the older registration is outside the bounded queue");
+  const found = await store.get(oldest);
+  assert.equal(found?.id, oldest, "A7_GET the registration is read by its own id");
+  assert.equal(found!.status, "rejected");
+  assert.equal(found!.reviewReason, reason);
+  assert.equal(await store.get(randomUUID()), undefined, "A7_GET an unknown id names none");
+  assert.equal(await store.get("not-a-uuid"), undefined, "A7_GET an id that is not a UUID names none");
+});
