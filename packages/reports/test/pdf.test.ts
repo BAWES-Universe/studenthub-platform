@@ -53,7 +53,7 @@ test("REPORTS_PDF Latin is WinAnsi in Helvetica, Arabic is drawn in the embedded
 function arabicShown(pdf: Buffer): string[] {
   const text = latin(pdf), map = new Map<string, string>();
   const blocks = [...text.matchAll(/beginbfchar\n([\s\S]*?)\nendbfchar/g)].map(m => m[1]!).join("\n");
-  for (const m of blocks.matchAll(/<([0-9a-f]{4})> <([0-9a-f]+)>/g)) map.set(m[1]!, String.fromCharCode(...m[2]!.match(/.{4}/g)!.map(h => parseInt(h, 16))));
+  for (const m of blocks.matchAll(/<([0-9a-f]{4})> <([0-9a-f]*)>/g)) map.set(m[1]!, String.fromCharCode(...(m[2]!.match(/.{4}/g) ?? []).map(h => parseInt(h, 16))));
   return [...text.matchAll(/\/A[12] [\d.]+ Tf \[([^\]]*)\] TJ/g)].map(m => [...m[1]!.matchAll(/<([0-9a-f]{4})>/g)].map(g => map.get(g[1]!) ?? "?").join(""));
 }
 
@@ -72,6 +72,17 @@ test("REPORTS_PDF_ARABIC Arabic embeds Noto Naskh Arabic once, with widths and a
   assert.match(text, /<[0-9a-f]{4}> ([\d.]+) <[0-9a-f]{4}> -\1\]/, "the fatha is moved back over its letter and the pen returns");
   assert.equal(textWidth("علي", 10), textWidth("علي", 10), "stable");
   assert.ok(textWidth("علي", 10) > 0 && textWidth("Ali علي", 10) > textWidth("Ali ", 10));
+});
+
+test("REPORTS_PDF_ARABIC a glyph drawn for two texts has a code for each; a line of only Latin keeps its paragraph's direction", () => {
+  const page = new PdfPage(300, 100).text(10, 70, "١ ۱", 12, [0, 0, 0]).text(10, 50, "لَا لاَ", 12, [0, 0, 0]).text(290, 30, "123 Excel", 12, [0, 0, 0], "regular", "right", "rtl");
+  const pdf = buildPdf([page], "t");
+  assertWellFormed(pdf);
+  const text = latin(pdf);
+  assert.deepEqual(arabicShown(pdf).slice(0, 1), ["۱ ١"], "an Arabic-Indic and an Eastern Arabic-Indic digit share a glyph but come back as typed");
+  assert.match(text, /\/CIDToGIDMap \d+ 0 R/, "the shared glyph's further code is mapped to it");
+  assert.deepEqual(arabicShown(pdf).slice(1), ["لاَ لَا"], "a mark typed inside lam-alef comes back where it was typed");
+  assert.ok(text.includes("(Excel 123) Tj"), "a Latin-only line in a right-to-left paragraph keeps right-to-left word order");
 });
 
 test("REPORTS_PDF widths follow the font metrics; long text shrinks, then is cut with an ellipsis", () => {

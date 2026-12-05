@@ -67,3 +67,18 @@ The differences are only the x position or the cut point of the affected line, f
 - Certificate, a company with an em dash: starts at 126.897 pt instead of 131.565 pt, so it is centred.
 
 The invoice samples, including an accented and a long company name, did not change. The ID card and certificate still leave Arabic out; that is the next part of SHU-840.
+
+## Later fixes from review
+
+- A glyph drawn for two texts (an Arabic-Indic `١` and an Eastern Arabic-Indic `۱` share one glyph in
+  Noto Naskh) gets a second code past the font's last glyph, mapped back to the same glyph by a
+  `CIDToGIDMap` stream, so the ToUnicode map gives each back as typed. Poppler now extracts `١٢` and
+  `۱۲` as typed; before, both came back as whichever was drawn first. A document with no such glyph
+  keeps `/CIDToGIDMap /Identity` and the same bytes as before.
+- A mark typed between lam and alef (`لَا`) is now part of the ligature's text, so it extracts
+  differently from a mark typed after the alef (`لاَ`).
+- A number at the start of an Arabic line (`50% جيد`) stays a European number with its sign
+  (UAX #9 W2 looks for an Arabic letter, and the start of a line is not one).
+- Bracket pairs follow UAX #9 N0: `a (ب) ت` keeps both brackets around the word.
+- A Latin-only line inside a right-to-left paragraph (a wrapped line such as `123 Excel`) is drawn in
+  right-to-left word order (`Excel 123`), like the lines around it.

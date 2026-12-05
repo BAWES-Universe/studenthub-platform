@@ -164,12 +164,15 @@ const circlePath = (cx: number, cy: number, r: number) => {
     + `${num(cx - r)} ${num(cy - k)} ${num(cx - k)} ${num(cy - r)} ${num(cx)} ${num(cy - r)} c ${num(cx + k)} ${num(cy - r)} ${num(cx + r)} ${num(cy - k)} ${num(cx + r)} ${num(cy)} c h`;
 };
 
+/** The code an Arabic glyph is drawn with, for the text it stands for. */
+type CidOf = (font: PdfFont, id: number, source: string) => number;
+
 /** One page. Coordinates are points from the bottom left, as in PDF. */
 export class PdfPage {
   readonly width: number; readonly height: number;
-  readonly #ops: string[] = []; readonly images: PdfImage[] = [];
-  /** Arabic glyphs drawn on this page, by weight, with the text each stands for. */
-  readonly arabicGlyphs = new Map<PdfFont, Map<number, string>>();
+  readonly #ops: (string | ((cid: CidOf) => string))[] = []; readonly images: PdfImage[] = [];
+  /** Arabic glyphs drawn on this page, by weight, in the order first drawn: each glyph with the text it stands for there. */
+  readonly arabicGlyphs = new Map<PdfFont, Map<string, readonly [number, string]>>();
   constructor(width: number, height: number) {
     if (!(width > 0 && height > 0 && width <= 14400 && height <= 14400)) throw new RangeError("invalid page size");
     this.width = width; this.height = height;
@@ -182,7 +185,7 @@ export class PdfPage {
    */
   text(x: number, y: number, text: string, size: number, fill: Rgb, font: PdfFont = "regular", align: "left" | "center" | "right" = "left", direction?: "ltr" | "rtl"): this {
     const w = textWidth(text, size, font), left = align === "left" ? x : align === "center" ? x - w / 2 : x - w;
-    if (!hasArabic(text)) {
+    if (!hasArabic(text) && direction !== "rtl") {
       const bytes = encode(text); if (!bytes.length) return this;
       this.#ops.push(`BT /${font === "bold" ? "F2" : "F1"} ${num(size)} Tf ${color(fill)} rg ${num(left)} ${num(y)} Td ${pdfString(bytes)} Tj ET`);
       return this;
@@ -190,21 +193,22 @@ export class PdfPage {
     const parts = runs(text, font, direction); if (!parts.length) return this;
     let used = this.arabicGlyphs.get(font);
     if (!used) { used = new Map(); this.arabicGlyphs.set(font, used); }
-    const shows = parts.map(run => {
+    // Glyph codes are chosen when the document is built: one glyph standing for two texts gets two codes.
+    for (const run of parts) if (run.arabic) for (const g of run.glyphs) { const key = `${g.id}:${g.source}`; if (!used.has(key)) used.set(key, [g.id, g.source]); }
+    const shows = (cid: CidOf) => parts.map(run => {
       if (!run.arabic) return `/${font === "bold" ? "F2" : "F1"} ${num(size)} Tf ${pdfString(run.bytes)} Tj`;
       // A mark (no advance) is drawn centred over the letter before it, then the pen returns to after that letter.
-      const tt = arabicFont(font), scale = 1000 / tt.unitsPerEm, hex = (id: number) => `<${id.toString(16).padStart(4, "0")}>`, parts: string[] = [];
+      const tt = arabicFont(font), scale = 1000 / tt.unitsPerEm, hex = (g: Glyph) => `<${cid(font, g.id, g.source).toString(16).padStart(4, "0")}>`, parts: string[] = [];
       let letter: number | undefined;
       for (const g of run.glyphs) {
-        if (!used.has(g.id)) used.set(g.id, g.source);
         if (g.mark && letter !== undefined) {
           const back = (tt.advances[letter]! / 2 + tt.middles[g.id]!) * scale - (tt.middles[letter]! - tt.advances[letter]! / 2) * scale;
-          parts.push(num(back), hex(g.id), num(-back));
-        } else { parts.push(hex(g.id)); if (!g.mark) letter = g.id; }
+          parts.push(num(back), hex(g), num(-back));
+        } else { parts.push(hex(g)); if (!g.mark) letter = g.id; }
       }
       return `/${font === "bold" ? "A2" : "A1"} ${num(size)} Tf [${parts.join(" ")}] TJ`;
     });
-    this.#ops.push(`BT ${color(fill)} rg ${num(left)} ${num(y)} Td ${shows.join(" ")} ET`);
+    this.#ops.push(cid => `BT ${color(fill)} rg ${num(left)} ${num(y)} Td ${shows(cid).join(" ")} ET`);
     return this;
   }
   /** An image scaled to cover the box (cropped, not stretched), optionally clipped to the circle inside it. */
@@ -222,7 +226,8 @@ export class PdfPage {
     if (parts.length) this.#ops.push(`${color(fill)} rg ${parts.join(" ")} f`);
     return this;
   }
-  content(): string { return this.#ops.join("\n"); }
+  /** The page's drawing operators; `cid` gives each Arabic glyph's code (the glyph id unless the document chose another). */
+  content(cid: CidOf = (_font, id) => id): string { return this.#ops.map(op => typeof op === "string" ? op : op(cid)).join("\n"); }
 }
 
 /** The whole document. `title` goes in the document information. */
@@ -238,25 +243,41 @@ export function buildPdf(pages: readonly PdfPage[], title: string): Buffer {
   add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
   add(`<< /Title ${pdfString(encode(title))} /Producer (StudentHub) >>`);
   // The Arabic fonts, only when a page draws Arabic: each a Type 0 font over the embedded TrueType, with a ToUnicode map.
-  const arabicResources: string[] = [];
+  const arabicResources: string[] = [], codes = new Map<PdfFont, Map<string, number>>();
   for (const font of ["regular", "bold"] as const) {
-    const used = new Map<number, string>();
-    for (const page of pages) for (const [id, source] of page.arabicGlyphs.get(font) ?? []) if (!used.has(id)) used.set(id, source);
-    if (!used.size) continue;
-    const tt = arabicFont(font), type0 = objects.length + 1, scale = 1000 / tt.unitsPerEm, ids = [...used.keys()].sort((a, b) => a - b);
+    // Each glyph is drawn with its own id as code, and stands for the text it was first drawn for. A glyph that
+    // also stands for another text (an Arabic-Indic and an Eastern Arabic-Indic digit share one) gets a further
+    // code past the font's last glyph, so the text map gives each back as typed.
+    const tt = arabicFont(font), code = new Map<string, number>(), glyphOf = new Map<number, number>(), textOf = new Map<number, string>();
+    let next = tt.advances.length;
+    for (const page of pages) for (const [key, [id, source]] of page.arabicGlyphs.get(font) ?? []) {
+      if (code.has(key)) continue;
+      const cid = glyphOf.has(id) ? next++ : id;
+      if (cid > 0xffff) throw new RangeError("too many Arabic glyph codes");
+      code.set(key, cid); glyphOf.set(cid, id); textOf.set(cid, source);
+    }
+    if (!code.size) continue;
+    codes.set(font, code);
+    const type0 = objects.length + 1, scale = 1000 / tt.unitsPerEm, ids = [...textOf.keys()].sort((a, b) => a - b), identity = next === tt.advances.length;
     add(`<< /Type /Font /Subtype /Type0 /BaseFont /${tt.name} /Encoding /Identity-H /DescendantFonts [${type0 + 1} 0 R] /ToUnicode ${type0 + 4} 0 R >>`);
-    add(`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${tt.name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${type0 + 2} 0 R /CIDToGIDMap /Identity /DW 1000 /W [${ids.map(id => `${id} [${num(tt.advances[id]! * scale)}]`).join(" ")}] >>`);
+    add(`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${tt.name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${type0 + 2} 0 R /CIDToGIDMap ${identity ? "/Identity" : `${type0 + 5} 0 R`} /DW 1000 /W [${ids.map(id => `${id} [${num(tt.advances[glyphOf.get(id)!]! * scale)}]`).join(" ")}] >>`);
     add(`<< /Type /FontDescriptor /FontName /${tt.name} /Flags 4 /FontBBox [${tt.bbox.map(v => num(v * scale)).join(" ")}] /ItalicAngle 0 /Ascent ${num(tt.ascent * scale)} /Descent ${num(tt.descent * scale)} /CapHeight ${num(tt.ascent * scale)} /StemV 80 /FontFile2 ${type0 + 3} 0 R >>`);
     add(stream(`/Length1 ${tt.file.length} /Filter /FlateDecode`, deflateSync(tt.file)));
     const hex = (text: string) => [...text].flatMap(ch => { const c = ch.codePointAt(0)!; return c > 0xffff ? [0xd800 + ((c - 0x10000) >> 10), 0xdc00 + ((c - 0x10000) & 0x3ff)] : [c]; }).map(u => u.toString(16).padStart(4, "0")).join("");
     const chars: string[] = [];
     for (let i = 0; i < ids.length; i += 100) {
       const block = ids.slice(i, i + 100);
-      chars.push(`${block.length} beginbfchar\n${block.map(id => `<${id.toString(16).padStart(4, "0")}> <${hex(used.get(id)!)}>`).join("\n")}\nendbfchar`);
+      chars.push(`${block.length} beginbfchar\n${block.map(id => `<${id.toString(16).padStart(4, "0")}> <${hex(textOf.get(id)!)}>`).join("\n")}\nendbfchar`);
     }
     add(stream("", Buffer.from(["/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap", "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
       "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def", "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange", ...chars,
       "endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"].join("\n"), "latin1")));
+    if (!identity) {
+      // Code to glyph, two bytes a code: a glyph's own id maps to itself, a further code to the glyph it shares.
+      const map = Buffer.alloc(next * 2);
+      for (let cid = 0; cid < next; cid++) map.writeUInt16BE(glyphOf.get(cid) ?? cid, cid * 2);
+      add(stream("/Filter /FlateDecode", deflateSync(map)));
+    }
     arabicResources.push(`/${font === "bold" ? "A2" : "A1"} ${type0} 0 R`);
   }
   const kids: number[] = [];
@@ -264,7 +285,7 @@ export function buildPdf(pages: readonly PdfPage[], title: string): Buffer {
     const pageId = objects.length + 1, contentId = pageId + 1, firstImage = pageId + 2;
     const xobjects = page.images.map((_, i) => `/Im${i + 1} ${firstImage + i} 0 R`).join(" ");
     add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${num(page.width)} ${num(page.height)}] /Contents ${contentId} 0 R /Resources << /Font << /F1 3 0 R /F2 4 0 R${arabicResources.map(r => ` ${r}`).join("")} >>${xobjects ? ` /XObject << ${xobjects} >>` : ""} >> >>`);
-    add(stream("", Buffer.from(page.content(), "latin1")));
+    add(stream("", Buffer.from(page.content((font, id, source) => codes.get(font)!.get(`${id}:${source}`)!), "latin1")));
     for (const image of page.images) add(stream(`/Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace ${image.colorSpace} /BitsPerComponent ${image.bits} /Filter /${image.filter}${image.decodeParms ? ` /DecodeParms ${image.decodeParms}` : ""}`, image.data));
     kids.push(pageId);
   }

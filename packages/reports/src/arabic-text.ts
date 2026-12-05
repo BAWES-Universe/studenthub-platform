@@ -44,7 +44,7 @@ const isRtl = (cp: number) => !isArabicDigit(cp) && ((cp >= 0x0590 && cp <= 0x08
 /** Whether a character is in the Arabic blocks the PDF draws in the Arabic font. */
 export const isArabicScript = (cp: number) => (cp >= 0x0600 && cp <= 0x06ff) || (cp >= 0xfb50 && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfefc);
 
-/** One drawn character: what is drawn (`out`, a presentation form or the character itself) and the text it stands for. */
+/** One drawn character: what is drawn (`out`, a presentation form or the character itself) and the text it stands for (empty for a mark inside a lam-alef, which the ligature stands for). */
 export interface Shaped { readonly out: string; readonly source: string }
 
 /** Logical-order shaping: presentation forms by joining, lam-alef ligatures, marks kept after their letter. */
@@ -62,10 +62,11 @@ export function shapeArabic(text: string): Shaped[] {
     const prev = joinsNext(before);
     const after = neighbour(i, 1);
     if (cp === LAM && after >= 0 && LAM_ALEF.has(cps[after]!)) {
-      // The ligature takes the lam's place; marks between lam and alef follow it.
+      // The ligature takes the lam's place and stands for lam, marks and alef as typed; marks between
+      // lam and alef are drawn after it and stand for nothing more, so the text keeps the mark's place.
       const [isolated, final] = LAM_ALEF.get(cps[after]!)!;
-      out.push({ out: String.fromCodePoint(prev ? final : isolated), source: String.fromCodePoint(cp, cps[after]!) });
-      for (let m = i + 1; m < after; m++) out.push({ out: String.fromCodePoint(cps[m]!), source: String.fromCodePoint(cps[m]!) });
+      out.push({ out: String.fromCodePoint(prev ? final : isolated), source: String.fromCodePoint(...cps.slice(i, after + 1)) });
+      for (let m = i + 1; m < after; m++) out.push({ out: String.fromCodePoint(cps[m]!), source: "" });
       i = after; continue;
     }
     const next = letter.join !== "U" && letter.join !== "R" && joinsPrevious(after);
@@ -102,6 +103,7 @@ export function isRtlLine(text: string): boolean {
   return false;
 }
 
+const OPENING: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
 const MIRROR: Readonly<Record<string, string>> = { "(": ")", ")": "(", "[": "]", "]": "[", "{": "}", "}": "{", "<": ">", ">": "<", "«": "»", "»": "«" };
 
 /**
@@ -115,13 +117,14 @@ export function visualLine(text: string, direction?: "ltr" | "rtl"): Shaped[] {
   const base = (direction ?? (isRtlLine(text) ? "rtl" : "ltr")) === "rtl" ? 1 : 0;
   // Bidi class of each item, from the first character it stands for; a mark takes its letter's.
   const cls: Bidi[] = [];
-  for (const s of shaped) { const c = bidiClass(s.source.codePointAt(0)!); cls.push(c === "NSM" ? (cls.at(-1) ?? "N") : c); }
+  for (const s of shaped) { const c = bidiClass((s.source || s.out).codePointAt(0)!); cls.push(c === "NSM" ? (cls.at(-1) ?? "N") : c); }
   // Numbers (UAX #9 W2, W4, W5, W7): European digits after an Arabic letter act as Arabic numbers; one separator
   // between two numbers of a kind, and a sign such as % or a currency beside European digits, join the number;
   // European digits after a Latin letter (or at the start of a left-to-right line) act as Latin.
-  let strong: "L" | "R" = base ? "R" : "L";
+  // W2 looks back for an Arabic letter only: the start of the line is not one, whatever the line's direction.
+  let strong: "L" | "R" | undefined;
   const resolved: Bidi[] = cls.map(c => { if (c === "L" || c === "R") strong = c; return c === "EN" && strong === "R" ? "AN" : c; });
-  const sourceOf = (i: number) => shaped[i]!.source;
+  const sourceOf = (i: number) => shaped[i]!.source || shaped[i]!.out;
   for (let i = 1; i + 1 < resolved.length; i++) {
     const [a, b] = [resolved[i - 1], resolved[i + 1]];
     if (resolved[i] === "N" && a === b && ((a === "EN" && /^[+\-.,:/\u00a0]$/u.test(sourceOf(i))) || (a === "AN" && /^[.,:/\u060c\u00a0]$/u.test(sourceOf(i))))) resolved[i] = a!;
@@ -134,8 +137,30 @@ export function visualLine(text: string, direction?: "ltr" | "rtl"): Shaped[] {
   }
   strong = base ? "R" : "L";
   for (let i = 0; i < resolved.length; i++) { const c = resolved[i]!; if (c === "L" || c === "R") strong = c; else if (c === "EN" && strong === "L") resolved[i] = "L"; }
+  // Paired brackets (UAX #9 N0): a pair takes the line's direction when that is inside it; else the other
+  // direction when that is inside it and also before it; a pair with nothing strong inside is left to N1.
+  const strongOf = (c: Bidi | undefined): "L" | "R" | undefined => c === "L" ? "L" : c === "R" || c === "AN" || c === "EN" ? "R" : undefined;
+  const embedding = base ? "R" : "L", opposite = base ? "L" : "R", pairs: [number, number][] = [], open: [string, number][] = [];
+  for (let i = 0; i < resolved.length; i++) {
+    if (resolved[i] !== "N") continue;
+    const ch = sourceOf(i);
+    if (ch in OPENING) { if (open.length === 63) break; open.push([OPENING[ch]!, i]); continue; }
+    let at = open.length - 1; while (at >= 0 && open[at]![0] !== ch) at--;
+    if (at >= 0) { pairs.push([open[at]![1], i]); open.length = at; }
+  }
+  pairs.sort((a, b) => a[0] - b[0]);
+  for (const [o, c] of pairs) {
+    const inside = new Set(resolved.slice(o + 1, c).map(strongOf));
+    let d: "L" | "R" | undefined;
+    if (inside.has(embedding)) d = embedding;
+    else if (inside.has(opposite)) {
+      let before: "L" | "R" | undefined;
+      for (let k = o - 1; k >= 0 && !before; k--) before = strongOf(resolved[k]);
+      d = (before ?? embedding) === opposite ? opposite : embedding;
+    }
+    if (d) resolved[o] = resolved[c] = d;
+  }
   // Neutrals between two runs of the same direction take it (numbers count as right to left); otherwise the line's.
-  const dir = (c: Bidi | undefined): "L" | "R" | undefined => c === "L" ? "L" : c === "R" || c === "AN" || c === "EN" ? "R" : undefined;
   const levels = resolved.map(() => 0);
   for (let i = 0; i < resolved.length;) {
     const c = resolved[i]!;
@@ -145,13 +170,13 @@ export function visualLine(text: string, direction?: "ltr" | "rtl"): Shaped[] {
       i++; continue;
     }
     let j = i; while (j < resolved.length && resolved[j] === "N") j++;
-    const left = dir(resolved[i - 1]) ?? (base ? "R" : "L"), rightSide = dir(resolved[j]) ?? (base ? "R" : "L");
+    const left = strongOf(resolved[i - 1]) ?? (base ? "R" : "L"), rightSide = strongOf(resolved[j]) ?? (base ? "R" : "L");
     const d = left === rightSide ? left : base ? "R" : "L";
     for (let k = i; k < j; k++) levels[k] = d === "R" ? 1 : base ? 2 : 0;
     i = j;
   }
   // Reverse from the highest level down to the lowest odd one, keeping each letter's marks after it.
-  const items = shaped.map((s, i) => ({ s: levels[i]! % 2 && MIRROR[s.out] ? { out: MIRROR[s.out]!, source: s.source } : s, level: levels[i]!, mark: isMark(s.source.codePointAt(0)!) }));
+  const items = shaped.map((s, i) => ({ s: levels[i]! % 2 && MIRROR[s.out] ? { out: MIRROR[s.out]!, source: s.source } : s, level: levels[i]!, mark: isMark(s.out.codePointAt(0)!) }));
   const clusters: { items: typeof items; level: number }[] = [];
   for (const item of items) { const last = clusters.at(-1); if (item.mark && last) last.items.push(item); else clusters.push({ items: [item], level: item.level }); }
   const max = Math.max(...clusters.map(c => c.level));

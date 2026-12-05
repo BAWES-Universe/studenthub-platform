@@ -20,6 +20,8 @@ test("ARABIC_SHAPE lam and alef make one ligature; marks never break a join and 
   assert.deepEqual(shapeArabic("سلام").map(s => s.out.codePointAt(0)), [0xfeb3, 0xfefc, 0xfee1], "seen initial, lam-alef final, meem isolated");
   assert.deepEqual(shapeArabic("سَلام").map(s => s.out.codePointAt(0)), [0xfeb3, 0x064e, 0xfefc, 0xfee1], "the fatha keeps the seen joined");
   assert.deepEqual(shapeArabic("بـب").map(s => s.out.codePointAt(0)), [0xfe91, 0x0640, 0xfe90], "tatweel joins both sides");
+  assert.deepEqual(shapeArabic("لَا").map(s => [s.out.codePointAt(0), s.source]), [[0xfefb, "لَا"], [0x064e, ""]], "a mark typed between lam and alef stays in its place in the text");
+  assert.deepEqual(shapeArabic("لاَ").map(s => [s.out.codePointAt(0), s.source]), [[0xfefb, "لا"], [0x064e, "َ"]], "a mark typed after the alef stays after it");
 });
 
 test("ARABIC_ORDER a line runs in its first strong letter's direction; Latin and numbers keep their order inside Arabic", () => {
@@ -39,6 +41,8 @@ test("ARABIC_ORDER a line runs in its first strong letter's direction; Latin and
   assert.equal(seen("عمره 25 سنة"), "ةنس 25 هرمع", "a number inside Arabic keeps its order");
   assert.equal(seen("خصم 50%"), "%50 مصخ", "after Arabic a number is an Arabic number: the sign is read after it, at its left (as UAX #9 does)");
   assert.equal(seen("Discount 50% off"), "Discount 50% off");
+  assert.equal(seen("50% جيد"), "ديج 50%", "a number at the start of an Arabic line is not after an Arabic letter: it stays European, with its sign");
+  assert.equal(seen("a (ب) ت"), "a (ب) ت", "a bracket pair takes the line's direction from the Latin before it, so both brackets stay around the word");
   assert.equal(seen("يستخدم Excel و Word كل يوم"), "موي لك Word و Excel مدختسي", "Latin words separated by Arabic read right to left between them");
   assert.deepEqual(visualLine("(تقريبا)").map(s => s.out).filter(ch => /[()]/.test(ch)), ["(", ")"], "brackets are mirrored in a right-to-left run, so they still open towards the word");
   assert.equal(seen("Mostly, يعرف 2024"), "Mostly, 2024 فرعي", "a number after Arabic belongs to it in a left-to-right line");
