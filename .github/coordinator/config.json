@@ -54,9 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-849",
-      "SHU-850",
-      "SHU-851"
+      "SHU-855",
+      "SHU-856",
+      "SHU-857"
     ]
   },
   "adapter_pause_map": {},
@@ -10834,6 +10834,57 @@
         "apps/gateway/src/reports/certificates-http.ts",
         "apps/gateway/test/certificates-staff-detail.test.ts",
         "apps/gateway/test/certificates-staff-detail-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-855",
+      "authorization_ref": "SHU-855",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 4 (reports), ended placements company half, SHU-849 re-queued: the read-only page for one company at /workspace/statistics/firings/:orgId over the existing firingHitMap(), staff only as on the firings page; no form, the spike email switch stays on the full table; edits only reports/statistics-http.ts and its own tests, adds no route, and keeps every other mutation script's needle in that file binding exactly once. It waits on nothing and shares no path with SHU-856 or SHU-857.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-firing-company.test.ts",
+        "apps/gateway/test/statistics-firing-company-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/statistics-http.ts",
+        "apps/gateway/test/statistics-firing-company.test.ts",
+        "apps/gateway/test/statistics-firing-company-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-856",
+      "authorization_ref": "SHU-856",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "platform lane, scheduled job half: the read-only page for one job at /platform/operations/jobs/:name over the existing PlatformOperations open(), operator admins only as on the operations page; legacy admin cron log; no form; edits only platform/operations-page.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-855 or SHU-857.",
+      "initial_build_paths": [
+        "apps/gateway/src/platform/operations-page.ts",
+        "apps/gateway/test/platform-operations-job.test.ts",
+        "apps/gateway/test/platform-operations-job-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/platform/operations-page.ts",
+        "apps/gateway/test/platform-operations-job.test.ts",
+        "apps/gateway/test/platform-operations-job-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-857",
+      "authorization_ref": "SHU-857",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane, grant catalogue role half: the read-only page for one role at /admin/access/catalogue/:role over the existing grantCatalogueView(), for the people who may open the Access pages as on the catalogue; no form; edits only access/admin-access.ts and its own tests, adds no route, and keeps the four access mutation scripts' needles binding exactly once. It waits on nothing and shares no path with SHU-855 or SHU-856.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/admin-access.ts",
+        "apps/gateway/test/access-grant-role.test.ts",
+        "apps/gateway/test/access-grant-role-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/admin-access.ts",
+        "apps/gateway/test/access-grant-role.test.ts",
+        "apps/gateway/test/access-grant-role-mutations.mjs"
       ]
     }
   ],
