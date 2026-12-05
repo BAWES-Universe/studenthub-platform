@@ -17,6 +17,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMMITTED_TEXT = fs.readFileSync(path.join(HERE, "..", "config.json"), "utf8");
 const CONTRACTS_TEXT = fs.readFileSync(path.join(HERE, "..", "card-contracts.json"), "utf8");
 const COMMITTED = JSON.parse(COMMITTED_TEXT);
+// The committed config keeps self-landing off; these tests turn it on.
+const SELF_LAND = Object.freeze({ ...COMMITTED, queue_config_review: { ...COMMITTED.queue_config_review, self_land: true } });
 const REPO = COMMITTED.pilot_repo;
 const API = `https://api.github.com/repos/${REPO}`;
 const START = new Date("2026-12-05T10:00:00.000Z");
@@ -122,6 +124,7 @@ function fakeGitHub() {
     const body = options.body ? JSON.parse(options.body) : null;
     const where = String(url).replace(API, "");
     gh.calls.push(`${method} ${where}`);
+    gh.onRequest?.(method, where);
     if (method !== "GET") gh.writes.push({ method, where, body });
     const failed = gh.fail?.(method, where);
     if (failed) return answer(failed, { message: `HTTP ${failed}` });
@@ -172,7 +175,7 @@ function fakeGitHub() {
 }
 
 // The host: a state folder, the landing token, the clock, and GitHub.
-function fakeHost({ gh = fakeGitHub(), config = COMMITTED } = {}) {
+function fakeHost({ gh = fakeGitHub(), config = SELF_LAND } = {}) {
   const files = new Map();
   const host = { gh, files, config, clock: START.getTime(), reports: [] };
   const put = (file, text, extra = {}) => files.set(file, { text, uid: 0, mode: 0o600, ...extra });
@@ -188,6 +191,12 @@ function fakeHost({ gh = fakeGitHub(), config = COMMITTED } = {}) {
       if (options.flag === "wx" && files.has(file)) throw Object.assign(new Error(`EEXIST ${file}`), { code: "EEXIST" });
       files.set(file, { text: String(text), uid: 0, mode: options.mode ?? 0o644 });
       host.onWrite?.(file);
+    },
+    renameSync: (from, to) => {
+      if (!files.has(from)) throw Object.assign(new Error(`ENOENT ${from}`), { code: "ENOENT" });
+      files.set(to, files.get(from));
+      files.delete(from);
+      host.onWrite?.(to);
     },
     unlinkSync: (file) => { if (!files.delete(file)) throw Object.assign(new Error(`ENOENT ${file}`), { code: "ENOENT" }); },
     readdirSync: (dir) => [...files.keys()].filter((file) => path.dirname(file) === dir).map((file) => path.basename(file)),
@@ -297,9 +306,16 @@ test("Queue self-land Q3: a pull request with coordinator code, or files the rev
   }
 });
 
-test("Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config turns it on", async () => {
-  assert.equal(COMMITTED.queue_config_review.self_land, true);
-  assert.equal(queueSelfLandOn(COMMITTED), true);
+test("Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config keeps it off", async () => {
+  assert.equal(COMMITTED.queue_config_review.self_land, false);
+  assert.equal(queueSelfLandOn(COMMITTED), false);
+  assert.equal(queueSelfLandOn(SELF_LAND), true);
+  // The committed config itself: nothing is read or sent, a PASS and all.
+  const committed = fakeHost({ config: COMMITTED });
+  passedPull(committed);
+  assert.deepEqual(await committed.land(), { off: true });
+  assert.deepEqual(committed.gh.calls, []);
+  assert.deepEqual(committed.reports, []);
   const { self_land: _on, ...policy } = COMMITTED.queue_config_review;
   for (const config of [{ ...COMMITTED, queue_config_review: policy }, { ...COMMITTED, queue_config_review: { ...policy, self_land: false } }]) {
     const host = fakeHost({ config });
@@ -544,4 +560,73 @@ test("Queue self-land Q14: a merge whose answer and readback are lost is reconci
   const fromDeath = await died.land();
   assert.equal(fromDeath.result?.outcome, "LAND_UNREADABLE", JSON.stringify(fromDeath));
   assert.equal(merges(died.gh).length, 0);
+});
+
+test("Queue self-land Q15: a pause that comes during the last read before the merge still wins, and nothing is submitted", async () => {
+  const host = fakeHost();
+  const head = passedPull(host);
+  // Under the lock the landing reads the pull request twice: with its files,
+  // then once more for its eligibility. The pause comes during the second.
+  let underLock = 0;
+  host.gh.onRequest = (method, where) => {
+    if (method === "GET" && where === `/pulls/${PR}` && host.files.has(PATHS.landLock) && ++underLock === 2) host.put(PATHS.pause, "owner\n", { mode: 0o644 });
+  };
+  const landed = await host.land();
+  assert.equal(landed.paused, true, JSON.stringify(landed));
+  assert.match(landed.reason, /right before the merge was submitted/);
+  assert.equal(merges(host.gh).length, 0);
+  assert.equal(host.files.has(queueLandClaim(PATHS, PR, head, 1)), false, "the attempt is given back, with no head submitted");
+  assert.equal(host.files.has(PATHS.landLock), false);
+});
+
+test("Queue self-land Q16: an unreconciled submission holds every new one for its pull request, even at a freshly reviewed head", async () => {
+  const host = fakeHost();
+  const old = passedPull(host);
+  host.put(queueLandClaim(PATHS, PR, old, 1), JSON.stringify({ pr: PR, head: old, attempt: 1, pid: 4646, submitted_head: old, outcome: "MERGE_UNRESOLVED" }));
+  // A new head, reviewed and passed on its own claim, green.
+  const tree = { ...QUEUE_TREE, [TEST_PATH]: blob("test n2") };
+  const fresh = host.gh.commit([old], { ...host.gh.commits.get(old).tree, ...tree });
+  host.gh.green(fresh);
+  host.gh.pulls.get(PR).head.sha = fresh;
+  host.put(reviewClaim(PATHS, PR, fresh), JSON.stringify({ pr: PR, head: fresh, base: host.gh.main, revision: sha(999), outcome: "REVIEW_PASS", verdict: "PASS",
+    files: Object.fromEntries(Object.entries(tree).map(([file, id]) => [file, { sha: id, additions: 1, deletions: 0 }])) }));
+  // The pull request cannot be read: the old submission stays unresolved,
+  // and the new head is neither claimed nor submitted.
+  host.gh.fail = (method, where) => (method === "GET" && where === `/pulls/${PR}` ? 502 : null);
+  const held = await host.land();
+  assert.equal(held.skipped, "QUEUE_LAND_WAITING", JSON.stringify(held));
+  assert.match(held.reason, /earlier merge submission is not reconciled yet/);
+  assert.equal(host.files.has(queueLandClaim(PATHS, PR, fresh, 1)), false);
+  assert.deepEqual(host.gh.writes, []);
+  assert.equal(claimOf(host, old).outcome, "MERGE_UNRESOLVED");
+  // Readable again: the old one is reconciled first (open, never merged),
+  // and reported as what GitHub showed; only the next start lands the new head.
+  host.gh.fail = null;
+  const settled = await host.land();
+  assert.equal(settled.result?.outcome, "LAND_UNREADABLE", JSON.stringify(settled));
+  assert.equal(settled.result.head, old);
+  assert.match(host.reports[0], /the pull request was open when it was last read/);
+  assert.deepEqual(host.gh.writes, []);
+  assert.deepEqual([...host.files.keys()].filter((file) => file.includes(".tmp-")), [], "records are renamed into place");
+  const landed = await host.land();
+  assert.equal(landed.result?.outcome, "MERGED", JSON.stringify(landed));
+  assert.equal(landed.result.head, fresh);
+});
+
+test("Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head", async () => {
+  for (const [label, edit, outcome, wording] of [
+    ["closed", (pull) => Object.assign(pull, { state: "closed" }), "LAND_ERROR", /GitHub shows the pull request closed and unmerged\./],
+    ["merged elsewhere", (pull) => Object.assign(pull, { state: "closed", merged: true, merge_commit_sha: sha(777), head: { ...pull.head, sha: sha(778) } }),
+      "LAND_ERROR", new RegExp(`GitHub shows the pull request merged at ${sha(778)}, not by this landing`)],
+  ]) {
+    const host = fakeHost();
+    const head = passedPull(host);
+    host.put(queueLandClaim(PATHS, PR, head, 1), JSON.stringify({ pr: PR, head, attempt: 1, pid: 4747, submitted_head: head, outcome: "MERGE_UNRESOLVED" }));
+    edit(host.gh.pulls.get(PR));
+    const settled = await host.land();
+    assert.equal(settled.result?.outcome, outcome, `${label}: ${JSON.stringify(settled)}`);
+    assert.match(host.reports[0], wording, label);
+    assert.doesNotMatch(host.reports[0], /stays open/, label);
+    assert.equal((await host.land()).skipped, "QUEUE_LAND_NONE", label);
+  }
 });

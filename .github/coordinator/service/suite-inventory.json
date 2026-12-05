@@ -5091,7 +5091,7 @@
     "Queue self-land Q2: behind main, it is brought up to main and merged at the new head, its own files still the passed blobs",
     "Queue self-land Q2b: a pull request already carried up to main by an earlier attempt still lands on its passed claim",
     "Queue self-land Q3: a pull request with coordinator code, or files the review did not pass, is never landed",
-    "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config turns it on",
+    "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config keeps it off",
     "Queue self-land Q5: red checks end the passed head's attempts, reported once, and nothing is merged",
     "Queue self-land Q6: main changing one of its own files stops before any update, and a conflict is never resolved",
     "Queue self-land Q7: a wait that times out leaves a later attempt, at most three per passed head",
@@ -5101,7 +5101,10 @@
     "Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and leaves the head a later attempt; a refusal ends them",
     "Queue self-land Q12: a pull request Card B would not install is never landed, and is reported once",
     "Queue self-land Q13: a pause that comes while the landing lock is waited for, or a pull request that changes under it, merges nothing",
-    "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind"
+    "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind",
+    "Queue self-land Q15: a pause that comes during the last read before the merge still wins, and nothing is submitted",
+    "Queue self-land Q16: an unreconciled submission holds every new one for its pull request, even at a freshly reviewed head",
+    "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head"
   ],
   "requirements": [
     {
@@ -36009,7 +36012,7 @@
       "capabilities": []
     },
     {
-      "name": "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config turns it on",
+      "name": "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config keeps it off",
       "capabilities": []
     },
     {
@@ -36050,6 +36053,18 @@
     },
     {
       "name": "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q15: a pause that comes during the last read before the merge still wins, and nothing is submitted",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q16: an unreconciled submission holds every new one for its pull request, even at a freshly reviewed head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head",
       "capabilities": []
     }
   ],

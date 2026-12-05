@@ -79,8 +79,18 @@ export const queueSelfLandOn = (config) => config?.queue_config_review?.self_lan
 export const queueLandClaim = (paths, pr, head, attempt) => path.join(paths.stateDir, `card-queue-land-pr${pr}-${head}-${attempt}.json`);
 export const queueLandId = (pr, head, attempt) => `queue-land-pr${pr}-${head}-${attempt}`;
 
-function stop(code, detail) {
-  throw Object.assign(new Error(detail), { landOutcome: code });
+function stop(code, detail, extra = {}) {
+  throw Object.assign(new Error(detail), { landOutcome: code, landExtra: extra });
+}
+
+// What GitHub showed of a pull request that is no longer open, for the report.
+const observedState = (pull) => (pull?.merged === true ? { pr_state: "merged", merged_head: pull.head?.sha ?? null } : pull?.state === "closed" ? { pr_state: "closed" } : {});
+
+// A claim record is replaced whole or not at all: written beside, then renamed.
+function writeRecord(io, file, record) {
+  const temp = `${file}.tmp-${process.pid}`;
+  io.fs.writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  io.fs.renameSync(temp, file);
 }
 
 const hasLabel = (pull, label) => typeof label === "string" && Array.isArray(pull?.labels) && pull.labels.some((entry) => entry?.name === label);
@@ -201,7 +211,7 @@ async function waitGreen(io, gh, { repo, pr, head, external, deadline, limits })
     } catch (error) {
       checks = { green: false, note: `a read failed: ${error.message}` };
     }
-    if (pull && (pull.state !== "open" || pull.merged === true)) stop("LAND_ERROR", `pull request #${pr} is no longer open`);
+    if (pull && (pull.state !== "open" || pull.merged === true)) stop("LAND_ERROR", `pull request #${pr} is no longer open`, observedState(pull));
     if (pull && pull.head?.sha !== head) stop("LAND_HEAD_MISMATCH", `pull request #${pr} moved to ${pull.head?.sha ?? "an unknown head"} while the landing waited at ${head}`);
     if (checks.red?.length) return { outcome: "PR_OPENED_CI_RED", reason: `red at ${head}: ${checks.red.join(", ")}` };
     if (checks.green && pull?.mergeable_state === "behind") return { outcome: "BEHIND" };
@@ -286,7 +296,9 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
       if (paused()) return done("LAND_PAUSED", { reason: "the pause file appeared right before the merge; nothing was merged" });
       const now = await readJson(gh, `https://api.github.com/repos/${repo}/pulls/${pr}`, `pull request #${pr}`);
       if (now.head?.sha !== landHead) stop("LAND_HEAD_MISMATCH", `pull request #${pr} moved to ${now.head?.sha ?? "an unknown head"} right before the merge of ${landHead}`);
-      if (!landablePull(now, repo, policy) || now.head?.ref !== pull.head.ref) stop("LAND_NOT_ELIGIBLE", `pull request #${pr} is no longer an open, ready queue config pull request into main from ${pull.head.ref}`);
+      if (!landablePull(now, repo, policy) || now.head?.ref !== pull.head.ref) stop("LAND_NOT_ELIGIBLE", `pull request #${pr} is no longer an open, ready queue config pull request into main from ${pull.head.ref}`, observedState(now));
+      // That read was awaited: a pause that came during it still wins.
+      if (paused()) return done("LAND_PAUSED", { reason: "the pause file appeared right before the merge was submitted; nothing was merged" });
       // The head about to be submitted is on record first, so a merge whose
       // answer is lost is reconciled, never resubmitted blind.
       submitting(landHead);
@@ -320,7 +332,7 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
     }
   } catch (error) {
     const outcome = error.landOutcome ?? "LAND_ERROR";
-    return done(outcome === "LAND_ERROR" && lastCall.transient ? "LAND_UNREADABLE" : outcome, { reason: String(error.message ?? error) });
+    return done(outcome === "LAND_ERROR" && lastCall.transient ? "LAND_UNREADABLE" : outcome, { ...(error.landExtra ?? {}), reason: String(error.message ?? error) });
   } finally {
     release?.();
   }
@@ -357,17 +369,29 @@ const CLAIM_RE = /^card-queue-land-pr([1-9]\d*)-([0-9a-f]{40})-([1-9])\.json$/;
 // closed unmerged, or merged at another head, ends the head's attempts. An
 // unreadable pull request leaves the claim unresolved. Returns the results
 // to report, each with its claim rewritten.
-async function reconcileUnresolved({ io, gh, repo, paths }) {
-  const results = [];
+// Every claim with a submitted head still unresolved (no network), by number.
+function unresolvedClaims(io, paths) {
+  const found = [];
   for (const file of io.fs.readdirSync(paths.stateDir)) {
     const match = CLAIM_RE.exec(file);
     if (!match) continue;
-    const full = path.join(paths.stateDir, file);
     let claim;
-    try { claim = JSON.parse(io.fs.readFileSync(full, "utf8")); } catch { continue; }
-    if (!unresolvedClaim(claim)) continue;
-    if (claim.outcome === undefined && /^[1-9]\d*$/.test(String(claim.pid ?? "")) && io.fs.existsSync(`/proc/${claim.pid}`)) continue;
+    try { claim = JSON.parse(io.fs.readFileSync(path.join(paths.stateDir, file), "utf8")); } catch { continue; }
+    if (unresolvedClaim(claim)) found.push({ file, match, claim });
+  }
+  return found;
+}
+
+async function reconcileUnresolved({ io, gh, repo, paths, found = unresolvedClaims(io, paths) }) {
+  const results = [];
+  // Pull requests with a submitted head still unresolved: no new submission
+  // for them, at any head, until every earlier one is reconciled.
+  const held = new Set();
+  for (const { file, match, claim } of found) {
+    const full = path.join(paths.stateDir, file);
     const pr = Number(match[1]);
+    held.add(pr);
+    if (claim.outcome === undefined && /^[1-9]\d*$/.test(String(claim.pid ?? "")) && io.fs.existsSync(`/proc/${claim.pid}`)) continue;
     let pull;
     try { pull = await readJson(gh, `https://api.github.com/repos/${repo}/pulls/${pr}`, `pull request #${pr}`); } catch { continue; }
     const submitted = claim.submitted_head;
@@ -375,15 +399,23 @@ async function reconcileUnresolved({ io, gh, repo, paths }) {
       ? { outcome: "MERGED", merge_commit: pull.merge_commit_sha }
       : pull.state === "open" && pull.merged === false
         ? { outcome: "LAND_UNREADABLE", reason: `the merge submitted at ${submitted} did not land: #${pr} is still open and unmerged` }
-        : { outcome: "LAND_ERROR", reason: `the merge submitted at ${submitted} is not what GitHub shows: #${pr} is ${pull.merged === true ? `merged at ${pull.head?.sha ?? "an unknown head"}` : "closed unmerged"}` };
+        : { outcome: "LAND_ERROR", ...observedState(pull), reason: `the merge submitted at ${submitted} is not what GitHub shows: #${pr} is ${pull.merged === true ? `merged at ${pull.head?.sha ?? "an unknown head"}` : "closed unmerged"}` };
     const head = match[2];
     const attempt = Number(match[3]);
     const record = { ...claim, ...ended, reconciled_at: io.now().toISOString() };
-    try { io.fs.writeFileSync(full, `${JSON.stringify(record)}\n`, { mode: 0o600 }); } catch { continue; }
+    try { writeRecord(io, full, record); } catch { continue; }
     results.push({ ok: ended.outcome === "MERGED", kind: "queue-land", trigger: "timer", activation_id: queueLandId(pr, head, attempt), attempt,
       pr, head, ...(submitted !== head ? { updated_head: submitted } : {}), ...ended, reconciled: true, claim: full });
   }
-  return results;
+  // Held still: those whose claims were not all settled above.
+  for (const pr of [...held]) {
+    if (!found.some((entry) => Number(entry.match[1]) === pr && unresolvedClaim(readClaim(io, path.join(paths.stateDir, entry.file))))) held.delete(pr);
+  }
+  return { results, held };
+}
+
+function readClaim(io, file) {
+  try { return JSON.parse(io.fs.readFileSync(file, "utf8")); } catch { return null; }
 }
 
 export function renderQueueLandReport(result) {
@@ -396,7 +428,10 @@ export function renderQueueLandReport(result) {
   if (result.merge_commit) lines.push(`Merge commit: ${result.merge_commit}.`);
   if (result.reason) lines.push(`Reason: ${plainReason(result.reason)}`);
   lines.push(result.outcome === "MERGED" ? "Nothing else was changed."
-    : `Attempt ${result.attempt} of ${QUEUE_LAND_ATTEMPTS}; ${QUEUE_LAND_FINAL.has(result.outcome) || result.attempt >= QUEUE_LAND_ATTEMPTS ? "the box will not try this head again" : "a later start tries again"}. The pull request stays open and unmerged.`);
+    : `Attempt ${result.attempt} of ${QUEUE_LAND_ATTEMPTS}; ${QUEUE_LAND_FINAL.has(result.outcome) || result.attempt >= QUEUE_LAND_ATTEMPTS ? "the box will not try this head again" : "a later start tries again"}. ${
+      result.pr_state === "closed" ? "GitHub shows the pull request closed and unmerged."
+        : result.pr_state === "merged" ? `GitHub shows the pull request merged${result.merged_head ? ` at ${result.merged_head}` : ""}, not by this landing; the box did nothing further.`
+          : "The box merged nothing; the pull request was open when it was last read."}`);
   return lines.join("\n");
 }
 
@@ -420,21 +455,18 @@ export async function selfLandQueue({ io, paths, config, revision, limits = {}, 
     ...(limits.landRequestTimeoutMs ? { requestTimeoutMs: limits.landRequestTimeoutMs } : {}), ...(limits.queueLand ?? {}) };
   const paused = () => io.fs.existsSync(paths.pause);
   let passes;
-  try { passes = reviewPasses(io, paths).filter(queueOnlyPass); } catch (error) { return { skipped: "QUEUE_LAND_UNREADABLE", reason: error.message }; }
-  if (!passes.length) return { skipped: "QUEUE_LAND_NONE", reason: "no queue config pull request has a review PASS" };
+  let found;
+  try { passes = reviewPasses(io, paths).filter(queueOnlyPass); found = unresolvedClaims(io, paths); }
+  catch (error) { return { skipped: "QUEUE_LAND_UNREADABLE", reason: error.message }; }
+  if (!passes.length && !found.length) return { skipped: "QUEUE_LAND_NONE", reason: "no queue config pull request has a review PASS" };
   let custody;
   try { custody = readLandToken(io, paths.landEnv); } catch { custody = { token: null, refused: "the landing token file cannot be read" }; }
   if (!custody.token) return { skipped: "QUEUE_LAND_NO_TOKEN", reason: custody.refused ?? custody.reason ?? "no landing token" };
   const gh = github(boundedFetch(io, land.requestTimeoutMs, { attempts: land.networkAttempts, waitMs: land.networkRetryWaitMs }), custody.token);
-  let open;
-  try {
-    open = await readJson(gh, `https://api.github.com/repos/${repo}/pulls?state=open&base=main&per_page=${GITHUB_PAGE}`, "the open pull requests");
-    if (!Array.isArray(open) || open.length >= GITHUB_PAGE) stop("LAND_ERROR", "the open pull requests are not one readable page");
-  } catch (error) {
-    return { skipped: "QUEUE_LAND_UNREADABLE", reason: error.message };
-  }
-  // An earlier merge whose outcome was lost is settled first.
-  const reconciled = await reconcileUnresolved({ io, gh, repo, paths });
+  // An earlier merge whose outcome was lost is settled first, before any
+  // PASS claim is looked at; its pull request takes no new submission, at any
+  // head, while one of its earlier ones stays unresolved.
+  const { results: reconciled, held } = await reconcileUnresolved({ io, gh, repo, paths, found });
   if (reconciled.length) {
     const reported = [];
     for (const result of reconciled) {
@@ -444,9 +476,17 @@ export async function selfLandQueue({ io, paths, config, revision, limits = {}, 
     }
     return { result: reported[0], ...(reported.length > 1 ? { more: reported.slice(1) } : {}) };
   }
+  let open;
+  try {
+    open = await readJson(gh, `https://api.github.com/repos/${repo}/pulls?state=open&base=main&per_page=${GITHUB_PAGE}`, "the open pull requests");
+    if (!Array.isArray(open) || open.length >= GITHUB_PAGE) stop("LAND_ERROR", "the open pull requests are not one readable page");
+  } catch (error) {
+    return { skipped: "QUEUE_LAND_UNREADABLE", reason: error.message };
+  }
   const external = externalPolicy(config);
   let waiting = null;
   for (const pull of open.filter((entry) => landablePull(entry, repo, policy)).sort((a, b) => a.number - b.number)) {
+    if (held.has(pull.number)) { waiting = `#${pull.number}: an earlier merge submission is not reconciled yet`; continue; }
     // The passed head it is at, or one it was carried from; newest claim
     // order does not matter, since only one can hold.
     const mine = passes.filter((pass) => pass.pr === pull.number);
@@ -482,7 +522,7 @@ export async function selfLandQueue({ io, paths, config, revision, limits = {}, 
     }
     const ended = gate.refused ? { outcome: "NOT_SELF_INSTALLABLE", pr: pull.number, head: pass.head, reason: gate.refused }
       : await landQueuePull({ io, gh, repo, pull, pass, policy, external, limits: land, landLock: paths.landLock ?? LAND_LOCK, paused,
-        submitting: (head) => io.fs.writeFileSync(claim, `${JSON.stringify({ ...claimed, submitted_head: head, submitted_at: io.now().toISOString() })}\n`, { mode: 0o600 }) });
+        submitting: (head) => writeRecord(io, claim, { ...claimed, submitted_head: head, submitted_at: io.now().toISOString() }) });
     if (ended.outcome === "LAND_PAUSED") {
       // Nothing was merged: the attempt is given back for after the pause.
       try { io.fs.unlinkSync(claim); } catch { /* it then counts as used */ }
@@ -491,16 +531,16 @@ export async function selfLandQueue({ io, paths, config, revision, limits = {}, 
     if (ended.outcome === MERGE_UNRESOLVED) {
       // Not reported, not retried: the next start reconciles it first.
       try {
-        io.fs.writeFileSync(claim, `${JSON.stringify({ ...claimed, submitted_head: ended.submitted_head, outcome: MERGE_UNRESOLVED, reason: ended.reason,
-          ended_at: io.now().toISOString() })}\n`, { mode: 0o600 });
+        writeRecord(io, claim, { ...claimed, submitted_head: ended.submitted_head, outcome: MERGE_UNRESOLVED, reason: ended.reason,
+          ended_at: io.now().toISOString() });
       } catch { /* the submitted head is on record already */ }
       return { skipped: "QUEUE_LAND_UNRESOLVED", reason: ended.reason, claim };
     }
     const result = { ok: ended.outcome === "MERGED", kind: "queue-land", trigger: "timer", activation_id: queueLandId(pull.number, pass.head, attempt),
       attempt, ...ended };
     try {
-      io.fs.writeFileSync(claim, `${JSON.stringify({ ...claimed, outcome: ended.outcome, ...(ended.merge_commit ? { merge_commit: ended.merge_commit } : {}),
-        ended_at: io.now().toISOString() })}\n`, { mode: 0o600 });
+      writeRecord(io, claim, { ...claimed, outcome: ended.outcome, ...(ended.merge_commit ? { merge_commit: ended.merge_commit } : {}),
+        ended_at: io.now().toISOString() });
     } catch (error) {
       result.claim_error = error?.code ?? "CLAIM_WRITE_FAILED";
     }
