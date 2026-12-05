@@ -32,7 +32,7 @@ import { escapeHtml, readForm, sessionCookie } from "./admin-access.js";
 export interface CompanyRegistrationPorts {
   readonly sessions: Pick<SessionStore, "get">;
   readonly reads: Pick<AccessReadStore, "callerGrants">;
-  readonly registrations: Pick<CompanyRegistrationStore, "submit" | "mine" | "queue">;
+  readonly registrations: Pick<CompanyRegistrationStore, "submit" | "mine" | "queue" | "get">;
   readonly service: CompanyRegistrationService;
   readonly operatorOrgIds?: readonly string[];
 }
@@ -69,7 +69,7 @@ export function renderRegisterForm(mine: readonly CompanyRegistration[], notice?
 }
 
 // Only an id the detail route serves gets a link, so every link opens.
-const detailLink = (row: CompanyRegistration) => REVIEW.test(`${QUEUE}/${row.id}`) ? ` <a class="text-link" href="${QUEUE}/${e(row.id)}">Details</a>` : "";
+const detailLink = (row: CompanyRegistration) => REVIEW.test(`${QUEUE}/${row.id}`) ? ` <a class="text-link" href="${QUEUE}/${e(row.id)}" aria-label="Details for ${e(row.companyName)}">Details</a>` : "";
 
 export function renderRegistrationQueue(queue: { readonly pending: readonly CompanyRegistration[]; readonly decided: readonly CompanyRegistration[] }, notice?: string): string {
   const reason = (id: string) => `<label for="${id}">Reason (shown to the person if you reject)</label><textarea id="${id}" name="reason" minlength="3" maxlength="${REASON_MAX}" required></textarea>`;
@@ -163,8 +163,8 @@ export async function handleCompanyRegistration(
   if (req.method === "GET") {
     if (review) {
       try {
-        const queue = await ports.registrations.queue();
-        const registration = [...queue.pending, ...queue.decided].find((row) => row.id === review[1]);
+        // By id, so a decided sign-up older than the queue's latest 25 still opens.
+        const registration = await ports.registrations.get(review[1]);
         if (!registration) return refuse("unknown_registration");
         write(200, registration.companyName, renderRegistrationDetail(registration));
         return true;
