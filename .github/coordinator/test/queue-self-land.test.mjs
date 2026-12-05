@@ -9,16 +9,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { selfLandQueue, queueLandClaim, reviewedFilesHeld, landablePull, renderQueueLandReport, QUEUE_LAND_ATTEMPTS,
-  queueSelfLandOn } from "../service/card-queue-land.mjs";
+  queueSelfLandOn, gitBlobSha } from "../service/card-queue-land.mjs";
 import { reviewClaim } from "../service/card-run.mjs";
 import { resolveQueueConfigReview } from "../workspace-scope.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const COMMITTED = JSON.parse(fs.readFileSync(path.join(HERE, "..", "config.json"), "utf8"));
+const COMMITTED_TEXT = fs.readFileSync(path.join(HERE, "..", "config.json"), "utf8");
+const CONTRACTS_TEXT = fs.readFileSync(path.join(HERE, "..", "card-contracts.json"), "utf8");
+const COMMITTED = JSON.parse(COMMITTED_TEXT);
 const REPO = COMMITTED.pilot_repo;
 const API = `https://api.github.com/repos/${REPO}`;
 const START = new Date("2026-12-05T10:00:00.000Z");
+const REVISION = "a".repeat(40);
 const PATHS = Object.freeze({
+  checkout: "/srv/shu/studenthub-platform",
   stateDir: "/srv/shu/state",
   pause: "/etc/shu/card-run.paused",
   landEnv: "/srv/shu/card-land.env",
@@ -30,18 +34,41 @@ const LIMITS = Object.freeze({ queueLand: { waitMs: 10 * 60 * 1000, pollMs: 60 *
 const CONFIG_PATH = ".github/coordinator/config.json";
 const CONTRACTS_PATH = ".github/coordinator/card-contracts.json";
 const OTHER_PATH = "src/app/page.tsx";
+const TEST_PATH = ".github/coordinator/test/shu901-queue.test.mjs";
 const PR = 872;
 const BRANCH = "claude/queue-refill";
 const sha = (n) => n.toString(16).padStart(40, "0");
-const blob = (text) => `b${Buffer.from(text).toString("hex")}`.padEnd(40, "0").slice(0, 40);
+// Every blob is git's own id of its text, so the landing's blob checks read
+// the texts the double serves.
+const TEXTS = new Map();
+const blob = (text) => { const id = gitBlobSha(text); TEXTS.set(id, text); return id; };
+// The queue a pull request commits: two cards appended to the committed lanes,
+// scoped to them, each with a contract added (as Card B's tests build it).
+const NEW_IDS = ["SHU-901", "SHU-902"];
+const lane = (id) => ({ ...structuredClone(COMMITTED.card_lanes.at(-1)), id, authorization_ref: id, note: `queued card ${id}` });
+function nextConfigText(edit = (config) => config) {
+  const config = structuredClone(COMMITTED);
+  config.card_lanes = [...config.card_lanes, ...NEW_IDS.map(lane)];
+  config.dispatch_scope = { issue_ids: [...NEW_IDS] };
+  return `${JSON.stringify(edit(config), null, 2)}\n`;
+}
+function nextContractsText(edit = (data) => data) {
+  const data = JSON.parse(CONTRACTS_TEXT);
+  for (const id of NEW_IDS) data.cards[id] = { initial_build_paths: ["src/a.ts"], revision_paths: ["src/a.ts"], acceptance: `${id} holds`, brief: `Card ${id}.`, workspace_mode: "repo" };
+  return `${JSON.stringify(edit(data), null, 2)}\n`;
+}
+const NEXT_CONFIG = blob(nextConfigText());
+const NEXT_CONTRACTS = blob(nextContractsText());
+const QUEUE_TREE = Object.freeze({ [CONFIG_PATH]: NEXT_CONFIG, [CONTRACTS_PATH]: NEXT_CONTRACTS, [TEST_PATH]: blob("test n") });
 
 // A commit graph: each commit's parents and whole tree (path -> blob).
 function fakeGitHub() {
   let next = 1;
   const commits = new Map();
   const commit = (parents, tree) => { const id = sha(next++); commits.set(id, { parents, tree: { ...tree } }); return id; };
-  const base = commit([], { [CONFIG_PATH]: blob("config r"), [CONTRACTS_PATH]: blob("contracts r"), [OTHER_PATH]: blob("page r") });
-  const gh = { commits, commit, main: base, calls: [], writes: [], checks: new Map(), pulls: new Map(), mergeableOverride: null, onMerge: null, filesOverride: null };
+  const base = commit([], { [CONFIG_PATH]: blob(COMMITTED_TEXT), [CONTRACTS_PATH]: blob(CONTRACTS_TEXT), [OTHER_PATH]: blob("page r") });
+  const gh = { commits, commit, main: base, calls: [], writes: [], checks: new Map(), pulls: new Map(), mergeableOverride: null, onMerge: null,
+    filesEdit: null, fail: null };
   const ancestors = (id) => {
     const seen = new Set();
     const stack = [id];
@@ -96,12 +123,22 @@ function fakeGitHub() {
     const where = String(url).replace(API, "");
     gh.calls.push(`${method} ${where}`);
     if (method !== "GET") gh.writes.push({ method, where, body });
+    const failed = gh.fail?.(method, where);
+    if (failed) return answer(failed, { message: `HTTP ${failed}` });
     let match;
     if (method === "GET" && where.startsWith("/pulls?state=open")) return answer(200, [...gh.pulls.values()].filter((p) => p.state === "open").map(pullView));
     if ((match = /^\/pulls\/(\d+)$/.exec(where)) && method === "GET") return answer(200, pullView(gh.pulls.get(Number(match[1]))));
     if ((match = /^\/pulls\/(\d+)\/files\?/.exec(where))) {
       const pull = gh.pulls.get(Number(match[1]));
-      return answer(200, gh.filesOverride ?? diff(mergeBase(gh.main, pull.head.sha), pull.head.sha));
+      const files = diff(mergeBase(gh.main, pull.head.sha), pull.head.sha);
+      return answer(200, gh.filesEdit ? gh.filesEdit(files) : files);
+    }
+    if (method === "GET" && where === "/contents/.github/coordinator?ref=main") {
+      return answer(200, Object.entries(commits.get(gh.main).tree).filter(([file]) => path.dirname(file) === ".github/coordinator")
+        .map(([file, id]) => ({ path: file, sha: id, type: "file" })));
+    }
+    if ((match = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(where))) {
+      return TEXTS.has(match[1]) ? answer(200, { sha: match[1], encoding: "base64", content: Buffer.from(TEXTS.get(match[1])).toString("base64") }) : answer(404, { message: "Not Found" });
     }
     if ((match = /^\/compare\/([^.]+)\.\.\.(.+)$/.exec(where))) return answer(200, gh.compare(match[1], match[2]));
     if ((match = /^\/commits\/([0-9a-f]{40})$/.exec(where))) return answer(200, { sha: match[1], parents: commits.get(match[1]).parents.map((p) => ({ sha: p })) });
@@ -118,11 +155,15 @@ function fakeGitHub() {
     if ((match = /^\/pulls\/(\d+)\/merge$/.exec(where)) && method === "PUT") {
       const pull = gh.pulls.get(Number(match[1]));
       gh.onMerge?.();
+      // "before": the call never reached GitHub; "after": it merged, and the
+      // answer was lost on the way back.
+      if (gh.mergeLost === "before") throw new TypeError("fetch failed");
       if (body.sha !== pull.head.sha) return answer(409, { message: "Head branch was modified." });
       if (!gh.fresh(pull.head.sha)) return answer(405, { message: "Head branch is out of date." });
       const own = Object.fromEntries(diff(mergeBase(gh.main, pull.head.sha), pull.head.sha).map((file) => [file.filename, file.sha]));
       gh.main = commit([gh.main], { ...commits.get(gh.main).tree, ...own });
       Object.assign(pull, { state: "closed", merged: true, merge_commit_sha: gh.main });
+      if (gh.mergeLost === "after") throw new TypeError("fetch failed");
       return answer(200, { merged: true, sha: gh.main });
     }
     return answer(404, { message: `not served: ${method} ${where}` });
@@ -137,12 +178,16 @@ function fakeHost({ gh = fakeGitHub(), config = COMMITTED } = {}) {
   const put = (file, text, extra = {}) => files.set(file, { text, uid: 0, mode: 0o600, ...extra });
   host.put = put;
   put(PATHS.landEnv, "SHU_LAND_GITHUB_TOKEN=land-secret-value\n");
+  // The installed checkout: the committed config and contracts.
+  put(path.join(PATHS.checkout, CONFIG_PATH), COMMITTED_TEXT, { mode: 0o644 });
+  put(path.join(PATHS.checkout, CONTRACTS_PATH), CONTRACTS_TEXT, { mode: 0o644 });
   const fsDouble = {
     existsSync: (file) => files.has(file),
     readFileSync: (file) => { if (!files.has(file)) throw Object.assign(new Error(`ENOENT ${file}`), { code: "ENOENT" }); return files.get(file).text; },
     writeFileSync: (file, text, options = {}) => {
       if (options.flag === "wx" && files.has(file)) throw Object.assign(new Error(`EEXIST ${file}`), { code: "EEXIST" });
       files.set(file, { text: String(text), uid: 0, mode: options.mode ?? 0o644 });
+      host.onWrite?.(file);
     },
     unlinkSync: (file) => { if (!files.delete(file)) throw Object.assign(new Error(`ENOENT ${file}`), { code: "ENOENT" }); },
     readdirSync: (dir) => [...files.keys()].filter((file) => path.dirname(file) === dir).map((file) => path.basename(file)),
@@ -152,14 +197,14 @@ function fakeHost({ gh = fakeGitHub(), config = COMMITTED } = {}) {
       return { isFile: () => true, isSymbolicLink: () => false, uid: entry.uid, mode: 0o100000 | entry.mode };
     },
   };
-  host.io = { fs: fsDouble, fetch: gh.fetch, now: () => new Date(host.clock), sleep: (ms) => { host.clock += ms; }, delay: async () => {} };
-  host.land = () => selfLandQueue({ io: host.io, paths: PATHS, config: host.config, limits: LIMITS,
+  host.io = { fs: fsDouble, fetch: gh.fetch, now: () => new Date(host.clock), sleep: (ms) => { host.clock += ms; host.onSleep?.(ms); }, delay: async () => {} };
+  host.land = () => selfLandQueue({ io: host.io, paths: PATHS, config: host.config, revision: REVISION, limits: LIMITS,
     report: async ({ result }) => { host.reports.push(renderQueueLandReport(result)); return { posted: true }; } });
   return host;
 }
 
 // A queue config change off main, passed by the box review at its head.
-function passedPull(host, { tree = { [CONFIG_PATH]: blob("config n") }, labels, claimFiles = null, green = true } = {}) {
+function passedPull(host, { tree = QUEUE_TREE, labels, claimFiles = null, green = true } = {}) {
   const { gh } = host;
   const head = gh.commit([gh.main], { ...gh.commits.get(gh.main).tree, ...tree });
   if (green) gh.green(head);
@@ -180,7 +225,7 @@ test("Queue self-land Q1: a passed queue config pull request with green checks i
   assert.deepEqual(merges(host.gh).map((write) => write.body), [{ sha: head, merge_method: "squash" }]);
   assert.equal(updates(host.gh).length, 0, "a fresh pull request is not updated");
   assert.equal(landed.result.merge_commit, host.gh.main);
-  assert.equal(host.gh.commits.get(host.gh.main).tree[CONFIG_PATH], blob("config n"), "main now holds the passed blob");
+  assert.equal(host.gh.commits.get(host.gh.main).tree[CONFIG_PATH], NEXT_CONFIG, "main now holds the passed blob");
   assert.equal(claimOf(host, head).outcome, "MERGED");
   assert.equal(host.reports.length, 1);
   assert.match(host.reports[0], new RegExp(`#${PR}, passed by the box review at ${head}: MERGED`));
@@ -204,7 +249,8 @@ test("Queue self-land Q2: behind main, it is brought up to main and merged at th
   assert.equal(landed.result.updated_head, carried);
   assert.deepEqual(merges(host.gh).map((write) => write.body), [{ sha: carried, merge_method: "squash" }]);
   const tree = host.gh.commits.get(host.gh.main).tree;
-  assert.equal(tree[CONFIG_PATH], blob("config n"));
+  assert.equal(tree[CONFIG_PATH], NEXT_CONFIG);
+  assert.equal(tree[CONTRACTS_PATH], NEXT_CONTRACTS);
   assert.equal(tree[OTHER_PATH], blob("page n"));
   assert.match(host.reports[0], new RegExp(`Brought up to main as ${carried}`));
 });
@@ -213,7 +259,7 @@ test("Queue self-land Q2b: a pull request already carried up to main by an earli
   const host = fakeHost();
   const head = passedPull(host);
   host.gh.main = host.gh.commit([host.gh.main], { ...host.gh.commits.get(host.gh.main).tree, [OTHER_PATH]: blob("page n") });
-  const carried = host.gh.commit([head, host.gh.main], { ...host.gh.commits.get(host.gh.main).tree, [CONFIG_PATH]: blob("config n") });
+  const carried = host.gh.commit([head, host.gh.main], { ...host.gh.commits.get(host.gh.main).tree, ...QUEUE_TREE });
   host.gh.green(carried);
   host.gh.pulls.get(PR).head.sha = carried;
   const landed = await host.land();
@@ -230,19 +276,19 @@ test("Queue self-land Q3: a pull request with coordinator code, or files the rev
   assert.deepEqual(coded.gh.writes, []);
   // A passed claim that names coordinator code, under the queue label.
   const code = fakeHost();
-  passedPull(code, { tree: { [CONFIG_PATH]: blob("config n"), ".github/coordinator/service/card-run.mjs": blob("code n") } });
+  passedPull(code, { tree: { ...QUEUE_TREE, ".github/coordinator/service/card-run.mjs": blob("code n") } });
   assert.equal((await code.land()).skipped, "QUEUE_LAND_NONE");
   assert.deepEqual(code.gh.writes, []);
   // The pull request's files at its head are not the claim's: a file outside
   // the queue paths, or a passed file at another blob.
   for (const [label, served] of [
     ["code file", (files) => [...files, { filename: ".github/coordinator/service/card-run.mjs", status: "modified", sha: blob("code n"), additions: 1, deletions: 0 }]],
-    ["other blob", (files) => files.map((file) => ({ ...file, sha: blob("config x") }))],
+    ["other blob", (files) => files.map((file) => (file.filename === TEST_PATH ? { ...file, sha: blob("test x") } : file))],
     ["product file", (files) => [...files, { filename: OTHER_PATH, status: "modified", sha: blob("page n"), additions: 1, deletions: 0 }]],
   ]) {
     const host = fakeHost();
     const head = passedPull(host);
-    host.gh.filesOverride = served([{ filename: CONFIG_PATH, status: "modified", sha: blob("config n"), additions: 1, deletions: 0 }]);
+    host.gh.filesEdit = served;
     const landed = await host.land();
     assert.equal(landed.result?.outcome, "LAND_DELTA_CHANGED", `${label}: ${JSON.stringify(landed)}`);
     assert.deepEqual(host.gh.writes, [], `${label}: nothing sent`);
@@ -281,7 +327,7 @@ test("Queue self-land Q5: red checks end the passed head's attempts, reported on
 test("Queue self-land Q6: main changing one of its own files stops before any update, and a conflict is never resolved", async () => {
   const host = fakeHost();
   passedPull(host);
-  host.gh.main = host.gh.commit([host.gh.main], { ...host.gh.commits.get(host.gh.main).tree, [CONFIG_PATH]: blob("config m") });
+  host.gh.main = host.gh.commit([host.gh.main], { ...host.gh.commits.get(host.gh.main).tree, [TEST_PATH]: blob("test m") });
   const landed = await host.land();
   assert.equal(landed.result?.outcome, "LAND_DELTA_CHANGED", JSON.stringify(landed));
   assert.deepEqual(host.gh.writes, []);
@@ -345,4 +391,157 @@ test("Queue self-land Q10: the listing and file rules hold on their own", () => 
   assert.match(reviewedFilesHeld([{ filename: CONFIG_PATH, sha: sha(1), previous_filename: ".github/coordinator/service/x.mjs" }], passed), /not a queue config path/);
   assert.match(reviewedFilesHeld([{ filename: CONTRACTS_PATH, sha: sha(1) }], passed), /not one of the files the review passed/);
   assert.match(reviewedFilesHeld([{ filename: CONFIG_PATH, sha: sha(1) }], { ...passed, [CONTRACTS_PATH]: { sha: sha(2) } }), /no longer changes/);
+});
+
+test("Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and leaves the head a later attempt; a refusal ends them", async () => {
+  // A 502 on the first compare: transient, so the next start lands it.
+  const host = fakeHost();
+  const head = passedPull(host);
+  let failures = 1;
+  host.gh.fail = (method, where) => (where.startsWith("/compare/") && failures-- > 0 ? 502 : null);
+  const first = await host.land();
+  assert.equal(first.result?.outcome, "LAND_UNREADABLE", JSON.stringify(first));
+  assert.equal(claimOf(host, head, 1).outcome, "LAND_UNREADABLE");
+  assert.match(host.reports[0], /Attempt 1 of 3; a later start tries again/);
+  const second = await host.land();
+  assert.equal(second.result?.outcome, "MERGED", JSON.stringify(second));
+  assert.equal(second.result.attempt, 2);
+  // A 503 answer to the merge itself is transient too.
+  const merge = fakeHost();
+  passedPull(merge);
+  let mergeFailures = 1;
+  merge.gh.fail = (method, where) => (where.endsWith("/merge") && mergeFailures-- > 0 ? 503 : null);
+  assert.equal((await merge.land()).result?.outcome, "LAND_UNREADABLE");
+  assert.equal((await merge.land()).result?.outcome, "MERGED");
+  // A 404 is no blip: the attempt ends LAND_ERROR, and the head is not tried again.
+  const gone = fakeHost();
+  passedPull(gone);
+  gone.gh.fail = (method, where) => (where.startsWith("/compare/") ? 404 : null);
+  assert.equal((await gone.land()).result?.outcome, "LAND_ERROR");
+  assert.equal((await gone.land()).skipped, "QUEUE_LAND_NONE");
+  assert.equal(merges(gone.gh).length, 0);
+});
+
+test("Queue self-land Q12: a pull request Card B would not install is never landed, and is reported once", async () => {
+  for (const [label, tree, why] of [
+    ["another config key", { ...QUEUE_TREE, [CONFIG_PATH]: blob(nextConfigText((config) => ({ ...config,
+      queue_config_review: { ...config.queue_config_review, max_heads_per_pr: 5 } }))) }, /config\.json changes queue_config_review/],
+    ["an edited contract", { ...QUEUE_TREE, [CONTRACTS_PATH]: blob(nextContractsText((data) => {
+      const [id] = Object.keys(data.cards);
+      data.cards[id] = { ...data.cards[id], brief: `${data.cards[id].brief} (edited)` };
+      return data;
+    })) }, /may only gain cards: it changes/],
+    ["no new queue", { [TEST_PATH]: blob("test n") }, /it would install nothing/],
+  ]) {
+    const host = fakeHost();
+    const head = passedPull(host, { tree });
+    const landed = await host.land();
+    assert.equal(landed.result?.outcome, "NOT_SELF_INSTALLABLE", `${label}: ${JSON.stringify(landed)}`);
+    assert.match(landed.result.reason, why, label);
+    assert.deepEqual(host.gh.writes, [], `${label}: nothing sent`);
+    assert.equal(claimOf(host, head).outcome, "NOT_SELF_INSTALLABLE", label);
+    assert.equal(host.reports.length, 1, label);
+    assert.equal((await host.land()).skipped, "QUEUE_LAND_NONE", `${label}: not tried again`);
+    assert.equal(host.reports.length, 1, `${label}: reported once`);
+  }
+  // A queue main has that is not installed yet goes first: nothing is
+  // claimed, and a later start looks again.
+  const host = fakeHost();
+  const head = passedPull(host);
+  host.put(path.join(PATHS.checkout, CONFIG_PATH), nextConfigText((config) => ({ ...config, dispatch_scope: { issue_ids: ["SHU-900"] } })), { mode: 0o644 });
+  const waiting = await host.land();
+  assert.equal(waiting.skipped, "QUEUE_LAND_WAITING", JSON.stringify(waiting));
+  assert.match(waiting.reason, /config\.json at main is not the installed one yet/);
+  assert.equal(host.files.has(queueLandClaim(PATHS, PR, head, 1)), false);
+  assert.deepEqual(host.gh.writes, []);
+});
+
+test("Queue self-land Q13: a pause that comes while the landing lock is waited for, or a pull request that changes under it, merges nothing", async () => {
+  // Another worker holds the lock; while this landing waits for it, the
+  // owner pauses and the other worker lets go.
+  const host = fakeHost();
+  const head = passedPull(host);
+  host.put(PATHS.landLock, "4343");
+  host.put("/proc/4343", "");
+  host.onSleep = (ms) => {
+    if (ms !== LIMITS.queueLand.lockPollMs) return;
+    if (!host.files.has(PATHS.landLock) || host.files.get(PATHS.landLock).text !== "4343") return;
+    host.files.delete(PATHS.landLock);
+    host.put(PATHS.pause, "owner\n", { mode: 0o644 });
+  };
+  const landed = await host.land();
+  assert.equal(landed.paused, true, JSON.stringify(landed));
+  assert.match(landed.reason, /while the landing lock was waited for/);
+  assert.equal(merges(host.gh).length, 0);
+  assert.equal(host.files.has(PATHS.landLock), false, "the lock it took is released");
+  assert.equal(host.files.has(queueLandClaim(PATHS, PR, head, 1)), false, "the attempt is given back");
+  assert.equal(host.reports.length, 0);
+  // Relabelled with coordinator code, or turned into a draft, once the lock
+  // is taken: nothing is merged, and the head is not tried again.
+  for (const [label, edit] of [
+    ["code label", (pull) => pull.labels.push({ name: "coordinator:code" })],
+    ["draft", (pull) => { pull.draft = true; }],
+  ]) {
+    const relabelled = fakeHost();
+    passedPull(relabelled);
+    relabelled.onWrite = (file) => { if (file === PATHS.landLock) edit(relabelled.gh.pulls.get(PR)); };
+    const ended = await relabelled.land();
+    assert.equal(ended.result?.outcome, "LAND_NOT_ELIGIBLE", `${label}: ${JSON.stringify(ended)}`);
+    assert.equal(merges(relabelled.gh).length, 0, label);
+    assert.equal((await relabelled.land()).skipped, "QUEUE_LAND_NONE", label);
+  }
+});
+
+test("Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind", async () => {
+  // It merged: the next start reads it merged at the submitted head.
+  const host = fakeHost();
+  const head = passedPull(host);
+  host.gh.mergeLost = "after";
+  host.gh.fail = (method, where) => (method === "GET" && where === `/pulls/${PR}` && host.gh.pulls.get(PR).merged ? 502 : null);
+  const lost = await host.land();
+  assert.equal(lost.skipped, "QUEUE_LAND_UNRESOLVED", JSON.stringify(lost));
+  const claim = claimOf(host, head);
+  assert.equal(claim.outcome, "MERGE_UNRESOLVED");
+  assert.equal(claim.submitted_head, head);
+  assert.equal(host.reports.length, 0, "nothing is reported while it is unresolved");
+  // Still unreadable: still unresolved, nothing sent.
+  const writes = host.gh.writes.length;
+  assert.equal((await host.land()).skipped, "QUEUE_LAND_NONE");
+  assert.equal(host.gh.writes.length, writes);
+  host.gh.fail = null;
+  const settled = await host.land();
+  assert.equal(settled.result?.outcome, "MERGED", JSON.stringify(settled));
+  assert.equal(settled.result.reconciled, true);
+  assert.equal(settled.result.merge_commit, host.gh.main);
+  assert.equal(claimOf(host, head).outcome, "MERGED");
+  assert.equal(merges(host.gh).length, 1, "the merge was never sent again");
+  assert.equal(host.reports.length, 1);
+  assert.match(host.reports[0], /MERGED/);
+  assert.equal((await host.land()).skipped, "QUEUE_LAND_NONE");
+  // It never reached GitHub: reconciled as not landed (that attempt spent,
+  // reported once), and the next attempt merges.
+  const missed = fakeHost();
+  const missedHead = passedPull(missed);
+  missed.gh.mergeLost = "before";
+  let down = true;
+  missed.gh.fail = (method, where) => (down && method === "GET" && where === `/pulls/${PR}` && missed.gh.writes.some((write) => write.where.endsWith("/merge")) ? 502 : null);
+  assert.equal((await missed.land()).skipped, "QUEUE_LAND_UNRESOLVED");
+  down = false;
+  missed.gh.mergeLost = null;
+  const notLanded = await missed.land();
+  assert.equal(notLanded.result?.outcome, "LAND_UNREADABLE", JSON.stringify(notLanded));
+  assert.match(notLanded.result.reason, /did not land: #872 is still open and unmerged/);
+  assert.equal(missed.reports.length, 1);
+  const retried = await missed.land();
+  assert.equal(retried.result?.outcome, "MERGED", JSON.stringify(retried));
+  assert.equal(retried.result.attempt, 2);
+  assert.equal(claimOf(missed, missedHead, 1).outcome, "LAND_UNREADABLE");
+  // A run that died after submitting, before writing any outcome, is
+  // reconciled the same way.
+  const died = fakeHost();
+  const diedHead = passedPull(died);
+  died.put(queueLandClaim(PATHS, PR, diedHead, 1), JSON.stringify({ pr: PR, head: diedHead, attempt: 1, pid: 4545, submitted_head: diedHead }));
+  const fromDeath = await died.land();
+  assert.equal(fromDeath.result?.outcome, "LAND_UNREADABLE", JSON.stringify(fromDeath));
+  assert.equal(merges(died.gh).length, 0);
 });

@@ -5097,7 +5097,11 @@
     "Queue self-land Q7: a wait that times out leaves a later attempt, at most three per passed head",
     "Queue self-land Q8: an attempt another worker has in flight is passed over, and a pause stops before anything is claimed",
     "Queue self-land Q9: main moving between the green read and the merge sends another round, never a stale merge",
-    "Queue self-land Q10: the listing and file rules hold on their own"
+    "Queue self-land Q10: the listing and file rules hold on their own",
+    "Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and leaves the head a later attempt; a refusal ends them",
+    "Queue self-land Q12: a pull request Card B would not install is never landed, and is reported once",
+    "Queue self-land Q13: a pause that comes while the landing lock is waited for, or a pull request that changes under it, merges nothing",
+    "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind"
   ],
   "requirements": [
     {
@@ -36030,6 +36034,22 @@
     },
     {
       "name": "Queue self-land Q10: the listing and file rules hold on their own",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and leaves the head a later attempt; a refusal ends them",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q12: a pull request Card B would not install is never landed, and is reported once",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q13: a pause that comes while the landing lock is waited for, or a pull request that changes under it, merges nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind",
       "capabilities": []
     }
   ],

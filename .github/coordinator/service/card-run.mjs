@@ -2258,7 +2258,7 @@ async function afterQueueDone({ io, paths, limits, config, revision, done, skip 
   // committed queue_config_review.self_land is on (card-queue-land.mjs); the
   // start then goes on to its review as before, and the next one installs.
   let land;
-  try { land = await selfLandQueue({ io, paths, limits, config }); } catch (error) { land = { skipped: "QUEUE_LAND_UNREADABLE", reason: error.message }; }
+  try { land = await selfLandQueue({ io, paths, limits, config, revision }); } catch (error) { land = { skipped: "QUEUE_LAND_UNREADABLE", reason: error.message }; }
   if (land.paused) return skip("PAUSED", land.reason);
   const review = await autoReview({ io, paths, limits, config, revision, done, skip });
   return { ...review, ...(install.skipped ? { install: { skipped: install.skipped, reason: install.reason } } : {}),
