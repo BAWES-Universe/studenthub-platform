@@ -31,6 +31,21 @@ export interface RecruitImportFulltimer {
   readonly updatedAt: string | null;
 }
 
+/** A request as the importer planned it (`tools/legacy-import/src/recruit-requests.ts`). Company-level: no store. */
+export interface RecruitImportRequest {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly fields: {
+    readonly orgId: string; readonly positionTitle: string; readonly description: string; readonly compensationText: string;
+    readonly positionType: "full_time" | "part_time"; readonly headcount: number; readonly periodStart: string | null; readonly periodEnd: string | null;
+    readonly payModel: "hourly" | "fixed_price" | "monthly_salary" | null; readonly gender: "any" | "male" | "female" | "other"; readonly location: string | null;
+    readonly priority: number; readonly status: "draft" | "open" | "filling" | "filled" | "closed"; readonly closeReason: "fulfilled" | "cancelled" | null;
+  };
+  /** Legacy times as instants; null leaves the database's own time. */
+  readonly createdAt: string | null;
+  readonly updatedAt: string | null;
+}
+
 export type RecruitImportRefusal =
   /** A live record (staff-made or imported) already holds this name or phone: staff decide which stands. */
   | "duplicate_name" | "duplicate_phone"
@@ -181,6 +196,103 @@ export class PostgresRecruitImportStore {
     return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived,
       receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length && !archived.length });
   }
+
+  /**
+   * Requests (R1). Company-level: legacy names no store, so none is written (0460). A refused or held row is never
+   * retried inside the batch. No request event is written: an imported request is history, not a status change.
+   */
+  async importRequests(rows: readonly RecruitImportRequest[]): Promise<RecruitImportResult> {
+    const refused: { legacyUuid: string; code: RecruitImportRefusal }[] = [];
+    const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
+    let inserted = 0, unchanged = 0;
+    const usable = rows.filter((r) => {
+      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest);
+      if (!ok) refused.push({ legacyUuid: r.legacyUuid, code: "invalid" });
+      return ok;
+    });
+    const client = await this.#pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_requests:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
+        [usable.map((r) => r.legacyUuid)]);
+      for (const row of usable) {
+        const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_requests WHERE legacy_request_uuid = $1", [row.legacyUuid]);
+        if (held[0]) {
+          if (held[0].legacy_digest === row.digest) unchanged++;
+          else conflicts.push({ legacyUuid: row.legacyUuid, existingDigest: held[0].legacy_digest, incomingDigest: row.digest });
+          continue;
+        }
+        await client.query("SAVEPOINT recruit_import_row");
+        try {
+          const f = row.fields;
+          await client.query(`INSERT INTO recruit_requests(id, org_id, store_id, created_by_principal_id, position_title, description, compensation_text, position_type, headcount,
+            period_start, period_end, pay_model, gender, location, priority, status, close_reason, assigned_recruiter_principal_id, legacy_request_uuid, legacy_digest, created_at, updated_at)
+            VALUES($1::uuid, $2, NULL, NULL, $3, $4, $5, $6, $7, $8::date, $9::date, $10, $11, $12, $13, $14, $15, NULL, $16, $17,
+              coalesce($18::timestamptz, clock_timestamp()), coalesce($19::timestamptz, $18::timestamptz, clock_timestamp()))`,
+            [randomUUID(), f.orgId, f.positionTitle, f.description, f.compensationText, f.positionType, f.headcount, f.periodStart, f.periodEnd, f.payModel,
+              f.gender, f.location, f.priority, f.status, f.closeReason, row.legacyUuid, row.digest, row.createdAt, row.updatedAt]);
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          inserted++;
+        } catch (e) {
+          await client.query("ROLLBACK TO SAVEPOINT recruit_import_row");
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          if (["23514", "23503", "23502", "22021", "22P02", "22003", "22007", "22008"].includes(code(e))) refused.push({ legacyUuid: row.legacyUuid, code: "invalid" });
+          else throw e;
+        }
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally { client.release(); }
+    return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused) });
+  }
+
+  /**
+   * Imported requests against what the run covered, as `reconcileFulltimers`. Live parity re-reads the persisted
+   * business fields, status included: a request staff moved on since the import is `edited`. Requests are never
+   * archived, so `archived` stays empty; a request that gained a store is `edited`.
+   */
+  async reconcileRequests(planned: readonly RecruitImportRequest[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    const seen = new Set<string>();
+    for (const row of planned) {
+      if (seen.has(row.legacyUuid)) throw new RecruitImportInputError("planned_ref_repeated");
+      seen.add(row.legacyUuid);
+    }
+    if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
+    const { rows } = await this.#pool.query<StoredRequest>(`SELECT legacy_request_uuid AS u, legacy_digest AS digest, org_id, store_id::text, position_title, description,
+      compensation_text, position_type, headcount, period_start::text, period_end::text, pay_model, gender, location, priority, status, close_reason
+      FROM recruit_requests WHERE legacy_request_uuid IS NOT NULL ORDER BY 1`);
+    const stored = new Map(rows.map((r) => [r.u, r]));
+    const p = new Map(planned.map((row) => [row.legacyUuid, row]));
+    const r = new Set(reported);
+    const sorted = (xs: Iterable<string>) => [...xs].sort();
+    const missing = sorted([...p.keys()].filter((u) => !stored.has(u)));
+    const changed = sorted([...p.values()].filter((row) => stored.has(row.legacyUuid) && stored.get(row.legacyUuid)!.digest !== row.digest).map((row) => row.legacyUuid));
+    const held = sorted([...r].filter((u) => stored.has(u)));
+    const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
+    const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
+    const edited = sorted(receipted.filter((row) => !sameRequest(row, stored.get(row.legacyUuid)!)).map((row) => row.legacyUuid));
+    const present = [...p.keys(), ...r].filter((u) => stored.has(u)).length;
+    const receiptMatchesPlan = !missing.length && !changed.length && !extra.length && !held.length;
+    return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
+      receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length });
+  }
+}
+
+interface StoredRequest {
+  readonly u: string; readonly digest: string; readonly org_id: string; readonly store_id: string | null; readonly position_title: string; readonly description: string;
+  readonly compensation_text: string; readonly position_type: string; readonly headcount: number; readonly period_start: string | null; readonly period_end: string | null;
+  readonly pay_model: string | null; readonly gender: string; readonly location: string | null; readonly priority: number; readonly status: string; readonly close_reason: string | null;
+}
+/** The persisted request against the planned one, business field by business field; an imported request has no store. Times are not compared. */
+function sameRequest(row: RecruitImportRequest, s: StoredRequest): boolean {
+  const f = row.fields;
+  const live = [s.org_id, s.store_id, s.position_title, s.description, s.compensation_text, s.position_type, s.headcount, s.period_start, s.period_end, s.pay_model,
+    s.gender, s.location, s.priority, s.status, s.close_reason];
+  const plan = [f.orgId, null, f.positionTitle, f.description, f.compensationText, f.positionType, f.headcount, f.periodStart, f.periodEnd, f.payModel,
+    f.gender, f.location, f.priority, f.status, f.closeReason];
+  return JSON.stringify(live) === JSON.stringify(plan);
 }
 
 interface StoredFulltimer {

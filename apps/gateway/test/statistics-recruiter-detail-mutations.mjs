@@ -22,7 +22,7 @@ const cases = [
     "const detailRange = rangeOf(req);\n        const page = detailRange && await service.recruiters(person, detailRange);",
     "const detailRange = { from: null, to: null };\n        const page = detailRange && await service.recruiters(person, detailRange);"],
   ["skip detail isStaff", "RECRUITERDET_DENY", "RECRUITERDET_DENY nonstaff detail is not found",
-    "!allowed || (path === FIRING_HIT_MAP_PATH", "(!allowed && !recruiterDetail) || (path === FIRING_HIT_MAP_PATH"],
+    "!person || !allowed ||", "!person || (!allowed && !recruiterDetail) ||"],
 ];
 
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

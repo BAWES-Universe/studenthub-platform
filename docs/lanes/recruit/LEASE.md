@@ -35,7 +35,7 @@ Lease extension, 2026-11-17 (coordinator, for decision SHU-200 employer document
 Lease extension, 2026-12-03 (orchestrator, recruit import store), additive only. The recruit lane thread closed on 11-19; the cutover lane builds both sides of the recruit import, one PR per slice with its store and importer together, each reviewed by GPT on the desk (#393):
 - `packages/db/src/recruit/import-store*.ts` (new), its two export lines in `packages/db/src/recruit/index.ts`, and the `PostgresRecruitImportStore` name in the recruit area of `apps/gateway/test/db-subpaths.test.ts`
 - `packages/db/test/postgres-recruit-import-*.test.ts` (new)
-- the next free migrations from 0459 upward, for import keys and digests only (0459: full-timer digest)
+- the next free migrations from 0459 upward, for import keys and digests only (0459: full-timer digest; 0461: request digest)
 - Imported rows are history: the import store writes no outbox event, audit row or notice. No other recruit line changes.
 
 Lease extension, 2026-12-03b (orchestrator, recruit import keys and company-level requests; GPT design AMEND on #393 7366653719), additive except where named. The recruit lane thread closed on 11-19; the cutover lane owns this slice:
