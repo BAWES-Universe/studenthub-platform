@@ -19,7 +19,7 @@ const cases = [
   ["render a move form", "PIPECARD_READONLY the card detail has no forms or pipeline controls", "PIPECARD_READONLY no move forms render on detail",
     '<section><h2>History</h2><ol>${history}</ol></section>', '<form action="/move"><button>Move</button></form><section><h2>History</h2><ol>${history}</ol></section>'],
   ["drop the pipeline card link", "PIPECARD_LINK each pipeline card links to a detail page that opens", "PIPECARD_LINK each pipeline card links to its detail page",
-    "</strong>${detail}${moves", "</strong>${moves"],
+    "</strong>${detail}${legacyLine(card)}${moves", "</strong>${legacyLine(card)}${moves"],
   ["link a card id the detail route refuses", "PIPECARD_LINK each pipeline card links to a detail page that opens", "PIPECARD_LINK no link for an id the detail route refuses",
     "const detail = isRecruitId(card.cardId) ?", "const detail = true ?"],
   ["turn a thrown view into 404", "PIPECARD_UNAVAILABLE detail reports view and configuration failures as unavailable", "PIPECARD_UNAVAILABLE a thrown view remains 503",
