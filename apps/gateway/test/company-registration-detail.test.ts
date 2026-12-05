@@ -22,14 +22,16 @@ const decided: CompanyRegistration = {
   submittedAt: "2026-10-02T10:00:00.000Z", reviewedAt: "2026-10-03T11:00:00.000Z", reviewReason: "Reason <private>",
 };
 
-function setup(options: { queue?: () => Promise<{ pending: readonly CompanyRegistration[]; decided: readonly CompanyRegistration[] }>; includePorts?: boolean } = {}) {
-  const calls = { queue: 0, mine: 0, submit: 0, review: 0, grants: 0 };
+function setup(options: { queue?: () => Promise<{ pending: readonly CompanyRegistration[]; decided: readonly CompanyRegistration[] }>; get?: (id: string) => Promise<CompanyRegistration | undefined>; includePorts?: boolean } = {}) {
+  const calls = { queue: 0, get: 0, mine: 0, submit: 0, review: 0, grants: 0 };
   const queue = options.queue ?? (async () => ({ pending: [pending], decided: [decided] }));
+  const get = options.get ?? (async (id: string) => [pending, decided].find((row) => row.id === id));
   const ports: CompanyRegistrationPorts = {
     sessions: { get: async (id) => id === STAFF ? { id, personId: "staff" } : id === OUTSIDER ? { id, personId: "outsider" } : undefined },
     reads: { callerGrants: async (id) => { calls.grants++; return id === "staff" ? [{ orgId: "root", role: "staff", scope: "subtree" }] : []; } },
     registrations: {
       queue: async () => { calls.queue++; return queue(); },
+      get: async (id) => { calls.get++; return get(id); },
       mine: async () => { calls.mine++; return []; },
       submit: async () => { calls.submit++; return { kind: "submitted", id: ID1 }; },
     },
@@ -60,7 +62,7 @@ test("REGDET_SHOW a reviewer sees the escaped registration and decided fields", 
   const pendingHtml = await (await http(`/admin/access/registrations/${ID1}`, { headers: cookie(STAFF) })).text();
   for (const value of ["First &lt;Company&gt;", "Waiting for review", "Sender &lt;One&gt;", "sender&amp;one@example.test", "Contact &amp; One", "Lead &lt;HR&gt;", "People &lt;now&gt;", "2026-11-01"])
     assert.ok(pendingHtml.includes(value), `REGDET_SHOW pending detail includes ${value}`);
-  assert.equal(w.calls.queue, 2, "REGDET_SHOW each detail request reads queue once");
+  assert.deepEqual([w.calls.get, w.calls.queue], [2, 0], "REGDET_SHOW each detail request reads its registration by id once");
 });
 
 test("REGDET_READONLY a pending detail has no review controls and POST remains the review", async (t) => {
@@ -79,15 +81,15 @@ test("REGDET_INHERITS selects only the requested queued registration and unknown
   const html = await (await http(`/admin/access/registrations/${ID2}`, { headers: cookie(STAFF) })).text();
   assert.doesNotMatch(html, /First &lt;Company&gt;/, "REGDET_INHERITS another registration is not rendered");
   assert.match(html, /Decided &amp; Company/, "REGDET_INHERITS requested registration is rendered");
-  assert.equal(w.calls.queue, 1, "REGDET_INHERITS queue is called once");
-  assert.deepEqual([w.calls.mine, w.calls.submit, w.calls.review], [0, 0, 0], "REGDET_INHERITS no other registration method is called");
+  assert.equal(w.calls.get, 1, "REGDET_INHERITS the registration is read by id once");
+  assert.deepEqual([w.calls.queue, w.calls.mine, w.calls.submit, w.calls.review], [0, 0, 0, 0], "REGDET_INHERITS no other registration method is called");
   const missing = await http("/admin/access/registrations/30000000-0000-4000-8000-000000000003?x=1", { headers: cookie(STAFF) });
   assert.equal(missing.status, 404);
   assert.match(await missing.text(), /This registration no longer exists\./);
-  const before = w.calls.queue;
+  const before = w.calls.get;
   assert.equal((await http("/admin/access/registrations/not-a-uuid", { headers: cookie(STAFF) })).status, 404);
   assert.equal((await http(`/admin/access/registrations/${ID1}/x`, { headers: cookie(STAFF) })).status, 404);
-  assert.equal(w.calls.queue, before, "REGDET_INHERITS malformed and deeper paths do not read queue");
+  assert.equal(w.calls.get, before, "REGDET_INHERITS malformed and deeper paths do not read a registration");
 });
 
 test("REGDET_DENY detail authorization is byte-identical to the queue and never reads registrations", async (t) => {
@@ -98,13 +100,13 @@ test("REGDET_DENY detail authorization is byte-identical to the queue and never 
     assert.equal(detail.status, 404, "REGDET_DENY detail is the unknown-path response");
     assert.equal(await detail.text(), await queue.text(), "REGDET_DENY detail denial matches queue denial byte-for-byte");
   }
-  assert.equal(w.calls.queue, 0, "REGDET_DENY queue is never called for denied callers");
+  assert.deepEqual([w.calls.queue, w.calls.get], [0, 0], "REGDET_DENY registrations are never read for denied callers");
 });
 
 test("REGDET_UNAVAILABLE a failed detail read gets the queue unavailable page", async (t) => {
-  const w = setup({ queue: async () => { throw new Error("secret stack detail"); } }), http = await serve(t, w.ports);
+  const w = setup({ get: async () => { throw new Error("secret stack detail"); } }), http = await serve(t, w.ports);
   const response = await http(`/admin/access/registrations/${ID1}`, { headers: cookie(STAFF) });
-  assert.equal(response.status, 503, "REGDET_UNAVAILABLE thrown queue is a 503");
+  assert.equal(response.status, 503, "REGDET_UNAVAILABLE a thrown read is a 503");
   const html = await response.text();
   assert.match(html, /Company sign-ups are unavailable right now/);
   assert.doesNotMatch(html, /secret stack detail|First &lt;Company&gt;/);
@@ -118,7 +120,9 @@ test("REGDET_LINK the queue links each pending and decided row to its detail pag
   const queueHtml = await (await http("/admin/access/registrations", { headers: cookie(STAFF) })).text();
   for (const [id, heading] of [[ID1, "<h1>First &lt;Company&gt;<span"], [ID2, "<h1>Decided &amp; Company<span"]] as const) {
     const href = `/admin/access/registrations/${id}`;
-    assert.ok(queueHtml.includes(`<a class="text-link" href="${href}">Details</a>`), "REGDET_LINK each queued row links to its detail page");
+    assert.ok(queueHtml.includes(`<a class="text-link" href="${href}"`), "REGDET_LINK each queued row links to its detail page");
+    const name = id === ID1 ? "First &lt;Company&gt;" : "Decided &amp; Company";
+    assert.ok(queueHtml.includes(`<a class="text-link" href="${href}" aria-label="Details for ${name}">Details</a>`), "REGDET_LINK each Details link names its company");
     const detail = await http(href, { headers: cookie(STAFF) });
     assert.equal(detail.status, 200, "REGDET_LINK the link opens");
     const detailHtml = await detail.text();
@@ -129,6 +133,22 @@ test("REGDET_LINK the queue links each pending and decided row to its detail pag
     assert.equal(await back.text(), queueHtml, "REGDET_LINK the way back is the same queue");
   }
   assert.ok(queueHtml.includes("Odd Company"), "REGDET_LINK the odd row is still listed");
-  assert.ok(!queueHtml.includes("/admin/access/registrations/not-a-registration-id\">Details"), "REGDET_LINK no link for an id the detail route refuses");
+  assert.ok(!queueHtml.includes('href="/admin/access/registrations/not-a-registration-id"'), "REGDET_LINK no link for an id the detail route refuses");
   assert.equal((queueHtml.match(/name="action" value="approve"/g) ?? []).length, 1, "REGDET_LINK approve and reject stay on the queue for the pending row");
+});
+
+test("REGDET_OLDER a decided sign-up outside the queue's latest 25 opens by id", async (t) => {
+  const OLD = "40000000-0000-4000-8000-000000000004";
+  const older: CompanyRegistration = { ...decided, id: OLD, companyName: "Older <Company>", status: "approved", reviewReason: "Checked long ago", orgId: "org-old",
+    submittedAt: "2025-01-02T10:00:00.000Z", reviewedAt: "2025-01-03T11:00:00.000Z" };
+  const w = setup({ get: async (id) => [pending, decided, older].find((row) => row.id === id) }), http = await serve(t, w.ports);
+  const queueHtml = await (await http("/admin/access/registrations", { headers: cookie(STAFF) })).text();
+  assert.ok(!queueHtml.includes("Older &lt;Company&gt;"), "REGDET_OLDER the older sign-up is not on the queue");
+  const response = await http(`/admin/access/registrations/${OLD}`, { headers: cookie(STAFF) });
+  assert.equal(response.status, 200, "REGDET_OLDER a decided sign-up outside the queue opens");
+  const html = await response.text();
+  for (const value of ["<h1>Older &lt;Company&gt;<span", "2025-01-02", "2025-01-03", "Checked long ago"])
+    assert.ok(html.includes(value), `REGDET_OLDER the detail shows ${value}`);
+  assert.doesNotMatch(html, /<form[^>]+admin\/access\/registrations\//, "REGDET_OLDER no review form");
+  assert.equal(w.calls.queue, 1, "REGDET_OLDER only the queue page read the queue");
 });

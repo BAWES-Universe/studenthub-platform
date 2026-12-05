@@ -130,8 +130,8 @@ export class PostgresRecruitInterviewsStore {
 
   /** Locks request, card and (when given) interview in the pipeline's order and answers the caller's access. */
   async #lock(c: pg.PoolClient, principalId: string, located: Located) {
-    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null }>(
-      "SELECT id, org_id, assigned_recruiter_principal_id FROM recruit_requests WHERE id = $1::uuid FOR UPDATE", [located.request_id])).rows[0]!;
+    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null; imported: boolean }>(
+      "SELECT id, org_id, assigned_recruiter_principal_id, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid FOR UPDATE", [located.request_id])).rows[0]!;
     const card = (await c.query<{ stage: string; person_principal_id: string | null; request_id: string }>(
       "SELECT stage, person_principal_id, request_id FROM recruit_pipeline_cards WHERE id = $1::uuid FOR UPDATE", [located.card_id])).rows[0]!;
     const interview = located.interview_id ? (await c.query<{ status: Status; card_id: string }>("SELECT status, card_id FROM recruit_interviews WHERE id = $1::uuid FOR UPDATE", [located.interview_id])).rows[0] : undefined;
@@ -154,9 +154,10 @@ export class PostgresRecruitInterviewsStore {
     return this.#transaction<RecruitScheduleResult>(async (c) => {
       const located = (await c.query<{ request_id: string }>("SELECT request_id FROM recruit_pipeline_cards WHERE id = $1::uuid", [input.cardId])).rows[0];
       if (!located || located.request_id !== requestId) return { rollback: { kind: "not_found" } };
-      const { card, access } = await this.#lock(c, principalId, { interview_id: null, card_id: input.cardId, request_id: requestId });
+      const { request, card, access } = await this.#lock(c, principalId, { interview_id: null, card_id: input.cardId, request_id: requestId });
       if (!access.write) return { rollback: { kind: "not_found" } };
-      if (!this.options.stageAllowed(card.stage)) return { rollback: { kind: "stage_refused", stage: card.stage } };
+      // A card on an imported request is legacy history (0462): it takes no new interview.
+      if (request.imported || !this.options.stageAllowed(card.stage)) return { rollback: { kind: "stage_refused", stage: card.stage } };
       const id = randomUUID();
       await c.query("INSERT INTO recruit_interviews(id, card_id, scheduled_at, duration_minutes, mode, location, scheduled_by_principal_id) VALUES($1::uuid, $2::uuid, $3::timestamptz, $4::integer, $5::text, $6::text, $7::text)",
         [id, input.cardId, input.scheduledAt, input.durationMinutes, input.mode, input.location, principalId]);
@@ -230,8 +231,8 @@ export class PostgresRecruitInterviewsStore {
   }
 
   async #forRequest(c: pg.PoolClient, principalId: string, requestId: string): Promise<{ page: RecruitRequestInterviews; people: readonly { id: string; person_principal_id: string }[] } | null> {
-    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null; position_title: string; store_name: string | null; org_name: string }>(
-      `SELECT r.id, r.org_id, r.assigned_recruiter_principal_id, r.position_title, s.name AS store_name, o.name AS org_name
+    const request = (await c.query<{ id: string; org_id: string; assigned_recruiter_principal_id: string | null; position_title: string; store_name: string | null; org_name: string; imported: boolean }>(
+      `SELECT r.id, r.org_id, r.assigned_recruiter_principal_id, r.position_title, s.name AS store_name, o.name AS org_name, r.legacy_request_uuid IS NOT NULL AS imported
        FROM recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id WHERE r.id = $1::uuid`, [requestId])).rows[0];
     if (!request) return null;
     const access = await this.#access(c, principalId, request);
@@ -249,7 +250,8 @@ export class PostgresRecruitInterviewsStore {
       request: { id: request.id, position_title: request.position_title, store_name: request.store_name, org_name: request.org_name },
       interviews: interviews.rows.map((row) => (access.internal ? row : { ...row, internal_note: null })),
       cards: cards.rows.filter((card) => this.options.stageAllowed(card.stage)),
-      canWrite: access.write, seesInternal: access.internal,
+      // An imported request takes no new interview (0462), so the page offers no schedule form there.
+      canWrite: access.write && !request.imported, seesInternal: access.internal,
     }, people };
   }
 

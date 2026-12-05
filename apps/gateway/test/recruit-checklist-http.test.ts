@@ -7,6 +7,8 @@ import { createRecruitChecklist, handleRecruitChecklist, type RecruitChecklistSt
 const ORIGIN = "https://studenthub.example.invalid", SESSION = "e".repeat(43);
 const CARD = "723e4567-e89b-42d3-a456-426614174000", REQ = "223e4567-e89b-42d3-a456-426614174000", ITEM = "523e4567-e89b-42d3-a456-426614174000", NOTE = "623e4567-e89b-42d3-a456-426614174000";
 const calls: string[] = [];
+// An imported request (0462) and the legacy note on it: the store refuses every write there with not_found.
+const ARCH = "323e4567-e89b-42d3-a456-426614174000", ARCH_NOTE = "823e4567-e89b-42d3-a456-426614174000";
 const items = [{ id: ITEM, name_en: "Brief <store>", name_ar: "إحاطة", required: true, sort_order: 1 }, { id: "b", name_en: "Optional", name_ar: null, required: false, sort_order: 2 }];
 const store: RecruitChecklistStore = {
   items: async () => items,
@@ -16,7 +18,10 @@ const store: RecruitChecklistStore = {
   addNote: async (_p, r, input) => { calls.push(`note:${r}:${JSON.stringify(input)}`); return r !== REQ ? { kind: "not_found" } : input.checklistItemId === NOTE ? { kind: "item_not_found" } : { kind: "created", noteId: NOTE }; },
   editNote: async (_p, id, type, text) => { calls.push(`edit:${id}:${type}:${text}`); return { kind: id === NOTE ? "updated" : "not_found" }; },
   removeNote: async (_p, id) => { calls.push(`unnote:${id}`); return { kind: id === NOTE ? "removed" : "not_found" }; },
-  requestNotes: async (_p, r) => r !== REQ ? null : {
+  requestNotes: async (_p, r) => r === ARCH ? {
+    title: "Legacy cashier", imported: true, items, doneItemIds: [ITEM], cards: [],
+    notes: [{ id: ARCH_NOTE, card_id: null, person_name: null, checklist_item_id: ITEM, checklist_name: "Brief <store>", note_type: "meeting", note_text: "Legacy meeting", author_name: null, created_at: "2024-03-01T07:00:00.000Z", updated_at: "2024-03-01T07:00:00.000Z" }],
+  } : r !== REQ ? null : {
     title: "Cashier <x>", items, doneItemIds: [ITEM], cards: [{ id: CARD, person_name: "Huda <h>" }, { id: "c2", person_name: null }],
     notes: [{ id: NOTE, card_id: null, person_name: "Noor <b>", checklist_item_id: ITEM, checklist_name: "Brief <store>", note_type: "phone_call", note_text: "Line one\n<script>", author_name: "Sara", created_at: "2026-11-17T10:00:00.000Z", updated_at: "2026-11-17T11:00:00.000Z" }],
   },
@@ -85,4 +90,26 @@ test("REC2B_HTTP_PAGE pages escape names and notes; forms drop blank fields and 
   assert.equal(calls.at(-1), `create:${JSON.stringify({ nameEn: "Call", nameAr: null, required: true, sortOrder: 4 })}`);
   assert.equal((await call(`/recruit/staff/requests/${REQ}/notes`, form("type=meeting&text=a&text=b"))).status, 400, "a repeated form key is refused");
   assert.equal((await call(`/recruit/staff/requests/${REQ}/notes`, form("type=meeting&text=x&checklistItemId=" + NOTE))).page?.status, 409);
+});
+
+test("REC2B_HTTP_IMPORTED an imported request's notes read as history: no add or remove, no step left to do; writes are refused; native unchanged", async () => {
+  calls.length = 0;
+  const json = (await call(`/recruit/staff/requests/${ARCH}/notes`)).json as { imported?: boolean; checklist: { itemId: string; done: boolean }[]; requiredRemaining: number; notes: { noteId: string }[] };
+  assert.deepEqual([json.imported, json.checklist.map((c) => [c.itemId, c.done]), json.requiredRemaining, json.notes.map((n) => n.noteId)], [true, [[ITEM, true]], 0, [ARCH_NOTE]]);
+  const page = (await call(`/recruit/staff/requests/${ARCH}/notes`, { html: true })).page!;
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("Imported from legacy StudentHub. These notes are read-only history"));
+  assert.ok(page.body.includes("Checklist steps legacy notes recorded") && page.body.includes("Brief &lt;store&gt;") && page.body.includes("Legacy meeting"));
+  for (const absent of ["Add a note", `action="/recruit/staff/requests/${ARCH}/notes"`, "/remove\"", "required", "○", "Optional"]) assert.ok(!page.body.includes(absent), `no ${absent}`);
+  // Writes there are refused, with nothing revealed.
+  assert.deepEqual((await call(`/recruit/staff/requests/${ARCH}/notes`, post({ type: "email", text: "New" }))).json, { error: "not_found" });
+  assert.deepEqual((await call(`/recruit/staff/notes/${ARCH_NOTE}/edit`, post({ type: "task", text: "Changed" }))).json, { error: "not_found" });
+  assert.deepEqual((await call(`/recruit/staff/notes/${ARCH_NOTE}/remove`, { method: "POST", body: "{}" })).json, { error: "not_found" });
+  assert.equal((await call(`/recruit/staff/notes/${ARCH_NOTE}/remove`, form(`requestId=${ARCH}`))).page?.status, 404);
+  assert.deepEqual(calls, [`note:${ARCH}:{"type":"email","text":"New","checklistItemId":null,"cardId":null}`, `edit:${ARCH_NOTE}:task:Changed`, `unnote:${ARCH_NOTE}`, `unnote:${ARCH_NOTE}`]);
+  // Native: the same shape as before (no imported key), every step listed, and the forms are there.
+  const native = (await call(`/recruit/staff/requests/${REQ}/notes`)).json as object;
+  assert.equal(Object.hasOwn(native, "imported"), false);
+  const nativePage = (await call(`/recruit/staff/requests/${REQ}/notes`, { html: true })).page!.body;
+  for (const present of ["Add a note", `/notes/${NOTE}/remove"`, "0 required steps left.", "○ Optional"]) assert.ok(nativePage.includes(present), `native has ${present}`);
 });
