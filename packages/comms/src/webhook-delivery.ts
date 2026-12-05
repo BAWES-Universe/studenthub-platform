@@ -121,9 +121,10 @@ export function httpsWebhookTransport(options: { readonly lookup?: Lookup; reado
       const pinned = addresses[0]!;
       req = request({ hostname: url.hostname, port: url.port || 443, path: `${url.pathname}${url.search}`, method: call.method, servername: isPublicAddress(host) ? undefined : host,
         headers: { ...call.headers, "content-length": String(Buffer.byteLength(call.body)) },
-        // Whatever the socket asks for (one address, or all of them for happy eyeballs), it gets the checked one.
+        // The socket gets only the checked answers: all of them when it asks (happy eyeballs can fall back
+        // from an unreachable IPv6 address to IPv4), else the first.
         lookup: ((_name: string, opts: { all?: boolean }, cb: (e: null, address: string | LookupAddress[], family?: number) => void) =>
-          opts?.all ? cb(null, [pinned]) : cb(null, pinned.address, pinned.family)) as never }, res => {
+          opts?.all ? cb(null, [...addresses]) : cb(null, pinned.address, pinned.family)) as never }, res => {
         res.resume();
         res.on("end", () => finish(res.statusCode && res.statusCode >= 100 && res.statusCode <= 599 ? { status: res.statusCode } : { failure: "network" }));
         res.on("error", () => finish({ failure: "network" }));

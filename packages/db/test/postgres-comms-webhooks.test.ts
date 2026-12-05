@@ -174,13 +174,15 @@ test("COMMS_WEBHOOK_DELIVERY_JOB the worker's email delivery job sends due webho
   const queued = await store.queueTest(made.id, `test:${randomUUID()}`, '{"event":"Test event"}', admin, AT);
   assert.ok("delivery" in queued);
   const sent: WebhookCall[] = [], master = Buffer.alloc(32, 5), emailStore = new PostgresEmailOutboxStore({ pool });
-  const run = (key: Buffer | undefined) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed: { dispatch: async () => 0 },
+  const run = (key: () => Buffer | undefined) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed: { dispatch: async () => 0 },
     transferPaidFeed: { dispatch: async () => 0 }, transferInitiatedFeed: { dispatch: async () => 0 }, service: new EmailOutboxService(emailStore, new FakeEmailPort(), false, false),
     summaryStore: new PostgresMorningSummaryStore({ pool }), spikeStore: new PostgresFiringSpikeStore({ pool }), reminders: new PostgresPersonRemindersStore({ pool }), volumeStore: emailStore,
     alert: () => undefined, now: () => LATER, webhooks: { store, transport: { send: async call => { sent.push(call); return { status: 200 }; } }, master: key } });
-  await run(undefined)();
+  await run(() => undefined)();
   assert.equal(sent.some(c => c.headers["x-studenthub-delivery"] === queued.delivery), false, "no signing key: nothing sent");
-  await run(master)();
+  await assert.rejects(run(() => { throw new Error("WEBHOOK_SIGNING_KEY must be canonical base64 for 32 bytes"); })(), /canonical base64/, "a malformed key fails this job when it runs, not the worker's other jobs");
+  assert.equal(sent.some(c => c.headers["x-studenthub-delivery"] === queued.delivery), false, "and sends nothing");
+  await run(() => master)();
   const call = sent.find(c => c.headers["x-studenthub-delivery"] === queued.delivery)!;
   assert.deepEqual([call.method, call.body, call.headers["x-studenthub-event"]], ["PUT", '{"event":"Test event"}', "Test event"]);
   assert.equal(call.headers["x-studenthub-signature"], webhookSignature(webhookKey(master, made.id), Number(call.headers["x-studenthub-timestamp"]), call.body));

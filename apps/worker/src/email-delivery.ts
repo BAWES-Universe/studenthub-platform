@@ -28,8 +28,11 @@ export function emailDeliveryWork(deps: {
   readonly reminders: PersonRemindersPort;
   readonly volumeStore: EmailVolumeStore;
   readonly alert: (crossing: EmailVolumeCrossing) => void | Promise<void>;
-  /** Webhook calls (A-23); `master` is WEBHOOK_SIGNING_KEY, undefined to send nothing. */
-  readonly webhooks?: { readonly store: WebhookDeliveryStore; readonly transport: WebhookTransport; readonly master: Buffer | undefined };
+  /**
+   * Webhook calls (A-23); `master` reads WEBHOOK_SIGNING_KEY (undefined to send nothing) when this job runs,
+   * so a malformed key fails this job after its email, never the worker's other jobs.
+   */
+  readonly webhooks?: { readonly store: WebhookDeliveryStore; readonly transport: WebhookTransport; readonly master: () => Buffer | undefined };
   /** The clock; tests pin it. */
   readonly now?: () => Date;
 }): () => Promise<number> {
@@ -39,7 +42,7 @@ export function emailDeliveryWork(deps: {
   const webhooks = deps.webhooks;
   return async () => {
     const sent = await email();
-    if (webhooks) await deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master, now);
+    if (webhooks) await deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now);
     return sent;
   };
   function email() { return deliverAndCheckVolume(
