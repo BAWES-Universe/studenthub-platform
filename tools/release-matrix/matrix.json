@@ -1349,7 +1349,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built: sessions and stand-up on main; leave and expense store in review; leave and expense pages in the next PR (done cited at its head)"
+          "note": "partly built: sessions, stand-up and the leave and expense store on main; leave and expense pages and review in review (done cited at its head)"
         },
         "verified": {
           "state": "open"
