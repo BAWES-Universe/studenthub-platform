@@ -12,7 +12,7 @@ before(async () => {
 });
 after(async () => pool.end());
 
-const TABLES = ["work_assignments", "work_events", "work_sessions", "work_decisions", "work_appeals", "work_appeal_updates", "work_staff_sessions"];
+const TABLES = ["work_assignments", "work_events", "work_sessions", "work_decisions", "work_appeals", "work_appeal_updates", "work_staff_sessions", "work_staff_leave", "work_staff_expenses"];
 
 test("WORK_NO_TRUNCATE no work history table can be emptied by TRUNCATE, directly or by a CASCADE from a parent", async () => {
   const refused = /work history is append-only and never removed/;
