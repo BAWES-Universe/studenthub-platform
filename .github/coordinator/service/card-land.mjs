@@ -819,7 +819,7 @@ async function compare(gh, repo, base, head) {
 }
 
 // M15 W4: whether `head` already holds main's tip, and that tip.
-async function mainAt(gh, repo, head) {
+export async function mainAt(gh, repo, head) {
   const read = await compare(gh, repo, "main", head);
   return { fresh: ["ahead", "identical"].includes(read.status) && read.merge_base_commit.sha === read.base_commit.sha, main: read.base_commit.sha };
 }
@@ -847,7 +847,7 @@ const sameFiles = (a, b) => a.size === b.size && [...a].every(([name, blob]) => 
 // `deadline`, when given, is the one wait's absolute end: no update is sent
 // once it has passed, and the wait for the new head ends with it; either way
 // the landing stops CI_TIMEOUT.
-async function updateFromMain(io, gh, { repo, number, branch, passed, current, limits, deadline }) {
+export async function updateFromMain(io, gh, { repo, number, branch, passed, current, limits, deadline }) {
   // Every await below can run past the one wait: once it has ended, nothing
   // more is read or sent for this landing.
   const late = () => deadline !== undefined && io.now().getTime() >= deadline;
@@ -992,7 +992,7 @@ export function clearStaleLock(io, file) {
 // M15 W4: the host-wide landing lock, taken exclusively and waited for up to
 // a deadline. Returns its release. A lock left by a landing that died is taken
 // over (clearStaleLock).
-function takeLandLock(io, file, until, limits) {
+export function takeLandLock(io, file, until, limits) {
   for (;;) {
     try {
       io.fs.writeFileSync(file, String(process.pid), { flag: "wx", mode: 0o600 });
