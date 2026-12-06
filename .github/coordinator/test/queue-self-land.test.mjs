@@ -649,6 +649,39 @@ test("Queue self-land Q18: a reviewed head or main that does not descend from th
   assert.deepEqual(host.gh.writes, [], "nothing sent");
   assert.equal(claimOf(host, head).outcome, "NOT_SELF_INSTALLABLE");
   assert.ok(host.gh.calls.some((call) => call.startsWith(`GET /compare/${host.revision}...${head}`)), "the ancestry is read, not assumed");
+  // Each predicate on its own. Main moves on from the installed revision,
+  // while the reviewed head was cut from main before that revision:
+  const headOnly = fakeHost();
+  const before = headOnly.gh.main;
+  const baseTree = headOnly.gh.commits.get(before).tree;
+  headOnly.revision = headOnly.gh.commit([before], { ...baseTree });
+  headOnly.gh.main = headOnly.gh.commit([headOnly.revision], { ...baseTree });
+  const stray = headOnly.gh.commit([before], { ...baseTree, ...QUEUE_TREE });
+  headOnly.gh.green(stray);
+  headOnly.gh.addPull({ head: stray });
+  headOnly.put(reviewClaim(PATHS, PR, stray), JSON.stringify({ pr: PR, head: stray, base: headOnly.gh.main, revision: sha(999), outcome: "REVIEW_PASS", verdict: "PASS",
+    files: Object.fromEntries(Object.entries(QUEUE_TREE).map(([file, id]) => [file, { sha: id, additions: 1, deletions: 0 }])) }));
+  const strayLanded = await headOnly.land();
+  assert.equal(strayLanded.result?.outcome, "NOT_SELF_INSTALLABLE", `head only: ${JSON.stringify(strayLanded)}`);
+  assert.match(strayLanded.result.reason, /does not descend from the installed revision/);
+  assert.equal(headOnly.gh.compare(headOnly.revision, "main").status, "ahead", "head only: main descends");
+  assert.deepEqual(headOnly.gh.writes, [], "head only: nothing sent");
+  // A reviewed head cut from the installed revision, while main is behind
+  // it (its files still the installed ones):
+  const mainOnly = fakeHost();
+  const mainTree = mainOnly.gh.commits.get(mainOnly.gh.main).tree;
+  mainOnly.revision = mainOnly.gh.commit([mainOnly.gh.main], { ...mainTree });
+  const mainHead = mainOnly.gh.commit([mainOnly.revision], { ...mainTree, ...QUEUE_TREE });
+  mainOnly.gh.green(mainHead);
+  mainOnly.gh.addPull({ head: mainHead });
+  mainOnly.put(reviewClaim(PATHS, PR, mainHead), JSON.stringify({ pr: PR, head: mainHead, base: mainOnly.gh.main, revision: sha(999), outcome: "REVIEW_PASS", verdict: "PASS",
+    files: Object.fromEntries(Object.entries(QUEUE_TREE).map(([file, id]) => [file, { sha: id, additions: 1, deletions: 0 }])) }));
+  assert.equal(mainOnly.gh.compare(mainOnly.revision, "main").status, "behind", "main only: main does not descend");
+  assert.equal(mainOnly.gh.compare(mainOnly.revision, mainHead).status, "ahead", "main only: the reviewed head descends");
+  const mainLanded = await mainOnly.land();
+  assert.equal(mainLanded.result?.outcome, "NOT_SELF_INSTALLABLE", `main only: ${JSON.stringify(mainLanded)}`);
+  assert.match(mainLanded.result.reason, /does not descend from the installed revision/);
+  assert.deepEqual(mainOnly.gh.writes, [], "main only: nothing sent");
   // A revision GitHub does not know is read again later: nothing is claimed.
   const unknown = fakeHost();
   unknown.revision = "b".repeat(40);
