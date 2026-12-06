@@ -89,13 +89,16 @@ test("REC6_HTTP_IMPORTED legacy interviews on an imported request are read-only 
   };
   const json = await at(false) as { imported: Record<string, unknown>[]; canWrite: boolean };
   assert.deepEqual(json.imported, [
-    { interviewId: LEG, personName: "Huda <i>", scheduledAt: "2024-03-05T10:00:00.000Z", kuwaitTime: "2024-03-05 13:00", status: "scheduled", legacyStatus: 0, createdAt: "2024-03-04T07:00:00.000Z", legacyUpdatedAt: null },
-    { interviewId: LEG2, personName: "Ali", scheduledAt: "2024-03-06T10:00:00.000Z", kuwaitTime: "2024-03-06 13:00", status: "cancelled", legacyStatus: 2, createdAt: "2024-03-04T07:00:00.000Z", legacyUpdatedAt: "2024-03-06T06:00:00.000Z" },
+    { interviewId: LEG, personName: "Huda <i>", historicalStatus: "requested", legacyStatus: 0, legacyInterviewAt: "2024-03-05T10:00:00.000Z", legacyInterviewKuwaitTime: "2024-03-05 13:00", createdAt: "2024-03-04T07:00:00.000Z", legacyUpdatedAt: null },
+    { interviewId: LEG2, personName: "Ali", historicalStatus: "rejected_by_staff", legacyStatus: 2, legacyInterviewAt: "2024-03-06T10:00:00.000Z", legacyInterviewKuwaitTime: "2024-03-06 13:00", createdAt: "2024-03-04T07:00:00.000Z", legacyUpdatedAt: "2024-03-06T06:00:00.000Z" },
   ], "imported JSON carries legacy's own status and times");
+  // History never reads as a native interview: no native status, no appointment time.
+  assert.ok(json.imported.every((x) => !("status" in x) && !("scheduledAt" in x) && !("kuwaitTime" in x)), "imported JSON has no native status or appointment");
   assert.equal(json.canWrite, false);
   const page = await at(true) as string;
   // Legacy 0 is the company's request, never shown as a scheduled interview; a closed one shows legacy's update, never a close time.
-  for (const text of ["Imported from legacy StudentHub", "read-only history", "Huda &lt;i&gt;", "Requested by the company", "Rejected by staff", "Last updated in legacy 2024-03-06 09:00 (Kuwait)"]) assert.ok(page.includes(text), text);
+  for (const text of ["Imported from legacy StudentHub", "read-only history", "Huda &lt;i&gt;", "Requested by the company", "Rejected by staff", "Last updated in legacy 2024-03-06 09:00 (Kuwait)",
+    "Time the company asked for, as recorded in legacy (unverified): 2024-03-05 13:00 (Kuwait)", "Time recorded in legacy (unverified): 2024-03-06 13:00 (Kuwait)"]) assert.ok(page.includes(text), text);
   for (const text of ["Huda &lt;i&gt; <span class=\"badge\">Scheduled", "/cancel\"", "/evaluate\"", 'name="cardId"', "Cancelled at", "Completed"]) assert.equal(page.includes(text), false, text);
   assert.equal(Object.hasOwn((await call(`/recruit/requests/${REQ}/interviews`)).json!, "imported"), false, "a native request has no imported key");
 });

@@ -38,10 +38,16 @@ export interface ImportedInterviewRow {
   readonly id: string; readonly person_name: string | null; readonly scheduled_at: string | Date; readonly status: "scheduled" | "cancelled"; readonly legacy_status: 0 | 1 | 2 | 3;
   readonly created_at: string | Date; readonly legacy_updated_at: string | Date | null;
 }
-/** A legacy interview on a request's page. legacyUpdatedAt is legacy's last update on a closed one: a recorded update time, never a proven close time. */
+/**
+ * A legacy interview on a request's page, history only: no native status and no appointment. historicalStatus is legacy's
+ * own meaning of legacyStatus (0 requested by the company, 1 scheduled, 2 rejected by staff, 3 cancelled). legacyInterviewAt
+ * is the time legacy recorded on the row, an unverified source timestamp (for a request, the time the company asked for),
+ * never a confirmed appointment. legacyUpdatedAt is legacy's last update on a closed one, never a proven close time.
+ */
+export type ImportedInterviewHistoricalStatus = "requested" | "scheduled" | "rejected_by_staff" | "cancelled";
 export interface ImportedInterviewView {
-  readonly interviewId: string; readonly personName: string | null; readonly scheduledAt: string; readonly kuwaitTime: string; readonly status: "scheduled" | "cancelled";
-  readonly legacyStatus: 0 | 1 | 2 | 3; readonly createdAt: string; readonly legacyUpdatedAt: string | null;
+  readonly interviewId: string; readonly personName: string | null; readonly historicalStatus: ImportedInterviewHistoricalStatus; readonly legacyStatus: 0 | 1 | 2 | 3;
+  readonly legacyInterviewAt: string; readonly legacyInterviewKuwaitTime: string; readonly createdAt: string; readonly legacyUpdatedAt: string | null;
 }
 /** One row of the staff interviews page: a company row plus the company and the latest rating. */
 export interface StaffInterviewView extends OrganizationInterviewView { readonly orgId: string; readonly company: string; readonly rating: number | null }
@@ -159,14 +165,18 @@ export function createRecruitInterviews(p: { sessions: Pick<SessionStore, "get">
 }
 
 const isoOf = (v: string | Date) => (v instanceof Date ? v : new Date(v)).toISOString();
+const HISTORICAL: Readonly<Record<0 | 1 | 2 | 3, ImportedInterviewHistoricalStatus>> = { 0: "requested", 1: "scheduled", 2: "rejected_by_staff", 3: "cancelled" };
 function importedView(row: ImportedInterviewRow): ImportedInterviewView {
-  return { interviewId: row.id, personName: row.person_name, scheduledAt: isoOf(row.scheduled_at), kuwaitTime: kuwaitWallClock(row.scheduled_at), status: row.status,
-    legacyStatus: row.legacy_status, createdAt: isoOf(row.created_at), legacyUpdatedAt: row.legacy_updated_at === null ? null : isoOf(row.legacy_updated_at) };
+  return { interviewId: row.id, personName: row.person_name, historicalStatus: HISTORICAL[row.legacy_status], legacyStatus: row.legacy_status,
+    legacyInterviewAt: isoOf(row.scheduled_at), legacyInterviewKuwaitTime: kuwaitWallClock(row.scheduled_at), createdAt: isoOf(row.created_at),
+    legacyUpdatedAt: row.legacy_updated_at === null ? null : isoOf(row.legacy_updated_at) };
 }
 /** Legacy's own interview statuses, as imported history shows them (0 is the company's request, not a scheduled interview). */
 const LEGACY_STATUS: Readonly<Record<0 | 1 | 2 | 3, string>> = { 0: "Requested by the company", 1: "Scheduled", 2: "Rejected by staff", 3: "Cancelled" };
 function renderImportedInterviews(list: readonly ImportedInterviewView[]): string {
-  const item = (v: ImportedInterviewView) => `<li><h3>${html(v.personName ?? "Unnamed person")} <span class="badge">${LEGACY_STATUS[v.legacyStatus]}</span></h3><p>${html(`${v.kuwaitTime} (Kuwait)`)}</p>`
+  // The legacy time is shown as what legacy recorded, never as a confirmed appointment.
+  const item = (v: ImportedInterviewView) => `<li><h3>${html(v.personName ?? "Unnamed person")} <span class="badge">${LEGACY_STATUS[v.legacyStatus]}</span></h3>`
+    + `<p>${v.historicalStatus === "requested" ? "Time the company asked for, as recorded in legacy (unverified)" : "Time recorded in legacy (unverified)"}: ${html(`${v.legacyInterviewKuwaitTime} (Kuwait)`)}</p>`
     + `${v.legacyUpdatedAt ? `<p class="muted">Last updated in legacy ${html(`${kuwaitWallClock(v.legacyUpdatedAt)} (Kuwait)`)}</p>` : ""}</li>`;
   return `<h2>Imported from legacy StudentHub</h2><p>This is read-only history: no one schedules, cancels or evaluates these interviews here, and none is in a calendar.</p>`
     + (list.length ? `<ol class="plain">${list.map(item).join("")}</ol>` : "<p>No legacy interviews.</p>");

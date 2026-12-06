@@ -188,4 +188,13 @@ test("RECRUIT_IMPORT_INTERVIEW_READ_ONLY: history on the request's page, out of 
   } finally { client.release(); }
   const rec = await store.reconcileInterviews(plan.interviews);
   assert.deepEqual([rec.edited, rec.liveMatchesPlan], [[plan.interviews.find((x) => x.legacyStatus === 0)!.legacyUuid], false]);
+  // The parent application is compared by its digest too: an application rewritten with the rules off shows its interview as edited.
+  const cancelled = plan.interviews.find((x) => x.legacyStatus === 3)!;
+  const parent = await pool.connect();
+  try {
+    await parent.query("BEGIN"); await parent.query("SET LOCAL session_replication_role = replica");
+    await parent.query("UPDATE recruit_request_applications SET legacy_digest = repeat('5', 64) WHERE legacy_application_uuid = $1", [cancelled.applicationUuid]);
+    await parent.query("COMMIT");
+  } finally { parent.release(); }
+  assert.deepEqual((await store.reconcileInterviews(plan.interviews)).edited, [plan.interviews.find((x) => x.legacyStatus === 0)!.legacyUuid, cancelled.legacyUuid].sort());
 });
