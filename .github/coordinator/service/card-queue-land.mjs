@@ -353,18 +353,24 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
         const response = await gh("PUT", `https://api.github.com/repos/${repo}/pulls/${pr}/merge`, { sha: landHead, merge_method: "squash" });
         sent = { status: response.status, body: await response.json() };
       } catch { /* the answer was lost: the pull request is read below */ }
+      // GitHub's own yes is a merge, whatever a read after it shows.
+      if (sent?.status === 200 && sent.body?.merged === true && SHA_RE.test(sent.body?.sha ?? "")) return done("MERGED", { merge_commit: sent.body.sha, rounds: round });
       let after = null;
       try {
         after = await readJson(gh, `https://api.github.com/repos/${repo}/pulls/${pr}`, `pull request #${pr} after its merge`);
       } catch (error) {
-        // GitHub's own yes is a merge even unread back.
-        if (sent?.status === 200 && sent.body?.merged === true && SHA_RE.test(sent.body?.sha ?? "")) return done("MERGED", { merge_commit: sent.body.sha, rounds: round });
         // A definite no, unread back, is no merge; anything else may be one.
         if (sent && sent.status >= 400 && !transientStatus(sent.status)) stop("LAND_UNREADABLE", `the squash merge of #${pr} at ${landHead} was refused (HTTP ${sent.status}) and the pull request could not be read back: ${error.message}`);
         return done(MERGE_UNRESOLVED, { submitted_head: landHead, reason: `the merge call for #${pr} at ${landHead} ${sent ? `answered HTTP ${sent.status}` : "got no answer"} and the pull request could not be read back (${error.message}); a later start reconciles it from GitHub before anything else` });
       }
       if (after.merged === true && after.head?.sha === landHead && SHA_RE.test(after.merge_commit_sha ?? "")) {
         return done("MERGED", { merge_commit: after.merge_commit_sha, rounds: round });
+      }
+      // No answer, an answer that is no definite no, or a read that may be
+      // older than the merge: the submission stays on record and a later
+      // start reconciles it from GitHub, never reported as a failure.
+      if (!sent || sent.status < 400 || transientStatus(sent.status)) {
+        return done(MERGE_UNRESOLVED, { submitted_head: landHead, reason: `the merge call for #${pr} at ${landHead} ${sent ? `answered HTTP ${sent.status}` : "got no answer"} and the pull request read back unmerged; a later start reconciles it from GitHub before anything else` });
       }
       // Main moved between the last look and the merge call: another round.
       if (!(await mainAt(gh, repo, landHead)).fresh) {

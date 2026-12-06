@@ -5109,7 +5109,8 @@
     "Queue self-land Q19: coordinator code main gains during the landing, carried into the pull request, is caught under the lock and nothing is merged",
     "Queue self-land Q20: a queue that keeps a card Card B finds landed is refused before any landing work",
     "Queue self-land Q21: under the lock, another worker's unreconciled submission holds the merge, and a check still running leaves a later attempt",
-    "Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given"
+    "Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given",
+    "Queue self-land Q23: GitHub's definite merge answer is a merge even when the read after it is stale"
   ],
   "requirements": [
     {
@@ -36090,6 +36091,10 @@
     },
     {
       "name": "Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q23: GitHub's definite merge answer is a merge even when the read after it is stale",
       "capabilities": []
     }
   ],

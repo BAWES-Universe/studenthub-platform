@@ -431,11 +431,14 @@ test("Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and
   const second = await host.land();
   assert.equal(second.result?.outcome, "MERGED", JSON.stringify(second));
   assert.equal(second.result.attempt, 2);
-  // A 503 answer to the merge itself is transient too.
+  // A 503 answer to the merge itself may still be a merge: the submission
+  // stays on record, the next start reconciles it as not landed, and the one
+  // after lands it.
   const merge = fakeHost();
   passedPull(merge);
   let mergeFailures = 1;
   merge.gh.fail = (method, where) => (where.endsWith("/merge") && mergeFailures-- > 0 ? 503 : null);
+  assert.equal((await merge.land()).skipped, "QUEUE_LAND_UNRESOLVED");
   assert.equal((await merge.land()).result?.outcome, "LAND_UNREADABLE");
   assert.equal((await merge.land()).result?.outcome, "MERGED");
   // A 404 is no blip: the attempt ends LAND_ERROR, and the head is not tried again.
@@ -778,4 +781,26 @@ test("Queue self-land Q22: a coordinator file renamed on main counts under both 
   assert.ok(calls[0].endsWith(`/compare/${sha(5)}...${sha(6)}`), "read at the exact commit");
   assert.equal(await mainCoordinatorInstalled(answer([{ filename: "src/app/page.tsx", status: "modified" }]), REPO, sha(5)), null, "a product change is no coordinator change");
   assert.match(await mainCoordinatorInstalled(answer(Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}` }))), REPO, sha(5)) ?? "", /cannot all be read/);
+});
+
+test("Queue self-land Q23: GitHub's definite merge answer is a merge even when the read after it is stale", async () => {
+  const host = fakeHost();
+  const head = passedPull(host);
+  // The read right after the merge answers the pull request as it was before.
+  const realFetch = host.gh.fetch;
+  let merged = false;
+  let staleView = null;
+  host.io.fetch = async (url, options = {}) => {
+    const where = String(url);
+    if ((options.method ?? "GET") === "GET" && where.endsWith(`/pulls/${PR}`) && !merged) staleView = await (await realFetch(url, options)).json();
+    if ((options.method ?? "GET") === "GET" && where.endsWith(`/pulls/${PR}`) && merged && staleView) return { ok: true, status: 200, json: async () => staleView };
+    const response = await realFetch(url, options);
+    if (options.method === "PUT" && where.endsWith("/merge")) merged = true;
+    return response;
+  };
+  const landed = await host.land();
+  assert.equal(landed.result?.outcome, "MERGED", JSON.stringify(landed));
+  assert.equal(landed.result.merge_commit, host.gh.main);
+  assert.equal(merges(host.gh).length, 1);
+  assert.equal(claimOf(host, head).outcome, "MERGED");
 });
