@@ -77,7 +77,7 @@ test("REC4_INVITE the assigned recruiter invites once per person; others are ref
   const mine = await invitations.mine(noor);
   assert.deepEqual(mine.map((r) => [r.id, r.status, r.org_name, r.store_name, r.period_start, r.period_end, r.compensation_text, r.pay_model]), [[id, "sent", "Sultan Co", "Avenues", "2026-12-01", "2026-12-31", "3 KWD an hour", "hourly"]]);
   assert.deepEqual(await invitations.mine(s.recruiter), []);
-  assert.deepEqual((await invitations.forRequest(s.recruiter, s.requestId))!.map((r) => [r.person_name, r.status]), [["Noor", "sent"]]);
+  assert.deepEqual((await invitations.forRequest(s.recruiter, s.requestId))!.invitations.map((r) => [r.person_name, r.status]), [["Noor", "sent"]]);
   assert.equal(await invitations.forRequest(s.owner, s.requestId), null);
   assert.equal((await requests.transition(s.owner, s.requestId, "closed", "cancelled")).kind, "transitioned");
   assert.deepEqual(await invitations.invite(s.recruiter, s.requestId, await person()), { kind: "not_found" }, "cancelling clears the recruiter");

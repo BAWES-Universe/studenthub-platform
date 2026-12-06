@@ -50,16 +50,21 @@ export interface InvitationRow {
   readonly id: string; readonly request_id: string; readonly status: InvitationStatus; readonly org_name: string; readonly store_name: string | null;
   readonly position_title: string; readonly position_type: string; readonly period_start: string | null; readonly period_end: string | null;
   readonly compensation_text: string; readonly pay_model: string | null; readonly location: string | null; readonly created_at: string | Date;
+  /** On an imported request (0462): legacy history, never answered here. */
+  readonly imported?: boolean;
 }
 export interface InvitationView {
   readonly invitationId: string; readonly status: InvitationStatus; readonly company: string; readonly store: string | null; readonly positionTitle: string;
   readonly positionType: string; readonly period: { readonly start: string; readonly end: string } | null; readonly pay: string; readonly payModel: string | null;
   readonly location: string | null; readonly invitedAt: string; readonly canAnswer: boolean;
+  /** Only on an invitation imported from legacy: read-only history. A native invitation has no such key. */
+  readonly imported?: true;
 }
 export function invitationView(row: InvitationRow): InvitationView {
   return {
     invitationId: row.id, status: row.status, company: row.org_name, store: row.store_name, positionTitle: row.position_title, positionType: row.position_type,
     period: row.period_start && row.period_end ? { start: row.period_start, end: row.period_end } : null, pay: row.compensation_text, payModel: row.pay_model,
-    location: row.location, invitedAt: (row.created_at instanceof Date ? row.created_at : new Date(row.created_at)).toISOString(), canAnswer: OPEN_INVITATION_STATUSES.includes(row.status),
+    location: row.location, invitedAt: (row.created_at instanceof Date ? row.created_at : new Date(row.created_at)).toISOString(), canAnswer: OPEN_INVITATION_STATUSES.includes(row.status) && row.imported !== true,
+    ...(row.imported === true ? { imported: true as const } : {}),
   };
 }

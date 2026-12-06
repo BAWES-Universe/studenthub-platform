@@ -15,7 +15,9 @@ const mutations = [
   ["skip-move", "REC4_ACCEPT", 'if (stage === "suggested")\n        return "move_contacted";', ""],
   ["tell-person", "REC4_OUTBOX", "recipient: recruiter ?? inviter", "recipient: person"],
   ["seen-noise", "REC4_OUTBOX", "    return null;\n}", '    return { kind: "invitation.sent", recipient: person };\n}'],
-  ["answer-closed", "REC4_VIEW", "canAnswer: OPEN_INVITATION_STATUSES.includes(row.status)", 'canAnswer: row.status !== "withdrawn"'],
+  ["answer-closed", "REC4_VIEW", "canAnswer: OPEN_INVITATION_STATUSES.includes(row.status) && row.imported !== true", 'canAnswer: row.status !== "withdrawn" && row.imported !== true'],
+  ["answer-imported", "REC4_VIEW", " && row.imported !== true", ""],
+  ["unmark-imported", "REC4_VIEW", "...(row.imported === true ? { imported: true } : {}),", ""],
   ["open-body", "REC4_VIEW", 'Object.keys(r).some((k) => k !== "personId")', "false"],
 ];
 function run(pattern, module) {
