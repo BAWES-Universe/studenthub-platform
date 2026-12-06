@@ -78,18 +78,46 @@ export function parsePipelineStage(value: unknown): PipelineStage | undefined {
   return typeof value === "string" && (PIPELINE_STAGES as readonly string[]).includes(value) ? value as PipelineStage : undefined;
 }
 
-/** Legacy suggestion statuses that seed cards: SUGGESTED (1) and ACCEPTED (3). Anything else is reported. */
-export function legacySuggestionStage(value: number): { kind: "mapped"; stage: PipelineStage } | { kind: "unmapped"; value: number } {
-  if (value === 1) return { kind: "mapped", stage: "suggested" };
-  if (value === 3) return { kind: "mapped", stage: "placed" };
+/**
+ * What a legacy suggestion recorded (common/models/Suggestion.php: 1 suggested, 2 rejected, 3 accepted). The company's
+ * acceptance is not a hire (hires go through invitations and work) and not an offer: an imported card shows it in the
+ * "offered" column only as a read-only record labelled "Accepted by company" (0463). A rejection shows as withdrawn,
+ * labelled "Rejected by company". Legacy 0 was never sent to the company, so it is held, not shown as suggested.
+ */
+export type LegacySuggestionStatus = "suggested" | "rejected_by_company" | "accepted_by_company";
+/** The stages an imported suggestion is shown in. */
+export type LegacySuggestionStage = Extract<PipelineStage, "suggested" | "withdrawn" | "offered">;
+export const LEGACY_SUGGESTION_STATUSES: Readonly<Record<1 | 2 | 3, { readonly stage: LegacySuggestionStage; readonly status: LegacySuggestionStatus }>> = Object.freeze({
+  1: { stage: "suggested", status: "suggested" },
+  2: { stage: "withdrawn", status: "rejected_by_company" },
+  3: { stage: "offered", status: "accepted_by_company" },
+});
+export function legacySuggestionStage(value: number):
+  | { kind: "mapped"; stage: LegacySuggestionStage; status: LegacySuggestionStatus; legacyStatus: 1 | 2 | 3 }
+  | { kind: "held"; code: "pending_not_sent" }
+  | { kind: "unmapped"; value: number } {
+  if (value === 1 || value === 2 || value === 3) return { kind: "mapped", ...LEGACY_SUGGESTION_STATUSES[value], legacyStatus: value };
+  if (value === 0) return { kind: "held", code: "pending_not_sent" };
   return { kind: "unmapped", value };
 }
 
 // ---- Views --------------------------------------------------------------
 
-export interface PipelineCardRow { readonly id: string; readonly person_principal_id: string | null; readonly fulltimer_id?: string | null; readonly person_name: string | null; readonly stage: PipelineStage; readonly updated_at: string | Date }
+export interface PipelineCardRow {
+  readonly id: string; readonly person_principal_id: string | null; readonly fulltimer_id?: string | null; readonly person_name: string | null; readonly stage: PipelineStage; readonly updated_at: string | Date;
+  /** Set on an imported card only (0463): legacy's own suggestion status, and when the suggestion was created. */
+  readonly legacy_status?: number | null; readonly legacy_at?: string | Date | null;
+}
 export interface PipelineEventRow { readonly card_id: string; readonly from_stage: PipelineStage | null; readonly to_stage: PipelineStage; readonly actor_name: string | null; readonly at: string | Date }
-export interface PipelineCardView { readonly cardId: string; readonly personId: string | null; readonly fulltimerId: string | null; readonly personName: string | null; readonly stage: PipelineStage; readonly allowedMoves: readonly PipelineStage[]; readonly history: readonly { from: PipelineStage | null; to: PipelineStage; actor: string | null; at: string }[] }
+export interface PipelineCardView {
+  readonly cardId: string; readonly personId: string | null; readonly fulltimerId: string | null; readonly personName: string | null; readonly stage: PipelineStage;
+  readonly allowedMoves: readonly PipelineStage[]; readonly history: readonly { from: PipelineStage | null; to: PipelineStage; actor: string | null; at: string }[];
+  /**
+   * Present on an imported card only, so a native card keeps its shape: legacy's status, and when legacy created the
+   * suggestion (suggestion_datetime is the row's creation time, not when the company decided). Read-only, no move.
+   */
+  readonly imported?: { readonly status: LegacySuggestionStatus; readonly suggestedAt: string | null };
+}
 
 const iso = (value: string | Date) => (value instanceof Date ? value : new Date(value)).toISOString();
 
@@ -104,9 +132,11 @@ export function pipelineView(cards: readonly PipelineCardRow[], events: readonly
   for (const event of events) byCard.set(event.card_id, [...(byCard.get(event.card_id) ?? []), event]);
   const out = Object.fromEntries(PIPELINE_STAGES.map((stage) => [stage, [] as PipelineCardView[]])) as Record<PipelineStage, PipelineCardView[]>;
   for (const card of cards) {
+    const legacy = card.legacy_status === 1 || card.legacy_status === 2 || card.legacy_status === 3 ? LEGACY_SUGGESTION_STATUSES[card.legacy_status] : null;
     out[card.stage].push({
       cardId: card.id, personId: card.person_principal_id, fulltimerId: card.fulltimer_id ?? null, personName: card.person_name, stage: card.stage,
-      allowedMoves: canMove ? PIPELINE_TRANSITIONS.filter(([from, to]) => from === card.stage && (to !== "placed" || placeable(card))).map(([, to]) => to) : [],
+      ...(legacy ? { imported: { status: legacy.status, suggestedAt: card.legacy_at ? iso(card.legacy_at) : null } } : {}),
+      allowedMoves: canMove && !legacy ? PIPELINE_TRANSITIONS.filter(([from, to]) => from === card.stage && (to !== "placed" || placeable(card))).map(([, to]) => to) : [],
       history: (byCard.get(card.id) ?? []).sort((a, b) => iso(a.at).localeCompare(iso(b.at)))
         .map((e) => ({ from: e.from_stage, to: e.to_stage, actor: e.actor_name, at: iso(e.at) })),
     });

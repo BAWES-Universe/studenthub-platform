@@ -55,9 +55,12 @@ test("REC2_AUTHORITY staff and admin on an operator assign; only the assigned re
 });
 
 test("REC2_LEGACY suggestion statuses seed cards: suggested and accepted map, anything else is reported", () => {
-  assert.deepEqual(m.legacySuggestionStage(1), { kind: "mapped", stage: "suggested" });
-  assert.deepEqual(m.legacySuggestionStage(3), { kind: "mapped", stage: "placed" });
-  for (const value of [0, 2, 4, 9]) assert.deepEqual(m.legacySuggestionStage(value), { kind: "unmapped", value });
+  // Legacy history, not operational action: acceptance is not a placement or an offer, a rejection is labelled, 0 is held.
+  assert.deepEqual(m.legacySuggestionStage(1), { kind: "mapped", stage: "suggested", status: "suggested", legacyStatus: 1 });
+  assert.deepEqual(m.legacySuggestionStage(2), { kind: "mapped", stage: "withdrawn", status: "rejected_by_company", legacyStatus: 2 });
+  assert.deepEqual(m.legacySuggestionStage(3), { kind: "mapped", stage: "offered", status: "accepted_by_company", legacyStatus: 3 });
+  assert.deepEqual(m.legacySuggestionStage(0), { kind: "held", code: "pending_not_sent" });
+  for (const value of [-1, 4, 9, 1.5, Number.NaN]) assert.deepEqual(m.legacySuggestionStage(value), { kind: "unmapped", value });
 });
 
 test("REC2_VIEW cards group by stage, carry their own history oldest first, and offer moves only to those who may move", () => {
@@ -81,4 +84,21 @@ test("REC2_VIEW cards group by stage, carry their own history oldest first, and 
   assert.deepEqual(m.pipelineView(offered, [], true, { requestClosed: false, people: false }).offered.map((c) => c.allowedMoves), [["withdrawn"], ["placed", "withdrawn"]],
     "with no work placement wired a person is not offered Placed; a full-timer still is");
   assert.deepEqual(m.pipelineView(offered, [], true, { requestClosed: true, people: true }).offered.map((c) => c.allowedMoves), [["withdrawn"], ["withdrawn"]], "a closed request offers no hire");
+});
+
+test("REC2_VIEW_IMPORTED an imported card shows legacy's own status and suggestion date and offers no move, even to a lead; a native card has no imported key", () => {
+  const cards = [
+    { id: "i1", person_principal_id: "p1", person_name: "Noor", stage: "offered" as const, updated_at: "2026-11-17T10:00:00Z", legacy_status: 3, legacy_at: "2024-03-01T07:00:00Z" },
+    { id: "i2", person_principal_id: null, fulltimer_id: "f1", person_name: "Fahad", stage: "withdrawn" as const, updated_at: "2026-11-17T10:00:00Z", legacy_status: 2, legacy_at: null },
+    { id: "i3", person_principal_id: "p3", person_name: "Sara", stage: "suggested" as const, updated_at: "2026-11-17T10:00:00Z", legacy_status: 1, legacy_at: new Date("2024-03-02T07:00:00Z") },
+    { id: "n1", person_principal_id: "p4", person_name: "Ali", stage: "offered" as const, updated_at: "2026-11-17T10:00:00Z", legacy_status: null },
+  ];
+  const view = m.pipelineView(cards, [], true);
+  assert.deepEqual(view.offered.map((c) => [c.cardId, c.imported, c.allowedMoves]), [
+    ["i1", { status: "accepted_by_company", suggestedAt: "2024-03-01T07:00:00.000Z" }, []],
+    ["n1", undefined, ["placed", "withdrawn"]],
+  ]);
+  assert.deepEqual(view.withdrawn[0]!.imported, { status: "rejected_by_company", suggestedAt: null });
+  assert.equal(Object.hasOwn(view.offered[1]!, "imported"), false);
+  assert.deepEqual([view.suggested[0]!.imported, view.suggested[0]!.allowedMoves], [{ status: "suggested", suggestedAt: "2024-03-02T07:00:00.000Z" }, []]);
 });
