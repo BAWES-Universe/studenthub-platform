@@ -81,6 +81,36 @@ export interface RecruitImportSuggestionResult {
   readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportSuggestionRefusal }[];
 }
 
+/**
+ * A legacy invitation as the importer planned it (`tools/legacy-import/src/recruit-invitations.ts`): read-only history
+ * (0462, 0464) of one person invited to the exact request the same run accepted. Legacy's times are kept as they are.
+ */
+export interface RecruitImportInvitation {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly requestUuid: string;
+  readonly requestDigest: string;
+  readonly principalId: string;
+  readonly status: "sent" | "seen" | "accepted" | "declined";
+  readonly legacyStatus: 1 | 2 | 3;
+  readonly createdAt: string;
+  readonly seenAt: string | null;
+  readonly answeredAt: string | null;
+}
+export type RecruitImportInvitationRefusal =
+  /** No imported request with this uuid, or one held with other data than this run planned. */
+  | "no_request" | "request_not_accepted"
+  /** No such person. */
+  | "no_person"
+  /** The person already has an invitation on the request: never merged or overwritten. */
+  | "invitation_conflict"
+  | "invalid";
+export interface RecruitImportInvitationResult {
+  readonly inserted: number;
+  readonly unchanged: number;
+  readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
+  readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportInvitationRefusal }[];
+}
 export type RecruitImportRefusal =
   /** A live record (staff-made or imported) already holds this name or phone: staff decide which stands. */
   | "duplicate_name" | "duplicate_phone"
@@ -446,6 +476,106 @@ export class PostgresRecruitImportStore {
     return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
       receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length });
   }
+
+  /**
+   * Invitations (R4): one read-only invitation each, keyed by `legacy_invitation_uuid`, bound to the request with the
+   * digest this run planned, so a request held from an earlier run with other data is refused, never used. An
+   * invitation that would join one the person already has on the request is refused (`invitation_conflict`), never
+   * merged. No outbox row, event or notice is written: the invitation is history.
+   */
+  async importInvitations(rows: readonly RecruitImportInvitation[]): Promise<RecruitImportInvitationResult> {
+    const refused: { legacyUuid: string; code: RecruitImportInvitationRefusal }[] = [];
+    const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
+    let inserted = 0, unchanged = 0;
+    const time = (t: string | null) => t === null || !Number.isNaN(Date.parse(t));
+    const usable = rows.filter((r) => {
+      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest) && LEGACY_UUID.test(r.requestUuid) && DIGEST.test(r.requestDigest)
+        && typeof r.principalId === "string" && r.principalId.length > 0 && !Number.isNaN(Date.parse(r.createdAt)) && time(r.seenAt) && time(r.answeredAt);
+      if (!ok) refused.push({ legacyUuid: r.legacyUuid, code: "invalid" });
+      return ok;
+    });
+    const client = await this.#pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_invitations:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
+        [usable.map((r) => r.legacyUuid)]);
+      for (const row of usable) {
+        const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_invitations WHERE legacy_invitation_uuid = $1", [row.legacyUuid]);
+        if (held[0]) {
+          if (held[0].legacy_digest === row.digest) unchanged++;
+          else conflicts.push({ legacyUuid: row.legacyUuid, existingDigest: held[0].legacy_digest, incomingDigest: row.digest });
+          continue;
+        }
+        const request = (await client.query<{ id: string; legacy_digest: string }>("SELECT id, legacy_digest FROM recruit_requests WHERE legacy_request_uuid = $1 FOR SHARE", [row.requestUuid])).rows[0];
+        if (!request) { refused.push({ legacyUuid: row.legacyUuid, code: "no_request" }); continue; }
+        if (request.legacy_digest !== row.requestDigest) { refused.push({ legacyUuid: row.legacyUuid, code: "request_not_accepted" }); continue; }
+        if (!(await client.query("SELECT 1 FROM principals WHERE id = $1 FOR SHARE", [row.principalId])).rowCount) { refused.push({ legacyUuid: row.legacyUuid, code: "no_person" }); continue; }
+        await client.query("SAVEPOINT recruit_import_row");
+        try {
+          await client.query(`INSERT INTO recruit_invitations(id, request_id, person_principal_id, status, legacy_invitation_uuid, legacy_digest, legacy_status, created_at, seen_at, answered_at, updated_at)
+            VALUES($1::uuid, $2::uuid, $3, $4, $5, $6, $7::smallint, $8::timestamptz, $9::timestamptz, $10::timestamptz, greatest($8::timestamptz, $9::timestamptz, $10::timestamptz))`,
+            [randomUUID(), request.id, row.principalId, row.status, row.legacyUuid, row.digest, row.legacyStatus, row.createdAt, row.seenAt, row.answeredAt]);
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          inserted++;
+        } catch (e) {
+          await client.query("ROLLBACK TO SAVEPOINT recruit_import_row");
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          if (code(e) === "23505" && constraint(e) === "recruit_invitations_request_id_person_principal_id_key") refused.push({ legacyUuid: row.legacyUuid, code: "invitation_conflict" });
+          else if (["23514", "23503", "23502", "22021", "22P02", "22003", "22007", "22008"].includes(code(e))) refused.push({ legacyUuid: row.legacyUuid, code: "invalid" });
+          else throw e;
+        }
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally { client.release(); }
+    return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused) });
+  }
+
+  /**
+   * Imported invitations against what the run covered, as `reconcileSuggestions`. Live parity re-reads the persisted
+   * request, person, status, legacy status and times. Imported invitations are read-only (0464), so `edited` means a
+   * write that went around that rule; invitations are never archived.
+   */
+  async reconcileInvitations(planned: readonly RecruitImportInvitation[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    const seen = new Set<string>();
+    for (const row of planned) {
+      if (seen.has(row.legacyUuid)) throw new RecruitImportInputError("planned_ref_repeated");
+      seen.add(row.legacyUuid);
+    }
+    if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
+    const at = (c: string) => `to_char(i.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
+    const { rows } = await this.#pool.query<StoredInvitation>(`SELECT i.legacy_invitation_uuid AS u, i.legacy_digest AS digest, r.legacy_request_uuid AS request_uuid, i.person_principal_id,
+      i.status, i.legacy_status, ${at("created_at")}, ${at("seen_at")}, ${at("answered_at")}, i.invited_by_principal_id
+      FROM recruit_invitations i JOIN recruit_requests r ON r.id = i.request_id WHERE i.legacy_invitation_uuid IS NOT NULL ORDER BY 1`);
+    const stored = new Map(rows.map((r) => [r.u, r]));
+    const p = new Map(planned.map((row) => [row.legacyUuid, row]));
+    const r = new Set(reported);
+    const sorted = (xs: Iterable<string>) => [...xs].sort();
+    const missing = sorted([...p.keys()].filter((u) => !stored.has(u)));
+    const changed = sorted([...p.values()].filter((row) => stored.has(row.legacyUuid) && stored.get(row.legacyUuid)!.digest !== row.digest).map((row) => row.legacyUuid));
+    const held = sorted([...r].filter((u) => stored.has(u)));
+    const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
+    const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
+    const edited = sorted(receipted.filter((row) => !sameInvitation(row, stored.get(row.legacyUuid)!)).map((row) => row.legacyUuid));
+    const present = [...p.keys(), ...r].filter((u) => stored.has(u)).length;
+    const receiptMatchesPlan = !missing.length && !changed.length && !extra.length && !held.length;
+    return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
+      receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length });
+  }
+}
+
+interface StoredInvitation {
+  readonly u: string; readonly digest: string; readonly request_uuid: string | null; readonly person_principal_id: string; readonly status: string; readonly legacy_status: number;
+  readonly created_at: string; readonly seen_at: string | null; readonly answered_at: string | null; readonly invited_by_principal_id: string | null;
+}
+/** The persisted invitation against the planned one: request, person, status, legacy status and times, and no inviter. */
+function sameInvitation(row: RecruitImportInvitation, s: StoredInvitation): boolean {
+  const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
+  const live = [s.request_uuid, s.person_principal_id, s.status, s.legacy_status, s.created_at, s.seen_at, s.answered_at, s.invited_by_principal_id];
+  const plan = [row.requestUuid, row.principalId, row.status, row.legacyStatus, iso(row.createdAt), iso(row.seenAt), iso(row.answeredAt), null];
+  return JSON.stringify(live) === JSON.stringify(plan);
 }
 
 interface StoredCard {

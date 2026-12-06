@@ -57,6 +57,12 @@ Lease extension, 2026-12-03d (orchestrator, recruit import R2: legacy suggestion
 - `importSuggestions` / `reconcileSuggestions`, and the legacy recruiter written at insert by `importRequests` (history only, no live assignee, no access; GPT AMEND on #393 7400650075), in `packages/db/src/recruit/import-store.ts`, with their type exports
 - `packages/db/test/postgres-recruit-import-suggestions.test.ts` (new); the imported-card fixtures in the 0460 and 0462 tests carry a digest and legacy status
 
+Lease extension, 2026-12-06 (orchestrator, recruit import R4: legacy invitations), additive except where named. The cutover lane owns this slice:
+- migration 0464: `recruit_invitations.legacy_digest` and `legacy_status` (1 sent or seen, 2 declined, 3 accepted, matching the status), present only on imported invitations (`legacy_invitation_uuid`); an imported invitation sits only on an imported request and never changes, by any column
+- `importInvitations` / `reconcileInvitations` in `packages/db/src/recruit/import-store.ts`, with their type exports; no outbox row, event, card or notice is written
+- the invitations store marks a person's invitations on an imported request (`mine`: `imported`) and returns a request's invitations with `imported` (`forRequest` now returns `{ invitations, imported }`); `invitationView` gives an imported invitation no answer and `imported: true` (a native one has no such key); `apps/gateway/src/recruit/invitations-http.ts` shows imported invitations as read-only history and, on an imported request, offers no invite or withdraw (the store already refused both)
+- `packages/db/test/postgres-recruit-import-invitations.test.ts` (new), the `forRequest` caller in `postgres-recruit-invitations.test.ts` and the gateway invitations test stub
+
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
 Excludes: workflows, `.github/coordinator/**`, `apps/gateway/src/index.ts`, `web-ui.ts`, any payroll path (GPT pay lease), any other lane's package.
