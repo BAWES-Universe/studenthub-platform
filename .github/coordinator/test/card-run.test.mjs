@@ -3815,6 +3815,35 @@ test("SHU-321 R1: only a labelled, allowlisted, Claude-trailered queue config pu
   }
 });
 
+test("Queue self-land Q24: with queue_config_review.self_land on, a done queue's start still reviews the next queue config pull request", async () => {
+  // workspace-scope.mjs, a person's install, does not know self_land; every
+  // reader resolves the policy through queue-config-review.mjs instead.
+  const on = queueConfig();
+  on.queue_config_review = { ...on.queue_config_review, self_land: true };
+  assert.throws(() => resolveQueueConfigReview(on), /queue_config_review must name exactly/);
+  const host = reviewHost([queuePull(241)], { config: on });
+  const run = await attempt(() => autoRun({ io: host.io, paths: PATHS }));
+  assert.equal(run.skipped, undefined, JSON.stringify(run));
+  assert.equal(run.card, "SHU-304");
+  assert.equal(run.kind, "review");
+  assert.equal(run.outcome, "REVIEW_PASS");
+  assert.deepEqual(run.review, { pr: 241, head: PR_HEAD, base: PR_BASE });
+  assert.equal(host.armedRecords[0].review_pr, 241);
+  reverted(host);
+  // The armed review's own run reads the same config and is not refused.
+  assert.equal(host.reports.length, 1);
+  assert.match(host.reports[0], /^Card run on SHU-304 \(review\): REVIEW_PASS/m);
+  // A self_land that is not true or false stops the start as a config error,
+  // before anything is claimed.
+  const bad = queueConfig();
+  bad.queue_config_review = { ...bad.queue_config_review, self_land: "yes" };
+  const refused = reviewHost([queuePull(241)], { config: bad });
+  const skipped = await attempt(() => autoRun({ io: refused.io, paths: PATHS }));
+  assert.equal(skipped.skipped, "NOT_READY", JSON.stringify(skipped));
+  assert.match(skipped.reason, /self_land must be true or false/);
+  assert.deepEqual(reviewClaims(refused), []);
+});
+
 test("M18 G2: the head that has waited longest is reviewed first, ties by the lower number, whatever a pull request's earlier reviews", async () => {
   const NEW_HEAD = "9".repeat(40);
   // #241's new head was pushed first, #245's later, #243's has no readable date.
