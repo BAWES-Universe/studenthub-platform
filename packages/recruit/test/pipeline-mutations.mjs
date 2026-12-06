@@ -20,7 +20,8 @@ const mutations = [
   ["staff-lead", "REC2_AUTHORITY", 'return covers(rows, ["admin"], operators);', 'return covers(rows, ["admin", "staff"], operators);'],
   ["company-recruiter", "REC2_AUTHORITY", 'return covers(rows, ["recruiter", "staff"], operators);', 'return rows.some((row) => (row.role === "recruiter" || row.role === "staff"));'],
   ["legacy-guess", "REC2_LEGACY", "return { kind: \"unmapped\", value };", "return { kind: \"mapped\", stage: \"suggested\" };"],
-  ["moves-for-all", "REC2_VIEW", "allowedMoves: canMove ?", "allowedMoves: true ?"],
+  ["moves-for-all", "REC2_VIEW", "allowedMoves: canMove && !legacy ?", "allowedMoves: true ?"],
+  ["imported-moves", "REC2_VIEW_IMPORTED", "allowedMoves: canMove && !legacy ?", "allowedMoves: canMove ?"],
 ];
 function run(pattern, module) {
   const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {

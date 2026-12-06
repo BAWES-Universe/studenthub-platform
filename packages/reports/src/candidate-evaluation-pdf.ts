@@ -1,7 +1,8 @@
 import { EVALUATION_DEPARTMENTS } from "./candidate-evaluations.js";
 import type { EvaluationDetail } from "./candidate-evaluation-records.js";
 import { longDate } from "./id-card-pdf.js";
-import { buildPdf, encodable, PdfPage, textWidth, type PdfFont, type Rgb } from "./pdf.js";
+import { isRtlLine } from "./arabic-text.js";
+import { buildPdf, PdfPage, textWidth, writable, type PdfFont, type Rgb } from "./pdf.js";
 
 /**
  * One candidate evaluation as an A4 portrait PDF (contract A-30, slice 5; legacy
@@ -10,9 +11,10 @@ import { buildPdf, encodable, PdfPage, textWidth, type PdfFont, type Rgb } from 
  * whom it was written, then every question with its rating out of 10 and the answer. Long answers
  * wrap and run onto further pages, each page numbered.
  *
- * The standard PDF fonts have no Arabic. A line in another script is not dropped silently: the
- * PDF prints the Latin part it can and says the full text is on the evaluation page. Legacy's
- * mPDF printed Arabic; this is the one gap, and the page shows everything.
+ * Arabic prints as legacy's mPDF printed it: shaped, right to left, a paragraph that starts in
+ * Arabic aligned right, Latin words and numbers inside it in their order. A character in a script
+ * the PDF has no font for (neither Latin nor Arabic) is not dropped silently: the PDF prints what
+ * it can and says the full text is on the evaluation page.
  */
 export const A4_PORTRAIT = { width: 595.28, height: 841.89 } as const;
 const NAVY: Rgb = [0x1f, 0x2a, 0x6b], INK: Rgb = [0x1f, 0x23, 0x33], GREY: Rgb = [0x6b, 0x70, 0x80], RULE: Rgb = [0xd6, 0xd9, 0xe0], WHITE: Rgb = [255, 255, 255];
@@ -43,11 +45,12 @@ export function wrapText(text: string, width: number, size: number, font: PdfFon
   return lines;
 }
 
-/** The text in the standard fonts' characters, and whether anything had to be left out. */
+/** The text in characters the PDF can draw (Latin and Arabic), and whether anything had to be left out. */
 function printable(raw: string): { readonly text: string; readonly cut: boolean } {
-  const text = raw.replace(/\t/g, " ");
-  if (encodable(text.replace(/\n/g, " "))) return { text, cut: false };
-  const kept = [...text.normalize("NFC")].filter(ch => ch === "\n" || encodable(ch)).join("").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
+  // NFC first, so the text wrapped and drawn is the text checked (a decomposed accent stays with its letter).
+  const text = raw.replace(/\t/g, " ").normalize("NFC");
+  if (writable(text.replace(/\n/g, " "))) return { text, cut: false };
+  const kept = [...text.normalize("NFC")].filter(ch => ch === "\n" || writable(ch)).join("").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").trim();
   return { text: kept, cut: true };
 }
 
@@ -64,9 +67,14 @@ class Writer {
   }
   /** Room for `height` more points on this page, or a new page. */
   need(height: number): void { if (this.y - height < BOTTOM) this.newPage(); }
-  lines(lines: readonly string[], size: number, fill: Rgb, font: PdfFont = "regular", x = MARGIN): void {
+  /** Lines of one paragraph; a right-to-left paragraph is aligned to the right margin and every line keeps its direction. */
+  lines(lines: readonly string[], size: number, fill: Rgb, font: PdfFont = "regular", x = MARGIN, direction: "ltr" | "rtl" = "ltr"): void {
     const lead = size * 1.35;
-    for (const line of lines) { this.need(lead); this.y -= lead; this.#page.text(x, this.y, line, size, fill, font); }
+    for (const line of lines) {
+      this.need(lead); this.y -= lead;
+      if (direction === "rtl") this.#page.text(A4_PORTRAIT.width - MARGIN, this.y, line, size, fill, font, "right", "rtl");
+      else this.#page.text(x, this.y, line, size, fill, font, "left", "ltr");
+    }
   }
 }
 
@@ -74,7 +82,7 @@ export function candidateEvaluationPdf(e: EvaluationDetail): Buffer {
   const w = new Writer(), width = A4_PORTRAIT.width - 2 * MARGIN;
   const paragraph = (raw: string, size: number, fill: Rgb, font: PdfFont = "regular", x = MARGIN) => {
     const p = printable(raw);
-    w.lines(wrapText(p.text, width - (x - MARGIN), size, font), size, fill, font, x);
+    for (const part of p.text.replace(/\r\n?/g, "\n").replace(/\n+$/, "").split("\n")) w.lines(wrapText(part, width - (x - MARGIN), size, font), size, fill, font, x, isRtlLine(part) ? "rtl" : "ltr");
     if (p.cut) w.lines(wrapText(OTHER_SCRIPT_NOTE, width - (x - MARGIN), size - 1.5), size - 1.5, GREY, "regular", x);
   };
   w.page.text(MARGIN, w.y - 20, "StudentHub", 22, NAVY, "bold"); w.y -= 52;
