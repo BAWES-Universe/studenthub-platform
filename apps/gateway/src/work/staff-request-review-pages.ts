@@ -14,7 +14,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
-  EXPENSE_STATUSES, LEAVE_STATUSES,
+  EXPENSE_STATUSES, LEAVE_STATUSES, kuwaitDate,
   type ExpenseStatus, type LeaveStatus, type StaffExpense, type StaffLeave, type StaffRequestRefusal,
 } from "../../../../packages/work/src/index.js";
 import type { WorkHttpServices } from "./http.js";
@@ -167,7 +167,7 @@ export async function renderExpenseReviewOne(services: WorkHttpServices, actor: 
   if (read.kind === "refused") return read.code === "forbidden" ? { status: 403, html: plain(403, ...t.reviewersOnly, c)[1] } : { status: 404, html: plain(404, ...t.notFound, c)[1] };
   const e = read.expense;
   const who = await namesFor(services, [e.staffId, e.filedBy, e.decidedBy, e.closedBy]);
-  const at = (when: string | null) => when ? c.longDate(when.slice(0, 10)) : "";
+  const at = (when: string | null) => when ? c.longDate(kuwaitDate(new Date(when))) : "";
   const extra = `<dt>${esc(t.staff)}</dt><dd>${who(e.staffId)}</dd>${e.filedBy && e.filedBy !== e.staffId ? `<dt>${esc(t.filedBy)}</dt><dd>${who(e.filedBy)}</dd>` : ""}`
     + (e.decidedBy ? `<dt>${esc(t.decided)}</dt><dd>${t.by(who(e.decidedBy), esc(at(e.decidedAt)))}</dd>` : "")
     + (e.closedBy ? `<dt>${esc(t.closed)}</dt><dd>${t.by(who(e.closedBy), esc(at(e.closedAt)))}</dd>` : "");

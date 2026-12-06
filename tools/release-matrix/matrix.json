@@ -1343,8 +1343,8 @@
       ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built: sessions, stand-up and the leave and expense store on main; leave and expense pages and review in review (done cited at its head)"
+          "state": "done",
+          "evidence": "PR #868 at 68c7aac6 (pages and review; store #847 at 645643f0; sessions and stand-up earlier)"
         },
         "verified": {
           "state": "open"
@@ -1440,10 +1440,17 @@
     "A-19": {
       "lane": "pay",
       "subject": "`/finance/bank-files`",
+      "served": [
+        {
+          "route": "/finance/bank-files",
+          "test": "apps/gateway/test/billing-finance-bank-files-http.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (re-audit 2026-12-02): bank files stay with the pay lane"
+          "note": "partly built: the finance-scoped list of transfers by bank file stage, linking to their lines and bank payments; making, retrieving and sending a bank file (prepared-once manifest, bank-file contract section 6) not built"
         },
         "verified": {
           "state": "open"

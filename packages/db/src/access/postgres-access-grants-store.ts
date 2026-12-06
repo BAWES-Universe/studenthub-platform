@@ -69,6 +69,30 @@ export type AccessStoreGrantOutcome<R extends string = string> =
   | { readonly kind: "unchanged" }
   | { readonly kind: "refused"; readonly reason: R | "token_already_used" | "token_expired" | "state_changed" };
 
+/** A-20: one read-only admin change on the Access pages (migration 0412's operator_read_access row). */
+export interface AccessOperatorReaderChange {
+  readonly targetPrincipalId: string;
+  readonly action: "grant" | "revoke";
+  readonly reason: string;
+}
+
+export interface AccessOperatorReaderSnapshotRow {
+  readonly callerGrants: readonly { readonly orgId: string; readonly role: string; readonly scope: string }[];
+  readonly targetExists: boolean;
+  readonly held: boolean;
+  readonly paused: boolean;
+}
+
+export type AccessOperatorReaderDecision<R extends string = string> =
+  | { readonly kind: "refused"; readonly reason: R }
+  | { readonly kind: "unchanged" }
+  | { readonly kind: "apply"; readonly before: boolean; readonly after: boolean; readonly orgId: string };
+
+export type AccessOperatorReaderOutcome<R extends string = string> =
+  | { readonly kind: "applied"; readonly before: boolean; readonly after: boolean }
+  | { readonly kind: "unchanged" }
+  | { readonly kind: "refused"; readonly reason: R | "token_already_used" | "token_expired" | "state_changed" };
+
 const ORG_LOCK_KEY = 5960;
 const PRINCIPAL_LOCK_KEY = 5959; // the key PostgresAuthzStore takes per principal
 const LOOKUP_LIMIT = 25;
@@ -526,6 +550,135 @@ export class PostgresAccessGrantsStore {
          AND NOT EXISTS (SELECT 1 FROM organization_deletions d WHERE d.org_id = a.org_id)
        ORDER BY lower(o.name), lower(s.name), a.store_id`, [principalId]);
     return rows.map((row) => ({ storeId: row.store_id, name: row.name, orgId: row.org_id, orgName: row.org_name }));
+  }
+
+  // --- A-20: read-only admin (operator_read_access) ----------------------------
+
+  async readerSnapshot(callerId: string, change: AccessOperatorReaderChange): Promise<AccessOperatorReaderSnapshotRow> {
+    const client = await this.#pool.connect();
+    try {
+      await client.query("START TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const snapshot = await this.#readerSnapshot(client, callerId, change, false);
+      await client.query("COMMIT");
+      return snapshot;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * One transaction: lock both principals, re-read, decide, then add or
+   * revoke the operator_read_access row and write the access_grant_events row
+   * with the token. Any failure rolls back both.
+   */
+  async applyReader<R extends string>(input: {
+    readonly callerId: string;
+    readonly request: AccessOperatorReaderChange;
+    readonly tokenId: string;
+    readonly expectedHeld: boolean;
+    readonly decide: (snapshot: AccessOperatorReaderSnapshotRow) => AccessOperatorReaderDecision<R>;
+    readonly expiresAt: number;
+    readonly now: () => number;
+  }): Promise<AccessOperatorReaderOutcome<R>> {
+    const { callerId, request } = input;
+    const client = await this.#pool.connect();
+    let broken = false;
+    try {
+      await client.query("START TRANSACTION ISOLATION LEVEL READ COMMITTED");
+      // The principal locks a role change and a pause take, in a fixed order;
+      // the caller's grants are then read FOR SHARE, so their admin grant
+      // cannot be taken away until this commits.
+      for (const principal of [...new Set([request.targetPrincipalId, callerId])].sort()) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", [principal, PRINCIPAL_LOCK_KEY]);
+      }
+      const used = await client.query("SELECT 1 FROM access_grant_events WHERE token_id = $1", [input.tokenId]);
+      if (used.rowCount) {
+        await client.query("ROLLBACK");
+        return { kind: "refused", reason: "token_already_used" };
+      }
+      const snapshot = await this.#readerSnapshot(client, callerId, request, true);
+      if (input.now() >= input.expiresAt) {
+        await client.query("ROLLBACK");
+        return { kind: "refused", reason: "token_expired" };
+      }
+      if (input.expectedHeld !== snapshot.held) {
+        await client.query("ROLLBACK");
+        return { kind: "refused", reason: "state_changed" };
+      }
+      const reader = input.decide(snapshot);
+      if (reader.kind !== "apply") {
+        await client.query("ROLLBACK");
+        return reader;
+      }
+      const at = new Date(input.now());
+      if (reader.after) {
+        await client.query(
+          "INSERT INTO operator_read_access (id, principal_id, granted_by, created_at) VALUES ($1, $2, $3, $4)",
+          [randomUUID(), request.targetPrincipalId, callerId, at]);
+      } else {
+        await client.query(
+          "UPDATE operator_read_access SET revoked_at = $2, revoked_by = $3 WHERE principal_id = $1 AND revoked_at IS NULL",
+          [request.targetPrincipalId, at, callerId]);
+      }
+      await client.query(
+        `INSERT INTO access_grant_events (target_principal_id, org_id, role, scope, action, actor_principal_id, reason, token_id)
+         VALUES ($1, $2, 'operator-reader', 'self', $3, $4, $5, $6)`,
+        [request.targetPrincipalId, reader.orgId, reader.after ? "grant" : "revoke", callerId, request.reason, input.tokenId]);
+      await client.query("COMMIT");
+      return { kind: "applied", before: reader.before, after: reader.after };
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch { broken = true; }
+      if ((error as { code?: string }).code === "23505" &&
+        String((error as { constraint?: string }).constraint ?? "").includes("token_id")) {
+        return { kind: "refused", reason: "token_already_used" };
+      }
+      throw error;
+    } finally {
+      client.release(broken);
+    }
+  }
+
+  async #readerSnapshot(db: pg.PoolClient, callerId: string, change: AccessOperatorReaderChange, lock: boolean): Promise<AccessOperatorReaderSnapshotRow> {
+    const callerGrants = await db.query<{ org_id: string; role: string; scope: string }>(
+      `SELECT org_id, role, scope FROM grants WHERE principal_id = $1 ORDER BY id${lock ? " FOR SHARE" : ""}`, [callerId]);
+    const target = await db.query("SELECT 1 FROM principals WHERE id = $1", [change.targetPrincipalId]);
+    const held = await db.query(
+      `SELECT 1 FROM operator_read_access WHERE principal_id = $1 AND revoked_at IS NULL${lock ? " FOR UPDATE" : ""}`,
+      [change.targetPrincipalId]);
+    // A pause takes this principal's lock, so under the lock this read is final.
+    const paused = await db.query("SELECT 1 FROM account_pauses WHERE principal_id = $1 AND resumed_at IS NULL", [change.targetPrincipalId]);
+    return Object.freeze({
+      callerGrants: Object.freeze(callerGrants.rows.map((grant) => Object.freeze({ orgId: grant.org_id, role: grant.role, scope: grant.scope }))),
+      targetExists: Boolean(target.rowCount),
+      held: Boolean(held.rowCount),
+      paused: (paused.rowCount ?? 0) > 0,
+    });
+  }
+
+  /** The person's live read-only admin row with who gave it, or null. */
+  async operatorReader(principalId: string): Promise<{ grantedBy: { principalId: string; displayName: string | null }; grantedAt: string } | null> {
+    const { rows } = await this.#pool.query<{ granted_by: string; by_name: string | null; created_at: Date }>(
+      `SELECT r.granted_by, a.display_name AS by_name, r.created_at
+       FROM operator_read_access r LEFT JOIN principals a ON a.id = r.granted_by
+       WHERE r.principal_id = $1 AND r.revoked_at IS NULL`, [principalId]);
+    const row = rows[0];
+    return row ? { grantedBy: { principalId: row.granted_by, displayName: row.by_name }, grantedAt: iso(row.created_at)! } : null;
+  }
+
+  /**
+   * packages/access operatorReadAccess: true only while the person holds a
+   * live row and their access is not paused (operatorReadAccessHolds, in SQL).
+   * One query. Read-only pages opt in to it one by one.
+   */
+  async operatorReadAccess(principalId: string): Promise<boolean> {
+    const { rows } = await this.#pool.query<{ holds: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM operator_read_access r WHERE r.principal_id = $1 AND r.revoked_at IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM account_pauses p WHERE p.principal_id = $1 AND p.resumed_at IS NULL) AS holds`,
+      [principalId]);
+    return rows[0]?.holds === true;
   }
 }
 

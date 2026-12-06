@@ -16,7 +16,7 @@ function services(calls: unknown[][], world: World = {}): WorkHttpServices {
   const leave = { id: LEAVE_ID, staffId: "staff", kind: "vacation", fromDate: "2026-12-20", toDate: "2026-12-24", note: "Trip <home>", status: world.status ?? "pending" };
   const expense = { id: EXPENSE_ID, staffId: "staff", supplier: "Lulu & Sons", category: "meals", purchaseDate: "2026-12-01", amount: "12.500", currencyCode: "KWD", vat: "0.500",
     reimbursable: world.reimbursable ?? true, description: null, status: world.status ?? "pending", revision: 4, filedBy: "admin",
-    decidedBy: world.status && world.status !== "pending" ? "admin" : null, decidedAt: world.status && world.status !== "pending" ? "2026-12-02T09:00:00.000Z" : null,
+    decidedBy: world.status && world.status !== "pending" ? "admin" : null, decidedAt: world.status && world.status !== "pending" ? "2026-12-02T21:30:00.000Z" : null,
     closedBy: world.status === "reimbursed" ? "finance" : null, closedAt: world.status === "reimbursed" ? "2026-12-03T09:00:00.000Z" : null };
   const step = (name: string, ok: unknown) => async (...a: unknown[]) => { calls.push([name, ...a]); return world.refuse ? { kind: "refused", code: world.refuse } : ok; };
   return {
@@ -115,7 +115,7 @@ test("STAFF_REQUEST_REVIEW shows only the steps the reader can take on the claim
   assert.doesNotMatch(financePending.html, /method="post"/);
   assert.match(financePending.html, /nothing more to do/);
   const approved = await request(`/work/staff-expenses/${EXPENSE_ID}`, { world: { status: "approved" } });
-  assert.match(approved.html, /Decided<\/dt><dd>Admin Amal, Wednesday, 2 December 2026/);
+  assert.match(approved.html, /Decided<\/dt><dd>Admin Amal, Thursday, 3 December 2026/);
   assert.match(approved.html, /\/reimburse"[\s\S]*\/cancel"/);
   assert.doesNotMatch(approved.html, /\/approve"|\/decline"/);
   const financeApproved = await request(`/work/staff-expenses/${EXPENSE_ID}`, { as: FINANCE, world: { status: "approved" } });

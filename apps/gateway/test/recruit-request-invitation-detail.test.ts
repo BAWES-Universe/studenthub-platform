@@ -16,7 +16,7 @@ const rows = [
 ];
 let refused = false, throws = false;
 const store: RecruitInvitationsStore = {
-  forRequest: async (person, requestId) => { calls.push(`forRequest:${person}:${requestId}`); if (throws) throw new Error("private stack"); return refused || requestId !== REQUEST ? null : rows; },
+  forRequest: async (person, requestId) => { calls.push(`forRequest:${person}:${requestId}`); if (throws) throw new Error("private stack"); return refused || requestId !== REQUEST ? null : { imported: false, invitations: rows }; },
   mine: async () => { calls.push("mine"); return []; },
   answer: async () => { calls.push("answer"); return { kind: "not_found" }; },
   invite: async () => { calls.push("invite"); return { kind: "not_found" }; },
