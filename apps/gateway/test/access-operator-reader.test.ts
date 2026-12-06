@@ -164,11 +164,13 @@ test("A20_SITES nothing outside the Access pages reads read-only admin, so it op
   assert.deepEqual(await reading(/operator_read_access/), ["packages/access/src/operator-reader.ts", "packages/db/src/access/postgres-access-grants-store.ts"]);
   assert.deepEqual(await reading(/\boperatorReadAccess\b/), ["packages/access/src/operator-reader.ts", "packages/db/src/access/postgres-access-grants-store.ts"]);
   assert.deepEqual(await reading(/\bOperatorReader(Service|Reads)\b/), ["apps/gateway/src/access/admin-access.ts", "packages/access/src/operator-reader.ts"]);
-  // Each read-page opt-in is listed here on purpose, with its own gate: today only the operations page (A-24),
-  // composed in the comms wiring and let in by its HTTP handler, and only when OPERATOR_READER_PAGES names it.
-  assert.deepEqual(await reading(/\boperatorReaderAuthority\b/), ["apps/gateway/src/comms/wiring.ts", "packages/access/src/operator-reader.ts"]);
+  // Each read-page opt-in is listed here on purpose, with its own gate, and only when OPERATOR_READER_PAGES names it:
+  // the operations page (A-24), composed in the comms wiring and let in by its HTTP handler; and the people list,
+  // composed in the profile wiring and let in by the directory's list read only (never a person page).
+  assert.deepEqual(await reading(/\boperatorReaderAuthority\b/), ["apps/gateway/src/comms/wiring.ts", "apps/gateway/src/wiring/profile.ts", "packages/access/src/operator-reader.ts"]);
+  assert.deepEqual(await reading(/\bisReaderOnly\b/), ["apps/gateway/src/comms/wiring.ts", "apps/gateway/src/people-directory.ts", "apps/gateway/src/wiring/profile.ts", "packages/access/src/operator-reader.ts"]);
   assert.deepEqual(await reading(/\boperationsReaderOnly\b/), ["apps/gateway/src/comms/wiring.ts", "apps/gateway/src/reports/statistics-http.ts"]);
-  assert.deepEqual([...OPERATOR_READER_PAGES], ["operations"]);
+  assert.deepEqual([...OPERATOR_READER_PAGES], ["operations", "people"]);
   assert.ok(files.length > 100, `the walk saw the sources (${files.length})`);
 });
 

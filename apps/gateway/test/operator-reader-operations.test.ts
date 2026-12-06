@@ -101,7 +101,7 @@ test("A20_OPTIN_WIRING the comms wiring offers the reader check only when the op
     const wired = wireStaffMessages({ ...base, env });
     return { statistics: (wired.http.idCards as unknown as { statistics: Record<string, unknown> }).statistics, close: () => wired.close() };
   };
-  for (const env of [{}, { OPERATOR_READER_PAGES: "" }]) {
+  for (const env of [{}, { OPERATOR_READER_PAGES: "" }, { OPERATOR_READER_PAGES: "people" }]) {
     const off = statistics(env);
     assert.equal("operationsReaderOnly" in off.statistics, false, JSON.stringify(env));
     assert.equal(typeof off.statistics.operations, "function");
@@ -111,9 +111,9 @@ test("A20_OPTIN_WIRING the comms wiring offers the reader check only when the op
   assert.equal(typeof on.statistics.operationsReaderOnly, "function");
   await on.close();
   try {
-    statistics({ OPERATOR_READER_PAGES: "people" });
+    statistics({ OPERATOR_READER_PAGES: "organizations" });
   } catch (error) {
-    assert.match((error as Error).message, /OPERATOR_READER_PAGES names an unknown page: "people"/);
+    assert.match((error as Error).message, /OPERATOR_READER_PAGES names an unknown page: "organizations"/);
     return;
   }
   assert.fail("an unknown page was accepted");

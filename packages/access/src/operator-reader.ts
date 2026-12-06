@@ -262,7 +262,7 @@ export interface OperatorReaderReads {
 // by OPERATOR_READER_PAGES, a comma-separated list. Unset or empty, no page
 // admits it and nothing reads operator_read_access outside the Access pages.
 
-export const OPERATOR_READER_PAGES = ["operations"] as const;
+export const OPERATOR_READER_PAGES = ["operations", "people"] as const;
 export type OperatorReaderPage = (typeof OPERATOR_READER_PAGES)[number];
 
 /** The pages switched on; an unknown page name stops startup rather than being ignored. */
