@@ -97,6 +97,13 @@ export function attemptOutcome(result: WebhookResult, attemptsBefore: number, at
 export const WEBHOOK_STEP_LIMIT_MS = 45_000;
 
 /**
+ * How long the worker process waits, before closing the webhook store, for a step the job stopped
+ * waiting for: one call in flight (WEBHOOK_TIMEOUT_MS) and its outcome write (pool wait plus query
+ * timeout in the Postgres store), with room to spare.
+ */
+export const WEBHOOK_SETTLE_MS = 30_000;
+
+/**
  * Runs one webhook step and settles within `limitMs`, or at once when `outer` (the job's own cancel)
  * fires: on time with its result, otherwise with an error after cancelling the step through the
  * signal it was given. The job does not wait for the cancelled step. Policy for that step once

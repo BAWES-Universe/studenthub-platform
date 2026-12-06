@@ -239,6 +239,14 @@ test("COMMS_WEBHOOK_STEP_LIMIT a stuck webhook claim or finish never holds the e
   assert.equal(typeof await tick(work({ claimDue: () => new Promise(() => undefined), finish: async () => undefined }, 300)), "number");
   assert.ok(Date.now() - started < 3_000, "the email tick closed at the webhook limit");
   assert.match(String(failures.at(-1)), /limit/, "and the stuck step is reported as a webhook failure");
+  const stuck = emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed: { dispatch: async () => 0 }, transferPaidFeed: { dispatch: async () => 0 },
+    transferInitiatedFeed: { dispatch: async () => 0 }, service: new EmailOutboxService(emailStore, new FakeEmailPort(), false, false), summaryStore: new PostgresMorningSummaryStore({ pool }),
+    spikeStore: new PostgresFiringSpikeStore({ pool }), reminders: new PostgresPersonRemindersStore({ pool }), volumeStore: emailStore, alert: () => undefined, now: () => LATER,
+    webhooks: { store: { claimDue: () => new Promise(() => undefined), finish: async () => undefined }, transport: { send: async () => ({ status: 200 }) }, master: () => master, failed: () => undefined, limitMs: 100, settleMs: 200 } });
+  await stuck();
+  const waited = Date.now();
+  await stuck.settled();
+  assert.ok(Date.now() - waited < 2_000, "settling a step that never ends is bounded, so the worker still exits");
 
   // A finish blocked by a row lock in Postgres: the store's statement timeout cancels it on the server.
   const timed = new PostgresWebhooksStore({ connectionString: URL, statementTimeoutMs: 300 }), locker = await pool.connect();
@@ -279,13 +287,14 @@ test("COMMS_WEBHOOK_STEP_LIMIT a send still in flight at the limit: the job retu
   const jobs = new MemoryJobRunsStore();
   const tick = (w: (signal: AbortSignal) => Promise<number>) => runJob({ name: "email_delivery", intervalMs: 60_000, work: w }, jobs, { leaseMs: 5_000 });
 
-  assert.equal(typeof await tick(work(200, () => inFlight)), "number", "the email tick returns at the limit while the first call is still being sent");
+  const held = work(200, () => inFlight);
+  assert.equal(typeof await tick(held), "number", "the email tick returns at the limit while the first call is still being sent");
   assert.match(String(failures.at(-1)), /limit/);
   assert.deepEqual(sent, [first.delivery], "the first call was in flight");
   answer!();
-  for (let i = 0; i < 50 && (await store.deliveryLog(50)).find(d => d.id === first.delivery)!.status !== "delivered"; i++) await new Promise(r => setTimeout(r, 20));
+  await held.settled();
   const log = await store.deliveryLog(50);
-  assert.equal(log.find(d => d.id === first.delivery)!.status, "delivered", "the attempt that went out is recorded, not lost");
+  assert.equal(log.find(d => d.id === first.delivery)!.status, "delivered", "settled waits for the sent attempt to be recorded, so the store is not closed under it");
   assert.deepEqual(sent, [first.delivery], "no new call started after the cancel");
   assert.equal(log.find(d => d.id === second.delivery)!.status, "pending", "the next call stays queued (leased) for a later run");
   assert.equal(typeof await tick(work(10_000, async () => undefined)), "number", "the next email tick runs");

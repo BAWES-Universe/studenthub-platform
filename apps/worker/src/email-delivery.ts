@@ -3,7 +3,7 @@ import { deliverWithDailyStaffEmails } from '../../../packages/reports/src/index
 import { dispatchRecruitThenDeliver, type RecruitDispatchPort } from '../../../packages/comms/src/recruit-dispatch.js';
 import { dispatchPlacementsThen, type PlacementFeedPort } from '../../../packages/comms/src/placement-feed.js';
 import { queuePersonRemindersThenDeliver, type PersonRemindersPort } from '../../../packages/comms/src/person-reminders.js';
-import { deliverDueWebhooks, withinWebhookLimit, WEBHOOK_BATCH, WEBHOOK_BUDGET_MS, WEBHOOK_STEP_LIMIT_MS, type WebhookDeliveryStore, type WebhookTransport } from '../../../packages/comms/src/webhook-delivery.js';
+import { deliverDueWebhooks, withinWebhookLimit, WEBHOOK_BATCH, WEBHOOK_BUDGET_MS, WEBHOOK_SETTLE_MS, WEBHOOK_STEP_LIMIT_MS, type WebhookDeliveryStore, type WebhookTransport } from '../../../packages/comms/src/webhook-delivery.js';
 
 type Delivery = Parameters<typeof deliverWithDailyStaffEmails>;
 
@@ -39,26 +39,36 @@ export function emailDeliveryWork(deps: {
    */
   readonly webhooks?: {
     readonly store: WebhookDeliveryStore; readonly transport: WebhookTransport; readonly master: () => Buffer | undefined;
-    readonly failed: (error: unknown) => void | Promise<void>; readonly budgetMs?: number; readonly limitMs?: number;
+    readonly failed: (error: unknown) => void | Promise<void>; readonly budgetMs?: number; readonly limitMs?: number; readonly settleMs?: number;
   };
   /** The clock; tests pin it. */
   readonly now?: () => Date;
-}): (signal?: AbortSignal) => Promise<number> {
+}): ((signal?: AbortSignal) => Promise<number>) & { readonly settled: () => Promise<void> } {
   const { service } = deps, now = deps.now ?? (() => new Date());
   const delivery = { production: service.production, configured: service.configured,
     processDue: () => service.production && service.configured ? queuePersonRemindersThenDeliver(deps.reminders, () => service.processDue(), now) : service.processDue() };
   const webhooks = deps.webhooks;
-  return async (signal?: AbortSignal) => {
+  // The latest webhook step, even one the job stopped waiting for: `settled` lets the process keep the
+  // store open until that step's last outcome write is done, so a sent call is recorded, not repeated.
+  let running: Promise<unknown> = Promise.resolve();
+  const work = async (signal?: AbortSignal) => {
     // The webhook step runs even when the email stage fails; that failure is then rethrown as before.
     let sent = 0, emailFailed = false, emailError: unknown;
     try { sent = await email(); } catch (error) { emailFailed = true; emailError = error; }
     if (webhooks) {
-      try { await withinWebhookLimit(step => deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now, WEBHOOK_BATCH, webhooks.budgetMs ?? WEBHOOK_BUDGET_MS, step), webhooks.limitMs ?? WEBHOOK_STEP_LIMIT_MS, signal); }
+      try { await withinWebhookLimit(step => { const run = deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now, WEBHOOK_BATCH, webhooks.budgetMs ?? WEBHOOK_BUDGET_MS, step); running = run.catch(() => undefined); return run; }, webhooks.limitMs ?? WEBHOOK_STEP_LIMIT_MS, signal); }
       catch (error) { try { await webhooks.failed(error); } catch { /* the alert path failing must not fail the email job either */ } }
     }
     if (emailFailed) throw emailError;
     return sent;
   };
+  /** Waits, at most `settleMs` (WEBHOOK_SETTLE_MS), for the latest webhook step to finish; never rejects. The job itself never waits for this. */
+  const settled = async (): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([running, new Promise<void>(resolve => { timer = setTimeout(resolve, webhooks?.settleMs ?? WEBHOOK_SETTLE_MS); })]);
+    clearTimeout(timer);
+  };
+  return Object.assign(work, { settled });
   function email() { return deliverAndCheckVolume(
     () => dispatchPlacementsThen(deps.placementFeed, () => dispatchPlacementsThen(deps.transferPaidFeed, () => dispatchPlacementsThen(deps.transferInitiatedFeed, () => dispatchRecruitThenDeliver(deps.recruitDispatch, () => deliverWithDailyStaffEmails(delivery, deps.summaryStore, deps.spikeStore, now), now), now), now), now),
     deps.volumeStore, deps.alert, now); }
