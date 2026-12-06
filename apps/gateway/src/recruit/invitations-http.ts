@@ -18,7 +18,8 @@ export interface RecruitInvitationsStore {
   answer(principalId: string, invitationId: string, to: "seen" | "accepted" | "declined"): Promise<AnswerResult>;
   withdraw(principalId: string, invitationId: string): Promise<AnswerResult>;
   mine(principalId: string): Promise<readonly InvitationRow[]>;
-  forRequest(principalId: string, requestId: string): Promise<readonly { id: string; person_principal_id: string; person_name: string | null; status: InvitationStatus; created_at: string | Date; answered_at: string | Date | null }[] | null>;
+  /** `imported`: the request is legacy history (0462); it takes no invitation and none is withdrawn. */
+  forRequest(principalId: string, requestId: string): Promise<{ readonly invitations: readonly { id: string; person_principal_id: string; person_name: string | null; status: InvitationStatus; created_at: string | Date; answered_at: string | Date | null }[]; readonly imported: boolean } | null>;
   /** Open suggestions and unanswered invitations on open requests, newest first; null when refused. */
   openMatches?(principalId: string): Promise<{ rows: readonly OpenMatchRow[]; more: boolean } | null>;
 }
@@ -29,7 +30,7 @@ export interface RecruitInvitations {
   mine(session: string | undefined): Promise<RecruitResult<{ invitations: readonly InvitationView[] }>>;
   one(session: string | undefined, invitationId: string): Promise<RecruitResult<{ invitation: InvitationView }>>;
   answer(session: string | undefined, invitationId: string, to: "seen" | "accepted" | "declined"): Promise<RecruitResult<{ invitationId: string; status: InvitationStatus; cardId: string | null }>>;
-  forRequest(session: string | undefined, requestId: string): Promise<RecruitResult<{ requestId: string; invitations: readonly RequestInvitationView[] }>>;
+  forRequest(session: string | undefined, requestId: string): Promise<RecruitResult<{ requestId: string; invitations: readonly RequestInvitationView[]; imported?: true }>>;
   invite(session: string | undefined, requestId: string, body: unknown): Promise<RecruitResult<{ invitationId: string; created: boolean }>>;
   withdraw(session: string | undefined, invitationId: string): Promise<RecruitResult<{ invitationId: string; status: InvitationStatus }>>;
   /** Staff only (anyone else is not found): open matches across open requests. */
@@ -71,9 +72,11 @@ export function createRecruitInvitations(p: { sessions: Pick<SessionStore, "get"
       const id = await principal(s);
       if (!id) return UNAUTHORIZED;
       if (!isRecruitId(requestId)) return NOT_FOUND;
-      const rows = await p.store.forRequest(id, requestId.toLowerCase());
-      if (!rows) return NOT_FOUND;
-      return { status: 200, body: { requestId: requestId.toLowerCase(), invitations: rows.map((r) => ({ invitationId: r.id, personId: r.person_principal_id, personName: r.person_name, status: r.status, invitedAt: iso(r.created_at), answeredAt: r.answered_at ? iso(r.answered_at) : null })) } };
+      const found = await p.store.forRequest(id, requestId.toLowerCase());
+      if (!found) return NOT_FOUND;
+      const invitations = found.invitations.map((r) => ({ invitationId: r.id, personId: r.person_principal_id, personName: r.person_name, status: r.status, invitedAt: iso(r.created_at), answeredAt: r.answered_at ? iso(r.answered_at) : null }));
+      // `imported` appears only on an imported request: a native request keeps its shape.
+      return { status: 200, body: { requestId: requestId.toLowerCase(), invitations, ...(found.imported ? { imported: true as const } : {}) } };
     },
     async invite(s, requestId, body) {
       const id = await principal(s);
@@ -115,16 +118,19 @@ export function renderInvitations(invitations: readonly InvitationView[]): strin
 function renderInvitationItem(v: InvitationView): string {
   const answer = v.canAnswer ? `<form method="post" action="/recruit/invitations/${html(v.invitationId)}/accept"><button class="button primary" type="submit">Accept</button></form> <form method="post" action="/recruit/invitations/${html(v.invitationId)}/decline"><button class="button" type="submit">Decline</button></form>${v.status === "sent" ? ` <form method="post" action="/recruit/invitations/${html(v.invitationId)}/seen"><button class="button" type="submit">Mark as seen</button></form>` : ""}` : "";
   const facts = [TYPE_LABEL[v.positionType] ?? v.positionType, v.period ? `${v.period.start} to ${v.period.end}` : null, v.location].filter((x): x is string => Boolean(x));
-  return `<li><h2>${html(v.positionTitle)}</h2><p>${html(v.company)} · ${html(storeText(v.store))} · <span class="badge">${STATUS_LABEL[v.status]}</span></p><p>${facts.map(html).join(" · ")}</p><p>Pay: ${html(v.pay)}${v.payModel ? ` (${html(PAY_LABEL[v.payModel] ?? v.payModel)})` : ""}</p><p class="muted">Invited <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time></p>${answer}</li>`;
+  const history = v.imported ? `<p class="muted">Imported from legacy StudentHub. This is read-only history.</p>` : "";
+  return `<li><h2>${html(v.positionTitle)}</h2><p>${html(v.company)} · ${html(storeText(v.store))} · <span class="badge">${STATUS_LABEL[v.status]}</span></p>${history}<p>${facts.map(html).join(" · ")}</p><p>Pay: ${html(v.pay)}${v.payModel ? ` (${html(PAY_LABEL[v.payModel] ?? v.payModel)})` : ""}</p><p class="muted">Invited <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time></p>${answer}</li>`;
 }
 
 function renderInvitation(v: InvitationView): string {
   return `<main id="main" class="profile-main"><h1>Invitation<span class="accent">.</span></h1><ol class="plain">${renderInvitationItem(v)}</ol><p><a class="text-link" href="/recruit/invitations">Back to your invitations</a></p></main>`;
 }
 
-export function renderRequestInvitations(requestId: string, invitations: readonly RequestInvitationView[]): string {
-  const rows = invitations.map((v) => `<li>${html(v.personName ?? "Unnamed person")} · ${STATUS_LABEL[v.status]} · <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time>${v.status === "sent" || v.status === "seen" ? ` <form method="post" action="/recruit/staff/invitations/${html(v.invitationId)}/withdraw"><input type="hidden" name="requestId" value="${html(requestId)}"><button class="button" type="submit">Withdraw</button></form>` : ""}</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>Invitations<span class="accent">.</span></h1>${rows ? `<ol>${rows}</ol>` : "<p>No one has been invited yet.</p>"}<h2>Invite someone</h2><form method="post" action="/recruit/staff/requests/${html(requestId)}/invitations"><p><label for="personId">Person</label> <input id="personId" name="personId" required maxlength="255"></p><button class="button primary" type="submit">Invite</button></form><p><a class="text-link" href="/recruit/staff/people">Find people</a> · <a class="text-link" href="/recruit/staff/requests/${html(requestId)}">Back to the pipeline</a></p></main>`;
+export function renderRequestInvitations(requestId: string, invitations: readonly RequestInvitationView[], imported = false): string {
+  const rows = invitations.map((v) => `<li>${html(v.personName ?? "Unnamed person")} · ${STATUS_LABEL[v.status]} · <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time>${!imported && (v.status === "sent" || v.status === "seen") ? ` <form method="post" action="/recruit/staff/invitations/${html(v.invitationId)}/withdraw"><input type="hidden" name="requestId" value="${html(requestId)}"><button class="button" type="submit">Withdraw</button></form>` : ""}</li>`).join("");
+  const invite = imported ? `<p>Imported from legacy StudentHub. This is read-only history: no one is invited or withdrawn here.</p>`
+    : `<h2>Invite someone</h2><form method="post" action="/recruit/staff/requests/${html(requestId)}/invitations"><p><label for="personId">Person</label> <input id="personId" name="personId" required maxlength="255"></p><button class="button primary" type="submit">Invite</button></form>`;
+  return `<main id="main" class="profile-main"><h1>Invitations<span class="accent">.</span></h1>${rows ? `<ol>${rows}</ol>` : "<p>No one has been invited yet.</p>"}${invite}<p><a class="text-link" href="/recruit/staff/people">Find people</a> · <a class="text-link" href="/recruit/staff/requests/${html(requestId)}">Back to the pipeline</a></p></main>`;
 }
 
 const MATCH_LABEL: Readonly<Record<string, string>> = { suggested: "Suggested", sent: "Invited, not seen yet", seen: "Invited, seen" };
@@ -165,7 +171,7 @@ export async function handleRecruitInvitations(req: IncomingMessage, res: Server
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Invitations", renderInvitations(r.body.invitations)); else errorPage(write, r.status, back);
       } else {
         const r = await s.forRequest(session, decodeSegment(request!));
-        if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Invitations", renderRequestInvitations(r.body.requestId, r.body.invitations)); else errorPage(write, r.status, back);
+        if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Invitations", renderRequestInvitations(r.body.requestId, r.body.invitations, r.body.imported === true)); else errorPage(write, r.status, back);
       }
       return true;
     }

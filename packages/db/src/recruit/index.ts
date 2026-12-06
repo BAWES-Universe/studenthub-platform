@@ -20,4 +20,5 @@ export { PostgresRecruitImportStore } from "./import-store.js";
 export type {
   RecruitImportFulltimer, RecruitImportReconciliation, RecruitImportRequest, RecruitImportRequestReconciliation, RecruitImportRefusal, RecruitImportResult,
   RecruitImportSuggestion, RecruitImportSuggestionRefusal, RecruitImportSuggestionResult,
+  RecruitImportInvitation, RecruitImportInvitationRefusal, RecruitImportInvitationResult,
 } from "./import-store.js";
