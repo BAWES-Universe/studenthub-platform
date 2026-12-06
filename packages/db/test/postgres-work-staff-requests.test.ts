@@ -92,6 +92,21 @@ test("STAFF_REQUESTS_PG expenses: numeric amounts, revisions, approve, reimburse
   assert.deepEqual(await svc.reimburseExpense(admin, expense.id, 2), { kind: "refused", code: "not_approved" });
 });
 
+test("STAFF_REQUESTS_PG a close binds the revision read, on an expense approved for certain", async () => {
+  const staff = await principal("close", [{ orgId: "root", role: "staff", scope: "subtree" }]);
+  const admin = await rootAdmin();
+  const filed = await service().fileExpense(staff, EXPENSE);
+  const id = filed.kind === "filed" ? filed.expense.id : assert.fail();
+  await service().editExpense(staff, id, 1, { ...EXPENSE, amount: "99" });
+  assert.equal((await store.decideExpense(id, 2, "approved", admin, new Date()))?.status, "approved");
+  assert.equal(await store.closeExpense(id, 1, "cancelled", admin, new Date()), undefined);
+  assert.equal(await store.closeExpense(id, 3, "reimbursed", admin, new Date()), undefined);
+  assert.equal((await store.expense(id))?.status, "approved");
+  assert.deepEqual(await service().cancelApprovedExpense(admin, id, 1), { kind: "refused", code: "stale" });
+  const closed = await store.closeExpense(id, 2, "reimbursed", admin, new Date());
+  assert.deepEqual([closed?.status, closed?.revision, closed?.closedBy], ["reimbursed", 2, admin]);
+});
+
 test("STAFF_REQUESTS_PG two parallel decisions on one pending expense: one wins", async () => {
   const staff = await principal("race", [{ orgId: "root", role: "staff", scope: "subtree" }]);
   const admin = await rootAdmin();
@@ -146,6 +161,13 @@ test("STAFF_REQUESTS_PG the database holds the rules: decided once, steps only, 
   await fails("INSERT INTO work_staff_expenses(id, staff_principal_id, supplier, category, purchase_date, amount, currency_code, reimbursable, status, filed_by, decided_by, decided_at, closed_by, closed_at, source) VALUES($1,$2,'x','meals','2031-01-01',5,'KWD',false,'reimbursed',$2,$3,now(),$3,now(),'app')", [randomUUID(), staff, admin], check);
   await fails("INSERT INTO work_staff_expenses(id, staff_principal_id, supplier, category, purchase_date, amount, currency_code, reimbursable, status, source, legacy_ref) VALUES($1,$2,'x','meals','2021-01-01',5,'KWD',false,'reimbursed','import',$3)", [randomUUID(), staff, `staff-expense:${randomUUID()}`], check);
   await pool.query("INSERT INTO work_staff_expenses(id, staff_principal_id, supplier, category, purchase_date, amount, currency_code, reimbursable, status, source, legacy_ref) VALUES($1,$2,'x','meals','2021-01-01',5,'KWD',true,'reimbursed','import',$3)", [randomUUID(), staff, `staff-expense:${randomUUID()}`]);
+  // Not a number is not an amount, from the app or an import.
+  await fails("INSERT INTO work_staff_expenses(id, staff_principal_id, supplier, category, purchase_date, amount, currency_code, reimbursable, filed_by, source) VALUES($1,$2,'x','meals','2031-01-01','NaN','KWD',true,$2,'app')", [randomUUID(), staff], check);
+  await fails("INSERT INTO work_staff_expenses(id, staff_principal_id, supplier, category, purchase_date, amount, currency_code, vat, reimbursable, status, source, legacy_ref) VALUES($1,$2,'x','meals','2021-01-01','NaN','KWD','NaN',true,'pending','import',$3)", [randomUUID(), staff, `staff-expense:${randomUUID()}`], check);
+  // A request filed in the app starts pending; an import keeps its legacy status.
+  await fails("INSERT INTO work_staff_leave(id, staff_principal_id, kind, from_date, to_date, status, filed_by, decided_by, decided_at, source) VALUES($1,$2,'casual','2031-08-01','2031-08-01','approved',$2,$3,now(),'app')", [randomUUID(), staff, admin], /filed in the app starts pending/);
+  await fails("INSERT INTO work_staff_expenses(id, staff_principal_id, supplier, category, purchase_date, amount, currency_code, reimbursable, status, filed_by, decided_by, decided_at, closed_by, closed_at, source) VALUES($1,$2,'x','meals','2031-01-01',5,'KWD',true,'reimbursed',$2,$3,now(),$3,now(),'app')", [randomUUID(), staff, admin], /filed in the app starts pending/);
+  await pool.query("INSERT INTO work_staff_expenses(id, staff_principal_id, supplier, category, purchase_date, amount, currency_code, reimbursable, status, source, legacy_ref) VALUES($1,$2,'x','meals','2021-01-01',5,'KWD',true,'approved','import',$3)", [randomUUID(), staff, `staff-expense:${randomUUID()}`]);
   // An imported row carries its legacy reference; an app row never does.
   await fails("INSERT INTO work_staff_leave(id, staff_principal_id, kind, from_date, to_date, filed_by, source, legacy_ref) VALUES($1,$2,'casual','2031-08-01','2031-08-01',$2,'app','legacy-1')", [randomUUID(), staff], check);
   await pool.query("INSERT INTO work_staff_leave(id, staff_principal_id, kind, from_date, to_date, status, source, legacy_ref) VALUES($1,$2,'vacation','2021-08-01','2021-08-02','approved','import',$3)", [randomUUID(), staff, `staff-leave:${randomUUID()}`]);

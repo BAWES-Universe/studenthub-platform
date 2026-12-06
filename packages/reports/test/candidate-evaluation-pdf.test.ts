@@ -4,6 +4,7 @@ import { A4_PORTRAIT, candidateEvaluationPdf, OTHER_SCRIPT_NOTE, textWidth, wrap
 
 /** The text operators of each page, decoded, in order. */
 const pages = (pdf: Buffer) => pdf.toString("latin1").split(/\/Type \/Page\b/).slice(1).map(p => [...p.matchAll(/\(((?:\\.|[^\\)])*)\) Tj/g)].map(m => m[1]!.replace(/\\(.)/g, "$1")));
+const pdfHasArabicFont = (pdf: Buffer) => pdf.toString("latin1").includes("/Type0");
 const pageCount = (pdf: Buffer) => [...pdf.toString("latin1").matchAll(/\/Type \/Page\b/g)].length;
 
 const EVALUATION: EvaluationDetail = {
@@ -21,6 +22,14 @@ test("EVALPDF_WRAP lines fit the width, paragraphs stay, and a word too long for
   assert.ok(long.length > 1 && long.every(l => textWidth(l, 10) <= 100), "a long word is broken to fit");
   assert.equal(long.join(""), "x".repeat(300), "nothing lost when breaking");
   assert.deepEqual(wrapText("trailing\n\n", 1000, 10), ["trailing"]);
+  const dashes = wrapText("—".repeat(80), A4_PORTRAIT.width - 112, 10.5);
+  assert.ok(dashes.length > 1 && dashes.every(l => textWidth(l, 10.5) <= A4_PORTRAIT.width - 112), "80 em dashes wrap inside the page");
+});
+
+test("EVALPDF_WRAP a decomposed accent stays on its letter when a long word breaks: the text wrapped is the text checked, in NFC", () => {
+  // 48 W, l, l: just fits the line; "i" plus a combining acute is wider as í than as i, so the break falls at that letter.
+  const pdf = candidateEvaluationPdf({ ...EVALUATION, answers: [{ question: "Greets customers", rating: 9, answer: `${"W".repeat(48)}lli\u0301` }] });
+  assert.ok(pdf.toString("latin1").includes("(\\355) Tj"), "the í moves to the next line whole");
 });
 
 test("EVALPDF_LAYOUT the evaluation as legacy printed it: department, person, period, writer, then each question's rating and answer", () => {
@@ -46,14 +55,42 @@ test("EVALPDF_PAGES long answers run onto numbered pages and no line falls off t
   assert.ok(ys.length && ys.every(y => y >= 30 && y <= A4_PORTRAIT.height), "every line on the page");
 });
 
-test("EVALPDF_SCRIPT text in a script the PDF fonts lack is not dropped silently: the Latin part prints with a note", () => {
-  const pdf = candidateEvaluationPdf({ ...EVALUATION, personName: "علياء Alia", answers: [{ question: "Greets customers", rating: 9, answer: "ممتاز Excellent" }] });
+/** Each Arabic TJ: where its text object starts (x), and the text it stands for in drawing order, read back through the ToUnicode map. */
+function arabicShown(pdf: Buffer): { x: number; text: string }[] {
+  const text = pdf.toString("latin1"), map = new Map<string, string>();
+  const blocks = [...text.matchAll(/beginbfchar\n([\s\S]*?)\nendbfchar/g)].map(m => m[1]!).join("\n");
+  for (const m of blocks.matchAll(/<([0-9a-f]{4})> <([0-9a-f]+)>/g)) map.set(m[1]!, String.fromCharCode(...m[2]!.match(/.{4}/g)!.map(h => parseInt(h, 16))));
+  return [...text.matchAll(/BT [\d. ]+ rg ([\d.]+) [\d.]+ Td ([^\n]*?) ET/g)].flatMap(bt => [...bt[2]!.matchAll(/\/A[12] [\d.]+ Tf \[([^\]]*)\] TJ/g)]
+    .map(m => ({ x: Number(bt[1]), text: [...m[1]!.matchAll(/<([0-9a-f]{4})>/g)].map(g => map.get(g[1]!) ?? "?").join("") })));
+}
+const reversed = (text: string) => [...text].reverse().join("");
+
+test("EVALPDF_SCRIPT Arabic prints shaped and right to left, as legacy's PDF did: Arabic-only and mixed text, no note", () => {
+  const pdf = candidateEvaluationPdf({ ...EVALUATION, personName: "علياء Alia", answers: [
+    { question: "هل يرحب بالعميل؟", rating: 9, answer: "ممتاز" }, { question: "Greets customers", rating: 8, answer: "يصل الساعة 8:30 ويستخدم Excel" }] });
+  const text = pages(pdf).flat(), shown = arabicShown(pdf).map(a => a.text);
+  assert.ok(text.includes("About: ") && text.includes(" Alia"), "the Latin of the mixed name");
+  assert.ok(shown.includes(reversed("علياء")), "and its Arabic, drawn right to left");
+  assert.ok(shown.includes(reversed("ممتاز")), "an Arabic-only answer prints whole");
+  assert.ok(shown.includes(reversed("هل يرحب بالعميل؟")), "an Arabic question");
+  assert.ok(shown.includes(reversed("يصل الساعة")) && text.includes(" 8:30 ") && text.includes("Excel ") && shown.includes(reversed("ويستخدم")), "a mixed answer: Latin and numbers in their order inside the Arabic");
+  assert.ok(text.includes(" .1"), "an Arabic question's number reads first, at the right");
+  assert.ok(!text.some(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))), "no note: nothing was left out");
+  // A paragraph that starts in Arabic ends at the right margin; one that starts in Latin starts at the left.
+  const answer = arabicShown(pdf).find(a => a.text === reversed("ممتاز"))!;
+  assert.ok(Math.abs(answer.x + textWidth("ممتاز", 10.5) - (A4_PORTRAIT.width - 56)) < 0.01, "right-aligned");
+  assert.equal(arabicShown(pdf).find(a => a.text === reversed("علياء"))!.x, 56, "the mixed name's line starts at the left margin");
+  assert.ok(pdf.toString("latin1").includes("/FontFile2"), "the Arabic font is embedded");
+});
+
+test("EVALPDF_SCRIPT text in a script the PDF has no font for is not dropped silently: what it can print prints, with a note", () => {
+  const pdf = candidateEvaluationPdf({ ...EVALUATION, answers: [{ question: "Greets customers", rating: 9, answer: "很好 Excellent" }] });
   const text = pages(pdf).flat();
-  assert.ok(text.includes("About: Alia"), "the Latin part of the name");
   assert.ok(text.includes("Excellent"), "the Latin part of the answer");
-  assert.equal(text.filter(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))).length, 2, "the note after the name and after the answer, and nowhere else");
+  assert.equal(text.filter(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))).length, 1, "the note after the answer, and nowhere else");
   assert.ok(!pages(candidateEvaluationPdf(EVALUATION)).flat().some(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))), "no note for Latin text with line breaks");
   const tabbed = pages(candidateEvaluationPdf({ ...EVALUATION, answers: [{ question: "Greets customers", rating: 9, answer: "Warm\tand on time" }] })).flat();
   assert.ok(!tabbed.some(t => t.startsWith(OTHER_SCRIPT_NOTE.slice(0, 18))), "no note for a tab pasted into an answer");
   assert.ok(tabbed.includes("Warm and on time"), "the tab prints as a space");
+  assert.ok(!pdfHasArabicFont(candidateEvaluationPdf(EVALUATION)), "no Arabic, no embedded font");
 });

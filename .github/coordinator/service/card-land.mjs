@@ -1017,7 +1017,7 @@ export function takeLandLock(io, file, until, limits) {
 // M15 W4: `parallel` (more than one card worker) updates the pull request
 // from main and takes `landLock` around the merge step; see above.
 export async function landCard({ io, plan, config, credentials, landToken, pausePath, limits = LAND_LIMITS, adjudicate = null,
-  parallel = false, landLock = LAND_LOCK, onProgress = null }) {
+  parallel = false, landLock = LAND_LOCK, onProgress = null, onMergeHead = null }) {
   // M15 W4: a caller's limits from before W4 keep its bounds.
   limits = { ...LAND_LIMITS, ...limits };
   // SHU-310: what settling did, on every outcome, when it is on.
@@ -1336,6 +1336,11 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     if (!source) stop("LAND_ERROR", "the handoff did not read back");
     const receipts = after.filter((r) => r.issue_id === card && r.repo === repo && r.branch === branch && (!r.handoff || r === source));
     const lines = [];
+    // A landing recovery writes down the exact head it submits before the
+    // merge call; a head that cannot be written down is never submitted.
+    if (onMergeHead) {
+      try { onMergeHead(landHead); } catch (error) { stop("LAND_ERROR", `the head to merge (${landHead}) could not be recorded before the merge: ${error?.message ?? error}`); }
+    }
     const consumed = await consumeMergeReadiness({
       receipts,
       // Identity and reads from the card and its whole thread; merge records
