@@ -2245,6 +2245,7 @@
     "SHU-312 Q6: a new install resumes the queue after the cards that already landed",
     "SHU-312 Q7: a queue is never run by hand, and plan shows the next card and every queued card's dry run",
     "SHU-321 R1: only a labelled, allowlisted, Claude-trailered queue config pull request is reviewed, lowest first, one per start",
+    "Queue self-land Q24: with queue_config_review.self_land on, a done queue's start still reviews the next queue config pull request",
     "SHU-321 R2: a fork, a draft, a non-main base, a contracts file not edited in place or an extra path is never reviewed",
     "Box review C1: a coordinator:code pull request is reviewed by Codex, and only inside the coordinator",
     "Box review C4: a box:product-review pull request is reviewed by Codex, and only outside .github",
@@ -19445,6 +19446,10 @@
     },
     {
       "name": "SHU-321 R1: only a labelled, allowlisted, Claude-trailered queue config pull request is reviewed, lowest first, one per start",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q24: with queue_config_review.self_land on, a done queue's start still reviews the next queue config pull request",
       "capabilities": []
     },
     {
