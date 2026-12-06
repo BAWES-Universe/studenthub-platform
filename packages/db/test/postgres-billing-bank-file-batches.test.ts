@@ -3,14 +3,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { after, afterEach, before, beforeEach, test } from "node:test";
 import pg from "pg";
 import { runMigrations } from "@studenthub/db";
-import { PostgresBankFileBatchStore, PostgresTransferInvoiceEffects, bankFileManifestDigest, operatorFinanceGate } from "@studenthub/db/billing";
+import { PostgresBankFileBatchStore, PostgresTransferInvoiceEffects, bankFileManifestDigest, bankFilePayeesDigest, operatorFinanceGate } from "@studenthub/db/billing";
+import { APPROVED_BANK_FILE_FORMATS, renderBankFile, type BankFileFormat, type BankFileRenderInput } from "@studenthub/pay-contracts";
 import { TRANSFER_INVOICE_VOID_ROLE, transferInvoiceVoidDecision } from "../../billing/src/transfer-invoice-access.js";
 import { DEFAULT_OPERATOR_ORG_IDS } from "../../organizations/src/organizations.js";
 import { TransferLifecycleService, type TransferAction } from "../../payroll/src/transfer-lifecycle.js";
 import { PostgresTransferLifecycleStore, type PayLifecyclePolicy } from "../src/payroll/postgres-transfer-lifecycle-store.js";
 
 // A-19 bank file manifests (the prepare half of the bank file contract, section 6) against PostgreSQL, with
-// A-18's production gate and per-company rule. Synthetic data only; no format, bytes or bank details exist here.
+// A-18's production gate and per-company rule, then the frozen payees and the render boundary. Synthetic data only:
+// IBANs are published test numbers, names and banks are made up, and the one format below exists in this test alone.
 const url = process.env.DATABASE_URL;
 let admin: pg.Pool, pool: pg.Pool, schema: string, stores: Record<string, string>;
 const decision = (g: Parameters<typeof transferInvoiceVoidDecision>[0], org: string, up: readonly string[]) => transferInvoiceVoidDecision(g, org, up, DEFAULT_OPERATOR_ORG_IDS);
@@ -43,7 +45,7 @@ after(async () => { await admin?.end(); });
 async function transfer(id: string, company: string, lines: readonly [string, string, string][], ...actions: TransferAction[]) {
   await pool.query("INSERT INTO pay_transfers(id,company_id,period_start,period_end,currency_code) VALUES($1,$2,'2026-11-01','2026-11-30','KWD')", [id, company]);
   for (const [line, person, candidate] of lines) {
-    await pool.query("INSERT INTO pay_transfer_lines(id,transfer_id,person_id,store_id,currency_code,candidate_total,company_total,note,calculation) VALUES($1,$2,$3,$4,'KWD',$5,$5,'synthetic','{}')",
+    await pool.query("INSERT INTO pay_transfer_lines(id,transfer_id,person_id,store_id,currency_code,candidate_total,company_total,note,calculation) VALUES($1,$2,$3,$4,'KWD',$5,$5::numeric + 0.5,'synthetic','{}')",
       [line, id, person, stores[company], candidate]);
   }
   await act(id, ...actions);
@@ -185,7 +187,7 @@ test("BANK_FILE_BATCH_DB the tables refuse a partial, edited, deleted or stale m
   await assert.rejects(pool.query("DELETE FROM pay_bank_file_batch_lines WHERE batch_id=$1", [id]), refused);
   await assert.rejects(pool.query("DELETE FROM pay_bank_file_batches WHERE id=$1", [id]), refused);
   await assert.rejects(pool.query("TRUNCATE pay_bank_file_batches CASCADE"), refused);
-  await assert.rejects(pool.query("TRUNCATE pay_bank_file_batch_lines"), refused);
+  await assert.rejects(pool.query("TRUNCATE pay_bank_file_batch_lines CASCADE"), refused);
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"]]), { code: "23505" }, "one live manifest per transfer");
   const voidAs = (batch: string, reason: string) => pool.query("UPDATE pay_bank_file_batches SET void_command_id=$2, void_reason=$3, voided_by='fin', voided_at=now() WHERE id=$1", [batch, randomUUID(), reason]);
   await assert.rejects(voidAs(id, "transfer_changed"), refused, "not changed while still locked at its version");
@@ -203,4 +205,182 @@ test("BANK_FILE_BATCH_DB the tables refuse a partial, edited, deleted or stale m
   await voidAs(live, "transfer_changed");
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"], [3, "L-3", "w1", "5.000"]], { version: await version("T-nov"), count: 3, total: "8.000" }), refused,
     "not locked, though every line is listed");
+});
+
+// Synthetic banks and payees. Bank A has catalogue payment details; bank B has none.
+const BANK_A = "00000000-0000-4000-8000-0000000000a1", BANK_B = "00000000-0000-4000-8000-0000000000b2";
+const IBAN_1 = "KW81CBKU0000000000001234560101", IBAN_2 = "GB82WEST12345698765432", IBAN_3 = "GB33BUKB20201555555555";
+async function banks() {
+  for (const [id, name] of [[BANK_A, "Synthetic Bank A"], [BANK_B, "Synthetic Bank B"]]) {
+    await pool.query(`INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,status,created_by_ref,updated_by_ref,created_at,updated_at)
+      VALUES($1,'bank',$2,lower($2),'active',$3,$3,now(),now())`, [id, name, "a".repeat(64)]);
+  }
+  await pool.query(`INSERT INTO catalogue_bank_payment_details(bank_id,swift_code,iban_bank_code,abk_code,transfer_type,created_by_ref,updated_by_ref,created_at,updated_at)
+    VALUES($1,'SYNTKWKW','CBKU','7','local',$2,$2,now(),now())`, [BANK_A, "a".repeat(64)]);
+}
+const details = (person: string, bank: string, iban: string, name: string) => pool.query(
+  `INSERT INTO candidate_bank_details(principal_id,bank_id,iban,beneficiary_name) VALUES($1,$2,$3,$4)
+   ON CONFLICT (principal_id) DO UPDATE SET bank_id=EXCLUDED.bank_id, iban=EXCLUDED.iban, beneficiary_name=EXCLUDED.beneficiary_name`, [person, bank, iban, name]);
+const payeeA1 = { bankId: BANK_A, bankName: "Synthetic Bank A", swiftCode: "SYNTKWKW", ibanBankCode: "CBKU", abkCode: "7", transferType: "local", iban: IBAN_1, beneficiaryName: "Synthetic One" };
+const payeeB2 = { bankId: BANK_B, bankName: "Synthetic Bank B", swiftCode: null, ibanBankCode: null, abkCode: null, transferType: null, iban: IBAN_2, beneficiaryName: "Synthetic Two" };
+async function prepared(id: string, lines: readonly [string, string, string][], command: string) {
+  await transfer(id, "P", lines, "lock");
+  const p = await batches().prepare("fin", id, await version(id), command);
+  return p.kind === "prepared" ? p.manifest : assert.fail(JSON.stringify(p));
+}
+const C5 = "00000000-0000-4000-8000-000000000005", C6 = "00000000-0000-4000-8000-000000000006", C7 = "00000000-0000-4000-8000-000000000007";
+
+test("BANK_FILE_PAYEES_FREEZE every line's payee is frozen once, all or none, from the person's own bank details; later edits to them change nothing", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const m = await prepared("T-nov", [["L-a", "w1", "10.000"], ["L-b", "w2", "5.250"]], C1);
+  assert.deepEqual(await batches().freezePayees("fin", m.batchId, C2), { kind: "held", code: "payee_missing", positions: [2] });
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM pay_bank_file_payee_freezes")).rows[0].n, 0, "nothing is frozen while a payee is missing");
+  assert.equal(await batches().payees("fin", m.batchId), null);
+  await details("w2", BANK_B, IBAN_2, "Synthetic Two");
+  const frozen = await batches().freezePayees("fin", m.batchId, C2);
+  const p = frozen.kind === "frozen" ? frozen.payees : assert.fail(JSON.stringify(frozen));
+  assert.deepEqual([p.batchId, p.payeeCount, p.frozenBy], [m.batchId, 2, "fin"]);
+  assert.deepEqual(p.payees, [{ position: 1, ...payeeA1 }, { position: 2, ...payeeB2 }]);
+  // Version 1 of the payee digest, written out by hand so a change to its shape is caught here.
+  const canonical = JSON.stringify({ v: 1, batchId: m.batchId, manifestSha256: m.manifestSha256, payees: [
+    [1, BANK_A, "Synthetic Bank A", "SYNTKWKW", "CBKU", "7", "local", IBAN_1, "Synthetic One"], [2, BANK_B, "Synthetic Bank B", null, null, null, null, IBAN_2, "Synthetic Two"]] });
+  assert.equal(p.payeesSha256, createHash("sha256").update(canonical).digest("hex"));
+  assert.notEqual(bankFilePayeesDigest({ batchId: m.batchId, manifestSha256: "f".repeat(64), payees: p.payees }), p.payeesSha256, "bound to the manifest's digest");
+  assert.deepEqual(await batches().freezePayees("fin", m.batchId, C2), frozen, "the same command returns the same snapshot");
+  assert.deepEqual(await batches().freezePayees("fin", m.batchId, C3), { kind: "refused", code: "already_frozen" });
+  assert.deepEqual(await batches().freezePayees("fin", m.batchId, C1), { kind: "refused", code: "command_conflict" }, "a prepare's id is not a freeze's");
+  assert.deepEqual(await batches().void("fin", m.batchId, C2), { kind: "refused", code: "command_conflict" }, "a freeze's id is not a void's");
+  await transfer("T-dec", "P", [["L-z", "w1", "1.000"]], "lock");
+  assert.deepEqual(await batches().prepare("fin", "T-dec", await version("T-dec"), C2), { kind: "refused", code: "command_conflict" }, "a freeze's id is not a prepare's");
+  const dec = await batches().prepare("fin", "T-dec", await version("T-dec"), C5);
+  const decId = dec.kind === "prepared" ? dec.manifest.batchId : assert.fail();
+  assert.deepEqual(await batches().freezePayees("fin", decId, C2), { kind: "refused", code: "command_conflict" }, "a freeze's id is one manifest's");
+  await details("w1", BANK_B, IBAN_3, "Someone Else");
+  assert.deepEqual(await batches().payees("fin", m.batchId), p, "a frozen payee is not the profile as it is now");
+  const ready = await batches().renderInput("fin", m.batchId);
+  assert.deepEqual(ready.kind === "ready" && [ready.input.payees, ready.input.payeesSha256, ready.input.lines, ready.input.candidateTotal],
+    [p.payees, p.payeesSha256, m.lines, "15.250"], "a render reads the snapshot and the manifest, the candidate's amounts, never the company's");
+  for (const who of ["cfin", "staff", "w1"]) {
+    assert.equal(await batches().payees(who, m.batchId), null, who);
+    assert.deepEqual(await batches().freezePayees(who, m.batchId, C4()), { kind: "refused", code: "not_found" }, who);
+    assert.deepEqual(await batches().renderInput(who, m.batchId), { kind: "refused", code: "not_found" }, who);
+  }
+});
+const C4 = () => randomUUID();
+
+test("BANK_FILE_PAYEES_REFUSE only a live manifest of a transfer still locked at its version is frozen or rendered", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const n = await prepared("T-dec", [["L-d", "w1", "2.000"]], C5);
+  assert.equal((await batches().freezePayees("fin", n.batchId, C6)).kind, "frozen");
+  await act("T-dec", "payment_sent");
+  assert.deepEqual(await batches().renderInput("fin", n.batchId), { kind: "refused", code: "transfer_changed" }, "sent: no longer rendered");
+  const m = await prepared("T-nov", [["L-a", "w1", "1.000"]], C1);
+  assert.deepEqual(await batches().renderInput("fin", m.batchId), { kind: "refused", code: "not_frozen" });
+  await act("T-nov", "admin_unlock", "lock");
+  assert.deepEqual(await batches().freezePayees("fin", m.batchId, C2), { kind: "refused", code: "transfer_changed" }, "relocked at a new version");
+  assert.deepEqual(await batches().renderInput("fin", m.batchId), { kind: "refused", code: "transfer_changed" });
+  const voided = await batches().void("fin", m.batchId, C3);
+  assert.equal(voided.kind, "voided");
+  assert.deepEqual(await batches().freezePayees("fin", m.batchId, C2), { kind: "refused", code: "voided" });
+  assert.deepEqual(await batches().renderInput("fin", m.batchId), { kind: "refused", code: "voided" });
+  const o = await prepared("T-jan", [["L-j", "w1", "3.000"]], C7);
+  await act("T-jan", "delete");
+  assert.deepEqual(await batches().freezePayees("fin", o.batchId, C4()), { kind: "refused", code: "transfer_changed" }, "deleted");
+  for (const [who, id, command] of [[" ", n.batchId, C4()], ["fin", "bad", C4()], ["fin", n.batchId, "bad"]] as const) {
+    assert.deepEqual(await batches().freezePayees(who, id, command), { kind: "refused", code: "invalid_input" }, `${who} ${id} ${command}`);
+  }
+});
+
+test("BANK_FILE_PAYEES_DB the payee tables refuse a partial, foreign, edited or late snapshot whoever writes", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  await details("w2", BANK_B, IBAN_2, "Synthetic Two");
+  const m = await prepared("T-nov", [["L-a", "w1", "1.000"], ["L-b", "w2", "2.000"]], C1);
+  const row = (pos: number, p: typeof payeeA1 | typeof payeeB2) => [pos, p.bankId, p.bankName, p.swiftCode, p.ibanBankCode, p.abkCode, p.transferType, p.iban, p.beneficiaryName];
+  const freeze = (rows: readonly (readonly unknown[])[], over: { count?: number; batch?: string } = {}) => (async () => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("INSERT INTO pay_bank_file_payee_freezes(batch_id,command_id,payee_count,payees_sha256,frozen_by) VALUES($1,$2,$3,$4,'fin')",
+        [over.batch ?? m.batchId, randomUUID(), over.count ?? 2, "0".repeat(64)]);
+      for (const r of rows) {
+        await client.query(`INSERT INTO pay_bank_file_payees(batch_id,position,bank_id,bank_name,swift_code,iban_bank_code,abk_code,transfer_type,iban,beneficiary_name)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [over.batch ?? m.batchId, ...r]);
+      }
+      await client.query("COMMIT");
+    } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
+  })();
+  const refused = { code: "55000" };
+  await assert.rejects(freeze([row(1, payeeA1)]), refused, "a line has no payee");
+  await assert.rejects(freeze([row(1, payeeA1)], { count: 1 }), refused, "a count that is not the manifest's");
+  await assert.rejects(freeze([row(1, payeeA1), row(2, { ...payeeB2, iban: IBAN_3 })]), refused, "an account that is not the person's");
+  await assert.rejects(freeze([row(1, payeeA1), row(2, { ...payeeB2, beneficiaryName: "Someone Else" })]), refused, "a name that is not the person's");
+  await assert.rejects(freeze([row(1, payeeA1), row(2, { ...payeeB2, bankName: "Another Bank" })]), refused, "a bank name that is not the catalogue's");
+  await assert.rejects(freeze([row(1, { ...payeeA1, swiftCode: "OTHRKWKW" }), row(2, payeeB2)]), refused, "routing that is not the bank's");
+  await assert.rejects(freeze([row(1, payeeB2), row(2, payeeA1)]), refused, "payees swapped between lines");
+  await freeze([row(1, payeeA1), row(2, payeeB2)]);
+  await assert.rejects(batches().payees("fin", m.batchId), /payee digest does not match/, "a snapshot written with a digest that is not its content is never read back");
+  await assert.rejects(pool.query("INSERT INTO pay_bank_file_payees(batch_id,position,bank_id,bank_name,iban,beneficiary_name) VALUES($1,3,$2,'Synthetic Bank B',$3,'Synthetic Two')",
+    [m.batchId, BANK_B, IBAN_2]), refused, "no position beyond the manifest's lines");
+  await assert.rejects(pool.query(`INSERT INTO pay_bank_file_payees(batch_id,position,bank_id,bank_name,swift_code,iban_bank_code,abk_code,transfer_type,iban,beneficiary_name)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [m.batchId, ...row(1, payeeA1)]), { code: "23505" }, "no second payee for a line");
+  await assert.rejects(pool.query("UPDATE pay_bank_file_payees SET beneficiary_name='Someone Else' WHERE batch_id=$1", [m.batchId]), refused);
+  await assert.rejects(pool.query("DELETE FROM pay_bank_file_payees WHERE batch_id=$1", [m.batchId]), refused);
+  await assert.rejects(pool.query("UPDATE pay_bank_file_payee_freezes SET payee_count=3 WHERE batch_id=$1", [m.batchId]), refused);
+  await assert.rejects(pool.query("DELETE FROM pay_bank_file_payee_freezes WHERE batch_id=$1", [m.batchId]), refused);
+  await assert.rejects(pool.query("TRUNCATE pay_bank_file_payees"), refused);
+  await assert.rejects(pool.query("TRUNCATE pay_bank_file_payee_freezes CASCADE"), refused);
+  await assert.rejects(freeze([row(1, payeeA1), row(2, payeeB2)]), { code: "23505" }, "frozen once");
+  const n = await prepared("T-dec", [["L-d", "w1", "1.000"]], C2);
+  await act("T-dec", "payment_sent");
+  await assert.rejects(freeze([row(1, payeeA1)], { batch: n.batchId, count: 1 }), refused, "not once the transfer has gone to the bank");
+  await act("T-dec", "admin_unlock", "lock");
+  await assert.rejects(freeze([row(1, payeeA1)], { batch: n.batchId, count: 1 }), refused, "not after an unlock, though locked again");
+  const o = await prepared("T-jan", [["L-j", "w1", "1.000"]], C3);
+  await pool.query("UPDATE pay_bank_file_batches SET void_command_id=$2, void_reason='prepared_in_error', voided_by='fin', voided_at=now() WHERE id=$1", [o.batchId, randomUUID()]);
+  await assert.rejects(freeze([row(1, payeeA1)], { batch: o.batchId, count: 1 }), refused, "not for a voided manifest");
+});
+
+test("BANK_FILE_RENDER no format is approved, so every render holds; a format's bytes are digested and its count and total checked", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  await details("w2", BANK_B, IBAN_2, "Synthetic Two");
+  const m = await prepared("T-nov", [["L-a", "w1", "10.125"], ["L-b", "w2", "20.005"]], C1);
+  assert.equal((await batches().freezePayees("fin", m.batchId, C2)).kind, "frozen");
+  const ready = await batches().renderInput("fin", m.batchId);
+  const input = ready.kind === "ready" ? ready.input : assert.fail(JSON.stringify(ready));
+  assert.equal(APPROVED_BANK_FILE_FORMATS.length, 0, "section 7 holds every bank format");
+  assert.deepEqual(renderBankFile(APPROVED_BANK_FILE_FORMATS, "legacy-abk-fhr-apo", "1", input), { kind: "hold", code: "format_not_approved" });
+  // A format that exists in this test only, to prove the boundary; not a bank format.
+  const fixture = (over: Partial<{ total: string; count: number; files: { name: string; mediaType: string; bytes: Uint8Array }[]; hold: string; fail: boolean }> = {}): BankFileFormat => ({
+    id: "test-only", version: "1",
+    render: (i: BankFileRenderInput) => {
+      if (over.fail) throw new Error("boom");
+      if (over.hold !== undefined) return { kind: "hold", reason: over.hold };
+      const text = i.lines.map((l, n) => `${l.position},${i.payees[n]!.iban},${l.candidateTotal}\n`).join("");
+      return { kind: "rendered", lineCount: over.count ?? i.lines.length, candidateTotal: over.total ?? i.candidateTotal,
+        files: over.files ?? [{ name: `T-${i.batchId.slice(0, 8)}.txt`, mediaType: "text/plain; charset=utf-8", bytes: new TextEncoder().encode(text) }] };
+    },
+  });
+  const rendered = renderBankFile([fixture()], "test-only", "1", input);
+  const text = `1,${IBAN_1},10.125\n2,${IBAN_2},20.005\n`;
+  assert.deepEqual(rendered.kind === "rendered" && [rendered.formatId, rendered.formatVersion, rendered.lineCount, rendered.candidateTotal,
+    rendered.files.map((f) => [f.mediaType, new TextDecoder().decode(f.bytes), f.sha256])],
+  ["test-only", "1", 2, "30.130", [["text/plain; charset=utf-8", text, createHash("sha256").update(text).digest("hex")]]]);
+  assert.deepEqual(renderBankFile([fixture()], "test-only", "2", input), { kind: "hold", code: "format_not_approved" }, "the approved version only");
+  assert.deepEqual(renderBankFile([fixture({ total: "30.13" })], "test-only", "1", input), { kind: "hold", code: "format_mismatch" }, "a total that is not the manifest's, to the digit");
+  assert.deepEqual(renderBankFile([fixture({ count: 1 })], "test-only", "1", input), { kind: "hold", code: "format_mismatch" }, "a count that is not the manifest's");
+  const bytes = new Uint8Array([1]);
+  for (const files of [[], [{ name: "../x", mediaType: "text/plain", bytes }], [{ name: "a.txt", mediaType: "text/plain", bytes }, { name: "a.txt", mediaType: "text/plain", bytes }],
+    [{ name: "a.txt", mediaType: "text/plain", bytes: new Uint8Array() }], [{ name: "a.txt", mediaType: "Text/Plain", bytes }]]) {
+    assert.deepEqual(renderBankFile([fixture({ files })], "test-only", "1", input), { kind: "hold", code: "format_mismatch" }, JSON.stringify(files));
+  }
+  assert.deepEqual(renderBankFile([fixture({ hold: "no_debit_account" })], "test-only", "1", input), { kind: "hold", code: "format_hold", reason: "no_debit_account" });
+  assert.deepEqual(renderBankFile([fixture({ hold: "IBAN KW81..." })], "test-only", "1", input), { kind: "hold", code: "format_failed" }, "a hold reason is a code, never data");
+  assert.deepEqual(renderBankFile([fixture({ fail: true })], "test-only", "1", input), { kind: "hold", code: "format_failed" });
+  assert.deepEqual(renderBankFile([fixture()], "test-only", "1", { ...input, payees: input.payees.slice(1) }), { kind: "hold", code: "input_mismatch" });
+  assert.deepEqual(renderBankFile([fixture()], "test-only", "1", { ...input, payees: [...input.payees].reverse() }), { kind: "hold", code: "input_mismatch" });
+  assert.equal((await pool.query("SELECT status FROM pay_transfers WHERE id='T-nov'")).rows[0].status, "locked", "rendering does not mark the transfer sent");
 });
