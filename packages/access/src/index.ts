@@ -14,3 +14,4 @@ export * from "./staff-view.js";
 export * from "./company-registration.js";
 export * from "./account-sessions.js";
 export * from "./report-access.js";
+export * from "./operator-reader.js";

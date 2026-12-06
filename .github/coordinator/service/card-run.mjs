@@ -92,7 +92,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateActivationRecord, cardQueue, MAX_ACTIVATION_WINDOW_MS, MAX_CARD_QUEUE, REPAIR_MAX_ROUNDS } from "../single-run-activation.mjs";
 import { MAX_CARD_WORKERS, cardWorkers, workerActivationFile, supervisorUnitName, coordinatorUnitName } from "./credential-delivery.mjs";
-import { resolveFixtureLane, resolveReviewOnlyLane, resolveQueueConfigReview } from "../workspace-scope.mjs";
+import { resolveFixtureLane, resolveReviewOnlyLane } from "../workspace-scope.mjs";
+import { resolveQueueConfigReview } from "../queue-config-review.mjs";
 import { familyForLane } from "../launch-vocabulary.mjs";
 import { prepareRun, postRunReport, readCoordinatorCredentials, retryableRefusal, COORDINATOR_ENV } from "./card-prepare.mjs";
 import { landCard, readLandToken, boundedFetch, github, updatedHeadHolds, CARD_LAND_ENV, LAND_LIMITS, LAND_LOCK } from "./card-land.mjs";
@@ -100,6 +101,7 @@ import { cardLanded } from "./card-landed.mjs";
 import { recoverCandidate, recoverStep, recoverRecordPath, claimRecovery, carriedRecoverStep, landingRecoveries, explicitRecoverStep, noteSubmittedHead } from "./card-recover.mjs";
 import { threadReviewer } from "./card-threads.mjs";
 import { selfInstall, RUNTIME_TEST_MODULES, INSTALL_LOCK, installLockHeld } from "./card-install.mjs";
+import { selfLandQueue } from "./card-queue-land.mjs";
 import { WORKSPACE_STATE_DIR, workerWorkspaceStateDir, SUPERVISOR_STORE_DIRNAME, workerUnitsFromInstalled } from "./units.mjs";
 import { createWatch, parseWatchLine } from "./card-watch.mjs";
 import { createStatus, needsOwner, ownerMention, statusPath } from "./card-status.mjs";
@@ -2282,8 +2284,18 @@ async function afterQueueDone({ io, paths, limits, config, revision, done, skip 
   if (["NEEDS_OWNER", "INSTALL_RESTORED"].includes(install.result?.outcome)) await installRefusedStatus({ io, paths, config, result: install.result });
   if (install.result) return install.result;
   if (install.paused) return skip("PAUSED", install.reason);
+  // A reviewed queue config pull request the box lands itself, when the
+  // committed queue_config_review.self_land is on (card-queue-land.mjs); the
+  // start then goes on to its review as before, and the next one installs.
+  let land;
+  try {
+    land = await selfLandQueue({ io, paths, limits, config, revision,
+      cardLanded: async (hostIo, hostPaths, id) => (await cardLanded(hostIo, hostPaths, id, { ...landingReader(hostIo, hostPaths, config, limits), record: true })).landed });
+  } catch (error) { land = { skipped: "QUEUE_LAND_UNREADABLE", reason: error.message }; }
+  if (land.paused) return skip("PAUSED", land.reason);
   const review = await autoReview({ io, paths, limits, config, revision, done, skip });
-  return install.skipped ? { ...review, install: { skipped: install.skipped, reason: install.reason } } : review;
+  return { ...review, ...(install.skipped ? { install: { skipped: install.skipped, reason: install.reason } } : {}),
+    ...(land.result ? { queue_land: land.result } : land.skipped && land.skipped !== "QUEUE_LAND_NONE" ? { queue_land: { skipped: land.skipped, reason: land.reason } } : {}) };
 }
 
 // Velocity A3: Card B before a card start. An install main has ready that

@@ -37,6 +37,8 @@ export type RecruitInvitationAnswerResult = { kind: "done"; status: Status; card
 export interface RecruitInvitationRecord {
   id: string; request_id: string; status: Status; org_name: string; store_name: string | null; position_title: string; position_type: string;
   period_start: string | null; period_end: string | null; compensation_text: string; pay_model: string | null; location: string | null; created_at: string;
+  /** On an imported request (0462): legacy history, never answered here. */
+  imported: boolean;
 }
 /** An open match across requests (staff matches page): a suggestion still at "suggested", or an invitation not yet answered. */
 export interface RecruitOpenMatchRecord {
@@ -175,7 +177,8 @@ export class PostgresRecruitInvitationsStore {
   async mine(principalId: string): Promise<RecruitInvitationRecord[]> {
     return (await this.#pool.query<RecruitInvitationRecord>(
       `SELECT i.id, i.request_id, i.status, o.name AS org_name, s.name AS store_name, r.position_title, r.position_type,
-        to_char(r.period_start, 'YYYY-MM-DD') AS period_start, to_char(r.period_end, 'YYYY-MM-DD') AS period_end, r.compensation_text, r.pay_model, r.location, i.created_at
+        to_char(r.period_start, 'YYYY-MM-DD') AS period_start, to_char(r.period_end, 'YYYY-MM-DD') AS period_end, r.compensation_text, r.pay_model, r.location, i.created_at,
+        r.legacy_request_uuid IS NOT NULL AS imported
        FROM recruit_invitations i JOIN recruit_requests r ON r.id = i.request_id JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
        WHERE i.person_principal_id = $1::text ORDER BY i.created_at DESC, i.id LIMIT 200`, [principalId])).rows;
   }
@@ -200,12 +203,17 @@ export class PostgresRecruitInvitationsStore {
     return { rows: rows.slice(0, RECRUIT_OPEN_MATCHES_LIMIT).map(({ id: _id, ...row }) => row), more: rows.length > RECRUIT_OPEN_MATCHES_LIMIT };
   }
 
-  /** A request's invitations for staff who may read requests; null when refused. */
-  async forRequest(principalId: string, requestId: string): Promise<RecruitRequestInvitationRecord[] | null> {
+  /**
+   * A request's invitations for staff who may read requests; null when refused. `imported` says the request is legacy
+   * history (0462): it takes no invitation and none of its invitations is withdrawn.
+   */
+  async forRequest(principalId: string, requestId: string): Promise<{ invitations: RecruitRequestInvitationRecord[]; imported: boolean } | null> {
     if (!this.options.staffDecision(await this.#grants(this.#pool, principalId))) return null;
-    return (await this.#pool.query<RecruitRequestInvitationRecord>(
+    const imported = (await this.#pool.query("SELECT 1 FROM recruit_requests WHERE id = $1::uuid AND legacy_request_uuid IS NOT NULL", [requestId])).rowCount === 1;
+    const invitations = (await this.#pool.query<RecruitRequestInvitationRecord>(
       `SELECT i.id, i.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, i.status, i.created_at, i.answered_at
        FROM recruit_invitations i JOIN principals p ON p.id = i.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = i.person_principal_id
        WHERE i.request_id = $1::uuid ORDER BY i.created_at, i.id`, [requestId])).rows;
+    return { invitations, imported };
   }
 }
