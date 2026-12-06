@@ -94,6 +94,8 @@ test("COMMS_WEBHOOKS the table keeps its rules whoever writes: no delete, remove
   await refused("INSERT INTO comms_webhooks(id, event, endpoint, method) VALUES (gen_random_uuid(), 'Story Created', 'https://hooks.example.com/x', 'GET')", []);
   assert.equal(await store.remove(made.id, 1, admin, LATER), true);
   await refused("UPDATE comms_webhooks SET endpoint = 'https://hooks.example.com/y', version = version + 1 WHERE id = $1", [made.id]);
+  await refused("UPDATE comms_webhooks SET removed_by_principal_id = $2 WHERE id = $1", [made.id, other]);
+  await refused("UPDATE comms_webhooks SET updated_by_principal_id = $2 WHERE id = $1", [made.id, other]);
   // Removing the principal who set it up clears the name and changes nothing else.
   const gone = `hook-${randomUUID()}`;
   await authz.registerPrincipal(createPrincipal({ id: gone, pbuuids: [], email: `${gone}@example.invalid` }));
@@ -117,17 +119,21 @@ test("COMMS_WEBHOOK_DELIVERY a test call is queued for a live webhook only, clai
   const [a, b] = await Promise.all([store.claimDue(500, AT), store.claimDue(500, AT)]);
   const mine = [...a, ...b].filter(d => d.id === queued.delivery);
   assert.equal(mine.length, 1, "claimed once");
-  assert.deepEqual({ ...mine[0], id: "-" }, { id: "-", webhookId: made.id, event: "Test event", body: '{"event":"Test event"}', attempts: 0, endpoint: (await row(made.id)).endpoint, method: "POST", gone: null });
+  assert.deepEqual({ ...mine[0], id: "-" }, { id: "-", webhookId: made.id, event: "Test event", body: '{"event":"Test event"}', attempts: 0, endpoint: (await row(made.id)).endpoint, method: "POST", gone: null, claim: mine[0]!.claim });
   assert.equal((await store.claimDue(500, AT)).some(d => d.id === queued.delivery), false, "leased: not due again in this run");
-  assert.equal((await store.claimDue(500, new Date(AT.getTime() + 601_000))).some(d => d.id === queued.delivery), true, "a lapsed lease makes it due again");
+  const again = (await store.claimDue(500, new Date(AT.getTime() + 601_000))).find(d => d.id === queued.delivery);
+  assert.ok(again && again.claim !== mine[0]!.claim, "a lapsed lease makes it due again, under a new claim");
+  // The first worker, back after its lease lapsed, can no longer record anything.
+  await store.finish(queued.delivery, { retry: "http_500", at: AT }, AT, mine[0]!.claim);
+  assert.equal((await store.deliveryLog(10)).find(d => d.id === queued.delivery)!.attempts, 0, "a stale claim changes nothing");
   // A failed attempt is retried at the time given; the body stays until it finishes.
-  await store.finish(queued.delivery, { retry: "http_503", at: LATER }, AT);
+  await store.finish(queued.delivery, { retry: "http_503", at: LATER }, AT, again.claim);
   let log = (await store.deliveryLog(10)).filter(d => d.id === queued.delivery);
   assert.deepEqual(log.map(d => [d.status, d.attempts, d.lastResult, d.test, d.lastAttemptAt, d.nextAttemptAt]), [["pending", 1, "http_503", true, "2026-12-04 12:00", "2026-12-04 13:30"]]);
   assert.equal((await store.claimDue(500, AT)).some(d => d.id === queued.delivery), false, "not due before its retry time");
-  assert.equal((await store.claimDue(500, LATER)).some(d => d.id === queued.delivery), true);
-  await store.finish(queued.delivery, { delivered: "http_204" }, LATER);
-  await store.finish(queued.delivery, { dead: "timeout" }, LATER); // a second worker after a lapsed lease: ignored
+  const last = (await store.claimDue(500, LATER)).find(d => d.id === queued.delivery)!;
+  await store.finish(queued.delivery, { delivered: "http_204" }, LATER, last.claim);
+  await store.finish(queued.delivery, { dead: "timeout" }, LATER, last.claim); // already finished: ignored
   log = (await store.deliveryLog(10)).filter(d => d.id === queued.delivery);
   assert.deepEqual(log.map(d => [d.status, d.attempts, d.lastResult, d.nextAttemptAt]), [["delivered", 2, "http_204", null]]);
   const raw = (await pool.query("SELECT body, finished_at FROM comms_webhook_deliveries WHERE id = $1", [queued.delivery])).rows[0];
@@ -143,7 +149,7 @@ test("COMMS_WEBHOOK_DELIVERY a call to a removed webhook is handed back without 
   assert.deepEqual(await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, AT), { refused: "removed" });
   const due = (await store.claimDue(500, AT)).find(d => d.id === queued.delivery)!;
   assert.deepEqual([due.endpoint, due.method], [null, null]);
-  await store.finish(queued.delivery, { dead: "webhook_removed" }, AT);
+  await store.finish(queued.delivery, { dead: "webhook_removed" }, AT, due.claim);
   const log = (await store.deliveryLog(10)).find(d => d.id === queued.delivery)!;
   assert.deepEqual([log.status, log.attempts, log.lastResult, log.lastAttemptAt], ["dead", 0, "webhook_removed", null]);
 });
@@ -156,7 +162,7 @@ test("COMMS_WEBHOOK_DELIVERY a call queued before its webhook was edited is neve
   assert.equal(await store.update(made.id, 1, { event: "Ticket Updated", endpoint: endpoint(), method: "PUT" }, admin, AT), true);
   const due = (await store.claimDue(500, AT)).find(d => d.id === queued.delivery)!;
   assert.deepEqual([due.endpoint, due.method, due.gone], [null, null, "webhook_changed"], "bound to the version it was queued for");
-  await store.finish(queued.delivery, { dead: "webhook_changed" }, AT);
+  await store.finish(queued.delivery, { dead: "webhook_changed" }, AT, due.claim);
   const log = (await store.deliveryLog(10)).find(d => d.id === queued.delivery)!;
   assert.deepEqual([log.status, log.attempts, log.lastResult], ["dead", 0, "webhook_changed"]);
   const fresh = await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, AT);
@@ -178,7 +184,8 @@ test("COMMS_WEBHOOK_DELIVERY the table keeps its rules whoever writes: one call 
   await refused("UPDATE comms_webhook_deliveries SET attempts = attempts + 2 WHERE id = $1");
   await refused("UPDATE comms_webhook_deliveries SET event = 'Request updated' WHERE id = $1");
   await refused("UPDATE comms_webhook_deliveries SET status = 'delivered', body = NULL, next_attempt_at = NULL, finished_at = now(), last_result = 'http_500' WHERE id = $1");
-  await store.finish(queued.delivery, { dead: "http_500" }, AT);
+  const claimed = (await store.claimDue(500, AT)).find(d => d.id === queued.delivery)!;
+  await store.finish(queued.delivery, { dead: "http_500" }, AT, claimed.claim);
   await refused("UPDATE comms_webhook_deliveries SET last_result = 'http_200' WHERE id = $1");
   // The log shows the latest calls of each webhook, newest first, capped.
   for (let i = 0; i < 3; i++) await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, new Date(AT.getTime() + (i + 1) * 60_000));
@@ -193,7 +200,7 @@ test("COMMS_WEBHOOK_DELIVERY_JOB the worker's email delivery job sends due webho
   assert.ok("delivery" in queued);
   const sent: WebhookCall[] = [], master = Buffer.alloc(32, 5), emailStore = new PostgresEmailOutboxStore({ pool });
   const failures: unknown[] = [];
-  const run = (key: () => Buffer | undefined, webhookStore: Pick<PostgresWebhooksStore, "claimDue" | "finish"> = store) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed: { dispatch: async () => 0 },
+  const run = (key: () => Buffer | undefined, webhookStore: Pick<PostgresWebhooksStore, "claimDue" | "finish"> = store, placementFeed = { dispatch: async () => 0 }) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed,
     transferPaidFeed: { dispatch: async () => 0 }, transferInitiatedFeed: { dispatch: async () => 0 }, service: new EmailOutboxService(emailStore, new FakeEmailPort(), false, false),
     summaryStore: new PostgresMorningSummaryStore({ pool }), spikeStore: new PostgresFiringSpikeStore({ pool }), reminders: new PostgresPersonRemindersStore({ pool }), volumeStore: emailStore,
     alert: () => undefined, now: () => LATER, webhooks: { store: webhookStore, transport: { send: async call => { sent.push(call); return { status: 200 }; } }, master: key, failed: error => { failures.push(error); } } });
@@ -204,9 +211,10 @@ test("COMMS_WEBHOOK_DELIVERY_JOB the worker's email delivery job sends due webho
   assert.equal(typeof await run(() => master, { claimDue: async () => { throw new Error("store down"); }, finish: async () => undefined })(), "number", "nor does a failing webhook store");
   assert.match(String(failures[1]), /store down/);
   assert.equal(sent.some(c => c.headers["x-studenthub-delivery"] === queued.delivery), false, "and nothing was sent");
-  await run(() => master)();
+  await assert.rejects(run(() => master, store, { dispatch: async () => { throw new Error("feed down"); } })(), /feed down/, "an email-stage failure still fails the job");
   const call = sent.find(c => c.headers["x-studenthub-delivery"] === queued.delivery)!;
   assert.deepEqual([call.method, call.body, call.headers["x-studenthub-event"]], ["PUT", '{"event":"Test event"}', "Test event"]);
+  assert.ok(call, "but the due webhook call was still sent in that run");
   assert.equal(call.headers["x-studenthub-signature"], webhookSignature(webhookKey(master, made.id), Number(call.headers["x-studenthub-timestamp"]), call.body));
   assert.equal((await store.deliveryLog(10)).find(d => d.id === queued.delivery)!.status, "delivered");
 });

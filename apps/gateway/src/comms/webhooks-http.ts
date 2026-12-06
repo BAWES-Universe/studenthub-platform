@@ -87,7 +87,7 @@ function row(page: WebhooksPage, w: WebhookRecord): string {
 function webhooksHtml(page: WebhooksPage, alert?: string): string {
   const live = page.webhooks.filter(w => !w.removed), removed = page.webhooks.filter(w => w.removed);
   const head = `<thead><tr><th scope="col">Event</th><th scope="col">Endpoint</th><th scope="col">Method</th><th scope="col">Created</th><th scope="col">Last changed</th><th scope="col"></th></tr></thead>`;
-  return `<main><h1>Webhooks</h1><p>When one of these events happens, StudentHub calls the endpoint with the event as JSON, signed with the webhook's key. `
+  return `<main><h1>Webhooks</h1><p>StudentHub calls the endpoint with JSON, signed with the webhook's key. For now only test calls are sent: StudentHub's events do not call webhooks yet. `
     + `A call that gets no 2xx answer is tried again after 1 minute, 5 minutes, 30 minutes and 2 hours, then given up.</p>`
     + (page.sending ? "" : `<p role="status">Calls are not sent from this environment: no signing key is set. They stay queued.</p>`)
     + (alert ? `<p role="alert">${esc(alert)}</p>` : "")

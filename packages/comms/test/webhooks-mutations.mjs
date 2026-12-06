@@ -15,6 +15,8 @@ const cases = [
   [service, unit, "skip the parsed-URL check", "WEBHOOK_ENDPOINT refuses plain http", 'if (url.protocol !== "https:" || url.username || url.password || url.hash || value.includes("#") || !url.hostname)', "if (false)"],
   [service, unit, "skip the typed-text check", "WEBHOOK_ENDPOINT refuses plain http", "if (!/^https:", "if (false && !/^https:"],
   [address, unit, "call the cloud metadata address", "WEBHOOK_ENDPOINT refuses local and private", "(a === 169 && b === 254)", "false"],
+  [address, unit, "accept IPv6 below 2000::/3", "WEBHOOK_ENDPOINT refuses local and private", "parseInt(first, 16) >= 0x2000 &&", ""],
+  [address, unit, "call a documentation address", "WEBHOOK_ENDPOINT refuses local and private", "(a === 203 && b === 0 && c === 113)", "false"],
   [service, unit, "take any event name", "WEBHOOK_VALUES", "if (!WEBHOOK_EVENTS.includes(event))", "if (false)"],
   [service, unit, "show a removed webhook's signing key", "WEBHOOKS_SERVICE with a signing key", "webhooks.filter(w => !w.removed).map(", "webhooks.map("],
   [service, unit, "queue a test call that will never be sent", "WEBHOOKS_SERVICE only operator admins", 'if (!this.#master)\n            return { refused: "not_sending" };', 'if (false)\n            return { refused: "not_sending" };'],

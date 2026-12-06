@@ -70,7 +70,7 @@ The day's sent emails (Asia/Kuwait day) passed the daily threshold (500, as lega
 
 ### webhook_failed
 
-The webhook step of the email delivery job failed: a malformed `WEBHOOK_SIGNING_KEY`, or the webhook store. It is contained, so that run's email still went out and the job still succeeds; due calls stay pending and are retried on the next run. Follow the `webhook_failed` table row.
+The webhook step of the email delivery job failed: a malformed `WEBHOOK_SIGNING_KEY`, or the webhook store. It is contained, so that run's email still went out and the job still succeeds. A failure before calls are claimed (the key, or the claim itself) leaves them due for the next run. A failure after a call was claimed (recording its outcome) leaves it leased: it is tried again once its 10-minute lease runs out, and if the receiver had already accepted it, that retry repeats the call, so receivers should drop a repeated `x-studenthub-delivery` id. Follow the `webhook_failed` table row.
 
 ## How to verify
 

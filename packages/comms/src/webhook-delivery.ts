@@ -39,17 +39,21 @@ export interface WebhookTransport { send(call: WebhookCall): Promise<WebhookResu
 /**
  * A queued call the job is sending now. `endpoint` and `method` are the webhook's, null when it was
  * removed or changed since the call was queued (`gone` says which): the call is then given up unsent.
+ * The webhook is checked when the run claims the call: an edit made after that, during the same run
+ * (at most WEBHOOK_BUDGET_MS), does not stop the call, which goes to the destination it was queued for.
  */
 export interface DueDelivery {
   readonly id: string; readonly webhookId: string; readonly event: string; readonly body: string; readonly attempts: number;
   readonly endpoint: string | null; readonly method: string | null; readonly gone?: "webhook_removed" | "webhook_changed" | null;
+  /** This claim's token: only it can record the outcome. */
+  readonly claim: string;
 }
 export type DeliveryOutcome = { readonly delivered: string } | { readonly retry: string; readonly at: Date } | { readonly dead: string };
 export interface WebhookDeliveryStore {
   /** Up to `limit` due calls, oldest due first, each leased so another worker does not take it while it is sent. */
   claimDue(limit: number, at: Date): Promise<readonly DueDelivery[]>;
-  /** Records one attempt (or, for `webhook_removed` and `webhook_changed`, none) and what follows from it. */
-  finish(id: string, outcome: DeliveryOutcome, at: Date): Promise<void>;
+  /** Records one attempt (or, for `webhook_removed` and `webhook_changed`, none) and what follows from it, for the claim that sent it only. */
+  finish(id: string, outcome: DeliveryOutcome, at: Date, claim: string): Promise<void>;
 }
 
 /** A webhook's signing key: HMAC-SHA256 of the webhook id under the master key, so each webhook has its own and none is stored. */
@@ -93,7 +97,7 @@ export async function deliverDueWebhooks(store: WebhookDeliveryStore, transport:
   let attempted = 0;
   for (const call of due) {
     if (now().getTime() - started >= budgetMs) break;
-    if (call.endpoint === null || call.method === null) { await store.finish(call.id, { dead: call.gone === "webhook_changed" ? "webhook_changed" : "webhook_removed" }, now()); continue; }
+    if (call.endpoint === null || call.method === null) { await store.finish(call.id, { dead: call.gone === "webhook_changed" ? "webhook_changed" : "webhook_removed" }, now(), call.claim); continue; }
     const timestamp = Math.floor(now().getTime() / 1000);
     const headers = {
       "content-type": "application/json", "user-agent": "StudentHub-Webhooks/1", "x-studenthub-event": call.event, "x-studenthub-delivery": call.id,
@@ -102,7 +106,7 @@ export async function deliverDueWebhooks(store: WebhookDeliveryStore, transport:
     let result: WebhookResult;
     try { result = await transport.send({ url: call.endpoint, method: call.method, headers, body: call.body }); } catch { result = { failure: "network" }; }
     attempted++;
-    await store.finish(call.id, attemptOutcome(result, call.attempts, now()), now());
+    await store.finish(call.id, attemptOutcome(result, call.attempts, now()), now(), call.claim);
   }
   return attempted;
 }
@@ -129,7 +133,7 @@ export function httpsWebhookTransport(options: { readonly lookup?: Lookup; reado
       if (error || !addresses.length) { finish({ failure: "network" }); return; }
       if (!addresses.every(a => isPublicAddress(a.address))) { finish({ failure: "refused_address" }); return; }
       const pinned = addresses[0]!;
-      req = request({ hostname: url.hostname, port: url.port || 443, path: `${url.pathname}${url.search}`, method: call.method, servername: isPublicAddress(host) ? undefined : host,
+      req = request({ hostname: host, port: url.port || 443, path: `${url.pathname}${url.search}`, method: call.method, servername: isPublicAddress(host) ? undefined : host,
         headers: { ...call.headers, "content-length": String(Buffer.byteLength(call.body)) },
         // The socket gets only the checked answers: all of them when it asks (happy eyeballs can fall back
         // from an unreachable IPv6 address to IPv4), else the first.

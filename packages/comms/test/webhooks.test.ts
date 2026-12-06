@@ -23,9 +23,11 @@ test("WEBHOOK_ENDPOINT refuses plain http, credentials, fragments and anything t
 test("WEBHOOK_ENDPOINT refuses local and private hosts, however the address is written", () => {
   for (const bad of ["https://localhost/x", "https://api.localhost/x", "https://box.local/x", "https://db.internal/x", "https://router.home.arpa/x", "https://intranet/x",
     "https://127.0.0.1/x", "https://10.1.2.3/x", "https://172.16.0.1/x", "https://172.31.255.255/x", "https://192.168.1.1/x", "https://169.254.169.254/latest", "https://100.64.0.1/x",
-    "https://0.0.0.0/x", "https://224.0.0.1/x", "https://2130706433/x", "https://0x7f.1/x", "https://[::1]/x", "https://[fe80::1]/x", "https://[fd00::1]/x", "https://[::ffff:127.0.0.1]/x"])
+    "https://0.0.0.0/x", "https://224.0.0.1/x", "https://198.51.100.1/x", "https://203.0.113.1/x", "https://[2::1]/x", "https://[20::1]/x", "https://[200::1]/x", "https://[4000::1]/x", "https://2130706433/x", "https://0x7f.1/x", "https://[::1]/x", "https://[fe80::1]/x", "https://[fd00::1]/x", "https://[::ffff:127.0.0.1]/x"])
     assert.equal(webhookEndpoint(bad), null, bad);
   assert.equal(webhookEndpoint("https://172.32.0.1/x"), "https://172.32.0.1/x", "just outside 172.16/12");
+  assert.equal(webhookEndpoint("https://198.51.101.1/x"), "https://198.51.101.1/x", "just outside TEST-NET-2");
+  assert.equal(webhookEndpoint("https://[3fff::1]/x"), "https://[3fff::1]/x", "the top of 2000::/3");
 });
 
 test("WEBHOOK_VALUES the event is one of legacy's names, the method POST or PUT", () => {

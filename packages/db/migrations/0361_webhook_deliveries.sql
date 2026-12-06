@@ -16,6 +16,8 @@ CREATE TABLE comms_webhook_deliveries (
  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'dead')),
  attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 20),
  next_attempt_at timestamptz,
+ -- Set each time a worker claims the call; only that claim can record the attempt's outcome.
+ claim uuid,
  last_attempt_at timestamptz,
  -- What the last attempt got back: an HTTP status class and code, or why no response came.
  last_result text CHECK (last_result ~ '^(http_[1-5][0-9][0-9]|timeout|refused_address|network|webhook_removed|webhook_changed)$'),

@@ -33,7 +33,7 @@ function rig(due: DueDelivery[], answer: (call: WebhookCall) => Promise<WebhookR
   const store: WebhookDeliveryStore = { async claimDue() { claims++; return due; }, async finish(id, outcome) { finished.push([id, outcome]); } };
   return { store, finished, sent, claims: () => claims, transport: { send: async (call: WebhookCall) => { sent.push(call); return answer(call); } } };
 }
-const DUE: DueDelivery = { id: "d1", webhookId: "w1", event: "Ticket Added", body: '{"event":"Ticket Added"}', attempts: 0, endpoint: "https://hooks.example.com/x", method: "PUT" };
+const DUE: DueDelivery = { id: "d1", webhookId: "w1", event: "Ticket Added", body: '{"event":"Ticket Added"}', attempts: 0, endpoint: "https://hooks.example.com/x", method: "PUT", claim: "c1" };
 
 test("WEBHOOK_DELIVER each due call goes out signed, with its event and id, and its outcome is recorded", async () => {
   const x = rig([DUE, { ...DUE, id: "d2", attempts: 4 }], async call => call.headers["x-studenthub-delivery"] === "d1" ? { status: 200 } : { status: 500 });

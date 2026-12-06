@@ -108,23 +108,27 @@ export class PostgresWebhooksStore {
    */
   async claimDue(limit: number, at: Date, leaseSeconds = 600): Promise<readonly DueRow[]> {
     const result = await this.#pool.query<DueRow>(
-      `WITH due AS (SELECT id FROM comms_webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= $2 ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED),
-            leased AS (UPDATE comms_webhook_deliveries d SET next_attempt_at = $2::timestamptz + make_interval(secs => $3) FROM due WHERE d.id = due.id
-                         RETURNING d.id, d.webhook_id, d.webhook_version, d.event, d.body, d.attempts, d.next_attempt_at)
-       SELECT l.id, l.webhook_id AS "webhookId", l.event, l.body, l.attempts,
+      `WITH due AS (SELECT id, next_attempt_at AS due_at FROM comms_webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= $2 ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED),
+            leased AS (UPDATE comms_webhook_deliveries d SET next_attempt_at = $2::timestamptz + make_interval(secs => $3), claim = gen_random_uuid() FROM due WHERE d.id = due.id
+                         RETURNING d.id, d.webhook_id, d.webhook_version, d.event, d.body, d.attempts, d.claim, due.due_at)
+       SELECT l.id, l.webhook_id AS "webhookId", l.event, l.body, l.attempts, l.claim,
               CASE WHEN w.removed_at IS NULL AND w.version = l.webhook_version THEN w.endpoint END AS endpoint,
               CASE WHEN w.removed_at IS NULL AND w.version = l.webhook_version THEN w.method END AS method,
               CASE WHEN w.removed_at IS NOT NULL THEN 'webhook_removed' WHEN w.version <> l.webhook_version THEN 'webhook_changed' END AS gone
-         FROM leased l JOIN comms_webhooks w ON w.id = l.webhook_id ORDER BY l.next_attempt_at, l.id`, [Math.max(0, Math.trunc(limit)), at, leaseSeconds]);
+         FROM leased l JOIN comms_webhooks w ON w.id = l.webhook_id ORDER BY l.due_at, l.id`, [Math.max(0, Math.trunc(limit)), at, leaseSeconds]);
     return result.rows;
   }
 
-  /** Records what one attempt led to. A call already finished (a second worker after a lapsed lease) is left as it is. */
-  async finish(id: string, outcome: { delivered: string } | { retry: string; at: Date } | { dead: string }, at: Date): Promise<void> {
+  /**
+   * Records what one attempt led to, only for the claim that sent it: a worker whose lease lapsed and
+   * whose call another worker claimed since changes nothing, finished or not.
+   */
+  async finish(id: string, outcome: { delivered: string } | { retry: string; at: Date } | { dead: string }, at: Date, claim: string): Promise<void> {
+    if (!UUID.test(id) || !UUID.test(claim)) return;
     if ("retry" in outcome) {
       await this.#pool.query(
-        `UPDATE comms_webhook_deliveries SET attempts = attempts + 1, last_attempt_at = $2, last_result = $3, next_attempt_at = $4 WHERE id = $1 AND status = 'pending'`,
-        [id, at, outcome.retry, outcome.at]);
+        `UPDATE comms_webhook_deliveries SET attempts = attempts + 1, last_attempt_at = $2, last_result = $3, next_attempt_at = $4 WHERE id = $1 AND status = 'pending' AND claim = $5`,
+        [id, at, outcome.retry, outcome.at, claim]);
       return;
     }
     const [status, label] = "delivered" in outcome ? ["delivered", outcome.delivered] : ["dead", outcome.dead];
@@ -133,7 +137,7 @@ export class PostgresWebhooksStore {
     await this.#pool.query(
       `UPDATE comms_webhook_deliveries SET status = $2, last_result = $3, attempts = attempts + $4::int,
               last_attempt_at = CASE WHEN $4::int = 1 THEN $5 ELSE last_attempt_at END, body = NULL, next_attempt_at = NULL, finished_at = $5
-        WHERE id = $1 AND status = 'pending'`, [id, status, label, attempted ? 1 : 0, at]);
+        WHERE id = $1 AND status = 'pending' AND claim = $6`, [id, status, label, attempted ? 1 : 0, at, claim]);
   }
 
   /** The latest `perWebhook` calls of each webhook, newest first: what happened, never what was sent. */
@@ -150,7 +154,7 @@ export class PostgresWebhooksStore {
   }
 }
 
-type DueRow = { id: string; webhookId: string; event: string; body: string; attempts: number; endpoint: string | null; method: string | null; gone: "webhook_removed" | "webhook_changed" | null };
+type DueRow = { id: string; webhookId: string; event: string; body: string; attempts: number; claim: string; endpoint: string | null; method: string | null; gone: "webhook_removed" | "webhook_changed" | null };
 
 export interface WebhookDeliveryRow {
   readonly id: string; readonly webhookId: string; readonly event: string; readonly status: "pending" | "delivered" | "dead"; readonly attempts: number;

@@ -45,11 +45,14 @@ export function emailDeliveryWork(deps: {
     processDue: () => service.production && service.configured ? queuePersonRemindersThenDeliver(deps.reminders, () => service.processDue(), now) : service.processDue() };
   const webhooks = deps.webhooks;
   return async () => {
-    const sent = await email();
+    // The webhook step runs even when the email stage fails; that failure is then rethrown as before.
+    let sent = 0, emailFailed = false, emailError: unknown;
+    try { sent = await email(); } catch (error) { emailFailed = true; emailError = error; }
     if (webhooks) {
       try { await deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now, WEBHOOK_BATCH, webhooks.budgetMs ?? WEBHOOK_BUDGET_MS); }
       catch (error) { try { await webhooks.failed(error); } catch { /* the alert path failing must not fail the email job either */ } }
     }
+    if (emailFailed) throw emailError;
     return sent;
   };
   function email() { return deliverAndCheckVolume(

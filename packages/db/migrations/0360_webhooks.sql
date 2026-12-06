@@ -42,8 +42,10 @@ BEGIN
   RAISE EXCEPTION 'a webhook''s creator cannot change' USING ERRCODE = '23514';
  END IF;
  -- A removed webhook cannot change, except losing a principal when that principal is removed.
+ -- Only a principal going away (to NULL) is exempt; naming someone else is a change like any other.
  kept := NEW; kept.created_by_principal_id := OLD.created_by_principal_id;
- kept.updated_by_principal_id := OLD.updated_by_principal_id; kept.removed_by_principal_id := OLD.removed_by_principal_id;
+ IF NEW.updated_by_principal_id IS NULL THEN kept.updated_by_principal_id := OLD.updated_by_principal_id; END IF;
+ IF NEW.removed_by_principal_id IS NULL THEN kept.removed_by_principal_id := OLD.removed_by_principal_id; END IF;
  IF OLD.removed_at IS NOT NULL AND ROW(kept.*) IS DISTINCT FROM ROW(OLD.*) THEN
   RAISE EXCEPTION 'a removed webhook cannot change' USING ERRCODE = '23514';
  END IF;
