@@ -312,7 +312,7 @@ test("Queue self-land Q3: a pull request with coordinator code, or files the rev
 });
 
 test("Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config keeps it off", async () => {
-  assert.equal(COMMITTED.queue_config_review.self_land, false);
+  assert.equal(Object.hasOwn(COMMITTED.queue_config_review, "self_land"), false);
   assert.equal(queueSelfLandOn(COMMITTED), false);
   assert.equal(queueSelfLandOn(SELF_LAND), true);
   // The committed config itself: nothing is read or sent, a PASS and all.
@@ -322,14 +322,16 @@ test("Queue self-land Q4: off unless queue_config_review.self_land is true, and 
   assert.deepEqual(committed.gh.calls, []);
   assert.deepEqual(committed.reports, []);
   const { self_land: _on, ...policy } = COMMITTED.queue_config_review;
-  for (const config of [{ ...COMMITTED, queue_config_review: policy }, { ...COMMITTED, queue_config_review: { ...policy, self_land: false } }]) {
+  for (const config of [{ ...COMMITTED, queue_config_review: policy }, { ...COMMITTED, queue_config_review: { ...policy, self_land: false } },
+    { ...COMMITTED, queue_config_review: { ...policy, self_land: "yes" } }]) {
     const host = fakeHost({ config });
     passedPull(host);
     assert.deepEqual(await host.land(), { off: true });
     assert.deepEqual(host.gh.calls, []);
   }
-  assert.ok(resolveQueueConfigReview({ ...COMMITTED, queue_config_review: { ...policy, self_land: false } }));
-  assert.throws(() => resolveQueueConfigReview({ ...COMMITTED, queue_config_review: { ...policy, self_land: "yes" } }), /self_land must be true or false/);
+  // workspace-scope.mjs is a person's install, so it does not know self_land
+  // yet; the self-landing reads it and leaves it out of that key check.
+  assert.throws(() => resolveQueueConfigReview(SELF_LAND), /queue_config_review must name exactly/);
 });
 
 test("Queue self-land Q5: red checks end the passed head's attempts, reported once, and nothing is merged", async () => {
