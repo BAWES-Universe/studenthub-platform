@@ -7,8 +7,9 @@ import { isPublicAddress } from "./webhook-address.js";
  * Webhook delivery (contract A-23 slice 2, C-6). Legacy's Webhook::callWebhook posted the event
  * inline in the request that raised it: no signature, no retry, no record, any address. Here:
  *
- * - Each call is queued once per webhook and source event, and the worker's `webhook_delivery` job
- *   sends what is due, so a slow endpoint never slows the request that raised the event.
+ * - Each call is queued once per webhook and source event, and the worker's email delivery job,
+ *   after its email and within its own time budget, sends what is due, so a slow endpoint never
+ *   slows the request that raised the event. A webhook failure is contained and alerted (webhook_failed).
  * - Each call is signed. A webhook's key is derived from WEBHOOK_SIGNING_KEY and the webhook's id,
  *   so no secret is stored with the webhook; the admin page shows the key to give the receiver.
  *   The signature is `v1=` and the hex HMAC-SHA256 of `<timestamp>.<body>` under that key, sent with
@@ -26,6 +27,8 @@ export const WEBHOOK_RETRY_SECONDS = [60, 300, 1800, 7200] as const;
 export const WEBHOOK_MAX_ATTEMPTS = WEBHOOK_RETRY_SECONDS.length + 1;
 export const WEBHOOK_TIMEOUT_MS = 10_000;
 export const WEBHOOK_BATCH = 20;
+/** How long one run may spend starting calls; a call started before it ends can still take WEBHOOK_TIMEOUT_MS. */
+export const WEBHOOK_BUDGET_MS = 30_000;
 
 export type WebhookFailure = "timeout" | "refused_address" | "network";
 export type WebhookResult = { readonly status: number } | { readonly failure: WebhookFailure };
@@ -33,16 +36,19 @@ export type WebhookResult = { readonly status: number } | { readonly failure: We
 export interface WebhookCall { readonly url: string; readonly method: string; readonly headers: Readonly<Record<string, string>>; readonly body: string }
 export interface WebhookTransport { send(call: WebhookCall): Promise<WebhookResult> }
 
-/** A queued call the job is sending now; `endpoint` and `method` are the webhook's as they are now, null when it was removed. */
+/**
+ * A queued call the job is sending now. `endpoint` and `method` are the webhook's, null when it was
+ * removed or changed since the call was queued (`gone` says which): the call is then given up unsent.
+ */
 export interface DueDelivery {
   readonly id: string; readonly webhookId: string; readonly event: string; readonly body: string; readonly attempts: number;
-  readonly endpoint: string | null; readonly method: string | null;
+  readonly endpoint: string | null; readonly method: string | null; readonly gone?: "webhook_removed" | "webhook_changed" | null;
 }
 export type DeliveryOutcome = { readonly delivered: string } | { readonly retry: string; readonly at: Date } | { readonly dead: string };
 export interface WebhookDeliveryStore {
   /** Up to `limit` due calls, oldest due first, each leased so another worker does not take it while it is sent. */
   claimDue(limit: number, at: Date): Promise<readonly DueDelivery[]>;
-  /** Records one attempt (or, for `webhook_removed`, none) and what follows from it. */
+  /** Records one attempt (or, for `webhook_removed` and `webhook_changed`, none) and what follows from it. */
   finish(id: string, outcome: DeliveryOutcome, at: Date): Promise<void>;
 }
 
@@ -76,14 +82,18 @@ export function attemptOutcome(result: WebhookResult, attemptsBefore: number, at
   return wait === undefined ? { dead: label } : { retry: label, at: new Date(at.getTime() + wait * 1000) };
 }
 
-/** Sends up to one batch of due calls; returns how many were attempted. Without a master key nothing is claimed. */
+/**
+ * Sends up to one batch of due calls; returns how many were attempted. Without a master key nothing
+ * is claimed. No call is started after `budgetMs`: the rest stay leased and are sent on a later run.
+ */
 export async function deliverDueWebhooks(store: WebhookDeliveryStore, transport: WebhookTransport, master: Buffer | undefined,
-  now: () => Date = () => new Date(), limit = WEBHOOK_BATCH): Promise<number> {
+  now: () => Date = () => new Date(), limit = WEBHOOK_BATCH, budgetMs = WEBHOOK_BUDGET_MS): Promise<number> {
   if (!master) return 0;
-  const due = await store.claimDue(limit, now());
+  const started = now().getTime(), due = await store.claimDue(limit, now());
   let attempted = 0;
   for (const call of due) {
-    if (call.endpoint === null || call.method === null) { await store.finish(call.id, { dead: "webhook_removed" }, now()); continue; }
+    if (now().getTime() - started >= budgetMs) break;
+    if (call.endpoint === null || call.method === null) { await store.finish(call.id, { dead: call.gone === "webhook_changed" ? "webhook_changed" : "webhook_removed" }, now()); continue; }
     const timestamp = Math.floor(now().getTime() / 1000);
     const headers = {
       "content-type": "application/json", "user-agent": "StudentHub-Webhooks/1", "x-studenthub-event": call.event, "x-studenthub-delivery": call.id,

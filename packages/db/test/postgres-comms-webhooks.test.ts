@@ -117,7 +117,7 @@ test("COMMS_WEBHOOK_DELIVERY a test call is queued for a live webhook only, clai
   const [a, b] = await Promise.all([store.claimDue(500, AT), store.claimDue(500, AT)]);
   const mine = [...a, ...b].filter(d => d.id === queued.delivery);
   assert.equal(mine.length, 1, "claimed once");
-  assert.deepEqual({ ...mine[0], id: "-" }, { id: "-", webhookId: made.id, event: "Test event", body: '{"event":"Test event"}', attempts: 0, endpoint: (await row(made.id)).endpoint, method: "POST" });
+  assert.deepEqual({ ...mine[0], id: "-" }, { id: "-", webhookId: made.id, event: "Test event", body: '{"event":"Test event"}', attempts: 0, endpoint: (await row(made.id)).endpoint, method: "POST", gone: null });
   assert.equal((await store.claimDue(500, AT)).some(d => d.id === queued.delivery), false, "leased: not due again in this run");
   assert.equal((await store.claimDue(500, new Date(AT.getTime() + 601_000))).some(d => d.id === queued.delivery), true, "a lapsed lease makes it due again");
   // A failed attempt is retried at the time given; the body stays until it finishes.
@@ -148,6 +148,24 @@ test("COMMS_WEBHOOK_DELIVERY a call to a removed webhook is handed back without 
   assert.deepEqual([log.status, log.attempts, log.lastResult, log.lastAttemptAt], ["dead", 0, "webhook_removed", null]);
 });
 
+test("COMMS_WEBHOOK_DELIVERY a call queued before its webhook was edited is never sent to the new destination: it is handed back as changed and given up unsent", async () => {
+  const made = await store.create({ event: "Ticket Updated", endpoint: endpoint(), method: "POST" }, admin, AT);
+  assert.ok("id" in made);
+  const queued = await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, AT);
+  assert.ok("delivery" in queued);
+  assert.equal(await store.update(made.id, 1, { event: "Ticket Updated", endpoint: endpoint(), method: "PUT" }, admin, AT), true);
+  const due = (await store.claimDue(500, AT)).find(d => d.id === queued.delivery)!;
+  assert.deepEqual([due.endpoint, due.method, due.gone], [null, null, "webhook_changed"], "bound to the version it was queued for");
+  await store.finish(queued.delivery, { dead: "webhook_changed" }, AT);
+  const log = (await store.deliveryLog(10)).find(d => d.id === queued.delivery)!;
+  assert.deepEqual([log.status, log.attempts, log.lastResult], ["dead", 0, "webhook_changed"]);
+  const fresh = await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, AT);
+  assert.ok("delivery" in fresh);
+  const now = (await store.claimDue(500, AT)).find(d => d.id === fresh.delivery)!;
+  assert.deepEqual([now.method, now.gone], ["PUT", null], "a call queued after the edit goes to the webhook as it is now");
+  await assert.rejects(pool.query("UPDATE comms_webhook_deliveries SET webhook_version = 2 WHERE id = $1", [queued.delivery]), (e: { code?: string }) => e.code === "23514");
+});
+
 test("COMMS_WEBHOOK_DELIVERY the table keeps its rules whoever writes: one call per webhook and event key, no delete, a finished call frozen, attempts one at a time", async () => {
   const made = await store.create({ event: "Request added", endpoint: endpoint(), method: "POST" }, admin, AT);
   assert.ok("id" in made);
@@ -174,14 +192,18 @@ test("COMMS_WEBHOOK_DELIVERY_JOB the worker's email delivery job sends due webho
   const queued = await store.queueTest(made.id, `test:${randomUUID()}`, '{"event":"Test event"}', admin, AT);
   assert.ok("delivery" in queued);
   const sent: WebhookCall[] = [], master = Buffer.alloc(32, 5), emailStore = new PostgresEmailOutboxStore({ pool });
-  const run = (key: () => Buffer | undefined) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed: { dispatch: async () => 0 },
+  const failures: unknown[] = [];
+  const run = (key: () => Buffer | undefined, webhookStore: Pick<PostgresWebhooksStore, "claimDue" | "finish"> = store) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed: { dispatch: async () => 0 },
     transferPaidFeed: { dispatch: async () => 0 }, transferInitiatedFeed: { dispatch: async () => 0 }, service: new EmailOutboxService(emailStore, new FakeEmailPort(), false, false),
     summaryStore: new PostgresMorningSummaryStore({ pool }), spikeStore: new PostgresFiringSpikeStore({ pool }), reminders: new PostgresPersonRemindersStore({ pool }), volumeStore: emailStore,
-    alert: () => undefined, now: () => LATER, webhooks: { store, transport: { send: async call => { sent.push(call); return { status: 200 }; } }, master: key } });
+    alert: () => undefined, now: () => LATER, webhooks: { store: webhookStore, transport: { send: async call => { sent.push(call); return { status: 200 }; } }, master: key, failed: error => { failures.push(error); } } });
   await run(() => undefined)();
   assert.equal(sent.some(c => c.headers["x-studenthub-delivery"] === queued.delivery), false, "no signing key: nothing sent");
-  await assert.rejects(run(() => { throw new Error("WEBHOOK_SIGNING_KEY must be canonical base64 for 32 bytes"); })(), /canonical base64/, "a malformed key fails this job when it runs, not the worker's other jobs");
-  assert.equal(sent.some(c => c.headers["x-studenthub-delivery"] === queued.delivery), false, "and sends nothing");
+  assert.equal(typeof await run(() => { throw new Error("WEBHOOK_SIGNING_KEY must be canonical base64 for 32 bytes"); })(), "number", "a malformed key never fails the email job");
+  assert.match(String(failures[0]), /canonical base64/, "it is reported as a webhook failure");
+  assert.equal(typeof await run(() => master, { claimDue: async () => { throw new Error("store down"); }, finish: async () => undefined })(), "number", "nor does a failing webhook store");
+  assert.match(String(failures[1]), /store down/);
+  assert.equal(sent.some(c => c.headers["x-studenthub-delivery"] === queued.delivery), false, "and nothing was sent");
   await run(() => master)();
   const call = sent.find(c => c.headers["x-studenthub-delivery"] === queued.delivery)!;
   assert.deepEqual([call.method, call.body, call.headers["x-studenthub-event"]], ["PUT", '{"event":"Test event"}', "Test event"]);

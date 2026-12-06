@@ -58,6 +58,16 @@ test("WEBHOOK_DELIVER without a signing key nothing is claimed or sent; a remove
   assert.deepEqual(broken.finished, [["d1", { retry: "network", at: new Date(AT.getTime() + 60_000) }]]);
 });
 
+test("WEBHOOK_DELIVER a call whose webhook changed since it was queued is given up unsent; no call starts after the run's budget", async () => {
+  const changed = rig([{ ...DUE, endpoint: null, method: null, gone: "webhook_changed" }], async () => ({ status: 200 }));
+  assert.equal(await deliverDueWebhooks(changed.store, changed.transport, MASTER, () => AT), 0);
+  assert.deepEqual([changed.sent.length, changed.finished], [0, [["d1", { dead: "webhook_changed" }]]]);
+  let clock = AT.getTime();
+  const slow = rig([DUE, { ...DUE, id: "d2" }, { ...DUE, id: "d3" }], async () => { clock += 20_000; return { status: 200 }; });
+  assert.equal(await deliverDueWebhooks(slow.store, slow.transport, MASTER, () => new Date(clock), 20, 30_000), 2, "the third call waits for a later run");
+  assert.deepEqual(slow.sent.map(c => c.headers["x-studenthub-delivery"]), ["d1", "d2"]);
+});
+
 test("WEBHOOK_TRANSPORT a host whose DNS answers include a private address is refused before any connection; a DNS failure is a network failure", async () => {
   const call = { url: "https://hooks.example.com/x", method: "POST", headers: {}, body: "{}" };
   const answering = (addresses: { address: string; family: number }[]) => httpsWebhookTransport({ lookup: (_h, _o, cb) => cb(null, addresses) });

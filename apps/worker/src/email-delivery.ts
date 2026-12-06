@@ -3,7 +3,7 @@ import { deliverWithDailyStaffEmails } from '../../../packages/reports/src/index
 import { dispatchRecruitThenDeliver, type RecruitDispatchPort } from '../../../packages/comms/src/recruit-dispatch.js';
 import { dispatchPlacementsThen, type PlacementFeedPort } from '../../../packages/comms/src/placement-feed.js';
 import { queuePersonRemindersThenDeliver, type PersonRemindersPort } from '../../../packages/comms/src/person-reminders.js';
-import { deliverDueWebhooks, type WebhookDeliveryStore, type WebhookTransport } from '../../../packages/comms/src/webhook-delivery.js';
+import { deliverDueWebhooks, WEBHOOK_BATCH, WEBHOOK_BUDGET_MS, type WebhookDeliveryStore, type WebhookTransport } from '../../../packages/comms/src/webhook-delivery.js';
 
 type Delivery = Parameters<typeof deliverWithDailyStaffEmails>;
 
@@ -29,10 +29,14 @@ export function emailDeliveryWork(deps: {
   readonly volumeStore: EmailVolumeStore;
   readonly alert: (crossing: EmailVolumeCrossing) => void | Promise<void>;
   /**
-   * Webhook calls (A-23); `master` reads WEBHOOK_SIGNING_KEY (undefined to send nothing) when this job runs,
-   * so a malformed key fails this job after its email, never the worker's other jobs.
+   * Webhook calls (A-23); `master` reads WEBHOOK_SIGNING_KEY (undefined to send nothing) when this job runs.
+   * Any webhook failure (a malformed key, the store, the transport) is contained: it goes to `failed`
+   * (the worker alerts webhook_failed) and never fails this job or its email. No call starts after `budgetMs`.
    */
-  readonly webhooks?: { readonly store: WebhookDeliveryStore; readonly transport: WebhookTransport; readonly master: () => Buffer | undefined };
+  readonly webhooks?: {
+    readonly store: WebhookDeliveryStore; readonly transport: WebhookTransport; readonly master: () => Buffer | undefined;
+    readonly failed: (error: unknown) => void | Promise<void>; readonly budgetMs?: number;
+  };
   /** The clock; tests pin it. */
   readonly now?: () => Date;
 }): () => Promise<number> {
@@ -42,7 +46,10 @@ export function emailDeliveryWork(deps: {
   const webhooks = deps.webhooks;
   return async () => {
     const sent = await email();
-    if (webhooks) await deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now);
+    if (webhooks) {
+      try { await deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now, WEBHOOK_BATCH, webhooks.budgetMs ?? WEBHOOK_BUDGET_MS); }
+      catch (error) { try { await webhooks.failed(error); } catch { /* the alert path failing must not fail the email job either */ } }
+    }
     return sent;
   };
   function email() { return deliverAndCheckVolume(

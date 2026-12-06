@@ -20,6 +20,8 @@ const cases = [
   [service, unit, "queue a test call that will never be sent", "WEBHOOKS_SERVICE only operator admins", 'if (!this.#master)\n            return { refused: "not_sending" };', 'if (false)\n            return { refused: "not_sending" };'],
   [delivery, sending, "sign the body without its timestamp", "WEBHOOK_SIGN", "update(`${timestamp}.${body}`)", "update(body)"],
   [delivery, sending, "send without a signing key", "WEBHOOK_DELIVER without a signing key", "if (!master)\n        return 0;", "if (!master)\n        master = Buffer.alloc(32);"],
+  [delivery, sending, "send a changed webhook's call as removed", "WEBHOOK_DELIVER a call whose webhook changed", 'call.gone === "webhook_changed" ? "webhook_changed" : "webhook_removed"', '"webhook_removed"'],
+  [delivery, sending, "start calls past the run's budget", "WEBHOOK_DELIVER a call whose webhook changed", "if (now().getTime() - started >= budgetMs)", "if (false)"],
   [delivery, sending, "skip the first retry wait", "WEBHOOK_RETRY", "WEBHOOK_RETRY_SECONDS[attemptsBefore]", "WEBHOOK_RETRY_SECONDS[attemptsBefore + 1]"],
   [delivery, sending, "count a redirect as delivered", "WEBHOOK_RETRY", "result.status <= 299", "result.status <= 399"],
   [delivery, sending, "check only the first DNS answer", "WEBHOOK_TRANSPORT", "if (!addresses.every(a => isPublicAddress(a.address)))", "if (!isPublicAddress(addresses[0].address))"],
