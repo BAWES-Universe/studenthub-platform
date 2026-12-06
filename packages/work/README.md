@@ -1,8 +1,9 @@
 # Work and hours
 
 This directory holds TypeScript services and ports for placements, candidate work
-sessions, employer decisions, appeals, internal staff time and daily stand-up.
-[src/index.ts](src/index.ts) re-exports all eleven source modules; callers use
+sessions, employer decisions, appeals, internal staff time, daily stand-up and
+staff leave requests and expense claims.
+[src/index.ts](src/index.ts) re-exports all twelve source modules; callers use
 relative source imports (with `.js` specifiers), rather than a work workspace
 package name. The root [build configuration](../../tsconfig.build.json) emits
 them under `dist/packages/work`. The [parity notes](../../docs/parity/work/README.md)
@@ -12,8 +13,8 @@ record the legacy comparison and settled work rules.
 
 The gateway's [work wiring](../../apps/gateway/src/wiring/work.ts) constructs
 `PlacementService`, `SessionService`, `DecisionService`, `HoursViews`,
-`AppealService`, `StaffTimeService`, `StandupService` and `WorkScope` from the
-barrel. It injects database stores, grants, store-manager scope, IDs and notice
+`AppealService`, `StaffTimeService`, `StandupService`, `StaffRequestService` and
+`WorkScope` from the barrel. It injects database stores, grants, store-manager scope, IDs and notice
 hooks. The table identifies source imports and service calls separately:
 
 | Module / main exports | Callers and adapters |
@@ -26,6 +27,7 @@ hooks. The table identifies source imports and service calls separately:
 | [appeals.ts](src/appeals.ts): `AppealService`, `AppealStore`, status vocabulary and cursor parsing | Work wiring constructs the service; HTTP, person and staff pages call it; review pages call removal and restoration. |
 | [staff-time.ts](src/staff-time.ts): `StaffTimeService`, `StaffTimeStore`, `isOperatorAdmin` | Work wiring constructs the service; [staff-time pages](../../apps/gateway/src/work/staff-time-pages.ts) call it. [Comms wiring](../../apps/gateway/src/comms/wiring.ts) imports `isOperatorAdmin` directly. Stand-up uses that helper internally. |
 | [standup.ts](src/standup.ts): `StandupService`, `StandupStore`, answer/question limits | Work wiring constructs the service; [stand-up pages](../../apps/gateway/src/work/standup-pages.ts) call it and import limits/types. Staff-time pages embed the stand-up UI through that gateway module. |
+| [staff-requests.ts](src/staff-requests.ts): `StaffRequestService`, `StaffRequestStore`, operator staff leave requests and expense claims | The module header describes requests by the operator's own staff and review by operator admins (expense reads and reimbursement recording also allow operator finance). Work wiring constructs the service with `PostgresWorkStaffRequestStore` from [postgres-work-staff-requests.ts](../db/src/postgres-work-staff-requests.ts), exported by the [database work entry point](../db/src/work/index.ts). [Staff request pages](../../apps/gateway/src/work/staff-request-pages.ts) and [review pages](../../apps/gateway/src/work/staff-request-review-pages.ts) call it. |
 | [payable.ts](src/payable.ts): `PayableWorkSource`, input/lineage types, `PAYABLE_INPUT_VERSION`, `splitSeconds` | [Generation](../payroll/src/generation.ts) imports the input/lineage/source types directly and calls `payableInputs` and `lineage`; [staff generation](../payroll/src/staff-generation.ts) imports the source type and wraps those calls. The database adapter is `PostgresWorkPayableSource`. |
 | [legacy.ts](src/legacy.ts): candidate-hour/feedback mapping, placement derivation, day reconciliation | [M-5 candidate importer](../../tools/legacy-import/src/m5-candidate.ts) imports the mapping functions through the barrel. `legacy-staff.ts` imports `legacyInstant` internally. |
 | [legacy-staff.ts](src/legacy-staff.ts): staff ID, session, question, answer and hours mapping | [M-5 staff importer](../../tools/legacy-import/src/m5-staff.ts) imports these functions through the barrel. |
@@ -224,7 +226,7 @@ from [test/](test/). Results for this documentation change:
 | `npm ci` | Passed in the isolated worktree. |
 | `npm run build` | Passed; emits the work sources and tests. |
 | `npm run typecheck` | Passed. |
-| `node --test dist/packages/work/test/*.test.js` | Passed: 79 tests, no failures or skips. |
+| `node --test dist/packages/work/test/*.test.js` | Passed: 93 tests, no failures or skips. |
 | `npm test` | Not run: the full repository suite was outside this documentation check; the work tests above were run directly. |
 | `npm run test:db` | Not run: no disposable PostgreSQL 17 instance was provisioned for this change. Database adapter behavior above is source evidence. |
 
