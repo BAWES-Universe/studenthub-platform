@@ -788,7 +788,7 @@ export class PostgresRecruitImportStore {
     }
     if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
     const at = (c: string) => `to_char(i.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
-    const { rows } = await this.#pool.query<StoredInterview>(`SELECT i.legacy_interview_uuid AS u, i.legacy_digest AS digest, a.legacy_application_uuid AS application_uuid,
+    const { rows } = await this.#pool.query<StoredInterview>(`SELECT i.legacy_interview_uuid AS u, i.legacy_digest AS digest, a.legacy_application_uuid AS application_uuid, a.legacy_digest AS application_digest,
       r.legacy_request_uuid AS request_uuid, a.person_principal_id, i.status, i.legacy_status, ${at("created_at")}, ${at("scheduled_at")}, ${at("closed_at")},
       i.card_id, i.duration_minutes, i.mode, i.location, i.scheduled_by_principal_id, i.closed_by_principal_id,
       EXISTS (SELECT 1 FROM recruit_interview_evaluations e WHERE e.interview_id = i.id) AS evaluated
@@ -812,17 +812,17 @@ export class PostgresRecruitImportStore {
 }
 
 interface StoredInterview {
-  readonly u: string; readonly digest: string; readonly application_uuid: string | null; readonly request_uuid: string | null; readonly person_principal_id: string | null;
+  readonly u: string; readonly digest: string; readonly application_uuid: string | null; readonly application_digest: string | null; readonly request_uuid: string | null; readonly person_principal_id: string | null;
   readonly status: string; readonly legacy_status: number; readonly created_at: string; readonly scheduled_at: string; readonly closed_at: string | null;
   readonly card_id: string | null; readonly duration_minutes: number | null; readonly mode: string | null; readonly location: string | null;
   readonly scheduled_by_principal_id: string | null; readonly closed_by_principal_id: string | null; readonly evaluated: boolean;
 }
-/** The persisted interview against the planned one: application, request, person, status, legacy status and times; nothing native on it. */
+/** The persisted interview against the planned one: application (uuid and digest), request, person, status, legacy status and times; nothing native on it. */
 function sameInterview(row: RecruitImportInterview, s: StoredInterview): boolean {
   const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
-  const live = [s.application_uuid, s.request_uuid, s.person_principal_id, s.status, s.legacy_status, s.created_at, s.scheduled_at, s.closed_at,
+  const live = [s.application_uuid, s.application_digest, s.request_uuid, s.person_principal_id, s.status, s.legacy_status, s.created_at, s.scheduled_at, s.closed_at,
     s.card_id, s.duration_minutes, s.mode, s.location, s.scheduled_by_principal_id, s.closed_by_principal_id, s.evaluated];
-  const plan = [row.applicationUuid, row.requestUuid, row.principalId, row.status, row.legacyStatus, iso(row.createdAt), iso(row.interviewAt), iso(row.legacyUpdatedAt),
+  const plan = [row.applicationUuid, row.applicationDigest, row.requestUuid, row.principalId, row.status, row.legacyStatus, iso(row.createdAt), iso(row.interviewAt), iso(row.legacyUpdatedAt),
     null, null, null, null, null, null, false];
   return JSON.stringify(live) === JSON.stringify(plan);
 }

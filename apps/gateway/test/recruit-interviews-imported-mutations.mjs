@@ -20,6 +20,10 @@ const cases = [
     "...(r.imported ? { imported: r.imported.map(importedView) } : {})", "imported: (r.imported ?? []).map(importedView)"],
   ["drop legacy's update time from JSON", "imported JSON carries legacy's own status and times",
     "legacyUpdatedAt: row.legacy_updated_at === null ? null : isoOf(row.legacy_updated_at)", "legacyUpdatedAt: null"],
+  ["emit legacy 0 as a scheduled interview in JSON", "imported JSON carries legacy's own status and times", '0: "requested", 1: "scheduled"', '0: "scheduled", 1: "scheduled"'],
+  ["give history a native status", "imported JSON carries legacy's own status and times", "historicalStatus: HISTORICAL[row.legacy_status], legacyStatus", "historicalStatus: HISTORICAL[row.legacy_status], status: row.status, legacyStatus"],
+  ["show a requested time as an appointment", "Time the company asked for, as recorded in legacy (unverified): 2024-03-05 13:00 (Kuwait)",
+    '"Time the company asked for, as recorded in legacy (unverified)" :', '"Time recorded in legacy (unverified)" :'],
 ];
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
