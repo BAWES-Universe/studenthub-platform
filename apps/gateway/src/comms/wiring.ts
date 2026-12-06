@@ -4,12 +4,13 @@ import type { AuthzStore } from "@studenthub/contracts";
 import { PostgresStaffMessagesStore } from "@studenthub/db/comms";
 import { PostgresEmailOutboxStore } from "@studenthub/db/notifications";
 import { PostgresWorkStaffTimeStore } from "@studenthub/db/work";
+import { PostgresAccessGrantsStore } from "@studenthub/db/access";
 import { PostgresCampaignsStore, PostgresCandidateStatisticsStore, PostgresEvaluationBankStore, PostgresRevenueStore, PostgresFiringSpikeStore, PostgresIdCardsStore, PostgresMorningSummaryStore, PostgresStatisticsStore } from "@studenthub/db/reports";
 import { DEFAULT_OPERATOR_ORG_IDS, type OrganizationDirectory } from "@studenthub/organizations";
 import { CampaignsService, CandidateEvaluationReportsService, CandidateEvaluationsService, CandidateStatisticsService, EvaluationBankService, RevenueService, CertificatesService, IdCardsService, IdCardVerifier, MorningSummaryService, OperationsService, RecruiterActivityService, StatisticsService, FiringHitMapService, type IdCardPhotoSource, type StatisticsCompanies, type IdCardPublicPhotoSource } from "../../../../packages/reports/src/index.js";
 import { openPersonalPhotoSourceFromEnv } from "../../../../packages/private-documents/src/personal-photo-source.js";
 import { StaffMessagesService } from "../../../../packages/comms/src/staff-messages.js";
-import { blockListOf, mayViewFinanceReports, parseTrustedProxies } from "../../../../packages/access/src/index.js";
+import { blockListOf, mayViewFinanceReports, operatorReaderAuthority, parseOperatorReaderPages, parseTrustedProxies } from "../../../../packages/access/src/index.js";
 import { hasOperatorStaffGrant } from "../wiring/profile.js";
 import { isOperatorAdmin } from "../../../../packages/work/src/staff-time.js";
 import { publicCheckLimit } from "../reports/id-cards-http.js";
@@ -54,7 +55,8 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   const emails = new PostgresEmailOutboxStore({ pool, operatorOrgIds: DEFAULT_OPERATOR_ORG_IDS });
   const authority = { async isStaff(principalId: string) { return hasOperatorStaffGrant(await options.authzStore.listGrantsForPrincipal(principalId)); } };
   const service = new StaffMessagesService(store, authority);
-  const summary = new MorningSummaryService(new PostgresMorningSummaryStore({ pool, operatorOrgIds: DEFAULT_OPERATOR_ORG_IDS }), authority);
+  const summaryStore = new PostgresMorningSummaryStore({ pool, operatorOrgIds: DEFAULT_OPERATOR_ORG_IDS });
+  const summary = new MorningSummaryService(summaryStore, authority);
   // ID card photos come from the same document storage as civil ID reads, opened on first print; each read is audited as id_card_render in staff_person_views.
   const cards = new PostgresIdCardsStore({ pool }), audit = { recordView: cards.recordPhotoRender.bind(cards) }, publicAudit = { recordPublicView: cards.recordPublicPhotoView.bind(cards) };
   let opened: ReturnType<typeof openPersonalPhotoSourceFromEnv> | undefined;
@@ -83,8 +85,16 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   const staffTime = new PostgresWorkStaffTimeStore(pool);
   const statistics = new StatisticsService(statisticsStore, authority, undefined, { companies, staffTime });
   const recruiters = new RecruiterActivityService(statisticsStore, authority, staffTime);
-  const operations = new OperationsService({ summary: viewer => summary.today(viewer),
-    isOperatorAdmin: async viewer => isOperatorAdmin(await options.authzStore.listGrantsForPrincipal(viewer)), team: (viewer, day) => recruiters.page(viewer, { from: day, to: day }) }, authority);
+  // A-20 read-page opt-in: with "operations" in OPERATOR_READER_PAGES, a read-only admin (access lane) reads the
+  // operations page too. Off by default: then this is the staff authority and no reader store is made. Only the
+  // page's two reads (today's summary counters and the team's totals) use it, never the summary subscription.
+  const readerPages = parseOperatorReaderPages(env?.OPERATOR_READER_PAGES);
+  const readers = readerPages.size > 0 ? new PostgresAccessGrantsStore({ pool }) : undefined;
+  const operationsAuthority = operatorReaderAuthority(authority, readers, readerPages, "operations");
+  const operationsSummary = readers ? new MorningSummaryService(summaryStore, operationsAuthority) : summary;
+  const operationsTeam = readers ? new RecruiterActivityService(statisticsStore, operationsAuthority, staffTime) : recruiters;
+  const operations = new OperationsService({ summary: viewer => operationsSummary.today(viewer),
+    isOperatorAdmin: async viewer => isOperatorAdmin(await options.authzStore.listGrantsForPrincipal(viewer)), team: (viewer, day) => operationsTeam.page(viewer, { from: day, to: day }) }, readers ? operationsAuthority : authority);
   const firings = new FiringHitMapService(statisticsStore, authority, undefined, new PostgresFiringSpikeStore({ pool, operatorOrgIds: DEFAULT_OPERATOR_ORG_IDS }));
   const campaigns = new CampaignsService(new PostgresCampaignsStore({ pool }), authority);
   // Revenue is for whoever the access lane lets read finance reports (operator admins and operator finance, subtree);
@@ -108,7 +118,8 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
       ownPdf: (person, origin) => idCards.ownPdf(person, origin), staffPdf: (viewer, people, origin) => idCards.staffPdf(viewer, people, origin), check: token => idCards.check(token),
       certificates: { own: person => certificates.own(person), staffList: (viewer, person) => certificates.staffList(viewer, person), pdf: (viewer, assignment) => certificates.pdf(viewer, assignment) },
       statistics: { page: viewer => statistics.page(viewer), firingHitMap: viewer => firings.page(viewer), firingSpikeEmail: (viewer, on) => firings.subscribe(viewer, on),
-        recruiters: (viewer, range) => recruiters.page(viewer, range), operations: viewer => operations.page(viewer) },
+        recruiters: (viewer, range) => recruiters.page(viewer, range), operations: viewer => operations.page(viewer),
+        ...(readers ? { operationsReaderOnly: (viewer: string) => operationsAuthority.isReaderOnly(viewer) } : {}) },
       campaigns: { campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
         campaignUpdate: (viewer, id, input) => campaigns.update(viewer, id, input), campaignRetire: (viewer, id) => campaigns.retire(viewer, id) },
       revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer), mayManage: viewer => evaluationBank.mayManage(viewer),

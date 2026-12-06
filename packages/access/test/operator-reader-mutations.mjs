@@ -46,6 +46,12 @@ const mutations = [
     "if (length < REASON_MIN || length > REASON_MAX)", "if (length > REASON_MAX)"],
   ["accept any person id", "A20_READER_PARSE",
     'if (typeof targetPrincipalId !== "string" || !ID.test(targetPrincipalId))', 'if (typeof targetPrincipalId !== "string")'],
+  ["read the reader while the page is off", "A20_OPTIN_AUTHORITY",
+    "const open = readers !== undefined && pages.has(page);", "const open = readers !== undefined;"],
+  ["treat staff as read-only", "A20_OPTIN_AUTHORITY",
+    "return open && !(await staff.isStaff(principalId)) && await reader(principalId);", "return open && await reader(principalId);"],
+  ["accept an unknown page", "A20_OPTIN_PAGES",
+    "if (!OPERATOR_READER_PAGES.includes(name))", "if (false)"],
 ];
 const file = "operator-reader.js";
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap",
