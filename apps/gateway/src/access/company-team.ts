@@ -117,12 +117,12 @@ export function renderTeam(view: TeamView, contacts?: ContactsView | null): stri
   return layout(`<div class="profile-heading"><h1>${e(view.orgName)} team<span class="accent">.</span></h1></div>${members}${storesBlock}${contactsBlock}<h2>Invitations</h2>${pending}${invite}`);
 }
 
-function renderTeamMember(view: TeamView, principalId: string): string | undefined {
+function renderTeamMember(view: TeamView, principalId: string): { readonly title: string; readonly html: string } | undefined {
   const held = view.members.filter((member) => member.principalId === principalId);
   const first = held[0];
   if (!first) return undefined;
   const roles = held.map((member) => `<li>${e(ROLE_NAMES[member.role] ?? member.role)} · ${e(SCOPE_NAMES[member.scope] ?? member.scope)}</li>`).join("");
-  return layout(`<div class="profile-heading"><h1>${e(name(first))}<span class="accent">.</span></h1></div><ul>${roles}</ul><p><a class="text-link" href="${e(teamHref(view.orgId))}">Back to the team</a></p>`, false);
+  return { title: name(first), html: layout(`<div class="profile-heading"><h1>${e(name(first))}<span class="accent">.</span></h1></div><ul>${roles}</ul><p><a class="text-link" href="${e(teamHref(view.orgId))}">Back to the team</a></p>`, false) };
 }
 
 export function renderInviteCreated(orgId: string, result: { readonly email: string; readonly link: string; readonly mailed: boolean; readonly expiresAt: string }): string {
@@ -260,7 +260,7 @@ export async function handleCompanyTeam(
       write(REFUSAL_STATUS.not_found, "Team", simplePage("Team", REFUSAL_TEXT.not_found, { href: teamHref(view.orgId), label: "Back to the team" }));
       return true;
     }
-    write(200, name(view.members.find((member) => member.principalId === targetId)!), page);
+    write(200, page.title, page.html);
     return true;
   }
 
