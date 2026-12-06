@@ -20,11 +20,17 @@ export interface RecruitJobsStore {
   get(principalId: string, jobId: string): Promise<{ job: JobRow & { area_id: string | null; applications: number }; staff: boolean } | null>;
   apply(personId: string, jobId: string, note: string | null): Promise<{ kind: "applied"; applicationId: string } | { kind: "not_found" } | { kind: "job_closed" } | { kind: "duplicate"; applicationId: string }>;
   staffList(principalId: string, filter: { status: JobStatus | null; requestId: string | null }): Promise<readonly (JobRow & { area_id: string | null; applications: number })[] | null>;
-  applications(principalId: string, jobId: string): Promise<readonly { id: string; person_principal_id: string; person_name: string | null; status: ApplicationStatus; note: string | null; created_at: string | Date; decided_at: string | Date | null }[] | null>;
+  applications(principalId: string, jobId: string): Promise<readonly { id: string; person_principal_id: string; person_name: string | null; status: ApplicationStatus; note: string | null; created_at: string | Date; decided_at: string | Date | null; imported?: boolean; legacy_status?: string | null }[] | null>;
   decide(principalId: string, applicationId: string, to: ApplicationStatus): Promise<{ kind: "decided"; status: ApplicationStatus } | { kind: "not_found" } | { kind: "refused"; status: ApplicationStatus }>;
 }
 export interface StaffJobView extends JobView { readonly requestId: string; readonly areaId: string | null; readonly applications: number }
-export interface ApplicationView { readonly applicationId: string; readonly personId: string; readonly personName: string | null; readonly status: ApplicationStatus; readonly note: string | null; readonly appliedAt: string; readonly decidedAt: string | null }
+export interface ApplicationView {
+  readonly applicationId: string; readonly personId: string; readonly personName: string | null; readonly status: ApplicationStatus; readonly note: string | null; readonly appliedAt: string;
+  /** Native applications only. */
+  readonly decidedAt?: string | null;
+  /** Imported applications only, in place of decidedAt: legacy's last update, never a proven decision time. */
+  readonly imported?: true; readonly legacyStatus?: string | null; readonly legacyUpdatedAt?: string | null;
+}
 export interface RecruitJobs {
   board(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<{ jobs: readonly JobView[]; total: number; page: number; pageSize: number; q: string | null; applied: boolean }>>;
   job(session: string | undefined, jobId: string): Promise<RecruitResult<{ job: JobView | StaffJobView; staff: boolean }>>;
@@ -97,7 +103,8 @@ export function createRecruitJobs(p: { sessions: Pick<SessionStore, "get">; stor
       if (!isRecruitId(jobId)) return NOT_FOUND;
       const [job, applications] = await Promise.all([p.store.get(id, jobId.toLowerCase()), p.store.applications(id, jobId.toLowerCase())]);
       if (!job?.staff || !applications) return NOT_FOUND;
-      return { status: 200, body: { job: staffView(job.job), applications: applications.map((a) => ({ applicationId: a.id, personId: a.person_principal_id, personName: a.person_name, status: a.status, note: a.note, appliedAt: iso(a.created_at), decidedAt: a.decided_at ? iso(a.decided_at) : null })) } };
+      return { status: 200, body: { job: staffView(job.job), applications: applications.map((a): ApplicationView => ({ applicationId: a.id, personId: a.person_principal_id, personName: a.person_name, status: a.status, note: a.note, appliedAt: iso(a.created_at),
+        ...(a.imported === true ? { imported: true as const, legacyStatus: a.legacy_status ?? null, legacyUpdatedAt: a.decided_at ? iso(a.decided_at) : null } : { decidedAt: a.decided_at ? iso(a.decided_at) : null }) })) } };
     },
     async decide(s, applicationId, to) {
       const id = await principal(s);
@@ -113,6 +120,10 @@ export function createRecruitJobs(p: { sessions: Pick<SessionStore, "get">; stor
 const APPLICATION: Readonly<Record<ApplicationStatus, string>> = { interested: "Applied", shortlisted: "Shortlisted", rejected: "Not selected" };
 const STATUS: Readonly<Record<JobStatus, string>> = { draft: "Draft", active: "Published", closed: "Closed" };
 const GENDER: Readonly<Record<string, string>> = { any: "Anyone", male: "Male", female: "Female", other: "Other" };
+/** Legacy's own job status, beside the stored one: an imported job is never live here. */
+const LEGACY_JOB: Readonly<Record<number, string>> = { 10: "Draft", 0: "Draft", 1: "Published", 2: "Closed" };
+const IMPORTED = "<p>Imported from legacy StudentHub. This is read-only history: it is not published, edited or applied to here.</p>";
+const legacyJob = (v: JobView) => ("imported" in v && v.imported ? ` · In legacy: ${LEGACY_JOB[v.legacyStatus ?? -1] ?? "Unknown"}` : "");
 
 function facts(v: JobView): string {
   const pay = [v.compensation.amount, v.compensation.type].filter(Boolean).join(" ");
@@ -133,7 +144,7 @@ export function renderBoard(b: { jobs: readonly JobView[]; total: number; page: 
 export function renderJob(v: JobView, staff: boolean): string {
   const apply = v.canApply ? `<form method="post" action="/recruit/jobs/${html(v.jobId)}/apply"><p><label for="note">Note (optional)</label><br><textarea id="note" name="note" maxlength="2000" rows="3"></textarea></p><button class="button primary" type="submit">Apply</button></form>`
     : v.application ? `<p><span class="badge">${APPLICATION[v.application]}</span></p>` : "<p>This job is not taking applications.</p>";
-  return `<main id="main" class="profile-main"><h1>${html(v.position)}<span class="accent">.</span></h1>${v.positionAr ? `<p lang="ar" dir="rtl">${html(v.positionAr)}</p>` : ""}${facts(v)}${v.description ? `<p style="white-space:pre-wrap">${html(v.description)}</p>` : ""}${v.descriptionAr ? `<p lang="ar" dir="rtl" style="white-space:pre-wrap">${html(v.descriptionAr)}</p>` : ""}${apply}<p>${staff ? `<a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">Manage this job</a> · ` : ""}<a class="text-link" href="/recruit/jobs">All jobs</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(v.position)}<span class="accent">.</span></h1>${v.positionAr ? `<p lang="ar" dir="rtl">${html(v.positionAr)}</p>` : ""}${"imported" in v && v.imported ? IMPORTED : ""}${facts(v)}${v.description ? `<p style="white-space:pre-wrap">${html(v.description)}</p>` : ""}${v.descriptionAr ? `<p lang="ar" dir="rtl" style="white-space:pre-wrap">${html(v.descriptionAr)}</p>` : ""}${apply}<p>${staff ? `<a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">Manage this job</a> · ` : ""}<a class="text-link" href="/recruit/jobs">All jobs</a></p></main>`;
 }
 
 function jobForm(action: string, v: StaffJobView | null, requestId: string | null): string {
@@ -155,15 +166,18 @@ export function renderStaffJobs(jobs: readonly StaffJobView[], requestId: string
 }
 
 export function renderStaffJob(v: StaffJobView, applications: readonly ApplicationView[]): string {
+  const imported = "imported" in v && v.imported === true;
   const action = (a: ApplicationView, to: "shortlist" | "reject", label: string) => `<form method="post" action="/recruit/staff/applications/${html(a.applicationId)}/${to}"><input type="hidden" name="jobId" value="${html(v.jobId)}"><button class="button" type="submit">${label}</button></form>`;
-  const rows = applications.map((a) => `<li>${html(a.personName ?? "Unnamed person")} · ${APPLICATION[a.status]} · <time datetime="${html(a.appliedAt)}">${html(when(a.appliedAt))}</time>${a.note ? `<p style="white-space:pre-wrap">${html(a.note)}</p>` : ""}${a.status === "interested" ? action(a, "shortlist", "Shortlist") : ""}${a.status !== "rejected" ? action(a, "reject", "Reject") : ""}</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>${html(v.position)}<span class="accent">.</span></h1><p>${html(v.company)} · ${html(storeText(v.store))} · ${STATUS[v.status]} · <a class="text-link" href="/recruit/staff/requests/${html(v.requestId)}">Pipeline</a></p><h2>Applications</h2>${rows ? `<ol>${rows}</ol>` : "<p>No one has applied yet.</p>"}<h2>Edit</h2>${jobForm(`/recruit/staff/jobs/${html(v.jobId)}`, v, null)}<p><a class="text-link" href="/recruit/staff/jobs">All jobs</a></p></main>`;
+  const rows = applications.map((a) => `<li>${html(a.personName ?? "Unnamed person")} · ${APPLICATION[a.status]} · <time datetime="${html(a.appliedAt)}">${html(when(a.appliedAt))}</time>${a.note ? `<p style="white-space:pre-wrap">${html(a.note)}</p>` : ""}${!imported && a.status === "interested" ? action(a, "shortlist", "Shortlist") : ""}${!imported && a.status !== "rejected" ? action(a, "reject", "Reject") : ""}</li>`).join("");
+  return `<main id="main" class="profile-main"><h1>${html(v.position)}<span class="accent">.</span></h1><p>${html(v.company)} · ${html(storeText(v.store))} · ${STATUS[v.status]}${legacyJob(v)} · <a class="text-link" href="/recruit/staff/requests/${html(v.requestId)}">Pipeline</a></p>${imported ? IMPORTED : ""}<h2>Applications</h2>${rows ? `<ol>${rows}</ol>` : "<p>No one has applied yet.</p>"}${imported ? "" : `<h2>Edit</h2>${jobForm(`/recruit/staff/jobs/${html(v.jobId)}`, v, null)}`}<p><a class="text-link" href="/recruit/staff/jobs">All jobs</a></p></main>`;
 }
 
 function renderJobApplication(v: StaffJobView, application: ApplicationView): string {
-  const decided = application.decidedAt ? `<div><dt>Decided</dt><dd><time datetime="${html(application.decidedAt)}">${html(when(application.decidedAt))}</time></dd></div>` : "";
+  // An imported application's later time is legacy's last update, never shown as a decision.
+  const later = application.imported ? application.legacyUpdatedAt : application.decidedAt;
+  const decided = later ? `<div><dt>${application.imported ? "Last updated in legacy" : "Decided"}</dt><dd><time datetime="${html(later)}">${html(when(later))}</time></dd></div>` : "";
   const note = application.note ? `<h2>Note</h2><p style="white-space:pre-wrap">${html(application.note)}</p>` : "";
-  return `<main id="main" class="profile-main"><h1>${html(application.personName ?? "Unnamed person")}<span class="accent">.</span></h1><dl><div><dt>Job</dt><dd>${html(v.position)}</dd></div><div><dt>Company</dt><dd>${html(v.company)}</dd></div><div><dt>Store</dt><dd>${html(storeText(v.store))}</dd></div><div><dt>Status</dt><dd>${APPLICATION[application.status]}</dd></div><div><dt>Applied</dt><dd><time datetime="${html(application.appliedAt)}">${html(when(application.appliedAt))}</time></dd></div>${decided}</dl>${note}<p><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">Back to job</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(application.personName ?? "Unnamed person")}<span class="accent">.</span></h1><dl><div><dt>Job</dt><dd>${html(v.position)}</dd></div><div><dt>Company</dt><dd>${html(v.company)}</dd></div><div><dt>Store</dt><dd>${html(storeText(v.store))}</dd></div><div><dt>Status</dt><dd>${APPLICATION[application.status]}</dd></div><div><dt>Applied</dt><dd><time datetime="${html(application.appliedAt)}">${html(when(application.appliedAt))}</time></dd></div>${decided}${application.imported ? "<div><dt>Source</dt><dd>Imported from legacy StudentHub. This is read-only history.</dd></div>" : ""}</dl>${note}<p><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">Back to job</a></p></main>`;
 }
 
 const BOARD = "/recruit/jobs", JOB = /^\/recruit\/jobs\/([^/]+)$/, APPLY = /^\/recruit\/jobs\/([^/]+)\/apply$/, STAFF = "/recruit/staff/jobs", STAFF_JOB = /^\/recruit\/staff\/jobs\/([^/]+)$/, STAFF_JOB_APPLICATION = /^\/recruit\/staff\/jobs\/([^/]+)\/applications\/([^/]+)$/, DECIDE = /^\/recruit\/staff\/applications\/([^/]+)\/(shortlist|reject)$/;
