@@ -103,7 +103,9 @@ test("REC7_HTTP_IMPORTED an imported job and its applications are read-only hist
   assert.deepEqual(staffJson.applications[0], { applicationId: IMP, personId: "p2", personName: "Huda <i>", status: "shortlisted", note: null, appliedAt: "2024-03-02T07:00:00.000Z",
     imported: true, legacyStatus: "SHORTLISTED", legacyUpdatedAt: "2024-03-03T08:00:00.000Z" }, "imported application JSON names legacy's update, never a decision");
   const staffPage = await at(`/recruit/staff/jobs/${JOB}`, true, STAFF) as string;
-  for (const text of ["Imported from legacy StudentHub", "In legacy: Published", "Huda &lt;i&gt;"]) assert.ok(staffPage.includes(text), text);
+  for (const text of ["Imported from legacy StudentHub", "Active in legacy · history", "Huda &lt;i&gt;"]) assert.ok(staffPage.includes(text), text);
+  // A legacy-active job is stored closed only as a guard: it is never shown as closed.
+  assert.equal(staffPage.includes(" · Closed · "), false, "an imported job never reads as closed here");
   for (const text of ["<h2>Edit</h2>", "/shortlist\"", "/reject\"", 'name="position"']) assert.equal(staffPage.includes(text), false, `no ${text} on an imported job`);
   const detail = await at(`/recruit/staff/jobs/${JOB}/applications/${IMP}`, true, STAFF) as string;
   assert.ok(detail.includes("Last updated in legacy") && !detail.includes("Decided"), "an imported application shows legacy's update, never a decision");

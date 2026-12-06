@@ -16,7 +16,8 @@ const cases = [
   ["offer the edit form on an imported job", "no <h2>Edit</h2> on an imported job", '${imported ? "" : `<h2>Edit</h2>', '${false ? "" : `<h2>Edit</h2>'],
   ["offer a decision on an imported application", 'no /reject" on an imported job', '${!imported && a.status !== "rejected"', '${a.status !== "rejected"'],
   ["label legacy's update as a decision", "an imported application shows legacy's update, never a decision", '"Last updated in legacy" : "Decided"', '"Decided" : "Decided"'],
-  ["drop legacy's own status label", "In legacy: Published", '1: "Published"', '1: "Active"'],
+  ["drop legacy's own status label", "Active in legacy · history", '1: "Active in legacy · history"', '1: "Active"'],
+  ["show an imported job by its stored status", "Active in legacy · history", 'v.imported ? LEGACY_JOB[v.legacyStatus ?? -1] ?? "Legacy history" : STATUS[v.status]', 'false ? "" : STATUS[v.status]'],
 ];
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
