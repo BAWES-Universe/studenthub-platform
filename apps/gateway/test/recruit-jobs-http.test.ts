@@ -115,4 +115,31 @@ test("REC7_HTTP_IMPORTED an imported job and its applications are read-only hist
   const native = (await call(`/recruit/staff/jobs/${JOB}`, { session: STAFF })).json as { job: Record<string, unknown>; applications: Record<string, unknown>[] };
   assert.deepEqual([Object.hasOwn(native.job, "imported"), Object.hasOwn(native.job, "legacyStatus"), Object.hasOwn(native.applications[0]!, "imported"), native.applications[0]!.decidedAt], [false, false, false, null], "native shapes are unchanged");
 });
+test("REC7_HTTP_HISTORY_LIST native staff lists and legacy history never mix; history is its own discoverable view", async () => {
+  const filters: { status: string | null; requestId: string | null; history: boolean }[] = [];
+  const legacyRow = { ...row, status: "closed" as const, description: null, imported: true, legacy_status: 1, applications: 2 };
+  const s = createRecruitJobs({ sessions, store: { ...store, staffList: async (p, f) => { filters.push(f); return p !== "staff" ? null : f.history ? [legacyRow] : [{ ...row, applications: 0 }]; } } });
+  const at = async (path: string, html: boolean) => {
+    const req = Readable.from([]) as IncomingMessage;
+    req.url = path; req.method = "GET"; req.headers = { origin: ORIGIN, cookie: `__Host-studenthub_session=${STAFF}` };
+    let payload = "", page = "", code = 0;
+    const fake = { headersSent: false, writeHead(c: number) { code = c; fake.headersSent = true; return fake; }, end(chunk?: string) { payload = chunk ?? ""; return fake; }, destroy() { return fake; } };
+    await handleRecruitJobs(req, fake as unknown as ServerResponse, s, ORIGIN, (c, _t, body) => { code = c; page = body; }, html);
+    return { code, page, json: payload ? JSON.parse(payload) as Record<string, unknown> : null };
+  };
+  const closed = await at("/recruit/staff/jobs?status=closed", true);
+  assert.deepEqual(filters.at(-1), { status: "closed", requestId: null, history: false }, "a native status list asks for native jobs only");
+  assert.ok(closed.page.includes('href="/recruit/staff/jobs?source=legacy">Legacy history</a>'), "the history view is linked from the jobs page");
+  assert.ok(closed.page.includes("<h2>New job</h2>") && !closed.page.includes("Imported from legacy StudentHub"), "a native list keeps its form and no history note");
+  const history = await at(`/recruit/staff/jobs?source=legacy&request=${REQ}`, true);
+  assert.deepEqual(filters.at(-1), { status: null, requestId: REQ, history: true }, "the history view asks for imported jobs only");
+  assert.ok(history.page.includes("<h2>Legacy history</h2>") && history.page.includes("Active in legacy · history") && history.page.includes("Imported from legacy StudentHub"), "the history view reads as history");
+  assert.equal(history.page.includes("<h2>New job</h2>"), false, "no new-job form on legacy history");
+  const json = await at("/recruit/staff/jobs?source=legacy", false);
+  assert.deepEqual([json.json!.history, (json.json!.jobs as Record<string, unknown>[])[0]!.legacyStatus], [true, 1]);
+  assert.equal(Object.hasOwn((await at("/recruit/staff/jobs", false)).json!, "history"), false, "the native list keeps its shape");
+  const before = filters.length;
+  for (const bad of ["?source=native", "?source=legacy&status=closed", "?source=legacy&source=legacy"]) assert.equal((await at(`/recruit/staff/jobs${bad}`, false)).json!.error, "invalid_request", bad);
+  assert.equal(filters.length, before, "refused queries never reach the store");
+});
 const staffJob = (job: Record<string, unknown>) => job.canApply;

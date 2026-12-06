@@ -7,7 +7,8 @@ import { BAD, NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, storeText
 //   GET  /recruit/jobs                         active jobs, ?q=, ?applied=1 for "My applications", ?page=
 //   GET  /recruit/jobs/<id>                    one job
 //   POST /recruit/jobs/<id>/apply              {note}
-//   GET  /recruit/staff/jobs                   staff list (?status=, ?request=) and the new-job form
+//   GET  /recruit/staff/jobs                   staff list of native jobs (?status=, ?request=) and the new-job form;
+//                                              ?source=legacy lists imported legacy history only (with ?request=)
 //   POST /recruit/staff/jobs                   create
 //   GET  /recruit/staff/jobs/<id>              edit form and applications
 //   POST /recruit/staff/jobs/<id>              update
@@ -19,7 +20,7 @@ export interface RecruitJobsStore {
   board(personId: string, query: { q: string | null; applied: boolean; page: number }): Promise<{ jobs: readonly (JobRow & { area_id: string | null })[]; total: number } | null>;
   get(principalId: string, jobId: string): Promise<{ job: JobRow & { area_id: string | null; applications: number }; staff: boolean } | null>;
   apply(personId: string, jobId: string, note: string | null): Promise<{ kind: "applied"; applicationId: string } | { kind: "not_found" } | { kind: "job_closed" } | { kind: "duplicate"; applicationId: string }>;
-  staffList(principalId: string, filter: { status: JobStatus | null; requestId: string | null }): Promise<readonly (JobRow & { area_id: string | null; applications: number })[] | null>;
+  staffList(principalId: string, filter: { status: JobStatus | null; requestId: string | null; history: boolean }): Promise<readonly (JobRow & { area_id: string | null; applications: number })[] | null>;
   applications(principalId: string, jobId: string): Promise<readonly { id: string; person_principal_id: string; person_name: string | null; status: ApplicationStatus; note: string | null; created_at: string | Date; decided_at: string | Date | null; imported?: boolean; legacy_status?: string | null }[] | null>;
   decide(principalId: string, applicationId: string, to: ApplicationStatus): Promise<{ kind: "decided"; status: ApplicationStatus } | { kind: "not_found" } | { kind: "refused"; status: ApplicationStatus }>;
 }
@@ -35,7 +36,7 @@ export interface RecruitJobs {
   board(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<{ jobs: readonly JobView[]; total: number; page: number; pageSize: number; q: string | null; applied: boolean }>>;
   job(session: string | undefined, jobId: string): Promise<RecruitResult<{ job: JobView | StaffJobView; staff: boolean }>>;
   apply(session: string | undefined, jobId: string, body: unknown): Promise<RecruitResult<{ applicationId: string; created: boolean }>>;
-  staffList(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<{ jobs: readonly StaffJobView[]; requestId: string | null }>>;
+  staffList(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<{ jobs: readonly StaffJobView[]; requestId: string | null; history?: true }>>;
   save(session: string | undefined, jobId: string | null, body: unknown): Promise<RecruitResult<{ jobId: string }>>;
   staffJob(session: string | undefined, jobId: string): Promise<RecruitResult<{ job: StaffJobView; applications: readonly ApplicationView[] }>>;
   decide(session: string | undefined, applicationId: string, to: "shortlisted" | "rejected"): Promise<RecruitResult<{ applicationId: string; status: ApplicationStatus }>>;
@@ -80,11 +81,14 @@ export function createRecruitJobs(p: { sessions: Pick<SessionStore, "get">; stor
     async staffList(s, params) {
       const id = await principal(s);
       if (!id) return UNAUTHORIZED;
-      const status = params.get("status"), request = params.get("request");
-      if ([...params.keys()].some((k) => k !== "status" && k !== "request") || params.getAll("status").length > 1 || params.getAll("request").length > 1) return BAD;
+      const status = params.get("status"), request = params.get("request"), source = params.get("source");
+      if ([...params.keys()].some((k) => k !== "status" && k !== "request" && k !== "source") || ["status", "request", "source"].some((k) => params.getAll(k).length > 1)) return BAD;
       if ((status !== null && !(JOB_STATUSES as readonly string[]).includes(status)) || (request !== null && !isRecruitId(request))) return BAD;
-      const rows = await p.store.staffList(id, { status: status as JobStatus | null, requestId: request?.toLowerCase() ?? null });
-      return rows ? { status: 200, body: { jobs: rows.map(staffView), requestId: request?.toLowerCase() ?? null } } : NOT_FOUND;
+      // Legacy history is its own list (?source=legacy), never mixed into native ones; its stored status is a safeguard, not a filter.
+      if ((source !== null && source !== "legacy") || (source !== null && status !== null)) return BAD;
+      const history = source === "legacy";
+      const rows = await p.store.staffList(id, { status: status as JobStatus | null, requestId: request?.toLowerCase() ?? null, history });
+      return rows ? { status: 200, body: { jobs: rows.map(staffView), requestId: request?.toLowerCase() ?? null, ...(history ? { history: true as const } : {}) } } : NOT_FOUND;
     },
     async save(s, jobId, body) {
       const id = await principal(s);
@@ -163,9 +167,9 @@ ${select("gender", "Preferred (information only)", JOB_GENDERS, GENDER, v?.crite
 ${select("status", "Status", JOB_STATUSES, STATUS, v?.status ?? "draft")}<button class="button primary" type="submit">Save job</button></form>`;
 }
 
-export function renderStaffJobs(jobs: readonly StaffJobView[], requestId: string | null): string {
+export function renderStaffJobs(jobs: readonly StaffJobView[], requestId: string | null, history = false): string {
   const rows = jobs.map((v) => `<li><a class="text-link" href="/recruit/staff/jobs/${html(v.jobId)}">${html(v.position)}</a> · ${html(v.company)} · ${html(storeText(v.store))} · ${statusText(v)} · ${v.applications} applied</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>Jobs<span class="accent">.</span></h1><p>${JOB_STATUSES.map((s) => `<a class="text-link" href="/recruit/staff/jobs?status=${s}">${STATUS[s]}</a>`).join(" · ")} · <a class="text-link" href="/recruit/staff/jobs">All</a> · <a class="text-link" href="/recruit/staff/matches">Matches</a></p>${rows ? `<ol>${rows}</ol>` : "<p>No jobs yet.</p>"}<h2>New job</h2>${jobForm("/recruit/staff/jobs", null, requestId)}</main>`;
+  return `<main id="main" class="profile-main"><h1>Jobs<span class="accent">.</span></h1><p>${JOB_STATUSES.map((s) => `<a class="text-link" href="/recruit/staff/jobs?status=${s}">${STATUS[s]}</a>`).join(" · ")} · <a class="text-link" href="/recruit/staff/jobs">All</a> · <a class="text-link" href="/recruit/staff/matches">Matches</a> · <a class="text-link" href="/recruit/staff/jobs?source=legacy">Legacy history</a></p>${history ? `<h2>Legacy history</h2>${IMPORTED}` : ""}${rows ? `<ol>${rows}</ol>` : `<p>${history ? "No imported jobs." : "No jobs yet."}</p>`}${history ? "" : `<h2>New job</h2>${jobForm("/recruit/staff/jobs", null, requestId)}`}</main>`;
 }
 
 export function renderStaffJob(v: StaffJobView, applications: readonly ApplicationView[]): string {
@@ -202,7 +206,7 @@ export async function handleRecruitJobs(req: IncomingMessage, res: ServerRespons
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, r.body.job.position, renderJob(r.body.job, r.body.staff)); else errorPage(write, r.status, back);
       } else if (path === STAFF) {
         const r = await s.staffList(session, url.searchParams);
-        if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Jobs", renderStaffJobs(r.body.jobs, r.body.requestId)); else errorPage(write, r.status, back);
+        if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Jobs", renderStaffJobs(r.body.jobs, r.body.requestId, r.body.history === true)); else errorPage(write, r.status, back);
       } else if (staffJobApplication) {
         const applicationId = decodeSegment({ ...staffJobApplication, 1: staffJobApplication[2] } as RegExpExecArray).toLowerCase();
         if (!isRecruitId(applicationId)) {

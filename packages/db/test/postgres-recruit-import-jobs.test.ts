@@ -55,6 +55,14 @@ const job = (requestUuid: string, extra: Record<string, unknown> = {}) => ({
 const interest = (jobUuid: string, candidate: number, status = "INTERESTED") => ({
   job_interest_uuid: `ji-${randomUUID()}`, job_uuid: jobUuid, candidate_id: candidate, status, created_at: "2024-03-02 10:00:00", updated_at: "2024-03-03 11:00:00", notes: "never copied",
 });
+/** A native job on its own native request, as staff publish one. */
+async function nativeJob(status: "active" | "closed") {
+  const request = randomUUID(), storeId = randomUUID(), id = randomUUID();
+  await pool.query(`INSERT INTO organization_stores(id, org_id, name, created_by_ref, updated_by_ref) VALUES($1, $2, 'Avenues', $3, $3)`, [storeId, ORG, "e".repeat(64)]);
+  await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status) VALUES($1, $2, $3, 'Cashier', 'd', 'c', 'part_time', 1, 'open')`, [request, ORG, storeId]);
+  await pool.query(`INSERT INTO recruit_jobs(id, request_id, position, status) VALUES($1, $2, 'Native', $3)`, [id, request, status]);
+  return id;
+}
 const count = async (sql: string, params: unknown[] = []) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
 
 /** One imported request with an imported job in each legacy status, and the people for interests 41 to 43. */
@@ -102,6 +110,11 @@ test("RECRUIT_IMPORT_JOBS: jobs and interests are read-only history with legacy'
   const reci = await store.reconcileJobInterests(interests.interests);
   assert.deepEqual([reci.legacy, reci.present, reci.missing, reci.changed, reci.edited, reci.liveMatchesPlan], [3, 3, [], [], [], true]);
   assert.deepEqual((await store.reconcileJobs(h.plan.jobs, rec.extra)).extra, []);
+  // A plan whose parent digest drifted from the stored parent reads as edited, never as a match.
+  const driftJobs = h.plan.jobs.map((j) => j.legacyUuid === h.active.legacyUuid ? { ...j, requestDigest: "6".repeat(64) } : j);
+  assert.deepEqual((await store.reconcileJobs(driftJobs)).edited, [h.active.legacyUuid], "a job reconciles against its parent request's digest");
+  const driftInterests = interests.interests.map((x, i) => i === 0 ? { ...x, jobDigest: "6".repeat(64) } : x);
+  assert.deepEqual((await store.reconcileJobInterests(driftInterests)).edited, [interests.interests[0]!.legacyUuid], "an interest reconciles against its parent job's digest");
 });
 
 test("RECRUIT_IMPORT_JOB_PARENTS: bound to the exact request and job the run accepted; one per person and job; never mixed with native rows", async () => {
@@ -168,8 +181,19 @@ test("RECRUIT_IMPORT_JOB_READ_ONLY: history the person and staff read; off the b
   const open = list.find((a) => a.status === "interested")!.id;
   assert.deepEqual(await jobs.decide(lead, open, "shortlisted"), { kind: "refused", status: "interested" });
   assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
-  // A native job keeps its shape: imported false, no legacy status.
-  assert.ok((await jobs.staffList(lead, { status: null, requestId: null }))!.every((j) => j.imported === (j.legacy_status !== null)));
+  // Native lists and legacy history never mix: a legacy-active job (stored closed) is not a native closed job.
+  const nativeClosed = await nativeJob("closed"), nativeActive = await nativeJob("active");
+  const ids = async (filter: { status: "draft" | "active" | "closed" | null; history: boolean }) => (await jobs.staffList(lead, { requestId: null, ...filter }))!.map((j) => j.id);
+  const closed = await ids({ status: "closed", history: false }), all = await ids({ status: null, history: false }), drafts = await ids({ status: "draft", history: false });
+  assert.ok(closed.includes(nativeClosed) && all.includes(nativeClosed) && all.includes(nativeActive), "native lists keep native jobs");
+  assert.equal([...closed, ...all, ...drafts].some((id) => id === jobId || id === draftId), false, "native lists never carry imported jobs");
+  const legacy = (await jobs.staffList(lead, { status: null, requestId: null, history: true }))!;
+  assert.ok(legacy.every((j) => j.imported && j.legacy_status !== null) && !legacy.some((j) => j.id === nativeClosed || j.id === nativeActive), "the history view lists only imported jobs");
+  const onRequest = (await pool.query<{ id: string }>("SELECT id FROM recruit_jobs WHERE request_id = $1", [staffJob.request_id])).rows.map((r) => r.id).sort();
+  assert.equal(onRequest.length, 3);
+  assert.deepEqual((await jobs.staffList(lead, { status: null, requestId: staffJob.request_id, history: true }))!.map((j) => j.id).sort(), onRequest, "the history view lists imported jobs");
+  assert.deepEqual(await jobs.staffList(lead, { status: null, requestId: staffJob.request_id, history: false }), []);
+  assert.equal(await jobs.staffList(other, { status: null, requestId: null, history: true }), null);
   // No writer changes them, by any column; the reconcile sees a change made with the rules off.
   for (const [sql, id] of [["UPDATE recruit_jobs SET status = 'active' WHERE id = $1", jobId], ["UPDATE recruit_jobs SET legacy_job_uuid = NULL, legacy_digest = NULL, legacy_status = NULL WHERE id = $1", jobId],
     ["UPDATE recruit_job_applications SET status = 'shortlisted', decided_at = now() WHERE id = $1", open], ["UPDATE recruit_job_applications SET legacy_job_interest_uuid = NULL WHERE id = $1", open]] as const) {

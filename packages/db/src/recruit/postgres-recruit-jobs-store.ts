@@ -187,11 +187,16 @@ export class PostgresRecruitJobsStore {
     });
   }
 
-  /** Staff: every job, newest first, filtered by status or request, with its application count. */
-  async staffList(principalId: string, filter: { status: JobStatus | null; requestId: string | null }): Promise<RecruitJobRecord[] | null> {
+  /**
+   * Staff: jobs newest first, filtered by status or request, with their application counts. Native jobs and legacy
+   * history never share a list: `history` false lists native jobs only (a legacy-active job is stored closed and must
+   * never read as a native closed one), `history` true lists imported jobs only.
+   */
+  async staffList(principalId: string, filter: { status: JobStatus | null; requestId: string | null; history: boolean }): Promise<RecruitJobRecord[] | null> {
     if (!await this.#staff(this.#pool, principalId)) return null;
     return (await this.#pool.query<RecruitJobRecord>(`SELECT ${JOB_COLUMNS}, NULL AS application_status, (SELECT count(*)::int FROM recruit_job_applications x WHERE x.job_id = j.id) AS applications
-      FROM ${JOB_FROM} WHERE ($1::text IS NULL OR j.status = $1) AND ($2::uuid IS NULL OR j.request_id = $2::uuid) ORDER BY j.created_at DESC, j.id LIMIT 500`, [filter.status, filter.requestId])).rows;
+      FROM ${JOB_FROM} WHERE (j.legacy_job_uuid IS NOT NULL) = $3::boolean AND ($1::text IS NULL OR j.status = $1) AND ($2::uuid IS NULL OR j.request_id = $2::uuid)
+      ORDER BY j.created_at DESC, j.id LIMIT 500`, [filter.status, filter.requestId, filter.history])).rows;
   }
 
   async applications(principalId: string, jobId: string): Promise<RecruitJobApplicationRecord[] | null> {

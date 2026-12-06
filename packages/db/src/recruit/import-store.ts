@@ -972,7 +972,7 @@ export class PostgresRecruitImportStore {
   async reconcileJobs(planned: readonly RecruitImportJob[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
     this.#checkPlanned(planned, reported);
     const at = (c: string) => `to_char(j.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
-    const { rows } = await this.#pool.query<StoredJob>(`SELECT j.legacy_job_uuid AS u, j.legacy_digest AS digest, r.legacy_request_uuid AS request_uuid, j.area_id,
+    const { rows } = await this.#pool.query<StoredJob>(`SELECT j.legacy_job_uuid AS u, j.legacy_digest AS digest, r.legacy_request_uuid AS request_uuid, r.legacy_digest AS request_digest, j.area_id,
       j.position, j.position_ar, j.hours_per_day, j.days_per_week, j.compensation_type, j.compensation_amount, j.min_age, j.max_age, j.gender,
       to_char(j.available_from, 'YYYY-MM-DD') AS available_from, to_char(j.available_to, 'YYYY-MM-DD') AS available_to, j.status, j.legacy_status, j.skills,
       ${at("created_at")}, ${at("updated_at")}, j.description, j.description_ar, j.compensation_description, j.compensation_description_ar,
@@ -1003,11 +1003,11 @@ export class PostgresRecruitImportStore {
       }, (e) => code(e) === "23505" && constraint(e) === "recruit_job_applications_job_id_person_principal_id_key" ? "interest_conflict" : undefined);
   }
 
-  /** Imported job interests against what the run covered: job, person, status, legacy status and times, and no note or decider. */
+  /** Imported job interests against what the run covered: job and its digest, person, status, legacy status and times, and no note or decider. */
   async reconcileJobInterests(planned: readonly RecruitImportJobInterest[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
     this.#checkPlanned(planned, reported);
     const at = (c: string) => `to_char(a.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
-    const { rows } = await this.#pool.query<StoredJobInterest>(`SELECT a.legacy_job_interest_uuid AS u, a.legacy_digest AS digest, j.legacy_job_uuid AS job_uuid,
+    const { rows } = await this.#pool.query<StoredJobInterest>(`SELECT a.legacy_job_interest_uuid AS u, a.legacy_digest AS digest, j.legacy_job_uuid AS job_uuid, j.legacy_digest AS job_digest,
       a.person_principal_id, a.status, a.legacy_status, ${at("created_at")}, ${at("decided_at")}, a.note, a.decided_by_principal_id
       FROM recruit_job_applications a JOIN recruit_jobs j ON j.id = a.job_id WHERE a.legacy_job_interest_uuid IS NOT NULL ORDER BY 1`);
     return this.#reconcile(planned, reported, rows, sameJobInterest);
@@ -1015,33 +1015,33 @@ export class PostgresRecruitImportStore {
 }
 
 interface StoredJob {
-  readonly u: string; readonly digest: string; readonly request_uuid: string | null; readonly area_id: string | null; readonly position: string; readonly position_ar: string | null;
+  readonly u: string; readonly digest: string; readonly request_uuid: string | null; readonly request_digest: string | null; readonly area_id: string | null; readonly position: string; readonly position_ar: string | null;
   readonly hours_per_day: number | null; readonly days_per_week: number | null; readonly compensation_type: string | null; readonly compensation_amount: string | null;
   readonly min_age: number | null; readonly max_age: number | null; readonly gender: string; readonly available_from: string | null; readonly available_to: string | null;
   readonly status: string; readonly legacy_status: number; readonly skills: readonly string[]; readonly created_at: string; readonly updated_at: string;
   readonly description: string | null; readonly description_ar: string | null; readonly compensation_description: string | null; readonly compensation_description_ar: string | null;
   readonly created_by_principal_id: string | null; readonly updated_by_principal_id: string | null;
 }
-/** The persisted job against the planned one, field by field; no free text and no author. */
+/** The persisted job against the planned one, field by field, including the parent request's digest; no free text and no author. */
 function sameJob(row: RecruitImportJob, s: StoredJob): boolean {
   const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
-  const live = [s.request_uuid, s.area_id, s.position, s.position_ar, s.hours_per_day, s.days_per_week, s.compensation_type, s.compensation_amount, s.min_age, s.max_age,
+  const live = [s.request_uuid, s.request_digest, s.area_id, s.position, s.position_ar, s.hours_per_day, s.days_per_week, s.compensation_type, s.compensation_amount, s.min_age, s.max_age,
     s.gender, s.available_from, s.available_to, s.status, s.legacy_status, s.skills, s.created_at, s.updated_at,
     s.description, s.description_ar, s.compensation_description, s.compensation_description_ar, s.created_by_principal_id, s.updated_by_principal_id];
-  const plan = [row.requestUuid, row.areaId, row.position, row.positionAr, row.hoursPerDay, row.daysPerWeek, row.compensationType, row.compensationAmount, row.minAge, row.maxAge,
+  const plan = [row.requestUuid, row.requestDigest, row.areaId, row.position, row.positionAr, row.hoursPerDay, row.daysPerWeek, row.compensationType, row.compensationAmount, row.minAge, row.maxAge,
     row.gender, row.availableFrom, row.availableTo, row.status, row.legacyStatus, row.skills, iso(row.createdAt), iso(row.legacyUpdatedAt ?? row.createdAt),
     null, null, null, null, null, null];
   return JSON.stringify(live) === JSON.stringify(plan);
 }
 
 interface StoredJobInterest {
-  readonly u: string; readonly digest: string; readonly job_uuid: string; readonly person_principal_id: string; readonly status: string; readonly legacy_status: string;
+  readonly u: string; readonly digest: string; readonly job_uuid: string; readonly job_digest: string | null; readonly person_principal_id: string; readonly status: string; readonly legacy_status: string;
   readonly created_at: string; readonly decided_at: string | null; readonly note: string | null; readonly decided_by_principal_id: string | null;
 }
 function sameJobInterest(row: RecruitImportJobInterest, s: StoredJobInterest): boolean {
   const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
-  const live = [s.job_uuid, s.person_principal_id, s.status, s.legacy_status, s.created_at, s.decided_at, s.note, s.decided_by_principal_id];
-  const plan = [row.jobUuid, row.principalId, row.status, row.legacyStatus, iso(row.createdAt), iso(row.legacyUpdatedAt), null, null];
+  const live = [s.job_uuid, s.job_digest, s.person_principal_id, s.status, s.legacy_status, s.created_at, s.decided_at, s.note, s.decided_by_principal_id];
+  const plan = [row.jobUuid, row.jobDigest, row.principalId, row.status, row.legacyStatus, iso(row.createdAt), iso(row.legacyUpdatedAt), null, null];
   return JSON.stringify(live) === JSON.stringify(plan);
 }
 
