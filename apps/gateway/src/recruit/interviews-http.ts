@@ -18,6 +18,8 @@ export interface RecruitInterviewsStore {
   forRequest(principalId: string, requestId: string): Promise<{
     request: { id: string; position_title: string; store_name: string | null; org_name: string };
     interviews: readonly InterviewRow[]; cards: readonly { id: string; person_name: string | null; stage: string }[]; canWrite: boolean; seesInternal: boolean;
+    /** Present only on an imported request: legacy interviews as read-only history (0466). */
+    imported?: readonly ImportedInterviewRow[];
   } | null>;
   mine(personId: string): Promise<readonly PersonInterviewRow[]>;
   /** A company's interviews (O-10), a page at a time; null when the caller may not read the company. */
@@ -31,6 +33,16 @@ export interface RecruitInterviewsStore {
     interviews: readonly { id: string; request_id: string; position_title: string; org_id: string; org_name: string; store_name: string | null; person_name: string | null; scheduled_at: string | Date; duration_minutes: number; mode: InterviewMode; status: InterviewStatus; outcome: InterviewOutcome | null; rating: number | null }[];
   } | null>;
 }
+/** A legacy interview as the store reads it: no card, duration, mode, location, outcome or note (legacy records none). */
+export interface ImportedInterviewRow {
+  readonly id: string; readonly person_name: string | null; readonly scheduled_at: string | Date; readonly status: "scheduled" | "cancelled"; readonly legacy_status: 0 | 1 | 2 | 3;
+  readonly created_at: string | Date; readonly legacy_updated_at: string | Date | null;
+}
+/** A legacy interview on a request's page. legacyUpdatedAt is legacy's last update on a closed one: a recorded update time, never a proven close time. */
+export interface ImportedInterviewView {
+  readonly interviewId: string; readonly personName: string | null; readonly scheduledAt: string; readonly kuwaitTime: string; readonly status: "scheduled" | "cancelled";
+  readonly legacyStatus: 0 | 1 | 2 | 3; readonly createdAt: string; readonly legacyUpdatedAt: string | null;
+}
 /** One row of the staff interviews page: a company row plus the company and the latest rating. */
 export interface StaffInterviewView extends OrganizationInterviewView { readonly orgId: string; readonly company: string; readonly rating: number | null }
 export interface StaffInterviewsBody { readonly page: number; readonly more: boolean; readonly interviews: readonly StaffInterviewView[] }
@@ -43,6 +55,8 @@ export interface OrganizationInterviewsBody { readonly company: string; readonly
 export interface RequestInterviewsBody {
   readonly requestId: string; readonly positionTitle: string; readonly company: string; readonly store: string | null;
   readonly interviews: readonly InterviewView[]; readonly cards: readonly { cardId: string; personName: string | null; stage: string }[]; readonly canWrite: boolean; readonly seesInternal: boolean;
+  /** Imported requests only: legacy interviews as read-only history. A native request's body has no such key. */
+  readonly imported?: readonly ImportedInterviewView[];
 }
 export type PersonInterviewView = ReturnType<typeof personInterviewView>;
 export interface RecruitInterviews {
@@ -76,6 +90,7 @@ export function createRecruitInterviews(p: { sessions: Pick<SessionStore, "get">
         requestId: r.request.id, positionTitle: r.request.position_title, company: r.request.org_name, store: r.request.store_name,
         interviews: r.interviews.map((row) => interviewView(row, r.seesInternal)), cards: r.cards.map((c) => ({ cardId: c.id, personName: c.person_name, stage: c.stage })),
         canWrite: r.canWrite, seesInternal: r.seesInternal,
+        ...(r.imported ? { imported: r.imported.map(importedView) } : {}),
       } };
     },
     async schedule(s, requestId, body) {
@@ -143,6 +158,20 @@ export function createRecruitInterviews(p: { sessions: Pick<SessionStore, "get">
   };
 }
 
+const isoOf = (v: string | Date) => (v instanceof Date ? v : new Date(v)).toISOString();
+function importedView(row: ImportedInterviewRow): ImportedInterviewView {
+  return { interviewId: row.id, personName: row.person_name, scheduledAt: isoOf(row.scheduled_at), kuwaitTime: kuwaitWallClock(row.scheduled_at), status: row.status,
+    legacyStatus: row.legacy_status, createdAt: isoOf(row.created_at), legacyUpdatedAt: row.legacy_updated_at === null ? null : isoOf(row.legacy_updated_at) };
+}
+/** Legacy's own interview statuses, as imported history shows them (0 is the company's request, not a scheduled interview). */
+const LEGACY_STATUS: Readonly<Record<0 | 1 | 2 | 3, string>> = { 0: "Requested by the company", 1: "Scheduled", 2: "Rejected by staff", 3: "Cancelled" };
+function renderImportedInterviews(list: readonly ImportedInterviewView[]): string {
+  const item = (v: ImportedInterviewView) => `<li><h3>${html(v.personName ?? "Unnamed person")} <span class="badge">${LEGACY_STATUS[v.legacyStatus]}</span></h3><p>${html(`${v.kuwaitTime} (Kuwait)`)}</p>`
+    + `${v.legacyUpdatedAt ? `<p class="muted">Last updated in legacy ${html(`${kuwaitWallClock(v.legacyUpdatedAt)} (Kuwait)`)}</p>` : ""}</li>`;
+  return `<h2>Imported from legacy StudentHub</h2><p>This is read-only history: no one schedules, cancels or evaluates these interviews here, and none is in a calendar.</p>`
+    + (list.length ? `<ol class="plain">${list.map(item).join("")}</ol>` : "<p>No legacy interviews.</p>");
+}
+
 const MODE: Readonly<Record<InterviewMode, string>> = { in_person: "In person", phone: "Phone", video: "Video" };
 const STATUS: Readonly<Record<InterviewStatus, string>> = { scheduled: "Scheduled", completed: "Completed", cancelled: "Cancelled" };
 const OUTCOME: Readonly<Record<InterviewOutcome, string>> = { passed: "Passed", not_passed: "Not passed", no_show: "Did not attend" };
@@ -170,7 +199,7 @@ ${b.seesInternal ? `<p><label for="i-${html(v.interviewId)}">Internal note (staf
 <p><label for="mode">How</label> <select id="mode" name="mode">${INTERVIEW_MODES.map((m) => `<option value="${m}">${MODE[m]}</option>`).join("")}</select></p>
 <p><label for="location">Place or link (optional)</label> <input id="location" name="location" maxlength="500"></p>
 <button class="button primary" type="submit">Schedule</button></form>` : b.canWrite ? "<p>People appear here once they are contacted, interviewing or offered.</p>" : "";
-  return `<main id="main" class="profile-main"><h1>Interviews<span class="accent">.</span></h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(storeText(b.store))}</p>${b.interviews.length ? `<ol class="plain">${b.interviews.map(item).join("")}</ol>` : "<p>No interviews yet.</p>"}${schedule}<p><a class="text-link" href="/recruit/requests/${html(b.requestId)}">Back to the request</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>Interviews<span class="accent">.</span></h1><p>${html(b.positionTitle)} · ${html(b.company)} · ${html(storeText(b.store))}</p>${b.interviews.length ? `<ol class="plain">${b.interviews.map(item).join("")}</ol>` : "<p>No interviews yet.</p>"}${b.imported ? renderImportedInterviews(b.imported) : ""}${schedule}<p><a class="text-link" href="/recruit/requests/${html(b.requestId)}">Back to the request</a></p></main>`;
 }
 
 function renderRequestInterviewDetail(b: RequestInterviewsBody, v: InterviewView): string {

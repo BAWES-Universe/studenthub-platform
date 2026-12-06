@@ -69,3 +69,33 @@ test("REC6_HTTP_PAGE pages escape every value, show internal notes only to staff
   assert.ok(mine.includes("Cashier") && mine.includes("Phone") && mine.includes("2026-11-18 10:30 (Kuwait)"));
   assert.ok(mine.includes(`<a class="text-link" href="/recruit/interviews/${INT}">Cashier</a>`), "each interview links to its detail page");
 });
+
+test("REC6_HTTP_IMPORTED legacy interviews on an imported request are read-only history with legacy's own labels; a native request has no imported key", async () => {
+  const LEG = "a23e4567-e89b-42d3-a456-426614174000", LEG2 = "b23e4567-e89b-42d3-a456-426614174000";
+  const importedStore: RecruitInterviewsStore = { ...store, forRequest: async (_p, r) => r !== REQ ? null : {
+    request: { id: REQ, position_title: "Cashier", store_name: null, org_name: "Sultan Co" }, interviews: [], cards: [], canWrite: false, seesInternal: false,
+    imported: [
+      { id: LEG, person_name: "Huda <i>", scheduled_at: "2024-03-05T10:00:00.000Z", status: "scheduled", legacy_status: 0, created_at: "2024-03-04T07:00:00.000Z", legacy_updated_at: null },
+      { id: LEG2, person_name: "Ali", scheduled_at: new Date("2024-03-06T10:00:00.000Z"), status: "cancelled", legacy_status: 2, created_at: "2024-03-04T07:00:00.000Z", legacy_updated_at: new Date("2024-03-06T06:00:00.000Z") },
+    ] } };
+  const s = createRecruitInterviews({ sessions, store: importedStore });
+  const at = async (html: boolean) => {
+    const req = Readable.from([]) as IncomingMessage;
+    req.url = `/recruit/requests/${REQ}/interviews`; req.method = "GET"; req.headers = { origin: ORIGIN, cookie: `__Host-studenthub_session=${SESSION}` };
+    let payload = "", page = "";
+    const fake = { headersSent: false, writeHead() { fake.headersSent = true; return fake; }, end(chunk?: string) { payload = chunk ?? ""; return fake; }, destroy() { return fake; } };
+    await handleRecruitInterviews(req, fake as unknown as ServerResponse, s, ORIGIN, (_s, _t, body) => { page = body; }, html);
+    return html ? page : JSON.parse(payload) as Record<string, unknown>;
+  };
+  const json = await at(false) as { imported: Record<string, unknown>[]; canWrite: boolean };
+  assert.deepEqual(json.imported, [
+    { interviewId: LEG, personName: "Huda <i>", scheduledAt: "2024-03-05T10:00:00.000Z", kuwaitTime: "2024-03-05 13:00", status: "scheduled", legacyStatus: 0, createdAt: "2024-03-04T07:00:00.000Z", legacyUpdatedAt: null },
+    { interviewId: LEG2, personName: "Ali", scheduledAt: "2024-03-06T10:00:00.000Z", kuwaitTime: "2024-03-06 13:00", status: "cancelled", legacyStatus: 2, createdAt: "2024-03-04T07:00:00.000Z", legacyUpdatedAt: "2024-03-06T06:00:00.000Z" },
+  ], "imported JSON carries legacy's own status and times");
+  assert.equal(json.canWrite, false);
+  const page = await at(true) as string;
+  // Legacy 0 is the company's request, never shown as a scheduled interview; a closed one shows legacy's update, never a close time.
+  for (const text of ["Imported from legacy StudentHub", "read-only history", "Huda &lt;i&gt;", "Requested by the company", "Rejected by staff", "Last updated in legacy 2024-03-06 09:00 (Kuwait)"]) assert.ok(page.includes(text), text);
+  for (const text of ["Huda &lt;i&gt; <span class=\"badge\">Scheduled", "/cancel\"", "/evaluate\"", 'name="cardId"', "Cancelled at", "Completed"]) assert.equal(page.includes(text), false, text);
+  assert.equal(Object.hasOwn((await call(`/recruit/requests/${REQ}/interviews`)).json!, "imported"), false, "a native request has no imported key");
+});

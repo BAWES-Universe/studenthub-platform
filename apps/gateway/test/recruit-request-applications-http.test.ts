@@ -119,7 +119,7 @@ test("REC7B_HTTP_IMPORTED an application imported from legacy is read-only histo
   const minePage = await at(`/recruit/open-requests/${REQ}`, true) as string;
   assert.ok(minePage.includes("Imported from legacy StudentHub. This is read-only history.") && !minePage.includes("/apply\""));
   who = "company";
-  const staff = await at(`/recruit/requests/${REQ}/applications`, false) as { imported?: true; canDecide: boolean };
+  const staff = await at(`/recruit/requests/${REQ}/applications`, false) as { imported?: true; canDecide: boolean; applications: unknown[] };
   assert.deepEqual([staff.imported, staff.canDecide], [true, false]);
   const staffPage = await at(`/recruit/requests/${REQ}/applications`, true) as string;
   assert.ok(staffPage.includes("Imported from legacy StudentHub. This is read-only history: no one is accepted or rejected here."));
@@ -130,6 +130,9 @@ test("REC7B_HTTP_IMPORTED an application imported from legacy is read-only histo
   assert.ok(detail.includes("Last updated in legacy") && !detail.includes("Decided"));
   assert.ok(staffPage.includes("Interview scheduled") && minePage.includes("Interview scheduled"));
   assert.equal((await at(`/recruit/requests/${REQ}/applications/${IMP}`, false) as { imported?: true }).imported, true);
+  // In JSON too, legacy's later time is named for what it is: legacyUpdatedAt, never decidedAt.
+  const [one] = staff.applications as unknown as Record<string, unknown>[];
+  assert.deepEqual([Object.hasOwn(one!, "decidedAt"), one!.legacyUpdatedAt], [false, "2024-03-02T08:00:00.000Z"]);
   // A native request and application keep their shape: no imported key at all.
   const native = (await call(`/recruit/requests/${REQ}/applications`)).json!;
   assert.equal(Object.hasOwn(native, "imported"), false);
