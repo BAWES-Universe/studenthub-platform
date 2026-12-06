@@ -5104,7 +5104,8 @@
     "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind",
     "Queue self-land Q15: a pause that comes during the last read before the merge still wins, and nothing is submitted",
     "Queue self-land Q16: an unreconciled submission holds every new one for its pull request, even at a freshly reviewed head",
-    "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head"
+    "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head",
+    "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed"
   ],
   "requirements": [
     {
@@ -36065,6 +36066,10 @@
     },
     {
       "name": "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed",
       "capabilities": []
     }
   ],
