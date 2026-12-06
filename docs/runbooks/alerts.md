@@ -34,7 +34,7 @@ platform-on-call owns every route. The on-call primary responds and the backup e
 | [job_overlap](#job_overlap) | platform-on-call | SEV-3 | Confirm the existing run progresses and renews its lease; do not start overlapping work. | Escalate to SEV-2 if the holder is stale or repeated work is refused. |
 | [job_missed](#job_missed) | platform-on-call | SEV-2 | Check scheduling and the latest scrubbed outcome, then restore the operator-managed schedule. | Escalate when a critical job misses another interval. |
 | [email_volume](#email_volume) | platform-on-call | SEV-3 | Open the admin outbox and check which classes are sending; look for a loop or a bulk send nobody planned. | Escalate to SEV-2 if the count keeps climbing past the next level the same day. |
-| [webhook_failed](#webhook_failed) | platform-on-call | SEV-3 | Check `WEBHOOK_SIGNING_KEY` (canonical base64 for 32 bytes) and the database; the email in the same run was not affected. | Escalate to SEV-2 if it fails on every run for an hour and calls stay pending. |
+| [webhook_failed](#webhook_failed) | platform-on-call | SEV-3 | Check `WEBHOOK_SIGNING_KEY` (canonical base64 for 32 bytes), the database and slow webhook endpoints; the email in the same run was not affected. | Escalate to SEV-2 if it fails on every run for an hour and calls stay pending. |
 
 ### journey_failures
 
@@ -70,7 +70,7 @@ The day's sent emails (Asia/Kuwait day) passed the daily threshold (500, as lega
 
 ### webhook_failed
 
-The webhook step of the email delivery job failed: a malformed `WEBHOOK_SIGNING_KEY`, or the webhook store. It is contained, so that run's email still went out and the job still succeeds. A failure before calls are claimed (the key, or the claim itself) leaves them due for the next run. A failure after a call was claimed (recording its outcome) leaves it leased: it is tried again once its 10-minute lease runs out, and if the receiver had already accepted it, that retry repeats the call, so receivers should drop a repeated `x-studenthub-delivery` id. Follow the `webhook_failed` table row.
+The webhook step of the email delivery job failed: a malformed `WEBHOOK_SIGNING_KEY`, the webhook store (a query past its 5-second statement timeout included), or the whole step passing its 45-second limit, at which point the job stops waiting for it. It is contained, so that run's email still went out and the job still succeeds. A failure before calls are claimed (the key, or the claim itself) leaves them due for the next run. A failure after a call was claimed (recording its outcome) leaves it leased: it is tried again once its 10-minute lease runs out, and if the receiver had already accepted it, that retry repeats the call, so receivers should drop a repeated `x-studenthub-delivery` id. Follow the `webhook_failed` table row.
 
 ## How to verify
 

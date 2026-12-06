@@ -3,7 +3,7 @@ import { deliverWithDailyStaffEmails } from '../../../packages/reports/src/index
 import { dispatchRecruitThenDeliver, type RecruitDispatchPort } from '../../../packages/comms/src/recruit-dispatch.js';
 import { dispatchPlacementsThen, type PlacementFeedPort } from '../../../packages/comms/src/placement-feed.js';
 import { queuePersonRemindersThenDeliver, type PersonRemindersPort } from '../../../packages/comms/src/person-reminders.js';
-import { deliverDueWebhooks, WEBHOOK_BATCH, WEBHOOK_BUDGET_MS, type WebhookDeliveryStore, type WebhookTransport } from '../../../packages/comms/src/webhook-delivery.js';
+import { deliverDueWebhooks, withinWebhookLimit, WEBHOOK_BATCH, WEBHOOK_BUDGET_MS, WEBHOOK_STEP_LIMIT_MS, type WebhookDeliveryStore, type WebhookTransport } from '../../../packages/comms/src/webhook-delivery.js';
 
 type Delivery = Parameters<typeof deliverWithDailyStaffEmails>;
 
@@ -15,7 +15,9 @@ type Delivery = Parameters<typeof deliverWithDailyStaffEmails>;
  * (`processDue`'s default size, oldest due first), then check the day's volume. An email queued
  * by this run goes out in this run if it fits the batch, otherwise in the next runs, in order.
  * Then, when `webhooks` is given, one batch of due webhook calls (A-23): after the email, so a slow
- * endpoint never holds email back, and only with a signing key, so staging never calls anyone.
+ * endpoint never holds email back, and only with a signing key, so staging never calls anyone. The job
+ * waits for that step at most `limitMs` (WEBHOOK_STEP_LIMIT_MS), database writes included, then
+ * cancels it and returns, so a stuck webhook claim or finish never keeps the email tick open.
  */
 export function emailDeliveryWork(deps: {
   readonly recruitDispatch: RecruitDispatchPort;
@@ -31,25 +33,26 @@ export function emailDeliveryWork(deps: {
   /**
    * Webhook calls (A-23); `master` reads WEBHOOK_SIGNING_KEY (undefined to send nothing) when this job runs.
    * Any webhook failure (a malformed key, the store, the transport) is contained: it goes to `failed`
-   * (the worker alerts webhook_failed) and never fails this job or its email. No call starts after `budgetMs`.
+   * (the worker alerts webhook_failed) and never fails this job or its email. No call starts after `budgetMs`;
+   * the job stops waiting for the step after `limitMs`.
    */
   readonly webhooks?: {
     readonly store: WebhookDeliveryStore; readonly transport: WebhookTransport; readonly master: () => Buffer | undefined;
-    readonly failed: (error: unknown) => void | Promise<void>; readonly budgetMs?: number;
+    readonly failed: (error: unknown) => void | Promise<void>; readonly budgetMs?: number; readonly limitMs?: number;
   };
   /** The clock; tests pin it. */
   readonly now?: () => Date;
-}): () => Promise<number> {
+}): (signal?: AbortSignal) => Promise<number> {
   const { service } = deps, now = deps.now ?? (() => new Date());
   const delivery = { production: service.production, configured: service.configured,
     processDue: () => service.production && service.configured ? queuePersonRemindersThenDeliver(deps.reminders, () => service.processDue(), now) : service.processDue() };
   const webhooks = deps.webhooks;
-  return async () => {
+  return async (signal?: AbortSignal) => {
     // The webhook step runs even when the email stage fails; that failure is then rethrown as before.
     let sent = 0, emailFailed = false, emailError: unknown;
     try { sent = await email(); } catch (error) { emailFailed = true; emailError = error; }
     if (webhooks) {
-      try { await deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now, WEBHOOK_BATCH, webhooks.budgetMs ?? WEBHOOK_BUDGET_MS); }
+      try { await withinWebhookLimit(step => deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now, WEBHOOK_BATCH, webhooks.budgetMs ?? WEBHOOK_BUDGET_MS, step), webhooks.limitMs ?? WEBHOOK_STEP_LIMIT_MS, signal); }
       catch (error) { try { await webhooks.failed(error); } catch { /* the alert path failing must not fail the email job either */ } }
     }
     if (emailFailed) throw emailError;

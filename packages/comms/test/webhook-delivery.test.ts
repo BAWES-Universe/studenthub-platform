@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
-import { attemptOutcome, deliverDueWebhooks, httpsWebhookTransport, webhookKey, webhookSignature, webhookSigningKey, WEBHOOK_MAX_ATTEMPTS,
+import { attemptOutcome, deliverDueWebhooks, httpsWebhookTransport, webhookKey, webhookSignature, webhookSigningKey, withinWebhookLimit, WEBHOOK_MAX_ATTEMPTS,
   type DeliveryOutcome, type DueDelivery, type WebhookCall, type WebhookDeliveryStore, type WebhookResult } from "../src/webhook-delivery.js";
 
 const MASTER = Buffer.alloc(32, 3), AT = new Date("2026-12-04T10:00:00Z");
@@ -66,6 +66,26 @@ test("WEBHOOK_DELIVER a call whose webhook changed since it was queued is given 
   const slow = rig([DUE, { ...DUE, id: "d2" }, { ...DUE, id: "d3" }], async () => { clock += 20_000; return { status: 200 }; });
   assert.equal(await deliverDueWebhooks(slow.store, slow.transport, MASTER, () => new Date(clock), 20, 30_000), 2, "the third call waits for a later run");
   assert.deepEqual(slow.sent.map(c => c.headers["x-studenthub-delivery"]), ["d1", "d2"]);
+});
+
+test("WEBHOOK_STEP_LIMIT a webhook step that does not settle in time is cancelled and rejected; no call starts once it is cancelled", async () => {
+  let seen: AbortSignal | undefined;
+  const stuck = withinWebhookLimit(signal => { seen = signal; return new Promise<number>(() => undefined); }, 20).then(() => "settled", (error: unknown) => String(error));
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([stuck, new Promise<string>(resolve => { guard = setTimeout(() => resolve("still waiting"), 500); })]);
+  clearTimeout(guard);
+  assert.match(outcome, /limit/, "the stuck step is rejected at its limit");
+  assert.equal(seen?.aborted, true, "the stuck step was told to stop");
+  assert.equal(await withinWebhookLimit(async () => 3, 1_000), 3, "a step on time keeps its result");
+  await assert.rejects(withinWebhookLimit(() => { throw new Error("bad key"); }, 1_000), /bad key/, "a step that throws at once is its own failure");
+  const outer = new AbortController();
+  const stopped = withinWebhookLimit(signal => new Promise<number>((_, reject) => signal.addEventListener("abort", () => reject(new Error("job lease lost")))), 1_000, outer.signal);
+  outer.abort();
+  await assert.rejects(stopped, /lease lost/, "the job's own cancel reaches the step");
+  const cancel = new AbortController();
+  const later = rig([DUE, { ...DUE, id: "d2" }], async () => { cancel.abort(); return { status: 200 }; });
+  assert.equal(await deliverDueWebhooks(later.store, later.transport, MASTER, () => AT, 20, 30_000, cancel.signal), 1, "the second call is not started");
+  assert.deepEqual(later.sent.map(c => c.headers["x-studenthub-delivery"]), ["d1"]);
 });
 
 test("WEBHOOK_TRANSPORT a host whose DNS answers include a private address is refused before any connection; a DNS failure is a network failure", async () => {

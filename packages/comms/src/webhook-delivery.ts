@@ -88,16 +88,43 @@ export function attemptOutcome(result: WebhookResult, attemptsBefore: number, at
 }
 
 /**
+ * The most the email job waits for its webhook step, claim and finish writes included: past it the job
+ * stops waiting, reports the step failed and returns, so a stuck database or endpoint never holds email.
+ * The step's own work is bounded too: each webhook store query has a statement timeout
+ * (WEBHOOK_STATEMENT_TIMEOUT_MS in the Postgres store), each call WEBHOOK_TIMEOUT_MS, and no call
+ * starts after the budget or once the step is cancelled.
+ */
+export const WEBHOOK_STEP_LIMIT_MS = 45_000;
+
+/**
+ * Runs one webhook step and settles within `limitMs`: on time with its result, or past it with an
+ * error, after cancelling it through the signal it was given (no further call or write is started).
+ */
+export function withinWebhookLimit<T>(step: (signal: AbortSignal) => Promise<T>, limitMs = WEBHOOK_STEP_LIMIT_MS, outer?: AbortSignal): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  outer?.addEventListener("abort", cancel, { once: true });
+  if (outer?.aborted) cancel();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { cancel(); reject(new Error(`webhook step passed its ${limitMs} ms limit`)); }, limitMs);
+  });
+  // A step that throws before returning its promise still settles here, with the timer cleared.
+  return Promise.race([new Promise<T>(resolve => resolve(step(controller.signal))), limit]).finally(() => { clearTimeout(timer); outer?.removeEventListener("abort", cancel); });
+}
+
+/**
  * Sends up to one batch of due calls; returns how many were attempted. Without a master key nothing
- * is claimed. No call is started after `budgetMs`: the rest stay leased and are sent on a later run.
+ * is claimed. No call is started after `budgetMs` or once `signal` fires: the rest stay leased and are
+ * sent on a later run.
  */
 export async function deliverDueWebhooks(store: WebhookDeliveryStore, transport: WebhookTransport, master: Buffer | undefined,
-  now: () => Date = () => new Date(), limit = WEBHOOK_BATCH, budgetMs = WEBHOOK_BUDGET_MS): Promise<number> {
-  if (!master) return 0;
+  now: () => Date = () => new Date(), limit = WEBHOOK_BATCH, budgetMs = WEBHOOK_BUDGET_MS, signal?: AbortSignal): Promise<number> {
+  if (!master || signal?.aborted) return 0;
   const started = now().getTime(), due = await store.claimDue(limit, now());
   let attempted = 0;
   for (const call of due) {
-    if (now().getTime() - started >= budgetMs) break;
+    if (signal?.aborted || now().getTime() - started >= budgetMs) break;
     if (call.endpoint === null || call.method === null) { await store.finish(call.id, { dead: call.gone === "webhook_changed" ? "webhook_changed" : "webhook_removed" }, now(), call.claim); continue; }
     const timestamp = Math.floor(now().getTime() / 1000);
     const headers = {

@@ -10,6 +10,7 @@ import { PostgresFiringSpikeStore, PostgresMorningSummaryStore } from "@studenth
 import { EmailOutboxService, FakeEmailPort } from "../../notifications/src/index.js";
 import { webhookKey, webhookSignature, type WebhookCall } from "../../comms/src/webhook-delivery.js";
 import { emailDeliveryWork } from "../../../apps/worker/src/email-delivery.js";
+import { MemoryJobRunsStore, runJob } from "../../observability/src/jobs.js";
 
 const URL = process.env.DATABASE_URL ?? "";
 let pool: pg.Pool, authz: PostgresAuthzStore, store: PostgresWebhooksStore, admin: string, other: string;
@@ -217,4 +218,43 @@ test("COMMS_WEBHOOK_DELIVERY_JOB the worker's email delivery job sends due webho
   assert.ok(call, "but the due webhook call was still sent in that run");
   assert.equal(call.headers["x-studenthub-signature"], webhookSignature(webhookKey(master, made.id), Number(call.headers["x-studenthub-timestamp"]), call.body));
   assert.equal((await store.deliveryLog(10)).find(d => d.id === queued.delivery)!.status, "delivered");
+});
+
+test("COMMS_WEBHOOK_STEP_LIMIT a stuck webhook claim or finish never holds the email job open, and the next tick runs", async () => {
+  const made = await store.create({ event: "Ticket Added", endpoint: endpoint(), method: "POST" }, admin, AT);
+  assert.ok("id" in made);
+  const queued = await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, AT);
+  assert.ok("delivery" in queued);
+  const master = Buffer.alloc(32, 6), emailStore = new PostgresEmailOutboxStore({ pool }), failures: unknown[] = [], sent: WebhookCall[] = [];
+  const work = (webhookStore: Pick<PostgresWebhooksStore, "claimDue" | "finish">, limitMs: number) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }),
+    placementFeed: { dispatch: async () => 0 }, transferPaidFeed: { dispatch: async () => 0 }, transferInitiatedFeed: { dispatch: async () => 0 },
+    service: new EmailOutboxService(emailStore, new FakeEmailPort(), false, false), summaryStore: new PostgresMorningSummaryStore({ pool }), spikeStore: new PostgresFiringSpikeStore({ pool }),
+    reminders: new PostgresPersonRemindersStore({ pool }), volumeStore: emailStore, alert: () => undefined, now: () => LATER,
+    webhooks: { store: webhookStore, transport: { send: async call => { sent.push(call); return { status: 200 }; } }, master: () => master, failed: error => { failures.push(error); }, limitMs } });
+  const jobs = new MemoryJobRunsStore();
+  const tick = (w: (signal: AbortSignal) => Promise<number>) => runJob({ name: "email_delivery", intervalMs: 60_000, work: w }, jobs, { leaseMs: 5_000 });
+
+  // A claim that never answers: the job stops waiting at its limit, reports it, and returns its email count.
+  const started = Date.now();
+  assert.equal(typeof await tick(work({ claimDue: () => new Promise(() => undefined), finish: async () => undefined }, 300)), "number");
+  assert.ok(Date.now() - started < 3_000, "the email tick closed at the webhook limit");
+  assert.match(String(failures.at(-1)), /limit/, "and the stuck step is reported as a webhook failure");
+
+  // A finish blocked by a row lock in Postgres: the store's statement timeout cancels it on the server.
+  const timed = new PostgresWebhooksStore({ connectionString: URL, statementTimeoutMs: 300 }), locker = await pool.connect();
+  try {
+    const blocked = { claimDue: async (limit: number, at: Date) => {
+      const due = await timed.claimDue(limit, at);
+      await locker.query("BEGIN"); await locker.query("SELECT 1 FROM comms_webhook_deliveries WHERE id = $1 FOR UPDATE", [queued.delivery]);
+      return due;
+    }, finish: timed.finish.bind(timed) };
+    assert.equal(typeof await tick(work(blocked, 10_000)), "number", "the job returns with the finish write cancelled");
+    assert.match(String(failures.at(-1)), /statement timeout|canceling statement/, "the cancelled write is reported, not waited on");
+    assert.ok(sent.some(c => c.headers["x-studenthub-delivery"] === queued.delivery), "the call itself went out");
+  } finally { await locker.query("ROLLBACK"); locker.release(); await timed.close(); }
+
+  // Each tick released its lease and recorded success, so the next tick runs.
+  assert.deepEqual(jobs.runs.map(r => r.outcome), ["succeeded", "succeeded"]);
+  assert.equal(typeof await tick(work(store, 10_000)), "number", "the next email tick runs");
+  assert.deepEqual(jobs.runs.map(r => r.outcome), ["succeeded", "succeeded", "succeeded"]);
 });

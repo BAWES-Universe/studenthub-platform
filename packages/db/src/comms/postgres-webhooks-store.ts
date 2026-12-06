@@ -22,11 +22,15 @@ const NAME = (alias: string, column: string) =>
   `(SELECT COALESCE(pp.display_name, p.display_name) FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = ${alias}.${column})`;
 const KUWAIT = (column: string) => `to_char(w.${column} AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD HH24:MI')`;
 
+/** Each query of a store that owns its pool is cancelled by the server past this, and abandoned by the client soon after. */
+export const WEBHOOK_STATEMENT_TIMEOUT_MS = 5_000;
+
 export class PostgresWebhooksStore {
   readonly #pool: pg.Pool; readonly #owns: boolean;
-  constructor(options: { connectionString?: string; pool?: pg.Pool } = {}) {
+  constructor(options: { connectionString?: string; pool?: pg.Pool; statementTimeoutMs?: number } = {}) {
     this.#owns = !options.pool;
-    this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl() });
+    const timeout = options.statementTimeoutMs ?? WEBHOOK_STATEMENT_TIMEOUT_MS;
+    this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl(), statement_timeout: timeout, query_timeout: timeout + 1_000 });
   }
   async close(): Promise<void> { if (this.#owns) await this.#pool.end(); }
 
