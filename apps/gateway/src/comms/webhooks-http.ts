@@ -88,7 +88,7 @@ function webhooksHtml(page: WebhooksPage, alert?: string): string {
   const live = page.webhooks.filter(w => !w.removed), removed = page.webhooks.filter(w => w.removed);
   const head = `<thead><tr><th scope="col">Event</th><th scope="col">Endpoint</th><th scope="col">Method</th><th scope="col">Created</th><th scope="col">Last changed</th><th scope="col"></th></tr></thead>`;
   return `<main><h1>Webhooks</h1><p>StudentHub calls the endpoint with JSON, signed with the webhook's key. For now only test calls are sent: StudentHub's events do not call webhooks yet. `
-    + `A call that gets no 2xx answer is tried again after 1 minute, 5 minutes, 30 minutes and 2 hours, then given up. Changing or removing a webhook stops its queued calls, except one already being sent, which still goes to the endpoint it was queued for.</p>`
+    + `A call that gets no 2xx answer is tried again after 1 minute, 5 minutes, 30 minutes and 2 hours, then given up. Changing or removing a webhook stops its queued calls, except calls the delivery job has already picked up for its current run (being sent or waiting their turn, up to about 40 seconds), which still go to the endpoint they were queued for.</p>`
     + (page.sending ? "" : `<p role="status">Calls are not sent from this environment: no signing key is set. They stay queued.</p>`)
     + (alert ? `<p role="alert">${esc(alert)}</p>` : "")
     + (live.length ? `<table>${head}<tbody>${live.map(w => row(page, w)).join("")}</tbody></table>` : `<p>No webhooks yet.</p>`)
