@@ -171,8 +171,16 @@ export async function installGate({ io, gh, repo, paths, revision, pass, files }
       if (text === null || gitBlobSha(text) !== sha) return { refused: `${file} cannot be read at the blob ${sha} the review passed` };
       texts[file] = text;
     }
+    // Card B installs only a main that descends from the installed revision,
+    // so the reviewed head and main itself must both descend from it; that is
+    // read from GitHub, never assumed.
+    const descends = [];
+    for (const [ref, what] of [[pass.head, `the reviewed head ${pass.head}`], ["main", "main"]]) {
+      const compared = await readJson(gh, `https://api.github.com/repos/${repo}/compare/${revision}...${ref}`, `the ancestry of ${what}`);
+      descends.push(compared?.status === "ahead" || compared?.status === "identical");
+    }
     const gate = selfInstallGate({
-      revision, main: pass.head, descends: true,
+      revision, main: pass.head, descends: descends.every(Boolean),
       changes: files.map((file) => ({ status: STATUS_CODE[file.status] ?? String(file.status), path: file.filename })),
       blobs: Object.fromEntries(files.map((file) => [file.filename, file.sha])),
       configs: { installed: installed[CONFIG_PATH], main: texts[CONFIG_PATH] },

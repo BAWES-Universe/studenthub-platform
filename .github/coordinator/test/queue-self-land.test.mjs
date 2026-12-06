@@ -22,7 +22,6 @@ const SELF_LAND = Object.freeze({ ...COMMITTED, queue_config_review: { ...COMMIT
 const REPO = COMMITTED.pilot_repo;
 const API = `https://api.github.com/repos/${REPO}`;
 const START = new Date("2026-12-05T10:00:00.000Z");
-const REVISION = "a".repeat(40);
 const PATHS = Object.freeze({
   checkout: "/srv/shu/studenthub-platform",
   stateDir: "/srv/shu/state",
@@ -143,7 +142,10 @@ function fakeGitHub() {
     if ((match = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(where))) {
       return TEXTS.has(match[1]) ? answer(200, { sha: match[1], encoding: "base64", content: Buffer.from(TEXTS.get(match[1])).toString("base64") }) : answer(404, { message: "Not Found" });
     }
-    if ((match = /^\/compare\/([^.]+)\.\.\.(.+)$/.exec(where))) return answer(200, gh.compare(match[1], match[2]));
+    if ((match = /^\/compare\/([^.]+)\.\.\.(.+)$/.exec(where))) {
+      if (![match[1], match[2]].every((ref) => commits.has(resolve(ref)))) return answer(404, { message: "Not Found" });
+      return answer(200, gh.compare(match[1], match[2]));
+    }
     if ((match = /^\/commits\/([0-9a-f]{40})$/.exec(where))) return answer(200, { sha: match[1], parents: commits.get(match[1]).parents.map((p) => ({ sha: p })) });
     if ((match = /^\/commits\/([0-9a-f]{40})\/check-runs/.exec(where))) return answer(200, checkRuns(match[1]));
     if ((match = /^\/commits\/([0-9a-f]{40})\/status/.exec(where))) return answer(200, { state: "success", statuses: [] });
@@ -207,7 +209,9 @@ function fakeHost({ gh = fakeGitHub(), config = SELF_LAND } = {}) {
     },
   };
   host.io = { fs: fsDouble, fetch: gh.fetch, now: () => new Date(host.clock), sleep: (ms) => { host.clock += ms; host.onSleep?.(ms); }, delay: async () => {} };
-  host.land = () => selfLandQueue({ io: host.io, paths: PATHS, config: host.config, revision: REVISION, limits: LIMITS,
+  // The installed revision: main as the host starts, unless a test moves it.
+  host.revision = gh.main;
+  host.land = () => selfLandQueue({ io: host.io, paths: PATHS, config: host.config, revision: host.revision, limits: LIMITS,
     report: async ({ result }) => { host.reports.push(renderQueueLandReport(result)); return { posted: true }; } });
   return host;
 }
@@ -414,7 +418,9 @@ test("Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and
   const host = fakeHost();
   const head = passedPull(host);
   let failures = 1;
-  host.gh.fail = (method, where) => (where.startsWith("/compare/") && failures-- > 0 ? 502 : null);
+  // The landing's own compares, not the install gate's ancestry reads.
+  const landingCompare = (h, where) => where.startsWith("/compare/") && !where.startsWith(`/compare/${h.revision}...`);
+  host.gh.fail = (method, where) => (landingCompare(host, where) && failures-- > 0 ? 502 : null);
   const first = await host.land();
   assert.equal(first.result?.outcome, "LAND_UNREADABLE", JSON.stringify(first));
   assert.equal(claimOf(host, head, 1).outcome, "LAND_UNREADABLE");
@@ -432,7 +438,7 @@ test("Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and
   // A 404 is no blip: the attempt ends LAND_ERROR, and the head is not tried again.
   const gone = fakeHost();
   passedPull(gone);
-  gone.gh.fail = (method, where) => (where.startsWith("/compare/") ? 404 : null);
+  gone.gh.fail = (method, where) => (landingCompare(gone, where) ? 404 : null);
   assert.equal((await gone.land()).result?.outcome, "LAND_ERROR");
   assert.equal((await gone.land()).skipped, "QUEUE_LAND_NONE");
   assert.equal(merges(gone.gh).length, 0);
@@ -629,4 +635,26 @@ test("Queue self-land Q17: a reconciled submission is reported as GitHub shows i
     assert.doesNotMatch(host.reports[0], /stays open/, label);
     assert.equal((await host.land()).skipped, "QUEUE_LAND_NONE", label);
   }
+});
+
+test("Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed", async () => {
+  // The installed revision is a commit main never took: the reviewed head and
+  // main both diverge from it, so Card B would refuse the merge.
+  const host = fakeHost();
+  host.revision = host.gh.commit([host.gh.main], { ...host.gh.commits.get(host.gh.main).tree });
+  const head = passedPull(host);
+  const landed = await host.land();
+  assert.equal(landed.result?.outcome, "NOT_SELF_INSTALLABLE", JSON.stringify(landed));
+  assert.match(landed.result.reason, /does not descend from the installed revision/);
+  assert.deepEqual(host.gh.writes, [], "nothing sent");
+  assert.equal(claimOf(host, head).outcome, "NOT_SELF_INSTALLABLE");
+  assert.ok(host.gh.calls.some((call) => call.startsWith(`GET /compare/${host.revision}...${head}`)), "the ancestry is read, not assumed");
+  // A revision GitHub does not know is read again later: nothing is claimed.
+  const unknown = fakeHost();
+  unknown.revision = "b".repeat(40);
+  const unknownHead = passedPull(unknown);
+  const waiting = await unknown.land();
+  assert.equal(waiting.skipped, "QUEUE_LAND_WAITING", JSON.stringify(waiting));
+  assert.equal(unknown.files.has(queueLandClaim(PATHS, PR, unknownHead, 1)), false);
+  assert.deepEqual(unknown.gh.writes, []);
 });
