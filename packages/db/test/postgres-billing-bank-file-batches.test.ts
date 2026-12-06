@@ -126,6 +126,13 @@ test("BANK_FILE_BATCH_VOID in error while still locked; changed once unlocked; i
   assert.deepEqual(err.kind === "voided" && err.manifest.voided?.reason, "prepared_in_error");
   assert.deepEqual((await batches().manifests("fin", "T-nov"))?.map((m) => [m.batchId, m.voided?.reason]), [[second.batchId, "prepared_in_error"], [first, "transfer_changed"]]);
   assert.deepEqual(await batches().void("fin", C3, "00000000-0000-4000-8000-000000000005"), { kind: "refused", code: "not_found" });
+  await transfer("T-del", "P", [["L-9", "w2", "4.000"]], "lock");
+  const d = await batches().prepare("fin", "T-del", await version("T-del"), "00000000-0000-4000-8000-000000000006");
+  const deleted = d.kind === "prepared" ? d.manifest.batchId : assert.fail();
+  await act("T-del", "delete");
+  assert.deepEqual((await batches().manifests("fin", "T-del"))?.map((m) => [m.batchId, m.voided]), [[deleted, null]], "a deleted transfer's live manifest is still listed");
+  const gone = await batches().void("fin", deleted, "00000000-0000-4000-8000-000000000007");
+  assert.equal(gone.kind === "voided" && gone.manifest.voided?.reason, "transfer_changed");
 });
 
 test("BANK_FILE_BATCH_DB the tables refuse a partial, edited, deleted or stale manifest whoever writes", async () => {

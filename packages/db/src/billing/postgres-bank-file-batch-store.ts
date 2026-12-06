@@ -136,11 +136,12 @@ export class PostgresBankFileBatchStore {
     });
   }
 
-  /** Every manifest of a transfer, newest first, live or voided; null when the transfer is missing or not the reader's to see. */
+  /** Every manifest of a transfer, newest first, live or voided; null when the transfer is missing or not the reader's to see.
+   * A deleted transfer's manifests stay listed, as `manifest` still reads them, so a live one can be found and voided. */
   async manifests(principalId: string, transferId: string): Promise<readonly BankFileManifest[] | null> {
     if (!principalId?.trim() || !TRANSFER_ID.test(transferId)) return null;
     return this.#transaction(async (client) => {
-      const t = (await client.query<{ company_id: string }>("SELECT company_id FROM pay_transfers WHERE id = $1 AND NOT deleted", [transferId])).rows[0];
+      const t = (await client.query<{ company_id: string }>("SELECT company_id FROM pay_transfers WHERE id = $1", [transferId])).rows[0];
       if (!t || !await this.#sees(client, principalId, t.company_id)) return null;
       const rows = (await client.query<BatchRow>(`SELECT ${BATCH} FROM pay_bank_file_batches WHERE transfer_id = $1 ORDER BY prepared_at DESC, id DESC`, [transferId])).rows;
       const out: BankFileManifest[] = [];
