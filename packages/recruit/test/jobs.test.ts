@@ -55,4 +55,8 @@ test("REC7_VIEW criteria are shown, never applied; only an active job without an
   assert.equal(m.jobView({ ...row, application_status: "interested" }).canApply, false);
   assert.equal(m.jobView({ ...row, status: "closed" }).canApply, false);
   assert.equal(m.jobView({ ...row, status: "draft" }).canApply, false);
+  // An imported job is legacy history: never applicable, marked with legacy's own status; a native job has no such keys.
+  const imported = m.jobView({ ...row, imported: true, legacy_status: 1 });
+  assert.deepEqual([imported.canApply, "imported" in imported && imported.imported, "legacyStatus" in imported && imported.legacyStatus], [false, true, 1]);
+  assert.deepEqual([Object.hasOwn(v, "imported"), Object.hasOwn(m.jobView({ ...row, imported: false, legacy_status: null }), "imported")], [false, false]);
 });
