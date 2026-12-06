@@ -48,18 +48,21 @@ export interface OpenRequestRow {
   readonly id: string; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly description: string; readonly position_type: string;
   readonly compensation_text: string; readonly pay_model: string | null; readonly period_start: string | null; readonly period_end: string | null; readonly location: string | null;
   readonly status: RequestStatus; readonly created_at: string | Date; readonly application_id: string | null; readonly application_status: RequestApplicationStatus | null;
+  /** True for an application imported from legacy: read-only history. */
+  readonly application_imported?: boolean;
 }
 export interface OpenRequestView {
   readonly requestId: string; readonly company: string; readonly store: string | null; readonly positionTitle: string; readonly description: string; readonly positionType: string;
   readonly pay: string; readonly payModel: string | null; readonly period: { readonly start: string; readonly end: string } | null; readonly location: string | null;
-  readonly postedAt: string; readonly application: { readonly applicationId: string; readonly status: RequestApplicationStatus } | null; readonly canApply: boolean;
+  readonly postedAt: string; readonly application: { readonly applicationId: string; readonly status: RequestApplicationStatus; readonly imported?: true } | null; readonly canApply: boolean;
 }
 export function openRequestView(row: OpenRequestRow): OpenRequestView {
   return {
     requestId: row.id, company: row.org_name, store: row.store_name, positionTitle: row.position_title, description: row.description, positionType: row.position_type,
     pay: row.compensation_text, payModel: row.pay_model, period: row.period_start && row.period_end ? { start: row.period_start, end: row.period_end } : null, location: row.location,
     postedAt: (row.created_at instanceof Date ? row.created_at : new Date(row.created_at)).toISOString(),
-    application: row.application_id && row.application_status ? { applicationId: row.application_id, status: row.application_status } : null,
+    application: row.application_id && row.application_status
+      ? { applicationId: row.application_id, status: row.application_status, ...(row.application_imported === true ? { imported: true as const } : {}) } : null,
     canApply: !row.application_id && requestTakesApplications(row.status),
   };
 }
