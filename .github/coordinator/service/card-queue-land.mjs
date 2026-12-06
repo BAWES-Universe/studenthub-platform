@@ -46,7 +46,7 @@ import { github, boundedFetch, readLandToken, readCommitChecks, updatedHeadHolds
 import { externalPolicy } from "./external-checks.mjs";
 import { reviewPasses, installablePath, selfInstallGate, CONFIG_PATH, CONTRACTS_PATH } from "./card-install.mjs";
 import { postRunReport, readCoordinatorCredentials, plainReason, reportMarker } from "./card-prepare.mjs";
-import { resolveQueueConfigReview } from "../workspace-scope.mjs";
+import { resolveQueueConfigReview } from "../queue-config-review.mjs";
 
 export const QUEUE_LAND_ATTEMPTS = 3;
 // Outcomes after which a later start could not do better at the same passed
@@ -499,11 +499,7 @@ async function defaultReport({ io, paths, limits, result }) {
 export async function selfLandQueue({ io, paths, config, revision, limits = {}, report = defaultReport, cardLanded = async () => false }) {
   if (!queueSelfLandOn(config)) return { off: true };
   let policy;
-  // self_land is read here, not by workspace-scope.mjs: that file is a
-  // person's install (card-install.mjs OWNER_ONLY_PATHS), so its key check
-  // learns self_land only when a person installs it, at activation.
-  const { self_land: _selfLand, ...reviewPolicy } = config.queue_config_review;
-  try { policy = resolveQueueConfigReview({ ...config, queue_config_review: reviewPolicy }); } catch (error) { return { skipped: "QUEUE_LAND_CONFIG", reason: error.message }; }
+  try { policy = resolveQueueConfigReview(config); } catch (error) { return { skipped: "QUEUE_LAND_CONFIG", reason: error.message }; }
   if (!policy) return { off: true };
   const repo = config?.pilot_repo;
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo ?? "")) return { skipped: "QUEUE_LAND_CONFIG", reason: "pilot_repo must name one GitHub repository" };
