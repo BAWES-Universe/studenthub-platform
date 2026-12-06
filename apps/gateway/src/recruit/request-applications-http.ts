@@ -18,7 +18,9 @@ export interface RecruitRequestApplicationsStore {
   forRequest(principalId: string, requestId: string): Promise<{ applications: readonly { id: string; person_principal_id: string; person_name: string | null; status: RequestApplicationStatus; created_at: string | Date; decided_at: string | Date | null; card_id: string | null; legacy_status?: number | null }[]; canDecide: boolean; readonly imported?: boolean } | null>;
   decide(principalId: string, applicationId: string, to: "accepted" | "rejected"): Promise<DecideResult>;
 }
-export interface RequestApplicantView { readonly applicationId: string; readonly personId: string; readonly personName: string | null; readonly status: RequestApplicationStatus; readonly appliedAt: string; readonly decidedAt: string | null; readonly cardId: string | null; readonly legacyStatus?: number }
+export interface RequestApplicantView { readonly applicationId: string; readonly personId: string; readonly personName: string | null; readonly status: RequestApplicationStatus; readonly appliedAt: string; readonly decidedAt?: string | null; readonly cardId: string | null; readonly legacyStatus?: number;
+  /** Imported rows only, in place of decidedAt: legacy's last update, a recorded update time and never a proven decision time. */
+  readonly legacyUpdatedAt?: string | null }
 export interface RecruitRequestApplications {
   board(session: string | undefined, params: URLSearchParams): Promise<RecruitResult<{ requests: readonly OpenRequestView[]; total: number; page: number; pageSize: number; q: string | null; type: string | null; applied: boolean }>>;
   request(session: string | undefined, requestId: string): Promise<RecruitResult<{ request: OpenRequestView }>>;
@@ -66,7 +68,9 @@ export function createRecruitRequestApplications(p: { sessions: Pick<SessionStor
       if (!isRecruitId(requestId)) return NOT_FOUND;
       const r = await p.store.forRequest(id, requestId.toLowerCase());
       if (!r) return NOT_FOUND;
-      return { status: 200, body: { requestId: requestId.toLowerCase(), canDecide: r.canDecide, applications: r.applications.map((a) => ({ applicationId: a.id, personId: a.person_principal_id, personName: a.person_name, status: a.status, appliedAt: iso(a.created_at), decidedAt: a.decided_at ? iso(a.decided_at) : null, cardId: a.card_id, ...(typeof a.legacy_status === "number" ? { legacyStatus: a.legacy_status } : {}) })), ...(r.imported === true ? { imported: true as const } : {}) } };
+      return { status: 200, body: { requestId: requestId.toLowerCase(), canDecide: r.canDecide, applications: r.applications.map((a) => ({ applicationId: a.id, personId: a.person_principal_id, personName: a.person_name, status: a.status, appliedAt: iso(a.created_at),
+        ...(typeof a.legacy_status === "number" ? { legacyUpdatedAt: a.decided_at ? iso(a.decided_at) : null } : { decidedAt: a.decided_at ? iso(a.decided_at) : null }),
+        cardId: a.card_id, ...(typeof a.legacy_status === "number" ? { legacyStatus: a.legacy_status } : {}) })), ...(r.imported === true ? { imported: true as const } : {}) } };
     },
     async decide(s, applicationId, to) {
       const id = await principal(s);
@@ -111,7 +115,8 @@ export function renderRequestApplicants(requestId: string, applications: readonl
 function renderRequestApplication(requestId: string, application: RequestApplicantView, imported = false): string {
   const name = application.personName ?? "Unnamed person";
   // An imported application's later time is legacy's last update, not a proven decision time.
-  const decided = application.decidedAt ? `<p>${imported ? "Last updated in legacy" : "Decided"} <time datetime="${html(application.decidedAt)}">${html(when(application.decidedAt))}</time></p>` : "";
+  const later = imported ? application.legacyUpdatedAt : application.decidedAt;
+  const decided = later ? `<p>${imported ? "Last updated in legacy" : "Decided"} <time datetime="${html(later)}">${html(when(later))}</time></p>` : "";
   const interviews = application.status === "accepted" && application.cardId ? `<p><a class="text-link" href="/recruit/requests/${html(requestId)}/interviews">Interviews</a></p>` : "";
   return `<main id="main" class="profile-main"><h1>${html(name)}<span class="accent">.</span></h1><p><span class="badge">${label(application)}</span></p><p>Applied <time datetime="${html(application.appliedAt)}">${html(when(application.appliedAt))}</time></p>${imported ? "<p>Imported from legacy StudentHub. This is read-only history.</p>" : ""}${decided}${interviews}<p><a class="text-link" href="/recruit/requests/${html(requestId)}/applications">Back to applicants</a></p></main>`;
 }

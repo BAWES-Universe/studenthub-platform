@@ -256,3 +256,42 @@ export interface OperatorReaderReads {
   /** The person's live read-only admin row, or null. */
   operatorReader(principalId: string): Promise<OperatorReaderGrant | null>;
 }
+
+// --- Read-page opt-ins ----------------------------------------------------------
+// Each read-only page that admits read-only admin is named here and switched on
+// by OPERATOR_READER_PAGES, a comma-separated list. Unset or empty, no page
+// admits it and nothing reads operator_read_access outside the Access pages.
+
+export const OPERATOR_READER_PAGES = ["operations"] as const;
+export type OperatorReaderPage = (typeof OPERATOR_READER_PAGES)[number];
+
+/** The pages switched on; an unknown page name stops startup rather than being ignored. */
+export function parseOperatorReaderPages(raw: string | undefined): ReadonlySet<OperatorReaderPage> {
+  const names = (raw ?? "").split(",").map((name) => name.trim()).filter((name) => name !== "");
+  for (const name of names) {
+    if (!(OPERATOR_READER_PAGES as readonly string[]).includes(name)) {
+      throw new Error(`OPERATOR_READER_PAGES names an unknown page: ${JSON.stringify(name)} (known: ${OPERATOR_READER_PAGES.join(", ")})`);
+    }
+  }
+  return Object.freeze(new Set(names as OperatorReaderPage[]));
+}
+
+/**
+ * The staff check one read-only page uses: staff as before, and also a live,
+ * unpaused read-only admin when this page is switched on. Staff is asked
+ * first; the reader is read only when the page is on. Use it only for a page's
+ * reads, never for a write.
+ */
+export function operatorReaderAuthority(
+  staff: { isStaff(principalId: string): Promise<boolean> },
+  readers: OperatorReadAccessReads | undefined,
+  pages: ReadonlySet<OperatorReaderPage>,
+  page: OperatorReaderPage,
+): { isStaff(principalId: string): Promise<boolean>; isReaderOnly(principalId: string): Promise<boolean> } {
+  const open = readers !== undefined && pages.has(page);
+  const reader = async (principalId: string) => open && await readers!.operatorReadAccess(principalId);
+  return {
+    async isStaff(principalId) { return (await staff.isStaff(principalId)) || await reader(principalId); },
+    async isReaderOnly(principalId) { return open && !(await staff.isStaff(principalId)) && await reader(principalId); },
+  };
+}
