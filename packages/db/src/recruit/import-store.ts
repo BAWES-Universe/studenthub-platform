@@ -141,6 +141,37 @@ export interface RecruitImportApplicationResult {
   readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
   readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportApplicationRefusal }[];
 }
+/**
+ * A legacy request interview as the importer planned it (`tools/legacy-import/src/recruit-interviews.ts`): read-only
+ * history (0466) hung on the exact imported application the same run accepted, with that application's request and
+ * person. No card, duration, mode, location or outcome: legacy records none of them on the interview. Legacy's times are
+ * kept as they are; a closed interview's time is legacy's update time, never a proven close time.
+ */
+export interface RecruitImportInterview {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly applicationUuid: string;
+  readonly applicationDigest: string;
+  readonly requestUuid: string;
+  readonly principalId: string;
+  readonly status: "scheduled" | "cancelled";
+  readonly legacyStatus: 0 | 1 | 2 | 3;
+  readonly createdAt: string;
+  readonly interviewAt: string;
+  readonly legacyUpdatedAt: string | null;
+}
+export type RecruitImportInterviewRefusal =
+  /** No imported application with this uuid, or one held with other data than this run planned. */
+  | "no_application" | "application_not_accepted"
+  /** The held application sits on another request or belongs to another person than planned. */
+  | "application_mismatch"
+  | "invalid";
+export interface RecruitImportInterviewResult {
+  readonly inserted: number;
+  readonly unchanged: number;
+  readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
+  readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportInterviewRefusal }[];
+}
 export type RecruitImportRefusal =
   /** A live record (staff-made or imported) already holds this name or phone: staff decide which stands. */
   | "duplicate_name" | "duplicate_phone"
@@ -682,6 +713,118 @@ export class PostgresRecruitImportStore {
     return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
       receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length });
   }
+
+  /**
+   * Interviews (R6). Each is checked against the imported application held under its uuid with the digest this run
+   * planned (an application held from an earlier run with other data is refused, never used), and that application's
+   * request and person must be the planned ones. No outbox row, event, notice, card or evaluation is written: the
+   * interview is history, and no native calendar reads it (they all join a card).
+   */
+  async importInterviews(rows: readonly RecruitImportInterview[]): Promise<RecruitImportInterviewResult> {
+    const refused: { legacyUuid: string; code: RecruitImportInterviewRefusal }[] = [];
+    const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
+    let inserted = 0, unchanged = 0;
+    const time = (t: string) => !Number.isNaN(Date.parse(t));
+    const usable = rows.filter((r) => {
+      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest) && LEGACY_UUID.test(r.applicationUuid) && DIGEST.test(r.applicationDigest)
+        && LEGACY_UUID.test(r.requestUuid) && typeof r.principalId === "string" && r.principalId.length > 0 && time(r.createdAt) && time(r.interviewAt)
+        && ((r.status === "scheduled") === (r.legacyUpdatedAt === null)) && (r.legacyUpdatedAt === null || time(r.legacyUpdatedAt));
+      if (!ok) refused.push({ legacyUuid: r.legacyUuid, code: "invalid" });
+      return ok;
+    });
+    const client = await this.#pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_interviews:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
+        [usable.map((r) => r.legacyUuid)]);
+      for (const row of usable) {
+        const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_interviews WHERE legacy_interview_uuid = $1", [row.legacyUuid]);
+        if (held[0]) {
+          if (held[0].legacy_digest === row.digest) unchanged++;
+          else conflicts.push({ legacyUuid: row.legacyUuid, existingDigest: held[0].legacy_digest, incomingDigest: row.digest });
+          continue;
+        }
+        const application = (await client.query<{ id: string; legacy_digest: string; request_uuid: string | null; person_principal_id: string }>(
+          `SELECT a.id, a.legacy_digest, r.legacy_request_uuid AS request_uuid, a.person_principal_id
+           FROM recruit_request_applications a JOIN recruit_requests r ON r.id = a.request_id WHERE a.legacy_application_uuid = $1 FOR SHARE OF a`, [row.applicationUuid])).rows[0];
+        if (!application) { refused.push({ legacyUuid: row.legacyUuid, code: "no_application" }); continue; }
+        if (application.legacy_digest !== row.applicationDigest) { refused.push({ legacyUuid: row.legacyUuid, code: "application_not_accepted" }); continue; }
+        if (application.request_uuid !== row.requestUuid || application.person_principal_id !== row.principalId) {
+          refused.push({ legacyUuid: row.legacyUuid, code: "application_mismatch" }); continue;
+        }
+        await client.query("SAVEPOINT recruit_import_row");
+        try {
+          await client.query(`INSERT INTO recruit_interviews(id, application_id, scheduled_at, status, legacy_interview_uuid, legacy_digest, legacy_status, created_at, closed_at)
+            VALUES($1::uuid, $2::uuid, $3::timestamptz, $4, $5, $6, $7::smallint, $8::timestamptz, $9::timestamptz)`,
+            [randomUUID(), application.id, row.interviewAt, row.status, row.legacyUuid, row.digest, row.legacyStatus, row.createdAt, row.legacyUpdatedAt]);
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          inserted++;
+        } catch (e) {
+          await client.query("ROLLBACK TO SAVEPOINT recruit_import_row");
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          if (["23514", "23503", "23502", "22021", "22P02", "22003", "22007", "22008"].includes(code(e))) refused.push({ legacyUuid: row.legacyUuid, code: "invalid" });
+          else throw e;
+        }
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally { client.release(); }
+    return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused) });
+  }
+
+  /**
+   * Imported interviews against what the run covered, as `reconcileApplications`. Live parity re-reads the persisted
+   * application, request, person, status, legacy status and times, and expects no card, duration, mode, location,
+   * scheduler, closer or evaluation. Imported interviews are read-only (0466), so `edited` means a write that went
+   * around that rule; interviews are never archived.
+   */
+  async reconcileInterviews(planned: readonly RecruitImportInterview[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    const seen = new Set<string>();
+    for (const row of planned) {
+      if (seen.has(row.legacyUuid)) throw new RecruitImportInputError("planned_ref_repeated");
+      seen.add(row.legacyUuid);
+    }
+    if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
+    const at = (c: string) => `to_char(i.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
+    const { rows } = await this.#pool.query<StoredInterview>(`SELECT i.legacy_interview_uuid AS u, i.legacy_digest AS digest, a.legacy_application_uuid AS application_uuid, a.legacy_digest AS application_digest,
+      r.legacy_request_uuid AS request_uuid, a.person_principal_id, i.status, i.legacy_status, ${at("created_at")}, ${at("scheduled_at")}, ${at("closed_at")},
+      i.card_id, i.duration_minutes, i.mode, i.location, i.scheduled_by_principal_id, i.closed_by_principal_id,
+      EXISTS (SELECT 1 FROM recruit_interview_evaluations e WHERE e.interview_id = i.id) AS evaluated
+      FROM recruit_interviews i LEFT JOIN recruit_request_applications a ON a.id = i.application_id LEFT JOIN recruit_requests r ON r.id = a.request_id
+      WHERE i.legacy_interview_uuid IS NOT NULL ORDER BY 1`);
+    const stored = new Map(rows.map((r) => [r.u, r]));
+    const p = new Map(planned.map((row) => [row.legacyUuid, row]));
+    const r = new Set(reported);
+    const sorted = (xs: Iterable<string>) => [...xs].sort();
+    const missing = sorted([...p.keys()].filter((u) => !stored.has(u)));
+    const changed = sorted([...p.values()].filter((row) => stored.has(row.legacyUuid) && stored.get(row.legacyUuid)!.digest !== row.digest).map((row) => row.legacyUuid));
+    const held = sorted([...r].filter((u) => stored.has(u)));
+    const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
+    const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
+    const edited = sorted(receipted.filter((row) => !sameInterview(row, stored.get(row.legacyUuid)!)).map((row) => row.legacyUuid));
+    const present = [...p.keys(), ...r].filter((u) => stored.has(u)).length;
+    const receiptMatchesPlan = !missing.length && !changed.length && !extra.length && !held.length;
+    return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
+      receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length });
+  }
+}
+
+interface StoredInterview {
+  readonly u: string; readonly digest: string; readonly application_uuid: string | null; readonly application_digest: string | null; readonly request_uuid: string | null; readonly person_principal_id: string | null;
+  readonly status: string; readonly legacy_status: number; readonly created_at: string; readonly scheduled_at: string; readonly closed_at: string | null;
+  readonly card_id: string | null; readonly duration_minutes: number | null; readonly mode: string | null; readonly location: string | null;
+  readonly scheduled_by_principal_id: string | null; readonly closed_by_principal_id: string | null; readonly evaluated: boolean;
+}
+/** The persisted interview against the planned one: application (uuid and digest), request, person, status, legacy status and times; nothing native on it. */
+function sameInterview(row: RecruitImportInterview, s: StoredInterview): boolean {
+  const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
+  const live = [s.application_uuid, s.application_digest, s.request_uuid, s.person_principal_id, s.status, s.legacy_status, s.created_at, s.scheduled_at, s.closed_at,
+    s.card_id, s.duration_minutes, s.mode, s.location, s.scheduled_by_principal_id, s.closed_by_principal_id, s.evaluated];
+  const plan = [row.applicationUuid, row.applicationDigest, row.requestUuid, row.principalId, row.status, row.legacyStatus, iso(row.createdAt), iso(row.interviewAt), iso(row.legacyUpdatedAt),
+    null, null, null, null, null, null, false];
+  return JSON.stringify(live) === JSON.stringify(plan);
 }
 
 interface StoredApplication {
