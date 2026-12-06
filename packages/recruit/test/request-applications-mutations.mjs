@@ -13,6 +13,9 @@ const mutations = [
   ["decision-to-recruiter", "REC7B_RULES", "return { kind, recipient: personId,", "return { kind, recipient: recruiterId ?? personId,"],
   ["open-query", "REC7B_VIEW", '!["q", "type", "applied", "page"].includes(key)', "false"],
   ["apply-twice", "REC7B_VIEW", "canApply: !row.application_id && ", "canApply: "],
+  ["unmark-imported", "REC7B_VIEW", "row.application_imported === true ? { imported: true,", "false ? { imported: true,"],
+  ["mark-native-imported", "REC7B_VIEW", "row.application_imported === true ?", "row.application_imported !== undefined ?"],
+  ["drop-legacy-status", "REC7B_VIEW", 'typeof row.application_legacy_status === "number"', "false"],
 ];
 function run(pattern, module) {
   const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {
