@@ -49,9 +49,13 @@ export interface RecruitOpenRequestRecord {
   readonly status: RequestStatus; readonly created_at: string; readonly application_id: string | null; readonly application_status: Status | null;
   /** True for an application imported from legacy (0465): read-only history. */
   readonly application_imported: boolean;
+  /** Legacy's own status on an imported application (0465), else null. */
+  readonly application_legacy_status: number | null;
 }
 export interface RecruitRequestApplicationRecord {
   readonly id: string; readonly person_principal_id: string; readonly person_name: string | null; readonly status: Status; readonly created_at: string; readonly decided_at: string | null; readonly card_id: string | null;
+  /** Legacy's own status on an imported application (0465), else null. */
+  readonly legacy_status: number | null;
 }
 export interface RecruitOpenRequestQuery { readonly q: string | null; readonly positionType: "full_time" | "part_time" | null; readonly applied: boolean; readonly page: number }
 export type RecruitRequestApplyResult = { kind: "applied"; applicationId: string } | { kind: "not_found" } | { kind: "request_not_open" } | { kind: "duplicate"; applicationId: string };
@@ -59,7 +63,7 @@ export type RecruitRequestApplicationDecideResult = { kind: "decided"; status: S
 
 const OPEN_COLUMNS = `r.id, o.name AS org_name, s.name AS store_name, r.position_title, r.description, r.position_type, r.compensation_text, r.pay_model,
  to_char(r.period_start, 'YYYY-MM-DD') AS period_start, to_char(r.period_end, 'YYYY-MM-DD') AS period_end, r.location, r.status, r.created_at, a.id AS application_id, a.status AS application_status,
- a.legacy_application_uuid IS NOT NULL AS application_imported`;
+ a.legacy_application_uuid IS NOT NULL AS application_imported, a.legacy_status AS application_legacy_status`;
 const OPEN_FROM = `recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
  LEFT JOIN recruit_request_applications a ON a.request_id = r.id AND a.person_principal_id = $1::text`;
 // A company being deleted or set inactive does not advertise.
@@ -204,7 +208,7 @@ export class PostgresRecruitRequestApplicationsStore {
     const access = await this.#access(c, principalId, request);
     if (!access.read) return null;
     const rows = (await c.query<RecruitRequestApplicationRecord>(
-      `SELECT a.id, a.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, a.status, a.created_at, a.decided_at, c.id AS card_id
+      `SELECT a.id, a.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, a.status, a.created_at, a.decided_at, c.id AS card_id, a.legacy_status
        FROM recruit_request_applications a JOIN principals p ON p.id = a.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = a.person_principal_id
        LEFT JOIN recruit_pipeline_cards c ON c.request_id = a.request_id AND c.person_principal_id = a.person_principal_id
        WHERE a.request_id = $1::uuid ORDER BY a.created_at DESC, a.id`, [requestId])).rows;

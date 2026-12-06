@@ -126,16 +126,16 @@ test("RECRUIT_IMPORT_APPLICATION_READ_ONLY: an imported application is history t
   // The person sees it among their applications, marked imported, and cannot apply again; nothing is sent.
   const mine = (await applications.board(applicant, { q: null, positionType: null, applied: true, page: 1 }))!;
   const row = mine.requests.find((r) => r.id === reqId)!;
-  assert.deepEqual([row.application_id, row.application_imported], [open, true]);
+  assert.deepEqual([row.application_id, row.application_imported, row.application_legacy_status], [open, true, 0]);
   const view = openRequestView(row);
-  assert.deepEqual([view.application, view.canApply], [{ applicationId: open, status: "applied", imported: true }, false]);
+  assert.deepEqual([view.application, view.canApply], [{ applicationId: open, status: "applied", imported: true, legacyStatus: 0 }, false]);
   assert.equal((await applications.openRequest(applicant, reqId))!.application_imported, true);
   const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
   assert.deepEqual(await applications.apply(applicant, reqId), { kind: "duplicate", applicationId: open });
   // Staff read the request's applications as imported history, and no one decides one.
   const lead = await person([{ orgId: OPS_ORG, role: "admin", scope: "subtree" }, { orgId: OPS_ORG, role: "staff", scope: "subtree" }]);
   const forRequest = (await applications.forRequest(lead, reqId))!;
-  assert.deepEqual([forRequest.imported, forRequest.canDecide, forRequest.applications.map((x) => x.status).sort()], [true, false, ["accepted", "applied"]]);
+  assert.deepEqual([forRequest.imported, forRequest.canDecide, forRequest.applications.map((x) => `${x.status}:${x.legacy_status}`).sort()], [true, false, ["accepted:2", "applied:0"]]);
   for (const to of ["accepted", "rejected"] as const) assert.deepEqual(await applications.decide(lead, open, to), { kind: "request_not_open" }, to);
   assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
   // No writer changes it, by any column; the reconcile sees a change made with the rules off.

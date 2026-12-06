@@ -8,14 +8,14 @@
 //   counts prove the read has the table's row count, not that the table was unchanged: a run is activated only on an
 //   immutable source or with snapshot proof.
 // - Status goes through the recruit lane's `legacyRequestApplicationStatus`: 0 applied; 1 (interview scheduled) and 2
-//   accepted; 3 rejected. Legacy's own value is kept beside it, so the interviews slice can tell 1 from 2. Any other
-//   value is reported, never guessed.
+//   accepted; 3 rejected. Legacy's own value is kept beside it, so history shows 1 as "Interview scheduled" apart from
+//   2 and the interviews slice can tell them apart. Any other value is reported, never guessed.
 // - Times are legacy's own, as Asia/Kuwait instants: created from `created_at` (required), and a decided application
 //   (accepted or rejected) from `updated_at`, the only later time legacy has. That is a recorded update time, not a
 //   proven decision time: activation proves it from the legacy writers or labels it as such. A required time that is
 //   missing or malformed holds the row (`bad_timestamp`).
-// - The person comes through the M-1 person map. A row for a full-timer (no candidate) has no account to apply with and
-//   is held (`no_person`). The request must be one this run accepted (the R1 plan), and its digest goes with the row.
+// - The person comes through the M-1 person map. A row for a full-timer (no candidate) has no verified person to apply as
+//   and is held under its own code (`fulltimer_subject`); no placeholder person is made. The request must be one this run accepted (the R1 plan), and its digest goes with the row.
 // - Every member of a group that would be one application (the same request and person) is held
 //   (`duplicate_application`), and no member wins by date; a row whose own ref is unusable or shared counts too.
 // - No outbox row, event, notice or pipeline card is made.
@@ -98,8 +98,10 @@ export type ApplicationIssueCode = "duplicate_ref"
   | "bad_subject"
   /** A request this run did not accept (absent, refused or held in the R1 plan). */
   | "no_request"
-  /** A candidate the M-1 person map does not hold, or a full-timer (no account to apply with). */
+  /** A candidate the M-1 person map does not hold. */
   | "no_person"
+  /** A full-timer with no candidate: no verified person to apply as, and none is made up. */
+  | "fulltimer_subject"
   /** One of several applications of the same person to the same request: all are held. */
   | "duplicate_application"
   /** A status outside legacy's own constants. */
@@ -154,7 +156,7 @@ export function planApplications(rows: readonly Row[], people: ApplicationPerson
   type Resolved = { requestUuid: string; requestDigest: string; principalId: string; key: string };
   const resolve = (row: Row): Resolved | ApplicationIssueCode => {
     const candidate = absent(row.candidate_id) ? undefined : legacyId(row.candidate_id);
-    if (!candidate) return absent(row.candidate_id) && rawRef(row.fulltimer_uuid) ? "no_person" : "bad_subject";
+    if (!candidate) return absent(row.candidate_id) && rawRef(row.fulltimer_uuid) ? "fulltimer_subject" : "bad_subject";
     const requestUuid = rawRef(row.request_uuid), requestDigest = requestUuid ? requests.get(requestUuid) : undefined;
     if (!requestUuid || !requestDigest) return "no_request";
     const principalId = people.get(candidate);

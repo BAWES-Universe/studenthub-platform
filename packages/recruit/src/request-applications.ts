@@ -50,11 +50,13 @@ export interface OpenRequestRow {
   readonly status: RequestStatus; readonly created_at: string | Date; readonly application_id: string | null; readonly application_status: RequestApplicationStatus | null;
   /** True for an application imported from legacy: read-only history. */
   readonly application_imported?: boolean;
+  /** Legacy's own status on an imported application: 1 (interview scheduled) is told apart from 2 (accepted). */
+  readonly application_legacy_status?: number | null;
 }
 export interface OpenRequestView {
   readonly requestId: string; readonly company: string; readonly store: string | null; readonly positionTitle: string; readonly description: string; readonly positionType: string;
   readonly pay: string; readonly payModel: string | null; readonly period: { readonly start: string; readonly end: string } | null; readonly location: string | null;
-  readonly postedAt: string; readonly application: { readonly applicationId: string; readonly status: RequestApplicationStatus; readonly imported?: true } | null; readonly canApply: boolean;
+  readonly postedAt: string; readonly application: { readonly applicationId: string; readonly status: RequestApplicationStatus; readonly imported?: true; readonly legacyStatus?: number } | null; readonly canApply: boolean;
 }
 export function openRequestView(row: OpenRequestRow): OpenRequestView {
   return {
@@ -62,7 +64,7 @@ export function openRequestView(row: OpenRequestRow): OpenRequestView {
     pay: row.compensation_text, payModel: row.pay_model, period: row.period_start && row.period_end ? { start: row.period_start, end: row.period_end } : null, location: row.location,
     postedAt: (row.created_at instanceof Date ? row.created_at : new Date(row.created_at)).toISOString(),
     application: row.application_id && row.application_status
-      ? { applicationId: row.application_id, status: row.application_status, ...(row.application_imported === true ? { imported: true as const } : {}) } : null,
+      ? { applicationId: row.application_id, status: row.application_status, ...(row.application_imported === true ? { imported: true as const, ...(typeof row.application_legacy_status === "number" ? { legacyStatus: row.application_legacy_status } : {}) } : {}) } : null,
     canApply: !row.application_id && requestTakesApplications(row.status),
   };
 }

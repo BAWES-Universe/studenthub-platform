@@ -58,9 +58,9 @@ test("a required time missing, or any time malformed, holds the row; nothing is 
   assert.deepEqual(codes([ap(A1, { updated_at: "garbage" })]), [`ap:${A1}:bad_timestamp`]);
 });
 
-test("a person through the M-1 map, on a request this run accepted; a full-timer has no account and is held", () => {
+test("a person through the M-1 map, on a request this run accepted; a full-timer has no verified person and is held under its own code", () => {
   for (const c of [null, "", 0, "x", -4]) assert.deepEqual(codes([ap(A1, { candidate_id: c })]), [`ap:${A1}:bad_subject`], String(c));
-  assert.deepEqual(codes([ap(A1, { candidate_id: null, fulltimer_uuid: "f1111111-ft" })]), [`ap:${A1}:no_person`]);
+  assert.deepEqual(codes([ap(A1, { candidate_id: null, fulltimer_uuid: "f1111111-ft" })]), [`ap:${A1}:fulltimer_subject`]);
   assert.deepEqual(codes([ap(A1, { candidate_id: "x", fulltimer_uuid: "f1111111-ft" })]), [`ap:${A1}:bad_subject`]);
   assert.deepEqual(codes([ap(A1, { request_uuid: "r-not-planned" })]), [`ap:${A1}:no_request`]);
   assert.deepEqual(codes([ap(A1, { request_uuid: null })]), [`ap:${A1}:no_request`]);

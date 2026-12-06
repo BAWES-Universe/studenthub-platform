@@ -31,6 +31,7 @@ test("REC7B_VIEW the board query is closed and the view offers Apply only once a
   assert.deepEqual(m.openRequestView({ ...row, application_id: APP, application_status: "applied" }).application, { applicationId: APP, status: "applied" });
   // An application imported from legacy is marked; a native one keeps its shape.
   assert.deepEqual(m.openRequestView({ ...row, application_id: APP, application_status: "accepted", application_imported: true }).application, { applicationId: APP, status: "accepted", imported: true });
+  assert.deepEqual(m.openRequestView({ ...row, application_id: APP, application_status: "accepted", application_imported: true, application_legacy_status: 1 }).application, { applicationId: APP, status: "accepted", imported: true, legacyStatus: 1 });
   assert.deepEqual(m.openRequestView({ ...row, application_id: APP, application_status: "applied", application_imported: false }).application, { applicationId: APP, status: "applied" });
   assert.equal(m.openRequestView({ ...row, status: "filled" }).canApply, false);
 });
