@@ -63,6 +63,8 @@ async function nativeJob(status: "active" | "closed") {
   await pool.query(`INSERT INTO recruit_jobs(id, request_id, position, status) VALUES($1, $2, 'Native', $3)`, [id, request, status]);
   return id;
 }
+/** Outbox rows on this file's own company only: other suites write theirs concurrently, so a global count would race. */
+const OWN_OUTBOX = "SELECT count(*)::int AS n FROM recruit_outbox o JOIN recruit_requests r ON r.id = o.request_id WHERE r.org_id = $1";
 const count = async (sql: string, params: unknown[] = []) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
 
 /** One imported request with an imported job in each legacy status, and the people for interests 41 to 43. */
@@ -78,7 +80,7 @@ async function history() {
 
 test("RECRUIT_IMPORT_JOBS: jobs and interests are read-only history with legacy's own status; never live, no free text, nothing sent", async () => {
   const h = await history();
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   const r = await store.importJobs(h.plan.jobs);
   assert.deepEqual([r.inserted, r.unchanged, r.conflicts, r.refused], [3, 0, [], []]);
   const stored = (await pool.query(`SELECT status, legacy_status, area_id, description, compensation_description, created_by_principal_id AS by, skills, position,
@@ -99,7 +101,7 @@ test("RECRUIT_IMPORT_JOBS: jobs and interests are read-only history with legacy'
   assert.deepEqual(apps.map((a) => [a.status, a.legacy_status, a.note, a.by, a.decided_at?.toISOString() ?? null]), [
     ["interested", "INTERESTED", null, null, null], ["rejected", "REJECTED", null, null, "2024-03-03T08:00:00.000Z"], ["shortlisted", "SHORTLISTED", null, null, "2024-03-03T08:00:00.000Z"],
   ]);
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   // Re-runs are unchanged; another digest for a stored uuid is held, never overwritten.
   assert.equal((await store.importJobs(h.plan.jobs)).unchanged, 3);
   assert.equal((await store.importJobInterests(interests.interests)).unchanged, 3);
@@ -168,7 +170,7 @@ test("RECRUIT_IMPORT_JOB_READ_ONLY: history the person and staff read; off the b
   assert.deepEqual([mine.status, mine.application_status, mine.imported, mine.legacy_status], ["closed", "interested", true, 1]);
   assert.equal(await jobs.get(other, jobId), null);
   // No one applies, edits or decides; nothing is sent.
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   assert.deepEqual(await jobs.apply(other, jobId, null), { kind: "job_closed" });
   assert.deepEqual(await jobs.apply(other, draftId, null), { kind: "not_found" });
   const staffJob = (await jobs.get(lead, jobId))!.job;
@@ -180,7 +182,7 @@ test("RECRUIT_IMPORT_JOB_READ_ONLY: history the person and staff read; off the b
   assert.deepEqual(list.map((a) => [a.status, a.imported, a.legacy_status]).sort(), [["interested", true, "INTERESTED"], ["shortlisted", true, "SHORTLISTED"]]);
   const open = list.find((a) => a.status === "interested")!.id;
   assert.deepEqual(await jobs.decide(lead, open, "shortlisted"), { kind: "refused", status: "interested" });
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   // Native lists and legacy history never mix: a legacy-active job (stored closed) is not a native closed job.
   const nativeClosed = await nativeJob("closed"), nativeActive = await nativeJob("active");
   const ids = async (filter: { status: "draft" | "active" | "closed" | null; history: boolean }) => (await jobs.staffList(lead, { requestId: null, ...filter }))!.map((j) => j.id);
