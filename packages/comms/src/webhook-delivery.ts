@@ -39,8 +39,9 @@ export interface WebhookTransport { send(call: WebhookCall): Promise<WebhookResu
 /**
  * A queued call the job is sending now. `endpoint` and `method` are the webhook's, null when it was
  * removed or changed since the call was queued (`gone` says which): the call is then given up unsent.
- * The webhook is checked when the run claims the call: an edit made after that, during the same run
- * (at most WEBHOOK_BUDGET_MS), does not stop the call, which goes to the destination it was queued for.
+ * The webhook is checked when the run claims the call: an edit made after that does not stop the call,
+ * which goes to the destination it was queued for. The run starts calls only within WEBHOOK_BUDGET_MS
+ * of claiming them, and a started call can take up to WEBHOOK_TIMEOUT_MS more.
  */
 export interface DueDelivery {
   readonly id: string; readonly webhookId: string; readonly event: string; readonly body: string; readonly attempts: number;
