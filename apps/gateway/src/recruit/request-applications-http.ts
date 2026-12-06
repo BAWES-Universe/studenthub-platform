@@ -102,31 +102,51 @@ export function renderOpenRequest(v: OpenRequestView): string {
 
 export function renderRequestApplicants(requestId: string, applications: readonly RequestApplicantView[], canDecide: boolean): string {
   const button = (a: RequestApplicantView, to: "accept" | "reject", label: string) => `<form method="post" action="/recruit/request-applications/${html(a.applicationId)}/${to}"><input type="hidden" name="requestId" value="${html(requestId)}"><button class="button${to === "accept" ? " primary" : ""}" type="submit">${label}</button></form>`;
-  const rows = applications.map((a) => `<li>${html(a.personName ?? "Unnamed person")} · ${STATUS[a.status]} · <time datetime="${html(a.appliedAt)}">${html(when(a.appliedAt))}</time>${canDecide && a.status === "applied" ? ` ${button(a, "accept", "Accept")} ${button(a, "reject", "Reject")}` : ""}${a.status === "accepted" && a.cardId ? ` · <a class="text-link" href="/recruit/requests/${html(requestId)}/interviews">Interviews</a>` : ""}</li>`).join("");
+  const rows = applications.map((a) => `<li><a class="text-link" href="/recruit/requests/${html(requestId)}/applications/${html(a.applicationId)}">${html(a.personName ?? "Unnamed person")}</a> · ${STATUS[a.status]} · <time datetime="${html(a.appliedAt)}">${html(when(a.appliedAt))}</time>${canDecide && a.status === "applied" ? ` ${button(a, "accept", "Accept")} ${button(a, "reject", "Reject")}` : ""}${a.status === "accepted" && a.cardId ? ` · <a class="text-link" href="/recruit/requests/${html(requestId)}/interviews">Interviews</a>` : ""}</li>`).join("");
   return `<main id="main" class="profile-main"><h1>Applicants<span class="accent">.</span></h1><p>Accepting an applicant adds them to this request's pipeline, where you can schedule an interview.</p>${rows ? `<ol>${rows}</ol>` : "<p>No one has applied yet.</p>"}<p><a class="text-link" href="/recruit/requests/${html(requestId)}">Back to the request</a></p></main>`;
 }
 
+function renderRequestApplication(requestId: string, application: RequestApplicantView): string {
+  const name = application.personName ?? "Unnamed person";
+  const decided = application.decidedAt ? `<p>Decided <time datetime="${html(application.decidedAt)}">${html(when(application.decidedAt))}</time></p>` : "";
+  const interviews = application.status === "accepted" && application.cardId ? `<p><a class="text-link" href="/recruit/requests/${html(requestId)}/interviews">Interviews</a></p>` : "";
+  return `<main id="main" class="profile-main"><h1>${html(name)}<span class="accent">.</span></h1><p><span class="badge">${STATUS[application.status]}</span></p><p>Applied <time datetime="${html(application.appliedAt)}">${html(when(application.appliedAt))}</time></p>${decided}${interviews}<p><a class="text-link" href="/recruit/requests/${html(requestId)}/applications">Back to applicants</a></p></main>`;
+}
+
 const BOARD = "/recruit/open-requests", ONE = /^\/recruit\/open-requests\/([^/]+)$/, APPLY = /^\/recruit\/open-requests\/([^/]+)\/apply$/;
-const APPLICANTS = /^\/recruit\/requests\/([^/]+)\/applications$/, DECIDE = /^\/recruit\/request-applications\/([^/]+)\/(accept|reject)$/;
+const APPLICANTS = /^\/recruit\/requests\/([^/]+)\/applications$/, APPLICATION = /^\/recruit\/requests\/([^/]+)\/applications\/([^/]+)$/, DECIDE = /^\/recruit\/request-applications\/([^/]+)\/(accept|reject)$/;
 
 export async function handleRecruitRequestApplications(req: IncomingMessage, res: ServerResponse, s: RecruitRequestApplications | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://x"), path = url.pathname;
-  const one = ONE.exec(path), apply = APPLY.exec(path), applicants = APPLICANTS.exec(path), decide = DECIDE.exec(path);
-  if (path !== BOARD && !one && !apply && !applicants && !decide) return false;
-  const back = applicants ? { href: `/recruit/requests/${encodeURIComponent(decodeSegment(applicants))}`, label: "Back to the request" } : { href: BOARD, label: "Back to open positions" };
+  const one = ONE.exec(path), apply = APPLY.exec(path), applicants = APPLICANTS.exec(path), application = APPLICATION.exec(path), decide = DECIDE.exec(path);
+  if (path !== BOARD && !one && !apply && !applicants && !application && !decide) return false;
+  if (application && req.method !== "GET") return false;
+  const requestMatch = applicants ?? application;
+  const back = requestMatch ? { href: `/recruit/requests/${encodeURIComponent(decodeSegment(requestMatch))}`, label: "Back to the request" } : { href: BOARD, label: "Back to open positions" };
   try {
     if (!s || !origin) { wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } }); return true; }
     const session = sessionCookie(req.headers.cookie);
-    if (req.method === "GET" && (path === BOARD || one || applicants)) {
+    if (req.method === "GET" && (path === BOARD || one || applicants || application)) {
       if (path === BOARD) {
         const r = await s.board(session, url.searchParams);
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, r.body.applied ? "My applications" : "Open positions", renderOpenRequests(r.body)); else errorPage(write, r.status, back);
       } else if (one) {
         const r = await s.request(session, decodeSegment(one));
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, r.body.request.positionTitle, renderOpenRequest(r.body.request)); else errorPage(write, r.status, back);
-      } else {
+      } else if (applicants) {
         const r = await s.forRequest(session, decodeSegment(applicants!));
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Applicants", renderRequestApplicants(r.body.requestId, r.body.applications, r.body.canDecide)); else errorPage(write, r.status, back);
+      } else {
+        const applicationId = decodeSegment(/^\/recruit\/requests\/[^/]+\/applications\/([^/]+)$/.exec(path)!);
+        if (!isRecruitId(applicationId)) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+        const r = await s.forRequest(session, decodeSegment(application!));
+        if (r.status !== 200) { wantsHtml ? errorPage(write, r.status, back) : sendJson(res, r); }
+        else {
+          const found = r.body.applications.find((candidate) => candidate.applicationId === applicationId.toLowerCase());
+          if (!found) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); }
+          else if (!wantsHtml) sendJson(res, { status: 200, body: { requestId: r.body.requestId, application: found } });
+          else write(200, found.personName ?? "Unnamed person", renderRequestApplication(r.body.requestId, found));
+        }
       }
       return true;
     }
