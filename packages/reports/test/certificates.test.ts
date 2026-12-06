@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CertificatesService, experienceCertificatePdf, type CertificateFacts, type CertificatesStore, type WorkHistoryRow } from "../src/index.js";
+import { arabicShown } from "./pdf-text.js";
 
 const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222", C = "33333333-3333-4333-8333-333333333333", D = "44444444-4444-4444-8444-444444444444";
 const ROWS: Record<string, CertificateFacts> = {
@@ -55,10 +56,13 @@ test("REPORTS_CERTIFICATES only staff list someone else's assignments", async ()
   assert.equal(await s.staffList("staff", "bad id!"), undefined);
 });
 
-test("REPORTS_CERTIFICATES the name prints in Latin letters; one in Arabic only leaves the name line out", () => {
-  const words = text(experienceCertificatePdf({ name: "Alia علياء Badr", company: "Sultan Center", store: "Avenues", from: "2026-01-01", to: "2026-02-01" }));
-  assert.ok(words.includes("Alia Badr"));
-  const arabic = text(experienceCertificatePdf({ name: "علياء", company: "Sultan Center", store: "Avenues", from: "2026-01-01", to: "2026-02-01" }));
-  assert.ok(arabic.includes("Awarded to") && arabic.includes("Sultan Center"));
-  assert.ok(!/\| \|/.test(arabic));
+test("REPORTS_CERTIFICATES names, companies and stores print in Latin and Arabic; letters no font has are left out", () => {
+  const mixed = experienceCertificatePdf({ name: "Alia علياء Badr", company: "Sultan Center", store: "Avenues ☃", from: "2026-01-01", to: "2026-02-01" });
+  assert.deepEqual(arabicShown(mixed), ["ءايلع"], "the Arabic part of the name prints");
+  const words = text(mixed);
+  assert.ok(words.includes("Alia  |  Badr"), "the Latin parts print on either side");
+  assert.ok(words.split(" | ").includes("Avenues"), "the snowman is dropped and the gap closed");
+  const arabic = experienceCertificatePdf({ name: "علياء", company: "مركز سلطان", store: "الأفنيوز", from: "2026-01-01", to: "2026-02-01" });
+  assert.ok(text(arabic).includes("Awarded to"));
+  assert.deepEqual(arabicShown(arabic), ["ءايلع", "ناطلس زكرم", "زوينفألا"], "an Arabic name, company and store print");
 });

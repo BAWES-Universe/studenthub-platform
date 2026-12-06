@@ -1450,7 +1450,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built: the finance-scoped list of transfers by bank file stage, linking to their lines and bank payments; making, retrieving and sending a bank file (prepared-once manifest, bank-file contract section 6) not built"
+          "note": "partly built: the finance-scoped list of transfers by bank file stage, linking to their lines and bank payments; the prepared-once manifest of a locked transfer's lines (bank-file contract section 6, prepare half) is stored but dormant, with no page; rendering a bank format, retrieving and sending a bank file not built"
         },
         "verified": {
           "state": "open"
