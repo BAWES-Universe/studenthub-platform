@@ -21,4 +21,5 @@ export type {
   RecruitImportFulltimer, RecruitImportReconciliation, RecruitImportRequest, RecruitImportRequestReconciliation, RecruitImportRefusal, RecruitImportResult,
   RecruitImportSuggestion, RecruitImportSuggestionRefusal, RecruitImportSuggestionResult,
   RecruitImportInvitation, RecruitImportInvitationRefusal, RecruitImportInvitationResult,
+  RecruitImportApplication, RecruitImportApplicationRefusal, RecruitImportApplicationResult,
 } from "./import-store.js";

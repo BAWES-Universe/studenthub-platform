@@ -63,6 +63,12 @@ Lease extension, 2026-12-06 (orchestrator, recruit import R4: legacy invitations
 - the invitations store marks a person's invitations on an imported request (`mine`: `imported`) and returns a request's invitations with `imported` (`forRequest` now returns `{ invitations, imported }`); `invitationView` gives an imported invitation no answer and `imported: true` (a native one has no such key); `apps/gateway/src/recruit/invitations-http.ts` shows imported invitations as read-only history and, on an imported request, offers no invite or withdraw (the store already refused both)
 - `packages/db/test/postgres-recruit-import-invitations.test.ts` (new), the `forRequest` caller in `postgres-recruit-invitations.test.ts` and the gateway invitations test stub
 
+Lease extension, 2026-12-06b (orchestrator, recruit import R7b: legacy request applications, before R6 because every legacy interview names its application), additive except where named. The cutover lane owns this slice:
+- migration 0465: `recruit_request_applications.legacy_digest` and `legacy_status` (0 applied, 1 interview scheduled or 2 accepted shown as accepted, 3 rejected), present only on imported applications (`legacy_application_uuid`); an imported application sits only on an imported request and never changes, by any column
+- `importApplications` / `reconcileApplications` in `packages/db/src/recruit/import-store.ts`, with their type exports; no outbox row, event, pipeline card or notice is written
+- the request-applications store marks a person's imported application (`application_imported` on the board and one request) and returns `imported` with a request's applications (`forRequest`); `openRequestView` gives an imported application `imported: true` (a native one has no such key); `apps/gateway/src/recruit/request-applications-http.ts` shows imported applications as read-only history to the person and, on an imported request, to staff (no decision was ever offered there)
+- `packages/db/test/postgres-recruit-import-applications.test.ts` (new), and the gateway and view tests for applications
+
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
 Excludes: workflows, `.github/coordinator/**`, `apps/gateway/src/index.ts`, `web-ui.ts`, any payroll path (GPT pay lease), any other lane's package.
