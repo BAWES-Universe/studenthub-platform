@@ -20,8 +20,12 @@ import { workCopyFor, type WorkCopy } from "./copy.js";
 
 const LEAVE = "/me/work/leave", EXPENSES = "/me/work/expenses";
 const ROUTE = /^\/me\/work\/(?:(leave)(?:\/([0-9a-f-]{36})\/(withdraw))?|(expenses)(?:\/([0-9a-f-]{36})(?:\/(withdraw))?)?)$/;
-/** The longest field is a 4000-character description; in Arabic, form-encoded, that is up to 24 KB. */
-export const STAFF_REQUEST_FORM_LIMIT = 32 * 1024;
+/**
+ * The longest fields are a 4000-character description and a 225-character supplier. Form-encoded, a character
+ * from U+0800 up (Chinese, for example) takes 9 bytes (%XX three times), so the worst case is about 38 KB;
+ * 48 KB leaves room for the other fields.
+ */
+export const STAFF_REQUEST_FORM_LIMIT = 48 * 1024;
 
 type ErrorPage = readonly [string, string];
 const en = {
@@ -299,6 +303,9 @@ export async function handleStaffRequestPages(req: IncomingMessage, res: ServerR
     const form = await readForm(req, expenseId ? ["revision", ...EXPENSE_FIELDS] : EXPENSE_FIELDS, STAFF_REQUEST_FORM_LIMIT);
     if (!form) { write(res, ...plain(400, ...t.badForm, c)); return true; }
     if (expenseId) {
+      // My expenses edits only the person's own: the service lets an admin edit anyone's, which this page never offers.
+      const own = await svc.expense(actor, expenseId);
+      if (own.kind !== "expense" || own.expense.staffId !== actor) { write(res, ...plain(own.kind === "refused" && own.code === "forbidden" ? 403 : 404, ...(own.kind === "refused" && own.code === "forbidden" ? t.staffOnly : t.notFound), c)); return true; }
       const result = await svc.editExpense(actor, expenseId, revisionOf(form.revision), expenseInput(form));
       if (result.kind === "edited") { redirect(res, `${EXPENSES}/${expenseId}?done=saved`); return true; }
       if (result.code === "forbidden") { forbidden(); return true; }
