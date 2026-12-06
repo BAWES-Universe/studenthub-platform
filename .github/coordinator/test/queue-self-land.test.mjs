@@ -212,7 +212,7 @@ function fakeHost({ gh = fakeGitHub(), config = SELF_LAND } = {}) {
   host.io = { fs: fsDouble, fetch: gh.fetch, now: () => new Date(host.clock), sleep: (ms) => { host.clock += ms; host.onSleep?.(ms); }, delay: async () => {} };
   // The installed revision: main as the host starts, unless a test moves it.
   host.revision = gh.main;
-  host.land = () => selfLandQueue({ io: host.io, paths: PATHS, config: host.config, revision: host.revision, limits: LIMITS,
+  host.land = () => selfLandQueue({ io: host.io, paths: PATHS, config: host.config, revision: host.revision, limits: LIMITS, cardLanded: host.cardLanded,
     report: async ({ result }) => { host.reports.push(renderQueueLandReport(result)); return { posted: true }; } });
   return host;
 }
@@ -721,4 +721,50 @@ test("Queue self-land Q19: coordinator code main gains during the landing, carri
   const later = await host.land();
   assert.equal(later.result?.outcome, "NOT_SELF_INSTALLABLE", JSON.stringify(later));
   assert.equal(merges(host.gh).length, 0, "still nothing merged");
+});
+
+test("Queue self-land Q20: a queue that keeps a card Card B finds landed is refused before any landing work", async () => {
+  const host = fakeHost();
+  const asked = [];
+  host.cardLanded = async (io, paths, id) => { asked.push(id); return true; };
+  const head = passedPull(host);
+  const landed = await host.land();
+  assert.equal(landed.result?.outcome, "NOT_SELF_INSTALLABLE", JSON.stringify(landed));
+  assert.match(landed.result.reason, /already landed/);
+  assert.ok(asked.length > 0, "the landed set is read the way Card B reads it");
+  assert.deepEqual(host.gh.writes, []);
+  assert.equal(claimOf(host, head).outcome, "NOT_SELF_INSTALLABLE");
+});
+
+test("Queue self-land Q21: under the lock, another worker's unreconciled submission holds the merge, and a check still running leaves a later attempt", async () => {
+  // Another worker records a submission for the same pull request, at another
+  // head, after this landing passed its gate.
+  const host = fakeHost();
+  const head = passedPull(host);
+  let reads = 0;
+  host.gh.onRequest = (method, where) => {
+    if (method === "GET" && where.includes("/check-runs") && ++reads === 1) {
+      host.put(`${PATHS.stateDir}/card-queue-land-pr${PR}-${sha(77)}-1.json`, JSON.stringify({ pr: PR, head: sha(77), attempt: 1, submitted_head: sha(77) }));
+    }
+  };
+  const held = await host.land();
+  assert.equal(held.result?.outcome, "LAND_UNREADABLE", JSON.stringify(held));
+  assert.match(held.result.reason, /not reconciled yet/);
+  assert.equal(merges(host.gh).length, 0, "nothing submitted");
+  assert.equal(claimOf(host, head).submitted_head, undefined, "this attempt never recorded a submission");
+  // A check that goes back to running at the last read under the lock ends
+  // the attempt for a later start, not the head.
+  const rerun = fakeHost();
+  const rerunHead = passedPull(rerun);
+  let checkReads = 0;
+  rerun.gh.onRequest = (method, where) => {
+    if (method === "GET" && where.includes(`/commits/${rerunHead}/check-runs`) && ++checkReads === LIMITS.queueLand.greenReads + 1) rerun.gh.checks.set(rerunHead, "pending");
+  };
+  const first = await rerun.land();
+  assert.equal(first.result?.outcome, "LAND_UNREADABLE", JSON.stringify(first));
+  assert.equal(merges(rerun.gh).length, 0);
+  rerun.gh.onRequest = null;
+  rerun.gh.green(rerunHead);
+  const second = await rerun.land();
+  assert.equal(second.result?.outcome, "MERGED", JSON.stringify(second));
 });

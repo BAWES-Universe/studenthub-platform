@@ -166,7 +166,7 @@ export async function mainCoordinatorInstalled(gh, repo, revision) {
 // as the changes, and its own claim as the one review. Checks are the
 // landing's to judge, so they read green here. Returns { ok }, { transient,
 // reason } (read again later; nothing claimed), or { refused }.
-export async function installGate({ io, gh, repo, paths, revision, pass, files }) {
+export async function installGate({ io, gh, repo, paths, revision, pass, files, cardLanded = async () => false }) {
   try {
     if (!SHA_RE.test(revision ?? "")) return { transient: true, reason: "the installed revision is unknown" };
     const installed = {};
@@ -196,13 +196,17 @@ export async function installGate({ io, gh, repo, paths, revision, pass, files }
     const mainWhy = await mainCoordinatorInstalled(gh, repo, revision);
     if (mainWhy && !/does not descend/.test(mainWhy)) return { transient: true, reason: mainWhy };
     descends.push(!mainWhy);
+    // The cards Card B would find landed, read the way it reads them.
+    const nextScope = (() => { try { return JSON.parse(texts[CONFIG_PATH])?.dispatch_scope?.issue_ids; } catch { return null; } })();
+    const landed = [];
+    for (const id of Array.isArray(nextScope) ? nextScope : []) if (await cardLanded(io, paths, id)) landed.push(id);
     const gate = selfInstallGate({
       revision, main: pass.head, descends: descends.every(Boolean),
       changes: files.map((file) => ({ status: STATUS_CODE[file.status] ?? String(file.status), path: file.filename })),
       blobs: Object.fromEntries(files.map((file) => [file.filename, file.sha])),
       configs: { installed: installed[CONFIG_PATH], main: texts[CONFIG_PATH] },
       contractTexts: { installed: installed[CONTRACTS_PATH], main: texts[CONTRACTS_PATH] },
-      passes: [pass], landed: [], checks: { green: true },
+      passes: [pass], landed, checks: { green: true },
     });
     if (gate.ok) return { ok: true };
     if (gate.transient) return { transient: true, reason: gate.reason };
@@ -251,7 +255,7 @@ async function waitGreen(io, gh, { repo, pr, head, external, deadline, limits })
 }
 
 // One landing of one passed head. Returns { outcome, ... }; never throws.
-export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, external, limits, landLock, paused, revision = null, submitting = () => {} }) {
+export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, external, limits, landLock, paused, revision = null, heldElsewhere = () => null, submitting = () => {} }) {
   const pr = pull.number;
   // Whether GitHub's last answer was a server error, a rate limit or no
   // answer at all: an error it ends in is then LAND_UNREADABLE, which leaves
@@ -273,7 +277,7 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
   try {
     if (landHead !== pass.head) {
       const why = await updatedHeadHolds(gh, { repo, passed: pass.head, head: landHead });
-      if (why) stop("LAND_HEAD_MISMATCH", `pull request #${pr} is at ${landHead}, not the passed ${pass.head} or a merge of main into it: ${why}`);
+      if (why) stop(lastCall.transient ? "LAND_UNREADABLE" : "LAND_HEAD_MISMATCH", `pull request #${pr} is at ${landHead}, not the passed ${pass.head} or a merge of main into it: ${why}`);
     }
     await filesHeld(gh, repo, pr, landHead, pass.files);
     const deadline = io.now().getTime() + limits.waitMs;
@@ -320,7 +324,8 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
       }
       await filesHeld(gh, repo, pr, landHead, pass.files);
       const last = await readCommitChecks(gh, repo, landHead, external);
-      if (last.green !== true) stop(last.red?.length ? "PR_OPENED_CI_RED" : "LAND_ERROR", `right before the merge the checks of ${landHead} are not green: ${last.red?.join(", ") ?? last.note}`);
+      // Only a red check ends the head; one still running leaves it a later attempt.
+      if (last.green !== true) stop(last.red?.length ? "PR_OPENED_CI_RED" : "LAND_UNREADABLE", `right before the merge the checks of ${landHead} are not green: ${last.red?.join(", ") ?? last.note}`);
       // Right before the write: no pause, and still the very pull request
       // this landing took: open, ready, same repository and base, the queue
       // label alone, at the head it checked.
@@ -328,6 +333,10 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
       const now = await readJson(gh, `https://api.github.com/repos/${repo}/pulls/${pr}`, `pull request #${pr}`);
       if (now.head?.sha !== landHead) stop("LAND_HEAD_MISMATCH", `pull request #${pr} moved to ${now.head?.sha ?? "an unknown head"} right before the merge of ${landHead}`);
       if (!landablePull(now, repo, policy) || now.head?.ref !== pull.head.ref) stop("LAND_NOT_ELIGIBLE", `pull request #${pr} is no longer an open, ready queue config pull request into main from ${pull.head.ref}`, observedState(now));
+      // Another worker's submission for this pull request, at any head, that
+      // is not reconciled yet holds this one, read again under the lock.
+      const heldBy = heldElsewhere();
+      if (heldBy) stop("LAND_UNREADABLE", `right before the merge of #${pr}: ${heldBy}`);
       // That read was awaited: a pause that came during it still wins.
       if (paused()) return done("LAND_PAUSED", { reason: "the pause file appeared right before the merge was submitted; nothing was merged" });
       // The head about to be submitted is on record first, so a merge whose
@@ -345,7 +354,7 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
         // GitHub's own yes is a merge even unread back.
         if (sent?.status === 200 && sent.body?.merged === true && SHA_RE.test(sent.body?.sha ?? "")) return done("MERGED", { merge_commit: sent.body.sha, rounds: round });
         // A definite no, unread back, is no merge; anything else may be one.
-        if (sent && !transientStatus(sent.status)) stop("LAND_UNREADABLE", `the squash merge of #${pr} at ${landHead} was refused (HTTP ${sent.status}) and the pull request could not be read back: ${error.message}`);
+        if (sent && sent.status >= 400 && !transientStatus(sent.status)) stop("LAND_UNREADABLE", `the squash merge of #${pr} at ${landHead} was refused (HTTP ${sent.status}) and the pull request could not be read back: ${error.message}`);
         return done(MERGE_UNRESOLVED, { submitted_head: landHead, reason: `the merge call for #${pr} at ${landHead} ${sent ? `answered HTTP ${sent.status}` : "got no answer"} and the pull request could not be read back (${error.message}); a later start reconciles it from GitHub before anything else` });
       }
       if (after.merged === true && after.head?.sha === landHead && SHA_RE.test(after.merge_commit_sha ?? "")) {
@@ -475,7 +484,7 @@ async function defaultReport({ io, paths, limits, result }) {
 // One self-landing per start, at most. Returns { off } when it is not on,
 // { skipped, reason } when nothing was landed, { paused } when the pause file
 // appeared, or { result } for an attempt that ended and was reported.
-export async function selfLandQueue({ io, paths, config, revision, limits = {}, report = defaultReport }) {
+export async function selfLandQueue({ io, paths, config, revision, limits = {}, report = defaultReport, cardLanded = async () => false }) {
   if (!queueSelfLandOn(config)) return { off: true };
   let policy;
   try { policy = resolveQueueConfigReview(config); } catch (error) { return { skipped: "QUEUE_LAND_CONFIG", reason: error.message }; }
@@ -536,7 +545,9 @@ export async function selfLandQueue({ io, paths, config, revision, limits = {}, 
     try {
       const files = await readJson(gh, `https://api.github.com/repos/${repo}/pulls/${pull.number}/files?per_page=${GITHUB_PAGE}`, `the files of #${pull.number}`);
       const why = reviewedFilesHeld(files, pass.files);
-      gate = why ? { ok: true } : await installGate({ io, gh, repo, paths, revision, pass, files });
+      // A file list that is not what the review passed ends the head here,
+      // never passed through ungated to the landing.
+      gate = why ? { delta: why } : await installGate({ io, gh, repo, paths, revision, pass, files, cardLanded });
     } catch (error) {
       gate = { transient: true, reason: error.message };
     }
@@ -551,8 +562,11 @@ export async function selfLandQueue({ io, paths, config, revision, limits = {}, 
       if (error?.code === "EEXIST") continue;
       return { skipped: "QUEUE_LAND_UNREADABLE", reason: `${claim} cannot be written: ${error?.code ?? error?.message}` };
     }
-    const ended = gate.refused ? { outcome: "NOT_SELF_INSTALLABLE", pr: pull.number, head: pass.head, reason: gate.refused }
+    const ended = gate.delta ? { outcome: "LAND_DELTA_CHANGED", pr: pull.number, head: pass.head, reason: `pull request #${pull.number} no longer holds exactly what the review passed: ${gate.delta}` }
+      : gate.refused ? { outcome: "NOT_SELF_INSTALLABLE", pr: pull.number, head: pass.head, reason: gate.refused }
       : await landQueuePull({ io, gh, repo, pull, pass, policy, external, limits: land, landLock: paths.landLock ?? LAND_LOCK, paused, revision,
+        heldElsewhere: () => (unresolvedClaims(io, paths).some((entry) => Number(entry.match[1]) === pull.number && entry.file !== path.basename(claim))
+          ? "an earlier merge submission for it is not reconciled yet" : null),
         submitting: (head) => writeRecord(io, claim, { ...claimed, submitted_head: head, submitted_at: io.now().toISOString() }) });
     if (ended.outcome === "LAND_PAUSED") {
       // Nothing was merged: the attempt is given back for after the pause.
