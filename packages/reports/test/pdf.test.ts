@@ -3,6 +3,7 @@ import test from "node:test";
 import { deflateSync } from "node:zlib";
 import { buildPdf, encodable, fitText, PdfPage, PHOTO_MAX_SIDE, PNG_MAX_PIXELS, readImage, readJpeg, readPng, textWidth, writable } from "../src/pdf.js";
 import { cardNumberText, idCardsPdf, longDate } from "../src/id-card-pdf.js";
+import { arabicShown } from "./pdf-text.js";
 
 const latin = (b: Buffer) => b.toString("latin1");
 
@@ -49,14 +50,6 @@ test("REPORTS_PDF Latin is WinAnsi in Helvetica, Arabic is drawn in the embedded
   assert.ok(!text.includes("/Type0"), "no Arabic, no embedded font");
 });
 
-/** The text each Arabic TJ on the page stands for, in drawing order, read back through the document's ToUnicode map. */
-function arabicShown(pdf: Buffer): string[] {
-  const text = latin(pdf), map = new Map<string, string>();
-  const blocks = [...text.matchAll(/beginbfchar\n([\s\S]*?)\nendbfchar/g)].map(m => m[1]!).join("\n");
-  for (const m of blocks.matchAll(/<([0-9a-f]{4})> <([0-9a-f]*)>/g)) map.set(m[1]!, String.fromCharCode(...(m[2]!.match(/.{4}/g) ?? []).map(h => parseInt(h, 16))));
-  return [...text.matchAll(/\/A[12] [\d.]+ Tf \[([^\]]*)\] TJ/g)].map(m => [...m[1]!.matchAll(/<([0-9a-f]{4})>/g)].map(g => map.get(g[1]!) ?? "?").join(""));
-}
-
 test("REPORTS_PDF_ARABIC Arabic embeds Noto Naskh Arabic once, with widths and a ToUnicode map; marks sit on their letter", () => {
   const page = new PdfPage(300, 100).text(10, 50, "Ali علي", 12, [0, 0, 0]).text(10, 20, "سَلام", 12, [0, 0, 0], "bold");
   const pdf = buildPdf([page, new PdfPage(300, 100).text(10, 50, "علي", 12, [0, 0, 0])], "t");
@@ -68,7 +61,7 @@ test("REPORTS_PDF_ARABIC Arabic embeds Noto Naskh Arabic once, with widths and a
   assert.match(text, /\/FontFile2 \d+ 0 R/); assert.match(text, /\/Length1 \d+ \/Filter \/FlateDecode/);
   assert.ok(text.includes("(Ali ) Tj /A1 12 Tf ["), "Latin in Helvetica, then the Arabic in the same text object");
   // Drawn left to right: the reading order reversed, letter by letter, each mark after its letter.
-  assert.deepEqual(arabicShown(pdf), ["يلع", "ملاسَ", "يلع"]);
+  assert.deepEqual(arabicShown(pdf), ["يلع", "مالسَ", "يلع"], "lam-alef's text is stored backwards like the rest of the line");
   assert.match(text, /<[0-9a-f]{4}> ([\d.]+) <[0-9a-f]{4}> -\1\]/, "the fatha is moved back over its letter and the pen returns");
   assert.equal(textWidth("علي", 10), textWidth("علي", 10), "stable");
   assert.ok(textWidth("علي", 10) > 0 && textWidth("Ali علي", 10) > textWidth("Ali ", 10));
@@ -81,7 +74,7 @@ test("REPORTS_PDF_ARABIC a glyph drawn for two texts has a code for each; a line
   const text = latin(pdf);
   assert.deepEqual(arabicShown(pdf).slice(0, 1), ["۱ ١"], "an Arabic-Indic and an Eastern Arabic-Indic digit share a glyph but come back as typed");
   assert.match(text, /\/CIDToGIDMap \d+ 0 R/, "the shared glyph's further code is mapped to it");
-  assert.deepEqual(arabicShown(pdf).slice(1), ["لاَ لَا"], "a mark typed inside lam-alef comes back where it was typed");
+  assert.deepEqual(arabicShown(pdf).slice(1), ["الَ اَل"], "a mark typed inside lam-alef comes back where it was typed");
   assert.ok(text.includes("(Excel 123) Tj"), "a Latin-only line in a right-to-left paragraph keeps right-to-left word order");
 });
 
@@ -183,6 +176,22 @@ test("REPORTS_ID_CARD_PDF two pages per card with the card's details, no civil I
   for (const s of ["(No. 000017)", "(Alia Badr)", "(Employee ID C00042)", "(Sultan Center)", "(Avenues)", "(19 February 2027)", "(No. 000018)", "(28 February 2027)", "(contact@bawes.net)"])
     assert.ok(text.includes(`${s} Tj`), s);
   assert.equal(text.match(/\/Subtype \/Image/g)?.length, 1, "only the first card has a photo");
+  assert.deepEqual(arabicShown(pdf), ["دمحم يلع"], "the Arabic name prints, right to left");
   assert.doesNotMatch(text, /Civil|civil/);
   assert.throws(() => idCardsPdf([]), /no cards/);
+});
+
+test("REPORTS_ID_CARD_PDF Arabic names, companies and stores print; a long one is cut; letters no font has are left out", () => {
+  const card = (name: string, company: string, store: string) => idCardsPdf([{ name, employeeId: null, cardNumber: 18, expiresOn: "2027-02-28", placement: { company, store } }]);
+  const arabic = card("علي محمد", "مركز سلطان", "الأفنيوز");
+  assertWellFormed(arabic);
+  assert.deepEqual(arabicShown(arabic), ["دمحم يلع", "ناطلس زكرم", "زوينفألا"], "an Arabic name, company and store print");
+  const mixed = card("Ali علي Badr", "Sultan Center", "Avenues ☃");
+  assert.deepEqual(arabicShown(mixed), ["يلع"], "the Arabic part of a mixed name prints");
+  for (const s of ["(Ali ) Tj", "( Badr) Tj", "(Sultan Center) Tj", "(Avenues) Tj"]) assert.ok(latin(mixed).includes(s), s);
+  assert.ok(!latin(mixed).includes("\u2603") && !/\(Avenues \) Tj/.test(latin(mixed)), "the snowman is dropped and the gap closed");
+  const long = card("علي محمد عبدالله عبدالرحمن الصباح المطوع الكبير جدا جدا", "مركز سلطان", "الأفنيوز");
+  const [name] = arabicShown(long);
+  assert.ok(name!.endsWith("دمحم يلع") && name!.length < 50, "the name keeps its start and is cut");
+  assert.ok(latin(long).includes("(\\205) Tj"), "with an ellipsis");
 });
