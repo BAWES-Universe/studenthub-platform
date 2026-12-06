@@ -95,3 +95,48 @@ test("REC7B_MY_APPLICATIONS a person's own applications page lists each request 
     assert.ok((await call("/recruit/open-requests?applied=1", { html: true })).page!.body.includes("You have not applied to a position yet."));
   } finally { store.board = original; store.openRequest = originalOne; }
 });
+
+test("REC7B_HTTP_IMPORTED an application imported from legacy is read-only history: marked for the person, and no decision for staff", async () => {
+  const IMP = "b23e4567-e89b-42d3-a456-426614174000";
+  const importedRow: OpenRequestRow = { ...row, status: "filled", application_id: IMP, application_status: "accepted", application_imported: true, application_legacy_status: 1 };
+  const imported: RecruitRequestApplicationsStore = {
+    ...store,
+    openRequest: async (_p, id) => (id === REQ ? importedRow : null),
+    forRequest: async (p, id) => (id === REQ && p !== "stranger" ? { canDecide: false, imported: true, applications: [{ id: IMP, person_principal_id: "noor", person_name: "Noor", status: "accepted", created_at: "2024-03-01T07:00:00Z", decided_at: "2024-03-02T08:00:00Z", card_id: null, legacy_status: 1 }] } : null),
+  };
+  const s = createRecruitRequestApplications({ sessions: { get: async (id) => (id === SESSION ? { id, personId: who } : undefined) }, store: imported });
+  const at = async (path: string, html: boolean) => {
+    const req = Readable.from([]) as IncomingMessage;
+    req.url = path; req.method = "GET"; req.headers = { origin: ORIGIN, cookie: `__Host-studenthub_session=${SESSION}` };
+    let payload = "", page = "";
+    const fake = { headersSent: false, writeHead() { fake.headersSent = true; return fake; }, end(chunk?: string) { payload = chunk ?? ""; return fake; }, destroy() { return fake; } };
+    await handleRecruitRequestApplications(req, fake as unknown as ServerResponse, s, ORIGIN, (_s, _t, body) => { page = body; }, html);
+    return html ? page : JSON.parse(payload) as Record<string, unknown>;
+  };
+  who = "noor";
+  const mine = await at(`/recruit/open-requests/${REQ}`, false) as { request: { application: { imported?: true; legacyStatus?: number }; canApply: boolean } };
+  assert.deepEqual([mine.request.application.imported, mine.request.application.legacyStatus, mine.request.canApply], [true, 1, false]);
+  const minePage = await at(`/recruit/open-requests/${REQ}`, true) as string;
+  assert.ok(minePage.includes("Imported from legacy StudentHub. This is read-only history.") && !minePage.includes("/apply\""));
+  who = "company";
+  const staff = await at(`/recruit/requests/${REQ}/applications`, false) as { imported?: true; canDecide: boolean; applications: unknown[] };
+  assert.deepEqual([staff.imported, staff.canDecide], [true, false]);
+  const staffPage = await at(`/recruit/requests/${REQ}/applications`, true) as string;
+  assert.ok(staffPage.includes("Imported from legacy StudentHub. This is read-only history: no one is accepted or rejected here."));
+  assert.ok(!staffPage.includes("/accept\"") && !staffPage.includes("/reject\""));
+  const detail = await at(`/recruit/requests/${REQ}/applications/${IMP}`, true) as string;
+  assert.ok(detail.includes("Imported from legacy StudentHub. This is read-only history."));
+  // Legacy's later time is its last update, never shown as a decision; legacy 1 reads "Interview scheduled".
+  assert.ok(detail.includes("Last updated in legacy") && !detail.includes("Decided"));
+  assert.ok(staffPage.includes("Interview scheduled") && minePage.includes("Interview scheduled"));
+  assert.equal((await at(`/recruit/requests/${REQ}/applications/${IMP}`, false) as { imported?: true }).imported, true);
+  // In JSON too, legacy's later time is named for what it is: legacyUpdatedAt, never decidedAt.
+  const [one] = staff.applications as unknown as Record<string, unknown>[];
+  assert.deepEqual([Object.hasOwn(one!, "decidedAt"), one!.legacyUpdatedAt], [false, "2024-03-02T08:00:00.000Z"]);
+  // A native request and application keep their shape: no imported key at all.
+  const native = (await call(`/recruit/requests/${REQ}/applications`)).json!;
+  assert.equal(Object.hasOwn(native, "imported"), false);
+  who = "noor";
+  const nativeOne = (await call(`/recruit/open-requests/${REQ}`)).json as { request: { application: unknown } };
+  assert.equal(nativeOne.request.application, null);
+});

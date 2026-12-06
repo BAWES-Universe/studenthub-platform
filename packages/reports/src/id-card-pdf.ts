@@ -1,5 +1,5 @@
 import type { IdCardPlacement } from "./id-cards.js";
-import { buildPdf, encodable, fitText, PdfPage, type PdfImage, type Rgb } from "./pdf.js";
+import { buildPdf, drawable, fitText, PdfPage, type PdfImage, type Rgb } from "./pdf.js";
 
 /**
  * The ID card as a printable PDF: two pages, front and back, each the size of a bank card
@@ -11,9 +11,10 @@ import { buildPdf, encodable, fitText, PdfPage, type PdfImage, type Rgb } from "
  * verification lands. Legacy printed the civil ID number on the back; the new card does not,
  * since anyone who picks the card up could read it (finding F10).
  *
- * The standard PDF fonts have no Arabic, so the card prints the name in Latin letters; a name
- * with characters outside them is printed without those characters, and a name with nothing
- * left is not printed (the card number and employee ID still identify the person).
+ * The name, company and store print in Latin letters (Helvetica) and in Arabic (the embedded
+ * Arabic font, shaped and right to left), as legacy's card did. Characters in neither are left
+ * out, and a name with nothing left is not printed (the card number and employee ID still
+ * identify the person).
  */
 export interface IdCardFace {
   readonly name: string | null; readonly employeeId: string | null; readonly cardNumber: number;
@@ -43,11 +44,11 @@ function front(card: IdCardFace): PdfPage {
   const cy = 182, r = 38;
   page.circle(mid, cy, r + 1.5, WHITE);
   if (card.photo) page.image(card.photo, mid - r, cy - r, r * 2, r * 2, "circle"); else page.circle(mid, cy, r, PALE);
-  const name = card.name && encodable(card.name) ? card.name : card.name ? [...card.name.normalize("NFC")].filter(ch => encodable(ch)).join("").replace(/\s+/g, " ").trim() : "";
+  const name = card.name ? drawable(card.name) : "";
   if (name) { const fit = fitText(name, inner, 12, 7, "bold"); page.text(mid, 116, fit.text, fit.size, WHITE, "bold", "center"); }
   if (card.employeeId) page.text(mid, 105, `Employee ID ${card.employeeId}`, 6.5, WHITE, "regular", "center");
   if (card.placement) {
-    const company = fitText(card.placement.company, inner, 10, 6, "bold"), store = fitText(card.placement.store, inner, 8.5, 6);
+    const company = fitText(drawable(card.placement.company), inner, 10, 6, "bold"), store = fitText(drawable(card.placement.store), inner, 8.5, 6);
     page.text(mid, 80, company.text, company.size, INK, "bold", "center").text(mid, 68, store.text, store.size, INK, "regular", "center");
   }
   page.text(mid, 50, "Valid until", 6.5, GREY, "regular", "center").text(mid, 40, longDate(card.expiresOn), 8.5, INK, "bold", "center");

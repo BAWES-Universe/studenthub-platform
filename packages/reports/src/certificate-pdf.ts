@@ -1,5 +1,5 @@
 import { longDate } from "./id-card-pdf.js";
-import { buildPdf, encodable, fitText, PdfPage, type Rgb } from "./pdf.js";
+import { buildPdf, drawable, fitText, PdfPage, type Rgb } from "./pdf.js";
 
 /**
  * The experience certificate as a one-page A4 landscape PDF, laid out after legacy's
@@ -7,8 +7,8 @@ import { buildPdf, encodable, fitText, PdfPage, type Rgb } from "./pdf.js";
  * "in recognition of working for" the company "at" the store, the dates, and the signature line
  * (legacy: Khalid Almutawa, CEO - StudentHub) with the StudentHub name.
  *
- * The standard PDF fonts have no Arabic, so the name prints in Latin letters; characters outside
- * them are left out, as on the ID card.
+ * The name, company and store print in Latin letters and in Arabic (shaped, right to left), as on
+ * the ID card; characters in neither are left out.
  */
 export interface ExperienceCertificate {
   readonly name: string | null; readonly company: string; readonly store: string;
@@ -18,8 +18,6 @@ export interface ExperienceCertificate {
 
 export const A4_LANDSCAPE = { width: 841.89, height: 595.28 } as const;
 const NAVY: Rgb = [0x1f, 0x2a, 0x6b], GOLD: Rgb = [0xb8, 0x93, 0x3a], INK: Rgb = [0x1f, 0x23, 0x33], GREY: Rgb = [0x6b, 0x70, 0x80], WHITE: Rgb = [255, 255, 255];
-
-const latin = (text: string) => encodable(text) ? text : [...text.normalize("NFC")].filter(ch => encodable(ch)).join("").replace(/\s+/g, " ").trim();
 
 /** A frame of four bars of thickness `t`, inset `inset` from the page edge. */
 function frame(page: PdfPage, inset: number, t: number, fill: Rgb): void {
@@ -36,11 +34,11 @@ export function experienceCertificatePdf(certificate: ExperienceCertificate): Bu
   page.circle(110, h - 110, 34, GOLD).circle(110, h - 110, 27, WHITE).circle(w - 110, h - 110, 34, GOLD).circle(w - 110, h - 110, 27, WHITE);
   page.text(mid, h - 118, "Certificate of Appreciation", 36, NAVY, "bold", "center");
   page.text(mid, h - 160, "Awarded to", 16, GREY, "regular", "center");
-  const name = certificate.name ? latin(certificate.name) : "";
+  const name = certificate.name ? drawable(certificate.name) : "";
   if (name) { const fit = fitText(name, inner, 34, 16, "bold"); page.text(mid, h - 222, fit.text, fit.size, INK, "bold", "center"); }
   page.rect(mid - 200, h - 236, 400, 1, GOLD);
   page.text(mid, h - 272, "IN RECOGNITION OF WORKING FOR", 13, GREY, "regular", "center");
-  const company = fitText(latin(certificate.company), inner, 24, 12, "bold"), store = fitText(latin(certificate.store), inner, 18, 10);
+  const company = fitText(drawable(certificate.company), inner, 24, 12, "bold"), store = fitText(drawable(certificate.store), inner, 18, 10);
   page.text(mid, h - 308, company.text, company.size, NAVY, "bold", "center");
   page.text(mid, h - 336, "at", 13, GREY, "regular", "center");
   page.text(mid, h - 364, store.text, store.size, INK, "regular", "center");
