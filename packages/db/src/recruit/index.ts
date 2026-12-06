@@ -6,7 +6,7 @@ export { PostgresRecruitChecklistStore } from "./postgres-recruit-checklist-stor
 export { PostgresRecruitInvitationsStore } from "./postgres-recruit-invitations-store.js";
 export type { RecruitInvitationAnswerResult, RecruitInvitationRecord, RecruitOpenMatchRecord, RecruitInvitationsStoreOptions, RecruitInviteResult, RecruitRequestInvitationRecord } from "./postgres-recruit-invitations-store.js";
 export { PostgresRecruitInterviewsStore } from "./postgres-recruit-interviews-store.js";
-export type { RecruitEvaluateResult, RecruitEvaluationInput, RecruitInterviewCardOption, RecruitInterviewCloseResult, RecruitInterviewInput, RecruitInterviewRecord, RecruitInterviewsStoreOptions, RecruitOrganizationInterviewRecord, RecruitOrganizationInterviews, RecruitStaffInterviewRecord, RecruitStaffInterviews, RecruitPersonInterviewRecord, RecruitRequestInterviews, RecruitScheduleResult } from "./postgres-recruit-interviews-store.js";
+export type { RecruitEvaluateResult, RecruitEvaluationInput, RecruitInterviewCardOption, RecruitInterviewCloseResult, RecruitInterviewInput, RecruitImportedInterviewRecord, RecruitInterviewRecord, RecruitInterviewsStoreOptions, RecruitOrganizationInterviewRecord, RecruitOrganizationInterviews, RecruitStaffInterviewRecord, RecruitStaffInterviews, RecruitPersonInterviewRecord, RecruitRequestInterviews, RecruitScheduleResult } from "./postgres-recruit-interviews-store.js";
 export { PostgresRecruitFulltimersStore } from "./postgres-recruit-fulltimers-store.js";
 export type { RecruitFulltimerCardRecord, RecruitFulltimerInput, RecruitFulltimerRecord, RecruitFulltimerWriteResult, RecruitFulltimersStoreOptions } from "./postgres-recruit-fulltimers-store.js";
 export { PostgresRecruitJobsStore } from "./postgres-recruit-jobs-store.js";
@@ -17,4 +17,10 @@ export type { RecruitChecklistItemInput, RecruitChecklistItemRecord, RecruitChec
 export { PostgresRecruitRequestApplicationsStore } from "./postgres-recruit-request-applications-store.js";
 export type { RecruitOpenRequestQuery, RecruitOpenRequestRecord, RecruitRequestApplicationDecideResult, RecruitRequestApplicationRecord, RecruitRequestApplicationsStoreOptions, RecruitRequestApplyResult } from "./postgres-recruit-request-applications-store.js";
 export { PostgresRecruitImportStore } from "./import-store.js";
-export type { RecruitImportFulltimer, RecruitImportReconciliation, RecruitImportRequest, RecruitImportRefusal, RecruitImportResult } from "./import-store.js";
+export type {
+  RecruitImportFulltimer, RecruitImportReconciliation, RecruitImportRequest, RecruitImportRequestReconciliation, RecruitImportRefusal, RecruitImportResult,
+  RecruitImportSuggestion, RecruitImportSuggestionRefusal, RecruitImportSuggestionResult,
+  RecruitImportInvitation, RecruitImportInvitationRefusal, RecruitImportInvitationResult,
+  RecruitImportApplication, RecruitImportApplicationRefusal, RecruitImportApplicationResult,
+  RecruitImportInterview, RecruitImportInterviewRefusal, RecruitImportInterviewResult,
+} from "./import-store.js";

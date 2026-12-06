@@ -83,6 +83,7 @@
     ".github/coordinator/test/merge-readiness.test.mjs",
     ".github/coordinator/test/push-broker-gitconfig.test.mjs",
     ".github/coordinator/test/push-broker.test.mjs",
+    ".github/coordinator/test/queue-self-land.test.mjs",
     ".github/coordinator/test/receipt-clock.test.mjs",
     ".github/coordinator/test/receipt-state.test.mjs",
     ".github/coordinator/test/repo-scope-mutations.test.mjs",
@@ -2244,6 +2245,7 @@
     "SHU-312 Q6: a new install resumes the queue after the cards that already landed",
     "SHU-312 Q7: a queue is never run by hand, and plan shows the next card and every queued card's dry run",
     "SHU-321 R1: only a labelled, allowlisted, Claude-trailered queue config pull request is reviewed, lowest first, one per start",
+    "Queue self-land Q24: with queue_config_review.self_land on, a done queue's start still reviews the next queue config pull request",
     "SHU-321 R2: a fork, a draft, a non-main base, a contracts file not edited in place or an extra path is never reviewed",
     "Box review C1: a coordinator:code pull request is reviewed by Codex, and only inside the coordinator",
     "Box review C4: a box:product-review pull request is reviewed by Codex, and only outside .github",
@@ -4763,6 +4765,19 @@
     "Landing recovery: a stop under an earlier revision is recovered when this revision's own claim is a start that was refused",
     "Landing recovery: across several earlier revisions only the newest stopped run is recovered, and with two workers it runs beside other cards",
     "Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before",
+    "Explicit landing recovery: an approved entry lands a spent recovery's pull request once, under its own record, and never resets the spent one",
+    "Explicit landing recovery: the committed entries are whole or refused; {card, pull request, head} alone selects nothing",
+    "Explicit landing recovery: a wrong pull request, a superseding run, an unspent or unreconciled built-in recovery each select nothing and write nothing",
+    "Explicit landing recovery: a stale PASS or a duplicate pull request is refused once, under the entry's own record, before anything lands",
+    "Explicit landing recovery: main moving through the landing stops it with nothing merged, and the recovery id is spent",
+    "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
+    "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
+    "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+    "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
+    "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
+    "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
+    "Explicit landing recovery: a merge GitHub accepted at the carried head, written down finished after a lost readback, is reconciled from the explicit path with the card outside dispatch_scope; never resubmitted",
+    "Explicit landing recovery: after an attempt that submitted a head, a new id goes on only while the pull request is proven open and unmerged; unreadable or not open stops it and nothing is submitted",
     "SHU-86 mutation M146 never call a running unit's silent run stale",
     "SHU-86 mutation M147 call a run stale at the limit itself",
     "SHU-86 mutation M148 measure staleness from an earlier run's status",
@@ -5085,7 +5100,31 @@
     "SHU-226 CONTINUATION: an unreadable continuation writes nothing and leaves the episode stopped",
     "COMMENT_CONTINUATIONS completeness: a continued thread page without pageInfo or a boolean hasNextPage fails closed on the board, in the tick and in the strict read; an uncontinued card is unchanged",
     "COMMENT_CONTINUATIONS completeness: merge readiness on a continued card whose thread page lacks pageInfo or a boolean hasNextPage records no attempt and merges nothing",
-    "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker"
+    "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker",
+    "Queue self-land Q1: a passed queue config pull request with green checks is squash-merged at its exact head",
+    "Queue self-land Q2: behind main, it is brought up to main and merged at the new head, its own files still the passed blobs",
+    "Queue self-land Q2b: a pull request already carried up to main by an earlier attempt still lands on its passed claim",
+    "Queue self-land Q3: a pull request with coordinator code, or files the review did not pass, is never landed",
+    "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config keeps it off",
+    "Queue self-land Q5: red checks end the passed head's attempts, reported once, and nothing is merged",
+    "Queue self-land Q6: main changing one of its own files stops before any update, and a conflict is never resolved",
+    "Queue self-land Q7: a wait that times out leaves a later attempt, at most three per passed head",
+    "Queue self-land Q8: an attempt another worker has in flight is passed over, and a pause stops before anything is claimed",
+    "Queue self-land Q9: main moving between the green read and the merge sends another round, never a stale merge",
+    "Queue self-land Q10: the listing and file rules hold on their own",
+    "Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and leaves the head a later attempt; a refusal ends them",
+    "Queue self-land Q12: a pull request Card B would not install is never landed, and is reported once",
+    "Queue self-land Q13: a pause that comes while the landing lock is waited for, or a pull request that changes under it, merges nothing",
+    "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind",
+    "Queue self-land Q15: a pause that comes during the last read before the merge still wins, and nothing is submitted",
+    "Queue self-land Q16: an unreconciled submission holds every new one for its pull request, even at a freshly reviewed head",
+    "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head",
+    "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed",
+    "Queue self-land Q19: coordinator code main gains during the landing, carried into the pull request, is caught under the lock and nothing is merged",
+    "Queue self-land Q20: a queue that keeps a card Card B finds landed is refused before any landing work",
+    "Queue self-land Q21: under the lock, another worker's unreconciled submission holds the merge, and a check still running leaves a later attempt",
+    "Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given",
+    "Queue self-land Q23: GitHub's definite merge answer is a merge even when the read after it is stale"
   ],
   "requirements": [
     {
@@ -19407,6 +19446,10 @@
     },
     {
       "name": "SHU-321 R1: only a labelled, allowlisted, Claude-trailered queue config pull request is reviewed, lowest first, one per start",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q24: with queue_config_review.self_land on, a done queue's start still reviews the next queue config pull request",
       "capabilities": []
     },
     {
@@ -34661,6 +34704,58 @@
       "capabilities": []
     },
     {
+      "name": "Explicit landing recovery: an approved entry lands a spent recovery's pull request once, under its own record, and never resets the spent one",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: the committed entries are whole or refused; {card, pull request, head} alone selects nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a wrong pull request, a superseding run, an unspent or unreconciled built-in recovery each select nothing and write nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a stale PASS or a duplicate pull request is refused once, under the entry's own record, before anything lands",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: main moving through the landing stops it with nothing merged, and the recovery id is spent",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a merge GitHub accepted at the carried head, written down finished after a lost readback, is reconciled from the explicit path with the card outside dispatch_scope; never resubmitted",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: after an attempt that submitted a head, a new id goes on only while the pull request is proven open and unmerged; unreadable or not open stops it and nothing is submitted",
+      "capabilities": []
+    },
+    {
       "name": "SHU-86 mutation M146 never call a running unit's silent run stale",
       "capabilities": []
     },
@@ -35974,6 +36069,102 @@
     },
     {
       "name": "SHU-226 CONTINUATION: a continued thread page without pageInfo or a boolean hasNextPage writes no incident marker",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q1: a passed queue config pull request with green checks is squash-merged at its exact head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q2: behind main, it is brought up to main and merged at the new head, its own files still the passed blobs",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q2b: a pull request already carried up to main by an earlier attempt still lands on its passed claim",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q3: a pull request with coordinator code, or files the review did not pass, is never landed",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q4: off unless queue_config_review.self_land is true, and the committed config keeps it off",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q5: red checks end the passed head's attempts, reported once, and nothing is merged",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q6: main changing one of its own files stops before any update, and a conflict is never resolved",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q7: a wait that times out leaves a later attempt, at most three per passed head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q8: an attempt another worker has in flight is passed over, and a pause stops before anything is claimed",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q9: main moving between the green read and the merge sends another round, never a stale merge",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q10: the listing and file rules hold on their own",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q11: a server error ends an attempt as LAND_UNREADABLE and leaves the head a later attempt; a refusal ends them",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q12: a pull request Card B would not install is never landed, and is reported once",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q13: a pause that comes while the landing lock is waited for, or a pull request that changes under it, merges nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q14: a merge whose answer and readback are lost is reconciled from GitHub on a later start, never resubmitted or reported blind",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q15: a pause that comes during the last read before the merge still wins, and nothing is submitted",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q16: an unreconciled submission holds every new one for its pull request, even at a freshly reviewed head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q19: coordinator code main gains during the landing, carried into the pull request, is caught under the lock and nothing is merged",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q20: a queue that keeps a card Card B finds landed is refused before any landing work",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q21: under the lock, another worker's unreconciled submission holds the merge, and a check still running leaves a later attempt",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q23: GitHub's definite merge answer is a merge even when the read after it is stale",
       "capabilities": []
     }
   ],

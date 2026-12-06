@@ -3,9 +3,9 @@ import { spawnSync } from "node:child_process";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
-// Arabic in PDFs: each mutant of shaping, ordering, the font embedding and the evaluation PDF dies on its own named assertion.
+// Arabic in PDFs: each mutant of shaping, ordering, the font embedding, the evaluation PDF, the ID card and the certificate dies on its own named assertion.
 const dist = new URL("../../../dist/packages/reports/", import.meta.url), hook = new URL("../../../apps/gateway/test/helpers/swap-module.mjs", import.meta.url).href;
-const text = new URL("src/arabic-text.js", dist), pdf = new URL("src/pdf.js", dist), evaluation = new URL("src/candidate-evaluation-pdf.js", dist);
+const text = new URL("src/arabic-text.js", dist), pdf = new URL("src/pdf.js", dist), evaluation = new URL("src/candidate-evaluation-pdf.js", dist), card = new URL("src/id-card-pdf.js", dist), certificate = new URL("src/certificate-pdf.js", dist);
 const suite = (name) => fileURLToPath(new URL(`test/${name}.test.js`, dist));
 const cases = [
   [text, "arabic-text", "keep lam and alef apart", "ARABIC_SHAPE", "isolated lam-alef stands for both letters", "if (cp === LAM && after >= 0", "if (false && after >= 0"],
@@ -25,6 +25,12 @@ const cases = [
   [pdf, "candidate-evaluation-pdf", "break Arabic runs at spaces", "EVALPDF_SCRIPT", "an Arabic question", "between = cp === 0x20 && inArabic(i - 1) && inArabic(i + 1)", "between = false"],
   [evaluation, "candidate-evaluation-pdf", "align Arabic paragraphs left", "EVALPDF_SCRIPT", "right-aligned", 'this.#page.text(A4_PORTRAIT.width - MARGIN, this.y, line, size, fill, font, "right", "rtl")', 'this.#page.text(x, this.y, line, size, fill, font, "left", "rtl")'],
   [evaluation, "candidate-evaluation-pdf", "note Arabic as unprintable", "EVALPDF_SCRIPT", "no note: nothing was left out", "if (writable(text.replace(", "if (false && writable(text.replace("],
+  [pdf, "pdf", "store a ligature's letters in typed order", "REPORTS_PDF_ARABIC", "lam-alef's text is stored backwards like the rest of the line", 'source: [...item.source].reverse().join("")', "source: item.source"],
+  [pdf, "certificates", "leave a gap where a letter was dropped", "REPORTS_CERTIFICATES", "the snowman is dropped and the gap closed", '.join("").replace(/\\s+/g, " ").trim();', '.join("");'],
+  [card, "pdf", "leave an Arabic name off the ID card", "REPORTS_ID_CARD_PDF", "the Arabic name prints, right to left", 'const name = card.name ? drawable(card.name) : "";', 'const name = card.name && !/[\\u0600-\\u06ff]/.test(card.name) ? drawable(card.name) : "";'],
+  [card, "pdf", "print the ID card company in Latin only", "REPORTS_ID_CARD_PDF", "an Arabic name, company and store print", "fitText(drawable(card.placement.company)", 'fitText(drawable(card.placement.company.replace(/[\\u0600-\\u06ff]/g, ""))'],
+  [certificate, "certificates", "print the certificate name in Latin only", "REPORTS_CERTIFICATES", "the Arabic part of the name prints", "certificate.name ? drawable(certificate.name) :", 'certificate.name ? drawable(certificate.name.replace(/[\\u0600-\\u06ff]/g, "")) :'],
+  [certificate, "certificates", "print the certificate store in Latin only", "REPORTS_CERTIFICATES", "an Arabic name, company and store print", "fitText(drawable(certificate.store)", 'fitText(drawable(certificate.store.replace(/[\\u0600-\\u06ff]/g, ""))'],
 ];
 const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function run(file, prefix, swaps) { const register = `import{register}from"node:module";register(${JSON.stringify(hook)},{data:${JSON.stringify(swaps)}});`; const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(register)}`, "--test", "--test-reporter=tap", `--test-name-pattern=^${escape(prefix)} `, file], { encoding: "utf8", timeout: 60000 }); assert.equal(result.error, undefined, `${prefix} runner must execute`); return { ...result, output: result.stdout + result.stderr }; }

@@ -1,6 +1,6 @@
 import type { ReferenceDataWrites } from "../reference-data-page.js";
 import { PostgresAccessAbuseStore, PostgresAccessContactsStore, PostgresAccessGrantsStore, PostgresAccessInvitationsStore, PostgresAccessPausesStore, PostgresAccessRegistrationsStore, PostgresAccessSessionsStore, PostgresAccessStaffViewsStore, PostgresAccessStoreManagersStore, PostgresStoreDocumentViewsStore } from "@studenthub/db/access";
-import { blockListOf, createAccessGrantService, createStoreGrantService, createAccountPauseService, parseTrustedProxies, createCompanyContactsService, createCompanyRegistrationService, createCompanyTeamService } from "../../../../packages/access/src/index.js";
+import { blockListOf, createAccessGrantService, createStoreGrantService, createOperatorReaderService, createAccountPauseService, parseTrustedProxies, createCompanyContactsService, createCompanyRegistrationService, createCompanyTeamService } from "../../../../packages/access/src/index.js";
 import type { AccessPorts } from "../access/admin-access.js";
 import type { CompanyTeamPorts } from "../access/company-team.js";
 import type { CompanyContactsPorts } from "../access/company-contacts.js";
@@ -41,6 +41,8 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
   const writes = settings.safeWriteKey ? createAccessGrantService({ store, secret: settings.safeWriteKey }) : undefined;
   // G-02: store manager access on the Access pages, under the same signing key.
   const storeWrites = settings.safeWriteKey ? createStoreGrantService({ store, secret: settings.safeWriteKey }) : undefined;
+  // A-20: read-only admin on the Access pages, under the same signing key. It opens no page by itself.
+  const readerWrites = settings.safeWriteKey ? createOperatorReaderService({ store, secret: settings.safeWriteKey }) : undefined;
   const pauses = new PostgresAccessPausesStore({ connectionString: settings.databaseUrl });
   const views = new PostgresAccessStaffViewsStore({ connectionString: settings.databaseUrl });
   const registrations = new PostgresAccessRegistrationsStore({ connectionString: settings.databaseUrl });
@@ -51,7 +53,7 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
   const pauseWrites = settings.safeWriteKey ? createAccountPauseService({ store: pauses }) : undefined;
   return {
     services: { application: {
-      access: { sessions: access.loginStore.sessions, reads: store, ...(writes ? { writes } : {}), pauses: { reads: pauses, ...(pauseWrites ? { writes: pauseWrites } : {}) }, views, account: accountSessions, stores: { reads: store, ...(storeWrites ? { writes: storeWrites } : {}) } },
+      access: { sessions: access.loginStore.sessions, reads: store, ...(writes ? { writes } : {}), pauses: { reads: pauses, ...(pauseWrites ? { writes: pauseWrites } : {}) }, views, account: accountSessions, stores: { reads: store, ...(storeWrites ? { writes: storeWrites } : {}) }, readers: { reads: store, ...(readerWrites ? { writes: readerWrites } : {}) } },
       team: { sessions: access.loginStore.sessions, team: createCompanyTeamService({ store: invitations }), contacts },
       contacts: { sessions: access.loginStore.sessions, contacts },
       storeManager: { sessions: access.loginStore.sessions, stores: storeManagers },

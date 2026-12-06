@@ -37,6 +37,9 @@ test("REC4_VIEW the person sees company, store, period and pay; only open invita
   assert.deepEqual(m.invitationView(row), { invitationId: "i", status: "seen", company: "Co", store: "Avenues", positionTitle: "Cashier", positionType: "part_time", period: { start: "2026-12-01", end: "2026-12-31" }, pay: "3 KWD/h", payModel: "hourly", location: null, invitedAt: "2026-11-17T10:00:00.000Z", canAnswer: true });
   for (const status of ["accepted", "declined", "withdrawn"] as const) assert.equal(m.invitationView({ ...row, status }).canAnswer, false, status);
   assert.equal(m.invitationView({ ...row, period_end: null }).period, null);
+  // An invitation imported from legacy is history: never answered here, and marked so; a native one has no such key.
+  for (const status of ["sent", "seen"] as const) assert.deepEqual([m.invitationView({ ...row, status, imported: true }).canAnswer, m.invitationView({ ...row, status, imported: true }).imported], [false, true], status);
+  assert.equal(Object.hasOwn(m.invitationView({ ...row, imported: false }), "imported"), false);
   assert.deepEqual(m.parseInvitationCreate({ personId: "p1" }), { personId: "p1" });
   for (const bad of [null, {}, { personId: "" }, { personId: " p" }, { personId: "x".repeat(256) }, { personId: "p", requestId: "r" }, { personId: 5 }]) assert.equal(m.parseInvitationCreate(bad), undefined, JSON.stringify(bad));
 });

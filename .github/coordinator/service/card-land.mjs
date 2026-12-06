@@ -819,7 +819,7 @@ async function compare(gh, repo, base, head) {
 }
 
 // M15 W4: whether `head` already holds main's tip, and that tip.
-async function mainAt(gh, repo, head) {
+export async function mainAt(gh, repo, head) {
   const read = await compare(gh, repo, "main", head);
   return { fresh: ["ahead", "identical"].includes(read.status) && read.merge_base_commit.sha === read.base_commit.sha, main: read.base_commit.sha };
 }
@@ -847,7 +847,7 @@ const sameFiles = (a, b) => a.size === b.size && [...a].every(([name, blob]) => 
 // `deadline`, when given, is the one wait's absolute end: no update is sent
 // once it has passed, and the wait for the new head ends with it; either way
 // the landing stops CI_TIMEOUT.
-async function updateFromMain(io, gh, { repo, number, branch, passed, current, limits, deadline }) {
+export async function updateFromMain(io, gh, { repo, number, branch, passed, current, limits, deadline }) {
   // Every await below can run past the one wait: once it has ended, nothing
   // more is read or sent for this landing.
   const late = () => deadline !== undefined && io.now().getTime() >= deadline;
@@ -992,7 +992,7 @@ export function clearStaleLock(io, file) {
 // M15 W4: the host-wide landing lock, taken exclusively and waited for up to
 // a deadline. Returns its release. A lock left by a landing that died is taken
 // over (clearStaleLock).
-function takeLandLock(io, file, until, limits) {
+export function takeLandLock(io, file, until, limits) {
   for (;;) {
     try {
       io.fs.writeFileSync(file, String(process.pid), { flag: "wx", mode: 0o600 });
@@ -1017,7 +1017,7 @@ function takeLandLock(io, file, until, limits) {
 // M15 W4: `parallel` (more than one card worker) updates the pull request
 // from main and takes `landLock` around the merge step; see above.
 export async function landCard({ io, plan, config, credentials, landToken, pausePath, limits = LAND_LIMITS, adjudicate = null,
-  parallel = false, landLock = LAND_LOCK, onProgress = null }) {
+  parallel = false, landLock = LAND_LOCK, onProgress = null, onMergeHead = null }) {
   // M15 W4: a caller's limits from before W4 keep its bounds.
   limits = { ...LAND_LIMITS, ...limits };
   // SHU-310: what settling did, on every outcome, when it is on.
@@ -1336,6 +1336,11 @@ export async function landCard({ io, plan, config, credentials, landToken, pause
     if (!source) stop("LAND_ERROR", "the handoff did not read back");
     const receipts = after.filter((r) => r.issue_id === card && r.repo === repo && r.branch === branch && (!r.handoff || r === source));
     const lines = [];
+    // A landing recovery writes down the exact head it submits before the
+    // merge call; a head that cannot be written down is never submitted.
+    if (onMergeHead) {
+      try { onMergeHead(landHead); } catch (error) { stop("LAND_ERROR", `the head to merge (${landHead}) could not be recorded before the merge: ${error?.message ?? error}`); }
+    }
     const consumed = await consumeMergeReadiness({
       receipts,
       // Identity and reads from the card and its whole thread; merge records

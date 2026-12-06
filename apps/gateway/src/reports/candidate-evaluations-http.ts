@@ -36,7 +36,7 @@ export interface CandidateEvaluationsHttpService {
 }
 
 export const CANDIDATE_EVALUATIONS_PATH = "/candidate-evaluations";
-const PEOPLE = `${CANDIDATE_EVALUATIONS_PATH}/people/`, EVALUATIONS = `${CANDIDATE_EVALUATIONS_PATH}/evaluations/`, REPORTS = `${CANDIDATE_EVALUATIONS_PATH}/reports`;
+const PEOPLE = `${CANDIDATE_EVALUATIONS_PATH}/people/`, EVALUATIONS = `${CANDIDATE_EVALUATIONS_PATH}/evaluations/`, REPORTS = `${CANDIDATE_EVALUATIONS_PATH}/reports`, DEPARTMENTS = `${CANDIDATE_EVALUATIONS_PATH}/departments/`, QUESTIONS = `${CANDIDATE_EVALUATIONS_PATH}/questions/`;
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 const REFUSAL: { readonly [K in EvaluationQuestionRefusal]: string } = {
@@ -94,13 +94,35 @@ function conflictHtml(current: EvaluationQuestionRecord, action: "update" | "ret
 function bankHtml(page: EvaluationBankPage, alert?: string): string {
   const departments = page.departments.map(d => `<section><h2>${esc(d.name)}</h2>`
     + (d.questions.length > EVALUATION_QUESTIONS_MAX ? `<p role="alert">${d.questions.length} questions: an evaluation holds at most ${EVALUATION_QUESTIONS_MAX}, so staff cannot evaluate this department until some are retired or moved.</p>` : "")
-    + (d.questions.length ? list(d.questions) : `<p>No questions for this department yet.</p>`) + `</section>`).join("");
+    + (d.questions.length ? list(d.questions) : `<p>No questions for this department yet.</p>`)
+    + `<p><a href="${DEPARTMENTS}${d.code}">Open ${esc(d.name)}</a></p></section>`).join("");
   const unassigned = page.unassigned.length ? `<section><h2>Not asked in any department</h2>${list(page.unassigned)}</section>` : "";
+  const seen = new Set<string>(), questionLinks = [...page.departments.flatMap(d => d.questions), ...page.unassigned]
+    .filter(q => !seen.has(q.id) && Boolean(seen.add(q.id)))
+    .map(q => `<li><a href="${QUESTIONS}${esc(q.id)}">${esc(q.question)}</a></li>`).join("");
   return `<main><h1>Candidate evaluations</h1><p>The questions staff answer when they evaluate a candidate, by department. `
     + `${page.questionCount} ${page.questionCount === 1 ? "question" : "questions"} in the bank.</p>`
     + (alert ? `<p role="alert">${esc(alert)}</p>` : "")
     + (page.questionCount ? departments + unassigned : `<p>No questions in the bank yet.</p>`)
-    + (page.canManage ? `<p><a href="${REPORTS}">All evaluations written</a></p>` + manageHtml(page) : "") + `</main>`;
+    + (page.canManage ? `<p><a href="${REPORTS}">All evaluations written</a></p>` + manageHtml(page) : "")
+    + (questionLinks ? `<nav aria-label="Question pages"><h2>Open a question</h2><ul>${questionLinks}</ul></nav>` : "") + `</main>`;
+}
+
+function departmentHtml(department: EvaluationBankPage["departments"][number]): string {
+  const count = `${department.questions.length} ${department.questions.length === 1 ? "question" : "questions"}`;
+  const alert = department.questions.length > EVALUATION_QUESTIONS_MAX
+    ? `<p role="alert">${count}: an evaluation holds at most ${EVALUATION_QUESTIONS_MAX}, so staff cannot evaluate this department until some are retired or moved.</p>` : "";
+  return `<main><h1>${esc(department.name)}</h1><p>${count}</p>` + alert
+    + (department.questions.length ? list(department.questions) : `<p>${esc("No questions for this department yet.")}</p>`)
+    + `<p><a href="${CANDIDATE_EVALUATIONS_PATH}">Back to the bank</a></p></main>`;
+}
+
+function questionHtml(question: { readonly question: string }, departments: readonly { readonly code: number; readonly name: string }[]): string {
+  const askedBy = departments.length
+    ? `<ul>${departments.map(d => `<li><a href="${DEPARTMENTS}${d.code}">${esc(d.name)}</a></li>`).join("")}</ul>`
+    : `<p>Not asked in any department</p>`;
+  return `<main><h1>${esc(question.question)}</h1><h2>Departments</h2>${askedBy}`
+    + `<p><a href="${CANDIDATE_EVALUATIONS_PATH}">Back to the bank</a></p></main>`;
 }
 
 // The largest valid form: a 225-unit question of 3-byte characters, each byte percent-encoded (9 characters a unit), five departments, the id, action and keys.
@@ -124,6 +146,40 @@ async function body(req: IncomingMessage): Promise<Body | null> {
 export async function handleCandidateEvaluations(req: IncomingMessage, res: ServerResponse, service: CandidateEvaluationsHttpService | undefined, path: string,
   viewer: () => Promise<string | undefined>, isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<boolean> {
   if (path === REPORTS) return handleReports(req, res, service, viewer, isStaff);
+  if (path.startsWith(QUESTIONS)) {
+    const raw = path.slice(QUESTIONS.length);
+    if (raw.includes("/") || req.method !== "GET") return false;
+    req.resume();
+    let id = "";
+    try { id = decodeURIComponent(raw); } catch { return notFound(req, res); }
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(id) || (req.url ?? "").includes("?")) return notFound(req, res);
+    const person = service ? await viewer() : undefined;
+    let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
+    if (!(service && person && allowed)) return notFound(req, res);
+    const page = await service.bank(person);
+    const question = [...page?.departments.flatMap(d => d.questions) ?? [], ...page?.unassigned ?? []].find(q => q.id === id);
+    if (!page || !question) return notFound(req, res);
+    const departments = page.departments.filter(d => d.questions.some(q => q.id === id)).map(({ code, name }) => ({ code, name }));
+    if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", question, departments });
+    writeHtml(res, 200, pageDocument(question.question, questionHtml(question, departments)), { "cache-control": "no-store" });
+    return true;
+  }
+  if (path.startsWith(DEPARTMENTS)) {
+    const raw = path.slice(DEPARTMENTS.length);
+    if (raw.includes("/") || req.method !== "GET") return false;
+    req.resume();
+    let code = "";
+    try { code = decodeURIComponent(raw); } catch { return notFound(req, res); }
+    if (!/^[1-9][0-9]{0,2}$/.test(code) || (req.url ?? "").includes("?")) return notFound(req, res);
+    const person = service ? await viewer() : undefined;
+    let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
+    if (!service || !person || !allowed) return notFound(req, res);
+    const page = await service.bank(person), department = page?.departments.find(d => d.code === Number(code));
+    if (!department) return notFound(req, res);
+    if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", department });
+    writeHtml(res, 200, pageDocument(department.name, departmentHtml(department)), { "cache-control": "no-store" });
+    return true;
+  }
   if (path !== CANDIDATE_EVALUATIONS_PATH) {
     if (!path.startsWith(PEOPLE) && !path.startsWith(EVALUATIONS)) return false;
     return handleRecords(req, res, service, path, viewer, isStaff, origin);

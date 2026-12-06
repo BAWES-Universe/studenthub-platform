@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  RECRUIT_REQUEST_COLUMNS, RECRUIT_REQUEST_REVISION, RecruitRequestInputError, planRequests, readRecruitRequestSources, recruitRequestSourceSql,
-  requestCompanyIds, requestCounts,
+  RECRUIT_REQUEST_COLUMNS, RECRUIT_REQUEST_REVISION, REQUEST_NONBLOCKING, RecruitRequestInputError, planRequests, readRecruitRequestSources, recruitRequestSourceSql,
+  requestCompanyIds, requestCounts, requestStaffIds,
 } from "../src/recruit-requests.js";
 import type { LegacyReader } from "../src/twin/journey.js";
 
@@ -28,7 +28,7 @@ test("a legacy request plans company-level, through the recruit form rules, with
     legacyRef: `rq:${U1}`, legacyUuid: U1, digest: undefined,
     fields: { orgId: ORG, positionTitle: "Cashier", description: "<p>Front desk</p>\nweekends", compensationText: "3 KWD per hour", positionType: "part_time",
       headcount: 4, periodStart: null, periodEnd: null, payModel: null, gender: "any", location: "Salmiya", priority: 2, status: "filling", closeReason: null },
-    createdAt: "2024-03-01T07:00:00.000Z", updatedAt: "2024-03-02T07:00:00.000Z",
+    createdAt: "2024-03-01T07:00:00.000Z", updatedAt: "2024-03-02T07:00:00.000Z", recruiter: null,
   });
   assert.match(r.digest, /^[0-9a-f]{64}$/);
   assert.equal(planRequests([rq(U1)], COMPANIES).requests[0]!.digest, r.digest);
@@ -106,4 +106,32 @@ test("the read takes fixed columns only and refuses a read whose row count diffe
   await assert.rejects(readRecruitRequestSources(reader([1, 2], [rq(U1)])), (e) => e instanceof RecruitRequestInputError && e.message === "recruit.inputIncomplete");
   await assert.rejects(readRecruitRequestSources(reader([2, 2], [rq(U1)])), (e) => e instanceof RecruitRequestInputError && e.code === "recruit.inputIncomplete");
   await assert.rejects(readRecruitRequestSources(reader([1, 1], [], true)), (e) => e instanceof RecruitRequestInputError && e.message === "recruit.read.request");
+});
+
+test("the recruiter legacy recorded is planned at insert through the M-5 rule, with legacy's own time; anything else leaves the request unassigned", () => {
+  const STAFF = { principals: new Map([["12", "staff-principal"]]) };
+  const one = (extra: Record<string, unknown>) => planRequests([rq(U1, extra)], COMPANIES, STAFF);
+  const assigned = one({ staff_id: "12", request_assigned_at: "2024-03-01 09:30:00" });
+  assert.deepEqual([assigned.requests[0]!.recruiter, assigned.issues], [{ principalId: "staff-principal", assignedAt: "2024-03-01T06:30:00.000Z" }, []]);
+  assert.equal(one({ staff_id: 12, request_assigned_at: "2024-03-01 09:30:00" }).requests[0]!.digest, assigned.requests[0]!.digest);
+  assert.notEqual(one({ staff_id: "12", request_assigned_at: "2024-03-01 09:31:00" }).requests[0]!.digest, assigned.requests[0]!.digest, "the assignment is in the digest");
+  // Nobody assigned: no recruiter, nothing reported.
+  for (const staff of [null, undefined, "", " ", 0, "0"]) {
+    const plan = one({ staff_id: staff, request_assigned_at: "2024-03-01 09:30:00" });
+    assert.deepEqual([plan.requests[0]!.recruiter, plan.issues], [null, []]);
+  }
+  // Imported anyway, unassigned, with a code: never a guessed person or the current time.
+  const unassigned = (extra: Record<string, unknown>, code: string) => {
+    const plan = one(extra);
+    assert.deepEqual([plan.requests.length, plan.requests[0]!.recruiter, plan.issues], [1, null, [{ legacyRef: `rq:${U1}`, code }]]);
+  };
+  unassigned({ staff_id: "13", request_assigned_at: "2024-03-01 09:30:00" }, "recruiter_unresolved");
+  unassigned({ staff_id: "x", request_assigned_at: "2024-03-01 09:30:00" }, "recruiter_unresolved");
+  unassigned({ staff_id: "12", request_assigned_at: null }, "recruiter_no_time");
+  unassigned({ staff_id: "12", request_assigned_at: "0000-00-00 00:00:00" }, "recruiter_bad_time");
+  assert.deepEqual([...REQUEST_NONBLOCKING].sort(), ["recruiter_bad_time", "recruiter_no_time", "recruiter_unresolved"]);
+  assert.deepEqual(requestCounts(one({ staff_id: "13" })), { planned: 1, issues: { recruiter_unresolved: 1 }, unaccounted: 0 });
+  // Without a staff resolution, a named recruiter is unresolved.
+  assert.deepEqual(codes([rq(U1, { staff_id: "12", request_assigned_at: "2024-03-01 09:30:00" })]), [`rq:${U1}:recruiter_unresolved`]);
+  assert.deepEqual(requestStaffIds([rq(U1, { staff_id: "12" }), rq(U2, { staff_id: 3 }), rq(U2, { staff_id: "x" }), rq(U2, { staff_id: 12 })]), ["3", "12"]);
 });

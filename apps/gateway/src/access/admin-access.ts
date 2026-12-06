@@ -8,9 +8,11 @@ import {
   grantCatalogue,
   grantCatalogueView,
   effectiveAccess,
+  mayManageOperatorReaders,
   mayManageStoreAccess,
   mayOpenAccessAdmin,
   mayPauseAccount,
+  parseOperatorReaderChange,
   parseStoreGrant,
   parseGrantChange,
   parseGrantToken,
@@ -44,6 +46,11 @@ import {
   type StoreGrantRefusal,
   type StoreGrantRequest,
   type StoreGrantService,
+  type OperatorReaderGrant,
+  type OperatorReaderReads,
+  type OperatorReaderRefusal,
+  type OperatorReaderRequest,
+  type OperatorReaderService,
 } from "../../../../packages/access/src/index.js";
 
 /**
@@ -57,6 +64,8 @@ import {
  * POST /admin/access/confirm              apply it
  * POST /admin/access/store-preview        G-02: review giving or taking away store manager access
  * POST /admin/access/store-confirm        apply it
+ * POST /admin/access/reader-preview       A-20: review giving or taking away read-only admin
+ * POST /admin/access/reader-confirm       apply it
  * GET  /profile/access                    "Your access", read-only, for everyone signed in
  * GET  /account                           U-03: where the person is signed in, for everyone signed in
  * POST /account/sign-out-everywhere       U-03: end every StudentHub session of the person
@@ -78,6 +87,8 @@ export interface AccessPorts {
   readonly views?: { viewedOn(principalId: string): Promise<readonly string[]> };
   /** G-02: store manager access on the person page. Writes absent without the signing key. */
   readonly stores?: { readonly reads: AccessStoreReads; readonly writes?: StoreGrantService };
+  /** A-20: read-only admin on the person page. Writes absent without the signing key. */
+  readonly readers?: { readonly reads: OperatorReaderReads; readonly writes?: OperatorReaderService };
   /** U-03: the person's own sessions. Absent: /account is not answered. */
   readonly account?: AccountSessionsStore;
 }
@@ -95,6 +106,7 @@ const ROLE_SLUG = /^[a-z][a-z-]{0,31}$/;
 export const ROLE_NAMES: Readonly<Record<string, string>> = Object.freeze({
   candidate: "Candidate", staff: "Staff", admin: "Administrator",
   "org-owner": "Organization owner", recruiter: "Recruiter", finance: "Finance", "store-manager": "Store manager",
+  "operator-reader": "Read-only admin",
 });
 export const SCOPE_NAMES: Readonly<Record<string, string>> = Object.freeze({
   self: "This organization only",
@@ -132,6 +144,23 @@ const STORE_REFUSAL_STATUS: Readonly<Record<StoreGrantRefusal, number>> = Object
   token_invalid: 409, token_expired: 409, token_already_used: 409, state_changed: 409,
 });
 const STORE_FIELDS = ["targetPrincipalId", "storeId", "action", "reason"] as const;
+
+const READER_REFUSAL_TEXT: Readonly<Record<OperatorReaderRefusal, string>> = Object.freeze({
+  self_change: "You can’t change your own access. Ask another administrator.",
+  unknown_person: "This person no longer exists.",
+  not_allowed: "Only StudentHub administrators give or take away read-only admin.",
+  not_held: "This person isn’t a read-only admin any more.",
+  paused: "This person’s access is paused. Resume it before giving read-only admin.",
+  token_invalid: "This review doesn’t match the change. Start again from the person’s page.",
+  token_expired: "This review expired after 15 minutes. Start again from the person’s page.",
+  token_already_used: "This change was already confirmed.",
+  state_changed: "This person’s read-only admin changed while you were reviewing. Review it again.",
+});
+const READER_REFUSAL_STATUS: Readonly<Record<OperatorReaderRefusal, number>> = Object.freeze({
+  self_change: 403, unknown_person: 404, not_allowed: 403, not_held: 409, paused: 409,
+  token_invalid: 409, token_expired: 409, token_already_used: 409, state_changed: 409,
+});
+const READER_FIELDS = ["targetPrincipalId", "action", "reason"] as const;
 
 const REFUSAL_STATUS: Readonly<Record<GrantRefusal, number>> = Object.freeze({
   self_change: 403, unknown_person: 404, unknown_organization: 404, not_allowed: 403, not_held: 409,
@@ -261,7 +290,7 @@ export interface PersonPageModel {
   readonly revocable: ReadonlySet<string>;
   readonly writable: boolean;
   readonly isSelf: boolean;
-  readonly done?: "granted" | "revoked" | "unchanged" | "paused" | "resumed" | "store-granted" | "store-revoked";
+  readonly done?: "granted" | "revoked" | "unchanged" | "paused" | "resumed" | "store-granted" | "store-revoked" | "reader-granted" | "reader-revoked";
   /** A6: the live pause, when the pause ports exist. */
   readonly pause?: AccountPause | null;
   /** A6: whether this caller may pause or resume this person. */
@@ -270,6 +299,34 @@ export interface PersonPageModel {
   readonly viewAs?: boolean;
   /** G-02: store manager access, when the store ports exist. */
   readonly stores?: PersonStoresModel;
+  /** A-20: read-only admin, when the reader ports exist. */
+  readonly readers?: PersonReaderModel;
+}
+
+export interface PersonReaderModel {
+  /** Their live read-only admin, or null. */
+  readonly held: OperatorReaderGrant | null;
+  /** Whether this caller may give or take it away (operator admins only). */
+  readonly manageable: boolean;
+  readonly writable: boolean;
+}
+
+function renderReaderSection(model: PersonPageModel): string {
+  const e = escapeHtml;
+  const readers = model.readers;
+  if (!readers) return "";
+  const { person } = model;
+  const form = (action: "grant" | "revoke", label: string) =>
+    `<form method="post" action="/admin/access/reader-preview"><input type="hidden" name="action" value="${action}"><input type="hidden" name="targetPrincipalId" value="${e(person.principalId)}">${reasonField(`reader-${action}-reason`)}<button class="sign-out" type="submit">${e(label)}</button></form>`;
+  const status = readers.held
+    ? `<p role="status"><strong>${e(personName(person))} is a read-only admin</strong>, given by ${e(personName(readers.held.grantedBy))} on ${e(dateText(readers.held.grantedAt))}.</p>`
+    : `<p class="empty-contexts" role="status">${e(personName(person))} is not a read-only admin.</p>`;
+  const change = !readers.writable ? `<p class="sidebar-note">Changes are unavailable right now.</p>`
+    : model.isSelf || !readers.manageable ? ""
+      : readers.held ? form("revoke", "Review taking it away")
+        : model.pause ? "<p>Their access is paused, so nothing can be given now.</p>"
+          : form("grant", "Review giving read-only admin");
+  return `<section><h2>Read-only admin</h2><p>Read-only admin adds no role and changes nothing by itself. Each read-only page is opened to it separately. Only StudentHub administrators give it.</p>${status}${change}</section>`;
 }
 
 export interface PersonStoresModel {
@@ -340,7 +397,8 @@ export function renderPersonAccess(model: PersonPageModel): string {
   const { person } = model;
   const notice = model.done === "granted" ? "The role was given." : model.done === "revoked" ? "The role was taken away." : model.done === "unchanged" ? "Nothing changed: the person already held this."
     : model.done === "paused" ? "Access was paused." : model.done === "resumed" ? "Access was resumed."
-      : model.done === "store-granted" ? "Store manager access was given." : model.done === "store-revoked" ? "Store manager access was taken away." : "";
+      : model.done === "store-granted" ? "Store manager access was given." : model.done === "store-revoked" ? "Store manager access was taken away."
+        : model.done === "reader-granted" ? "Read-only admin was given." : model.done === "reader-revoked" ? "Read-only admin was taken away." : "";
   const grantRows = model.grants.length === 0
     ? `<p class="empty-contexts" role="status">${e(personName(person))} holds no roles.</p>`
     : `<div class="directory-table"><table><caption>Roles held</caption><thead><tr><th>Organization</th><th>Role</th><th>Scope</th><th>Given by</th><th>When</th><th>Reason</th>${model.writable && !model.isSelf ? "<th>Change</th>" : ""}</tr></thead><tbody>${model.grants.map((grant, index) => {
@@ -361,8 +419,8 @@ export function renderPersonAccess(model: PersonPageModel): string {
       : `${orgSearch}${orgResults}`;
   const history = model.history.length === 0 ? `<p class="empty-contexts">No changes recorded on this page yet.</p>`
     : `<div class="directory-table"><table><caption>Changes (latest ${model.history.length})</caption><thead><tr><th>When</th><th>Change</th><th>Organization</th><th>Role</th><th>Scope</th><th>By</th><th>Reason</th></tr></thead><tbody>${model.history.map((event) =>
-      `<tr><td>${e(dateText(event.occurredAt))}</td><td>${event.action === "grant" ? "Given" : "Taken away"}</td><td>${e(event.orgName)}</td><td>${e(ROLE_NAMES[event.role] ?? event.role)}</td><td>${e(event.storeName === undefined ? SCOPE_NAMES[event.scope] ?? event.scope : `Store: ${event.storeName}`)}</td><td>${e(personName(event.actor))}</td><td>${e(event.reason)}</td></tr>`).join("")}</tbody></table></div>`;
-  return layout(`<p><a class="text-link" href="/admin/access">← Find another person</a></p><div class="profile-heading"><h1>${e(personName(person))}<span class="accent">.</span></h1></div><p>${e(person.email ?? "No email address recorded")}</p>${notice ? `<section class="notice context-notice" role="status"><strong>${e(notice)}</strong></section>` : ""}${renderPauseSection(model)}<section><h2>Roles</h2>${grantRows}<p><a class="text-link" href="${e(`/admin/access/people/${encodeURIComponent(person.principalId)}/audit`)}">What their access does now →</a></p></section><section><h2>Give a role</h2>${give}</section>${renderStoreSection(model)}<section><h2>History</h2>${history}</section>`, "access");
+      `<tr><td>${e(dateText(event.occurredAt))}</td><td>${event.action === "grant" ? "Given" : "Taken away"}</td><td>${e(event.orgName)}</td><td>${e(ROLE_NAMES[event.role] ?? event.role)}</td><td>${e(event.role === "operator-reader" ? "Read only" : event.storeName === undefined ? SCOPE_NAMES[event.scope] ?? event.scope : `Store: ${event.storeName}`)}</td><td>${e(personName(event.actor))}</td><td>${e(event.reason)}</td></tr>`).join("")}</tbody></table></div>`;
+  return layout(`<p><a class="text-link" href="/admin/access">← Find another person</a></p><div class="profile-heading"><h1>${e(personName(person))}<span class="accent">.</span></h1></div><p>${e(person.email ?? "No email address recorded")}</p>${notice ? `<section class="notice context-notice" role="status"><strong>${e(notice)}</strong></section>` : ""}${renderPauseSection(model)}<section><h2>Roles</h2>${grantRows}<p><a class="text-link" href="${e(`/admin/access/people/${encodeURIComponent(person.principalId)}/audit`)}">What their access does now →</a></p></section><section><h2>Give a role</h2>${give}</section>${renderStoreSection(model)}${renderReaderSection(model)}<section><h2>History</h2>${history}</section>`, "access");
 }
 
 function renderGrantEffect(name: string, orgName: string, effect: GrantChangeEffect): string {
@@ -474,6 +532,38 @@ export function renderStoreGrantRefusal(reason: StoreGrantRefusal | "invalid_req
   return layout(`<div class="error-page"><h1>Nothing was changed.</h1><p>${escapeHtml(text)}</p><a class="button primary" href="${escapeHtml(back)}">Back</a></div>`, "access");
 }
 
+export function renderOperatorReaderReview(input: {
+  readonly person: AccessPerson;
+  readonly request: OperatorReaderRequest;
+  readonly result: { readonly kind: "unchanged" } | { readonly kind: "change"; readonly token: GrantToken };
+}): string {
+  const e = escapeHtml;
+  const { request, person } = input;
+  const name = personName(person);
+  const back = personHref(person.principalId);
+  const facts = `<dl class="profile-fields"><div><dt>Person</dt><dd>${e(name)}</dd></div><div><dt>Access</dt><dd>Read-only admin</dd></div><div><dt>Reason</dt><dd>${e(request.reason)}</dd></div></dl>`;
+  if (input.result.kind === "unchanged") {
+    return layout(`<div class="profile-heading"><h1>Nothing to change<span class="accent">.</span></h1></div><p>${e(name)} is already a read-only admin.</p>${facts}<a class="button primary" href="${e(back)}">Back to ${e(name)}</a>`, "access");
+  }
+  const { token } = input.result;
+  const hidden = [
+    ...READER_FIELDS.map((key) => [key, request[key]] as const),
+    ...GRANT_TOKEN_KEYS.map((key) => [`token.${key}`, token[key]] as const),
+  ].map(([key, value]) => `<input type="hidden" name="${e(key)}" value="${e(value)}">`).join("");
+  const verb = request.action === "grant" ? "Give read-only admin" : "Take read-only admin away";
+  const effect = request.action === "grant"
+    ? `This makes ${e(name)} a read-only admin. It adds no role and lets them change nothing. Read-only pages open to it only where StudentHub has turned that page on. Their other access is not changed.`
+    : `This takes away ${e(name)}’s read-only admin. Their roles and other access are not changed.`;
+  return layout(`<div class="profile-heading"><h1>Review: ${e(verb.toLowerCase())}<span class="accent">.</span></h1></div><p>Nothing changes until you confirm. Confirm within 15 minutes.</p>${facts}<section class="grant-effect"><h2>What changes for them</h2><p>${effect}</p></section><form method="post" action="/admin/access/reader-confirm">${hidden}<button class="button primary" type="submit">${e(verb)}</button></form><a class="text-link" href="${e(back)}">Cancel</a>`, "access");
+}
+
+export function renderOperatorReaderRefusal(reason: OperatorReaderRefusal | "invalid_request" | "unavailable", back: string): string {
+  const text = reason === "invalid_request" ? "Some details were missing or not valid. The reason must be 3 to 500 characters."
+    : reason === "unavailable" ? "Access changes are unavailable right now. Please try again in a moment."
+      : READER_REFUSAL_TEXT[reason];
+  return layout(`<div class="error-page"><h1>Nothing was changed.</h1><p>${escapeHtml(text)}</p><a class="button primary" href="${escapeHtml(back)}">Back</a></div>`, "access");
+}
+
 /** A confirm whose outcome is unknown: the change may or may not have been made. */
 export function renderUnconfirmed(back: string): string {
   return layout(`<div class="error-page"><h1>We couldn’t confirm the change.</h1><p>The change may or may not have been made. Check this person’s roles and history before you start a new review.</p><a class="button primary" href="${escapeHtml(back)}">Check their access</a></div>`, "access");
@@ -565,6 +655,7 @@ export async function handleAccess(
   const isAdminPath = path === "/admin/access" || path === "/admin/access/catalogue" || catalogueRole !== undefined || path === "/admin/access/preview" || path === "/admin/access/confirm" || personMatch !== null
     || auditMatch !== null
     || ((path === "/admin/access/store-preview" || path === "/admin/access/store-confirm") && ports?.stores !== undefined)
+    || ((path === "/admin/access/reader-preview" || path === "/admin/access/reader-confirm") && ports?.readers !== undefined)
     || (pauseMatch !== null && ports?.pauses !== undefined);
   if (!isOwn && !isAdminPath) return false;
   if (!ports) return false;
@@ -613,13 +704,14 @@ export async function handleAccess(
     if (!person) return false;
     const orgQuery = (url.searchParams.get("org") ?? "").trim().slice(0, 200);
     const storeQuery = (url.searchParams.get("store") ?? "").trim().slice(0, 200);
-    const [grants, history, found, pause, storesHeld, storesFound] = await Promise.all([
+    const [grants, history, found, pause, storesHeld, storesFound, readerHeld] = await Promise.all([
       ports.reads.grants(principalId),
       ports.reads.history(principalId),
       orgQuery ? ports.reads.findOrganizations(orgQuery) : Promise.resolve(undefined),
       ports.pauses ? ports.pauses.reads.pause(principalId) : Promise.resolve(undefined),
       ports.stores ? ports.stores.reads.storeGrants(principalId) : Promise.resolve([]),
       ports.stores && storeQuery ? ports.stores.reads.findStores(storeQuery) : Promise.resolve(undefined),
+      ports.readers ? ports.readers.reads.operatorReader(principalId) : Promise.resolve(null),
     ]);
     // Ancestors of the held grants' and the stores' companies, for the
     // "take away" and "give" offers: one batched read.
@@ -641,7 +733,7 @@ export async function handleAccess(
       }
     }
     const done = url.searchParams.get("done");
-    const doneKinds = ["granted", "revoked", "unchanged", "paused", "resumed", "store-granted", "store-revoked"] as const;
+    const doneKinds = ["granted", "revoked", "unchanged", "paused", "resumed", "store-granted", "store-revoked", "reader-granted", "reader-revoked"] as const;
     write(200, personName(person), renderPersonAccess({
       person, grants, history, orgQuery,
       organizations: found?.map((org) => ({ ...org, options: grantCatalogue({ callerGrants, targetOrgId: org.orgId, targetAncestors: org.ancestors, ...(ports.operatorOrgIds ? { operatorOrgIds: ports.operatorOrgIds } : {}) }) })),
@@ -661,6 +753,13 @@ export async function handleAccess(
           query: storeQuery,
           found: storesFound?.map((store) => ({ ...store, manageable: manageable(store) })),
           writable: ports.stores.writes !== undefined,
+        },
+      } : {}),
+      ...(ports.readers ? {
+        readers: {
+          held: readerHeld,
+          manageable: mayManageOperatorReaders(callerGrants, ports.operatorOrgIds),
+          writable: ports.readers.writes !== undefined,
         },
       } : {}),
     }));
@@ -724,6 +823,10 @@ export async function handleAccess(
 
   if ((path === "/admin/access/store-preview" || path === "/admin/access/store-confirm") && ports.stores) {
     return handleStoreGrant(req, res, ports.stores, ports.reads, caller, origin, write, path);
+  }
+
+  if ((path === "/admin/access/reader-preview" || path === "/admin/access/reader-confirm") && ports.readers) {
+    return handleOperatorReader(req, res, ports.readers, ports.reads, caller, origin, write, path);
   }
 
   // Writes: same-origin form posts to the two write paths only; any other
@@ -864,6 +967,71 @@ async function handleStoreGrant(req: IncomingMessage, res: ServerResponse,
     return true;
   } catch {
     if (!res.headersSent) write(503, "Access", preview ? renderStoreGrantRefusal("unavailable", back) : renderUnconfirmed(back));
+    else res.destroy();
+    return true;
+  }
+}
+
+/**
+ * A-20 read-only admin: the same same-origin form post, preview with a
+ * single-use token, and confirm as a store change. An unknown person is the
+ * unknown-path 404, as on the person page.
+ */
+async function handleOperatorReader(req: IncomingMessage, res: ServerResponse,
+  readers: NonNullable<AccessPorts["readers"]>, reads: AccessReadStore, caller: string, origin: string | undefined,
+  write: AccessPageWriter, path: string): Promise<boolean> {
+  if (req.method !== "POST") return false;
+  if (!origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {
+    req.resume();
+    write(403, "Access", renderOperatorReaderRefusal("invalid_request", "/admin/access"));
+    return true;
+  }
+  const form = await readForm(req);
+  const request = form ? parseOperatorReaderChange(form) : undefined;
+  const back = request ? personHref(request.targetPrincipalId) : "/admin/access";
+  const preview = path === "/admin/access/reader-preview";
+  const allowed = new Set<string>([...READER_FIELDS, ...(preview ? [] : GRANT_TOKEN_KEYS.map((key) => `token.${key}`))]);
+  if (!form || !request || !Object.keys(form).every((key) => allowed.has(key))) {
+    write(400, "Access", renderOperatorReaderRefusal("invalid_request", back));
+    return true;
+  }
+  if (!readers.writes) {
+    write(503, "Access", renderOperatorReaderRefusal("unavailable", back));
+    return true;
+  }
+  try {
+    if (preview) {
+      const result = await readers.writes.preview(caller, request);
+      if (!result.ok && result.reason === "unknown_person") return false;
+      if (!result.ok) {
+        write(READER_REFUSAL_STATUS[result.reason], "Access", renderOperatorReaderRefusal(result.reason, back));
+        return true;
+      }
+      const person = await reads.person(request.targetPrincipalId);
+      if (!person) return false;
+      write(200, "Review read-only admin change", renderOperatorReaderReview({
+        person, request,
+        result: result.kind === "unchanged" ? { kind: "unchanged" } : { kind: "change", token: result.token },
+      }));
+      return true;
+    }
+    const token = parseGrantToken(Object.fromEntries(GRANT_TOKEN_KEYS.map((key) => [key, form[`token.${key}`]])));
+    if (!token) {
+      write(409, "Access", renderOperatorReaderRefusal("token_invalid", back));
+      return true;
+    }
+    const outcome = await readers.writes.confirm(caller, request, token);
+    if (outcome.kind === "refused" && outcome.reason === "unknown_person") return false;
+    if (outcome.kind === "refused") {
+      write(READER_REFUSAL_STATUS[outcome.reason], "Access", renderOperatorReaderRefusal(outcome.reason, back));
+      return true;
+    }
+    const done = outcome.kind === "unchanged" ? "unchanged" : outcome.after ? "reader-granted" : "reader-revoked";
+    res.writeHead(303, { location: personHref(request.targetPrincipalId, { done }), "cache-control": "no-store" });
+    res.end();
+    return true;
+  } catch {
+    if (!res.headersSent) write(503, "Access", preview ? renderOperatorReaderRefusal("unavailable", back) : renderUnconfirmed(back));
     else res.destroy();
     return true;
   }

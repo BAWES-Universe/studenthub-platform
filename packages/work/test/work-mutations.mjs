@@ -20,6 +20,8 @@ const standupPages = "apps/gateway/src/work/standup-pages.js", standupPagesSuite
 const copyFile = "apps/gateway/src/work/copy.js", teamCopyFile = "apps/gateway/src/work/team-copy.js";
 const exportsFile = "apps/gateway/src/work/exports.js", exportsSuite = "apps/gateway/test/work-exports.test.js";
 const requests = "packages/work/src/staff-requests.js", requestsSuite = "packages/work/test/staff-requests.test.js";
+const requestPages = "apps/gateway/src/work/staff-request-pages.js", requestPagesSuite = "apps/gateway/test/work-staff-request-pages.test.js";
+const reviewPages = "apps/gateway/src/work/staff-request-review-pages.js", reviewPagesSuite = "apps/gateway/test/work-staff-request-review-pages.test.js";
 const mutations = [
   ["leave and expenses are filed by operator staff", 'return who.staff ? actorId : refused("forbidden");', "return actorId;", "STAFF_LEAVE", requests, requestsSuite],
   ["only an admin files for someone else", 'if (!who.admin)\n            return refused("forbidden");\n        return isOperatorStaff', "return isOperatorStaff", "STAFF_LEAVE", requests, requestsSuite],
@@ -39,7 +41,7 @@ const mutations = [
   ["an approved-expense action names the revision read", 'if (expense.revision !== revision)\n            return refused("stale");\n        const closed = await this.#store.closeExpense(expense.id, revision,', "const closed = await this.#store.closeExpense(expense.id, expense.revision,", "STAFF_EXPENSE_STATE", requests, requestsSuite],
   ["reimbursing is for admins and operator finance", 'if (!who.admin && !who.finance)\n            return refused("forbidden");', "", "STAFF_EXPENSE_REIMBURSE", requests, requestsSuite],
   ["only a reimbursable expense is reimbursed", 'if (expense.status === "approved" && !expense.reimbursable)\n            return refused("not_reimbursable");', "", "STAFF_EXPENSE_REIMBURSE", requests, requestsSuite],
-  ["operator finance needs a subtree grant", '&& OPERATOR_ORG_IDS.includes(g.orgId) && g.scope === "subtree");\n}\nconst AMOUNT', '&& OPERATOR_ORG_IDS.includes(g.orgId));\n}\nconst AMOUNT', "STAFF_EXPENSE", requests, requestsSuite],
+  ["operator finance needs a subtree grant", 'g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId) && g.scope === "subtree");', 'g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId));', "STAFF_EXPENSE", requests, requestsSuite],
   ["finance counts only on the operator organization", 'g.role === "finance" && OPERATOR_ORG_IDS.includes(g.orgId)', 'g.role === "finance"', "STAFF_EXPENSE", requests, requestsSuite],
   ["VAT is at most the amount", "amountMillis(vat) > amountMillis(amount)", "false", "STAFF_EXPENSE", requests, requestsSuite],
   ["an amount is above zero", "if (!options.zero && /^0$/.test(whole) && /^0*$/.test(fraction))", "if (false)", "STAFF_EXPENSE", requests, requestsSuite],
@@ -162,6 +164,32 @@ const mutations = [
   ["negative hours per day are reported", " || hours < 0 ||", " ||", "LEGACY_STAFF_HOURS", legacyStaff, legacyStaffSuite],
   ["hours per day keep the staff: ref", "`staff:${staff}`", "`${staff}`", "LEGACY_STAFF_HOURS", legacyStaff, legacyStaffSuite],
   ["non-numeric hours stay out of the issue", "Number.isFinite(hours) ? String(hours) : undefined", "String(raw)", "LEGACY_STAFF_HOURS", legacyStaff, legacyStaffSuite],
+  ["leave and expense forms need the same origin", 'if (req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {', "if (false) {", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["My leave lists only their own", "leaves(actor, { mine: true, after })", "leaves(actor, { after })", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["My expenses lists only their own", "expenses(actor, { mine: true, after })", "expenses(actor, { after })", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["an expense page opens only their own", "if (read.expense.staffId !== actor)", "if (false)", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["leave and expense pages follow the saved language", "c = await workCopyFor(services.language, actor, req);", "c = await workCopyFor(undefined, actor, req);", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["a revision from the form is a plain count", "/^[1-9][0-9]{0,8}$/.test(value) ? Number(value)", "value !== \"\" ? Number(value)", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["an edit that lost a race keeps the typed changes in view", "invalid ? null : form);", "null);", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["an edit that lost a race is not refilled into the form", "invalid ? form : null, c,", "form, c,", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["an invalid edit on a decided expense keeps the typed changes in view", 'attempt ?? (e.status !== "pending" ? values : null)', "attempt", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["My expenses edits only the person's own claim", 'if (own.kind !== "expense" || own.expense.staffId !== actor) {', "if (false) {", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["the expense form fits the longest description in any script", "STAFF_REQUEST_FORM_LIMIT = 48 * 1024", "STAFF_REQUEST_FORM_LIMIT = 32 * 1024", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["review dates are Kuwait days", "c.longDate(kuwaitDate(new Date(when)))", "c.longDate(when.slice(0, 10))", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["a refilled edit form keeps the revision that was sent", "values?.revision !== undefined ?", "false ?", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["My work notices read only their own messages", "done && Object.hasOwn(t.done, done) ?", "done && t.done[done] ?", "STAFF_REQUEST_PAGES", requestPages, requestPagesSuite],
+  ["review notices read only their own messages", "done && Object.hasOwn(t.done, done) ?", "done && t.done[done] ?", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["/me/work links to leave and expenses only when switched on", 'services.staffRequests ? staffRequestLinks(c) : ""', "staffRequestLinks(c)", "STAFF_REQUEST_PAGES", staffTimePages, requestPagesSuite],
+  ["leave review is for operator admins only", "if (leave ? !reviewer.admin : !reviewer.admin && !reviewer.finance) {", "if (!reviewer.admin && !reviewer.finance) {", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["expense review is for operator admins and finance only", "if (leave ? !reviewer.admin : !reviewer.admin && !reviewer.finance) {", "if (leave ? !reviewer.admin : false) {", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["review steps need the same origin", 'if (req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {', "if (false) {", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["only an admin is offered a pending claim's decision", 'e.status === "pending" ? (reviewer.admin ? [', 'e.status === "pending" ? (true ? [', "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["only a claim to be paid back is offered reimbursement", "...(e.reimbursable && (reviewer.admin || reviewer.finance) ? [", "...((reviewer.admin || reviewer.finance) ? [", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["only an admin is offered cancelling an approved claim", "...(reviewer.admin ? [step(`${base}/cancel`", "...(true ? [step(`${base}/cancel`", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["declining a pending claim never cancels an approved one", 'expenseStep === "decline" ? await svc.decideExpense(actor, expenseId, revision, "cancelled")', 'expenseStep === "decline" ? await svc.cancelApprovedExpense(actor, expenseId, revision)', "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["a review step takes the revision as a plain count", "/^[1-9][0-9]{0,8}$/.test(value) ? Number(value)", "value ? Number(value)", "STAFF_REQUEST_REVIEW", reviewPages, reviewPagesSuite],
+  ["/work/staff-time links to the review only when switched on", 'services.staffRequests ? staffReviewLinks(c) : ""', "staffReviewLinks(c)", "STAFF_REQUEST_REVIEW", staffTimePages, reviewPagesSuite],
+  ["the review screen asks who the reader is", "async reviewer(actorId) {\n        const who = await this.#who(actorId);\n        return { admin: who.admin, finance: who.finance };", "async reviewer(actorId) {\n        const who = await this.#who(actorId);\n        return { admin: who.admin || who.staff, finance: who.finance };", "STAFF_REVIEWER", requests, requestsSuite],
 ];
 
 const root = new URL("../../../", import.meta.url);

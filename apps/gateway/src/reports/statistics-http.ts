@@ -20,6 +20,8 @@ export interface StatisticsHttpService {
   /** Slice 6: what each staff member recorded over a range of Kuwait days. */
   /** A-24: today's operations, the entry to every operational report. */
   operations?(viewer: string): Promise<OperationsPage | undefined>;
+  /** A-20 opt-in, present only when switched on: true for a read-only admin who is not staff, who may read the operations page only. */
+  operationsReaderOnly?(viewer: string): Promise<boolean>;
   recruiters?(viewer: string, range: RecruiterActivityRange): Promise<RecruiterActivityPage | { readonly refused: ReturnType<typeof rangeProblem> } | undefined>;
 }
 
@@ -137,7 +139,7 @@ function rangeOf(req: IncomingMessage): RecruiterActivityRange | null {
   return { from: params.get("from"), to: params.get("to") };
 }
 
-function operationsHtml(page: OperationsPage): string {
+function operationsHtml(page: OperationsPage, readerOnly = false): string {
   const attention = page.attention.map(r => `<tr><td>${esc(r.label)}</td><td>${r.value === null ? `Not available <small>(waits on ${esc(r.waitsOn ?? "")})</small>` : esc(String(r.value))}</td></tr>`).join("");
   const team = RECRUITER_ACTIVITY_COLUMNS.map(c => `<tr><td>${esc(c.label)}</td><td>${page.team.totals[c.key]}</td></tr>`).join("");
   // Standup and staff time admit operator admins only, so only they get those links.
@@ -157,7 +159,9 @@ function operationsHtml(page: OperationsPage): string {
   return `<main><h1>Operations</h1><p>Today, ${esc(page.day)} (Kuwait time).</p>`
     + `<h2>Needs attention</h2><table><thead><tr><th>What</th><th>Count</th></tr></thead><tbody>${attention}</tbody></table>`
     + `<h2>The team today</h2><p>${page.team.staff} staff.</p><table><thead><tr><th>What</th><th>Today</th></tr></thead><tbody>${team}</tbody></table>`
-    + `<h2>Reports</h2><ul>${links.map(([href, label, what]) => `<li><a href="${esc(href)}">${esc(label)}</a>: ${esc(what)}</li>`).join("")}</ul></main>`;
+    // A read-only admin reads this page only: the linked reports are staff pages, so they are not offered.
+    + (readerOnly ? `<p>Read-only view. The other reports are not open to read-only admin.</p></main>`
+      : `<h2>Reports</h2><ul>${links.map(([href, label, what]) => `<li><a href="${esc(href)}">${esc(label)}</a>: ${esc(what)}</li>`).join("")}</ul></main>`);
 }
 
 const LIMIT = 1024;
@@ -190,6 +194,9 @@ export async function handleStatistics(req: IncomingMessage, res: ServerResponse
   const person = service ? await viewer() : undefined;
   // Authorization first: everyone who is not staff gets the same not found, whatever the method.
   let allowed = false; if (person) try { allowed = await isStaff(person); } catch { /* treated as not staff */ }
+  // A-20: on the operations page alone, a read-only admin is let in when that page is switched on.
+  let readerOnly = false;
+  if (person && !allowed && path === OPERATIONS_PATH && service?.operationsReaderOnly) try { readerOnly = allowed = await service.operationsReaderOnly(person); } catch { /* treated as not allowed */ }
   if (!service || !person || !allowed || ((path === FIRING_HIT_MAP_PATH || firingDetail) && !service.firingHitMap) || ((path === RECRUITERS_PATH || recruiterDetail) && !service.recruiters) || (path === OPERATIONS_PATH && !service.operations)) { if (posting) req.resume(); return notFound(req, res); }
   if (posting) {
     if (!service.firingSpikeEmail) { req.resume(); res.writeHead(405, { allow: "GET" }); res.end(); return true; }
@@ -200,6 +207,8 @@ export async function handleStatistics(req: IncomingMessage, res: ServerResponse
     if (wantsHtml(req.headers.accept)) { res.writeHead(303, { location: FIRING_HIT_MAP_PATH, "cache-control": "no-store" }); res.end(); return true; }
     return json(res, 200, { status: "ok", spikeEmail: email === "on" });
   }
+  // A read-only admin reads; any other method is the same not found as for everyone else who is not staff.
+  if (readerOnly && req.method !== "GET") return notFound(req, res);
   if (req.method !== "GET") { res.writeHead(405, { allow: path === FIRING_HIT_MAP_PATH && service.firingSpikeEmail ? "GET, POST" : "GET" }); res.end(); return true; }
   if (firingDetail) {
     let orgId: string;
@@ -236,7 +245,7 @@ export async function handleStatistics(req: IncomingMessage, res: ServerResponse
     const page = await service.operations!(person);
     if (!page) return notFound(req, res);
     if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", ...page });
-    writeHtml(res, 200, pageDocument("Operations", operationsHtml(page)), { "cache-control": "no-store" });
+    writeHtml(res, 200, pageDocument("Operations", operationsHtml(page, readerOnly)), { "cache-control": "no-store" });
     return true;
   }
   if (path === RECRUITERS_PATH) {
