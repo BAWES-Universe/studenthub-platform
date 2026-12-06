@@ -92,6 +92,9 @@ test("REC4_HTTP_IMPORTED an invitation imported from legacy is read-only history
   for (const action of ["/accept\"", "/decline\"", "/seen\""]) assert.ok(!minePage.includes(action), `no ${action} form`);
   const detail = await at(`/recruit/invitations/${IMP}`, true) as string;
   assert.ok(detail.includes("Imported from legacy StudentHub") && !detail.includes("/accept\""));
+  const staffDetail = await at(`/recruit/staff/requests/${REQ}/invitations/${IMP}`, true) as string;
+  assert.ok(staffDetail.includes("Imported from legacy StudentHub. This is read-only history."));
+  assert.equal((await at(`/recruit/staff/requests/${REQ}/invitations/${IMP}`, false) as { imported?: true }).imported, true);
   const staff = await at(`/recruit/staff/requests/${REQ}/invitations`, false) as { imported?: true };
   assert.equal(staff.imported, true);
   const staffPage = await at(`/recruit/staff/requests/${REQ}/invitations`, true) as string;

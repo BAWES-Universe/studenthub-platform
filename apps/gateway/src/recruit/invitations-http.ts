@@ -127,10 +127,16 @@ function renderInvitation(v: InvitationView): string {
 }
 
 export function renderRequestInvitations(requestId: string, invitations: readonly RequestInvitationView[], imported = false): string {
-  const rows = invitations.map((v) => `<li>${html(v.personName ?? "Unnamed person")} · ${STATUS_LABEL[v.status]} · <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time>${!imported && (v.status === "sent" || v.status === "seen") ? ` <form method="post" action="/recruit/staff/invitations/${html(v.invitationId)}/withdraw"><input type="hidden" name="requestId" value="${html(requestId)}"><button class="button" type="submit">Withdraw</button></form>` : ""}</li>`).join("");
+  const rows = invitations.map((v) => `<li><a class="text-link" href="/recruit/staff/requests/${html(requestId)}/invitations/${html(v.invitationId)}">${html(v.personName ?? "Unnamed person")}</a> · ${STATUS_LABEL[v.status]} · <time datetime="${html(v.invitedAt)}">${html(when(v.invitedAt))}</time>${!imported && (v.status === "sent" || v.status === "seen") ? ` <form method="post" action="/recruit/staff/invitations/${html(v.invitationId)}/withdraw"><input type="hidden" name="requestId" value="${html(requestId)}"><button class="button" type="submit">Withdraw</button></form>` : ""}</li>`).join("");
   const invite = imported ? `<p>Imported from legacy StudentHub. This is read-only history: no one is invited or withdrawn here.</p>`
     : `<h2>Invite someone</h2><form method="post" action="/recruit/staff/requests/${html(requestId)}/invitations"><p><label for="personId">Person</label> <input id="personId" name="personId" required maxlength="255"></p><button class="button primary" type="submit">Invite</button></form>`;
   return `<main id="main" class="profile-main"><h1>Invitations<span class="accent">.</span></h1>${rows ? `<ol>${rows}</ol>` : "<p>No one has been invited yet.</p>"}${invite}<p><a class="text-link" href="/recruit/staff/people">Find people</a> · <a class="text-link" href="/recruit/staff/requests/${html(requestId)}">Back to the pipeline</a></p></main>`;
+}
+
+function renderRequestInvitation(requestId: string, invitation: RequestInvitationView, imported = false): string {
+  const name = invitation.personName ?? "Unnamed person";
+  const answeredAt = invitation.answeredAt ? `<p>Answered <time datetime="${html(invitation.answeredAt)}">${html(when(invitation.answeredAt))}</time></p>` : "";
+  return `<main id="main" class="profile-main"><h1>${html(name)}</h1><p><span class="badge">${STATUS_LABEL[invitation.status]}</span></p><p>Invited <time datetime="${html(invitation.invitedAt)}">${html(when(invitation.invitedAt))}</time></p>${imported ? "<p>Imported from legacy StudentHub. This is read-only history.</p>" : ""}${answeredAt}<p><a class="text-link" href="/recruit/staff/requests/${html(requestId)}/invitations">Back to invitations</a></p></main>`;
 }
 
 const MATCH_LABEL: Readonly<Record<string, string>> = { suggested: "Suggested", sent: "Invited, not seen yet", seen: "Invited, seen" };
@@ -147,22 +153,38 @@ export function renderMatches(matches: readonly OpenMatchView[], more: boolean):
 
 const MATCHES = "/recruit/staff/matches";
 const MINE = "/recruit/invitations";
-const DETAIL = /^\/recruit\/invitations\/([^/]+)$/, ANSWER = /^\/recruit\/invitations\/([^/]+)\/(seen|accept|decline)$/, REQUEST = /^\/recruit\/staff\/requests\/([^/]+)\/invitations$/, WITHDRAW = /^\/recruit\/staff\/invitations\/([^/]+)\/withdraw$/;
+const DETAIL = /^\/recruit\/invitations\/([^/]+)$/, ANSWER = /^\/recruit\/invitations\/([^/]+)\/(seen|accept|decline)$/, REQUEST = /^\/recruit\/staff\/requests\/([^/]+)\/invitations$/, REQUEST_DETAIL = /^\/recruit\/staff\/requests\/([^/]+)\/invitations\/([^/]+)$/, WITHDRAW = /^\/recruit\/staff\/invitations\/([^/]+)\/withdraw$/;
 const TO = { seen: "seen", accept: "accepted", decline: "declined" } as const;
 
 export async function handleRecruitInvitations(req: IncomingMessage, res: ServerResponse, s: RecruitInvitations | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
   const path = new URL(req.url ?? "/", "http://x").pathname;
   if (path === MATCHES) return handleMatches(req, res, s, write, wantsHtml);
-  const detail = DETAIL.exec(path), answer = ANSWER.exec(path), request = REQUEST.exec(path), withdraw = WITHDRAW.exec(path);
-  if (path !== MINE && !detail && !answer && !request && !withdraw) return false;
+  const detail = DETAIL.exec(path), answer = ANSWER.exec(path), request = REQUEST.exec(path), requestDetail = REQUEST_DETAIL.exec(path), withdraw = WITHDRAW.exec(path);
+  if (path !== MINE && !detail && !answer && !request && !requestDetail && !withdraw) return false;
   if (detail && req.method !== "GET" && req.method !== "HEAD") return false;
-  const back = request ? { href: `/recruit/staff/requests/${encodeURIComponent(decodeSegment(request))}`, label: "Back to the pipeline" } : { href: MINE, label: "Back to your invitations" };
+  if (requestDetail && req.method !== "GET") return false;
+  const staffRequest = request ?? requestDetail;
+  const back = staffRequest ? { href: `/recruit/staff/requests/${encodeURIComponent(decodeSegment(staffRequest))}`, label: "Back to the pipeline" } : { href: MINE, label: "Back to your invitations" };
   try {
     if (!s || !origin) { wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } }); return true; }
     const session = sessionCookie(req.headers.cookie);
     if (detail) {
       const r = await s.one(session, decodeSegment(detail));
       if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Invitation", renderInvitation(r.body.invitation)); else errorPage(write, r.status, back);
+      return true;
+    }
+    if (requestDetail) {
+      const invitationId = decodeSegment(requestDetail.slice(1) as unknown as RegExpExecArray);
+      if (!isRecruitId(invitationId)) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+      let r: Awaited<ReturnType<RecruitInvitations["forRequest"]>>;
+      try { r = await s.forRequest(session, decodeSegment(requestDetail)); }
+      catch { wantsHtml ? errorPage(write, 503, back) : sendJson(res, { status: 503, body: { error: "recruit_unavailable" } }); return true; }
+      if (r.status !== 200) { wantsHtml ? errorPage(write, r.status, back) : sendJson(res, r); return true; }
+      const invitation = r.body.invitations.find((candidate) => candidate.invitationId === invitationId.toLowerCase());
+      if (!invitation) { wantsHtml ? errorPage(write, 404, back) : sendJson(res, NOT_FOUND); return true; }
+      const shown = { status: 200, body: { requestId: r.body.requestId, invitation } };
+      if (!wantsHtml) sendJson(res, r.body.imported === true ? { status: 200, body: { ...shown.body, imported: true } } : shown);
+      else write(200, invitation.personName ?? "Unnamed person", renderRequestInvitation(r.body.requestId, invitation, r.body.imported === true));
       return true;
     }
     if (req.method === "GET" && (path === MINE || request)) {
