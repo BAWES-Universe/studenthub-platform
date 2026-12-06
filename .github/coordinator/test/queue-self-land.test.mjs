@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { selfLandQueue, queueLandClaim, reviewedFilesHeld, landablePull, renderQueueLandReport, QUEUE_LAND_ATTEMPTS,
-  queueSelfLandOn, gitBlobSha } from "../service/card-queue-land.mjs";
+  queueSelfLandOn, gitBlobSha, mainCoordinatorInstalled } from "../service/card-queue-land.mjs";
 import { reviewClaim } from "../service/card-run.mjs";
 import { resolveQueueConfigReview } from "../workspace-scope.mjs";
 
@@ -767,4 +767,15 @@ test("Queue self-land Q21: under the lock, another worker's unreconciled submiss
   rerun.gh.green(rerunHead);
   const second = await rerun.land();
   assert.equal(second.result?.outcome, "MERGED", JSON.stringify(second));
+});
+
+test("Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given", async () => {
+  const calls = [];
+  const answer = (files) => async (method, url) => { calls.push(url); return { ok: true, status: 200, json: async () => ({ status: "ahead", files }) }; };
+  const renamed = await mainCoordinatorInstalled(answer([{ filename: "docs/old-coordinator-notes.md", previous_filename: ".github/coordinator/service/notes.mjs", status: "renamed" }]),
+    REPO, sha(5), sha(6));
+  assert.match(renamed ?? "", /\.github\/coordinator\/service\/notes\.mjs/, "the old name under .github/coordinator counts");
+  assert.ok(calls[0].endsWith(`/compare/${sha(5)}...${sha(6)}`), "read at the exact commit");
+  assert.equal(await mainCoordinatorInstalled(answer([{ filename: "src/app/page.tsx", status: "modified" }]), REPO, sha(5)), null, "a product change is no coordinator change");
+  assert.match(await mainCoordinatorInstalled(answer(Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}` }))), REPO, sha(5)) ?? "", /cannot all be read/);
 });

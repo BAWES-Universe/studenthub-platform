@@ -5108,7 +5108,8 @@
     "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed",
     "Queue self-land Q19: coordinator code main gains during the landing, carried into the pull request, is caught under the lock and nothing is merged",
     "Queue self-land Q20: a queue that keeps a card Card B finds landed is refused before any landing work",
-    "Queue self-land Q21: under the lock, another worker's unreconciled submission holds the merge, and a check still running leaves a later attempt"
+    "Queue self-land Q21: under the lock, another worker's unreconciled submission holds the merge, and a check still running leaves a later attempt",
+    "Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given"
   ],
   "requirements": [
     {
@@ -36085,6 +36086,10 @@
     },
     {
       "name": "Queue self-land Q21: under the lock, another worker's unreconciled submission holds the merge, and a check still running leaves a later attempt",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q22: a coordinator file renamed on main counts under both names, and main is read at an exact commit when given",
       "capabilities": []
     }
   ],

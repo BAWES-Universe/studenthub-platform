@@ -149,13 +149,15 @@ const STATUS_CODE = Object.freeze({ added: "A", modified: "M", removed: "D", ren
 // .github/coordinator since it. Coordinator work main has that is not
 // installed yet goes first, so a queue change never lands on top of it.
 // Returns null when it holds, else why (read again later).
-export async function mainCoordinatorInstalled(gh, repo, revision) {
-  const compared = await readJson(gh, `https://api.github.com/repos/${repo}/compare/${revision}...main`, "main against the installed revision");
+export async function mainCoordinatorInstalled(gh, repo, revision, at = "main") {
+  const compared = await readJson(gh, `https://api.github.com/repos/${repo}/compare/${revision}...${at}`, `main${at === "main" ? "" : ` at ${at}`} against the installed revision`);
   if (compared?.status !== "ahead" && compared?.status !== "identical") return `main does not descend from the installed revision ${revision} (${compared?.status ?? "unknown"})`;
   const files = Array.isArray(compared.files) ? compared.files : null;
   // GitHub lists at most 300 files in a compare: more cannot be checked.
   if (files === null || files.length >= 300) return "the files main changed since the installed revision cannot all be read";
-  const coordinator = files.filter((file) => String(file?.filename ?? "").startsWith(".github/coordinator/")).map((file) => file.filename);
+  // A rename counts under both of its names.
+  const coordinator = files.flatMap((file) => [file?.filename, file?.previous_filename])
+    .filter((name) => String(name ?? "").startsWith(".github/coordinator/"));
   if (coordinator.length) return `main changes ${coordinator.join(", ")} since the installed revision; that install goes first`;
   return null;
 }
@@ -308,18 +310,22 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
       release = takeLandLock(io, landLock, io.now().getTime() + limits.lockWaitMs, limits);
       // A pause that came while the lock was waited for wins.
       if (paused()) return done("LAND_PAUSED", { reason: "the pause file appeared while the landing lock was waited for; nothing was merged" });
-      if (!(await mainAt(gh, repo, landHead)).fresh) {
+      const at = await mainAt(gh, repo, landHead);
+      if (!at.fresh) {
         release();
         release = null;
         const ended = nextRound("main moved after its checks were green");
         if (ended) return ended;
         continue;
       }
-      // The last look, under the lock: main still holds only installed
-      // coordinator code (a carry may have brought in more), the same head,
-      // the same files, green.
+      // The last look, under the lock: main at the exact commit the head
+      // carries still holds only installed coordinator code (a carry may have
+      // brought in more), the same head, the same files, green. Main moving
+      // past that commit after this is refused by GitHub itself: main is
+      // strict, so a head behind it cannot merge, and that sends another
+      // round, which looks again.
       if (revision !== null) {
-        const why = await mainCoordinatorInstalled(gh, repo, revision);
+        const why = await mainCoordinatorInstalled(gh, repo, revision, at.main);
         if (why) stop("LAND_UNREADABLE", `right before the merge of #${pr}: ${why}`);
       }
       await filesHeld(gh, repo, pr, landHead, pass.files);
