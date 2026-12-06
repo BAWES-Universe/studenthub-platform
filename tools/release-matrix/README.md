@@ -1,6 +1,6 @@
 # Release matrix
 
-One row for everything that has to be true before the full migration goes live: each target screen and exclusion in `docs/parity/target-screen-navigation-contract.md`, each import domain and each release step. Plan: `docs/lanes/cutover/PLAN.md`. There is no mobile section: there are no mobile apps (Khalid, 3 Dec), and legacy candidate/v1 retires with the rest of legacy. `data/mobile-endpoints.json` is no longer a matrix input; it stays only because the access lane's `apps/gateway/test/mobile-compat.test.ts` reads it, and goes when that layer is removed.
+One row for everything that has to be true before the full migration goes live: each target screen and exclusion in `docs/parity/target-screen-navigation-contract.md`, each import domain and each release step. Plan: `docs/lanes/cutover/PLAN.md`. There is no mobile section: there are no mobile apps (Khalid, 3 Dec), and legacy candidate/v1 retires with the rest of legacy.
 
 ```
 npm run build

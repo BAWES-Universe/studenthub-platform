@@ -1343,8 +1343,8 @@
       ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built: sessions, stand-up and the leave and expense store on main; leave and expense pages and review in review (done cited at its head)"
+          "state": "done",
+          "evidence": "PR #868 at 68c7aac6 (pages and review; store #847 at 645643f0; sessions and stand-up earlier)"
         },
         "verified": {
           "state": "open"
