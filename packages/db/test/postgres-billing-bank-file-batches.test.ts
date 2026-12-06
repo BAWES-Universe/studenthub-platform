@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { after, afterEach, before, beforeEach, test } from "node:test";
 import pg from "pg";
 import { runMigrations } from "@studenthub/db";
@@ -63,7 +63,10 @@ test("BANK_FILE_BATCH_PREPARE Finance prepares a locked transfer's manifest once
     ["T-nov", v, "KWD", 3, "25.750", "fin", null]);
   assert.deepEqual(m.lines.map((l) => [l.position, l.lineId, l.personId, l.candidateTotal]),
     [[1, "L-B", "w1", "0.500"], [2, "L-a", "w1", "10.000"], [3, "L-b", "w2", "15.250"]], "byte order of line ids, whatever the collation");
-  assert.equal(m.manifestSha256, bankFileManifestDigest({ transferId: "T-nov", transferVersion: v, currencyCode: "KWD", lines: m.lines }));
+  // Version 1 of the digest, written out by hand so a change to its shape is caught here.
+  const canonical = `{"v":1,"transferId":"T-nov","transferVersion":${v},"currencyCode":"KWD","lines":[["L-B","w1","0.500"],["L-a","w1","10.000"],["L-b","w2","15.250"]]}`;
+  assert.equal(m.manifestSha256, createHash("sha256").update(canonical).digest("hex"));
+  assert.notEqual(bankFileManifestDigest({ transferId: "T-nov", transferVersion: v + 1, currencyCode: "KWD", lines: m.lines }), m.manifestSha256, "the version is part of the digest");
   assert.deepEqual(await batches().prepare("fin", "T-nov", v, C1), prepared, "a repeated command returns the same manifest");
   assert.deepEqual(await batches().manifest("fin", m.batchId), m);
   assert.deepEqual(await batches().manifests("fin", "T-nov"), [m]);
@@ -124,6 +127,7 @@ test("BANK_FILE_BATCH_VOID in error while still locked; changed once unlocked; i
   const C4 = "00000000-0000-4000-8000-000000000004";
   const err = await batches().void("fin", second.batchId, C4);
   assert.deepEqual(err.kind === "voided" && err.manifest.voided?.reason, "prepared_in_error");
+  assert.deepEqual(await batches().prepare("fin", "T-nov", v2, C4), { kind: "refused", code: "command_conflict" }, "a void's id is not a prepare's, even for the same transfer");
   assert.deepEqual((await batches().manifests("fin", "T-nov"))?.map((m) => [m.batchId, m.voided?.reason]), [[second.batchId, "prepared_in_error"], [first, "transfer_changed"]]);
   assert.deepEqual(await batches().void("fin", C3, "00000000-0000-4000-8000-000000000005"), { kind: "refused", code: "not_found" });
   await transfer("T-del", "P", [["L-9", "w2", "4.000"]], "lock");
@@ -131,8 +135,14 @@ test("BANK_FILE_BATCH_VOID in error while still locked; changed once unlocked; i
   const deleted = d.kind === "prepared" ? d.manifest.batchId : assert.fail();
   await act("T-del", "delete");
   assert.deepEqual((await batches().manifests("fin", "T-del"))?.map((m) => [m.batchId, m.voided]), [[deleted, null]], "a deleted transfer's live manifest is still listed");
+  assert.deepEqual(await batches().prepare("fin", "T-del", d.kind === "prepared" ? d.manifest.transferVersion : -1, "00000000-0000-4000-8000-000000000006"), d,
+    "a prepare replays after its transfer is deleted");
+  assert.deepEqual(await batches().void("fin", deleted, "00000000-0000-4000-8000-000000000006"), { kind: "refused", code: "command_conflict" }, "a prepare's id is not a void's");
   const gone = await batches().void("fin", deleted, "00000000-0000-4000-8000-000000000007");
   assert.equal(gone.kind === "voided" && gone.manifest.voided?.reason, "transfer_changed");
+  await transfer("T-dec", "P", [["L-8", "w1", "1.000"]], "lock");
+  assert.deepEqual(await batches().prepare("fin", "T-dec", await version("T-dec"), "00000000-0000-4000-8000-000000000007"), { kind: "refused", code: "command_conflict" },
+    "a void's id is not a prepare's");
 });
 
 test("BANK_FILE_BATCH_DB the tables refuse a partial, edited, deleted or stale manifest whoever writes", async () => {
@@ -156,6 +166,7 @@ test("BANK_FILE_BATCH_DB the tables refuse a partial, edited, deleted or stale m
   const refused = { code: "55000" };
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"]], { count: 1, total: "1.000" }), refused, "a line of the transfer is missing");
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [3, "L-2", "w2", "2.000"]]), refused, "a gap in the positions");
+  await assert.rejects(insert([[1, "L-2", "w2", "2.000"], [2, "L-1", "w1", "1.000"]]), refused, "lines out of byte order");
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-9", "w1", "9.000"]], { total: "10.000" }), refused, "a line of another transfer");
   await assert.rejects(insert([[1, "L-1", "w1", "1.500"], [2, "L-2", "w2", "2.000"]], { total: "3.500" }), refused, "an amount that is not the line's");
   await assert.rejects(insert([[1, "L-1", "w2", "1.000"], [2, "L-2", "w2", "2.000"]]), refused, "a person who is not the line's");
@@ -171,8 +182,20 @@ test("BANK_FILE_BATCH_DB the tables refuse a partial, edited, deleted or stale m
   await assert.rejects(pool.query("TRUNCATE pay_bank_file_batches CASCADE"), refused);
   await assert.rejects(pool.query("TRUNCATE pay_bank_file_batch_lines"), refused);
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"]]), { code: "23505" }, "one live manifest per transfer");
-  await pool.query("UPDATE pay_bank_file_batches SET void_command_id=$2, void_reason='prepared_in_error', voided_by='fin', voided_at=now() WHERE id=$1", [id, randomUUID()]);
-  await assert.rejects(pool.query("UPDATE pay_bank_file_batches SET void_reason='transfer_changed' WHERE id=$1", [id]), refused, "voided at most once");
+  const voidAs = (batch: string, reason: string) => pool.query("UPDATE pay_bank_file_batches SET void_command_id=$2, void_reason=$3, voided_by='fin', voided_at=now() WHERE id=$1", [batch, randomUUID(), reason]);
+  await assert.rejects(voidAs(id, "transfer_changed"), refused, "not changed while still locked at its version");
+  await voidAs(id, "prepared_in_error");
+  await assert.rejects(pool.query("UPDATE pay_bank_file_batches SET void_command_id=$2 WHERE id=$1", [id, randomUUID()]), refused, "voided at most once");
+  const live = await insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"]]);
+  await act("T-nov", "payment_sent");
+  await assert.rejects(voidAs(live, "prepared_in_error"), refused, "in use once sent");
+  await assert.rejects(voidAs(live, "transfer_changed"), refused, "in use once sent");
   await act("T-nov", "admin_unlock");
-  await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"]], { version: await version("T-nov") }), refused, "not locked");
+  await pool.query("INSERT INTO pay_transfer_lines(id,transfer_id,person_id,store_id,currency_code,candidate_total,company_total,note,calculation) VALUES('L-3','T-nov','w1',$1,'KWD','5.000','5.000','synthetic','{}')", [stores.P]);
+  await assert.rejects(pool.query("INSERT INTO pay_bank_file_batch_lines(batch_id,position,line_id,person_id,candidate_total) VALUES($1,3,'L-3','w1','5.000')", [live]), refused,
+    "a line cannot join a manifest after it was prepared");
+  await assert.rejects(voidAs(live, "prepared_in_error"), refused, "changed, not in error, once unlocked");
+  await voidAs(live, "transfer_changed");
+  await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"], [3, "L-3", "w1", "5.000"]], { version: await version("T-nov"), count: 3, total: "8.000" }), refused,
+    "not locked, though every line is listed");
 });

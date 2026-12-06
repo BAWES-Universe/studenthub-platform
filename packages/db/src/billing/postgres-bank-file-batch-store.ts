@@ -54,6 +54,10 @@ interface BatchRow {
 const BATCH = `id, command_id, transfer_id, transfer_version, currency_code, line_count, candidate_total::text AS candidate_total, manifest_sha256,
   prepared_by, prepared_at, void_command_id, void_reason, voided_by, voided_at`;
 
+/** One command id is one command, prepare or void: concurrent uses of an id wait for each other, so the second
+ * sees the first's row and replays or conflicts instead of failing on the unique index. */
+const reserve = (client: pg.PoolClient, commandId: string) => client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 702))", [commandId]);
+
 export class PostgresBankFileBatchStore {
   readonly #pool: pg.Pool;
   readonly #gate: BankResultFileGate;
@@ -71,14 +75,17 @@ export class PostgresBankFileBatchStore {
       return { kind: "refused", code: "invalid_input" };
     }
     return this.#transaction(async (client): Promise<BankFilePrepare> => {
-      const t = (await client.query<{ company_id: string; status: string; version: number; currency_code: string }>(
-        "SELECT company_id, status, version, currency_code FROM pay_transfers WHERE id = $1 AND NOT deleted FOR UPDATE", [transferId])).rows[0];
+      await reserve(client, commandId);
+      // A deleted transfer is still found here, so a prepare that already happened replays after the delete.
+      const t = (await client.query<{ company_id: string; status: string; version: number; currency_code: string; deleted: boolean }>(
+        "SELECT company_id, status, version, currency_code, deleted FROM pay_transfers WHERE id = $1 FOR UPDATE", [transferId])).rows[0];
       if (!t || !await this.#sees(client, principalId, t.company_id)) return { kind: "refused", code: "not_found" };
-      const replay = (await client.query<BatchRow>(`SELECT ${BATCH} FROM pay_bank_file_batches WHERE command_id = $1`, [commandId])).rows[0];
+      const replay = (await client.query<BatchRow>(`SELECT ${BATCH} FROM pay_bank_file_batches WHERE command_id = $1 OR void_command_id = $1`, [commandId])).rows[0];
       if (replay) {
-        return replay.transfer_id === transferId && replay.transfer_version === expectedVersion && replay.prepared_by === principalId
+        return replay.command_id === commandId && replay.transfer_id === transferId && replay.transfer_version === expectedVersion && replay.prepared_by === principalId
           ? { kind: "prepared", manifest: await this.#manifest(client, replay) } : { kind: "refused", code: "command_conflict" };
       }
+      if (t.deleted) return { kind: "refused", code: "not_found" };
       if (t.status !== "locked") return { kind: "refused", code: "not_locked" };
       if (t.version !== expectedVersion) return { kind: "refused", code: "version_changed" };
       const live = (await client.query<{ id: string }>("SELECT id FROM pay_bank_file_batches WHERE transfer_id = $1 AND voided_at IS NULL", [transferId])).rows[0];
@@ -107,6 +114,7 @@ export class PostgresBankFileBatchStore {
   async void(principalId: string, batchId: string, commandId: string): Promise<BankFileVoid> {
     if (!principalId?.trim() || !UUID.test(batchId) || !UUID.test(commandId)) return { kind: "refused", code: "invalid_input" };
     return this.#transaction(async (client): Promise<BankFileVoid> => {
+      await reserve(client, commandId);
       const found = await this.#visible(client, principalId, batchId, true);
       if (!found) return { kind: "refused", code: "not_found" };
       const { batch, transfer } = found;
@@ -114,7 +122,7 @@ export class PostgresBankFileBatchStore {
         return batch.void_command_id === commandId && batch.voided_by === principalId
           ? { kind: "voided", manifest: await this.#manifest(client, batch) } : { kind: "refused", code: "already_voided" };
       }
-      if ((await client.query("SELECT 1 FROM pay_bank_file_batches WHERE void_command_id = $1", [commandId])).rowCount) return { kind: "refused", code: "command_conflict" };
+      if ((await client.query("SELECT 1 FROM pay_bank_file_batches WHERE void_command_id = $1 OR command_id = $1", [commandId])).rowCount) return { kind: "refused", code: "command_conflict" };
       const unlocked = transfer.deleted || (await client.query(
         "SELECT 1 FROM pay_transfer_lifecycle_history WHERE transfer_id = $1 AND to_status = 'draft' AND source_version >= $2",
         [batch.transfer_id, batch.transfer_version])).rowCount !== 0;

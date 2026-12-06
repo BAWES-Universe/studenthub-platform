@@ -44,13 +44,24 @@ BEGIN
 END $$;
 CREATE TRIGGER pay_bank_file_batches_insert_guard BEFORE INSERT ON pay_bank_file_batches FOR EACH ROW EXECUTE FUNCTION pay_bank_file_batch_insert_guard();
 
--- Prepared once: only the single void may change a manifest, and nothing is ever deleted.
+-- Prepared once: only the single void may change a manifest, and nothing is ever deleted. A void is
+-- accepted only for its reason: in error while the transfer is still locked at the bound version, or
+-- changed once the transfer went back to draft (or was deleted) after it. A manifest whose transfer
+-- went on to the bank without an unlock is in use and cannot be voided.
 CREATE FUNCTION pay_bank_file_batch_update_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE t pay_transfers; unlocked boolean;
 BEGIN
  IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'bank file manifests are retained' USING ERRCODE='55000'; END IF;
  IF OLD.voided_at IS NOT NULL OR NEW.voided_at IS NULL
    OR (to_jsonb(NEW)-'void_command_id'-'void_reason'-'voided_by'-'voided_at') IS DISTINCT FROM (to_jsonb(OLD)-'void_command_id'-'void_reason'-'voided_by'-'voided_at') THEN
   RAISE EXCEPTION 'a bank file manifest is prepared once and voided at most once' USING ERRCODE='55000';
+ END IF;
+ SELECT * INTO t FROM pay_transfers WHERE id=OLD.transfer_id FOR SHARE;
+ unlocked := t.deleted OR EXISTS (SELECT 1 FROM pay_transfer_lifecycle_history h
+   WHERE h.transfer_id=OLD.transfer_id AND h.to_status='draft' AND h.source_version >= OLD.transfer_version);
+ IF NOT ((NEW.void_reason = 'transfer_changed' AND unlocked)
+   OR (NEW.void_reason = 'prepared_in_error' AND NOT unlocked AND t.status = 'locked' AND t.version = OLD.transfer_version)) THEN
+  RAISE EXCEPTION 'this bank file manifest cannot be voided for that reason' USING ERRCODE='55000';
  END IF;
  RETURN NEW;
 END $$;
@@ -72,21 +83,29 @@ BEGIN
 END $$;
 CREATE TRIGGER pay_bank_file_batch_lines_guard BEFORE INSERT OR UPDATE OR DELETE ON pay_bank_file_batch_lines FOR EACH ROW EXECUTE FUNCTION pay_bank_file_batch_line_guard();
 
--- At commit, a manifest lists every line of its transfer once, in positions 1..n, and its count and
--- total are exactly those lines'.
-CREATE FUNCTION pay_bank_file_batch_complete() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE listed integer; positions integer; listed_total numeric; transfer_lines integer;
+-- At commit, a manifest lists every line of its transfer once, in positions 1..n in byte order of line id,
+-- and its count and total are exactly those lines'. Checked when the manifest is written and again whenever
+-- a line is added to it, so a line can never join a manifest after it was prepared.
+CREATE FUNCTION pay_bank_file_batch_check(batch uuid) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE b pay_bank_file_batches; listed integer; listed_total numeric; transfer_lines integer; misplaced integer;
 BEGIN
- SELECT count(*), COALESCE(max(position), 0), COALESCE(sum(candidate_total), 0) INTO listed, positions, listed_total
-   FROM pay_bank_file_batch_lines WHERE batch_id=NEW.id;
- SELECT count(*) INTO transfer_lines FROM pay_transfer_lines WHERE transfer_id=NEW.transfer_id;
- IF listed <> NEW.line_count OR positions <> listed OR listed <> transfer_lines OR listed_total <> NEW.candidate_total THEN
+ SELECT * INTO b FROM pay_bank_file_batches WHERE id=batch;
+ SELECT count(*), COALESCE(sum(candidate_total), 0) INTO listed, listed_total FROM pay_bank_file_batch_lines WHERE batch_id=batch;
+ SELECT count(*) INTO misplaced FROM (SELECT position, row_number() OVER (ORDER BY line_id COLLATE "C") AS expected
+   FROM pay_bank_file_batch_lines WHERE batch_id=batch) o WHERE o.position <> o.expected;
+ SELECT count(*) INTO transfer_lines FROM pay_transfer_lines WHERE transfer_id=b.transfer_id;
+ IF listed <> b.line_count OR misplaced <> 0 OR listed <> transfer_lines OR listed_total <> b.candidate_total THEN
   RAISE EXCEPTION 'a bank file manifest must list exactly its transfer''s lines' USING ERRCODE='55000';
  END IF;
- RETURN NULL;
 END $$;
+CREATE FUNCTION pay_bank_file_batch_complete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN PERFORM pay_bank_file_batch_check(NEW.id); RETURN NULL; END $$;
+CREATE FUNCTION pay_bank_file_batch_line_complete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN PERFORM pay_bank_file_batch_check(NEW.batch_id); RETURN NULL; END $$;
 CREATE CONSTRAINT TRIGGER pay_bank_file_batches_complete AFTER INSERT ON pay_bank_file_batches DEFERRABLE INITIALLY DEFERRED
  FOR EACH ROW EXECUTE FUNCTION pay_bank_file_batch_complete();
+CREATE CONSTRAINT TRIGGER pay_bank_file_batch_lines_complete AFTER INSERT ON pay_bank_file_batch_lines DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW EXECUTE FUNCTION pay_bank_file_batch_line_complete();
 
 CREATE FUNCTION pay_bank_file_rows_retained() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION 'bank file manifests are retained' USING ERRCODE='55000'; END $$;
