@@ -158,7 +158,9 @@ export const QUEUE_CONFIG_REVIEW_KEYS = Object.freeze(["label", "lane", "max_hea
 // the policy's lane first. Each slot keeps its own card, so every card still
 // has one writer of its receipts and one run at a time. slot_lanes may be left
 // out only with one slot, which is then the policy's lane alone.
-export const QUEUE_CONFIG_REVIEW_OPTIONAL_KEYS = Object.freeze(["code_label", "product_label", "publish_status", "max_parallel", "slot_lanes"]);
+// self_land true lets the box land a queue config pull request its own review
+// passed (service/card-queue-land.mjs); absent or false leaves that to people.
+export const QUEUE_CONFIG_REVIEW_OPTIONAL_KEYS = Object.freeze(["code_label", "product_label", "publish_status", "max_parallel", "slot_lanes", "self_land"]);
 export const MAX_QUEUE_CONFIG_REVIEW_HEADS = 10;
 export const MAX_REVIEW_SLOTS = 8;
 const LABEL_RE = /^[a-z0-9][a-z0-9:._-]{0,49}$/;
@@ -185,6 +187,9 @@ export function resolveQueueConfigReview(config = {}) {
   }
   if (Object.hasOwn(policy, "publish_status") && typeof policy.publish_status !== "boolean") {
     throw new Error("queue_config_review.publish_status must be true or false");
+  }
+  if (Object.hasOwn(policy, "self_land") && typeof policy.self_land !== "boolean") {
+    throw new Error("queue_config_review.self_land must be true or false");
   }
   if (!Number.isInteger(policy.max_heads_per_pr) || policy.max_heads_per_pr < 1 || policy.max_heads_per_pr > MAX_QUEUE_CONFIG_REVIEW_HEADS) {
     throw new Error(`queue_config_review.max_heads_per_pr must be 1 to ${MAX_QUEUE_CONFIG_REVIEW_HEADS}`);

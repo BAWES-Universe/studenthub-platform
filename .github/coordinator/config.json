@@ -10955,7 +10955,8 @@
     "code_label": "coordinator:code",
     "product_label": "box:product-review",
     "label": "coordinator:queue-config",
-    "max_heads_per_pr": 3
+    "max_heads_per_pr": 3,
+    "self_land": false
   },
   "comment_continuations": {
     "SHU-304": [
