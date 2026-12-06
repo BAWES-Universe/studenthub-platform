@@ -69,6 +69,12 @@ Lease extension, 2026-12-06b (orchestrator, recruit import R7b: legacy request a
 - the request-applications store marks a person's imported application (`application_imported` on the board and one request) and returns `imported` with a request's applications (`forRequest`); `openRequestView` gives an imported application `imported: true` (a native one has no such key); `apps/gateway/src/recruit/request-applications-http.ts` shows imported applications as read-only history to the person and, on an imported request, to staff (no decision was ever offered there)
 - `packages/db/test/postgres-recruit-import-applications.test.ts` (new), and the gateway and view tests for applications
 
+Lease extension, 2026-12-06c (orchestrator, recruit import R6: legacy request interviews, after R7b because every legacy interview names its application), additive except where named. The cutover lane owns this slice:
+- migration 0466: `recruit_interviews.application_id`, `legacy_digest` and `legacy_status` (0 requested by the company or 1 scheduled shown as scheduled, 2 rejected by staff or 3 cancelled shown as cancelled); `card_id`, `duration_minutes` and `mode` lose NOT NULL, with a shape check that keeps a native interview exactly as before and an imported one free of every native field; an imported interview hangs only on an imported application, never changes, and takes no evaluation
+- `importInterviews` / `reconcileInterviews` in `packages/db/src/recruit/import-store.ts`, with their type exports; no outbox row, event, card, evaluation or notice is written
+- the interviews store returns `imported` (legacy interviews, paused people hidden from callers who are not internal) with an imported request's interviews (`forRequest`); `apps/gateway/src/recruit/interviews-http.ts` shows them as a read-only section with legacy's labels; `apps/gateway/src/recruit/request-applications-http.ts` names an imported application's later time `legacyUpdatedAt` in JSON
+- `packages/db/test/postgres-recruit-import-interviews.test.ts` and `apps/gateway/test/recruit-interviews-imported-mutations.mjs` (new), and the gateway tests for interviews and applications
+
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
 Excludes: workflows, `.github/coordinator/**`, `apps/gateway/src/index.ts`, `web-ui.ts`, any payroll path (GPT pay lease), any other lane's package.

@@ -52,6 +52,18 @@ export interface RecruitRequestInterviews {
   readonly cards: readonly RecruitInterviewCardOption[];
   readonly canWrite: boolean;
   readonly seesInternal: boolean;
+  /**
+   * Present only on an imported request (R6, 0466): legacy interviews, hung on the request's imported applications, as
+   * read-only history. No card, duration, mode, location, outcome or note: legacy records none on the interview.
+   */
+  readonly imported?: readonly RecruitImportedInterviewRecord[];
+}
+/** One legacy interview: legacy's own status (0 requested by the company, 1 scheduled, 2 rejected by staff, 3 cancelled) and times. */
+export interface RecruitImportedInterviewRecord {
+  readonly id: string; readonly person_name: string | null; readonly scheduled_at: string; readonly status: "scheduled" | "cancelled"; readonly legacy_status: 0 | 1 | 2 | 3;
+  readonly created_at: string;
+  /** Legacy's last update on a closed interview: a recorded update time, never a proven close time. */
+  readonly legacy_updated_at: string | null;
 }
 export interface RecruitPersonInterviewRecord { readonly id: string; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly scheduled_at: string; readonly duration_minutes: number; readonly mode: Mode; readonly location: string | null; readonly status: Status; readonly outcome: Outcome | null }
 
@@ -227,7 +239,8 @@ export class PostgresRecruitInterviewsStore {
     if (people.length === 0) return page;
     const paused = await this.options.paused(people.map((p) => p.person_principal_id));
     const hidden = new Set(people.filter((p) => paused.has(p.person_principal_id)).map((p) => p.id));
-    return { ...page, interviews: page.interviews.filter((row) => !hidden.has(row.card_id)), cards: page.cards.filter((card) => !hidden.has(card.id)) };
+    return { ...page, interviews: page.interviews.filter((row) => !hidden.has(row.card_id)), cards: page.cards.filter((card) => !hidden.has(card.id)),
+      ...(page.imported ? { imported: page.imported.filter((row) => !hidden.has(row.id)) } : {}) };
   }
 
   async #forRequest(c: pg.PoolClient, principalId: string, requestId: string): Promise<{ page: RecruitRequestInterviews; people: readonly { id: string; person_principal_id: string }[] } | null> {
@@ -246,13 +259,25 @@ export class PostgresRecruitInterviewsStore {
     // For a caller who is not internal, the people behind the cards, so forRequest can hide paused ones.
     const people = access.internal ? [] : (await c.query<{ id: string; person_principal_id: string }>(
       "SELECT id, person_principal_id FROM recruit_pipeline_cards WHERE request_id = $1::uuid AND person_principal_id IS NOT NULL", [requestId])).rows;
+    // Legacy interviews hang on the imported request's applications, not on cards (0466): read only on an imported
+    // request, and their people join the paused check by interview id.
+    let imported: { rows: (RecruitImportedInterviewRecord & { person_principal_id: string })[] } | undefined;
+    if (request.imported) {
+      imported = await c.query(`SELECT i.id, COALESCE(pp.display_name, p.display_name) AS person_name, i.scheduled_at, i.status, i.legacy_status, i.created_at,
+        i.closed_at AS legacy_updated_at, a.person_principal_id
+        FROM recruit_interviews i JOIN recruit_request_applications a ON a.id = i.application_id
+        LEFT JOIN principals p ON p.id = a.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = a.person_principal_id
+        WHERE a.request_id = $1::uuid AND i.legacy_interview_uuid IS NOT NULL ORDER BY i.scheduled_at, i.id`, [requestId]);
+    }
+    const importedPeople = access.internal || !imported ? [] : imported.rows.map((row) => ({ id: row.id, person_principal_id: row.person_principal_id }));
     return { page: {
       request: { id: request.id, position_title: request.position_title, store_name: request.store_name, org_name: request.org_name },
       interviews: interviews.rows.map((row) => (access.internal ? row : { ...row, internal_note: null })),
       cards: cards.rows.filter((card) => this.options.stageAllowed(card.stage)),
       // An imported request takes no new interview (0462), so the page offers no schedule form there.
       canWrite: access.write && !request.imported, seesInternal: access.internal,
-    }, people };
+      ...(imported ? { imported: imported.rows.map(({ person_principal_id: _, ...row }) => row) } : {}),
+    }, people: [...people, ...importedPeople] };
   }
 
   /**
