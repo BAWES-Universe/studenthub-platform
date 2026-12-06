@@ -18,13 +18,16 @@ export interface RecruitPipelineStore {
   addFulltimerCard(principalId: string, requestId: string, fulltimerId: string): Promise<{ kind: "added"; cardId: string } | { kind: "duplicate"; cardId: string } | { kind: "not_found" | "request_not_open" }>;
   move(principalId: string, cardId: string, to: PipelineStage): Promise<{ kind: "moved"; stage: PipelineStage } | { kind: "refused"; stage: PipelineStage } | { kind: "placement_refused"; code: string } | { kind: "subject_unavailable" } | { kind: "not_found" }>;
   view(principalId: string, requestId: string): Promise<{
-    request: { id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | Date | null };
+    request: { id: string; org_name: string; store_name: string | null; position_title: string; headcount: number; status: RequestStatus; assigned_recruiter_principal_id: string | null; recruiter_name: string | null; assigned_at: string | Date | null; imported?: boolean;
+      legacy_recruiter_name?: string | null; legacy_recruiter_at?: string | Date | null; legacy_recruiter_present?: boolean };
     cards: readonly PipelineCardRow[]; events: readonly PipelineEventRow[]; canAssign: boolean; canMove: boolean; canPlacePeople: boolean; recruiters: readonly { principal_id: string; name: string | null }[];
   } | null>;
 }
 
 export interface PipelinePageBody {
-  readonly request: { requestId: string; organizationName: string; storeName: string | null; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null };
+  readonly request: { requestId: string; organizationName: string; storeName: string | null; positionTitle: string; headcount: number; status: RequestStatus; recruiter: { personId: string; name: string | null } | null; assignedAt: string | null; imported?: true;
+    /** An imported request only: the recruiter legacy recorded. History: it is not the request's recruiter and grants nothing. */
+    legacyRecruiter?: { name: string | null; assignedAt: string | null; present: boolean } | null };
   readonly stages: Readonly<Record<PipelineStage, readonly PipelineCardView[]>>;
   readonly canAssign: boolean;
   readonly canMove: boolean;
@@ -59,7 +62,7 @@ export function createRecruitPipeline(p: { sessions: Pick<SessionStore, "get">; 
       if (!r) return NOT_FOUND;
       return { status: 200, body: {
         request: { requestId: r.request.id, organizationName: r.request.org_name, storeName: r.request.store_name, positionTitle: r.request.position_title, headcount: r.request.headcount,
-          status: r.request.status, recruiter: r.request.assigned_recruiter_principal_id ? { personId: r.request.assigned_recruiter_principal_id, name: r.request.recruiter_name } : null, assignedAt: iso(r.request.assigned_at) },
+          status: r.request.status, recruiter: r.request.assigned_recruiter_principal_id ? { personId: r.request.assigned_recruiter_principal_id, name: r.request.recruiter_name } : null, assignedAt: iso(r.request.assigned_at), ...(r.request.imported === true ? { imported: true as const, legacyRecruiter: r.request.legacy_recruiter_present === true || r.request.legacy_recruiter_at ? { name: r.request.legacy_recruiter_name ?? null, assignedAt: iso(r.request.legacy_recruiter_at ?? null), present: r.request.legacy_recruiter_present === true } : null } : {}) },
         stages: pipelineView(r.cards, r.events, r.canMove, { requestClosed: r.request.status === "closed", people: r.canPlacePeople }), canAssign: r.canAssign, canMove: r.canMove,
         recruiters: r.recruiters.map((x) => ({ personId: x.principal_id, name: x.name })),
       } };
@@ -102,6 +105,13 @@ export function createRecruitPipeline(p: { sessions: Pick<SessionStore, "get">; 
 }
 
 const STAGE_LABEL: Readonly<Record<PipelineStage, string>> = { suggested: "Suggested", contacted: "Contacted", interviewing: "Interviewing", offered: "Offered", placed: "Placed", withdrawn: "Withdrawn" };
+const LEGACY_LABEL: Readonly<Record<NonNullable<PipelineCardView["imported"]>["status"], string>> = { suggested: "Suggested to the company", rejected_by_company: "Rejected by company", accepted_by_company: "Accepted by company" };
+/**
+ * An imported card says what legacy recorded, so an empty history never reads as nothing having happened. Legacy's
+ * status and the date the suggestion was created are separate facts: legacy kept no date for the company's decision.
+ */
+const legacyLine = (card: PipelineCardView) => card.imported
+  ? `<p>Imported from legacy StudentHub (read-only). Legacy status: ${html(LEGACY_LABEL[card.imported.status])}.${card.imported.suggestedAt ? ` Suggestion created on <time datetime="${html(card.imported.suggestedAt)}">${html(when(card.imported.suggestedAt))}</time>.` : ""}</p>` : "";
 const when = (value: string) => new Date(value).toISOString().slice(0, 16).replace("T", " ");
 
 export function renderPipelinePage(body: PipelinePageBody): string {
@@ -115,18 +125,18 @@ export function renderPipelinePage(body: PipelinePageBody): string {
       const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
       const name = html(card.personName ?? "Unnamed person");
       const detail = isRecruitId(card.cardId) ? ` <a class="text-link" href="/recruit/staff/requests/${html(encodeURIComponent(r.requestId))}/cards/${html(encodeURIComponent(card.cardId))}">Details</a>` : "";
-      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${detail}${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
+      return `<li><strong>${card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name}</strong>${detail}${legacyLine(card)}${moves ? `<div>${moves}</div>` : ""}<details><summary>History</summary><ol>${history}</ol></details></li>`;
     }).join("");
     return `<section><h2>${html(STAGE_LABEL[stage])} (${body.stages[stage].length})</h2>${cards ? `<ul>${cards}</ul>` : "<p>None.</p>"}</section>`;
   }).join("");
-  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><p>${html(r.organizationName)} · ${html(storeText(r.storeName))} · ${r.headcount} needed · ${html(r.status)}</p><p>Recruiter: ${recruiter}${r.assignedAt ? ` (first assigned ${html(when(r.assignedAt))})` : ""}</p>${assign}${add}${columns}<p><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/notes">Notes and checklist</a> · <a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/invitations">Invitations</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a> · <a class="text-link" href="/recruit/staff/jobs?request=${html(r.requestId)}">Jobs</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}">Request details and activity</a> · <a class="text-link" href="/recruit/staff/requests">All requests</a> · <a class="text-link" href="/recruit/staff/my-requests">My requests</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${html(r.positionTitle)}<span class="accent">.</span></h1><p>${html(r.organizationName)} · ${html(storeText(r.storeName))} · ${r.headcount} needed · ${html(r.status)}</p><p>Recruiter: ${recruiter}${r.assignedAt ? ` (first assigned ${html(when(r.assignedAt))})` : ""}</p>${r.imported ? `<p>Imported from legacy StudentHub. This is read-only history: it takes no new cards, moves or assignment.${r.legacyRecruiter ? ` Recruiter in legacy: ${html(r.legacyRecruiter.name ?? (r.legacyRecruiter.present ? "name unavailable" : "a person no longer here"))}${r.legacyRecruiter.assignedAt ? ` (assigned ${html(when(r.legacyRecruiter.assignedAt))})` : ""}, for the record only.` : ""}</p>` : ""}${assign}${add}${columns}<p><a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/notes">Notes and checklist</a> · <a class="text-link" href="/recruit/staff/requests/${html(r.requestId)}/invitations">Invitations</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/applications">Applicants</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}/interviews">Interviews</a> · <a class="text-link" href="/recruit/staff/jobs?request=${html(r.requestId)}">Jobs</a> · <a class="text-link" href="/recruit/requests/${html(r.requestId)}">Request details and activity</a> · <a class="text-link" href="/recruit/staff/requests">All requests</a> · <a class="text-link" href="/recruit/staff/my-requests">My requests</a></p></main>`;
 }
 
 function renderPipelineCardPage(request: PipelinePageBody["request"], card: PipelineCardView): string {
   const name = html(card.personName === null ? "Unnamed person" : card.personName);
   const person = card.fulltimerId ? `<a class="text-link" href="/recruit/staff/fulltimers/${html(card.fulltimerId)}">${name}</a> (full-timer)` : name;
   const history = card.history.map((h) => `<li><time datetime="${html(h.at)}">${html(when(h.at))}</time>: ${h.from ? `${html(STAGE_LABEL[h.from])} → ` : ""}${html(STAGE_LABEL[h.to])}${h.actor ? ` by ${html(h.actor)}` : ""}</li>`).join("");
-  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p><dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(storeText(request.storeName))}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
+  return `<main id="main" class="profile-main"><h1>${person}</h1><p>${html(STAGE_LABEL[card.stage])}</p>${legacyLine(card)}<dl><div><dt>Position</dt><dd>${html(request.positionTitle)}</dd></div><div><dt>Company</dt><dd>${html(request.organizationName)}</dd></div><div><dt>Store</dt><dd>${html(storeText(request.storeName))}</dd></div></dl><section><h2>History</h2><ol>${history}</ol></section><p><a class="text-link" href="/recruit/staff/requests/${html(request.requestId)}">Back to pipeline</a></p></main>`;
 }
 
 const VIEW = /^\/recruit\/staff\/requests\/([^/]+)$/, CARD_VIEW = /^\/recruit\/staff\/requests\/([^/]+)\/cards\/([^/]+)$/, ASSIGN = /^\/recruit\/staff\/requests\/([^/]+)\/assign$/, CARDS = /^\/recruit\/staff\/requests\/([^/]+)\/cards$/, MOVE = /^\/recruit\/staff\/cards\/([^/]+)\/move$/, LIMIT = 4096;

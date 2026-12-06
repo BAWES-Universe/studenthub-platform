@@ -136,3 +136,49 @@ test("PIPECARD_UNAVAILABLE detail reports view and configuration failures as una
     assert.equal(absentOrigin.status, 503);
   }
 });
+
+test("PIPE_IMPORTED an imported request's page says it is legacy history and offers no add, move or assign", async () => {
+  const store = makeStore(async () => ({ ...row, request: { ...row.request, imported: true }, canAssign: false, canMove: false, recruiters: [{ principal_id: "r1", name: "R" }] }));
+  const shown = await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(store) });
+  assert.equal(shown.status, 200);
+  assert.ok(shown.page?.body.includes("Imported from legacy StudentHub. This is read-only history"));
+  for (const action of ["/assign\"", "/cards\"", "/move\""]) assert.ok(!shown.page?.body.includes(action), `no ${action} form`);
+  const json = await call(`/recruit/staff/requests/${REQUEST}`, { service: service(store) });
+  assert.equal((json.json as { request: { imported?: boolean } }).request.imported, true);
+  assert.equal((json.json as { request: { legacyRecruiter?: unknown } }).request.legacyRecruiter, null);
+  // The recruiter legacy recorded is shown for the record, never as the request's recruiter.
+  const withRecruiter = makeStore(async () => ({ ...row, request: { ...row.request, imported: true, legacy_recruiter_name: "Legacy & Recruiter", legacy_recruiter_at: "2024-03-01T06:30:00.000Z", legacy_recruiter_present: true }, canAssign: false, canMove: false }));
+  const recorded = await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(withRecruiter) });
+  assert.ok(recorded.page?.body.includes("Recruiter in legacy: Legacy &amp; Recruiter (assigned 2024-03-01 06:30), for the record only."));
+  assert.ok(recorded.page?.body.includes("<p>Recruiter: No recruiter yet</p>"), "no live recruiter");
+  const recordedJson = (await call(`/recruit/staff/requests/${REQUEST}`, { service: service(withRecruiter) })).json as { request: { recruiter: unknown; legacyRecruiter: unknown } };
+  assert.deepEqual([recordedJson.request.recruiter, recordedJson.request.legacyRecruiter], [null, { name: "Legacy & Recruiter", assignedAt: "2024-03-01T06:30:00.000Z", present: true }]);
+  // A recruiter who still exists but has no name is not called gone; only one deleted here is.
+  for (const [present, text] of [[true, "Recruiter in legacy: name unavailable (assigned"], [false, "Recruiter in legacy: a person no longer here (assigned"]] as const) {
+    const unnamed = makeStore(async () => ({ ...row, request: { ...row.request, imported: true, legacy_recruiter_name: null, legacy_recruiter_at: "2024-03-01T06:30:00.000Z", legacy_recruiter_present: present }, canAssign: false, canMove: false }));
+    const page = (await call(`/recruit/staff/requests/${REQUEST}`, { html: true, service: service(unnamed) })).page?.body ?? "";
+    assert.ok(page.includes(text), text);
+    assert.equal(((await call(`/recruit/staff/requests/${REQUEST}`, { service: service(unnamed) })).json as { request: { legacyRecruiter: { present: boolean } } }).request.legacyRecruiter.present, present);
+  }
+  const native = await call(`/recruit/staff/requests/${REQUEST}`, { html: true });
+  assert.ok(!native.page?.body.includes("Imported from legacy"));
+  // A native request keeps the JSON shape it had before 0462: no imported key at all.
+  const nativeJson = await call(`/recruit/staff/requests/${REQUEST}`, {});
+  assert.equal(nativeJson.status, 200);
+  assert.equal(Object.hasOwn((nativeJson.json as { request: object }).request, "imported"), false);
+});
+
+test("PIPE_IMPORTED_CARD an imported card says what legacy recorded, on the pipeline and on its own page", async () => {
+  const imported = { ...row, request: { ...row.request, imported: true }, canMove: false,
+    cards: [{ ...row.cards[1]!, stage: "offered" as const, legacy_status: 3, legacy_at: "2024-03-01T07:00:00.000Z" }], events: [] };
+  const store = makeStore(async () => imported);
+  for (const path of [`/recruit/staff/requests/${REQUEST}`, `/recruit/staff/requests/${REQUEST}/cards/${CARD}`]) {
+    const shown = await call(path, { html: true, service: service(store) });
+    assert.equal(shown.status, 200);
+    const body = shown.page?.body ?? "";
+    assert.ok(body.includes('Imported from legacy StudentHub (read-only). Legacy status: Accepted by company. Suggestion created on <time datetime="2024-03-01T07:00:00.000Z">2024-03-01 07:00</time>.'), path);
+    // The suggestion's date is never presented as the date of the company's decision.
+    assert.ok(!/(Accepted|Rejected) by company on /.test(body), `${path} does not date the decision`);
+    assert.ok(!shown.page?.body.includes("/move\""), `${path} offers no move`);
+  }
+});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateSync } from "node:zlib";
-import { buildPdf, encodable, fitText, PdfPage, PHOTO_MAX_SIDE, PNG_MAX_PIXELS, readImage, readJpeg, readPng, textWidth } from "../src/pdf.js";
+import { buildPdf, encodable, fitText, PdfPage, PHOTO_MAX_SIDE, PNG_MAX_PIXELS, readImage, readJpeg, readPng, textWidth, writable } from "../src/pdf.js";
 import { cardNumberText, idCardsPdf, longDate } from "../src/id-card-pdf.js";
 
 const latin = (b: Buffer) => b.toString("latin1");
@@ -38,17 +38,59 @@ test("REPORTS_PDF a document has a valid cross-reference table, one page per pag
   assert.throws(() => new PdfPage(10, 10).rect(Number.NaN, 0, 1, 1, [0, 0, 0]), /invalid number/);
 });
 
-test("REPORTS_PDF only WinAnsi text is written; anything else is left out", () => {
+test("REPORTS_PDF Latin is WinAnsi in Helvetica, Arabic is drawn in the embedded font; any other script is left out", () => {
   assert.equal(encodable("Alia Badr-Al'Mutawa"), true);
   assert.equal(encodable("Zoë – “quoted” €5"), true);
-  assert.equal(encodable("علي"), false);
-  const text = latin(buildPdf([new PdfPage(100, 100).text(0, 0, "A علي B", 10, [0, 0, 0]).text(0, 20, "علي", 10, [0, 0, 0])], "t"));
+  assert.equal(encodable("علي"), false, "encodable stays Helvetica-only, for callers that print Latin");
+  assert.equal(writable("علي Ali"), true, "Arabic and Latin are both drawn");
+  assert.equal(writable("你好"), false);
+  const text = latin(buildPdf([new PdfPage(100, 100).text(0, 0, "A 你好 B", 10, [0, 0, 0]).text(0, 20, "你好", 10, [0, 0, 0])], "t"));
   assert.ok(text.includes("(A  B) Tj")); assert.equal(text.match(/Tj/g)?.length, 1, "a string with nothing left writes nothing");
+  assert.ok(!text.includes("/Type0"), "no Arabic, no embedded font");
+});
+
+/** The text each Arabic TJ on the page stands for, in drawing order, read back through the document's ToUnicode map. */
+function arabicShown(pdf: Buffer): string[] {
+  const text = latin(pdf), map = new Map<string, string>();
+  const blocks = [...text.matchAll(/beginbfchar\n([\s\S]*?)\nendbfchar/g)].map(m => m[1]!).join("\n");
+  for (const m of blocks.matchAll(/<([0-9a-f]{4})> <([0-9a-f]*)>/g)) map.set(m[1]!, String.fromCharCode(...(m[2]!.match(/.{4}/g) ?? []).map(h => parseInt(h, 16))));
+  return [...text.matchAll(/\/A[12] [\d.]+ Tf \[([^\]]*)\] TJ/g)].map(m => [...m[1]!.matchAll(/<([0-9a-f]{4})>/g)].map(g => map.get(g[1]!) ?? "?").join(""));
+}
+
+test("REPORTS_PDF_ARABIC Arabic embeds Noto Naskh Arabic once, with widths and a ToUnicode map; marks sit on their letter", () => {
+  const page = new PdfPage(300, 100).text(10, 50, "Ali علي", 12, [0, 0, 0]).text(10, 20, "سَلام", 12, [0, 0, 0], "bold");
+  const pdf = buildPdf([page, new PdfPage(300, 100).text(10, 50, "علي", 12, [0, 0, 0])], "t");
+  assertWellFormed(pdf);
+  const text = latin(pdf);
+  assert.equal(text.match(/\/Subtype \/Type0/g)?.length, 2, "one font per weight used, shared by both pages");
+  assert.ok(text.includes("/BaseFont /STUDHA+NotoNaskhArabic-Regular") && text.includes("/BaseFont /STUDHB+NotoNaskhArabic-Bold"));
+  assert.match(text, /\/CIDToGIDMap \/Identity \/DW 1000 \/W \[\d+ \[[\d.]+\]/);
+  assert.match(text, /\/FontFile2 \d+ 0 R/); assert.match(text, /\/Length1 \d+ \/Filter \/FlateDecode/);
+  assert.ok(text.includes("(Ali ) Tj /A1 12 Tf ["), "Latin in Helvetica, then the Arabic in the same text object");
+  // Drawn left to right: the reading order reversed, letter by letter, each mark after its letter.
+  assert.deepEqual(arabicShown(pdf), ["يلع", "ملاسَ", "يلع"]);
+  assert.match(text, /<[0-9a-f]{4}> ([\d.]+) <[0-9a-f]{4}> -\1\]/, "the fatha is moved back over its letter and the pen returns");
+  assert.equal(textWidth("علي", 10), textWidth("علي", 10), "stable");
+  assert.ok(textWidth("علي", 10) > 0 && textWidth("Ali علي", 10) > textWidth("Ali ", 10));
+});
+
+test("REPORTS_PDF_ARABIC a glyph drawn for two texts has a code for each; a line of only Latin keeps its paragraph's direction", () => {
+  const page = new PdfPage(300, 100).text(10, 70, "١ ۱", 12, [0, 0, 0]).text(10, 50, "لَا لاَ", 12, [0, 0, 0]).text(290, 30, "123 Excel", 12, [0, 0, 0], "regular", "right", "rtl");
+  const pdf = buildPdf([page], "t");
+  assertWellFormed(pdf);
+  const text = latin(pdf);
+  assert.deepEqual(arabicShown(pdf).slice(0, 1), ["۱ ١"], "an Arabic-Indic and an Eastern Arabic-Indic digit share a glyph but come back as typed");
+  assert.match(text, /\/CIDToGIDMap \d+ 0 R/, "the shared glyph's further code is mapped to it");
+  assert.deepEqual(arabicShown(pdf).slice(1), ["لاَ لَا"], "a mark typed inside lam-alef comes back where it was typed");
+  assert.ok(text.includes("(Excel 123) Tj"), "a Latin-only line in a right-to-left paragraph keeps right-to-left word order");
 });
 
 test("REPORTS_PDF widths follow the font metrics; long text shrinks, then is cut with an ellipsis", () => {
   assert.equal(textWidth("Hi", 10), (722 + 222) / 100);
   assert.equal(textWidth("Hi", 10, "bold"), (722 + 278) / 100);
+  assert.equal(textWidth("—", 10), 10, "an em dash is a full em, not the width of n");
+  assert.equal(textWidth("ßé", 10, "bold"), (611 + 556) / 100, "Latin-1 letters by their own widths");
+  assert.equal(textWidth("€", 10), 5.56, "WinAnsi signs past Latin-1 too");
   assert.deepEqual(fitText("Short", 100, 12, 6), { text: "Short", size: 12 });
   const shrunk = fitText("A rather long company name", 100, 12, 6);
   assert.ok(shrunk.size < 12 && shrunk.size >= 6 && textWidth(shrunk.text, shrunk.size) <= 100); assert.equal(shrunk.text, "A rather long company name");
