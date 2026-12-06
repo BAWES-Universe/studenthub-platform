@@ -47,16 +47,23 @@ export interface RecruitOpenRequestRecord {
   readonly id: string; readonly org_name: string; readonly store_name: string | null; readonly position_title: string; readonly description: string; readonly position_type: string;
   readonly compensation_text: string; readonly pay_model: string | null; readonly period_start: string | null; readonly period_end: string | null; readonly location: string | null;
   readonly status: RequestStatus; readonly created_at: string; readonly application_id: string | null; readonly application_status: Status | null;
+  /** True for an application imported from legacy (0465): read-only history. */
+  readonly application_imported: boolean;
+  /** Legacy's own status on an imported application (0465), else null. */
+  readonly application_legacy_status: number | null;
 }
 export interface RecruitRequestApplicationRecord {
   readonly id: string; readonly person_principal_id: string; readonly person_name: string | null; readonly status: Status; readonly created_at: string; readonly decided_at: string | null; readonly card_id: string | null;
+  /** Legacy's own status on an imported application (0465), else null. */
+  readonly legacy_status: number | null;
 }
 export interface RecruitOpenRequestQuery { readonly q: string | null; readonly positionType: "full_time" | "part_time" | null; readonly applied: boolean; readonly page: number }
 export type RecruitRequestApplyResult = { kind: "applied"; applicationId: string } | { kind: "not_found" } | { kind: "request_not_open" } | { kind: "duplicate"; applicationId: string };
 export type RecruitRequestApplicationDecideResult = { kind: "decided"; status: Status; cardId: string | null } | { kind: "not_found" } | { kind: "refused"; status: Status } | { kind: "request_not_open" } | { kind: "card_withdrawn" } | { kind: "person_unavailable" };
 
 const OPEN_COLUMNS = `r.id, o.name AS org_name, s.name AS store_name, r.position_title, r.description, r.position_type, r.compensation_text, r.pay_model,
- to_char(r.period_start, 'YYYY-MM-DD') AS period_start, to_char(r.period_end, 'YYYY-MM-DD') AS period_end, r.location, r.status, r.created_at, a.id AS application_id, a.status AS application_status`;
+ to_char(r.period_start, 'YYYY-MM-DD') AS period_start, to_char(r.period_end, 'YYYY-MM-DD') AS period_end, r.location, r.status, r.created_at, a.id AS application_id, a.status AS application_status,
+ a.legacy_application_uuid IS NOT NULL AS application_imported, a.legacy_status AS application_legacy_status`;
 const OPEN_FROM = `recruit_requests r JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
  LEFT JOIN recruit_request_applications a ON a.request_id = r.id AND a.person_principal_id = $1::text`;
 // A company being deleted or set inactive does not advertise.
@@ -170,11 +177,11 @@ export class PostgresRecruitRequestApplicationsStore {
   }
 
   /** A request's applications for its company, its pipeline authority and operator staff; null when refused. */
-  async forRequest(principalId: string, requestId: string): Promise<{ applications: RecruitRequestApplicationRecord[]; canDecide: boolean } | null> {
+  async forRequest(principalId: string, requestId: string): Promise<{ applications: RecruitRequestApplicationRecord[]; canDecide: boolean; imported: boolean } | null> {
     // The assignment, the caller's grants and the applications come from one snapshot.
     const c = await this.#pool.connect();
     let broken = false;
-    let result: { applications: RecruitRequestApplicationRecord[]; canDecide: boolean; internal: boolean } | null;
+    let result: { applications: RecruitRequestApplicationRecord[]; canDecide: boolean; internal: boolean; imported: boolean } | null;
     try {
       await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       result = await this.#forRequest(c, principalId, requestId);
@@ -188,25 +195,25 @@ export class PostgresRecruitRequestApplicationsStore {
     if (!result) return null;
     // The company does not see paused applicants (access lane A6); staff and the pipeline authority do. Asked only
     // after the snapshot's client is released, so a page never holds one pool connection while waiting for another.
-    const { applications, canDecide, internal } = result;
-    if (internal) return { applications, canDecide };
+    const { applications, canDecide, internal, imported } = result;
+    if (internal) return { applications, canDecide, imported };
     const hidden = await this.options.paused(applications.map((row) => row.person_principal_id));
-    return { applications: applications.filter((row) => !hidden.has(row.person_principal_id)), canDecide };
+    return { applications: applications.filter((row) => !hidden.has(row.person_principal_id)), canDecide, imported };
   }
 
-  async #forRequest(c: pg.PoolClient, principalId: string, requestId: string): Promise<{ applications: RecruitRequestApplicationRecord[]; canDecide: boolean; internal: boolean } | null> {
+  async #forRequest(c: pg.PoolClient, principalId: string, requestId: string): Promise<{ applications: RecruitRequestApplicationRecord[]; canDecide: boolean; internal: boolean; imported: boolean } | null> {
     const request = (await c.query<{ org_id: string; assigned_recruiter_principal_id: string | null; imported: boolean }>(
       "SELECT org_id, assigned_recruiter_principal_id, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid", [requestId])).rows[0];
     if (!request) return null;
     const access = await this.#access(c, principalId, request);
     if (!access.read) return null;
     const rows = (await c.query<RecruitRequestApplicationRecord>(
-      `SELECT a.id, a.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, a.status, a.created_at, a.decided_at, c.id AS card_id
+      `SELECT a.id, a.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, a.status, a.created_at, a.decided_at, c.id AS card_id, a.legacy_status
        FROM recruit_request_applications a JOIN principals p ON p.id = a.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = a.person_principal_id
        LEFT JOIN recruit_pipeline_cards c ON c.request_id = a.request_id AND c.person_principal_id = a.person_principal_id
        WHERE a.request_id = $1::uuid ORDER BY a.created_at DESC, a.id`, [requestId])).rows;
     // An imported request's applications are legacy history (0462): none is decided here, so no control is offered.
-    return { applications: rows, canDecide: access.write && !request.imported, internal: access.internal };
+    return { applications: rows, canDecide: access.write && !request.imported, internal: access.internal, imported: request.imported };
   }
 
   async decide(principalId: string, applicationId: string, to: "accepted" | "rejected"): Promise<RecruitRequestApplicationDecideResult> {
