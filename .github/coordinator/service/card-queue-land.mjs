@@ -144,6 +144,22 @@ async function readJson(gh, url, what) {
 export const gitBlobSha = (text) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex");
 const STATUS_CODE = Object.freeze({ added: "A", modified: "M", removed: "D", renamed: "R", copied: "C", changed: "T" });
 
+// Whether main is exactly what the box installed, as far as the coordinator
+// goes: main descends from the installed revision and changes nothing under
+// .github/coordinator since it. Coordinator work main has that is not
+// installed yet goes first, so a queue change never lands on top of it.
+// Returns null when it holds, else why (read again later).
+export async function mainCoordinatorInstalled(gh, repo, revision) {
+  const compared = await readJson(gh, `https://api.github.com/repos/${repo}/compare/${revision}...main`, "main against the installed revision");
+  if (compared?.status !== "ahead" && compared?.status !== "identical") return `main does not descend from the installed revision ${revision} (${compared?.status ?? "unknown"})`;
+  const files = Array.isArray(compared.files) ? compared.files : null;
+  // GitHub lists at most 300 files in a compare: more cannot be checked.
+  if (files === null || files.length >= 300) return "the files main changed since the installed revision cannot all be read";
+  const coordinator = files.filter((file) => String(file?.filename ?? "").startsWith(".github/coordinator/")).map((file) => file.filename);
+  if (coordinator.length) return `main changes ${coordinator.join(", ")} since the installed revision; that install goes first`;
+  return null;
+}
+
 // Whether Card B would install this pull request's change once it is main:
 // selfInstallGate itself, fed the installed config and contracts (the
 // checkout's), the pull request's own texts at its passed blobs, its own files
@@ -175,10 +191,11 @@ export async function installGate({ io, gh, repo, paths, revision, pass, files }
     // so the reviewed head and main itself must both descend from it; that is
     // read from GitHub, never assumed.
     const descends = [];
-    for (const [ref, what] of [[pass.head, `the reviewed head ${pass.head}`], ["main", "main"]]) {
-      const compared = await readJson(gh, `https://api.github.com/repos/${repo}/compare/${revision}...${ref}`, `the ancestry of ${what}`);
-      descends.push(compared?.status === "ahead" || compared?.status === "identical");
-    }
+    const compared = await readJson(gh, `https://api.github.com/repos/${repo}/compare/${revision}...${pass.head}`, `the ancestry of the reviewed head ${pass.head}`);
+    descends.push(compared?.status === "ahead" || compared?.status === "identical");
+    const mainWhy = await mainCoordinatorInstalled(gh, repo, revision);
+    if (mainWhy && !/does not descend/.test(mainWhy)) return { transient: true, reason: mainWhy };
+    descends.push(!mainWhy);
     const gate = selfInstallGate({
       revision, main: pass.head, descends: descends.every(Boolean),
       changes: files.map((file) => ({ status: STATUS_CODE[file.status] ?? String(file.status), path: file.filename })),
@@ -234,7 +251,7 @@ async function waitGreen(io, gh, { repo, pr, head, external, deadline, limits })
 }
 
 // One landing of one passed head. Returns { outcome, ... }; never throws.
-export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, external, limits, landLock, paused, submitting = () => {} }) {
+export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, external, limits, landLock, paused, revision = null, submitting = () => {} }) {
   const pr = pull.number;
   // Whether GitHub's last answer was a server error, a rate limit or no
   // answer at all: an error it ends in is then LAND_UNREADABLE, which leaves
@@ -294,7 +311,13 @@ export async function landQueuePull({ io, gh: send, repo, pull, pass, policy, ex
         if (ended) return ended;
         continue;
       }
-      // The last look, under the lock: the same head, the same files, green.
+      // The last look, under the lock: main still holds only installed
+      // coordinator code (a carry may have brought in more), the same head,
+      // the same files, green.
+      if (revision !== null) {
+        const why = await mainCoordinatorInstalled(gh, repo, revision);
+        if (why) stop("LAND_UNREADABLE", `right before the merge of #${pr}: ${why}`);
+      }
       await filesHeld(gh, repo, pr, landHead, pass.files);
       const last = await readCommitChecks(gh, repo, landHead, external);
       if (last.green !== true) stop(last.red?.length ? "PR_OPENED_CI_RED" : "LAND_ERROR", `right before the merge the checks of ${landHead} are not green: ${last.red?.join(", ") ?? last.note}`);
@@ -529,7 +552,7 @@ export async function selfLandQueue({ io, paths, config, revision, limits = {}, 
       return { skipped: "QUEUE_LAND_UNREADABLE", reason: `${claim} cannot be written: ${error?.code ?? error?.message}` };
     }
     const ended = gate.refused ? { outcome: "NOT_SELF_INSTALLABLE", pr: pull.number, head: pass.head, reason: gate.refused }
-      : await landQueuePull({ io, gh, repo, pull, pass, policy, external, limits: land, landLock: paths.landLock ?? LAND_LOCK, paused,
+      : await landQueuePull({ io, gh, repo, pull, pass, policy, external, limits: land, landLock: paths.landLock ?? LAND_LOCK, paused, revision,
         submitting: (head) => writeRecord(io, claim, { ...claimed, submitted_head: head, submitted_at: io.now().toISOString() }) });
     if (ended.outcome === "LAND_PAUSED") {
       // Nothing was merged: the attempt is given back for after the pause.

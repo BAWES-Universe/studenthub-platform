@@ -36,6 +36,7 @@ const CONFIG_PATH = ".github/coordinator/config.json";
 const CONTRACTS_PATH = ".github/coordinator/card-contracts.json";
 const OTHER_PATH = "src/app/page.tsx";
 const TEST_PATH = ".github/coordinator/test/shu901-queue.test.mjs";
+const OTHER_CODE_PATH = ".github/coordinator/service/shu901-other.mjs";
 const PR = 872;
 const BRANCH = "claude/queue-refill";
 const sha = (n) => n.toString(16).padStart(40, "0");
@@ -348,8 +349,10 @@ test("Queue self-land Q6: main changing one of its own files stops before any up
   const host = fakeHost();
   passedPull(host);
   host.gh.main = host.gh.commit([host.gh.main], { ...host.gh.commits.get(host.gh.main).tree, [TEST_PATH]: blob("test m") });
+  // Not installed yet, so its install goes first: nothing is claimed or sent.
   const landed = await host.land();
-  assert.equal(landed.result?.outcome, "LAND_DELTA_CHANGED", JSON.stringify(landed));
+  assert.equal(landed.skipped, "QUEUE_LAND_WAITING", JSON.stringify(landed));
+  assert.match(landed.reason, /main changes .*shu901-queue\.test\.mjs since the installed revision/);
   assert.deepEqual(host.gh.writes, []);
 });
 
@@ -690,4 +693,32 @@ test("Queue self-land Q18: a reviewed head or main that does not descend from th
   assert.equal(waiting.skipped, "QUEUE_LAND_WAITING", JSON.stringify(waiting));
   assert.equal(unknown.files.has(queueLandClaim(PATHS, PR, unknownHead, 1)), false);
   assert.deepEqual(unknown.gh.writes, []);
+});
+
+test("Queue self-land Q19: coordinator code main gains during the landing, carried into the pull request, is caught under the lock and nothing is merged", async () => {
+  const host = fakeHost();
+  const head = passedPull(host);
+  // Main gains a coordinator change no install has taken, after the first
+  // gate read and before the landing lock: the carry brings it in.
+  let reads = 0;
+  host.gh.onRequest = (method, where) => {
+    if (method === "GET" && where.includes("/check-runs") && ++reads === 1) {
+      host.gh.main = host.gh.commit([host.gh.main], { ...host.gh.commits.get(host.gh.main).tree, [OTHER_CODE_PATH]: blob("code m") });
+    }
+  };
+  const landed = await host.land();
+  assert.equal(landed.result?.outcome, "LAND_UNREADABLE", JSON.stringify(landed));
+  assert.match(landed.result.reason, new RegExp(`main changes ${OTHER_CODE_PATH.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} since the installed revision`));
+  assert.equal(merges(host.gh).length, 0, "nothing merged");
+  assert.equal(updates(host.gh).length, 1, "the carry happened, and the check under the lock still held");
+  assert.equal(host.files.has(PATHS.landLock), false, "the landing lock is released");
+  assert.ok(head);
+  // Once that change is installed, the head the review passed no longer
+  // descends from the installed revision: it needs a fresh review, and is
+  // never landed on the old one.
+  host.gh.onRequest = null;
+  host.revision = host.gh.main;
+  const later = await host.land();
+  assert.equal(later.result?.outcome, "NOT_SELF_INSTALLABLE", JSON.stringify(later));
+  assert.equal(merges(host.gh).length, 0, "still nothing merged");
 });

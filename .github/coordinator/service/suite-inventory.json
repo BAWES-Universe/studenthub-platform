@@ -5105,7 +5105,8 @@
     "Queue self-land Q15: a pause that comes during the last read before the merge still wins, and nothing is submitted",
     "Queue self-land Q16: an unreconciled submission holds every new one for its pull request, even at a freshly reviewed head",
     "Queue self-land Q17: a reconciled submission is reported as GitHub shows it: closed unmerged, or merged at another head",
-    "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed"
+    "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed",
+    "Queue self-land Q19: coordinator code main gains during the landing, carried into the pull request, is caught under the lock and nothing is merged"
   ],
   "requirements": [
     {
@@ -36070,6 +36071,10 @@
     },
     {
       "name": "Queue self-land Q18: a reviewed head or main that does not descend from the installed revision is never landed",
+      "capabilities": []
+    },
+    {
+      "name": "Queue self-land Q19: coordinator code main gains during the landing, carried into the pull request, is caught under the lock and nothing is merged",
       "capabilities": []
     }
   ],
