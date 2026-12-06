@@ -12,6 +12,7 @@ import { selfLandQueue, queueLandClaim, reviewedFilesHeld, landablePull, renderQ
   queueSelfLandOn, gitBlobSha, mainCoordinatorInstalled } from "../service/card-queue-land.mjs";
 import { reviewClaim } from "../service/card-run.mjs";
 import { resolveQueueConfigReview } from "../workspace-scope.mjs";
+import { resolveQueueConfigReview as resolveSharedQueueConfigReview } from "../queue-config-review.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMMITTED_TEXT = fs.readFileSync(path.join(HERE, "..", "config.json"), "utf8");
@@ -330,8 +331,13 @@ test("Queue self-land Q4: off unless queue_config_review.self_land is true, and 
     assert.deepEqual(host.gh.calls, []);
   }
   // workspace-scope.mjs is a person's install, so it does not know self_land
-  // yet; the self-landing reads it and leaves it out of that key check.
+  // yet; every reader resolves through queue-config-review.mjs, which checks
+  // self_land and leaves it out of that key check.
   assert.throws(() => resolveQueueConfigReview(SELF_LAND), /queue_config_review must name exactly/);
+  assert.deepEqual(resolveSharedQueueConfigReview(SELF_LAND), resolveQueueConfigReview(COMMITTED));
+  assert.deepEqual(resolveSharedQueueConfigReview({ ...COMMITTED, queue_config_review: { ...policy, self_land: false } }), resolveQueueConfigReview(COMMITTED));
+  assert.throws(() => resolveSharedQueueConfigReview({ ...COMMITTED, queue_config_review: { ...policy, self_land: "yes" } }), /self_land must be true or false/);
+  assert.throws(() => resolveSharedQueueConfigReview({ ...COMMITTED, queue_config_review: { ...policy, self_land: true, extra: 1 } }), /queue_config_review must name exactly/);
 });
 
 test("Queue self-land Q5: red checks end the passed head's attempts, reported once, and nothing is merged", async () => {
