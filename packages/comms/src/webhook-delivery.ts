@@ -97,20 +97,26 @@ export function attemptOutcome(result: WebhookResult, attemptsBefore: number, at
 export const WEBHOOK_STEP_LIMIT_MS = 45_000;
 
 /**
- * Runs one webhook step and settles within `limitMs`: on time with its result, or past it with an
- * error, after cancelling it through the signal it was given (no further call or write is started).
+ * Runs one webhook step and settles within `limitMs`, or at once when `outer` (the job's own cancel)
+ * fires: on time with its result, otherwise with an error after cancelling the step through the
+ * signal it was given. The job does not wait for the cancelled step. Policy for that step once
+ * cancelled: it starts no new call; a call already in flight when it was cancelled still has its
+ * outcome recorded by one more write (bounded by the store's statement timeout), so an attempt the
+ * receiver may have accepted is counted rather than lost; the calls after it stay leased and are
+ * claimed again once their lease runs out.
  */
 export function withinWebhookLimit<T>(step: (signal: AbortSignal) => Promise<T>, limitMs = WEBHOOK_STEP_LIMIT_MS, outer?: AbortSignal): Promise<T> {
   const controller = new AbortController();
-  const cancel = () => controller.abort();
-  outer?.addEventListener("abort", cancel, { once: true });
-  if (outer?.aborted) cancel();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined, stop: ((reason: string) => void) | undefined;
   const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => { cancel(); reject(new Error(`webhook step passed its ${limitMs} ms limit`)); }, limitMs);
+    stop = reason => { controller.abort(); reject(new Error(reason)); };
+    timer = setTimeout(() => stop!(`webhook step passed its ${limitMs} ms limit`), limitMs);
   });
+  const cancelled = () => stop!("webhook step cancelled with its job");
+  outer?.addEventListener("abort", cancelled, { once: true });
+  if (outer?.aborted) cancelled();
   // A step that throws before returning its promise still settles here, with the timer cleared.
-  return Promise.race([new Promise<T>(resolve => resolve(step(controller.signal))), limit]).finally(() => { clearTimeout(timer); outer?.removeEventListener("abort", cancel); });
+  return Promise.race([new Promise<T>(resolve => resolve(step(controller.signal))), limit]).finally(() => { clearTimeout(timer); outer?.removeEventListener("abort", cancelled); });
 }
 
 /**

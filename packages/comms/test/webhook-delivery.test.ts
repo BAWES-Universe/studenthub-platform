@@ -79,13 +79,20 @@ test("WEBHOOK_STEP_LIMIT a webhook step that does not settle in time is cancelle
   assert.equal(await withinWebhookLimit(async () => 3, 1_000), 3, "a step on time keeps its result");
   await assert.rejects(withinWebhookLimit(() => { throw new Error("bad key"); }, 1_000), /bad key/, "a step that throws at once is its own failure");
   const outer = new AbortController();
-  const stopped = withinWebhookLimit(signal => new Promise<number>((_, reject) => signal.addEventListener("abort", () => reject(new Error("job lease lost")))), 1_000, outer.signal);
+  let told: AbortSignal | undefined;
+  const stopped = withinWebhookLimit(signal => { told = signal; return new Promise<number>(() => undefined); }, 2_000, outer.signal).then(() => "settled", (error: unknown) => String(error));
   outer.abort();
-  await assert.rejects(stopped, /lease lost/, "the job's own cancel reaches the step");
+  let wait: ReturnType<typeof setTimeout> | undefined;
+  const early = await Promise.race([stopped, new Promise<string>(resolve => { wait = setTimeout(() => resolve("still waiting"), 300); })]);
+  clearTimeout(wait);
+  assert.match(early, /cancelled with its job/, "the job's own cancel settles the wait at once, not at the limit");
+  await stopped;
+  assert.equal(told?.aborted, true, "and reaches the step");
   const cancel = new AbortController();
   const later = rig([DUE, { ...DUE, id: "d2" }], async () => { cancel.abort(); return { status: 200 }; });
   assert.equal(await deliverDueWebhooks(later.store, later.transport, MASTER, () => AT, 20, 30_000, cancel.signal), 1, "the second call is not started");
   assert.deepEqual(later.sent.map(c => c.headers["x-studenthub-delivery"]), ["d1"]);
+  assert.deepEqual(later.finished.map(f => f[0]), ["d1"], "the call in flight when the step was cancelled still has its outcome recorded");
 });
 
 test("WEBHOOK_TRANSPORT a host whose DNS answers include a private address is refused before any connection; a DNS failure is a network failure", async () => {

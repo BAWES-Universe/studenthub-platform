@@ -258,3 +258,36 @@ test("COMMS_WEBHOOK_STEP_LIMIT a stuck webhook claim or finish never holds the e
   assert.equal(typeof await tick(work(store, 10_000)), "number", "the next email tick runs");
   assert.deepEqual(jobs.runs.map(r => r.outcome), ["succeeded", "succeeded", "succeeded"]);
 });
+
+test("COMMS_WEBHOOK_STEP_LIMIT a send still in flight at the limit: the job returns, no new call starts, the sent attempt is recorded, and the next tick runs", async () => {
+  const made = await store.create({ event: "Request Created", endpoint: endpoint(), method: "POST" }, admin, AT);
+  assert.ok("id" in made);
+  const first = await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, new Date(AT.getTime() - 120_000));
+  const second = await store.queueTest(made.id, `test:${randomUUID()}`, "{}", admin, new Date(AT.getTime() - 60_000));
+  assert.ok("delivery" in first && "delivery" in second);
+  const master = Buffer.alloc(32, 7), emailStore = new PostgresEmailOutboxStore({ pool }), failures: unknown[] = [], sent: string[] = [];
+  let answer: (() => void) | undefined;
+  const inFlight = new Promise<void>(resolve => { answer = resolve; });
+  // Only this test's calls go through: anything else due is left alone by a store that claims these two.
+  const mine = { claimDue: async (limit: number, at: Date) => (await store.claimDue(limit, at)).filter(d => d.id === first.delivery || d.id === second.delivery),
+    finish: store.finish.bind(store) };
+  const work = (limitMs: number, send: (id: string) => Promise<void>) => emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }),
+    placementFeed: { dispatch: async () => 0 }, transferPaidFeed: { dispatch: async () => 0 }, transferInitiatedFeed: { dispatch: async () => 0 },
+    service: new EmailOutboxService(emailStore, new FakeEmailPort(), false, false), summaryStore: new PostgresMorningSummaryStore({ pool }), spikeStore: new PostgresFiringSpikeStore({ pool }),
+    reminders: new PostgresPersonRemindersStore({ pool }), volumeStore: emailStore, alert: () => undefined, now: () => LATER,
+    webhooks: { store: mine, transport: { send: async call => { const id = call.headers["x-studenthub-delivery"]; sent.push(id); await send(id); return { status: 200 }; } }, master: () => master, failed: error => { failures.push(error); }, limitMs } });
+  const jobs = new MemoryJobRunsStore();
+  const tick = (w: (signal: AbortSignal) => Promise<number>) => runJob({ name: "email_delivery", intervalMs: 60_000, work: w }, jobs, { leaseMs: 5_000 });
+
+  assert.equal(typeof await tick(work(200, () => inFlight)), "number", "the email tick returns at the limit while the first call is still being sent");
+  assert.match(String(failures.at(-1)), /limit/);
+  assert.deepEqual(sent, [first.delivery], "the first call was in flight");
+  answer!();
+  for (let i = 0; i < 50 && (await store.deliveryLog(50)).find(d => d.id === first.delivery)!.status !== "delivered"; i++) await new Promise(r => setTimeout(r, 20));
+  const log = await store.deliveryLog(50);
+  assert.equal(log.find(d => d.id === first.delivery)!.status, "delivered", "the attempt that went out is recorded, not lost");
+  assert.deepEqual(sent, [first.delivery], "no new call started after the cancel");
+  assert.equal(log.find(d => d.id === second.delivery)!.status, "pending", "the next call stays queued (leased) for a later run");
+  assert.equal(typeof await tick(work(10_000, async () => undefined)), "number", "the next email tick runs");
+  assert.deepEqual(jobs.runs.map(r => r.outcome), ["succeeded", "succeeded"]);
+});

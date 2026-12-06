@@ -17,7 +17,8 @@ type Delivery = Parameters<typeof deliverWithDailyStaffEmails>;
  * Then, when `webhooks` is given, one batch of due webhook calls (A-23): after the email, so a slow
  * endpoint never holds email back, and only with a signing key, so staging never calls anyone. The job
  * waits for that step at most `limitMs` (WEBHOOK_STEP_LIMIT_MS), database writes included, then
- * cancels it and returns, so a stuck webhook claim or finish never keeps the email tick open.
+ * cancels it and returns (at once when the job itself is cancelled), so a stuck webhook claim or finish
+ * never keeps the email tick open. See withinWebhookLimit for what the cancelled step still does.
  */
 export function emailDeliveryWork(deps: {
   readonly recruitDispatch: RecruitDispatchPort;
