@@ -107,6 +107,12 @@ const hasArabic = (text: string) => [...text].some(ch => isArabicScript(ch.codeP
 /** Whether every character of `text` can be drawn: WinAnsi in Helvetica, or Arabic in the embedded font. */
 export const writable = (text: string): boolean => [...text.normalize("NFC")].every(ch => winAnsi(ch) !== undefined || (isArabicScript(ch.codePointAt(0)!) && arabicFont("regular").glyphs.has(ch.codePointAt(0)!)));
 
+/**
+ * `text` with only what the PDF can draw: unchanged when all of it is drawable, otherwise the
+ * characters in neither font left out and the spaces they leave closed up.
+ */
+export const drawable = (text: string): string => writable(text) ? text : [...text.normalize("NFC")].filter(ch => writable(ch)).join("").replace(/\s+/g, " ").trim();
+
 /** A line with Arabic as drawn, left to right: runs of Helvetica bytes and of Arabic glyphs (with the text each glyph stands for). */
 type Glyph = { readonly id: number; readonly source: string; readonly mark: boolean };
 type Run = { readonly arabic: false; readonly bytes: number[] } | { readonly arabic: true; readonly glyphs: Glyph[] };
@@ -119,7 +125,9 @@ function runs(text: string, font: PdfFont, direction?: "ltr" | "rtl"): Run[] {
     const cp = item.out.codePointAt(0)!, between = cp === 0x20 && inArabic(i - 1) && inArabic(i + 1);
     const id = isArabicScript(cp) || between ? arabic.glyphs.get(cp) : undefined, last = out.at(-1);
     if (id !== undefined) {
-      const glyph = { id, source: item.source, mark: arabic.advances[id] === 0 };
+      // A glyph that stands for several letters (lam-alef) is drawn right to left like its line, so its
+      // text is stored backwards too: a reader that reorders the line (Poppler) then reads the letters as typed.
+      const glyph = { id, source: [...item.source].reverse().join(""), mark: arabic.advances[id] === 0 };
       if (last?.arabic) last.glyphs.push(glyph); else out.push({ arabic: true, glyphs: [glyph] });
       continue;
     }
