@@ -4763,6 +4763,19 @@
     "Landing recovery: a stop under an earlier revision is recovered when this revision's own claim is a start that was refused",
     "Landing recovery: across several earlier revisions only the newest stopped run is recovered, and with two workers it runs beside other cards",
     "Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before",
+    "Explicit landing recovery: an approved entry lands a spent recovery's pull request once, under its own record, and never resets the spent one",
+    "Explicit landing recovery: the committed entries are whole or refused; {card, pull request, head} alone selects nothing",
+    "Explicit landing recovery: a wrong pull request, a superseding run, an unspent or unreconciled built-in recovery each select nothing and write nothing",
+    "Explicit landing recovery: a stale PASS or a duplicate pull request is refused once, under the entry's own record, before anything lands",
+    "Explicit landing recovery: main moving through the landing stops it with nothing merged, and the recovery id is spent",
+    "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
+    "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
+    "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+    "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
+    "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
+    "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
+    "Explicit landing recovery: a merge GitHub accepted at the carried head, written down finished after a lost readback, is reconciled from the explicit path with the card outside dispatch_scope; never resubmitted",
+    "Explicit landing recovery: after an attempt that submitted a head, a new id goes on only while the pull request is proven open and unmerged; unreadable or not open stops it and nothing is submitted",
     "SHU-86 mutation M146 never call a running unit's silent run stale",
     "SHU-86 mutation M147 call a run stale at the limit itself",
     "SHU-86 mutation M148 measure staleness from an earlier run's status",
@@ -34658,6 +34671,58 @@
     },
     {
       "name": "Landing recovery: a stop under an earlier revision whose recovery already ended, or with landing_repair off, starts the card as before",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an approved entry lands a spent recovery's pull request once, under its own record, and never resets the spent one",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: the committed entries are whole or refused; {card, pull request, head} alone selects nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a wrong pull request, a superseding run, an unspent or unreconciled built-in recovery each select nothing and write nothing",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a stale PASS or a duplicate pull request is refused once, under the entry's own record, before anything lands",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: main moving through the landing stops it with nothing merged, and the recovery id is spent",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a crash after the claim, or a concurrently claimed attempt, is never run twice",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: with one worker, an entry that cannot be read now is passed over for this start, so the queue still walks; nothing is recorded",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an earlier attempt of another id whose outcome is unknown stops a new id across installs until reconciled; a merged one is never retried",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: two ids claimed at once for one card and head, only the first goes on; the other gives its record back",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: an approved id is bound to its tuple once, and a later config revision can never repoint it",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: the exact head is written down before the merge call; a merge GitHub made from it while the record still reads claimed counts as landed, never retried",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: a merge GitHub accepted at the carried head, written down finished after a lost readback, is reconciled from the explicit path with the card outside dispatch_scope; never resubmitted",
+      "capabilities": []
+    },
+    {
+      "name": "Explicit landing recovery: after an attempt that submitted a head, a new id goes on only while the pull request is proven open and unmerged; unreadable or not open stops it and nothing is submitted",
       "capabilities": []
     },
     {
