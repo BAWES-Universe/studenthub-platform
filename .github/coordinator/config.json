@@ -54,9 +54,9 @@
   },
   "dispatch_scope": {
     "issue_ids": [
-      "SHU-860",
-      "SHU-861",
-      "SHU-862"
+      "SHU-871",
+      "SHU-872",
+      "SHU-873"
     ]
   },
   "adapter_pause_map": {},
@@ -10937,6 +10937,57 @@
         "apps/gateway/test/recruit-request-application-detail.test.ts",
         "apps/gateway/test/recruit-request-application-detail-mutations.mjs"
       ]
+    },
+    {
+      "id": "SHU-871",
+      "authorization_ref": "SHU-871",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "lane 2 (recruit), request checklist step half (A-08 companion): the read-only page for one checklist step at /recruit/admin/checklist/:itemId over the existing items(), for the people the checklist page serves; no form, adding, editing and removing stay on the checklist; edits only recruit/checklist-http.ts and its own tests, adds no route, and keeps the request note detail mutation script's needles binding exactly once. It waits on nothing and shares no path with SHU-872 or SHU-873.",
+      "initial_build_paths": [
+        "apps/gateway/src/recruit/checklist-http.ts",
+        "apps/gateway/test/recruit-checklist-step.test.ts",
+        "apps/gateway/test/recruit-checklist-step-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/recruit/checklist-http.ts",
+        "apps/gateway/test/recruit-checklist-step.test.ts",
+        "apps/gateway/test/recruit-checklist-step-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-872",
+      "authorization_ref": "SHU-872",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "reports lane, candidate evaluation question bank question half (A-30 companion): the read-only page for one question at /candidate-evaluations/questions/:id over the existing bank(), StudentHub staff only as on the bank page; no form, the manage forms stay on the bank; edits only reports/candidate-evaluations-http.ts and its own tests, adds no route, and keeps the four candidate evaluation mutation scripts' needles binding exactly once. It waits on nothing and shares no path with SHU-871 or SHU-873.",
+      "initial_build_paths": [
+        "apps/gateway/src/reports/candidate-evaluations-http.ts",
+        "apps/gateway/test/candidate-evaluation-question.test.ts",
+        "apps/gateway/test/candidate-evaluation-question-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/reports/candidate-evaluations-http.ts",
+        "apps/gateway/test/candidate-evaluation-question.test.ts",
+        "apps/gateway/test/candidate-evaluation-question-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-873",
+      "authorization_ref": "SHU-873",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "access lane, company team member half (O-04 companion): the read-only page for one member at /workspace/companies/:orgId/team/members/:principalId over the existing team(), for the people the team page serves; no form and no remove link, inviting and removing stay on the team page; edits only access/company-team.ts and its own tests, adds no route. It waits on nothing and shares no path with SHU-871 or SHU-872.",
+      "initial_build_paths": [
+        "apps/gateway/src/access/company-team.ts",
+        "apps/gateway/test/company-team-member.test.ts",
+        "apps/gateway/test/company-team-member-mutations.mjs"
+      ],
+      "revision_paths": [
+        "apps/gateway/src/access/company-team.ts",
+        "apps/gateway/test/company-team-member.test.ts",
+        "apps/gateway/test/company-team-member-mutations.mjs"
+      ]
     }
   ],
   "review_lanes": [
@@ -10955,8 +11006,7 @@
     "code_label": "coordinator:code",
     "product_label": "box:product-review",
     "label": "coordinator:queue-config",
-    "max_heads_per_pr": 3,
-    "self_land": false
+    "max_heads_per_pr": 3
   },
   "comment_continuations": {
     "SHU-304": [

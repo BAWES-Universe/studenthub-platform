@@ -46,7 +46,7 @@ import { github, boundedFetch, readLandToken, readCommitChecks, updatedHeadHolds
 import { externalPolicy } from "./external-checks.mjs";
 import { reviewPasses, installablePath, selfInstallGate, CONFIG_PATH, CONTRACTS_PATH } from "./card-install.mjs";
 import { postRunReport, readCoordinatorCredentials, plainReason, reportMarker } from "./card-prepare.mjs";
-import { resolveQueueConfigReview } from "../workspace-scope.mjs";
+import { resolveQueueConfigReview } from "../queue-config-review.mjs";
 
 export const QUEUE_LAND_ATTEMPTS = 3;
 // Outcomes after which a later start could not do better at the same passed
