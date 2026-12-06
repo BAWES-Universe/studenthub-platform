@@ -120,6 +120,10 @@ test("BANK_FILE_BATCH_VOID in error while still locked; changed once unlocked; i
   assert.deepEqual(voided.kind === "voided" && [voided.manifest.voided?.reason, voided.manifest.voided?.by], ["transfer_changed", "fin"]);
   assert.deepEqual(await batches().void("fin", first, C2), voided, "the same void command returns the same result");
   assert.deepEqual(await batches().void("fin", first, C3), { kind: "refused", code: "already_voided" });
+  const replayed = await batches().prepare("fin", "T-nov", v1, C1);
+  const receipt = a.kind === "prepared" ? a.manifest : assert.fail();
+  assert.deepEqual(replayed.kind === "prepared" && { ...replayed.manifest, voided: null }, receipt, "a replay returns the same receipt");
+  assert.equal(replayed.kind === "prepared" && replayed.manifest.voided?.reason, "transfer_changed", "and the present status beside it");
   const v2 = await version("T-nov");
   const b = await batches().prepare("fin", "T-nov", v2, C3);
   const second = b.kind === "prepared" ? b.manifest : assert.fail();
@@ -173,6 +177,7 @@ test("BANK_FILE_BATCH_DB the tables refuse a partial, edited, deleted or stale m
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"]], { total: "4.000" }), refused, "a total that is not the lines'");
   await assert.rejects(insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"]], { version: v - 1 }), refused, "a version that is not the transfer's");
   const id = await insert([[1, "L-1", "w1", "1.000"], [2, "L-2", "w2", "2.000"]]);
+  await assert.rejects(batches().manifest("fin", id), /digest does not match/, "a manifest written with a digest that is not its content is never read back");
   await assert.rejects(pool.query("UPDATE pay_bank_file_batches SET candidate_total='9.000' WHERE id=$1", [id]), refused);
   await assert.rejects(pool.query("UPDATE pay_bank_file_batches SET candidate_total='9.000', void_command_id=$2, void_reason='prepared_in_error', voided_by='fin', voided_at=now() WHERE id=$1",
     [id, randomUUID()]), refused, "a void changes nothing else");

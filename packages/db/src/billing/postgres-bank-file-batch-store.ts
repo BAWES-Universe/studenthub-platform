@@ -20,6 +20,10 @@ import { centralFinanceCompanies, type FinanceTransferDecision } from "./postgre
  * manifest they may not see, reads as not found. A command id makes each prepare and void safe to repeat.
  */
 export interface BankFileManifestLine { readonly position: number; readonly lineId: string; readonly personId: string; readonly candidateTotal: string }
+/**
+ * Everything but `voided` is the immutable prepare receipt: written once, the same on every read and replay.
+ * `voided` is the manifest's present status, null until its single void; a replayed prepare reports it too.
+ */
 export interface BankFileManifest {
   readonly batchId: string; readonly transferId: string; readonly transferVersion: number; readonly currencyCode: string;
   readonly lineCount: number; readonly candidateTotal: string; readonly manifestSha256: string;
@@ -177,6 +181,11 @@ export class PostgresBankFileBatchStore {
   async #manifest(client: pg.PoolClient, b: BatchRow): Promise<BankFileManifest> {
     const lines = (await client.query<BankFileManifestLine>(`SELECT position, line_id AS "lineId", person_id AS "personId", candidate_total::text AS "candidateTotal"
       FROM pay_bank_file_batch_lines WHERE batch_id = $1 ORDER BY position`, [b.id])).rows;
+    // The database holds membership, order, count and total; the digest is checked here, where it is made, so a
+    // manifest whose recorded digest is not its content is never returned.
+    if (bankFileManifestDigest({ transferId: b.transfer_id, transferVersion: b.transfer_version, currencyCode: b.currency_code, lines }) !== b.manifest_sha256) {
+      throw new Error("bank file manifest digest does not match its lines");
+    }
     return {
       batchId: b.id, transferId: b.transfer_id, transferVersion: b.transfer_version, currencyCode: b.currency_code, lineCount: b.line_count,
       candidateTotal: b.candidate_total, manifestSha256: b.manifest_sha256, preparedBy: b.prepared_by, preparedAt: b.prepared_at.toISOString(),

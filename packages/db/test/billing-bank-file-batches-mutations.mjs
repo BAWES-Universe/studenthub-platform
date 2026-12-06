@@ -47,6 +47,8 @@ const mutations = [
     "   OR (NEW.void_reason = 'prepared_in_error' AND NOT unlocked AND t.status = 'locked' AND t.version = OLD.transfer_version)", "   OR NEW.void_reason = 'prepared_in_error'"],
   ["void as changed while unchanged", "BANK_FILE_BATCH_DB", migration,
     "(NEW.void_reason = 'transfer_changed' AND unlocked)", "(NEW.void_reason = 'transfer_changed')"],
+  ["read back a manifest whose digest is not its content", "BANK_FILE_BATCH_DB", store,
+    "lines }) !== b.manifest_sha256)", "lines }) === null)"],
   ["drop the version from the digest", "BANK_FILE_BATCH_PREPARE", store,
     "transferVersion: input.transferVersion, ", ""],
   ["take a void's command id as a prepare", "BANK_FILE_BATCH_VOID", store,
