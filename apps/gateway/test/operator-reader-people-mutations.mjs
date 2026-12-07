@@ -19,6 +19,8 @@ try {
     ["let anyone signed in read the list", people, "if (!readerOnly)", "if (false)", suite, "A20_OPTIN_PEOPLE a read-only admin opens nothing else"],
     ["link person pages for a read-only admin", web, '${reader ? `<th scope="row">${e(r.name', '${false ? `<th scope="row">${e(r.name', suite, "A20_OPTIN_PEOPLE switched on"],
     ["show the staff links to a read-only admin", web, "result.body.active ? { ...result.body.active", '{ orgId: "root", role: "staff" } ? { orgId: "root", role: "staff"', suite, "A20_OPTIN_PEOPLE switched on"],
+    ["give a read-only admin the staff row", people, "rows: rows.map(peopleReaderRow)", "rows: rows", suite, "A20_OPTIN_PEOPLE switched on"],
+    ["search like staff for a read-only admin", people, "store.page(query, today, { readerSearch: true })", "store.page(query, today)", suite, "A20_OPTIN_PEOPLE switched on"],
   ];
   for (const [, , , , file, pattern] of mutants) assert.equal(run(file, pattern).status, 0, `baseline ${pattern}`);
   for (const [name, relative, from, to, testFile, pattern] of mutants) {
