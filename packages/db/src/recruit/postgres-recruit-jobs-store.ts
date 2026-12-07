@@ -35,8 +35,15 @@ export interface RecruitJobRecord {
   readonly compensation_amount: string | null; readonly compensation_description: string | null; readonly compensation_description_ar: string | null; readonly min_age: number | null; readonly max_age: number | null;
   readonly gender: "any" | "male" | "female" | "other"; readonly available_from: string | null; readonly available_to: string | null; readonly status: JobStatus; readonly skills: string[]; readonly created_at: string;
   readonly application_status: ApplicationStatus | null; readonly applications: number;
+  /** Imported from legacy (R7, 0467): read-only history, never live; legacy_status is legacy's own (10 or 0 draft, 1 active, 2 closed). */
+  readonly imported: boolean; readonly legacy_status: number | null;
 }
-export interface RecruitJobApplicationRecord { readonly id: string; readonly person_principal_id: string; readonly person_name: string | null; readonly status: ApplicationStatus; readonly note: string | null; readonly created_at: string; readonly decided_at: string | null }
+export interface RecruitJobApplicationRecord {
+  readonly id: string; readonly person_principal_id: string; readonly person_name: string | null; readonly status: ApplicationStatus; readonly note: string | null; readonly created_at: string;
+  /** On an imported application, legacy's last update: never a proven decision time. */
+  readonly decided_at: string | null;
+  readonly imported: boolean; readonly legacy_status: string | null;
+}
 
 export type RecruitJobWriteResult = { kind: "saved"; jobId: string } | { kind: "not_found" } | { kind: "area_invalid" } | { kind: "request_locked" };
 export type RecruitApplyResult = { kind: "applied"; applicationId: string } | { kind: "not_found" } | { kind: "job_closed" } | { kind: "duplicate"; applicationId: string };
@@ -44,7 +51,8 @@ export type RecruitDecideResult = { kind: "decided"; status: ApplicationStatus }
 
 const JOB_COLUMNS = `j.id, j.request_id, o.name AS org_name, s.name AS store_name, j.area_id, ai.name::text AS area_name, j.position, j.position_ar, j.description, j.description_ar,
  j.hours_per_day, j.days_per_week, j.compensation_type, j.compensation_amount, j.compensation_description, j.compensation_description_ar, j.min_age, j.max_age, j.gender,
- to_char(j.available_from,'YYYY-MM-DD') AS available_from, to_char(j.available_to,'YYYY-MM-DD') AS available_to, j.status, j.skills, j.created_at`;
+ to_char(j.available_from,'YYYY-MM-DD') AS available_from, to_char(j.available_to,'YYYY-MM-DD') AS available_to, j.status, j.skills, j.created_at,
+ j.legacy_job_uuid IS NOT NULL AS imported, j.legacy_status`;
 const JOB_FROM = `recruit_jobs j JOIN recruit_requests r ON r.id = j.request_id JOIN organizations o ON o.id = r.org_id LEFT JOIN organization_stores s ON s.id = r.store_id
  LEFT JOIN catalogue_items ai ON ai.id = j.area_id`;
 
@@ -116,8 +124,10 @@ export class PostgresRecruitJobsStore {
   async update(principalId: string, jobId: string, input: RecruitJobInput): Promise<RecruitJobWriteResult> {
     return this.#transaction<RecruitJobWriteResult>(async (c) => {
       if (!await this.#staff(c, principalId, true)) return { rollback: { kind: "not_found" } };
-      const job = (await c.query<{ request_id: string | null }>("SELECT request_id FROM recruit_jobs WHERE id = $1::uuid FOR UPDATE", [jobId])).rows[0];
+      const job = (await c.query<{ request_id: string | null; imported: boolean }>("SELECT request_id, legacy_job_uuid IS NOT NULL AS imported FROM recruit_jobs WHERE id = $1::uuid FOR UPDATE", [jobId])).rows[0];
       if (!job) return { rollback: { kind: "not_found" } };
+      // An imported job is legacy history (0467): it is never edited here.
+      if (job.imported) return { rollback: { kind: "request_locked" } };
       // Applications belong to the request the job had when people applied; apply holds the job FOR SHARE, so this count is current.
       if (input.requestId.toLowerCase() !== job.request_id && (await c.query("SELECT 1 FROM recruit_job_applications WHERE job_id = $1::uuid LIMIT 1", [jobId])).rowCount) {
         return { rollback: { kind: "request_locked" } };
@@ -177,17 +187,23 @@ export class PostgresRecruitJobsStore {
     });
   }
 
-  /** Staff: every job, newest first, filtered by status or request, with its application count. */
-  async staffList(principalId: string, filter: { status: JobStatus | null; requestId: string | null }): Promise<RecruitJobRecord[] | null> {
+  /**
+   * Staff: jobs newest first, filtered by status or request, with their application counts. Native jobs and legacy
+   * history never share a list: `history` false lists native jobs only (a legacy-active job is stored closed and must
+   * never read as a native closed one), `history` true lists imported jobs only.
+   */
+  async staffList(principalId: string, filter: { status: JobStatus | null; requestId: string | null; history: boolean }): Promise<RecruitJobRecord[] | null> {
     if (!await this.#staff(this.#pool, principalId)) return null;
     return (await this.#pool.query<RecruitJobRecord>(`SELECT ${JOB_COLUMNS}, NULL AS application_status, (SELECT count(*)::int FROM recruit_job_applications x WHERE x.job_id = j.id) AS applications
-      FROM ${JOB_FROM} WHERE ($1::text IS NULL OR j.status = $1) AND ($2::uuid IS NULL OR j.request_id = $2::uuid) ORDER BY j.created_at DESC, j.id LIMIT 500`, [filter.status, filter.requestId])).rows;
+      FROM ${JOB_FROM} WHERE (j.legacy_job_uuid IS NOT NULL) = $3::boolean AND ($1::text IS NULL OR j.status = $1) AND ($2::uuid IS NULL OR j.request_id = $2::uuid)
+      ORDER BY j.created_at DESC, j.id LIMIT 500`, [filter.status, filter.requestId, filter.history])).rows;
   }
 
   async applications(principalId: string, jobId: string): Promise<RecruitJobApplicationRecord[] | null> {
     if (!await this.#staff(this.#pool, principalId)) return null;
     if (!(await this.#pool.query("SELECT 1 FROM recruit_jobs WHERE id = $1::uuid", [jobId])).rowCount) return null;
-    return (await this.#pool.query<RecruitJobApplicationRecord>(`SELECT a.id, a.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, a.status, a.note, a.created_at, a.decided_at
+    return (await this.#pool.query<RecruitJobApplicationRecord>(`SELECT a.id, a.person_principal_id, COALESCE(pp.display_name, p.display_name) AS person_name, a.status, a.note, a.created_at, a.decided_at,
+      a.legacy_job_interest_uuid IS NOT NULL AS imported, a.legacy_status
       FROM recruit_job_applications a JOIN principals p ON p.id = a.person_principal_id LEFT JOIN person_profiles pp ON pp.principal_id = a.person_principal_id
       WHERE a.job_id = $1::uuid ORDER BY a.created_at, a.id`, [jobId])).rows;
   }
@@ -195,9 +211,11 @@ export class PostgresRecruitJobsStore {
   async decide(principalId: string, applicationId: string, to: ApplicationStatus): Promise<RecruitDecideResult> {
     return this.#transaction<RecruitDecideResult>(async (c) => {
       if (!await this.#staff(c, principalId, true)) return { rollback: { kind: "not_found" } };
-      const row = (await c.query<{ status: ApplicationStatus; person_principal_id: string; request_id: string }>(
-        "SELECT a.status, a.person_principal_id, j.request_id FROM recruit_job_applications a JOIN recruit_jobs j ON j.id = a.job_id WHERE a.id = $1::uuid FOR UPDATE OF a", [applicationId])).rows[0];
+      const row = (await c.query<{ status: ApplicationStatus; person_principal_id: string; request_id: string; imported: boolean }>(
+        "SELECT a.status, a.person_principal_id, j.request_id, a.legacy_job_interest_uuid IS NOT NULL AS imported FROM recruit_job_applications a JOIN recruit_jobs j ON j.id = a.job_id WHERE a.id = $1::uuid FOR UPDATE OF a", [applicationId])).rows[0];
       if (!row) return { rollback: { kind: "not_found" } };
+      // An imported application is legacy history (0467): no one shortlists or rejects it here, and nothing is sent.
+      if (row.imported) return { rollback: { kind: "refused", status: row.status } };
       if (!this.options.transitionAllowed(row.status, to)) return { rollback: { kind: "refused", status: row.status } };
       await c.query("UPDATE recruit_job_applications SET status = $2::text, decided_at = clock_timestamp(), decided_by_principal_id = $3::text WHERE id = $1::uuid", [applicationId, to, principalId]);
       const event = this.options.outbox(to, applicationId, row.person_principal_id);

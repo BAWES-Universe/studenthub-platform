@@ -8,3 +8,4 @@ export * from "./bank-write.js";
 export * from "./contract-writes.js";
 export * from "./contract-changes.js";
 export * from "./contract-reads.js";
+export * from "./bank-file-format.js";

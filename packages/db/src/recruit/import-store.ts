@@ -172,6 +172,58 @@ export interface RecruitImportInterviewResult {
   readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
   readonly refused: readonly { readonly legacyUuid: string; readonly code: RecruitImportInterviewRefusal }[];
 }
+/**
+ * A legacy job as the importer planned it (`tools/legacy-import/src/recruit-jobs.ts`): read-only history (0467) on the
+ * exact imported request the same run accepted. No free text and no author: legacy's descriptions are never copied. An
+ * imported job is never active (a legacy draft stays a draft; active and closed are stored closed).
+ */
+export interface RecruitImportJob {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly requestUuid: string;
+  readonly requestDigest: string;
+  readonly areaId: string | null;
+  readonly position: string;
+  readonly positionAr: string | null;
+  readonly hoursPerDay: number | null;
+  readonly daysPerWeek: number | null;
+  readonly compensationType: string | null;
+  readonly compensationAmount: string | null;
+  readonly minAge: number | null;
+  readonly maxAge: number | null;
+  readonly gender: "any" | "male" | "female" | "other";
+  readonly availableFrom: string | null;
+  readonly availableTo: string | null;
+  readonly status: "draft" | "closed";
+  readonly legacyStatus: 0 | 1 | 2 | 10;
+  readonly skills: readonly string[];
+  readonly createdAt: string;
+  readonly legacyUpdatedAt: string | null;
+}
+export type RecruitImportJobRefusal = "no_request" | "request_not_accepted" | "invalid";
+/** A legacy job interest as the importer planned it: read-only application history (0467) on the exact imported job the same run accepted. */
+export interface RecruitImportJobInterest {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly jobUuid: string;
+  readonly jobDigest: string;
+  readonly principalId: string;
+  readonly status: "interested" | "shortlisted" | "rejected";
+  readonly legacyStatus: "INTERESTED" | "SHORTLISTED" | "REJECTED";
+  readonly createdAt: string;
+  readonly legacyUpdatedAt: string | null;
+}
+export type RecruitImportJobInterestRefusal =
+  | "no_job" | "job_not_accepted" | "no_person"
+  /** The person already has an application on the job: never merged or overwritten. */
+  | "interest_conflict"
+  | "invalid";
+export interface RecruitImportRowsResult<Code extends string> {
+  readonly inserted: number;
+  readonly unchanged: number;
+  readonly conflicts: readonly { readonly legacyUuid: string; readonly existingDigest: string; readonly incomingDigest: string }[];
+  readonly refused: readonly { readonly legacyUuid: string; readonly code: Code }[];
+}
 export type RecruitImportRefusal =
   /** A live record (staff-made or imported) already holds this name or phone: staff decide which stands. */
   | "duplicate_name" | "duplicate_phone"
@@ -809,6 +861,188 @@ export class PostgresRecruitImportStore {
     return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
       receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length });
   }
+  /** Runs one insert-only import batch: per-uuid advisory locks, held digests compared, each row in its own savepoint. */
+  async #importBatch<R extends { readonly legacyUuid: string; readonly digest: string }, Code extends string>(
+    table: string, key: string, rows: readonly R[], valid: (r: R) => boolean,
+    insert: (client: pg.PoolClient, row: R) => Promise<Code | "insert">, conflict: (e: unknown) => Code | undefined,
+  ): Promise<RecruitImportRowsResult<Code | "invalid">> {
+    const refused: { legacyUuid: string; code: Code | "invalid" }[] = [];
+    const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
+    let inserted = 0, unchanged = 0;
+    const usable = rows.filter((r) => {
+      const ok = LEGACY_UUID.test(r.legacyUuid) && DIGEST.test(r.digest) && valid(r);
+      if (!ok) refused.push({ legacyUuid: r.legacyUuid, code: "invalid" });
+      return ok;
+    });
+    const client = await this.#pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended($2 || ':' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
+        [usable.map((r) => r.legacyUuid), table]);
+      for (const row of usable) {
+        const { rows: held } = await client.query<{ legacy_digest: string }>(`SELECT legacy_digest FROM ${table} WHERE ${key} = $1`, [row.legacyUuid]);
+        if (held[0]) {
+          if (held[0].legacy_digest === row.digest) unchanged++;
+          else conflicts.push({ legacyUuid: row.legacyUuid, existingDigest: held[0].legacy_digest, incomingDigest: row.digest });
+          continue;
+        }
+        await client.query("SAVEPOINT recruit_import_row");
+        try {
+          const outcome = await insert(client, row);
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          if (outcome === "insert") inserted++; else refused.push({ legacyUuid: row.legacyUuid, code: outcome });
+        } catch (e) {
+          await client.query("ROLLBACK TO SAVEPOINT recruit_import_row");
+          await client.query("RELEASE SAVEPOINT recruit_import_row");
+          const known = conflict(e);
+          if (known) refused.push({ legacyUuid: row.legacyUuid, code: known });
+          else if (["23514", "23503", "23502", "22021", "22P02", "22003", "22007", "22008", "22001"].includes(code(e))) refused.push({ legacyUuid: row.legacyUuid, code: "invalid" });
+          else throw e;
+        }
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally { client.release(); }
+    return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused) });
+  }
+
+  /** Receipt and live parity against what the run covered, as `reconcileApplications`. */
+  #reconcile<R extends { readonly legacyUuid: string; readonly digest: string }, S extends { readonly u: string; readonly digest: string }>(
+    planned: readonly R[], reported: readonly string[], rows: readonly S[], same: (row: R, s: S) => boolean,
+  ): RecruitImportReconciliation {
+    const stored = new Map(rows.map((r) => [r.u, r]));
+    const p = new Map(planned.map((row) => [row.legacyUuid, row]));
+    const r = new Set(reported);
+    const sorted = (xs: Iterable<string>) => [...xs].sort();
+    const missing = sorted([...p.keys()].filter((u) => !stored.has(u)));
+    const changed = sorted([...p.values()].filter((row) => stored.has(row.legacyUuid) && stored.get(row.legacyUuid)!.digest !== row.digest).map((row) => row.legacyUuid));
+    const held = sorted([...r].filter((u) => stored.has(u)));
+    const extra = sorted([...stored.keys()].filter((u) => !p.has(u) && !r.has(u)));
+    const receipted = [...p.values()].filter((row) => stored.get(row.legacyUuid)?.digest === row.digest);
+    const edited = sorted(receipted.filter((row) => !same(row, stored.get(row.legacyUuid)!)).map((row) => row.legacyUuid));
+    const present = [...p.keys(), ...r].filter((u) => stored.has(u)).length;
+    const receiptMatchesPlan = !missing.length && !changed.length && !extra.length && !held.length;
+    return Object.freeze({ legacy: p.size + r.size, present, missing, changed, extra, held, edited, archived: [],
+      receiptMatchesPlan, liveMatchesPlan: !missing.length && !changed.length && !edited.length });
+  }
+
+  #checkPlanned(planned: readonly { readonly legacyUuid: string }[], reported: readonly string[]) {
+    const seen = new Set<string>();
+    for (const row of planned) {
+      if (seen.has(row.legacyUuid)) throw new RecruitImportInputError("planned_ref_repeated");
+      seen.add(row.legacyUuid);
+    }
+    if (reported.some((u) => seen.has(u))) throw new RecruitImportInputError("planned_ref_reported");
+  }
+
+  /**
+   * Jobs (R7). Each is checked against the imported request held under its uuid with the digest this run planned, as
+   * `importApplications`. An imported job is stored draft or closed, with no description and no author; no outbox row,
+   * event or notice is written, and the native board (active jobs only) never lists it.
+   */
+  async importJobs(rows: readonly RecruitImportJob[]): Promise<RecruitImportRowsResult<RecruitImportJobRefusal>> {
+    const time = (t: string | null) => t === null || !Number.isNaN(Date.parse(t));
+    const day = (d: string | null) => d === null || /^\d{4}-\d{2}-\d{2}$/.test(d);
+    return this.#importBatch<RecruitImportJob, RecruitImportJobRefusal>("recruit_jobs", "legacy_job_uuid", rows,
+      (r) => LEGACY_UUID.test(r.requestUuid) && DIGEST.test(r.requestDigest) && typeof r.position === "string" && time(r.createdAt) && r.createdAt !== null
+        && time(r.legacyUpdatedAt) && day(r.availableFrom) && day(r.availableTo) && Array.isArray(r.skills) && r.skills.every((x) => typeof x === "string")
+        && ((r.status === "draft") === (r.legacyStatus === 10 || r.legacyStatus === 0)),
+      async (client, row) => {
+        const request = (await client.query<{ id: string; legacy_digest: string }>("SELECT id, legacy_digest FROM recruit_requests WHERE legacy_request_uuid = $1 FOR SHARE", [row.requestUuid])).rows[0];
+        if (!request) return "no_request";
+        if (request.legacy_digest !== row.requestDigest) return "request_not_accepted";
+        await client.query(`INSERT INTO recruit_jobs(id, request_id, area_id, position, position_ar, hours_per_day, days_per_week, compensation_type, compensation_amount,
+            min_age, max_age, gender, available_from, available_to, status, skills, legacy_job_uuid, legacy_digest, legacy_status, created_at, updated_at)
+          VALUES($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::smallint, $7::smallint, $8, $9, $10::smallint, $11::smallint, $12, $13::date, $14::date, $15, $16::text[],
+            $17, $18, $19::smallint, $20::timestamptz, COALESCE($21::timestamptz, $20::timestamptz))`,
+          [randomUUID(), request.id, row.areaId, row.position, row.positionAr, row.hoursPerDay, row.daysPerWeek, row.compensationType, row.compensationAmount,
+            row.minAge, row.maxAge, row.gender, row.availableFrom, row.availableTo, row.status, row.skills, row.legacyUuid, row.digest, row.legacyStatus,
+            row.createdAt, row.legacyUpdatedAt]);
+        return "insert";
+      }, () => undefined);
+  }
+
+  /**
+   * Imported jobs against what the run covered. Live parity re-reads the persisted request, every copied field, the
+   * status and legacy status, the times, and expects no description and no author. Imported jobs are read-only (0467).
+   * A job with no legacy update holds its creation time as `updated_at`.
+   */
+  async reconcileJobs(planned: readonly RecruitImportJob[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    this.#checkPlanned(planned, reported);
+    const at = (c: string) => `to_char(j.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
+    const { rows } = await this.#pool.query<StoredJob>(`SELECT j.legacy_job_uuid AS u, j.legacy_digest AS digest, r.legacy_request_uuid AS request_uuid, r.legacy_digest AS request_digest, j.area_id,
+      j.position, j.position_ar, j.hours_per_day, j.days_per_week, j.compensation_type, j.compensation_amount, j.min_age, j.max_age, j.gender,
+      to_char(j.available_from, 'YYYY-MM-DD') AS available_from, to_char(j.available_to, 'YYYY-MM-DD') AS available_to, j.status, j.legacy_status, j.skills,
+      ${at("created_at")}, ${at("updated_at")}, j.description, j.description_ar, j.compensation_description, j.compensation_description_ar,
+      j.created_by_principal_id, j.updated_by_principal_id
+      FROM recruit_jobs j JOIN recruit_requests r ON r.id = j.request_id WHERE j.legacy_job_uuid IS NOT NULL ORDER BY 1`);
+    return this.#reconcile(planned, reported, rows, sameJob);
+  }
+
+  /**
+   * Job interests (R7). Each is checked against the imported job held under its uuid with the digest this run planned;
+   * a second application of the same person to the job is refused (`interest_conflict`), never merged. The decision
+   * time is legacy's last update. No outbox row, event or notice is written.
+   */
+  async importJobInterests(rows: readonly RecruitImportJobInterest[]): Promise<RecruitImportRowsResult<RecruitImportJobInterestRefusal>> {
+    return this.#importBatch<RecruitImportJobInterest, RecruitImportJobInterestRefusal>("recruit_job_applications", "legacy_job_interest_uuid", rows,
+      (r) => LEGACY_UUID.test(r.jobUuid) && DIGEST.test(r.jobDigest) && typeof r.principalId === "string" && r.principalId.length > 0
+        && !Number.isNaN(Date.parse(r.createdAt)) && ((r.status === "interested") === (r.legacyUpdatedAt === null))
+        && (r.legacyUpdatedAt === null || !Number.isNaN(Date.parse(r.legacyUpdatedAt))),
+      async (client, row) => {
+        const job = (await client.query<{ id: string; legacy_digest: string }>("SELECT id, legacy_digest FROM recruit_jobs WHERE legacy_job_uuid = $1 FOR SHARE", [row.jobUuid])).rows[0];
+        if (!job) return "no_job";
+        if (job.legacy_digest !== row.jobDigest) return "job_not_accepted";
+        if (!(await client.query("SELECT 1 FROM principals WHERE id = $1 FOR SHARE", [row.principalId])).rowCount) return "no_person";
+        await client.query(`INSERT INTO recruit_job_applications(id, job_id, person_principal_id, status, legacy_job_interest_uuid, legacy_digest, legacy_status, created_at, decided_at)
+          VALUES($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)`,
+          [randomUUID(), job.id, row.principalId, row.status, row.legacyUuid, row.digest, row.legacyStatus, row.createdAt, row.legacyUpdatedAt]);
+        return "insert";
+      }, (e) => code(e) === "23505" && constraint(e) === "recruit_job_applications_job_id_person_principal_id_key" ? "interest_conflict" : undefined);
+  }
+
+  /** Imported job interests against what the run covered: job and its digest, person, status, legacy status and times, and no note or decider. */
+  async reconcileJobInterests(planned: readonly RecruitImportJobInterest[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    this.#checkPlanned(planned, reported);
+    const at = (c: string) => `to_char(a.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
+    const { rows } = await this.#pool.query<StoredJobInterest>(`SELECT a.legacy_job_interest_uuid AS u, a.legacy_digest AS digest, j.legacy_job_uuid AS job_uuid, j.legacy_digest AS job_digest,
+      a.person_principal_id, a.status, a.legacy_status, ${at("created_at")}, ${at("decided_at")}, a.note, a.decided_by_principal_id
+      FROM recruit_job_applications a JOIN recruit_jobs j ON j.id = a.job_id WHERE a.legacy_job_interest_uuid IS NOT NULL ORDER BY 1`);
+    return this.#reconcile(planned, reported, rows, sameJobInterest);
+  }
+}
+
+interface StoredJob {
+  readonly u: string; readonly digest: string; readonly request_uuid: string | null; readonly request_digest: string | null; readonly area_id: string | null; readonly position: string; readonly position_ar: string | null;
+  readonly hours_per_day: number | null; readonly days_per_week: number | null; readonly compensation_type: string | null; readonly compensation_amount: string | null;
+  readonly min_age: number | null; readonly max_age: number | null; readonly gender: string; readonly available_from: string | null; readonly available_to: string | null;
+  readonly status: string; readonly legacy_status: number; readonly skills: readonly string[]; readonly created_at: string; readonly updated_at: string;
+  readonly description: string | null; readonly description_ar: string | null; readonly compensation_description: string | null; readonly compensation_description_ar: string | null;
+  readonly created_by_principal_id: string | null; readonly updated_by_principal_id: string | null;
+}
+/** The persisted job against the planned one, field by field, including the parent request's digest; no free text and no author. */
+function sameJob(row: RecruitImportJob, s: StoredJob): boolean {
+  const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
+  const live = [s.request_uuid, s.request_digest, s.area_id, s.position, s.position_ar, s.hours_per_day, s.days_per_week, s.compensation_type, s.compensation_amount, s.min_age, s.max_age,
+    s.gender, s.available_from, s.available_to, s.status, s.legacy_status, s.skills, s.created_at, s.updated_at,
+    s.description, s.description_ar, s.compensation_description, s.compensation_description_ar, s.created_by_principal_id, s.updated_by_principal_id];
+  const plan = [row.requestUuid, row.requestDigest, row.areaId, row.position, row.positionAr, row.hoursPerDay, row.daysPerWeek, row.compensationType, row.compensationAmount, row.minAge, row.maxAge,
+    row.gender, row.availableFrom, row.availableTo, row.status, row.legacyStatus, row.skills, iso(row.createdAt), iso(row.legacyUpdatedAt ?? row.createdAt),
+    null, null, null, null, null, null];
+  return JSON.stringify(live) === JSON.stringify(plan);
+}
+
+interface StoredJobInterest {
+  readonly u: string; readonly digest: string; readonly job_uuid: string; readonly job_digest: string | null; readonly person_principal_id: string; readonly status: string; readonly legacy_status: string;
+  readonly created_at: string; readonly decided_at: string | null; readonly note: string | null; readonly decided_by_principal_id: string | null;
+}
+function sameJobInterest(row: RecruitImportJobInterest, s: StoredJobInterest): boolean {
+  const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
+  const live = [s.job_uuid, s.job_digest, s.person_principal_id, s.status, s.legacy_status, s.created_at, s.decided_at, s.note, s.decided_by_principal_id];
+  const plan = [row.jobUuid, row.jobDigest, row.principalId, row.status, row.legacyStatus, iso(row.createdAt), iso(row.legacyUpdatedAt), null, null];
+  return JSON.stringify(live) === JSON.stringify(plan);
 }
 
 interface StoredInterview {
