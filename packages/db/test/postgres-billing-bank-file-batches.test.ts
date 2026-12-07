@@ -569,3 +569,34 @@ test("BANK_FILE_FACTS_RACE a void racing a freeze or facts: void first leaves no
   assert.deepEqual(serials, serials.map((_, x) => x + 1), "serials run 1..n with no gap and none twice");
   assert.ok(serials.length >= 8);
 });
+
+test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, payee freeze and facts, newest first, with no line, person or payee", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const store = batchesWith([fixture()]);
+  const old = await prepared("T-nov", [["L-a", "w1", "1.500"]], C1);
+  assert.equal((await store.void("fin", old.batchId, C2)).kind, "voided");
+  const live = (await store.prepare("fin", "T-nov", await version("T-nov"), C3));
+  const m = live.kind === "prepared" ? live.manifest : assert.fail(JSON.stringify(live));
+  const frozen = await store.freezePayees("fin", m.batchId, C5);
+  const p = frozen.kind === "frozen" ? frozen.payees : assert.fail(JSON.stringify(frozen));
+  const set = await store.freezeFacts("fin", m.batchId, await testFacts(), C6);
+  const f = set.kind === "frozen" ? set.facts : assert.fail(JSON.stringify(set));
+  const voided = await store.manifest("fin", old.batchId);
+  const seen = await store.summaries("fin", "T-nov");
+  assert.deepEqual(seen, [
+    { batchId: m.batchId, transferVersion: m.transferVersion, currencyCode: "KWD", lineCount: 1, candidateTotal: "1.500", manifestSha256: m.manifestSha256,
+      preparedAt: m.preparedAt, voided: null, payees: { payeeCount: 1, frozenAt: p.frozenAt },
+      facts: { formatId: "test-only", formatVersion: "1", serial: f.serial, effectiveDate: f.effectiveDate } },
+    { batchId: old.batchId, transferVersion: old.transferVersion, currencyCode: "KWD", lineCount: 1, candidateTotal: "1.500", manifestSha256: old.manifestSha256,
+      preparedAt: old.preparedAt, voided: { reason: "prepared_in_error", at: voided!.voided!.at }, payees: null, facts: null },
+  ]);
+  assert.doesNotMatch(JSON.stringify(seen), /KW81|Synthetic|w1|L-a|"fin"/, "no account, name, person, line or actor");
+  await transfer("T-x", "X", [["L-9", "w2", "1.000"]], "lock");
+  for (const who of ["cfin", "staff", "w1"]) assert.equal(await store.summaries(who, "T-nov"), null, who);
+  assert.equal(await store.summaries("fin", "T-x"), null, "a company outside StudentHub's finance");
+  assert.equal(await store.summaries("fin", "T-none"), null);
+  assert.equal(await store.summaries("fin", "bad id!"), null);
+  await transfer("T-dec", "P", [["L-d", "w1", "2.000"]], "lock");
+  assert.deepEqual(await store.summaries("fin", "T-dec"), [], "a transfer with nothing prepared");
+});

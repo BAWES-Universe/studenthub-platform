@@ -7,7 +7,7 @@ import { centralFinanceCompanies, type FinanceTransferDecision } from "./postgre
 
 /**
  * A-19 bank files, the prepare half of the bank file contract (docs/parity/bank-file-contract, section 6,
- * "Prepare/export local artifact"). Dormant: nothing in the gateway calls it yet.
+ * "Prepare/export local artifact"). Finance's page reads `summaries` only; nothing in the gateway writes yet.
  *
  * A manifest fixes, once, exactly which lines of one locked transfer a bank file will pay: each line's id,
  * person and amount, in a fixed order, bound to the transfer's version, with a digest over all of it. Lines
@@ -68,6 +68,18 @@ export type BankFileRenderReady =
 export type BankFileVoid =
   | { readonly kind: "voided"; readonly manifest: BankFileManifest }
   | { readonly kind: "refused"; readonly code: "not_found" | "invalid_input" | "already_voided" | "in_use" | "command_conflict" };
+
+/**
+ * What Finance's page shows of a manifest: its receipt and where it stands, without its lines, people or payees. The
+ * payee freeze and the facts appear as their headers only; no account number or name leaves the store here.
+ */
+export interface BankFileManifestSummary {
+  readonly batchId: string; readonly transferVersion: number; readonly currencyCode: string; readonly lineCount: number; readonly candidateTotal: string;
+  readonly manifestSha256: string; readonly preparedAt: string;
+  readonly voided: { readonly reason: BankFileVoidReason; readonly at: string } | null;
+  readonly payees: { readonly payeeCount: number; readonly frozenAt: string } | null;
+  readonly facts: BankFileRenderFacts | null;
+}
 
 /** The digest's exact input. Version 1; a change of shape is a new version, never an edit. */
 export function bankFileManifestDigest(input: { readonly transferId: string; readonly transferVersion: number; readonly currencyCode: string;
@@ -368,6 +380,28 @@ export class PostgresBankFileBatchStore {
       const rows = (await client.query<BatchRow>(`SELECT ${BATCH} FROM pay_bank_file_batches WHERE transfer_id = $1 ORDER BY prepared_at DESC, id DESC`, [transferId])).rows;
       const out: BankFileManifest[] = [];
       for (const row of rows) out.push(await this.#manifest(client, row));
+      return out;
+    });
+  }
+
+  /** Every manifest of a transfer as Finance's page shows it, newest first; null when the transfer is missing or not
+   * the reader's to see. Each manifest's digest is checked against its lines, as `manifests` does, before it is shown. */
+  async summaries(principalId: string, transferId: string): Promise<readonly BankFileManifestSummary[] | null> {
+    if (!principalId?.trim() || !TRANSFER_ID.test(transferId)) return null;
+    return this.#transaction(async (client) => {
+      const t = (await client.query<{ company_id: string }>("SELECT company_id FROM pay_transfers WHERE id = $1", [transferId])).rows[0];
+      if (!t || !(await this.#sees(client, principalId, t.company_id))) return null;
+      const rows = (await client.query<BatchRow>(`SELECT ${BATCH} FROM pay_bank_file_batches b WHERE b.transfer_id = $1 ORDER BY b.prepared_at DESC, b.id DESC`, [transferId])).rows;
+      const out: BankFileManifestSummary[] = [];
+      for (const row of rows) {
+        const m = await this.#manifest(client, row);
+        const f = (await client.query<FreezeRow>("SELECT batch_id, command_id, payee_count, payees_sha256, frozen_by, frozen_at FROM pay_bank_file_payee_freezes WHERE batch_id = $1", [row.id])).rows[0];
+        const x = (await client.query<FactsRow>(`SELECT ${FACTS} FROM pay_bank_file_batch_facts WHERE batch_id = $1`, [row.id])).rows[0];
+        out.push({ batchId: m.batchId, transferVersion: m.transferVersion, currencyCode: m.currencyCode, lineCount: m.lineCount, candidateTotal: m.candidateTotal,
+          manifestSha256: m.manifestSha256, preparedAt: m.preparedAt, voided: m.voided ? { reason: m.voided.reason, at: m.voided.at } : null,
+          payees: f ? { payeeCount: f.payee_count, frozenAt: f.frozen_at.toISOString() } : null,
+          facts: x ? { formatId: x.format_id, formatVersion: x.format_version, serial: x.serial, effectiveDate: x.effective_date } : null });
+      }
       return out;
     });
   }

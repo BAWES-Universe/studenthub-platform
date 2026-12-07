@@ -133,6 +133,11 @@ const mutations = [
   ["allocate a direct writer's serial without the mutex", "BANK_FILE_FACTS_RACE", factsMigration, " PERFORM pay_bank_file_serial_mutex();\n", ""],
   ["allocate the store's serial without the mutex", "BANK_FILE_FACTS_RACE", store, "await client.query(\"SELECT pay_bank_file_serial_mutex()\");", ""],
   // Checking the date after the serial wait (not before) has no mutant: only a wait across Kuwait midnight shows it.
+  ["show summaries to anyone", "BANK_FILE_SUMMARIES", store, "if (!t || !(await this.#sees(client, principalId, t.company_id)))", "if (!t)"],
+  ["summarise the oldest manifest first", "BANK_FILE_SUMMARIES", store, "ORDER BY b.prepared_at DESC, b.id DESC", "ORDER BY b.prepared_at, b.id"],
+  ["show who voided a manifest", "BANK_FILE_SUMMARIES", store, "voided: m.voided ? { reason: m.voided.reason, at: m.voided.at } : null", "voided: m.voided"],
+  ["hide a payee freeze", "BANK_FILE_SUMMARIES", store, "payees: f ? {", "payees: null && f ? {"],
+  ["hide a file's facts", "BANK_FILE_SUMMARIES", store, "facts: x ? {", "facts: null && x ? {"],
   ["let facts be deleted", "BANK_FILE_FACTS_DB", factsMigration,
     "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'"],
   ["allow truncating facts", "BANK_FILE_FACTS_DB", factsMigration,
