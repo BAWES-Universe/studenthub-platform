@@ -18,12 +18,15 @@ export class PostgresPeopleDirectoryStore implements PeopleDirectoryStore {
   if(typeof principalId!=="string"||principalId.length===0||principalId.length>256)return null;
   return (await this.#read({page:1},today,principalId)).rows[0]??null;
  }
- async page(query:PeopleDirectoryQuery,today:string):Promise<{rows:PeopleDirectoryRow[];total:number}>{return this.#read(query,today,null)}
- async #read(query:PeopleDirectoryQuery,today:string,principalId:string|null):Promise<{rows:PeopleDirectoryRow[];total:number}>{
+ /** readerSearch (A-20, read-only admin): q matches only what the reader's list shows, which is the shown name (the written
+  * name, or the Universe name when there is none), the Arabic name, the employee id and exactly the four shown phone digits.
+  * Never the full or normalized phone, the profile handle, or a Universe name hidden behind a written one. */
+ async page(query:PeopleDirectoryQuery,today:string,options?:{readonly readerSearch?:boolean}):Promise<{rows:PeopleDirectoryRow[];total:number}>{return this.#read(query,today,null,options?.readerSearch===true)}
+ async #read(query:PeopleDirectoryQuery,today:string,principalId:string|null,readerSearch=false):Promise<{rows:PeopleDirectoryRow[];total:number}>{
   if(!Number.isInteger(query.page)||query.page<1)throw Error("page must be a whole number of 1 or more");
   if(query.nationality!==undefined&&!UUID.test(query.nationality))throw Error("nationality must be a uuid");
   const q=(query.q??"").trim();if([...q].length>200)throw Error("q must be at most 200 characters");
-  const search=localClassify(q),tokens=search.nameTokens.map((t:string)=>`${t}:*`).join(" & ");
+  const classified=localClassify(q),search=readerSearch?{...classified,phone:null,handle:null,phoneSuffix:classified.phoneSuffix?.length===4?classified.phoneSuffix:null}:classified,tokens=search.nameTokens.map((t:string)=>`${t}:*`).join(" & ");
   const result=await this.#pool.query<DbRow>(`WITH people AS (
  SELECT p.id::text principal_id,coalesce(pp.display_name,p.display_name)::text name,p.display_name::text universe_name,pp.arabic_name::text,
  pp.job_search_status::text work_status,ci.id::text nationality_id,ci.name::text nationality_name,
@@ -43,11 +46,11 @@ export class PostgresPeopleDirectoryStore implements PeopleDirectoryStore {
  LEFT JOIN person_locations pl ON pl.principal_id=p.id LEFT JOIN LATERAL (SELECT d.decision FROM civil_id_review_decisions d WHERE d.subject_principal_id=p.id AND d.civil_revision=cid.revision ORDER BY d.decided_at DESC,d.id DESC LIMIT 1) decision ON true
  WHERE ($14::text IS NULL OR p.id=$14::text) AND ($1::text IS NULL OR ($1::text='unset' AND pp.job_search_status IS NULL) OR pp.job_search_status=$1::text) AND ($2::uuid IS NULL OR pp.nationality_id=$2::uuid)
  AND ($3::text IS NULL OR (CASE WHEN cid.released_at IS NOT NULL OR (cid.number_hash IS NULL AND cid.expiry_date IS NULL) THEN 'none' WHEN cid.needs_review THEN 'waiting' WHEN decision.decision='rejected' THEN 'rejected' WHEN cid.expiry_date<$8::date THEN 'expired' WHEN decision.decision='confirmed' THEN 'checked' ELSE 'recorded' END)=$3::text)
- AND ($4::text='' OR l.legacy_candidate_id=$5::text OR pp.phone=$6::text OR (length($7::text)>=4 AND reverse(pp.phone) LIKE reverse($7::text)||'%') OR pp.profile_handle=$9::text OR CASE WHEN $10::text<>'' THEN (to_tsvector('simple',coalesce(pp.display_name,'')||' '||coalesce(pp.arabic_name,'')) @@ to_tsquery('simple',$10::text) OR to_tsvector('simple',coalesce(p.display_name,'')) @@ to_tsquery('simple',$10::text)) ELSE false END)
+ AND ($4::text='' OR l.legacy_candidate_id=$5::text OR pp.phone=$6::text OR (length($7::text)>=4 AND reverse(pp.phone) LIKE reverse($7::text)||'%') OR pp.profile_handle=$9::text OR CASE WHEN $10::text<>'' THEN (to_tsvector('simple',coalesce(pp.display_name,'')||' '||coalesce(pp.arabic_name,'')) @@ to_tsquery('simple',$10::text) OR ((NOT $15::boolean OR pp.display_name IS NULL) AND to_tsvector('simple',coalesce(p.display_name,'')) @@ to_tsquery('simple',$10::text))) ELSE false END)
  ), filtered AS (SELECT * FROM people WHERE ($11::text IS NULL OR ($11::text='complete' AND details_missing=0) OR ($11::text='missing' AND details_missing>0))),
  paged AS (SELECT * FROM filtered ORDER BY lower(name) COLLATE "C",principal_id LIMIT $12::integer OFFSET $13::integer), totals AS (SELECT count(*)::bigint total FROM filtered)
  SELECT paged.*,totals.total FROM totals LEFT JOIN paged ON true ORDER BY lower(paged.name) COLLATE "C",paged.principal_id`,[
-   query.status??null,query.nationality??null,query.civil??null,q,search.employeeId,search.phone,search.phoneSuffix,today,search.handle,tokens,query.details??null,PEOPLE_PAGE_SIZE,(query.page-1)*PEOPLE_PAGE_SIZE,principalId]);
+   query.status??null,query.nationality??null,query.civil??null,q,search.employeeId,search.phone,search.phoneSuffix,today,search.handle,tokens,query.details??null,PEOPLE_PAGE_SIZE,(query.page-1)*PEOPLE_PAGE_SIZE,principalId,readerSearch]);
   const total=Number(result.rows[0]?.total??0),rows=result.rows.filter(r=>r.principal_id!==null).map(r=>({principalId:r.principal_id!,name:r.name,universeName:r.universe_name,arabicName:r.arabic_name,workStatus:r.work_status,nationality:r.nationality_id?{id:r.nationality_id,name:r.nationality_name!}:null,detailsMissing:r.details_missing!,civilState:r.civil_state!,imported:r.imported!,employeeId:r.legacy_candidate_id?`C${r.legacy_candidate_id.padStart(5,"0")}`:null,phoneLast4:r.phone_last4}));
   return {rows,total};
  }

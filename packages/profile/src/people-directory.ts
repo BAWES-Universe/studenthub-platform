@@ -5,8 +5,12 @@ export type PeopleWorkStatus = "not_looking" | "active" | "open_to_offers" | "un
 export type PeopleCivilState = "none" | "waiting" | "rejected" | "expired" | "checked" | "recorded";
 export interface PeopleDirectoryQuery { q?: string; status?: PeopleWorkStatus; nationality?: string; civil?: PeopleCivilState; details?: "complete" | "missing"; page: number }
 export interface PeopleDirectoryRow { principalId: string; name: string | null; universeName: string | null; arabicName: string | null; workStatus: Exclude<PeopleWorkStatus,"unset"> | null; nationality: { id: string; name: string } | null; detailsMissing: number; civilState: PeopleCivilState; imported: boolean; employeeId: string | null; phoneLast4: string | null }
+/** A-20: the read-only admin's list row. Only what the list shows: no person id, no Universe name behind a written one, the nationality's name only. */
+export interface PeopleReaderRow { name: string | null; arabicName: string | null; workStatus: Exclude<PeopleWorkStatus,"unset"> | null; nationality: string | null; detailsMissing: number; civilState: PeopleCivilState; imported: boolean; employeeId: string | null; phoneLast4: string | null }
+export const peopleReaderRow = (row: PeopleDirectoryRow): PeopleReaderRow => ({ name: row.name ?? row.universeName, arabicName: row.arabicName, workStatus: row.workStatus, nationality: row.nationality?.name ?? null, detailsMissing: row.detailsMissing, civilState: row.civilState, imported: row.imported, employeeId: row.employeeId, phoneLast4: row.phoneLast4 });
 export interface PeopleDirectoryStore {
-  page(query: PeopleDirectoryQuery,today:string):Promise<{rows:PeopleDirectoryRow[];total:number}>;
+  /** readerSearch narrows q to what a read-only admin's list shows (A-20); staff never pass it. */
+  page(query: PeopleDirectoryQuery,today:string,options?:{readonly readerSearch?:boolean}):Promise<{rows:PeopleDirectoryRow[];total:number}>;
   /** One person's directory facts, or null when there is no such principal. Optional so older test stores still type-check; the page answers 503 without it. */
   person?(principalId:string,today:string):Promise<PeopleDirectoryRow|null>;
 }
