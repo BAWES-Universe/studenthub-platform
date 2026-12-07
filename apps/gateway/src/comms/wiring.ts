@@ -116,7 +116,11 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   // A-23: webhooks, for operator admins only (legacy's "Manage Webhook as Admin"). The annotation checks the db store against the service's store type.
   const webhookStore: WebhooksStore = new PostgresWebhooksStore({ pool });
   // The signing key only shows keys and allows test calls here; the worker sends. Unset (staging) means nothing is sent.
-  const webhooks = new WebhooksService(webhookStore, { isAdmin: evaluationIsAdmin }, undefined, options.env ? webhookSigningKey(options.env) : undefined);
+  // A malformed key leaves the gateway up with no key (none shown, test calls refused), like an unset one; the value is never logged.
+  let webhookMaster: Buffer | undefined;
+  try { webhookMaster = options.env ? webhookSigningKey(options.env) : undefined; }
+  catch (error) { (options.warn ?? (line => console.warn(line)))(JSON.stringify({ event: "webhook_signing_key_invalid", detail: (error as Error).message })); }
+  const webhooks = new WebhooksService(webhookStore, { isAdmin: evaluationIsAdmin }, undefined, webhookMaster);
   return { http: { isStaff: authority.isStaff, send: (sender, input) => service.send(sender, input),
     deliveryLog: (person, offset, limit) => emails.deliveryLog(person, offset, limit),
     morningSummary: { today: viewer => summary.today(viewer), subscribe: (viewer, on) => summary.subscribe(viewer, on) },

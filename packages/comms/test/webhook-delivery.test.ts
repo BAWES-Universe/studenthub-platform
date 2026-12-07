@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
-import { attemptOutcome, deliverDueWebhooks, httpsWebhookTransport, webhookKey, webhookSignature, webhookSigningKey, withinWebhookLimit, WEBHOOK_MAX_ATTEMPTS,
+import { EventEmitter } from "node:events";
+import { answered, attemptOutcome, deliverDueWebhooks, httpsWebhookTransport, webhookKey, webhookSignature, webhookSigningKey, withinWebhookLimit, WEBHOOK_MAX_ATTEMPTS,
   type DeliveryOutcome, type DueDelivery, type WebhookCall, type WebhookDeliveryStore, type WebhookResult } from "../src/webhook-delivery.js";
 
 const MASTER = Buffer.alloc(32, 3), AT = new Date("2026-12-04T10:00:00Z");
@@ -105,4 +106,26 @@ test("WEBHOOK_TRANSPORT a host whose DNS answers include a private address is re
   const failing = httpsWebhookTransport({ lookup: (_h, _o, cb) => cb(Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }), []) });
   assert.deepEqual(await failing.send(call), { failure: "network" });
   assert.deepEqual(await answering([{ address: "93.184.216.34", family: 4 }]).send({ ...call, url: "http://hooks.example.com/x" }), { failure: "refused_address" }, "plain http is never sent");
+});
+
+test("WEBHOOK_ANSWERED the status counts once the headers are in; a body that then fails or stalls does not change it", async () => {
+  const response = (statusCode: number | undefined) => {
+    const res = Object.assign(new EventEmitter(), { statusCode, destroyed: false, resume() { return res; }, destroy() { res.destroyed = true; res.emit("close"); return res; } });
+    return res;
+  };
+  const outcomes: unknown[] = [], ok = response(200);
+  answered(ok as never, r => outcomes.push(r), 50);
+  assert.deepEqual(outcomes, [{ status: 200 }], "a 2xx is recorded when the headers arrive");
+  ok.emit("error", new Error("socket hang up"));
+  assert.deepEqual(outcomes, [{ status: 200 }], "a body error after a 2xx is not a network failure, so the call is not sent again");
+  const stalled = response(200);
+  answered(stalled as never, () => undefined, 20);
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(stalled.destroyed, true, "a stalled body is dropped after the drain limit");
+  const busy: unknown[] = [];
+  answered(response(503) as never, r => busy.push(r), 10);
+  assert.deepEqual(busy, [{ status: 503 }], "a 503 is still a status, so it is retried");
+  const none: unknown[] = [];
+  answered(response(undefined) as never, r => none.push(r), 10);
+  assert.deepEqual(none, [{ failure: "network" }]);
 });

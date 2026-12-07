@@ -57,7 +57,10 @@ export function emailDeliveryWork(deps: {
     try { sent = await email(); } catch (error) { emailFailed = true; emailError = error; }
     if (webhooks) {
       try { await withinWebhookLimit(step => { const run = deliverDueWebhooks(webhooks.store, webhooks.transport, webhooks.master(), now, WEBHOOK_BATCH, webhooks.budgetMs ?? WEBHOOK_BUDGET_MS, step); running = run.catch(() => undefined); return run; }, webhooks.limitMs ?? WEBHOOK_STEP_LIMIT_MS, signal); }
-      catch (error) { try { await webhooks.failed(error); } catch { /* the alert path failing must not fail the email job either */ } }
+      catch (error) {
+        // Reported, never awaited: a reporter that hangs or fails must not hold the email tick or hide its error.
+        try { const reported = webhooks.failed(error); if (reported) reported.catch(() => undefined); } catch { /* the alert path failing must not fail the email job either */ }
+      }
     }
     if (emailFailed) throw emailError;
     return sent;

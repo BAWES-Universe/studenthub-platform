@@ -5,6 +5,7 @@ import test, { type TestContext } from "node:test";
 import { WebhooksService, type WebhookDeliveryRecord, type WebhookRecord, type WebhooksStore } from "../../../packages/comms/src/webhooks.js";
 import { handleIdCards, type IdCardsHttpService } from "../src/reports/id-cards-http.js";
 import { webhookKey } from "../../../packages/comms/src/webhook-delivery.js";
+import { wireStaffMessages } from "../src/comms/wiring.js";
 
 // A tiny in-memory store with the db store's rules, so route, service and store line up as production wires them.
 function memory() {
@@ -162,4 +163,14 @@ test("WEBHOOKS_HTTP without a signing key a test call is refused, so it never si
   assert.equal(refused.status, 400);
   assert.match(await refused.text(), /role="alert">Calls are not sent from this environment/);
   assert.deepEqual(x.tests, []);
+});
+
+test("WEBHOOKS_HTTP a malformed WEBHOOK_SIGNING_KEY leaves the gateway up with no key, and is reported without its value", async (t) => {
+  const warnings: string[] = [];
+  const wired = wireStaffMessages({ connectionString: "postgres://nobody@127.0.0.1:9/none", authzStore: { async listGrantsForPrincipal() { return []; } },
+    env: { WEBHOOK_SIGNING_KEY: "not-a-key-ZZZ" }, warn: line => warnings.push(line) });
+  t.after(() => wired.close());
+  assert.equal(warnings.length, 1, "the gateway still wires up");
+  assert.equal(JSON.parse(warnings[0]!).event, "webhook_signing_key_invalid");
+  assert.ok(!warnings[0]!.includes("not-a-key-ZZZ"), "the value is never logged");
 });
