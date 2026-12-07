@@ -101,6 +101,11 @@ test("RECRUIT_IMPORT_CHECKLIST_TICKS_READ_ONLY: a tick names only imported rows,
   for (const sql of ["UPDATE recruit_legacy_checklist_ticks SET legacy_digest = repeat('4', 64) WHERE id = $1", "DELETE FROM recruit_legacy_checklist_ticks WHERE id = $1"]) {
     await assert.rejects(pool.query(sql, [id]), /read-only/, sql);
   }
+  // TRUNCATE skips row triggers: the statement guard refuses it, directly and cascaded from a parent, and the tick stays.
+  for (const sql of ["TRUNCATE recruit_legacy_checklist_ticks", "TRUNCATE recruit_requests CASCADE", "TRUNCATE recruit_checklist_items CASCADE"]) {
+    await assert.rejects(pool.query(sql), /read-only/, sql);
+  }
+  assert.equal(await ticksOn(requestId), 1, "a refused TRUNCATE removes nothing");
   // Any writer: a tick on a native request, or on a native step, is refused.
   const lead = await admin();
   const storeId = randomUUID(), native = randomUUID();

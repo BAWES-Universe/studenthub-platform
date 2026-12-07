@@ -38,3 +38,6 @@ BEGIN
 END $$;
 CREATE TRIGGER recruit_legacy_checklist_ticks_read_only BEFORE UPDATE OR DELETE ON recruit_legacy_checklist_ticks
  FOR EACH ROW EXECUTE FUNCTION refuse_legacy_checklist_tick_change();
+-- Row triggers do not see TRUNCATE (direct or cascaded from requests, steps or their owners): a statement guard refuses it.
+CREATE TRIGGER recruit_legacy_checklist_ticks_no_truncate BEFORE TRUNCATE ON recruit_legacy_checklist_ticks
+ FOR EACH STATEMENT EXECUTE FUNCTION refuse_legacy_checklist_tick_change();
