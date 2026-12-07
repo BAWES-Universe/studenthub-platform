@@ -478,3 +478,72 @@ test("BANK_FILE_FACTS_DB the facts table refuses a stale, skipped, early or edit
   await assert.rejects(pool.query("DELETE FROM pay_bank_file_batch_facts WHERE batch_id=$1", [a]), refused);
   await assert.rejects(pool.query("TRUNCATE pay_bank_file_batch_facts"), refused);
 });
+
+test("BANK_FILE_FACTS_RACE a void racing a freeze or facts: void first leaves nothing frozen, freeze first stays history and renders nothing; serials stay unique", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const store = batchesWith([fixture()]);
+  const today = await kuwaitToday();
+  const waiting = async () => {
+    for (let i = 0; i < 100; i++) {
+      if ((await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0].n > 0) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.fail("the second writer never waited");
+  };
+  // Opens a transaction that does `first` and holds it while `second` starts, then commits it whether or not `second`
+  // waited, so a failing run never leaves a transaction open.
+  const race = async <T>(first: string, args: unknown[], second: () => Promise<T>) => {
+    const c = await pool.connect();
+    await c.query("BEGIN");
+    await c.query(first, args);
+    const contender = second();
+    contender.catch(() => undefined);
+    try { await waiting(); } finally { await c.query("COMMIT"); c.release(); }
+    return contender;
+  };
+  const VOID = "UPDATE pay_bank_file_batches SET void_command_id=$2, void_reason='prepared_in_error', voided_by='fin', voided_at=now() WHERE id=$1";
+  const put = (batch: string, serial: number) => pool.query(
+    "INSERT INTO pay_bank_file_batch_facts(batch_id,command_id,format_id,format_version,serial,effective_date,frozen_by) VALUES($1,$2,'test-only','1',$3,$4,'fin')",
+    [batch, randomUUID(), serial, today]);
+  // A whole, valid freeze written straight to the tables: only a void can make the database refuse it.
+  const freezeRow = async (batch: string) => {
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("INSERT INTO pay_bank_file_payee_freezes(batch_id,command_id,payee_count,payees_sha256,frozen_by) VALUES($1,$2,1,$3,'fin')", [batch, randomUUID(), "0".repeat(64)]);
+      await c.query(`INSERT INTO pay_bank_file_payees(batch_id,position,bank_id,bank_name,swift_code,iban_bank_code,abk_code,transfer_type,iban,beneficiary_name)
+        SELECT $1, s.* FROM pay_bank_file_payee_source($1) s`, [batch]);
+      await c.query("COMMIT");
+    } catch (error) { await c.query("ROLLBACK"); throw error; } finally { c.release(); }
+  };
+
+  // Void first, straight to the table and not yet committed: a facts insert waits for it, then refuses.
+  const a = await prepared("T-a", [["L-a", "w1", "1.000"]], C1);
+  assert.equal((await store.freezePayees("fin", a.batchId, randomUUID())).kind, "frozen");
+  await assert.rejects(race(VOID, [a.batchId, randomUUID()], () => put(a.batchId, 1)), { code: "55000" }, "facts never land on a manifest voided first");
+  // The same for a payee freeze.
+  const b = await prepared("T-b", [["L-b", "w1", "1.000"]], C2);
+  await assert.rejects(race(VOID, [b.batchId, randomUUID()], () => freezeRow(b.batchId)), { code: "55000" }, "payees never freeze on a manifest voided first");
+  // And through the store: a void first means the facts command is refused, with nothing written.
+  const c = await prepared("T-c", [["L-c", "w1", "1.000"]], C3);
+  assert.equal((await store.freezePayees("fin", c.batchId, randomUUID())).kind, "frozen");
+  const chosen = await testFacts();
+  assert.deepEqual(await race(VOID, [c.batchId, randomUUID()], () => store.freezeFacts("fin", c.batchId, chosen, C5)), { kind: "refused", code: "voided" });
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM pay_bank_file_batch_facts")).rows[0].n, 0);
+
+  // Facts first, not yet committed: the void waits, then voids; the facts stay as history and render nothing.
+  const d = await prepared("T-d", [["L-d", "w1", "1.000"]], C6);
+  assert.equal((await store.freezePayees("fin", d.batchId, randomUUID())).kind, "frozen");
+  await race("INSERT INTO pay_bank_file_batch_facts(batch_id,command_id,format_id,format_version,serial,effective_date,frozen_by) VALUES($1,$2,'test-only','1',1,$3,'fin')",
+    [d.batchId, randomUUID(), today], () => pool.query(VOID, [d.batchId, randomUUID()]));
+  assert.equal((await store.facts("fin", d.batchId))?.serial, 1, "the facts stay as history");
+  assert.deepEqual(await store.render("fin", d.batchId), { kind: "refused", code: "voided" }, "and nothing renders from them");
+
+  // Simultaneous allocations through the store: no deadlock, and the serials are the next two, once each.
+  const e = await prepared("T-e", [["L-e", "w1", "1.000"]], C7);
+  const g = await prepared("T-g", [["L-g", "w1", "1.000"]], randomUUID());
+  for (const x of [e, g]) assert.equal((await store.freezePayees("fin", x.batchId, randomUUID())).kind, "frozen");
+  const both = await Promise.all([e, g].map(async (x) => store.freezeFacts("fin", x.batchId, await testFacts(), randomUUID())));
+  assert.deepEqual(both.map((r) => r.kind === "frozen" ? r.facts.serial : r.kind).sort(), [2, 3]);
+});

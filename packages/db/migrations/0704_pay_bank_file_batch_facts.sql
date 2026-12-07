@@ -24,6 +24,11 @@ CREATE TABLE pay_bank_file_batch_facts (
  frozen_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+-- One lock order for every writer of a manifest's freeze or facts: the transfer row, then (for facts) the facts
+-- table, then the manifest row itself, read again under its own lock. The store takes the transfer first for every
+-- prepare, void, freeze and facts command; a void written straight to the table holds the manifest row, so a freeze
+-- or facts insert racing it waits for that void and then sees it.
+--
 -- Facts are frozen only for a live manifest whose transfer is still locked at the manifest's version, with the next
 -- serial and an effective date no earlier than the Kuwait date of the freeze. Serials are allocated one at a time
 -- (the table is locked), so they run 1, 2, 3 with no gap and none is ever used twice. Never changed, never deleted.
@@ -31,9 +36,9 @@ CREATE FUNCTION pay_bank_file_batch_facts_guard() RETURNS trigger LANGUAGE plpgs
 DECLARE b pay_bank_file_batches; t pay_transfers; next_serial integer;
 BEGIN
  IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'bank file batch facts are frozen once' USING ERRCODE='55000'; END IF;
+ SELECT * INTO t FROM pay_transfers WHERE id=(SELECT transfer_id FROM pay_bank_file_batches WHERE id=NEW.batch_id) FOR SHARE;
  LOCK TABLE pay_bank_file_batch_facts IN SHARE ROW EXCLUSIVE MODE;
- SELECT * INTO b FROM pay_bank_file_batches WHERE id=NEW.batch_id;
- SELECT * INTO t FROM pay_transfers WHERE id=b.transfer_id FOR SHARE;
+ SELECT * INTO b FROM pay_bank_file_batches WHERE id=NEW.batch_id FOR SHARE;
  SELECT COALESCE(max(serial), 0) + 1 INTO next_serial FROM pay_bank_file_batch_facts;
  IF b.voided_at IS NOT NULL OR t.deleted OR t.status <> 'locked' OR t.version <> b.transfer_version
    OR NEW.serial <> next_serial OR NEW.effective_date < (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date THEN
@@ -44,3 +49,18 @@ END $$;
 CREATE TRIGGER pay_bank_file_batch_facts_guard BEFORE INSERT OR UPDATE OR DELETE ON pay_bank_file_batch_facts
  FOR EACH ROW EXECUTE FUNCTION pay_bank_file_batch_facts_guard();
 CREATE TRIGGER pay_bank_file_batch_facts_no_truncate BEFORE TRUNCATE ON pay_bank_file_batch_facts FOR EACH STATEMENT EXECUTE FUNCTION pay_bank_file_rows_retained();
+
+-- 0703 follow-up, the same lock order for a payee freeze: the transfer, then the manifest row read under its lock, so a
+-- void written straight to the table and racing the freeze is seen.
+CREATE OR REPLACE FUNCTION pay_bank_file_payee_freeze_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE b pay_bank_file_batches; t pay_transfers;
+BEGIN
+ IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'a payee snapshot is frozen once' USING ERRCODE='55000'; END IF;
+ SELECT * INTO t FROM pay_transfers WHERE id=(SELECT transfer_id FROM pay_bank_file_batches WHERE id=NEW.batch_id) FOR SHARE;
+ SELECT * INTO b FROM pay_bank_file_batches WHERE id=NEW.batch_id FOR SHARE;
+ IF b.voided_at IS NOT NULL OR t.deleted OR t.status <> 'locked' OR t.version <> b.transfer_version
+   OR NEW.payee_count <> b.line_count THEN
+  RAISE EXCEPTION 'payees are frozen only for a live manifest of a locked transfer at its version' USING ERRCODE='55000';
+ END IF;
+ RETURN NEW;
+END $$;
