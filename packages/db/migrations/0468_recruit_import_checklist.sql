@@ -11,9 +11,12 @@
 ALTER TABLE recruit_checklist_items DROP CONSTRAINT recruit_checklist_items_status_check;
 ALTER TABLE recruit_checklist_items ADD CONSTRAINT recruit_checklist_items_status_check CHECK (status IN ('active','deleted','history'));
 ALTER TABLE recruit_checklist_items ADD COLUMN legacy_digest text, ADD COLUMN legacy_required boolean;
+-- Every term of the history branch is non-NULL on its own: a CHECK passes on UNKNOWN, so a NULL digest must be refused by
+-- IS NOT NULL, never left to the regex.
 ALTER TABLE recruit_checklist_items ADD CONSTRAINT recruit_checklist_items_legacy_shape CHECK (
  (legacy_uuid IS NULL AND legacy_digest IS NULL AND legacy_required IS NULL AND status <> 'history')
- OR (legacy_uuid IS NOT NULL AND legacy_digest ~ '^[0-9a-f]{64}$' AND legacy_required IS NOT NULL AND status = 'history' AND NOT required AND sort_order = 0));
+ OR (legacy_uuid IS NOT NULL AND legacy_digest IS NOT NULL AND legacy_digest ~ '^[0-9a-f]{64}$' AND legacy_required IS NOT NULL AND name_ar IS NOT NULL
+     AND status = 'history' AND NOT required AND sort_order = 0));
 
 CREATE TRIGGER recruit_checklist_items_provenance BEFORE UPDATE ON recruit_checklist_items
  FOR EACH ROW EXECUTE FUNCTION refuse_recruit_provenance_change('legacy_uuid');

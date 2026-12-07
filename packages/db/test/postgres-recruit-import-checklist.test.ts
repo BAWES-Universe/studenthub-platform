@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { PostgresAuthzStore, PostgresRecruitChecklistStore, PostgresRecruitImportStore, runMigrations, type RecruitImportChecklistStep } from "@studenthub/db";
+import { PostgresAuthzStore, PostgresRecruitChecklistStore, PostgresRecruitImportStore, checklistPlaceholderNames, runMigrations, type RecruitImportChecklistStep } from "@studenthub/db";
 import { checklistAdminDecision, recruitNotesDecision } from "../../recruit/src/index.js";
 import { planChecklist } from "../../../tools/legacy-import/src/recruit-checklist.js";
 
@@ -76,6 +76,13 @@ test("RECRUIT_IMPORT_CHECKLIST: steps are inert history with placeholder names; 
   const moved: RecruitImportChecklistStep = { ...a, digest: "9".repeat(64), legacyRequired: false };
   assert.deepEqual((await store.importChecklist([moved])).conflicts, [{ legacyUuid: a.legacyUuid, existingDigest: a.digest, incomingDigest: "9".repeat(64) }]);
   assert.deepEqual((await store.importChecklist([{ ...a, legacyUuid: `rc-${randomUUID()}`, nameEn: "" }])).refused.map((x) => x.code), ["invalid"]);
+  // The store derives the names itself: the planner's placeholders agree, and any other text is refused, never stored.
+  assert.deepEqual(checklistPlaceholderNames(a.legacyUuid), { nameEn: a.nameEn, nameAr: a.nameAr });
+  const other = `rc-${randomUUID()}`, own = checklistPlaceholderNames(other);
+  for (const names of [{ nameEn: "Supplied text", nameAr: own.nameAr }, { nameEn: own.nameEn, nameAr: "نص" }, { nameEn: a.nameEn, nameAr: a.nameAr }]) {
+    assert.deepEqual((await store.importChecklist([{ ...a, legacyUuid: other, ...names }])).refused.map((x) => x.code), ["invalid"], `supplied names ${JSON.stringify(names)}`);
+  }
+  assert.equal((await pool.query("SELECT 1 FROM recruit_checklist_items WHERE legacy_uuid = $1", [other])).rowCount, 0, "a refused step is not stored");
   const rec = await store.reconcileChecklist(plan.steps);
   assert.deepEqual([rec.legacy, rec.present, rec.missing, rec.changed, rec.held, rec.edited, rec.liveMatchesPlan], [2, 2, [], [], [], [], true]);
   assert.deepEqual((await store.reconcileChecklist(plan.steps, rec.extra)).extra, []);
@@ -105,6 +112,12 @@ test("RECRUIT_IMPORT_CHECKLIST_READ_ONLY: no admin renames, removes or activates
     VALUES($1, 'x', $2, $3, $4, $5, $6)`, [randomUUID(), required, status, legacy ? `rc-${randomUUID()}` : null, legacy ? "7".repeat(64) : null, legacy ? true : null]);
   for (const [status, required, legacy] of [["active", false, true], ["history", true, true], ["history", false, false]] as const) {
     await assert.rejects(insert(status, required, legacy), (e) => (e as { constraint?: string }).constraint === "recruit_checklist_items_legacy_shape", `${status} ${required} ${legacy}`);
+  }
+  // Every history term must be present: a CHECK passes on NULL, so a missing digest, flag or Arabic name is refused outright.
+  const shape = (e: unknown) => (e as { constraint?: string }).constraint === "recruit_checklist_items_legacy_shape";
+  for (const [digest, legacyRequired, nameAr] of [[null, true, "x"], [ "7".repeat(64), null, "x"], ["7".repeat(64), true, null]] as const) {
+    await assert.rejects(pool.query(`INSERT INTO recruit_checklist_items(id, name_en, name_ar, required, status, legacy_uuid, legacy_digest, legacy_required)
+      VALUES($1, 'x', $2, false, 'history', $3, $4, $5)`, [randomUUID(), nameAr, `rc-${randomUUID()}`, digest, legacyRequired]), shape, `history with ${digest} ${legacyRequired} ${nameAr}`);
   }
   // A native step keeps working as before.
   const created = await checklist.createItem(lead, { nameEn: `Call ${randomUUID()}`, nameAr: null, required: false, sortOrder: 1 });

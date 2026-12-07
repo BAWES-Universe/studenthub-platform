@@ -16,7 +16,7 @@ export type { RecruitPeopleSearchFacetRow, RecruitPeopleSearchOptions, RecruitPe
 export type { RecruitChecklistItemInput, RecruitChecklistItemRecord, RecruitChecklistStoreOptions, RecruitNoteInput, RecruitNoteRecord, RecruitNoteWriteResult } from "./postgres-recruit-checklist-store.js";
 export { PostgresRecruitRequestApplicationsStore } from "./postgres-recruit-request-applications-store.js";
 export type { RecruitOpenRequestQuery, RecruitOpenRequestRecord, RecruitRequestApplicationDecideResult, RecruitRequestApplicationRecord, RecruitRequestApplicationsStoreOptions, RecruitRequestApplyResult } from "./postgres-recruit-request-applications-store.js";
-export { PostgresRecruitImportStore } from "./import-store.js";
+export { PostgresRecruitImportStore, checklistPlaceholderNames } from "./import-store.js";
 export type {
   RecruitImportFulltimer, RecruitImportReconciliation, RecruitImportRequest, RecruitImportRequestReconciliation, RecruitImportRefusal, RecruitImportResult,
   RecruitImportSuggestion, RecruitImportSuggestionRefusal, RecruitImportSuggestionResult,

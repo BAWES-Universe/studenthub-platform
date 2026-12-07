@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import pg from "pg";
 import { databaseUrl } from "../connection.js";
 
@@ -231,6 +231,14 @@ export interface RecruitImportChecklistStep {
   readonly legacyRequired: boolean;
   readonly createdAt: string;
   readonly legacyUpdatedAt: string | null;
+}
+/**
+ * The only names an imported checklist step may carry: bilingual placeholders keyed by its source uuid. The importer's
+ * planner (`checklistPlaceholderEn`/`Ar`) derives the same text; the db suite asserts the two agree.
+ */
+export function checklistPlaceholderNames(legacyUuid: string): { readonly nameEn: string; readonly nameAr: string } {
+  const key = createHash("sha256").update(`recruit-checklist:${legacyUuid}`).digest("hex").slice(0, 12);
+  return { nameEn: `Legacy step ${key}`, nameAr: `خطوة من النظام السابق ${key}` };
 }
 export interface RecruitImportRowsResult<Code extends string> {
   readonly inserted: number;
@@ -1024,9 +1032,14 @@ export class PostgresRecruitImportStore {
    */
   async importChecklist(rows: readonly RecruitImportChecklistStep[]): Promise<RecruitImportRowsResult<"invalid">> {
     const time = (t: string | null) => t === null || !Number.isNaN(Date.parse(t));
-    const name = (t: unknown) => typeof t === "string" && t.length > 0 && t.length <= 100;
+    // The names are verified here, not trusted: each must be the placeholder its own uuid derives, so no supplied text,
+    // a legacy label included, can reach the table through this writer.
+    const placeholders = (r: RecruitImportChecklistStep) => {
+      const p = typeof r.legacyUuid === "string" ? checklistPlaceholderNames(r.legacyUuid) : undefined;
+      return p !== undefined && r.nameEn === p.nameEn && r.nameAr === p.nameAr;
+    };
     return this.#importBatch<RecruitImportChecklistStep, "invalid">("recruit_checklist_items", "legacy_uuid", rows,
-      (r) => name(r.nameEn) && name(r.nameAr) && typeof r.legacyRequired === "boolean" && r.createdAt !== null && time(r.createdAt) && time(r.legacyUpdatedAt),
+      (r) => placeholders(r) && typeof r.legacyRequired === "boolean" && r.createdAt !== null && time(r.createdAt) && time(r.legacyUpdatedAt),
       async (client, row) => {
         await client.query(`INSERT INTO recruit_checklist_items(id, name_en, name_ar, required, sort_order, status, legacy_uuid, legacy_digest, legacy_required, created_at, updated_at)
           VALUES($1::uuid, $2, $3, false, 0, 'history', $4, $5, $6::boolean, $7::timestamptz, COALESCE($8::timestamptz, $7::timestamptz))`,
