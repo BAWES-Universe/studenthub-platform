@@ -81,6 +81,11 @@ Lease extension, 2026-12-06d (orchestrator, recruit import R7: the legacy job bo
 - the jobs store returns `imported` and `legacy_status` on jobs and applications, refuses an edit of an imported job (`request_locked`) and a decision on an imported application (`refused`); `jobView` marks an imported job (`imported`, `legacyStatus`; a native job has no such keys) and never offers it to apply; `apps/gateway/src/recruit/jobs-http.ts` shows imported jobs and applications as read-only history (no edit form, no decision, "In legacy: ...", "Last updated in legacy", `legacyUpdatedAt` in JSON in place of `decidedAt`)
 - `packages/db/test/postgres-recruit-import-jobs.test.ts` and `apps/gateway/test/recruit-jobs-imported-mutations.mjs` (new), and the job tests and mutants in `packages/recruit/test` and `apps/gateway/test`
 
+Lease extension, 2026-12-07 (orchestrator, recruit import C1: the legacy request checklist steps, GPT design agreement on #393 7469765789), additive except where named. The cutover lane owns this slice:
+- migration 0468: `recruit_checklist_items` takes status `history` (alongside `active` and `deleted`), `legacy_digest` and `legacy_required`; a shape check keeps a native step exactly as before and an imported step history only (never active, never required, sort order 0); an imported step is read-only by any writer and never removed, its provenance is fixed, and only an imported note (a later slice) may name it
+- `importChecklist` / `reconcileChecklist` in `packages/db/src/recruit/import-store.ts`, with the `RecruitImportChecklistStep` export; no outbox row, event or notice is written
+- `packages/db/test/postgres-recruit-import-checklist.test.ts` (new)
+
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
 Excludes: workflows, `.github/coordinator/**`, `apps/gateway/src/index.ts`, `web-ui.ts`, any payroll path (GPT pay lease), any other lane's package.

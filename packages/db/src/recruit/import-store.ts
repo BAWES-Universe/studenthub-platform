@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import pg from "pg";
 import { databaseUrl } from "../connection.js";
 
@@ -218,6 +218,28 @@ export type RecruitImportJobInterestRefusal =
   /** The person already has an application on the job: never merged or overwritten. */
   | "interest_conflict"
   | "invalid";
+/**
+ * A legacy checklist step as the importer planned it (`tools/legacy-import/src/recruit-checklist.ts`): an inert history
+ * reference (0468) with a deterministic placeholder name keyed by its source uuid. Legacy's labels are never read. It is
+ * never active or required; legacy's own required flag is kept apart.
+ */
+export interface RecruitImportChecklistStep {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly nameEn: string;
+  readonly nameAr: string;
+  readonly legacyRequired: boolean;
+  readonly createdAt: string;
+  readonly legacyUpdatedAt: string | null;
+}
+/**
+ * The only names an imported checklist step may carry: bilingual placeholders keyed by its source uuid. The importer's
+ * planner (`checklistPlaceholderEn`/`Ar`) derives the same text; the db suite asserts the two agree.
+ */
+export function checklistPlaceholderNames(legacyUuid: string): { readonly nameEn: string; readonly nameAr: string } {
+  const key = createHash("sha256").update(`recruit-checklist:${legacyUuid}`).digest("hex").slice(0, 12);
+  return { nameEn: `Legacy step ${key}`, nameAr: `خطوة من النظام السابق ${key}` };
+}
 export interface RecruitImportRowsResult<Code extends string> {
   readonly inserted: number;
   readonly unchanged: number;
@@ -1003,6 +1025,38 @@ export class PostgresRecruitImportStore {
       }, (e) => code(e) === "23505" && constraint(e) === "recruit_job_applications_job_id_person_principal_id_key" ? "interest_conflict" : undefined);
   }
 
+  /**
+   * Checklist steps (C1). Each becomes an inert history step (0468): status 'history', not required, sort order 0, its
+   * placeholder names and legacy's required flag and times. No outbox row, event or notice is written, and the native
+   * catalogue, its progress and its forms never see it.
+   */
+  async importChecklist(rows: readonly RecruitImportChecklistStep[]): Promise<RecruitImportRowsResult<"invalid">> {
+    const time = (t: string | null) => t === null || !Number.isNaN(Date.parse(t));
+    // The names are verified here, not trusted: each must be the placeholder its own uuid derives, so no supplied text,
+    // a legacy label included, can reach the table through this writer.
+    const placeholders = (r: RecruitImportChecklistStep) => {
+      const p = typeof r.legacyUuid === "string" ? checklistPlaceholderNames(r.legacyUuid) : undefined;
+      return p !== undefined && r.nameEn === p.nameEn && r.nameAr === p.nameAr;
+    };
+    return this.#importBatch<RecruitImportChecklistStep, "invalid">("recruit_checklist_items", "legacy_uuid", rows,
+      (r) => placeholders(r) && typeof r.legacyRequired === "boolean" && r.createdAt !== null && time(r.createdAt) && time(r.legacyUpdatedAt),
+      async (client, row) => {
+        await client.query(`INSERT INTO recruit_checklist_items(id, name_en, name_ar, required, sort_order, status, legacy_uuid, legacy_digest, legacy_required, created_at, updated_at)
+          VALUES($1::uuid, $2, $3, false, 0, 'history', $4, $5, $6::boolean, $7::timestamptz, COALESCE($8::timestamptz, $7::timestamptz))`,
+          [randomUUID(), row.nameEn, row.nameAr, row.legacyUuid, row.digest, row.legacyRequired, row.createdAt, row.legacyUpdatedAt]);
+        return "insert";
+      }, () => undefined);
+  }
+
+  /** Imported checklist steps against what the run covered: names, legacy's required flag and times, and history shape. */
+  async reconcileChecklist(planned: readonly RecruitImportChecklistStep[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    this.#checkPlanned(planned, reported);
+    const at = (c: string) => `to_char(${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
+    const { rows } = await this.#pool.query<StoredChecklistStep>(`SELECT legacy_uuid AS u, legacy_digest AS digest, name_en, name_ar, legacy_required, required, sort_order, status,
+      ${at("created_at")}, ${at("updated_at")} FROM recruit_checklist_items WHERE legacy_uuid IS NOT NULL ORDER BY 1`);
+    return this.#reconcile(planned, reported, rows, sameChecklistStep);
+  }
+
   /** Imported job interests against what the run covered: job and its digest, person, status, legacy status and times, and no note or decider. */
   async reconcileJobInterests(planned: readonly RecruitImportJobInterest[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
     this.#checkPlanned(planned, reported);
@@ -1031,6 +1085,17 @@ function sameJob(row: RecruitImportJob, s: StoredJob): boolean {
   const plan = [row.requestUuid, row.requestDigest, row.areaId, row.position, row.positionAr, row.hoursPerDay, row.daysPerWeek, row.compensationType, row.compensationAmount, row.minAge, row.maxAge,
     row.gender, row.availableFrom, row.availableTo, row.status, row.legacyStatus, row.skills, iso(row.createdAt), iso(row.legacyUpdatedAt ?? row.createdAt),
     null, null, null, null, null, null];
+  return JSON.stringify(live) === JSON.stringify(plan);
+}
+
+interface StoredChecklistStep {
+  readonly u: string; readonly digest: string; readonly name_en: string; readonly name_ar: string | null; readonly legacy_required: boolean;
+  readonly required: boolean; readonly sort_order: number; readonly status: string; readonly created_at: string; readonly updated_at: string;
+}
+function sameChecklistStep(row: RecruitImportChecklistStep, s: StoredChecklistStep): boolean {
+  const iso = (t: string) => new Date(t).toISOString();
+  const live = [s.name_en, s.name_ar, s.legacy_required, s.required, s.sort_order, s.status, s.created_at, s.updated_at];
+  const plan = [row.nameEn, row.nameAr, row.legacyRequired, false, 0, "history", iso(row.createdAt), iso(row.legacyUpdatedAt ?? row.createdAt)];
   return JSON.stringify(live) === JSON.stringify(plan);
 }
 
