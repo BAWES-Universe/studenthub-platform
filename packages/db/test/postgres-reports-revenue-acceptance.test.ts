@@ -51,6 +51,8 @@ async function freshCurrency(): Promise<string> {
   }
 }
 
+// Fixture only: this policy lets the suite move its own transfers through the pay lane's lifecycle. It is not the
+// authorization under test; who may read the report is decided by the real gateway wiring (the access lane's reportAccess).
 const actor = { principalId: "", actingAs: false };
 const policy: PayLifecyclePolicy = { authorize: async () => true, unassignedPersonIds: async () => [] };
 async function move(id: string, ...actions: TransferAction[]): Promise<void> {
@@ -91,7 +93,10 @@ before(async () => {
   await pool.query("INSERT INTO organization_stores(id,org_id,name,created_by_ref,updated_by_ref) VALUES($1,$2,'Mall',$3,$3)", [company.shop, id, "a".repeat(64)]);
   for (const key of ["finance", "staff", "financeSelf", "financeCompany", "person"] as const) who[key] = await principal(key);
   // A database holds one root admin. Use the one there is; otherwise grant one for this suite and take it back after.
-  const existing = (await pool.query<{ principal_id: string }>("SELECT principal_id FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
+  // Finance reports need the root admin at "this organization and its sub-companies". A reused database whose root admin
+  // holds another scope cannot run this journey: the suite stops with a clear message and leaves that grant as it is.
+  const existing = (await pool.query<{ principal_id: string; scope: string }>("SELECT principal_id, scope FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
+  if (existing && existing.scope !== "subtree") throw Error(`this database's root admin holds scope "${existing.scope}", not "subtree"; run the A-31 acceptance suite on a database whose root admin is at subtree or has none`);
   if (existing) who.admin = existing.principal_id;
   else { who.admin = grantedRootAdmin = await principal("admin"); await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); }
   await authz.grantMany(who.finance, [{ orgId: ROOT, role: "finance", scope: "subtree" }]);

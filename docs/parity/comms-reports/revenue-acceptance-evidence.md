@@ -12,6 +12,8 @@ The plan was proposed on #393 (comment 7495660975), in the same shape as the A-2
 4. **Real entry point:** `GET /reports/revenue` and `GET /reports/revenue/<currency>/<month>` through `createGatewayServer(createRuntimeLoginFromEnv(env).application)`, with cookie sessions in `login_sessions` over a migrated PostgreSQL fixture. `RevenueService` and the renderer are never called directly. Sessions are put in `login_sessions` by `PostgresLoginStore.sessions.put`, because the fixture has no identity provider.
 5. **Fixture:**
    - Transfers move through the pay lane's own lifecycle (`TransferLifecycleService` over `PostgresTransferLifecycleStore`). They are never written in their final status.
+   - **Fixture-only lifecycle policy.** To move its own transfers, the suite gives the lifecycle a policy that allows every transition and reports nobody unassigned. That policy only builds the fixture. It is not what this evidence tests, and it says nothing about who may lock, pay or complete a transfer, which the pay lane's own suites cover.
+   - **Authorization under test.** Who may read the report is decided only by the real gateway wiring. `createRuntimeLoginFromEnv` wires `RevenueService` with the access lane's `mayViewFinanceReports` (`reportAccess`) over the grants in the database, and the suite never stubs or bypasses it.
    - Every transfer uses a currency code that no other transfer in the database has, picked at run time. Every figure for that currency is therefore this suite's alone and is asserted exactly, not as a delta.
    - There is one transfer per status, each with its own amounts:
      - draft;
@@ -22,7 +24,8 @@ The plan was proposed on #393 (comment 7495660975), in the same shape as the A-2
      - cancelled;
      - deleted.
    - The clock is pinned to midday in Kuwait on 2026-12-07.
-   - The root admin is the database's one root admin, granted for the suite only when there is none (the SHU-887 lesson).
+   - The root admin is the database's one root admin, granted for the suite only when there is none (the SHU-887 lesson), and revoked afterwards. The same applies to the suite's own finance and staff grants.
+   - **Root-scope guard.** If the existing root admin holds any scope other than subtree, the suite stops at setup with a message naming that scope. It does not change or replace that grant, because such an admin could not show the subtree finance requirement. This is the same guard as the A1 evidence (#920).
 6. **Normal path** (`REV_ACCEPT_NORMAL`):
    - The day is 2026-12-07, and the months are 2025-12 to 2026-11, oldest first.
    - The reconciliation is exact per status, in lifecycle order: transfers, lines, company total, candidate total and gross profit. The deleted transfer appears nowhere.
