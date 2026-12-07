@@ -38,7 +38,7 @@ import { buildCodexPrompt } from "../adapters/codex-cli.mjs";
 import { writerEditRules } from "../adapters/claude-code.mjs";
 
 const REPO = "BAWES-Universe/studenthub-platform";
-const BRANCH = "coordinator/SHU-901";
+const BRANCH = "coordinator/SHU-9901";
 const ALLOWED = Object.freeze(["src/app.mjs", "src/test/app.test.mjs"]);
 const WRAPPER = "shu-test-wrapper";
 const git = (cwd, ...args) => execFileSync("git", ["-c", `safe.directory=${cwd}`, ...args], {
@@ -65,7 +65,7 @@ function fixture({ lockfile = true } = {}) {
   const env = { ...process.env, SHU_WORKTREE_ROOT: root, SHU_WORKSPACE_STATE_DIR: state, SHU_PUSH_REMOTE_URL: `file://${remote}`,
     SHU_WORKER_UID: "65534", SHU_WORKER_LAUNCH_WRAPPER: WRAPPER, PATH: process.env.PATH, HOME: dir,
     GITHUB_TOKEN: "coordinator-secret-token", SHU_COORDINATOR_SECRET: "coordinator-secret" };
-  const receipt = (over = {}) => ({ attempt_id: randomUUID(), issue_id: "SHU-901", authorization_ref: "SHU-901",
+  const receipt = (over = {}) => ({ attempt_id: randomUUID(), issue_id: "SHU-9901", authorization_ref: "SHU-9901",
     requested_worker: "codex-builder", repo: REPO, branch: BRANCH, target_sha: sha,
     workspace_scope: "repo", scope_phase: "initial", allowed_paths: [...ALLOWED], scoped_base_sha: null, ...over });
   return { dir, remote, seed, sha, root, state, env, receipt,
@@ -119,10 +119,10 @@ test("SHU-296 R1: repo is a third scope with a non-empty literal path set, no sc
   assert.match(validateWorkspaceScope({ ...scope, scoped_base_sha: "d".repeat(40) }).reason, /repo workspace must not carry a scoped_base_sha/);
   assert.match(validateWorkspaceScope({ ...scope, allowed_paths: [] }).reason, /non-empty array of exact paths/);
   assert.match(validateWorkspaceScope({ ...scope, allowed_paths: ["src/*.mjs"] }).reason, /non-literal/);
-  const normalized = normalizeReceiptWorkspaceScope({ requested_worker: "codex-builder", issue_id: "SHU-901", ...scope });
+  const normalized = normalizeReceiptWorkspaceScope({ requested_worker: "codex-builder", issue_id: "SHU-9901", ...scope });
   assert.equal(normalized.ok, true, normalized.reason);
   assert.equal(normalized.scope.workspace_scope, "repo");
-  assert.equal(normalizeReceiptWorkspaceScope({ requested_worker: "claude-verifier", issue_id: "SHU-901", ...scope, scope_phase: "review" }).ok, false,
+  assert.equal(normalizeReceiptWorkspaceScope({ requested_worker: "claude-verifier", issue_id: "SHU-9901", ...scope, scope_phase: "review" }).ok, false,
     "a reviewer never receives a repo scope");
 });
 
@@ -142,7 +142,7 @@ test("SHU-296 R2: repo-mode paths may not reach the lockfile, npm config, node_m
 });
 
 const REPO_CONTRACT = Object.freeze({ initial_build_paths: ALLOWED, revision_paths: [...ALLOWED, "docs/app.md"], acceptance: "x", brief: "y", workspace_mode: "repo" });
-const REPO_LANE = Object.freeze({ id: "SHU-901", initial_build_paths: [...ALLOWED], revision_paths: [...ALLOWED, "docs/app.md"] });
+const REPO_LANE = Object.freeze({ id: "SHU-9901", initial_build_paths: [...ALLOWED], revision_paths: [...ALLOWED, "docs/app.md"] });
 
 test("SHU-296 R3: a contract opts in with workspace_mode repo, and its install-owned paths are refused", () => {
   assert.deepEqual(validateCardContractMode({ initial_build_paths: ALLOWED, revision_paths: ALLOWED }), { ok: true, workspace_scope: "scoped" });
@@ -163,15 +163,15 @@ test("SHU-296 R3: a contract opts in with workspace_mode repo, and its install-o
 });
 
 test("SHU-296 R4: writer scopes follow the contract's mode, reviewers stay full, and receipts are checked against its paths", () => {
-  const initial = initialWorkspaceScope({ issueId: "SHU-901", requestedWorker: "codex-builder", fixtureLane: REPO_LANE, contract: REPO_CONTRACT });
+  const initial = initialWorkspaceScope({ issueId: "SHU-9901", requestedWorker: "codex-builder", fixtureLane: REPO_LANE, contract: REPO_CONTRACT });
   assert.deepEqual(initial, { workspace_scope: "repo", scope_phase: "initial", allowed_paths: [...ALLOWED], scoped_base_sha: null });
   assert.deepEqual(successorWorkspaceScope("revise", REPO_LANE, REPO_CONTRACT),
     { workspace_scope: "repo", scope_phase: "revision", allowed_paths: [...ALLOWED, "docs/app.md"], scoped_base_sha: null });
   assert.deepEqual(successorWorkspaceScope("review", REPO_LANE, REPO_CONTRACT), { workspace_scope: "full", scope_phase: "review", allowed_paths: [], scoped_base_sha: null });
-  assert.deepEqual(initialWorkspaceScope({ issueId: "SHU-901", requestedWorker: "claude-verifier", fixtureLane: REPO_LANE, contract: REPO_CONTRACT }).workspace_scope, "full");
-  assert.equal(validateFixtureAttemptScope({ issue_id: "SHU-901", ...initial }, REPO_CONTRACT).ok, true);
-  assert.match(validateFixtureAttemptScope({ issue_id: "SHU-901", ...initial, allowed_paths: [...ALLOWED, "src/other.mjs"] }, REPO_CONTRACT).reason, /^LANE_MISMATCH:/);
-  assert.match(validateFixtureAttemptScope({ issue_id: "SHU-901", ...initial, workspace_scope: "scoped" }, REPO_CONTRACT).reason, /^LANE_MISMATCH:/,
+  assert.deepEqual(initialWorkspaceScope({ issueId: "SHU-9901", requestedWorker: "claude-verifier", fixtureLane: REPO_LANE, contract: REPO_CONTRACT }).workspace_scope, "full");
+  assert.equal(validateFixtureAttemptScope({ issue_id: "SHU-9901", ...initial }, REPO_CONTRACT).ok, true);
+  assert.match(validateFixtureAttemptScope({ issue_id: "SHU-9901", ...initial, allowed_paths: [...ALLOWED, "src/other.mjs"] }, REPO_CONTRACT).reason, /^LANE_MISMATCH:/);
+  assert.match(validateFixtureAttemptScope({ issue_id: "SHU-9901", ...initial, workspace_scope: "scoped" }, REPO_CONTRACT).reason, /^LANE_MISMATCH:/,
     "a repo contract's writer is never given a scoped receipt");
   // The committed cards keep the scoped writer: a repo receipt for one is refused.
   assert.deepEqual(initialWorkspaceScope({ issueId: "SHU-197", requestedWorker: "codex-builder", fixtureLane: { id: "SHU-197", initial_build_paths: [...SHU197_PATHS], revision_paths: [...SHU197_PATHS] } }).workspace_scope, "scoped");
@@ -180,8 +180,8 @@ test("SHU-296 R4: writer scopes follow the contract's mode, reviewers stay full,
   assert.equal(normalizeReceiptWorkspaceScope({ requested_worker: "codex-builder", ...widened }).ok, false);
   // A card writer never holds the full tree, whether stated or defaulted; reviewers and legacy fixtures may.
   const full = { workspace_scope: "full", scope_phase: "initial", allowed_paths: [], scoped_base_sha: null };
-  for (const id of ["SHU-197", "SHU-901"]) {
-    const contract = id === "SHU-901" ? REPO_CONTRACT : undefined;
+  for (const id of ["SHU-197", "SHU-9901"]) {
+    const contract = id === "SHU-9901" ? REPO_CONTRACT : undefined;
     assert.match(validateFixtureAttemptScope({ issue_id: id, ...full }, contract).reason, /^LANE_MISMATCH: .* writer may not hold a full workspace/);
     assert.match(validateFixtureAttemptScope({ issue_id: id, ...full, scope_phase: "revision" }, contract).reason, /^LANE_MISMATCH:/);
     assert.equal(validateFixtureAttemptScope({ issue_id: id, ...full, scope_phase: "review" }, contract).ok, true);
@@ -335,7 +335,7 @@ test("SHU-296 R10: run keeps its 60s default and takes a per-call timeout", () =
 });
 
 test("SHU-296 R11: writer adapters give a repo writer its exact paths", () => {
-  const prompt = buildCodexPrompt({ issue_id: "SHU-901", authorization_ref: "SHU-901", attempt_id: randomUUID(), target_sha: "a".repeat(40),
+  const prompt = buildCodexPrompt({ issue_id: "SHU-9901", authorization_ref: "SHU-9901", attempt_id: randomUUID(), target_sha: "a".repeat(40),
     task_context: "context", workspace_scope: "repo", scope_phase: "initial", allowed_paths: [...ALLOWED], scoped_base_sha: null });
   assert.match(prompt, new RegExp(`only these exact paths: ${ALLOWED.join(", ")}\\.`));
   assert.match(prompt, /refuses any result that changes a file outside this set/);
