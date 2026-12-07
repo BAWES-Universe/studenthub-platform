@@ -10,7 +10,9 @@ import {
   OPERATOR_READER,
   OPERATOR_READER_LABEL,
   operatorReadAccessHolds,
+  operatorReaderAuthority,
   operatorReaderManagerOrg,
+  parseOperatorReaderPages,
   parseOperatorReaderChange,
   reportAccess,
   verifyOperatorReaderToken,
@@ -220,4 +222,43 @@ test("A20_READER_PARSE only a valid person, action and reason make a change", ()
     assert.equal(parseOperatorReaderChange(raw), undefined, JSON.stringify(raw));
   }
   assert.ok(parseOperatorReaderChange({ targetPrincipalId: PERSON, action: "revoke", reason: "x".repeat(500) }));
+});
+
+test("A20_OPTIN_PAGES only known pages switch on; unset or empty is none; an unknown name stops startup", () => {
+  assert.deepEqual([...parseOperatorReaderPages(undefined)], []);
+  assert.deepEqual([...parseOperatorReaderPages("")], []);
+  assert.deepEqual([...parseOperatorReaderPages(" , ")], []);
+  assert.deepEqual([...parseOperatorReaderPages(" operations ")], ["operations"]);
+  assert.deepEqual([...parseOperatorReaderPages("operations,operations")], ["operations"]);
+  for (const raw of ["reports", "operations,people", "OPERATIONS"]) {
+    try {
+      parseOperatorReaderPages(raw);
+    } catch (error) {
+      assert.match((error as Error).message, /OPERATOR_READER_PAGES names an unknown page/, raw);
+      continue;
+    }
+    assert.fail(`accepted ${raw}`);
+  }
+});
+
+test("A20_OPTIN_AUTHORITY staff as before; a live reader only on a switched-on page; the reader is not read while the page is off", async () => {
+  const asked: string[] = [];
+  const staff = { async isStaff(id: string) { return id === "staff-1" || id === "both-1"; } };
+  const readers = { async operatorReadAccess(id: string) { asked.push(id); return id === "reader-1" || id === "both-1"; } };
+  const off = operatorReaderAuthority(staff, readers, parseOperatorReaderPages(undefined), "operations");
+  assert.equal(await off.isStaff("staff-1"), true);
+  assert.equal(await off.isStaff("reader-1"), false);
+  assert.equal(await off.isReaderOnly("reader-1"), false);
+  assert.deepEqual(asked, [], "a page that is off never reads read-only admin");
+  const unwired = operatorReaderAuthority(staff, undefined, parseOperatorReaderPages("operations"), "operations");
+  assert.equal(await unwired.isStaff("reader-1"), false);
+  const on = operatorReaderAuthority(staff, readers, parseOperatorReaderPages("operations"), "operations");
+  assert.equal(await on.isStaff("staff-1"), true);
+  assert.deepEqual(asked, [], "staff are answered without reading read-only admin");
+  assert.equal(await on.isStaff("reader-1"), true);
+  assert.equal(await on.isStaff("nobody"), false);
+  assert.equal(await on.isReaderOnly("reader-1"), true);
+  assert.equal(await on.isReaderOnly("staff-1"), false, "staff are never treated as read-only");
+  assert.equal(await on.isReaderOnly("both-1"), false, "staff who also hold read-only admin keep the staff page");
+  assert.equal(await on.isReaderOnly("nobody"), false);
 });

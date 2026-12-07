@@ -66,7 +66,7 @@ The differences are only the x position or the cut point of the affected line, f
   wide, not 556, so main's cut line ran about 3 pt wider than it measured.
 - Certificate, a company with an em dash: starts at 126.897 pt instead of 131.565 pt, so it is centred.
 
-The invoice samples, including an accented and a long company name, did not change. The ID card and certificate still leave Arabic out; that is the next part of SHU-840.
+The invoice samples, including an accented and a long company name, did not change. The ID card and certificate left Arabic out at the time; they print it since SHU-880 (below).
 
 ## Later fixes from review
 
@@ -74,11 +74,55 @@ The invoice samples, including an accented and a long company name, did not chan
   Noto Naskh) gets a second code past the font's last glyph, mapped back to the same glyph by a
   `CIDToGIDMap` stream, so the ToUnicode map gives each back as typed. Poppler now extracts `١٢` and
   `۱۲` as typed; before, both came back as whichever was drawn first. A document with no such glyph
-  keeps `/CIDToGIDMap /Identity` and the same bytes as before.
+  keeps `/CIDToGIDMap /Identity`. Its bytes match the earlier head only if none of the other fixes
+  in this list touch it either.
 - A mark typed between lam and alef (`لَا`) is now part of the ligature's text, so it extracts
-  differently from a mark typed after the alef (`لاَ`).
+  differently from a mark typed after the alef (`لاَ`). Such a document still keeps
+  `/CIDToGIDMap /Identity`, but its ToUnicode map changes, so its bytes do too.
 - A number at the start of an Arabic line (`50% جيد`) stays a European number with its sign
   (UAX #9 W2 looks for an Arabic letter, and the start of a line is not one).
 - Bracket pairs follow UAX #9 N0: `a (ب) ت` keeps both brackets around the word.
-- A Latin-only line inside a right-to-left paragraph (a wrapped line such as `123 Excel`) is drawn in
-  right-to-left word order (`Excel 123`), like the lines around it.
+- A Latin-only line inside a right-to-left paragraph is drawn right to left like the lines around it.
+  That only shows where the line mixes numbers and words: `123 Excel` is drawn `Excel 123`, while
+  `Foo Bar` keeps its order, because a run of Latin words stays left to right inside the line.
+
+## ID card and certificate print Arabic (SHU-880)
+
+Recorded 6 December 2026 against `main` at `a8b34a22`. The name, company and store on the ID card
+and the experience certificate now print in Latin and Arabic, through the same writer as the
+evaluation PDF. Before, the ID card printed only a name it could draw in Helvetica, and the
+certificate dropped every non-Latin letter. A letter neither font has (an emoji, say) is still left
+out, and the gap it leaves is closed. A long Arabic name is cut with an ellipsis at its left end,
+where a right-to-left line ends.
+
+The same change fixes one thing in the writer. Each lam-alef ligature's text was stored in typed
+order inside a line drawn right to left, so Poppler, which reverses the line, read it backwards:
+`سلام` came out as `سالم` and `الأفنيوز` as `األفنيوز`. This hit every Arabic PDF since #848,
+including the evaluation PDF. The ligature's text is now stored backwards like the rest of the
+line. Poppler `pdftotext` 24.02.0 now reads `سلام`, `لا`, `علاء الأفنيوز` and `لَا` as typed. It
+reads the ID card as `علي محمد` / `مركز سلطان` / `الأفنيوز`, and the certificate as
+`Alia علياء Badr` / `مركز سلطان` / `الأفنيوز`.
+
+SHA-256 (first 12 hex), `main` against this change:
+
+| Sample | main | this change | Same bytes |
+|---|---|---|---|
+| ID card, Latin name | ea9e6675cfe5 | ea9e6675cfe5 | yes |
+| ID card, long Latin name (cut with …) | 50a0a20f0364 | 50a0a20f0364 | yes |
+| ID card, accented name | 412c1cc33add | 412c1cc33add | yes |
+| ID card, no placement | 9bad9a6bb6fe | 9bad9a6bb6fe | yes |
+| ID card, Arabic name, company and store | 165831a4db1a | 2bafdc2acfb4 | **no**, now prints the Arabic |
+| Certificate, Latin | ec28be7a7b6d | ec28be7a7b6d | yes |
+| Certificate, long Latin | 366af805c4a5 | 366af805c4a5 | yes |
+| Certificate, accented name | 8f9ceff64f4a | 8f9ceff64f4a | yes |
+| Certificate, Arabic name, company and store | c006d63ba811 | e28688e99c70 | **no**, now prints the Arabic |
+| Invoice, Latin | 7e624788c8d6 | 7e624788c8d6 | yes |
+| Invoice, Arabic company (`شركة`, `شركة السلام`) | b61ae3e416e9 | b61ae3e416e9 | yes, the invoice still leaves Arabic out |
+| Evaluation, Latin | 7b6f2e2f42ed | 7b6f2e2f42ed | yes |
+| Evaluation, Arabic with no lam-alef | 25c9db502f60 | 25c9db502f60 | yes |
+| Evaluation, Arabic with lam-alef (`خلال`) | bbb6a8a3fe99 | 0cd36e9d3201 | **no**, lam-alef's stored text |
+
+The tests pin this (`REPORTS_ID_CARD_PDF`, `REPORTS_CERTIFICATES`, `REPORTS_PDF_ARABIC`), and
+`packages/reports/test/arabic-pdf-mutations.mjs` kills six more mutants (23 in all): lam-alef stored in
+typed order, a gap left where a letter was dropped, an Arabic name left off the ID card, and the ID
+card company, certificate name or certificate store printed in Latin only.
