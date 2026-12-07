@@ -56,7 +56,7 @@
     "issue_ids": [
       "SHU-871",
       "SHU-872",
-      "SHU-873"
+      "SHU-887"
     ]
   },
   "adapter_pause_map": {},
@@ -10987,6 +10987,19 @@
         "apps/gateway/src/access/company-team.ts",
         "apps/gateway/test/company-team-member.test.ts",
         "apps/gateway/test/company-team-member-mutations.mjs"
+      ]
+    },
+    {
+      "id": "SHU-887",
+      "authorization_ref": "SHU-887",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance pilot (OR-09 account manager journey, GPT go on desk #393): one new db test drives the operator admin's preview and confirm, the company card and the directory's Me filter through createGatewayServer and real Postgres with the production role model, reading stored rows before and after each step; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-account-manager-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-account-manager-acceptance.test.ts"
       ]
     }
   ],
