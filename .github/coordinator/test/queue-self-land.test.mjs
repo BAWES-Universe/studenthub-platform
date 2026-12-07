@@ -47,7 +47,7 @@ const TEXTS = new Map();
 const blob = (text) => { const id = gitBlobSha(text); TEXTS.set(id, text); return id; };
 // The queue a pull request commits: two cards appended to the committed lanes,
 // scoped to them, each with a contract added (as Card B's tests build it).
-const NEW_IDS = ["SHU-901", "SHU-902"];
+const NEW_IDS = ["SHU-9901", "SHU-9902"];
 const lane = (id) => ({ ...structuredClone(COMMITTED.card_lanes.at(-1)), id, authorization_ref: id, note: `queued card ${id}` });
 function nextConfigText(edit = (config) => config) {
   const config = structuredClone(COMMITTED);
@@ -484,7 +484,7 @@ test("Queue self-land Q12: a pull request Card B would not install is never land
   // claimed, and a later start looks again.
   const host = fakeHost();
   const head = passedPull(host);
-  host.put(path.join(PATHS.checkout, CONFIG_PATH), nextConfigText((config) => ({ ...config, dispatch_scope: { issue_ids: ["SHU-900"] } })), { mode: 0o644 });
+  host.put(path.join(PATHS.checkout, CONFIG_PATH), nextConfigText((config) => ({ ...config, dispatch_scope: { issue_ids: ["SHU-9900"] } })), { mode: 0o644 });
   const waiting = await host.land();
   assert.equal(waiting.skipped, "QUEUE_LAND_WAITING", JSON.stringify(waiting));
   assert.match(waiting.reason, /config\.json at main is not the installed one yet/);
