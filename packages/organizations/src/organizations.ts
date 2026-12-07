@@ -169,9 +169,10 @@ function statusOverride(row: Row): OrganizationField<OrganizationStatus> {
  * the organization active. Missing counters never silently become zero.
  */
 export type OrganizationStatusRecord = { readonly kind:"absent" } | { readonly kind:"cleared" } | { readonly kind:"status"; readonly status:OrganizationStatus };
+/** Stored status overrides. Lists read them in one batch (`readMany`, required): there is no per-row fallback. */
 export interface OrganizationStatusRecords {
   read(orgId:string):Promise<OrganizationStatusRecord>;
-  readMany?(orgIds:readonly string[]):Promise<ReadonlyMap<string,OrganizationStatusRecord>>;
+  readMany(orgIds:readonly string[]):Promise<ReadonlyMap<string,OrganizationStatusRecord>>;
 }
 export type OrganizationCommercialTermRecord={readonly kind:"absent"}|{readonly kind:"cleared"}|{readonly kind:"value";readonly value:string};
 export type OrganizationCommercialTermsRecord={readonly hourlyRate:OrganizationCommercialTermRecord;readonly bonusCommission:OrganizationCommercialTermRecord;readonly currencyCode?:OrganizationCommercialTermRecord};
@@ -514,7 +515,7 @@ export class OrganizationRepository implements OrganizationReader, OrganizationD
         && covered.has(child.id) && !deletedIds.has(child.id));
       const snapshots = visibleChildren.length > 0
         ? await this.#source.readSnapshots(visibleChildren.map((child) => child.id)) : new Map();
-      const batchRecords = visibleChildren.length > 0 && this.#statusRecords?.readMany
+      const batchRecords = visibleChildren.length > 0 && this.#statusRecords
         ? await this.#statusRecords.readMany(visibleChildren.map((child) => child.id))
         : undefined;
       const summaries: SubOrganizationSummary[] = [];
@@ -522,7 +523,7 @@ export class OrganizationRepository implements OrganizationReader, OrganizationD
         const row = snapshotRow(snapshots.get(child.id) ?? { kind: "missing" }, child.id, request.orgId);
         const statusRecord = batchRecords
           ? batchRecords.get(child.id) ?? { kind: "absent" as const }
-          : await this.#statusRecords?.read(child.id);
+          : undefined;
         summaries.push(Object.freeze({
           orgId: child.id,
           registryName: child.name,
@@ -605,7 +606,7 @@ export class OrganizationRepository implements OrganizationReader, OrganizationD
           continue;
         shown.push(org);
       }
-      const batchRecords = shown.length > 0 && this.#statusRecords?.readMany
+      const batchRecords = shown.length > 0 && this.#statusRecords
         ? await this.#statusRecords.readMany(shown.map((org) => org.id))
         : undefined;
       const approvedBatch=shown.length>0&&this.#approvedToHire?await this.#approvedToHire.readMany(shown.map(org=>org.id)):undefined;
@@ -623,7 +624,7 @@ export class OrganizationRepository implements OrganizationReader, OrganizationD
         const row = snapshotRow(snapshots.get(org.id) ?? { kind: "missing" }, org.id, null);
         const statusRecord = batchRecords
           ? batchRecords.get(org.id) ?? { kind: "absent" as const }
-          : await this.#statusRecords?.read(org.id);
+          : undefined;
         const children = coveredChildCounts.get(org.id) ?? 0;
         const approvedRecord=approvedBatch?.get(org.id)??{kind:"absent" as const};
         const entry = {...directoryEntry(org, row, children, statusRecord,approvedRecord,termsBatch?.get(org.id),storeTotals ? storeTotals.get(org.id) ?? 0 : null),...(managers?{accountManager:managers.get(org.id)??null}:{})};

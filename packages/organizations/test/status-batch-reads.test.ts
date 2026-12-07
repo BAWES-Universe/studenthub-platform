@@ -51,10 +51,11 @@ test("SHU-308/AC-03 missing-means-absent",async()=>{
   assert.deepEqual(company?.status,{state:"available",value:"under_review",sourceField:"company_status_override, total_candidate, is_request_updates_in_30_days, no_of_active_requests"});
 });
 
-test("SHU-308 fallback read-only port preserves results",async()=>{
-  let reads=0;const records=new Map<string,OrganizationStatusRecord>([["a",{kind:"status",status:"inactive"}],["b",{kind:"status",status:"active"}]]);
-  const repository=await fixture("directory",{read:async id=>{reads++;return records.get(id)??{kind:"absent"}}});
+test("SHU-308/AC-04 status-batch-required a status adapter must provide its batch read; a list never reads per row",async()=>{
+  const read=async()=>({kind:"absent"} as const);if(false){
+  // @ts-expect-error SHU-308: a status adapter without readMany would read one company at a time.
+  void fixture("directory",{read});}
+  const x=counting(new Map());const repository=await fixture("directory",{read:async()=>{throw new Error("per-row status read")},readMany:x.port.readMany});
   const result=await repository.listOrganizations({principalId:"staff",orgId:"root",role:"staff"});
-  assert.equal(result.kind,"found");if(result.kind!=="found")return;
-  assert.equal(reads,3);assert.deepEqual(result.directory.entries.map(entry=>entry.status.state==="available"?entry.status.value:null),["inactive","active","under_review"]);
+  assert.equal(result.kind,"found");assert.deepEqual(x.counts().batches,1,"one batch for the whole list, never a per-row read");
 });
