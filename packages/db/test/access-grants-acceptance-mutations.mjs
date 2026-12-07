@@ -17,6 +17,8 @@ const mutations = [
     'await client.query("DELETE FROM grants WHERE principal_id = $1 AND org_id = $2 AND role = $3", [request.targetPrincipalId, request.orgId, request.role]);', ""],
   ["the audit row records every change as a grant", "A1_ACCEPT_OPERATOR", store,
     'decision.after === null ? "revoke" : "grant", callerId, request.reason, input.tokenId', '"grant", callerId, request.reason, input.tokenId'],
+  ["the audit row names no review token", "A1_ACCEPT_OPERATOR", store,
+    'decision.after === null ? "revoke" : "grant", callerId, request.reason, input.tokenId]', 'decision.after === null ? "revoke" : "grant", callerId, request.reason, null]'],
   ["a used review token is accepted again", "A1_ACCEPT_OPERATOR", store,
     'if (used.rowCount) {\n                await client.query("ROLLBACK");\n                return { kind: "refused", reason: "token_already_used" };\n            }\n            const snapshot = await this.#snapshot(client, callerId, request, true);',
     'const snapshot = await this.#snapshot(client, callerId, request, true);'],

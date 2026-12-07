@@ -58,7 +58,10 @@ before(async () => {
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
   for (const key of ["staff", "target", "member", "company", "reader", "nobody"] as const) who[key] = await principal(key);
   // A database holds one root admin. Use the one there is; otherwise grant one for this suite and take it back after.
-  const existing = (await pool.query<{ principal_id: string }>("SELECT principal_id FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
+  // The journey needs the root admin at "this organization and its sub-companies". A reused database whose root admin
+  // holds another scope cannot run it: stop with that reason, and leave someone else's grant alone.
+  const existing = (await pool.query<{ principal_id: string; scope: string }>("SELECT principal_id, scope FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
+  if (existing && existing.scope !== "subtree") throw Error(`this database's root admin holds scope "${existing.scope}", not "subtree"; run the A1 acceptance suite on a database whose root admin is at subtree or has none`);
   if (existing) who.admin = existing.principal_id;
   else { who.admin = grantedRootAdmin = await principal("admin"); await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); }
   await authz.grantMany(who.staff, [{ orgId: ROOT, role: "staff", scope: "subtree" }]);
@@ -150,7 +153,7 @@ test("A1_ACCEPT_OPERATOR an operator admin gives a person Staff and takes it awa
   const granted = await events(target);
   assert.equal(granted.length, 1, "one audit row for the grant");
   assert.deepEqual({ ...granted[0], token_id: undefined }, { org_id: ROOT, role: "staff", scope: "subtree", action: "grant", actor_principal_id: who.admin, reason, token_id: undefined });
-  assert.ok(granted[0]!.token_id, "the audit row names the review token");
+  assert.equal(granted[0]!.token_id, fields["token.tokenId"], "the audit row names the review token that was confirmed");
 
   // The person's next request, on the session they already had.
   assert.equal((await call("/admin/access", "target")).status, 200, "after the grant: the person opens Access");
@@ -168,13 +171,15 @@ test("A1_ACCEPT_OPERATOR an operator admin gives a person Staff and takes it awa
 
   // Take it away.
   const revokeReason = `Left operations ${TAG}`;
-  const { confirm: revoked } = await change(call, "admin", { action: "revoke", targetPrincipalId: target, orgId: ROOT, role: "staff", scope: "subtree", reason: revokeReason });
+  const { confirm: revoked, fields: revokeFields } = await change(call, "admin", { action: "revoke", targetPrincipalId: target, orgId: ROOT, role: "staff", scope: "subtree", reason: revokeReason });
   assert.equal(revoked.status, 303);
   assert.equal(revoked.headers.get("location"), `${person(target)}?done=revoked`);
   assert.deepEqual(await held(target), []);
   const all = await events(target);
   assert.equal(all.length, 2, "one more audit row for the revoke");
   assert.deepEqual([all[1]!.action, all[1]!.actor_principal_id, all[1]!.reason, all[1]!.role], ["revoke", who.admin, revokeReason, "staff"]);
+  assert.equal(all[1]!.token_id, revokeFields["token.tokenId"], "the revoke's audit row names its own review token");
+  assert.notEqual(revokeFields["token.tokenId"], fields["token.tokenId"]);
   assert.equal((await call("/admin/access", "target")).status, 404, "after the revoke: the next request is refused, no cached grant");
   assert.deepEqual(await own(call, "target"), []);
 });
@@ -203,19 +208,19 @@ test("A1_ACCEPT_COMPANY staff give a company role at the company only; holding a
   assert.deepEqual(await snapshot(), before, "refused reviews write nothing");
 
   const reason = `Hiring help ${TAG}`;
-  const { confirm } = await change(call, "staff", { action: "grant", targetPrincipalId: member, orgId: company, role: "recruiter", scope: "self", reason });
+  const { confirm, fields } = await change(call, "staff", { action: "grant", targetPrincipalId: member, orgId: company, role: "recruiter", scope: "self", reason });
   assert.equal(confirm.status, 303);
   assert.deepEqual(await held(member), [{ org_id: company, role: "recruiter", scope: "self" }]);
-  assert.deepEqual((await events(member)).map((e) => [e.action, e.org_id, e.role, e.scope, e.actor_principal_id, e.reason]),
-    [["grant", company, "recruiter", "self", who.staff, reason]]);
+  assert.deepEqual((await events(member)).map((e) => [e.action, e.org_id, e.role, e.scope, e.actor_principal_id, e.reason, e.token_id]),
+    [["grant", company, "recruiter", "self", who.staff, reason, fields["token.tokenId"]]]);
   assert.deepEqual(await own(call, "member"), [`${companyName}/Recruiter/This organization only`], "the person's next request lists the role");
   assert.equal((await call("/admin/access", "member")).status, 404, "a company role opens no operator page");
 
-  const { confirm: revoked } = await change(call, "staff", { action: "revoke", targetPrincipalId: member, orgId: company, role: "recruiter", scope: "self", reason: `Done ${TAG}` });
+  const { confirm: revoked, fields: revokeFields } = await change(call, "staff", { action: "revoke", targetPrincipalId: member, orgId: company, role: "recruiter", scope: "self", reason: `Done ${TAG}` });
   assert.equal(revoked.status, 303);
   assert.deepEqual(await held(member), []);
   assert.deepEqual(await own(call, "member"), []);
-  assert.equal((await events(member)).length, 2);
+  assert.deepEqual((await events(member)).map((e) => [e.action, e.token_id]), [["grant", fields["token.tokenId"]], ["revoke", revokeFields["token.tokenId"]]]);
 });
 
 test("A1_ACCEPT_DENIED people without an operator grant get the signed-out 404 on every Access path and write nothing; a cross-site post is refused", async (t) => {
