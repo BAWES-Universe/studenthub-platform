@@ -73,8 +73,8 @@ test("REC7_PUBLISH staff publish and edit jobs; nobody else does; areas must be 
   assert.deepEqual(await jobs.update(s.owner, id, job(s.requestId)), { kind: "not_found" });
   const got = (await jobs.get(s.staff, id))!;
   assert.deepEqual([got.staff, got.job.position, got.job.area_name?.startsWith("Hawalli"), got.job.skills, got.job.status, got.job.org_name], [true, `Senior cashier ${unique}`, true, ["Arabic", "English"], "active", "Sultan Co"]);
-  assert.deepEqual((await jobs.staffList(s.staff, { status: null, requestId: s.requestId }))!.map((j) => j.id), [id]);
-  assert.equal(await jobs.staffList(s.owner, { status: null, requestId: null }), null);
+  assert.deepEqual((await jobs.staffList(s.staff, { status: null, requestId: s.requestId, history: false }))!.map((j) => j.id), [id]);
+  assert.equal(await jobs.staffList(s.owner, { status: null, requestId: null, history: false }), null);
   await assert.rejects(pool.query("DELETE FROM recruit_jobs WHERE id = $1", [id]), /close them/);
 });
 

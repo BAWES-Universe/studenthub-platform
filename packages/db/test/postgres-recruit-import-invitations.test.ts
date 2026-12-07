@@ -50,6 +50,8 @@ const iv = (requestUuid: string, extra: Record<string, unknown> = {}) => ({
   invitation_uuid: `iv-${randomUUID()}`, request_uuid: requestUuid, candidate_id: 41, invitation_status: 1, invitation_seen_in: null, invitation_app_seen_at: null,
   invitation_created_at: "2024-03-02 10:00:00", invitation_updated_at: "2024-03-03 11:00:00", ...extra,
 });
+/** Outbox rows on this file's own company only: other suites write theirs concurrently, so a global count would race. */
+const OWN_OUTBOX = "SELECT count(*)::int AS n FROM recruit_outbox o JOIN recruit_requests r ON r.id = o.request_id WHERE r.org_id = $1";
 const count = async (sql: string, params: unknown[] = []) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
 const requestId = async (uuid: string) => (await pool.query("SELECT id FROM recruit_requests WHERE legacy_request_uuid = $1", [uuid])).rows[0].id as string;
 
@@ -61,7 +63,7 @@ test("RECRUIT_IMPORT_INVITATIONS: each invitation is read-only history with lega
     iv(request.legacyUuid, { candidate_id: 43, invitation_status: 3 })];
   const plan = planInvitations(rows, people, invitationParents([request]));
   assert.deepEqual(plan.issues, []);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   const r = await store.importInvitations(plan.invitations);
   assert.deepEqual([r.inserted, r.unchanged, r.conflicts, r.refused], [3, 0, [], []]);
   const stored = (await pool.query(`SELECT i.person_principal_id AS who, i.status, i.legacy_status, i.invited_by_principal_id AS by, i.created_at, i.seen_at, i.answered_at, i.updated_at
@@ -73,7 +75,7 @@ test("RECRUIT_IMPORT_INVITATIONS: each invitation is read-only history with lega
     [c, "accepted", 3, null, "2024-03-02T07:00:00.000Z", null, "2024-03-03T08:00:00.000Z"],
   ].sort());
   // History, not action: no outbox row, no card, and the request's status is legacy's own.
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   assert.equal(await count("SELECT count(*)::int AS n FROM recruit_pipeline_cards WHERE request_id = $1", [await requestId(request.legacyUuid)]), 0);
   assert.equal((await pool.query("SELECT status FROM recruit_requests WHERE legacy_request_uuid = $1", [request.legacyUuid])).rows[0].status, "filling");
   // A re-run is unchanged; another digest for a stored uuid is held, never overwritten.
@@ -128,12 +130,12 @@ test("RECRUIT_IMPORT_INVITATION_READ_ONLY: an imported invitation is history the
   assert.equal(row.imported, true);
   const view = invitationView(row);
   assert.deepEqual([view.imported, view.canAnswer, view.status], [true, false, "sent"]);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   for (const to of ["seen", "accepted", "declined"] as const) assert.deepEqual(await invitations.answer(invitee, open, to), { kind: "request_not_open" }, to);
   const lead = await person([{ orgId: OPS_ORG, role: "admin", scope: "subtree" }, { orgId: OPS_ORG, role: "staff", scope: "subtree" }]);
   assert.deepEqual(await invitations.withdraw(lead, open), { kind: "request_not_open" });
   assert.deepEqual(await invitations.invite(lead, reqId, await person()), { kind: "request_not_open" });
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   // Staff read the request's invitations as imported history.
   const forRequest = (await invitations.forRequest(lead, reqId))!;
   assert.deepEqual([forRequest.imported, forRequest.invitations.map((i) => i.status).sort()], [true, ["declined", "sent"]]);

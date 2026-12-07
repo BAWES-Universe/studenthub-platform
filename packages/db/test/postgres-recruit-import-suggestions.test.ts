@@ -57,6 +57,8 @@ const fulltimer = (): RecruitImportFulltimer => {
 const sg = (requestUuid: string, extra: Record<string, unknown> = {}) => ({
   suggestion_uuid: `sg-${randomUUID()}`, request_uuid: requestUuid, candidate_id: 41, fulltimer_uuid: null, suggestion_status: 1, suggestion_datetime: "2024-03-02 10:00:00", ...extra,
 });
+/** Outbox rows on this file's own company only: other suites write theirs concurrently, so a global count would race. */
+const OWN_OUTBOX = "SELECT count(*)::int AS n FROM recruit_outbox o JOIN recruit_requests r ON r.id = o.request_id WHERE r.org_id = $1";
 const count = async (sql: string, params: unknown[] = []) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
 
 test("RECRUIT_IMPORT_SUGGESTIONS: each suggestion is one read-only card recording legacy's status and time, with no event, notice or status change", async () => {
@@ -68,7 +70,7 @@ test("RECRUIT_IMPORT_SUGGESTIONS: each suggestion is one read-only card recordin
   const rows = [sg(request.legacyUuid, { suggestion_status: 3 }), sg(request.legacyUuid, { candidate_id: null, fulltimer_uuid: ft.legacyUuid, suggestion_status: 2 })];
   const plan = planSuggestions(rows, people, parents);
   assert.deepEqual(plan.issues, []);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   const r = await store.importSuggestions(plan.suggestions);
   assert.deepEqual([r.inserted, r.unchanged, r.conflicts, r.refused], [2, 0, [], []]);
   const cards = (await pool.query(`SELECT c.id, c.stage, c.legacy_status, c.legacy_at, c.created_at, c.person_principal_id, c.fulltimer_id IS NOT NULL AS ft, c.assignment_id
@@ -78,7 +80,7 @@ test("RECRUIT_IMPORT_SUGGESTIONS: each suggestion is one read-only card recordin
   assert.equal(cards[1].person_principal_id, candidate);
   // History, not action: no pipeline event, no outbox row, and the request's status is legacy's own.
   assert.equal(await count("SELECT count(*)::int AS n FROM recruit_pipeline_events WHERE card_id = ANY($1::uuid[])", [cards.map((c) => c.id)]), 0);
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   assert.equal((await pool.query("SELECT status FROM recruit_requests WHERE legacy_request_uuid = $1", [request.legacyUuid])).rows[0].status, "filling");
   // A re-run is unchanged; another digest for a stored uuid is held, never overwritten.
   assert.deepEqual([(await store.importSuggestions(plan.suggestions)).unchanged], [2]);

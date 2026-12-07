@@ -91,7 +91,7 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   // operations page too. Off by default: then this is the staff authority and no reader store is made. Only the
   // page's two reads (today's summary counters and the team's totals) use it, never the summary subscription.
   const readerPages = parseOperatorReaderPages(env?.OPERATOR_READER_PAGES);
-  const readers = readerPages.size > 0 ? new PostgresAccessGrantsStore({ pool }) : undefined;
+  const readers = readerPages.has("operations") ? new PostgresAccessGrantsStore({ pool }) : undefined;
   const operationsAuthority = operatorReaderAuthority(authority, readers, readerPages, "operations");
   const operationsSummary = readers ? new MorningSummaryService(summaryStore, operationsAuthority) : summary;
   const operationsTeam = readers ? new RecruiterActivityService(statisticsStore, operationsAuthority, staffTime) : recruiters;
