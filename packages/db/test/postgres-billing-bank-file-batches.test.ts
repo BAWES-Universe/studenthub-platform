@@ -544,6 +544,28 @@ test("BANK_FILE_FACTS_RACE a void racing a freeze or facts: void first leaves no
   const e = await prepared("T-e", [["L-e", "w1", "1.000"]], C7);
   const g = await prepared("T-g", [["L-g", "w1", "1.000"]], randomUUID());
   for (const x of [e, g]) assert.equal((await store.freezePayees("fin", x.batchId, randomUUID())).kind, "frozen");
-  const both = await Promise.all([e, g].map(async (x) => store.freezeFacts("fin", x.batchId, await testFacts(), randomUUID())));
-  assert.deepEqual(both.map((r) => r.kind === "frozen" ? r.facts.serial : r.kind).sort(), [2, 3]);
+  const both = await Promise.allSettled([e, g].map(async (x) => store.freezeFacts("fin", x.batchId, await testFacts(), randomUUID())));
+  assert.deepEqual(both.map((r) => r.status === "fulfilled" && r.value.kind === "frozen" ? r.value.facts.serial : "failed").sort(), [2, 3]);
+
+  // Two direct writers: the second waits for the first's serial mutex, then takes the next serial. No deadlock.
+  const ready = async (name: string) => {
+    const x = await prepared(name, [[`L-${name}`, "w1", "1.000"]], randomUUID());
+    assert.equal((await store.freezePayees("fin", x.batchId, randomUUID())).kind, "frozen");
+    return x.batchId;
+  };
+  const FACT = "INSERT INTO pay_bank_file_batch_facts(batch_id,command_id,format_id,format_version,serial,effective_date,frozen_by) VALUES($1,$2,'test-only','1',$3,$4,'fin')";
+  const [h, i] = [await ready("T-h"), await ready("T-i")];
+  await race(FACT, [h, randomUUID(), 4, today], () => put(i, 5));
+  // A direct writer first, then the store: the store waits and takes the serial after it.
+  const [j, k] = [await ready("T-j"), await ready("T-k")];
+  const after = await race(FACT, [j, randomUUID(), 6, today], () => store.freezeFacts("fin", k, chosen, randomUUID()));
+  assert.equal(after.kind === "frozen" ? after.facts.serial : after.kind, 7);
+  // The store and a direct writer at once, in either order: never a deadlock; a direct writer that guessed a serial
+  // already taken is refused, and the serials stay 1..n with none twice.
+  const [m, n] = [await ready("T-m"), await ready("T-n")];
+  const mixed = await Promise.allSettled([store.freezeFacts("fin", m, chosen, randomUUID()), put(n, 9)]);
+  for (const r of mixed) if (r.status === "rejected") assert.equal((r.reason as { code?: string }).code, "55000", "a mixed pair never deadlocks");
+  const serials = (await pool.query("SELECT serial FROM pay_bank_file_batch_facts ORDER BY serial")).rows.map((r) => r.serial);
+  assert.deepEqual(serials, serials.map((_, x) => x + 1), "serials run 1..n with no gap and none twice");
+  assert.ok(serials.length >= 8);
 });

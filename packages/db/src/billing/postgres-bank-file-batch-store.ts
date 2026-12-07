@@ -275,11 +275,12 @@ export class PostgresBankFileBatchStore {
       if (!this.#current(batch, transfer)) return { kind: "refused", code: "transfer_changed" };
       if (!(await client.query("SELECT 1 FROM pay_bank_file_payee_freezes WHERE batch_id = $1", [batchId])).rowCount) return { kind: "refused", code: "not_frozen" };
       if (!this.#formats.some((f) => f.id === chosen.formatId && f.version === chosen.formatVersion)) return { kind: "refused", code: "format_not_approved" };
+      // One serial at a time across all bank files: the next is allocated under the mutex the database also takes. The
+      // date is checked after the wait, so a wait that crosses midnight in Kuwait is refused here, not by the guard.
+      await client.query("SELECT pay_bank_file_serial_mutex()");
       if ((await client.query("SELECT $1::date < (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date AS passed", [chosen.effectiveDate])).rows[0].passed) {
         return { kind: "refused", code: "date_passed" };
       }
-      // One serial at a time across all bank files: the next is allocated under the table lock the database also takes.
-      await client.query("LOCK TABLE pay_bank_file_batch_facts IN SHARE ROW EXCLUSIVE MODE");
       const row = (await client.query<FactsRow>(`INSERT INTO pay_bank_file_batch_facts(batch_id, command_id, format_id, format_version, serial, effective_date, frozen_by)
         SELECT $1, $2, $3, $4, COALESCE(max(serial), 0) + 1, $5, $6 FROM pay_bank_file_batch_facts RETURNING ${FACTS}`,
       [batchId, commandId, chosen.formatId, chosen.formatVersion, chosen.effectiveDate, principalId])).rows[0]!;

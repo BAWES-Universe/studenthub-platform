@@ -130,6 +130,9 @@ const mutations = [
     "WHERE id=NEW.batch_id FOR SHARE;\n SELECT COALESCE", "WHERE id=NEW.batch_id;\n SELECT COALESCE"],
   ["read the manifest for a payee freeze without its lock", "BANK_FILE_FACTS_RACE", factsMigration,
     "WHERE id=NEW.batch_id FOR SHARE;\n IF b.voided_at", "WHERE id=NEW.batch_id;\n IF b.voided_at"],
+  ["allocate a direct writer's serial without the mutex", "BANK_FILE_FACTS_RACE", factsMigration, " PERFORM pay_bank_file_serial_mutex();\n", ""],
+  ["allocate the store's serial without the mutex", "BANK_FILE_FACTS_RACE", store, "await client.query(\"SELECT pay_bank_file_serial_mutex()\");", ""],
+  // Checking the date after the serial wait (not before) has no mutant: only a wait across Kuwait midnight shows it.
   ["let facts be deleted", "BANK_FILE_FACTS_DB", factsMigration,
     "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'"],
   ["allow truncating facts", "BANK_FILE_FACTS_DB", factsMigration,
