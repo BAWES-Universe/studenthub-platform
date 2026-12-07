@@ -24,5 +24,5 @@ export type {
   RecruitImportApplication, RecruitImportApplicationRefusal, RecruitImportApplicationResult,
   RecruitImportInterview, RecruitImportInterviewRefusal, RecruitImportInterviewResult,
   RecruitImportJob, RecruitImportJobRefusal, RecruitImportJobInterest, RecruitImportJobInterestRefusal, RecruitImportRowsResult,
-  RecruitImportChecklistStep,
+  RecruitImportChecklistStep, RecruitImportChecklistTick, RecruitImportChecklistTickRefusal,
 } from "./import-store.js";
