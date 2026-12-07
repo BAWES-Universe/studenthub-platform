@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// A-19 bank file manifests: every rule of the store and the migration must be load-bearing. Each mutant
+// A-19 bank file manifests, their frozen payees and the render boundary: every rule of the store and the migration must be load-bearing. Each mutant
 // rewrites the built store or the migration, the named test must fail by assertion, and the file is restored
 // before the next. PostgreSQL is required.
 assert.ok(process.env.DATABASE_URL, "DATABASE_URL is required for the bank file manifest mutations (scratch PostgreSQL)");
@@ -11,6 +11,9 @@ const root = fileURLToPath(new URL("../../../", import.meta.url));
 const postgres = "dist/packages/db/test/postgres-billing-bank-file-batches.test.js";
 const store = "packages/db/dist/billing/postgres-bank-file-batch-store.js";
 const migration = "packages/db/migrations/0702_pay_bank_file_batches.sql";
+// 0703 replaces 0702's line guard and adds the payee snapshot, so the line rules are mutated there.
+const payeeMigration = "packages/db/migrations/0703_pay_bank_file_payees.sql";
+const format = "packages/pay-contracts/dist/bank-file-format.js";
 const mutations = [
   ["let any reader past A-18's gate and company rule", "BANK_FILE_BATCH_GATE", store,
     "return companies !== null && companies.includes(companyId);", "return true;"],
@@ -31,18 +34,17 @@ const mutations = [
     "IF t.status <> 'locked' OR t.deleted", "IF t.deleted"],
   ["accept a manifest bound to another version", "BANK_FILE_BATCH_DB", migration,
     " OR t.version <> NEW.transfer_version", ""],
-  ["accept an amount that is not the line's", "BANK_FILE_BATCH_DB", migration,
+  ["accept an amount that is not the line's", "BANK_FILE_BATCH_DB", payeeMigration,
     " OR l.candidate_total IS DISTINCT FROM NEW.candidate_total", ""],
-  ["accept a person who is not the line's", "BANK_FILE_BATCH_DB", migration,
+  ["accept a person who is not the line's", "BANK_FILE_BATCH_DB", payeeMigration,
     "   OR l.person_id IS DISTINCT FROM NEW.person_id", "  "],
-  ["accept a line of another transfer", "BANK_FILE_BATCH_DB", migration,
+  ["accept a line of another transfer", "BANK_FILE_BATCH_DB", payeeMigration,
     " OR l.transfer_id IS DISTINCT FROM b.transfer_id", ""],
   ["accept a manifest missing a line", "BANK_FILE_BATCH_DB", migration,
     " OR listed <> transfer_lines", ""],
   ["accept lines out of byte order or with gaps", "BANK_FILE_BATCH_DB", migration,
     " OR misplaced <> 0", ""],
-  ["let a line join a manifest after it was prepared", "BANK_FILE_BATCH_DB", migration,
-    "CREATE CONSTRAINT TRIGGER pay_bank_file_batch_lines_complete AFTER INSERT ON pay_bank_file_batch_lines DEFERRABLE INITIALLY DEFERRED\n FOR EACH ROW EXECUTE FUNCTION pay_bank_file_batch_line_complete();", ""],
+  ["let a line join a manifest after it was prepared", "BANK_FILE_BATCH_DB", payeeMigration, " OR NEW.position > b.line_count", ""],
   ["void a manifest in use from the database", "BANK_FILE_BATCH_DB", migration,
     "   OR (NEW.void_reason = 'prepared_in_error' AND NOT unlocked AND t.status = 'locked' AND t.version = OLD.transfer_version)", "   OR NEW.void_reason = 'prepared_in_error'"],
   ["void as changed while unchanged", "BANK_FILE_BATCH_DB", migration,
@@ -61,9 +63,49 @@ const mutations = [
     "IF OLD.voided_at IS NOT NULL OR NEW.voided_at IS NULL", "IF NEW.voided_at IS NULL"],
   ["allow two live manifests per transfer", "BANK_FILE_BATCH_DB", migration,
     "CREATE UNIQUE INDEX pay_bank_file_batches_active", "CREATE INDEX pay_bank_file_batches_active"],
-  // The manifest table is referenced by its lines, so it can only be truncated with them: the lines' trigger is the one that holds.
-  ["allow truncate", "BANK_FILE_BATCH_DB", migration,
-    "CREATE TRIGGER pay_bank_file_batch_lines_no_truncate BEFORE TRUNCATE ON pay_bank_file_batch_lines FOR EACH STATEMENT EXECUTE FUNCTION pay_bank_file_rows_retained();", ""],
+  // Manifests, their lines and freezes are referenced by other tables, so each truncates only with a cascade that
+  // reaches the payees, whose trigger refuses it: the payees' own trigger is the one a mutant can remove alone.
+  ["allow truncate", "BANK_FILE_PAYEES_DB", payeeMigration,
+    "CREATE TRIGGER pay_bank_file_payees_no_truncate BEFORE TRUNCATE ON pay_bank_file_payees FOR EACH STATEMENT EXECUTE FUNCTION pay_bank_file_rows_retained();", ""],
+  // Frozen payees.
+  // A freeze replayed for another manifest fails that manifest's payee digest check before any assertion, so the
+  // store's own manifest check for a replay has no mutant here.
+  ["take a prepare's command id as a freeze", "BANK_FILE_PAYEES_FREEZE", store,
+    "WHERE command_id = $1 OR void_command_id = $1\", [commandId])).rowCount) {", "WHERE false\", [])).rowCount) {"],
+  ["take a freeze's command id as a void", "BANK_FILE_PAYEES_FREEZE", store, "|| await frozenWith(client, commandId)", "|| false"],
+  ["take a freeze's command id as a prepare", "BANK_FILE_PAYEES_FREEZE", store,
+    "if (await frozenWith(client, commandId))", "if (false)"],
+  ["drop the manifest from the payee digest", "BANK_FILE_PAYEES_FREEZE", store, "batchId: input.batchId, manifestSha256: input.manifestSha256,", "batchId: input.batchId,"],
+  ["freeze a voided manifest's payees", "BANK_FILE_PAYEES_REFUSE", store,
+    "if (batch.voided_at)\n                return { kind: \"refused\", code: \"voided\" };\n            if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const source",
+    "if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const source"],
+  ["render a voided manifest", "BANK_FILE_PAYEES_REFUSE", store,
+    "if (batch.voided_at)\n                return { kind: \"refused\", code: \"voided\" };\n            if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const freeze",
+    "if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const freeze"],
+  ["render a transfer that has gone to the bank", "BANK_FILE_PAYEES_REFUSE", store,
+    "!transfer.deleted && transfer.status === \"locked\" && transfer.version === batch.transfer_version", "!transfer.deleted"],
+  ["read back payees whose digest is not their content", "BANK_FILE_PAYEES_DB", store, "payees }) !== f.payees_sha256)", "payees }) === null)"],
+  ["freeze for a voided manifest from the database", "BANK_FILE_PAYEES_DB", payeeMigration, " IF b.voided_at IS NOT NULL OR t.deleted", " IF t.deleted"],
+  ["freeze for a transfer gone to the bank from the database", "BANK_FILE_PAYEES_DB", payeeMigration,
+    " OR t.status <> 'locked' OR t.version <> b.transfer_version", ""],
+  ["accept a freeze whose count is not the manifest's", "BANK_FILE_PAYEES_DB", payeeMigration, "\n   OR NEW.payee_count <> b.line_count", ""],
+  ["accept a freeze missing a payee", "BANK_FILE_PAYEES_DB", payeeMigration,
+    "CREATE CONSTRAINT TRIGGER pay_bank_file_payee_freezes_complete AFTER INSERT ON pay_bank_file_payee_freezes DEFERRABLE INITIALLY DEFERRED\n FOR EACH ROW EXECUTE FUNCTION pay_bank_file_payee_freeze_complete();", ""],
+  ["accept an account or name that is not the person's", "BANK_FILE_PAYEES_DB", payeeMigration, "s.transfer_type, s.iban, s.beneficiary_name)", "s.transfer_type, NEW.iban, NEW.beneficiary_name)"],
+  ["accept a bank that is not the catalogue's", "BANK_FILE_PAYEES_DB", payeeMigration, "IF (s.bank_id, s.bank_name, s.swift_code,", "IF (s.bank_id, NEW.bank_name, NEW.swift_code,"],
+  ["let a frozen payee be deleted", "BANK_FILE_PAYEES_DB", payeeMigration,
+    "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'a frozen payee is immutable'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'a frozen payee is immutable'"],
+  ["let a freeze be deleted", "BANK_FILE_PAYEES_DB", payeeMigration,
+    "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'a payee snapshot is frozen once'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'a payee snapshot is frozen once'"],
+  // The render boundary.
+  ["render any version of a format", "BANK_FILE_RENDER", format, "f.id === formatId && f.version === formatVersion", "f.id === formatId"],
+  ["render payees that are not the manifest's", "BANK_FILE_RENDER", format, "if (!consistent(input))", "if (false)"],
+  ["accept a format's total", "BANK_FILE_RENDER", format, "result.candidateTotal !== input.candidateTotal || ", ""],
+  ["accept a format's count", "BANK_FILE_RENDER", format, "result.lineCount !== input.lineCount || ", ""],
+  ["accept two files of one name", "BANK_FILE_RENDER", format, " || names.size !== result.files.length", ""],
+  ["accept any file name", "BANK_FILE_RENDER", format, "FILE_NAME.test(f.name) && ", ""],
+  ["accept an empty file", "BANK_FILE_RENDER", format, " && f.bytes.length > 0", ""],
+  ["pass a format's hold reason through unchecked", "BANK_FILE_RENDER", format, "REASON.test(result.reason) ?", "true ?"],
 ];
 
 function run(files, pattern) {

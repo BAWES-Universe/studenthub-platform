@@ -70,6 +70,8 @@ const guards = [
   // Bank file manifests (invoices lane, A-19) cascade from principals, pay_transfers and pay_transfer_lines.
   ["pay_bank_file_batches", "pay_bank_file_batches_no_truncate"],
   ["pay_bank_file_batch_lines", "pay_bank_file_batch_lines_no_truncate"],
+  ["pay_bank_file_payee_freezes", "pay_bank_file_payee_freezes_no_truncate"],
+  ["pay_bank_file_payees", "pay_bank_file_payees_no_truncate"],
   // Legacy pay history (cutover lane, M-5) cascades from principals, organizations and stores.
   ["legacy_pay_history_transfers", "legacy_pay_history_transfers_no_truncate"],
   ["legacy_pay_history_children", "legacy_pay_history_children_no_truncate"],
