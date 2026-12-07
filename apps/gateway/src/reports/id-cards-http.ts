@@ -10,6 +10,7 @@ import { handleCertificates, type CertificatesHttpService } from "./certificates
 import { handleCandidateStatistics, type CandidateStatisticsHttpService } from "./candidate-statistics-http.js";
 import { handleStatistics, type StatisticsHttpService } from "./statistics-http.js";
 import { handleCampaigns, type CampaignsHttpService } from "./campaigns-http.js";
+import { handleWebhooks, type WebhooksHttpService } from "../comms/webhooks-http.js";
 import { handleRevenue, type RevenueHttpService } from "./revenue-http.js";
 import { handleCandidateEvaluations, type CandidateEvaluationsHttpService } from "./candidate-evaluations-http.js";
 
@@ -54,6 +55,8 @@ export interface IdCardsHttpService {
   statistics?: StatisticsHttpService;
   /** A-22 marketing campaigns, sharing this service's staff check. */
   campaigns?: CampaignsHttpService;
+  /** A-23 webhooks, for operator admins. */
+  webhooks?: WebhooksHttpService;
   /** A-31 revenue, for operator admins only. */
   revenue?: RevenueHttpService;
   /** A-30 candidate evaluation question bank, sharing this service's staff check. */
@@ -275,6 +278,7 @@ export async function handleIdCards(req: IncomingMessage, res: ServerResponse, s
   if (await handleCandidateStatistics(req, res, service?.candidateStatistics, path, signedIn)) return true;
   if (await handleStatistics(req, res, service?.statistics, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (await handleCampaigns(req, res, service?.campaigns, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
+  if (await handleWebhooks(req, res, service?.webhooks, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (await handleRevenue(req, res, service?.revenue, path, signedIn, viewer => service!.isStaff(viewer))) return true;
   if (await handleCandidateEvaluations(req, res, service?.candidateEvaluations, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (path !== ID_CARDS_PATH && path !== PRINT_PATH && path !== OWN_ID_CARD_PATH && path !== OWN_PDF_PATH) return false;
