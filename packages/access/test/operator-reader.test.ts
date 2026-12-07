@@ -230,7 +230,9 @@ test("A20_OPTIN_PAGES only known pages switch on; unset or empty is none; an unk
   assert.deepEqual([...parseOperatorReaderPages(" , ")], []);
   assert.deepEqual([...parseOperatorReaderPages(" operations ")], ["operations"]);
   assert.deepEqual([...parseOperatorReaderPages("operations,operations")], ["operations"]);
-  for (const raw of ["reports", "operations,people", "OPERATIONS"]) {
+  assert.deepEqual([...parseOperatorReaderPages("people")], ["people"]);
+  assert.deepEqual([...parseOperatorReaderPages("people, operations")].sort(), ["operations", "people"]);
+  for (const raw of ["reports", "operations,organizations", "PEOPLE", "people/1"]) {
     try {
       parseOperatorReaderPages(raw);
     } catch (error) {

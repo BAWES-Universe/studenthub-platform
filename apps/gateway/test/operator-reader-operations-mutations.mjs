@@ -18,7 +18,7 @@ try {
   const mutants = [
     ["let a read-only admin post", http, 'if (readerOnly && req.method !== "GET")\n        return notFound(req, res);', "", suite, "A20_OPTIN_OPERATIONS"],
     ["show the staff links to a read-only admin", http, "operationsHtml(page, readerOnly)", "operationsHtml(page)", suite, "A20_OPTIN_OPERATIONS"],
-    ["wire the reader check while the page is off", wiring, "const readers = readerPages.size > 0 ? new PostgresAccessGrantsStore({ pool }) : undefined;", "const readers = new PostgresAccessGrantsStore({ pool });", suite, "A20_OPTIN_WIRING"],
+    ["wire the reader check while the page is off", wiring, "const readers = readerPages.has(\"operations\") ? new PostgresAccessGrantsStore({ pool }) : undefined;", "const readers = new PostgresAccessGrantsStore({ pool });", suite, "A20_OPTIN_WIRING"],
   ];
   for (const [, , , , file, pattern] of mutants) assert.equal(run(file, pattern).status, 0, `baseline ${pattern}`);
   for (const [name, relative, from, to, testFile, pattern] of mutants) {

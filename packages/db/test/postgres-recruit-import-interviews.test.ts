@@ -58,6 +58,8 @@ const iv = (requestUuid: string, applicationUuid: string, candidate: number, sta
   request_interview_uuid: `in-${randomUUID()}`, request_uuid: requestUuid, application_uuid: applicationUuid, candidate_id: candidate, fulltimer_uuid: null, status,
   interview_at: "2024-03-05 13:00:00", created_at: "2024-03-04 10:00:00", updated_at: "2024-03-06 09:00:00",
 });
+/** Outbox rows on this file's own company only: other suites write theirs concurrently, so a global count would race. */
+const OWN_OUTBOX = "SELECT count(*)::int AS n FROM recruit_outbox o JOIN recruit_requests r ON r.id = o.request_id WHERE r.org_id = $1";
 const count = async (sql: string, params: unknown[] = []) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
 const requestId = async (uuid: string) => (await pool.query("SELECT id FROM recruit_requests WHERE legacy_request_uuid = $1", [uuid])).rows[0].id as string;
 
@@ -78,7 +80,7 @@ test("RECRUIT_IMPORT_INTERVIEWS: each interview is read-only history on its appl
   const rows = [0, 1, 2, 3].map((s) => iv(h.request.legacyUuid, appA.legacyUuid, 41, s)).concat([iv(h.request.legacyUuid, appB.legacyUuid, 42, 1)]);
   const plan = planInterviews(rows, h.people, h.parents);
   assert.deepEqual(plan.issues, []);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   const r = await store.importInterviews(plan.interviews);
   assert.deepEqual([r.inserted, r.unchanged, r.conflicts, r.refused], [5, 0, [], []]);
   const stored = (await pool.query(`SELECT a.person_principal_id AS who, i.status, i.legacy_status, i.created_at, i.scheduled_at, i.closed_at,
@@ -92,7 +94,7 @@ test("RECRUIT_IMPORT_INTERVIEWS: each interview is read-only history on its appl
     [h.b, "scheduled", 1, created, at, null, null, null, null, null, null],
   ].sort());
   // History, not action: no outbox row, no card, no evaluation.
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   assert.equal(await count("SELECT count(*)::int AS n FROM recruit_pipeline_cards WHERE request_id = $1", [await requestId(h.request.legacyUuid)]), 0);
   // A re-run is unchanged; another digest for a stored uuid is held, never overwritten.
   assert.equal((await store.importInterviews(plan.interviews)).unchanged, 5);
@@ -163,10 +165,10 @@ test("RECRUIT_IMPORT_INTERVIEW_READ_ONLY: history on the request's page, out of 
   assert.equal((await interviews.forStaff(lead, 1))!.interviews.some((x) => ids.some((i) => i.id === x.id)), false);
   assert.equal((await interviews.forOrganization(lead, ORG, 1))!.interviews.some((x) => ids.some((i) => i.id === x.id)), false);
   assert.equal((await interviews.mine(h.a)).some((x) => ids.some((i) => i.id === x.id)), false);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   assert.deepEqual(await interviews.cancel(lead, open), { kind: "not_found" });
   assert.deepEqual(await interviews.evaluate(lead, open, { outcome: "passed", rating: null, sharedNote: null, internalNote: null }), { kind: "not_found" });
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   // A native request's page has no imported key at all.
   const native = randomUUID(), storeId = randomUUID();
   await pool.query(`INSERT INTO organization_stores(id, org_id, name, created_by_ref, updated_by_ref) VALUES($1, $2, 'Souq', $3, $3)`, [storeId, ORG, "e".repeat(64)]);

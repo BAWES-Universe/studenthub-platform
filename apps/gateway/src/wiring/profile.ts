@@ -1,13 +1,13 @@
 import pg from "pg";
 import { createBrowserWriteTokens } from "@studenthub/safe-write-contract";
 import { PostgresBankDetailsStore, PostgresLegacyLinkStore, PostgresPersonLocationStore, PostgresPersonProfileStore, PostgresSafeWriteStore, safeWritePrincipalRef } from "@studenthub/db/profile";
-import { PostgresAccessPausesStore, PostgresPersonLifecycleStore, PostgresPersonMergeStore, readLiveLoginSessionPerson } from "@studenthub/db/access";
-import { decidePause } from "../../../../packages/access/src/index.js";
+import { PostgresAccessGrantsStore, PostgresAccessPausesStore, PostgresPersonLifecycleStore, PostgresPersonMergeStore, readLiveLoginSessionPerson } from "@studenthub/db/access";
+import { decidePause, operatorReaderAuthority, parseOperatorReaderPages } from "../../../../packages/access/src/index.js";
 import type { SessionStore } from "@studenthub/login-contract";
 import { PostgresFinanceReferenceResolver } from "@studenthub/db/pay-contracts";
 import { PostgresCatalogueStore } from "@studenthub/db/catalogue";
 import { CivilIdVault, OwnProfileRepository, createArea, createCivilId, createPersonImportedFallbackReader, kuwaitDate, type ApprovedProfileAdapter, type CivilIdOcrStore, type CivilIdStore, type OwnProfileReader } from "@studenthub/profile";
-import { createPeopleDirectory } from "../people-directory.js";
+import { createPeopleDirectory, isPeopleStaff } from "../people-directory.js";
 import { createBankDetails } from "../bank-details.js";
 import { createLanguagePreference } from "../language-preference.js";
 import { createProfileBrowserEdit } from "../profile-browser-edit-http.js";
@@ -104,7 +104,11 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
   const personProfiles = safeWriteKey ? new PostgresPersonProfileStore({ connectionString: databaseUrl }) : undefined;
   const personLocations = new PostgresPersonLocationStore({ pool:profileReadPool });
   const PeopleDirectoryStore=(PostgresPersonProfileStore as typeof PostgresPersonProfileStore&{PeopleDirectoryStore:new(options:{pool:pg.Pool})=>import("@studenthub/profile").PeopleDirectoryStore}).PeopleDirectoryStore;
-  const people=createPeopleDirectory({sessions:access.loginStore.sessions,authz:access.authzStore,store:new PeopleDirectoryStore({pool:profileReadPool}),choices:()=>profileChoices.readOriginChoices()});
+  // A-20 read-page opt-in: with "people" in OPERATOR_READER_PAGES, a read-only admin (access lane) reads the people
+  // list (GET /workspace/people) and nothing else; person pages keep their staff check. Off by default.
+  const readerPages=parseOperatorReaderPages(process.env.OPERATOR_READER_PAGES);
+  const peopleReader=readerPages.has("people")?operatorReaderAuthority({isStaff:(principalId:string)=>isPeopleStaff(access.authzStore,principalId)},new PostgresAccessGrantsStore({pool:profileReadPool}),readerPages,"people"):undefined;
+  const people=createPeopleDirectory({sessions:access.loginStore.sessions,authz:access.authzStore,store:new PeopleDirectoryStore({pool:profileReadPool}),choices:()=>profileChoices.readOriginChoices(),...(peopleReader?{reader:{isReaderOnly:(principalId:string)=>peopleReader.isReaderOnly(principalId)}}:{})});
   // A-02: staff warnings and tags on a person page; the store re-reads the caller's grants in each transaction.
   const lifecycle={sessions:access.loginStore.sessions,store:new PostgresPersonLifecycleStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
   // A-02 slice 2: merge a duplicate account into another (an access pause plus a link) and restore it.

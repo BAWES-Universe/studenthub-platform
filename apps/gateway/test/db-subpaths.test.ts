@@ -45,7 +45,7 @@ test("PREP_EXPORTS explicit database area exports resolve with their assigned va
     types: "./dist/comms/index.d.ts", import: "./dist/comms/index.js",
   });
   const comms = await moduleFor("@studenthub/db/comms");
-  assert.deepEqual(Object.keys(comms).sort(), ["CIVIL_ID_EXPIRING_DAYS", "PERSON_REMINDER_KINDS", "PostgresPersonRemindersStore", "PostgresPlacementFeedStore", "PostgresRecruitDispatchStore", "PostgresStaffMessagesStore", "PostgresTransferInitiatedFeedStore", "PostgresTransferPaidFeedStore", "recordWorkSessionDecision", "retractWorkSessionDecision"]);
+  assert.deepEqual(Object.keys(comms).sort(), ["CIVIL_ID_EXPIRING_DAYS", "PERSON_REMINDER_KINDS", "PostgresPersonRemindersStore", "PostgresPlacementFeedStore", "PostgresRecruitDispatchStore", "PostgresStaffMessagesStore", "PostgresTransferInitiatedFeedStore", "PostgresTransferPaidFeedStore", "PostgresWebhooksStore", "recordWorkSessionDecision", "retractWorkSessionDecision"]);
   assert.equal(typeof comms.PostgresStaffMessagesStore, "function");
   // Reports is subpath-only too (reports lane, migrations 0600 to 0649).
   assert.deepEqual(manifest.exports["./reports"], { types: "./dist/reports/index.d.ts", import: "./dist/reports/index.js" });
@@ -62,7 +62,7 @@ test("PREP_EXPORTS explicit database area exports resolve with their assigned va
     types: "./dist/billing/index.d.ts", import: "./dist/billing/index.js",
   });
   const billing = await moduleFor("@studenthub/db/billing");
-  assert.deepEqual(Object.keys(billing).sort(), ["CREDIT_REASON_MAX", "FINANCE_CONTRACT_STATUSES", "FINANCE_SETTLED_STATUSES", "FINANCE_TRANSFER_STATUSES", "PAY_HISTORY_CALCULATION_VERSION", "PAY_HISTORY_PAGE_SIZE", "PostgresBankFileBatchStore", "PostgresBankResultStore", "PostgresBillingAccountStore", "PostgresFinanceContractReads", "PostgresFinanceSettledReads", "PostgresFinanceTransferReads", "PostgresLegacyInvoiceStore", "PostgresOrgRegistry", "PostgresPayHistoryReads", "PostgresTransferInvoiceEffects", "PostgresTransferInvoiceReads", "PostgresTransferInvoiceVoids", "TRANSFER_INVOICE_SERIES", "allocateInvoiceNumber", "bankFileManifestDigest", "bankResultLifecyclePolicy", "candidateWorked", "creditReason", "issueInvoice", "listTransferInvoices", "operatorFinanceGate", "resolveInvoice", "transferInvoiceForLine"]);
+  assert.deepEqual(Object.keys(billing).sort(), ["CREDIT_REASON_MAX", "FINANCE_CONTRACT_STATUSES", "FINANCE_SETTLED_STATUSES", "FINANCE_TRANSFER_STATUSES", "PAY_HISTORY_CALCULATION_VERSION", "PAY_HISTORY_PAGE_SIZE", "PostgresBankFileBatchStore", "PostgresBankResultStore", "PostgresBillingAccountStore", "PostgresFinanceContractReads", "PostgresFinanceSettledReads", "PostgresFinanceTransferReads", "PostgresLegacyInvoiceStore", "PostgresOrgRegistry", "PostgresPayHistoryReads", "PostgresTransferInvoiceEffects", "PostgresTransferInvoiceReads", "PostgresTransferInvoiceVoids", "TRANSFER_INVOICE_SERIES", "allocateInvoiceNumber", "bankFileManifestDigest", "bankFilePayeesDigest", "bankResultLifecyclePolicy", "candidateWorked", "creditReason", "issueInvoice", "listTransferInvoices", "operatorFinanceGate", "resolveInvoice", "transferInvoiceForLine"]);
 });
 
 test("PREP_ROOT_SAME root database exports are the unchanged golden set and identical area objects", async () => {

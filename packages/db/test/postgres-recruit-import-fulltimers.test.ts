@@ -35,7 +35,6 @@ test("RECRUIT_IMPORT_FULLTIMERS: a planned full-timer is inserted once, a re-run
   const row = legacy();
   const plan = planOf([row], [{ fulltimer_tags_id: 1, fulltimer_uuid: row.fulltimer_uuid, tag: "retail" }]);
   assert.equal(plan.fulltimers.length, 1);
-  const outboxBefore = (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM recruit_outbox")).rows[0]!.n;
   assert.deepEqual(await store.importFulltimers(plan.fulltimers), { inserted: 1, unchanged: 0, conflicts: [], refused: [] });
   const { rows } = await pool.query("SELECT name, gender, employed, driving_licence, tags, legacy_cv_reference, legacy_digest, created_at, created_by_principal_id FROM recruit_fulltimers WHERE legacy_fulltimer_uuid = $1", [row.fulltimer_uuid]);
   assert.equal(rows.length, 1);
@@ -50,8 +49,8 @@ test("RECRUIT_IMPORT_FULLTIMERS: a planned full-timer is inserted once, a re-run
   assert.deepEqual(r.conflicts, [{ legacyUuid: row.fulltimer_uuid, existingDigest: plan.fulltimers[0]!.digest, incomingDigest: changed[0]!.digest }]);
   const kept = await pool.query("SELECT expected_salary FROM recruit_fulltimers WHERE legacy_fulltimer_uuid = $1", [row.fulltimer_uuid]);
   assert.equal(kept.rows[0].expected_salary, "500");
-  // Imported history writes nothing to the outbox.
-  assert.equal((await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM recruit_outbox")).rows[0]!.n, outboxBefore);
+  // Imported history writes nothing to the outbox: no row names this record (scoped, since other suites write theirs concurrently).
+  assert.equal((await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM recruit_outbox WHERE subject_id IN (SELECT id FROM recruit_fulltimers WHERE legacy_fulltimer_uuid = $1)", [row.fulltimer_uuid])).rows[0]!.n, 0);
 });
 
 test("RECRUIT_IMPORT_FULLTIMERS_DUPLICATE: a live record with the same name or phone refuses the import row; the batch goes on", async () => {

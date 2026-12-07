@@ -53,6 +53,8 @@ const ap = (requestUuid: string, extra: Record<string, unknown> = {}) => ({
   application_uuid: `ap-${randomUUID()}`, request_uuid: requestUuid, candidate_id: 41, fulltimer_uuid: null, status: 0,
   created_at: "2024-03-02 10:00:00", updated_at: "2024-03-03 11:00:00", ...extra,
 });
+/** Outbox rows on this file's own company only: other suites write theirs concurrently, so a global count would race. */
+const OWN_OUTBOX = "SELECT count(*)::int AS n FROM recruit_outbox o JOIN recruit_requests r ON r.id = o.request_id WHERE r.org_id = $1";
 const count = async (sql: string, params: unknown[] = []) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
 const requestId = async (uuid: string) => (await pool.query("SELECT id FROM recruit_requests WHERE legacy_request_uuid = $1", [uuid])).rows[0].id as string;
 
@@ -63,7 +65,7 @@ test("RECRUIT_IMPORT_APPLICATIONS: each application is read-only history with le
   const rows = [ap(request.legacyUuid), ap(request.legacyUuid, { candidate_id: 42, status: 1 }), ap(request.legacyUuid, { candidate_id: 43, status: 2 }), ap(request.legacyUuid, { candidate_id: 44, status: 3 })];
   const plan = planApplications(rows, people, applicationParents([request]));
   assert.deepEqual(plan.issues, []);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   const r = await store.importApplications(plan.applications);
   assert.deepEqual([r.inserted, r.unchanged, r.conflicts, r.refused], [4, 0, [], []]);
   const stored = (await pool.query(`SELECT person_principal_id AS who, status, legacy_status, decided_by_principal_id AS by, created_at, decided_at
@@ -74,7 +76,7 @@ test("RECRUIT_IMPORT_APPLICATIONS: each application is read-only history with le
     [a, "applied", 0, null, created, null], [b, "accepted", 1, null, created, decided], [c, "accepted", 2, null, created, decided], [d, "rejected", 3, null, created, decided],
   ].sort());
   // History, not action: no outbox row and no pipeline card, even for an accepted application.
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   assert.equal(await count("SELECT count(*)::int AS n FROM recruit_pipeline_cards WHERE request_id = $1", [await requestId(request.legacyUuid)]), 0);
   // A re-run is unchanged; another digest for a stored uuid is held, never overwritten.
   assert.equal((await store.importApplications(plan.applications)).unchanged, 4);
@@ -130,14 +132,14 @@ test("RECRUIT_IMPORT_APPLICATION_READ_ONLY: an imported application is history t
   const view = openRequestView(row);
   assert.deepEqual([view.application, view.canApply], [{ applicationId: open, status: "applied", imported: true, legacyStatus: 0 }, false]);
   assert.equal((await applications.openRequest(applicant, reqId))!.application_imported, true);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   assert.deepEqual(await applications.apply(applicant, reqId), { kind: "duplicate", applicationId: open });
   // Staff read the request's applications as imported history, and no one decides one.
   const lead = await person([{ orgId: OPS_ORG, role: "admin", scope: "subtree" }, { orgId: OPS_ORG, role: "staff", scope: "subtree" }]);
   const forRequest = (await applications.forRequest(lead, reqId))!;
   assert.deepEqual([forRequest.imported, forRequest.canDecide, forRequest.applications.map((x) => `${x.status}:${x.legacy_status}`).sort()], [true, false, ["accepted:2", "applied:0"]]);
   for (const to of ["accepted", "rejected"] as const) assert.deepEqual(await applications.decide(lead, open, to), { kind: "request_not_open" }, to);
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   // No writer changes it, by any column; the reconcile sees a change made with the rules off.
   for (const sql of ["UPDATE recruit_request_applications SET status = 'accepted', decided_at = now() WHERE id = $1",
     "UPDATE recruit_request_applications SET legacy_digest = repeat('1', 64) WHERE id = $1"]) {
