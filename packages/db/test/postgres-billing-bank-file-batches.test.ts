@@ -17,6 +17,21 @@ const url = process.env.DATABASE_URL;
 let admin: pg.Pool, pool: pg.Pool, schema: string, stores: Record<string, string>;
 const decision = (g: Parameters<typeof transferInvoiceVoidDecision>[0], org: string, up: readonly string[]) => transferInvoiceVoidDecision(g, org, up, DEFAULT_OPERATOR_ORG_IDS);
 const batches = () => new PostgresBankFileBatchStore(pool, operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE), decision);
+/** A store that also knows the given formats: tests only, to prove the boundary with a format of their own. */
+const batchesWith = (formats: readonly BankFileFormat[]) => new PostgresBankFileBatchStore(pool, operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE), decision, formats);
+// A format that exists in this test only, to prove the boundary; not a bank format.
+const fixture = (over: Partial<{ total: string; count: number; files: { name: string; mediaType: string; bytes: Uint8Array }[]; hold: string; fail: boolean }> = {}): BankFileFormat => ({
+  id: "test-only", version: "1",
+  render: (i: BankFileRenderInput) => {
+    if (over.fail) throw new Error("boom");
+    if (over.hold !== undefined) return { kind: "hold", reason: over.hold };
+    const text = `H,${i.facts.serial},${i.facts.effectiveDate}\n` + i.lines.map((l, n) => `${l.position},${i.payees[n]!.iban},${l.candidateTotal}\n`).join("");
+    return { kind: "rendered", lineCount: over.count ?? i.lines.length, candidateTotal: over.total ?? i.candidateTotal,
+      files: over.files ?? [{ name: `T${i.facts.serial}.txt`, mediaType: "text/plain; charset=utf-8", bytes: new TextEncoder().encode(text) }] };
+  },
+});
+const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)::text AS d")).rows[0]!.d;
+const testFacts = async () => ({ formatId: "test-only", formatVersion: "1", effectiveDate: await kuwaitToday() });
 const allow: PayLifecyclePolicy = { authorize: async () => true, unassignedPersonIds: async () => [] };
 const lifecycle = () => new TransferLifecycleService(new PostgresTransferLifecycleStore(pool, allow, new PostgresTransferInvoiceEffects()), () => new Date());
 const C1 = "00000000-0000-4000-8000-000000000001", C2 = "00000000-0000-4000-8000-000000000002", C3 = "00000000-0000-4000-8000-000000000003";
@@ -258,6 +273,8 @@ test("BANK_FILE_PAYEES_FREEZE every line's payee is frozen once, all or none, fr
   assert.deepEqual(await batches().freezePayees("fin", decId, C2), { kind: "refused", code: "command_conflict" }, "a freeze's id is one manifest's");
   await details("w1", BANK_B, IBAN_3, "Someone Else");
   assert.deepEqual(await batches().payees("fin", m.batchId), p, "a frozen payee is not the profile as it is now");
+  assert.deepEqual(await batches().renderInput("fin", m.batchId), { kind: "refused", code: "facts_missing" });
+  assert.equal((await batchesWith([fixture()]).freezeFacts("fin", m.batchId, await testFacts(), C6)).kind, "frozen");
   const ready = await batches().renderInput("fin", m.batchId);
   assert.deepEqual(ready.kind === "ready" && [ready.input.payees, ready.input.payeesSha256, ready.input.lines, ready.input.candidateTotal],
     [p.payees, p.payeesSha256, m.lines, "15.250"], "a render reads the snapshot and the manifest, the candidate's amounts, never the company's");
@@ -349,38 +366,206 @@ test("BANK_FILE_RENDER no format is approved, so every render holds; a format's 
   await details("w2", BANK_B, IBAN_2, "Synthetic Two");
   const m = await prepared("T-nov", [["L-a", "w1", "10.125"], ["L-b", "w2", "20.005"]], C1);
   assert.equal((await batches().freezePayees("fin", m.batchId, C2)).kind, "frozen");
+  assert.equal((await batchesWith([fixture()]).freezeFacts("fin", m.batchId, await testFacts(), C3)).kind, "frozen");
   const ready = await batches().renderInput("fin", m.batchId);
   const input = ready.kind === "ready" ? ready.input : assert.fail(JSON.stringify(ready));
   assert.equal(APPROVED_BANK_FILE_FORMATS.length, 0, "section 7 holds every bank format");
-  assert.deepEqual(renderBankFile(APPROVED_BANK_FILE_FORMATS, "legacy-abk-fhr-apo", "1", input), { kind: "hold", code: "format_not_approved" });
-  // A format that exists in this test only, to prove the boundary; not a bank format.
-  const fixture = (over: Partial<{ total: string; count: number; files: { name: string; mediaType: string; bytes: Uint8Array }[]; hold: string; fail: boolean }> = {}): BankFileFormat => ({
-    id: "test-only", version: "1",
-    render: (i: BankFileRenderInput) => {
-      if (over.fail) throw new Error("boom");
-      if (over.hold !== undefined) return { kind: "hold", reason: over.hold };
-      const text = i.lines.map((l, n) => `${l.position},${i.payees[n]!.iban},${l.candidateTotal}\n`).join("");
-      return { kind: "rendered", lineCount: over.count ?? i.lines.length, candidateTotal: over.total ?? i.candidateTotal,
-        files: over.files ?? [{ name: `T-${i.batchId.slice(0, 8)}.txt`, mediaType: "text/plain; charset=utf-8", bytes: new TextEncoder().encode(text) }] };
-    },
-  });
-  const rendered = renderBankFile([fixture()], "test-only", "1", input);
-  const text = `1,${IBAN_1},10.125\n2,${IBAN_2},20.005\n`;
+  assert.deepEqual(await batches().render("fin", m.batchId), { kind: "hold", code: "format_not_approved" }, "the store renders with the canonical approved formats only");
+  assert.deepEqual(renderBankFile(APPROVED_BANK_FILE_FORMATS, input), { kind: "hold", code: "format_not_approved" });
+  const rendered = await batchesWith([fixture()]).render("fin", m.batchId);
+  const text = `H,1,${input.facts.effectiveDate}\n1,${IBAN_1},10.125\n2,${IBAN_2},20.005\n`;
   assert.deepEqual(rendered.kind === "rendered" && [rendered.formatId, rendered.formatVersion, rendered.lineCount, rendered.candidateTotal,
-    rendered.files.map((f) => [f.mediaType, new TextDecoder().decode(f.bytes), f.sha256])],
-  ["test-only", "1", 2, "30.130", [["text/plain; charset=utf-8", text, createHash("sha256").update(text).digest("hex")]]]);
-  assert.deepEqual(renderBankFile([fixture()], "test-only", "2", input), { kind: "hold", code: "format_not_approved" }, "the approved version only");
-  assert.deepEqual(renderBankFile([fixture({ total: "30.13" })], "test-only", "1", input), { kind: "hold", code: "format_mismatch" }, "a total that is not the manifest's, to the digit");
-  assert.deepEqual(renderBankFile([fixture({ count: 1 })], "test-only", "1", input), { kind: "hold", code: "format_mismatch" }, "a count that is not the manifest's");
+    rendered.files.map((f) => [f.name, f.mediaType, new TextDecoder().decode(f.bytes), f.sha256])],
+  ["test-only", "1", 2, "30.130", [["T1.txt", "text/plain; charset=utf-8", text, createHash("sha256").update(text).digest("hex")]]],
+  "the serial and effective date come from the frozen facts");
+  assert.deepEqual(renderBankFile([fixture()], { ...input, facts: { ...input.facts, formatVersion: "2" } }), { kind: "hold", code: "format_not_approved" }, "the approved version only");
+  assert.deepEqual(renderBankFile([fixture({ total: "30.13" })], input), { kind: "hold", code: "format_mismatch" }, "a total that is not the manifest's, to the digit");
+  assert.deepEqual(renderBankFile([fixture({ count: 1 })], input), { kind: "hold", code: "format_mismatch" }, "a count that is not the manifest's");
   const bytes = new Uint8Array([1]);
   for (const files of [[], [{ name: "../x", mediaType: "text/plain", bytes }], [{ name: "a.txt", mediaType: "text/plain", bytes }, { name: "a.txt", mediaType: "text/plain", bytes }],
     [{ name: "a.txt", mediaType: "text/plain", bytes: new Uint8Array() }], [{ name: "a.txt", mediaType: "Text/Plain", bytes }]]) {
-    assert.deepEqual(renderBankFile([fixture({ files })], "test-only", "1", input), { kind: "hold", code: "format_mismatch" }, JSON.stringify(files));
+    assert.deepEqual(renderBankFile([fixture({ files })], input), { kind: "hold", code: "format_mismatch" }, JSON.stringify(files));
   }
-  assert.deepEqual(renderBankFile([fixture({ hold: "no_debit_account" })], "test-only", "1", input), { kind: "hold", code: "format_hold", reason: "no_debit_account" });
-  assert.deepEqual(renderBankFile([fixture({ hold: "IBAN KW81..." })], "test-only", "1", input), { kind: "hold", code: "format_failed" }, "a hold reason is a code, never data");
-  assert.deepEqual(renderBankFile([fixture({ fail: true })], "test-only", "1", input), { kind: "hold", code: "format_failed" });
-  assert.deepEqual(renderBankFile([fixture()], "test-only", "1", { ...input, payees: input.payees.slice(1) }), { kind: "hold", code: "input_mismatch" });
-  assert.deepEqual(renderBankFile([fixture()], "test-only", "1", { ...input, payees: [...input.payees].reverse() }), { kind: "hold", code: "input_mismatch" });
+  assert.deepEqual(renderBankFile([fixture({ hold: "no_debit_account" })], input), { kind: "hold", code: "format_hold", reason: "no_debit_account" });
+  assert.deepEqual(renderBankFile([fixture({ hold: "IBAN KW81..." })], input), { kind: "hold", code: "format_failed" }, "a hold reason is a code, never data");
+  assert.deepEqual(renderBankFile([fixture({ fail: true })], input), { kind: "hold", code: "format_failed" });
+  assert.deepEqual(renderBankFile([fixture()], { ...input, payees: input.payees.slice(1) }), { kind: "hold", code: "input_mismatch" });
+  assert.deepEqual(renderBankFile([fixture()], { ...input, payees: [...input.payees].reverse() }), { kind: "hold", code: "input_mismatch" });
   assert.equal((await pool.query("SELECT status FROM pay_transfers WHERE id='T-nov'")).rows[0].status, "locked", "rendering does not mark the transfer sent");
+  await batches().void("fin", m.batchId, C4());
+  assert.deepEqual(await batchesWith([fixture()]).render("fin", m.batchId), { kind: "refused", code: "voided" });
+});
+
+test("BANK_FILE_FACTS a file's format, serial and effective date are frozen once after its payees, in an approved format only; serials never repeat", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const store = batchesWith([fixture()]);
+  const today = await kuwaitToday();
+  const m = await prepared("T-nov", [["L-a", "w1", "1.000"]], C1);
+  assert.deepEqual(await store.freezeFacts("fin", m.batchId, await testFacts(), C3), { kind: "refused", code: "not_frozen" }, "payees first");
+  assert.equal((await store.freezePayees("fin", m.batchId, C2)).kind, "frozen");
+  assert.deepEqual(await batches().freezeFacts("fin", m.batchId, await testFacts(), C3), { kind: "refused", code: "format_not_approved" }, "no format is approved");
+  assert.deepEqual(await store.freezeFacts("fin", m.batchId, { ...await testFacts(), formatVersion: "2" }, C3), { kind: "refused", code: "format_not_approved" });
+  const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+  assert.deepEqual(await store.freezeFacts("fin", m.batchId, { ...await testFacts(), effectiveDate: yesterday }, C3), { kind: "refused", code: "date_passed" }, "no earlier than today in Kuwait");
+  for (const effectiveDate of ["2026-02-30", "26-01-01", ""]) {
+    assert.deepEqual(await store.freezeFacts("fin", m.batchId, { ...await testFacts(), effectiveDate }, C3), { kind: "refused", code: "invalid_input" }, effectiveDate);
+  }
+  const frozen = await store.freezeFacts("fin", m.batchId, await testFacts(), C3);
+  const f = frozen.kind === "frozen" ? frozen.facts : assert.fail(JSON.stringify(frozen));
+  assert.deepEqual([f.batchId, f.formatId, f.formatVersion, f.serial, f.effectiveDate, f.frozenBy], [m.batchId, "test-only", "1", 1, today, "fin"]);
+  assert.deepEqual(await store.freezeFacts("fin", m.batchId, await testFacts(), C3), frozen, "the same command returns the same facts");
+  const later = new Date(Date.parse(`${today}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  assert.deepEqual(await store.freezeFacts("fin", m.batchId, { ...await testFacts(), effectiveDate: later }, C3), { kind: "refused", code: "command_conflict" }, "the same id for other facts");
+  assert.deepEqual(await store.freezeFacts("fin", m.batchId, await testFacts(), C5), { kind: "refused", code: "already_frozen" });
+  assert.deepEqual(await store.facts("fin", m.batchId), f);
+  assert.deepEqual(await batches().void("fin", m.batchId, C3), { kind: "refused", code: "command_conflict" }, "a facts id is not a void's");
+  assert.deepEqual(await store.freezeFacts("fin", m.batchId, await testFacts(), C1), { kind: "refused", code: "command_conflict" }, "a prepare's id is not a facts'");
+  const n = await prepared("T-dec", [["L-d", "w1", "2.000"]], C5);
+  assert.deepEqual(await store.freezePayees("fin", n.batchId, C3), { kind: "refused", code: "command_conflict" }, "a facts id is not a freeze's");
+  assert.equal((await store.freezePayees("fin", n.batchId, C6)).kind, "frozen");
+  assert.deepEqual(await store.freezeFacts("fin", n.batchId, await testFacts(), C6), { kind: "refused", code: "command_conflict" }, "a freeze's id is not a facts'");
+  assert.deepEqual(await store.freezeFacts("fin", n.batchId, await testFacts(), C3), { kind: "refused", code: "command_conflict" }, "a facts id is one manifest's");
+  const second = await store.freezeFacts("fin", n.batchId, { ...await testFacts(), effectiveDate: later }, C7);
+  assert.deepEqual(second.kind === "frozen" && [second.facts.serial, second.facts.effectiveDate], [2, later], "the next serial");
+  await batches().void("fin", n.batchId, C4());
+  const o = await prepared("T-jan", [["L-j", "w1", "3.000"]], C4());
+  assert.equal((await store.freezePayees("fin", o.batchId, C4())).kind, "frozen");
+  await act("T-jan", "payment_sent");
+  assert.deepEqual(await store.freezeFacts("fin", o.batchId, await testFacts(), C4()), { kind: "refused", code: "transfer_changed" }, "not once gone to the bank");
+  const q = await prepared("T-feb", [["L-q", "w1", "4.000"]], C4());
+  assert.equal((await store.freezePayees("fin", q.batchId, C4())).kind, "frozen");
+  await batches().void("fin", q.batchId, C4());
+  assert.deepEqual(await store.freezeFacts("fin", q.batchId, await testFacts(), C4()), { kind: "refused", code: "voided" });
+  for (const who of ["cfin", "staff", "w1"]) {
+    assert.equal(await store.facts(who, m.batchId), null, who);
+    assert.deepEqual(await store.freezeFacts(who, q.batchId, await testFacts(), C4()), { kind: "refused", code: "not_found" }, who);
+    assert.deepEqual(await store.render(who, m.batchId), { kind: "refused", code: "not_found" }, who);
+  }
+});
+
+test("BANK_FILE_FACTS_DB the facts table refuses a stale, skipped, early or edited fact whoever writes", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const store = batchesWith([fixture()]);
+  const today = await kuwaitToday();
+  const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+  const ready = async (id: string, command: string) => {
+    const b = await prepared(id, [[`L-${id}`, "w1", "1.000"]], command);
+    assert.equal((await store.freezePayees("fin", b.batchId, randomUUID())).kind, "frozen");
+    return b.batchId;
+  };
+  const put = (batch: string, serial: number, date = today) => pool.query(
+    "INSERT INTO pay_bank_file_batch_facts(batch_id,command_id,format_id,format_version,serial,effective_date,frozen_by) VALUES($1,$2,'test-only','1',$3,$4,'fin')",
+    [batch, randomUUID(), serial, date]);
+  const refused = { code: "55000" };
+  const a = await ready("T-a", C1);
+  await assert.rejects(put(a, 2), refused, "a serial that skips");
+  await assert.rejects(put(a, 0), refused, "no serial below one");
+  await assert.rejects(put(a, 1, yesterday), refused, "an effective date already past");
+  await put(a, 1);
+  await assert.rejects(put(a, 2), { code: "23505" }, "frozen once");
+  const b = await ready("T-b", C2);
+  await assert.rejects(put(b, 1), refused, "a serial used before");
+  const unfrozen = await prepared("T-c", [["L-T-c", "w1", "1.000"]], C3);
+  await assert.rejects(put(unfrozen.batchId, 2), { code: "23503" }, "not before the payees are frozen");
+  await act("T-b", "payment_sent");
+  await assert.rejects(put(b, 2), refused, "not once the transfer has gone to the bank");
+  const d = await ready("T-d", C5);
+  await pool.query("UPDATE pay_bank_file_batches SET void_command_id=$2, void_reason='prepared_in_error', voided_by='fin', voided_at=now() WHERE id=$1", [d, randomUUID()]);
+  await assert.rejects(put(d, 2), refused, "not for a voided manifest");
+  await assert.rejects(pool.query("UPDATE pay_bank_file_batch_facts SET effective_date=effective_date + 1 WHERE batch_id=$1", [a]), refused);
+  await assert.rejects(pool.query("DELETE FROM pay_bank_file_batch_facts WHERE batch_id=$1", [a]), refused);
+  await assert.rejects(pool.query("TRUNCATE pay_bank_file_batch_facts"), refused);
+});
+
+test("BANK_FILE_FACTS_RACE a void racing a freeze or facts: void first leaves nothing frozen, freeze first stays history and renders nothing; serials stay unique", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const store = batchesWith([fixture()]);
+  const today = await kuwaitToday();
+  const waiting = async () => {
+    for (let i = 0; i < 100; i++) {
+      if ((await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0].n > 0) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.fail("the second writer never waited");
+  };
+  // Opens a transaction that does `first` and holds it while `second` starts, then commits it whether or not `second`
+  // waited, so a failing run never leaves a transaction open.
+  const race = async <T>(first: string, args: unknown[], second: () => Promise<T>) => {
+    const c = await pool.connect();
+    await c.query("BEGIN");
+    await c.query(first, args);
+    const contender = second();
+    contender.catch(() => undefined);
+    try { await waiting(); } finally { await c.query("COMMIT"); c.release(); }
+    return contender;
+  };
+  const VOID = "UPDATE pay_bank_file_batches SET void_command_id=$2, void_reason='prepared_in_error', voided_by='fin', voided_at=now() WHERE id=$1";
+  const put = (batch: string, serial: number) => pool.query(
+    "INSERT INTO pay_bank_file_batch_facts(batch_id,command_id,format_id,format_version,serial,effective_date,frozen_by) VALUES($1,$2,'test-only','1',$3,$4,'fin')",
+    [batch, randomUUID(), serial, today]);
+  // A whole, valid freeze written straight to the tables: only a void can make the database refuse it.
+  const freezeRow = async (batch: string) => {
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("INSERT INTO pay_bank_file_payee_freezes(batch_id,command_id,payee_count,payees_sha256,frozen_by) VALUES($1,$2,1,$3,'fin')", [batch, randomUUID(), "0".repeat(64)]);
+      await c.query(`INSERT INTO pay_bank_file_payees(batch_id,position,bank_id,bank_name,swift_code,iban_bank_code,abk_code,transfer_type,iban,beneficiary_name)
+        SELECT $1, s.* FROM pay_bank_file_payee_source($1) s`, [batch]);
+      await c.query("COMMIT");
+    } catch (error) { await c.query("ROLLBACK"); throw error; } finally { c.release(); }
+  };
+
+  // Void first, straight to the table and not yet committed: a facts insert waits for it, then refuses.
+  const a = await prepared("T-a", [["L-a", "w1", "1.000"]], C1);
+  assert.equal((await store.freezePayees("fin", a.batchId, randomUUID())).kind, "frozen");
+  await assert.rejects(race(VOID, [a.batchId, randomUUID()], () => put(a.batchId, 1)), { code: "55000" }, "facts never land on a manifest voided first");
+  // The same for a payee freeze.
+  const b = await prepared("T-b", [["L-b", "w1", "1.000"]], C2);
+  await assert.rejects(race(VOID, [b.batchId, randomUUID()], () => freezeRow(b.batchId)), { code: "55000" }, "payees never freeze on a manifest voided first");
+  // And through the store: a void first means the facts command is refused, with nothing written.
+  const c = await prepared("T-c", [["L-c", "w1", "1.000"]], C3);
+  assert.equal((await store.freezePayees("fin", c.batchId, randomUUID())).kind, "frozen");
+  const chosen = await testFacts();
+  assert.deepEqual(await race(VOID, [c.batchId, randomUUID()], () => store.freezeFacts("fin", c.batchId, chosen, C5)), { kind: "refused", code: "voided" });
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM pay_bank_file_batch_facts")).rows[0].n, 0);
+
+  // Facts first, not yet committed: the void waits, then voids; the facts stay as history and render nothing.
+  const d = await prepared("T-d", [["L-d", "w1", "1.000"]], C6);
+  assert.equal((await store.freezePayees("fin", d.batchId, randomUUID())).kind, "frozen");
+  await race("INSERT INTO pay_bank_file_batch_facts(batch_id,command_id,format_id,format_version,serial,effective_date,frozen_by) VALUES($1,$2,'test-only','1',1,$3,'fin')",
+    [d.batchId, randomUUID(), today], () => pool.query(VOID, [d.batchId, randomUUID()]));
+  assert.equal((await store.facts("fin", d.batchId))?.serial, 1, "the facts stay as history");
+  assert.deepEqual(await store.render("fin", d.batchId), { kind: "refused", code: "voided" }, "and nothing renders from them");
+
+  // Simultaneous allocations through the store: no deadlock, and the serials are the next two, once each.
+  const e = await prepared("T-e", [["L-e", "w1", "1.000"]], C7);
+  const g = await prepared("T-g", [["L-g", "w1", "1.000"]], randomUUID());
+  for (const x of [e, g]) assert.equal((await store.freezePayees("fin", x.batchId, randomUUID())).kind, "frozen");
+  const both = await Promise.allSettled([e, g].map(async (x) => store.freezeFacts("fin", x.batchId, await testFacts(), randomUUID())));
+  assert.deepEqual(both.map((r) => r.status === "fulfilled" && r.value.kind === "frozen" ? r.value.facts.serial : "failed").sort(), [2, 3]);
+
+  // Two direct writers: the second waits for the first's serial mutex, then takes the next serial. No deadlock.
+  const ready = async (name: string) => {
+    const x = await prepared(name, [[`L-${name}`, "w1", "1.000"]], randomUUID());
+    assert.equal((await store.freezePayees("fin", x.batchId, randomUUID())).kind, "frozen");
+    return x.batchId;
+  };
+  const FACT = "INSERT INTO pay_bank_file_batch_facts(batch_id,command_id,format_id,format_version,serial,effective_date,frozen_by) VALUES($1,$2,'test-only','1',$3,$4,'fin')";
+  const [h, i] = [await ready("T-h"), await ready("T-i")];
+  await race(FACT, [h, randomUUID(), 4, today], () => put(i, 5));
+  // A direct writer first, then the store: the store waits and takes the serial after it.
+  const [j, k] = [await ready("T-j"), await ready("T-k")];
+  const after = await race(FACT, [j, randomUUID(), 6, today], () => store.freezeFacts("fin", k, chosen, randomUUID()));
+  assert.equal(after.kind === "frozen" ? after.facts.serial : after.kind, 7);
+  // The store and a direct writer at once, in either order: never a deadlock; a direct writer that guessed a serial
+  // already taken is refused, and the serials stay 1..n with none twice.
+  const [m, n] = [await ready("T-m"), await ready("T-n")];
+  const mixed = await Promise.allSettled([store.freezeFacts("fin", m, chosen, randomUUID()), put(n, 9)]);
+  for (const r of mixed) if (r.status === "rejected") assert.equal((r.reason as { code?: string }).code, "55000", "a mixed pair never deadlocks");
+  const serials = (await pool.query("SELECT serial FROM pay_bank_file_batch_facts ORDER BY serial")).rows.map((r) => r.serial);
+  assert.deepEqual(serials, serials.map((_, x) => x + 1), "serials run 1..n with no gap and none twice");
+  assert.ok(serials.length >= 8);
 });
