@@ -1688,6 +1688,11 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.match(contract.acceptance, /operator-admin semantics are untouched/, "SHU-224: SHU-887 keeps operator-admin semantics");
     for (const token of ["DENIED_SCOPE", "STALE", "ORIGIN", "INELIGIBLE"]) assert.match(contract.acceptance.split(`AMACCEPT_${token}:`)[1].split(/\(\d\) AMACCEPT_|Every fixture is isolated/)[0], /read (?:immediately )?before .* deep-equals/, `SHU-224: SHU-887's ${token} refusal compares stored state before and after`);
     assert.match(contract.acceptance, /Every fixture is isolated/, "SHU-224: SHU-887 keeps fixtures isolated");
+    const isolation = contract.acceptance.split("Every fixture is isolated")[1];
+    assert.match(isolation, /^, with one named exemption: the operator organization is the pre-existing operator organization id from DEFAULT_OPERATOR_ORG_IDS, used as it is and never given a suffix/, "SHU-224: SHU-887 exempts only the pre-existing operator organization from the randomUUID rule");
+    assert.match(isolation, /never updates, renames or deletes it/, "SHU-224: SHU-887 never changes the operator organization row");
+    assert.match(isolation, /Every organization the test creates \(the fixture company and any other\) and every principal carries a fresh randomUUID suffix/, "SHU-224: SHU-887 requires unique ids for every created organization and principal");
+    assert.doesNotMatch(isolation, /every organization and principal id carries/, "SHU-224: SHU-887 no longer demands a suffix on the fixed operator organization");
     assert.match(contract.brief, /names the candidate revision, the full SHA of the commit the tests ran at, and names the main base separately/, "SHU-224: SHU-887 pins the candidate revision and the main base separately");
     assert.match(contract.brief, /a real browser or device check of the form and the operator's release sign-off/, "SHU-224: SHU-887 leaves the browser check and release sign-off as evidence still needed");
     assert.match(contract.brief, /No bulk-read change/, "SHU-224: SHU-887 changes no bulk read");
