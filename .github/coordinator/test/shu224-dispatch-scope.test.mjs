@@ -254,7 +254,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   const config = JSON.parse(fs.readFileSync(new URL("../config.json", import.meta.url), "utf8"));
   assert.equal(config.enable_dispatch, false);
   assert.deepEqual(Object.keys(config.dispatch_scope), ["issue_ids"]);
-  assert.deepEqual(config.dispatch_scope.issue_ids, ["SHU-871", "SHU-872", "SHU-887"], "SHU-224: the scope names the current card queue (SHU-312): the landed SHU-871 and SHU-872 stay, passed over as landed, and SHU-887 (account manager journey acceptance, a test-only db test, OR-09) follows; SHU-873, stopped and redone outside the box, is not in the scope");
+  assert.deepEqual(config.dispatch_scope.issue_ids, ["SHU-871", "SHU-872", "SHU-873", "SHU-887"], "SHU-224: the scope appends to the installed queue (SHU-312, Velocity A3): the installed SHU-871, SHU-872 and SHU-873 stay in order (two landed, SHU-873 stopped and redone outside the box, its stopped claim carried over), and SHU-887 (account manager journey acceptance, a test-only db test, OR-09) is appended");
   const after = (id) => config.card_lanes.find((lane) => lane.id === id).after;
   // Only the real waits: the box keeps cards that share files apart by itself
   // (Velocity A), so no card waits on another just to stay off its files.
@@ -1669,7 +1669,8 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   // 7467668182): one new db test drives the account manager journey through
   // the real gateway and Postgres with the production role model. It is
   // test-only, so its one allowed path is that test and nothing else.
-  assert.ok(!queued.includes("SHU-873"), "SHU-224: the stopped SHU-873 is not dispatched again");
+  assert.deepEqual(queued.slice(0, 3), ["SHU-871", "SHU-872", "SHU-873"], "SHU-224: the installed queue stays first and in order, so the install is an append (card-install keeps its stopped SHU-873 claim, which is passed over, never dispatched again)");
+  assert.equal(queued.indexOf("SHU-887"), 3, "SHU-224: SHU-887 is the one appended card");
   {
     const id = "SHU-887", lane = config.card_lanes.find((entry) => entry.id === id), contract = contracts[id];
     assert.equal(lane.after, undefined, "SHU-224: SHU-887 waits on nothing");
@@ -1700,7 +1701,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.doesNotMatch(contract.brief.replace(/Never call the result verified, a verified release or release-ready|Never the word verified for this evidence/g, ""), /\bverified\b/i, "SHU-224: SHU-887 never calls its evidence verified");
     assert.doesNotMatch(contract.brief, /git fetch|origin coordinator/, "SHU-224: SHU-887 never asks for the network");
   }
-  assert.deepEqual(queued, ["SHU-871", "SHU-872", "SHU-887"]);
+  assert.deepEqual(queued, ["SHU-871", "SHU-872", "SHU-873", "SHU-887"]);
   assert.deepEqual(config.card_lanes.slice(-1).map((entry) => entry.id), ["SHU-887"], "SHU-224: the refill 12 lane is appended last");
   assert.deepEqual(config.card_lanes.slice(-4, -1).map((entry) => entry.id), ["SHU-871", "SHU-872", "SHU-873"], "SHU-224: the refill 11 lanes stay where they were appended");
   assert.deepEqual(config.card_lanes.slice(-7, -4).map((entry) => entry.id), ["SHU-860", "SHU-861", "SHU-862"], "SHU-224: the refill 10 lanes stay where they were appended");
