@@ -13,7 +13,8 @@ const row: PeopleDirectoryRow = { principalId: "person-9", name: "Written Name",
 async function rig(t: TestContext, pages: string | undefined, readerIds: readonly string[] = ["person-1"]) {
   const reads: string[] = [];
   const readers = { async operatorReadAccess(id: string) { reads.push(id); return readerIds.includes(id); } };
-  const store: PeopleDirectoryStore = { async page() { return { rows: [row], total: 1 }; }, async person(id) { return id === row.principalId ? row : null; } };
+  const pageOptions: unknown[] = [];
+  const store: PeopleDirectoryStore = { async page(_query, _today, options) { pageOptions.push(options); return { rows: [row], total: 1 }; }, async person(id) { return id === row.principalId ? row : null; } };
   const parsed = parseOperatorReaderPages(pages);
   const server = await startRealProfileServer(t, { extend: (services) => {
     // As wireProfile: the reader is composed only when "people" is named.
@@ -24,7 +25,7 @@ async function rig(t: TestContext, pages: string | undefined, readerIds: readonl
   const call = (path: string, session?: string, accept = "text/html", method = "GET") => fetch(server.url + path, { method, redirect: "manual",
     headers: { accept, ...(session === undefined ? { cookie: server.cookie() } : { cookie: server.cookie(session) }), origin: "https://studenthub.test.invalid", "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded" },
     ...(method === "POST" ? { body: "q=x" } : {}) });
-  return { server, call, reads };
+  return { server, call, reads, pageOptions };
 }
 
 async function sameAsNobody(actual: Response, nobody: Response, message: string) {
@@ -48,6 +49,9 @@ test("A20_OPTIN_PEOPLE switched on, a read-only admin reads the people list, wit
   assert.equal(json.readerOnly, true);
   assert.equal("active" in json, false);
   assert.equal(json.total, 1);
+  // The reader row: only what the list shows, no person id, the nationality's name only.
+  assert.deepEqual(json.rows, [{ name: "Written Name", arabicName: null, workStatus: "active", nationality: null, detailsMissing: 0, civilState: "checked", imported: false, employeeId: "C00123", phoneLast4: "0000" }]);
+  assert.deepEqual(x.pageOptions, [{ readerSearch: true }, { readerSearch: true }], "the reader's searches are narrowed in the store");
 });
 
 test("A20_OPTIN_PEOPLE a read-only admin opens nothing else: person pages and every other method are the same as for someone with no access", async (t) => {
@@ -76,6 +80,8 @@ test("A20_OPTIN_PEOPLE staff keep the full list, a staff member who also holds t
   assert.deepEqual(json.active, { orgId: "root", role: "staff" });
   assert.equal((await x.call("/workspace/people/person-9")).status, 200, "the person page is live for staff");
   assert.deepEqual(x.reads, [], "staff never reach the reader table");
+  assert.deepEqual(x.pageOptions, [undefined, undefined], "staff search is unchanged");
+  assert.equal((json.rows as { principalId: string }[])[0]!.principalId, "person-9", "staff keep the full row");
 });
 
 test("A20_OPTIN_PEOPLE off by default, and the operations switch alone does not open it", async (t) => {

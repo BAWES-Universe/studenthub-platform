@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the access A-20 read-page evidence mutations");
 const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const store = new URL("../dist/access/postgres-access-grants-store.js", import.meta.url);
+const directory = new URL("../dist/postgres-people-directory-store.js", import.meta.url);
 const suite = fileURLToPath(built("packages/db/test/postgres-operator-reader-pages.test.js"));
 const mutations = [
   ["count a revoked row as read-only admin", "A20_EVIDENCE_PERSONAS", store,
@@ -17,6 +18,11 @@ const mutations = [
     "if (!readerOnly)", "if (false)"],
   ["link person pages for a read-only admin", "A20_EVIDENCE_FIELDS", built("apps/gateway/src/web-ui.js"),
     '${reader ? `<th scope="row">${e(r.name', '${false ? `<th scope="row">${e(r.name'],
+  ["search the reader's full phone", "A20_EVIDENCE_SEARCH", directory, "...classified, phone: null, handle: null,", "...classified, handle: null,"],
+  ["search the reader's profile handle", "A20_EVIDENCE_SEARCH", directory, "...classified, phone: null, handle: null,", "...classified, phone: null,"],
+  ["search more than the four shown digits", "A20_EVIDENCE_SEARCH", directory, "classified.phoneSuffix?.length === 4 ? classified.phoneSuffix : null", "classified.phoneSuffix"],
+  ["find the Universe name behind a written one", "A20_EVIDENCE_SEARCH", directory, "(NOT $15::boolean OR pp.display_name IS NULL)", "(NOT $15::boolean OR true)"],
+  ["give a read-only admin the staff row", "A20_EVIDENCE_FIELDS", built("apps/gateway/src/people-directory.js"), "rows: rows.map(peopleReaderRow)", "rows: rows"],
   ["let a read-only admin post to the operations page", "A20_EVIDENCE_ADJACENT", built("apps/gateway/src/reports/statistics-http.js"),
     'if (readerOnly && req.method !== "GET")\n        return notFound(req, res);', ""],
 ];

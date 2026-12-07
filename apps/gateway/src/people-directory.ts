@@ -1,7 +1,9 @@
 import type { AuthzStore } from "@studenthub/contracts";
 import type { SessionStore } from "@studenthub/login-contract";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
-import { PEOPLE_PAGE_SIZE, kuwaitDate, type PeopleDirectoryQuery, type PeopleDirectoryRow, type PeopleDirectoryStore } from "@studenthub/profile";
+import { PEOPLE_PAGE_SIZE, kuwaitDate, peopleReaderRow, type PeopleDirectoryQuery, type PeopleDirectoryRow, type PeopleDirectoryStore, type PeopleReaderRow } from "@studenthub/profile";
+/** A-20: a read-only admin searches only what their list shows (see the store's readerSearch). */
+const readerPage=(store:PeopleDirectoryStore,query:PeopleDirectoryQuery,today:string)=>store.page(query,today,{readerSearch:true});
 
 const KEYS=new Set(["q","status","nationality","civil","details","page"]);
 const STATUS=new Set(["not_looking","active","open_to_offers","unset"]),CIVIL=new Set(["none","waiting","rejected","expired","checked","recorded"]);
@@ -19,7 +21,9 @@ export function parsePeopleDirectoryQuery(params:URLSearchParams):PeopleDirector
 }
 const peopleStaffGrant=(grants:Awaited<ReturnType<AuthzStore["listGrantsForPrincipal"]>>)=>grants.find(g=>(g.role==="staff"||g.role==="admin")&&g.scope==="subtree"&&(DEFAULT_OPERATOR_ORG_IDS as readonly string[]).includes(g.orgId));
 export async function isPeopleStaff(authz:Pick<AuthzStore,"listGrantsForPrincipal">,principalId:string):Promise<boolean>{return Boolean(peopleStaffGrant(await authz.listGrantsForPrincipal(principalId)))}
-export type PeopleDirectoryBody={readonly rows:readonly PeopleDirectoryRow[];readonly total:number;readonly page:number;readonly pageSize:number;readonly query:PeopleDirectoryQuery;readonly countries:readonly {id:string;name:string}[];readonly active?:{readonly orgId:string;readonly role:"staff"|"admin"};readonly readerOnly?:true};
+type PeopleDirectoryPageFacts={readonly total:number;readonly page:number;readonly pageSize:number;readonly query:PeopleDirectoryQuery;readonly countries:readonly {id:string;name:string}[]};
+/** Staff get the full row and their context; a read-only admin (A-20) gets the reader row and readerOnly. */
+export type PeopleDirectoryBody=PeopleDirectoryPageFacts&({readonly rows:readonly PeopleDirectoryRow[];readonly active:{readonly orgId:string;readonly role:"staff"|"admin"};readonly readerOnly?:undefined}|{readonly rows:readonly PeopleReaderRow[];readonly active?:undefined;readonly readerOnly:true});
 export type PeopleDirectoryResult={status:200;body:PeopleDirectoryBody}|{status:400|401|404|503;body:{error:string}};
 export type PersonDetailResult={status:200;body:{readonly person:PeopleDirectoryRow;readonly active:{readonly orgId:string;readonly role:"staff"|"admin"}}}|{status:401|404|503;body:{error:string}};
 /** Principal ids as the staff person pages take them (the same shape as the message and email log pages). */
@@ -32,7 +36,7 @@ export function createPeopleDirectory(options:{sessions:Pick<SessionStore,"get">
     const session=sessionId?await options.sessions.get(sessionId):undefined;if(!session)return{status:401,body:{error:"unauthorized"}};
     const active=peopleStaffGrant(await options.authz.listGrantsForPrincipal(session.personId));const readerOnly=!active&&options.reader!==undefined&&await options.reader.isReaderOnly(session.personId);if(!active)if(!readerOnly)return{status:404,body:{error:"not_found"}};
     const query=parsePeopleDirectoryQuery(params);if(!query)return{status:400,body:{error:"invalid_people_query"}};
-    try{const [{rows,total},choices]=await Promise.all([options.store.page(query,kuwaitDate((options.now??(()=>new Date()))())),html?options.choices():Promise.resolve({countries:[]})]);return{status:200,body:{rows,total,page:query.page,pageSize:PEOPLE_PAGE_SIZE,query,countries:choices.countries.map(x=>({id:x.id,name:x.name})),...(active?{active:{orgId:active.orgId,role:active.role as "staff"|"admin"}}:{readerOnly:true as const})}}}catch{return{status:503,body:{error:"directory_unavailable"}}}
+    try{const [{rows,total},choices]=await Promise.all([readerOnly?readerPage(options.store,query,kuwaitDate((options.now??(()=>new Date()))())):options.store.page(query,kuwaitDate((options.now??(()=>new Date()))())),html?options.choices():Promise.resolve({countries:[]})]);const facts={total,page:query.page,pageSize:PEOPLE_PAGE_SIZE,query,countries:choices.countries.map(x=>({id:x.id,name:x.name}))};return{status:200,body:active?{...facts,rows,active:{orgId:active.orgId,role:active.role as "staff"|"admin"}}:{...facts,rows:rows.map(peopleReaderRow),readerOnly:true as const}}}catch{return{status:503,body:{error:"directory_unavailable"}}}
   },
   /** One person's directory facts for operator staff and admin; anyone else, a bad id or no such person is the same 404. */
   async person(sessionId,principalId){
