@@ -170,6 +170,7 @@ test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history
     "token.mac", "token.principalRef", "token.tokenId", "value",
   ]);
   const beforeAll = await assignments(fixtureOrgIds);
+  const beforeOrg = await state(f.organization.id);
   const confirm = await f.http.post(rootAdmin, "/workspace/account-manager/confirm", confirmFields);
   assert.equal(confirm.status, 303);
   assert.equal(confirm.headers.get("location"), `/workspace?org_id=${f.organization.id}&role=admin`);
@@ -179,7 +180,14 @@ test("AMACCEPT_CONFIRM_ONCE rendered confirm commits one manager and one history
   assert.deepEqual({ ...stored.events[0], receipt_ref: "receipt" }, {
     org_id: f.organization.id, receipt_ref: "receipt", from_principal_id: null, to_principal_id: f.staff,
   });
-  assert.equal(stored.audit.length, 1);
+  // The fixture's own staff grants already audit this organization; the confirm adds exactly one row after them.
+  assert.deepEqual(stored.audit.slice(0, -1), beforeOrg.audit, "the confirm leaves earlier audit rows untouched");
+  assert.equal(stored.audit.length, beforeOrg.audit.length + 1, "the confirm writes one audit row");
+  assert.deepEqual(
+    { operation: stored.audit.at(-1)!.operation, request_ref: stored.audit.at(-1)!.request_ref },
+    { operation: "organization.account_manager.safe_write", request_ref: stored.events[0]!.receipt_ref },
+    "the new audit row is the account-manager write that carries the history row's receipt",
+  );
   const afterAll = await assignments(fixtureOrgIds);
   assert.deepEqual(
     afterAll.managers.filter((row) => row.org_id !== f.organization.id),
