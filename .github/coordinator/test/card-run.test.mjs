@@ -3381,28 +3381,6 @@ test("M15 W2: with more than one worker max_dispatch counts only the receipts of
   assert.match(own.skipped[0].reason, /max_dispatch=1 reached \(1 active\)/);
 });
 
-test("M15 W1: a re-cut appended after its stopped original dispatches, with two workers and no after list", async () => {
-  // The refill-13 queue shape: two stopped cards (one stopped earlier, one
-  // whose revision budget ran out) and the re-cut appended after them. With
-  // two workers a stopped claim stops only its own card, so the re-cut runs.
-  const { cardRunPaths, CARD_RUN_PATHS } = await import("../service/card-run.mjs");
-  // The committed lanes, as config.json holds them.
-  const ids = ["SHU-873", "SHU-887", "SHU-901"];
-  assert.equal(COMMITTED.workers?.max, 2, "config.json runs two workers");
-  const two = () => ({ ...queueConfig(ids), workers: structuredClone(COMMITTED.workers) });
-  assert.equal(two().card_lanes.filter((lane) => ids.includes(lane.id)).some((lane) => lane.after), false, "none of the three names an after list");
-  const host = fakeHost({ config: two(), branchHead: "" });
-  claimFor(host, REV, "SHU-873", { claimed_at: START.toISOString(), worker: 1, outcome: "STOPPED" });
-  claimFor(host, REV, "SHU-887", { claimed_at: START.toISOString(), worker: 1, outcome: "STOPPED" });
-  assert.equal(host.files.has(CARD_RUN_PATHS.lock), false);
-  assert.deepEqual(await nextCard(host.io, cardRunPaths(1), two(), REV), { id: "SHU-901" }, "worker 1 takes the re-cut");
-  assert.deepEqual(await nextCard(host.io, cardRunPaths(2), two(), REV), { id: "SHU-901" }, "worker 2 takes the re-cut");
-  // With one worker the same stopped claims stop the queue, so the shape
-  // depends on workers.max 2, which config.json holds.
-  const one = { ...two(), workers: { max: 1 } };
-  assert.equal((await nextCard(host.io, cardRunPaths(1), one, REV)).skipped, "QUEUE_STOPPED");
-});
-
 test("M15 W1: with two workers a card another worker is running is passed over, after cards wait, and one worker is unchanged", async () => {
   const { cardRunPaths, cardWorkers, CARD_RUN_PATHS } = await import("../service/card-run.mjs");
   const { cardQueue } = await import("../single-run-activation.mjs");
@@ -3481,6 +3459,24 @@ test("M15 W1: with two workers a card another worker is running is passed over, 
   overlap.files.delete(CARD_RUN_PATHS.lock);
   claimFor(overlap, REV, "SHU-301", { claimed_at: START.toISOString(), worker: 1, outcome: "PASS" });
   assert.deepEqual(await nextCard(overlap.io, w2, sharing, REV), { id: "SHU-305" }, "after SHU-301's run, SHU-305 runs");
+  // Refill 13: a re-cut appended after its stopped original dispatches. The
+  // committed lanes as config.json holds them: two stopped cards (one stopped
+  // earlier, one whose revision budget ran out) and the re-cut after them.
+  // With two workers a stopped claim stops only its own card.
+  const recutIds = ["SHU-873", "SHU-887", "SHU-901"];
+  assert.equal(COMMITTED.workers?.max, 2, "config.json runs two workers");
+  const recutTwo = () => ({ ...queueConfig(recutIds), workers: structuredClone(COMMITTED.workers) });
+  assert.equal(recutTwo().card_lanes.filter((lane) => recutIds.includes(lane.id)).some((lane) => lane.after), false, "none of the three names an after list");
+  const recutHost = fakeHost({ config: recutTwo(), branchHead: "" });
+  claimFor(recutHost, REV, "SHU-873", { claimed_at: START.toISOString(), worker: 1, outcome: "STOPPED" });
+  claimFor(recutHost, REV, "SHU-887", { claimed_at: START.toISOString(), worker: 1, outcome: "STOPPED" });
+  assert.equal(recutHost.files.has(CARD_RUN_PATHS.lock), false);
+  assert.deepEqual(await nextCard(recutHost.io, cardRunPaths(1), recutTwo(), REV), { id: "SHU-901" }, "worker 1 takes the re-cut");
+  assert.deepEqual(await nextCard(recutHost.io, cardRunPaths(2), recutTwo(), REV), { id: "SHU-901" }, "worker 2 takes the re-cut");
+  // With one worker the same stopped claims stop the queue, so the shape
+  // depends on workers.max 2, which config.json holds.
+  const recutOne = { ...recutTwo(), workers: { max: 1 } };
+  assert.equal((await nextCard(recutHost.io, cardRunPaths(1), recutOne, REV)).skipped, "QUEUE_STOPPED");
 });
 
 test("M15 W1: a claim records its process's start time, and a later process that reused the pid does not keep the card live", async () => {
