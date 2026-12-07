@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request } from "node:https";
+import type { IncomingMessage } from "node:http";
 import { isPublicAddress } from "./webhook-address.js";
 
 /**
@@ -26,6 +27,8 @@ export const WEBHOOK_RETRY_SECONDS = [60, 300, 1800, 7200] as const;
 /** Attempts before a call is given up: the first and one after each wait. */
 export const WEBHOOK_MAX_ATTEMPTS = WEBHOOK_RETRY_SECONDS.length + 1;
 export const WEBHOOK_TIMEOUT_MS = 10_000;
+/** How long the unused response body may take to drain once the status is in; then the socket is dropped. */
+export const WEBHOOK_BODY_DRAIN_MS = 1_000;
 export const WEBHOOK_BATCH = 20;
 /** How long one run may spend starting calls; a call started before it ends can still take WEBHOOK_TIMEOUT_MS. */
 export const WEBHOOK_BUDGET_MS = 30_000;
@@ -157,7 +160,7 @@ type Lookup = (host: string, options: { all: true }, callback: (error: NodeJS.Er
 /**
  * The production transport: HTTPS only, every DNS answer public or the call is refused, the socket
  * pinned to the checked address (TLS still verifies the host name), a 10-second limit on the whole
- * call, no redirects, and the response body read and dropped.
+ * call up to the response headers, no redirects, and the response body read and dropped.
  */
 export function httpsWebhookTransport(options: { readonly lookup?: Lookup; readonly timeoutMs?: number } = {}): WebhookTransport {
   const resolve = options.lookup ?? (dnsLookup as unknown as Lookup), timeoutMs = options.timeoutMs ?? WEBHOOK_TIMEOUT_MS;
@@ -179,15 +182,19 @@ export function httpsWebhookTransport(options: { readonly lookup?: Lookup; reado
         // The socket gets only the checked answers: all of them when it asks (happy eyeballs can fall back
         // from an unreachable IPv6 address to IPv4), else the first.
         lookup: ((_name: string, opts: { all?: boolean }, cb: (e: null, address: string | LookupAddress[], family?: number) => void) =>
-          opts?.all ? cb(null, [...addresses]) : cb(null, pinned.address, pinned.family)) as never }, res => {
-        res.resume();
-        res.on("end", () => finish(res.statusCode && res.statusCode >= 100 && res.statusCode <= 599 ? { status: res.statusCode } : { failure: "network" }));
-        res.on("error", () => finish({ failure: "network" }));
-      });
+          opts?.all ? cb(null, [...addresses]) : cb(null, pinned.address, pinned.family)) as never }, res => answered(res, finish));
       req.on("error", () => finish({ failure: "network" }));
       req.end(call.body);
     });
   }) };
+}
+
+/** A response's headers are in: the status decides the outcome now, so a receiver that answered 2xx and then
+ * dropped or stalled its body still accepted the call. The unused body is drained for at most WEBHOOK_BODY_DRAIN_MS. */
+export function answered(res: Pick<IncomingMessage, "statusCode" | "on" | "resume" | "destroy">, finish: (result: WebhookResult) => void, drainMs = WEBHOOK_BODY_DRAIN_MS): void {
+  finish(res.statusCode && res.statusCode >= 100 && res.statusCode <= 599 ? { status: res.statusCode } : { failure: "network" });
+  const drop = setTimeout(() => res.destroy(), drainMs);
+  res.on("error", () => undefined); res.on("close", () => clearTimeout(drop)); res.resume();
 }
 
 /** A test call's event key and body, queued by an admin from the page. */

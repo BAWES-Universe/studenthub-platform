@@ -242,8 +242,10 @@ test("COMMS_WEBHOOK_STEP_LIMIT a stuck webhook claim or finish never holds the e
   const stuck = emailDeliveryWork({ recruitDispatch: new PostgresRecruitDispatchStore({ pool }), placementFeed: { dispatch: async () => 0 }, transferPaidFeed: { dispatch: async () => 0 },
     transferInitiatedFeed: { dispatch: async () => 0 }, service: new EmailOutboxService(emailStore, new FakeEmailPort(), false, false), summaryStore: new PostgresMorningSummaryStore({ pool }),
     spikeStore: new PostgresFiringSpikeStore({ pool }), reminders: new PostgresPersonRemindersStore({ pool }), volumeStore: emailStore, alert: () => undefined, now: () => LATER,
-    webhooks: { store: { claimDue: () => new Promise(() => undefined), finish: async () => undefined }, transport: { send: async () => ({ status: 200 }) }, master: () => master, failed: () => undefined, limitMs: 100, settleMs: 200 } });
+    webhooks: { store: { claimDue: () => new Promise(() => undefined), finish: async () => undefined }, transport: { send: async () => ({ status: 200 }) }, master: () => master, failed: () => new Promise<void>(() => undefined), limitMs: 100, settleMs: 200 } });
+  const reporting = Date.now();
   await stuck();
+  assert.ok(Date.now() - reporting < 2_000, "a failure reporter that never settles does not hold the email tick");
   const waited = Date.now();
   await stuck.settled();
   assert.ok(Date.now() - waited < 2_000, "settling a step that never ends is bounded, so the worker still exits");
@@ -287,7 +289,8 @@ test("COMMS_WEBHOOK_STEP_LIMIT a send still in flight at the limit: the job retu
   const jobs = new MemoryJobRunsStore();
   const tick = (w: (signal: AbortSignal) => Promise<number>) => runJob({ name: "email_delivery", intervalMs: 60_000, work: w }, jobs, { leaseMs: 5_000 });
 
-  const held = work(200, () => inFlight);
+  // The limit covers the claim query too, so it is long enough that the first send is in flight well before it.
+  const held = work(1_000, () => inFlight);
   assert.equal(typeof await tick(held), "number", "the email tick returns at the limit while the first call is still being sent");
   assert.match(String(failures.at(-1)), /limit/);
   assert.deepEqual(sent, [first.delivery], "the first call was in flight");
