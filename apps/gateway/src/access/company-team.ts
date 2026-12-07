@@ -17,6 +17,7 @@ import { contactsHref, renderContactsTable } from "./company-contacts.js";
  * Access lane A2: a company's Team page and email invitations.
  *
  * GET  /workspace/companies/{orgId}/team                              members and pending invitations
+ * GET  /workspace/companies/{orgId}/team/members/{principalId}        one member's company roles
  * POST /workspace/companies/{orgId}/team/invite                       invite an address; the link is shown once
  * POST /workspace/companies/{orgId}/team/invitations/{id}/revoke      revoke a pending invitation
  * GET  /workspace/companies/{orgId}/team/members/{principalId}/remove confirm step that names the person
@@ -40,6 +41,7 @@ export interface CompanyTeamPorts {
 export const INVITE_COOKIE = "__Host-studenthub_invite";
 const INVITE_COOKIE_SECONDS = 3600;
 const TEAM = /^\/workspace\/companies\/([^/]+)\/team(?:\/(invite|invitations\/([^/]+)\/revoke|members\/([^/]+)\/remove|stores\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/managers\/([^/]+)\/remove))?$/;
+const TEAM_MEMBER = /^\/workspace\/companies\/([^/]+)\/team\/members\/([^/]+)$/;
 const INVITATION = /^\/invitations\/([^/]+)(\/accept)?$/;
 
 const REFUSAL_TEXT: Readonly<Record<InvitationRefusal | "invalid_email" | "not_allowed" | "invalid_request" | "unavailable", string>> = Object.freeze({
@@ -73,8 +75,9 @@ const name = (person: { displayName: string | null; email?: string | null }): st
   person.displayName?.trim() || person.email || "Unnamed person";
 const teamHref = (orgId: string, suffix = ""): string => `/workspace/companies/${encodeURIComponent(orgId)}/team${suffix}`;
 
-function layout(main: string): string {
-  return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace"><a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/profile/access">Your access</a><a class="nav-item active" href="/workspace" aria-current="page">Workspaces</a></nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
+function layout(main: string, showSignOut = true): string {
+  const signOut = showSignOut ? `<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out</button></form>` : "";
+  return `<header class="topbar">${brand}${signOut}</header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace"><a class="nav-item" href="/profile">My profile</a><a class="nav-item" href="/profile/access">Your access</a><a class="nav-item active" href="/workspace" aria-current="page">Workspaces</a></nav></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
 }
 
 function simplePage(heading: string, message: string, back?: { href: string; label: string }): string {
@@ -90,7 +93,7 @@ export function renderTeam(view: TeamView, contacts?: ContactsView | null): stri
   const members = view.members.length === 0
     ? `<p class="empty-contexts" role="status">No one holds a role on this company yet.</p>`
     : `<div class="directory-table"><table><caption>Team</caption><thead><tr><th>Name</th><th>Role</th><th>Scope</th>${view.writable ? "<th>Change</th>" : ""}</tr></thead><tbody>${view.members.map((member) =>
-      `<tr><th scope="row">${e(name(member))}</th><td>${e(ROLE_NAMES[member.role] ?? member.role)}</td><td>${e(SCOPE_NAMES[member.scope] ?? member.scope)}</td>${view.writable
+      `<tr><th scope="row"><a class="text-link" href="${e(teamHref(view.orgId, `/members/${encodeURIComponent(member.principalId)}`))}">${e(name(member))}</a></th><td>${e(ROLE_NAMES[member.role] ?? member.role)}</td><td>${e(SCOPE_NAMES[member.scope] ?? member.scope)}</td>${view.writable
         ? `<td><a class="text-link" href="${e(teamHref(view.orgId, `/members/${encodeURIComponent(member.principalId)}/remove`))}">Remove from team</a></td>` : ""}</tr>`).join("")}</tbody></table></div>`;
   const pending = view.invitations.length === 0
     ? `<p class="empty-contexts" role="status">No pending invitations.</p>`
@@ -112,6 +115,14 @@ export function renderTeam(view: TeamView, contacts?: ContactsView | null): stri
   const contactsBlock = contacts
     ? `<h2>Contacts</h2>${renderContactsTable(contacts, false)}<p><a class="text-link" href="${e(contactsHref(view.orgId))}">${contacts.writable ? "Add or change contacts" : "Open contacts"}</a></p>` : "";
   return layout(`<div class="profile-heading"><h1>${e(view.orgName)} team<span class="accent">.</span></h1></div>${members}${storesBlock}${contactsBlock}<h2>Invitations</h2>${pending}${invite}`);
+}
+
+function renderTeamMember(view: TeamView, principalId: string): { readonly title: string; readonly html: string } | undefined {
+  const held = view.members.filter((member) => member.principalId === principalId);
+  const first = held[0];
+  if (!first) return undefined;
+  const roles = held.map((member) => `<li>${e(ROLE_NAMES[member.role] ?? member.role)} · ${e(SCOPE_NAMES[member.scope] ?? member.scope)}</li>`).join("");
+  return { title: name(first), html: layout(`<div class="profile-heading"><h1>${e(name(first))}<span class="accent">.</span></h1></div><ul>${roles}</ul><p><a class="text-link" href="${e(teamHref(view.orgId))}">Back to the team</a></p>`, false) };
 }
 
 export function renderInviteCreated(orgId: string, result: { readonly email: string; readonly link: string; readonly mailed: boolean; readonly expiresAt: string }): string {
@@ -229,6 +240,28 @@ export async function handleCompanyTeam(
       else res.destroy();
       return true;
     }
+  }
+
+  const memberMatch = TEAM_MEMBER.exec(path);
+  if (memberMatch) {
+    if (req.method !== "GET") return false;
+    const orgId = decode(memberMatch[1]!);
+    const targetId = decode(memberMatch[2]!);
+    if (!orgId || !targetId) return false;
+    const principalId = await caller();
+    if (!principalId) return false;
+    const view = await ports.team.team(principalId, orgId);
+    if (!view) {
+      req.resume();
+      return false;
+    }
+    const page = renderTeamMember(view, targetId);
+    if (!page) {
+      write(REFUSAL_STATUS.not_found, "Team", simplePage("Team", REFUSAL_TEXT.not_found, { href: teamHref(view.orgId), label: "Back to the team" }));
+      return true;
+    }
+    write(200, page.title, page.html);
+    return true;
   }
 
   const teamMatch = TEAM.exec(path);
