@@ -558,8 +558,11 @@ test("BANK_FILE_FACTS_RACE a void racing a freeze or facts: void first leaves no
   await race(FACT, [h, randomUUID(), 4, today], () => put(i, 5));
   // A direct writer first, then the store: the store waits and takes the serial after it.
   const [j, k] = [await ready("T-j"), await ready("T-k")];
-  const after = await race(FACT, [j, randomUUID(), 6, today], () => store.freezeFacts("fin", k, chosen, randomUUID()));
-  assert.equal(after.kind === "frozen" ? after.facts.serial : after.kind, 7);
+  // A store that does not wait can lose to the direct writer's serial; the database guard then refuses it (55000).
+  // Either way the result is checked here, so a broken wait fails this assertion, not with a stray database error.
+  const after = await race(FACT, [j, randomUUID(), 6, today], () => store.freezeFacts("fin", k, chosen, randomUUID()))
+    .catch((error: { code?: string }) => ({ kind: `database refusal ${error.code ?? "unknown"}` }));
+  assert.equal("facts" in after ? after.facts.serial : after.kind, 7, "the store waits for the direct writer and takes the next serial");
   // The store and a direct writer at once, in either order: never a deadlock; a direct writer that guessed a serial
   // already taken is refused, and the serials stay 1..n with none twice.
   const [m, n] = [await ready("T-m"), await ready("T-n")];
