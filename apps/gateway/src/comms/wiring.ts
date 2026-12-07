@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import pg from "pg";
 import type { AuthzStore } from "@studenthub/contracts";
-import { PostgresStaffMessagesStore } from "@studenthub/db/comms";
+import { PostgresStaffMessagesStore, PostgresWebhooksStore } from "@studenthub/db/comms";
 import { PostgresEmailOutboxStore } from "@studenthub/db/notifications";
 import { PostgresWorkStaffTimeStore } from "@studenthub/db/work";
 import { PostgresAccessGrantsStore } from "@studenthub/db/access";
@@ -10,6 +10,8 @@ import { DEFAULT_OPERATOR_ORG_IDS, type OrganizationDirectory } from "@studenthu
 import { CampaignsService, CandidateEvaluationReportsService, CandidateEvaluationsService, CandidateStatisticsService, EvaluationBankService, RevenueService, CertificatesService, IdCardsService, IdCardVerifier, MorningSummaryService, OperationsService, RecruiterActivityService, StatisticsService, FiringHitMapService, type IdCardPhotoSource, type StatisticsCompanies, type IdCardPublicPhotoSource } from "../../../../packages/reports/src/index.js";
 import { openPersonalPhotoSourceFromEnv } from "../../../../packages/private-documents/src/personal-photo-source.js";
 import { StaffMessagesService } from "../../../../packages/comms/src/staff-messages.js";
+import { WebhooksService, type WebhooksStore } from "../../../../packages/comms/src/webhooks.js";
+import { webhookSigningKey } from "../../../../packages/comms/src/webhook-delivery.js";
 import { blockListOf, mayViewFinanceReports, operatorReaderAuthority, parseOperatorReaderPages, parseTrustedProxies } from "../../../../packages/access/src/index.js";
 import { hasOperatorStaffGrant } from "../wiring/profile.js";
 import { isOperatorAdmin } from "../../../../packages/work/src/staff-time.js";
@@ -89,7 +91,7 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   // operations page too. Off by default: then this is the staff authority and no reader store is made. Only the
   // page's two reads (today's summary counters and the team's totals) use it, never the summary subscription.
   const readerPages = parseOperatorReaderPages(env?.OPERATOR_READER_PAGES);
-  const readers = readerPages.size > 0 ? new PostgresAccessGrantsStore({ pool }) : undefined;
+  const readers = readerPages.has("operations") ? new PostgresAccessGrantsStore({ pool }) : undefined;
   const operationsAuthority = operatorReaderAuthority(authority, readers, readerPages, "operations");
   const operationsSummary = readers ? new MorningSummaryService(summaryStore, operationsAuthority) : summary;
   const operationsTeam = readers ? new RecruiterActivityService(statisticsStore, operationsAuthority, staffTime) : recruiters;
@@ -111,6 +113,10 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
   const evaluations = new CandidateEvaluationsService(evaluationStore, authority);
   // Operator admins see every evaluation written (legacy's admin app reports list).
   const evaluationReports = new CandidateEvaluationReportsService(evaluationStore, { isAdmin: evaluationIsAdmin });
+  // A-23: webhooks, for operator admins only (legacy's "Manage Webhook as Admin"). The annotation checks the db store against the service's store type.
+  const webhookStore: WebhooksStore = new PostgresWebhooksStore({ pool });
+  // The signing key only shows keys and allows test calls here; the worker sends. Unset (staging) means nothing is sent.
+  const webhooks = new WebhooksService(webhookStore, { isAdmin: evaluationIsAdmin }, undefined, options.env ? webhookSigningKey(options.env) : undefined);
   return { http: { isStaff: authority.isStaff, send: (sender, input) => service.send(sender, input),
     deliveryLog: (person, offset, limit) => emails.deliveryLog(person, offset, limit),
     morningSummary: { today: viewer => summary.today(viewer), subscribe: (viewer, on) => summary.subscribe(viewer, on) },
@@ -120,6 +126,9 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
       statistics: { page: viewer => statistics.page(viewer), firingHitMap: viewer => firings.page(viewer), firingSpikeEmail: (viewer, on) => firings.subscribe(viewer, on),
         recruiters: (viewer, range) => recruiters.page(viewer, range), operations: viewer => operations.page(viewer),
         ...(readers ? { operationsReaderOnly: (viewer: string) => operationsAuthority.isReaderOnly(viewer) } : {}) },
+      webhooks: { mayManage: viewer => webhooks.mayManage(viewer), page: viewer => webhooks.page(viewer), create: (viewer, input) => webhooks.create(viewer, input),
+        update: (viewer, id, version, input) => webhooks.update(viewer, id, version, input), remove: (viewer, id, version) => webhooks.remove(viewer, id, version),
+        test: (viewer, id) => webhooks.test(viewer, id) },
       campaigns: { campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
         campaignUpdate: (viewer, id, input) => campaigns.update(viewer, id, input), campaignRetire: (viewer, id) => campaigns.retire(viewer, id) },
       revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer), mayManage: viewer => evaluationBank.mayManage(viewer),
