@@ -1450,7 +1450,7 @@
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built: the finance-scoped list of transfers by bank file stage, linking to their lines and bank payments; the prepared-once manifest of a locked transfer's lines and its frozen payees (bank-file contract section 6, prepare half) are stored but dormant, with no page; the formatter boundary exists with no approved format, so every render holds (section 7); a bank format, stored file bytes, retrieving and sending a bank file not built"
+          "note": "partly built: the finance-scoped list of transfers by bank file stage, linking to their lines and bank payments; the prepared-once manifest of a locked transfer's lines, its frozen payees and the file's frozen format, serial and effective date (bank-file contract section 6, prepare half) are stored but dormant, with no page; rendering uses the canonical approved formats and there are none, so every facts freeze and render holds (section 7); a bank format, the debit account context, stored file bytes, retrieving and sending a bank file not built"
         },
         "verified": {
           "state": "open"

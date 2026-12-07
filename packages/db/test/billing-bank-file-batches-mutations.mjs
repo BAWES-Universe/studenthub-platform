@@ -14,6 +14,7 @@ const migration = "packages/db/migrations/0702_pay_bank_file_batches.sql";
 // 0703 replaces 0702's line guard and adds the payee snapshot, so the line rules are mutated there.
 const payeeMigration = "packages/db/migrations/0703_pay_bank_file_payees.sql";
 const format = "packages/pay-contracts/dist/bank-file-format.js";
+const factsMigration = "packages/db/migrations/0704_pay_bank_file_batch_facts.sql";
 const mutations = [
   ["let any reader past A-18's gate and company rule", "BANK_FILE_BATCH_GATE", store,
     "return companies !== null && companies.includes(companyId);", "return true;"],
@@ -71,14 +72,15 @@ const mutations = [
   // A freeze replayed for another manifest fails that manifest's payee digest check before any assertion, so the
   // store's own manifest check for a replay has no mutant here.
   ["take a prepare's command id as a freeze", "BANK_FILE_PAYEES_FREEZE", store,
-    "WHERE command_id = $1 OR void_command_id = $1\", [commandId])).rowCount) {", "WHERE false\", [])).rowCount) {"],
+    "pay_bank_file_batches WHERE command_id = $1 OR void_command_id = $1\", [commandId])).rowCount\n                || (await client.query(\"SELECT 1 FROM pay_bank_file_batch_facts",
+    "pay_bank_file_batches WHERE $1::uuid IS NULL\", [commandId])).rowCount\n                || (await client.query(\"SELECT 1 FROM pay_bank_file_batch_facts"],
   ["take a freeze's command id as a void", "BANK_FILE_PAYEES_FREEZE", store, "|| await frozenWith(client, commandId)", "|| false"],
   ["take a freeze's command id as a prepare", "BANK_FILE_PAYEES_FREEZE", store,
     "if (await frozenWith(client, commandId))", "if (false)"],
   ["drop the manifest from the payee digest", "BANK_FILE_PAYEES_FREEZE", store, "batchId: input.batchId, manifestSha256: input.manifestSha256,", "batchId: input.batchId,"],
   ["freeze a voided manifest's payees", "BANK_FILE_PAYEES_REFUSE", store,
-    "if (batch.voided_at)\n                return { kind: \"refused\", code: \"voided\" };\n            if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const source",
-    "if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const source"],
+    "if (batch.voided_at)\n                return { kind: \"refused\", code: \"voided\" };\n            if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            // Each person's",
+    "if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            // Each person's"],
   ["render a voided manifest", "BANK_FILE_PAYEES_REFUSE", store,
     "if (batch.voided_at)\n                return { kind: \"refused\", code: \"voided\" };\n            if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const freeze",
     "if (!this.#current(batch, transfer))\n                return { kind: \"refused\", code: \"transfer_changed\" };\n            const freeze"],
@@ -98,7 +100,7 @@ const mutations = [
   ["let a freeze be deleted", "BANK_FILE_PAYEES_DB", payeeMigration,
     "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'a payee snapshot is frozen once'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'a payee snapshot is frozen once'"],
   // The render boundary.
-  ["render any version of a format", "BANK_FILE_RENDER", format, "f.id === formatId && f.version === formatVersion", "f.id === formatId"],
+  ["render any version of a format", "BANK_FILE_RENDER", format, "f.id === input.facts.formatId && f.version === input.facts.formatVersion", "f.id === input.facts.formatId"],
   ["render payees that are not the manifest's", "BANK_FILE_RENDER", format, "if (!consistent(input))", "if (false)"],
   ["accept a format's total", "BANK_FILE_RENDER", format, "result.candidateTotal !== input.candidateTotal || ", ""],
   ["accept a format's count", "BANK_FILE_RENDER", format, "result.lineCount !== input.lineCount || ", ""],
@@ -106,6 +108,25 @@ const mutations = [
   ["accept any file name", "BANK_FILE_RENDER", format, "FILE_NAME.test(f.name) && ", ""],
   ["accept an empty file", "BANK_FILE_RENDER", format, " && f.bytes.length > 0", ""],
   ["pass a format's hold reason through unchecked", "BANK_FILE_RENDER", format, "REASON.test(result.reason) ?", "true ?"],
+  // Frozen facts. The payee lock (0704) keeps a concurrent edit to bank details from turning a freeze into an error
+  // instead of a result; it is a timing rule with no deterministic test, so it has no mutant.
+  ["freeze facts in a format that is not approved", "BANK_FILE_FACTS", store,
+    "if (!this.#formats.some((f) => f.id === chosen.formatId && f.version === chosen.formatVersion))", "if (false)"],
+  ["replay a facts command with another date", "BANK_FILE_FACTS", store, " && replay.effective_date === chosen.effectiveDate", ""],
+  ["take a freeze's command id as facts", "BANK_FILE_FACTS", store,
+    "\n                || (await client.query(\"SELECT 1 FROM pay_bank_file_payee_freezes WHERE command_id = $1\", [commandId])).rowCount) {", ") {"],
+  ["take a facts command id as a freeze", "BANK_FILE_FACTS", store,
+    "\n                || (await client.query(\"SELECT 1 FROM pay_bank_file_batch_facts WHERE command_id = $1\", [commandId])).rowCount) {", ") {"],
+  ["take a facts command id as a void", "BANK_FILE_FACTS", store, " UNION ALL SELECT 1 FROM pay_bank_file_batch_facts WHERE command_id = $1", ""],
+  ["accept a serial that skips or repeats", "BANK_FILE_FACTS_DB", factsMigration, "\n   OR NEW.serial <> next_serial OR", "\n   OR"],
+  ["accept an effective date already past", "BANK_FILE_FACTS_DB", factsMigration, " OR NEW.effective_date < (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date", ""],
+  ["freeze facts for a voided manifest from the database", "BANK_FILE_FACTS_DB", factsMigration, " IF b.voided_at IS NOT NULL OR t.deleted", " IF t.deleted"],
+  ["freeze facts for a transfer gone to the bank from the database", "BANK_FILE_FACTS_DB", factsMigration,
+    " OR t.status <> 'locked' OR t.version <> b.transfer_version", ""],
+  ["let facts be deleted", "BANK_FILE_FACTS_DB", factsMigration,
+    "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'"],
+  ["allow truncating facts", "BANK_FILE_FACTS_DB", factsMigration,
+    "CREATE TRIGGER pay_bank_file_batch_facts_no_truncate BEFORE TRUNCATE ON pay_bank_file_batch_facts FOR EACH STATEMENT EXECUTE FUNCTION pay_bank_file_rows_retained();", ""],
 ];
 
 function run(files, pattern) {
