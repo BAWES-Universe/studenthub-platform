@@ -44,13 +44,15 @@ const legacy = (extra: Record<string, unknown> = {}) => ({
   request_created_datetime: "2024-03-01 10:00:00", request_updated_datetime: null, ...extra,
 });
 const planOf = (rows: Record<string, unknown>[]) => planRequests(rows, new Map([["7", ORG]])).requests;
+/** Outbox rows on this file's own company only: other suites write theirs concurrently, so a global count would race. */
+const OWN_OUTBOX = "SELECT count(*)::int AS n FROM recruit_outbox o JOIN recruit_requests r ON r.id = o.request_id WHERE r.org_id = $1";
 const count = async (sql: string, params: unknown[] = []) => (await pool.query<{ n: number }>(sql, params)).rows[0]!.n;
 
 test("RECRUIT_IMPORT_REQUESTS: a planned request is inserted once, company-level, as history; a re-run is unchanged; a changed row is held", async () => {
   const row = legacy();
   const plan = planOf([row]);
   assert.equal(plan.length, 1);
-  const outbox = await count("SELECT count(*)::int AS n FROM recruit_outbox");
+  const outbox = await count(OWN_OUTBOX, [ORG]);
   assert.deepEqual(await store.importRequests(plan), { inserted: 1, unchanged: 0, conflicts: [], refused: [] });
   const { rows } = await pool.query(`SELECT id, org_id, store_id, created_by_principal_id, assigned_recruiter_principal_id, position_title, position_type, headcount, gender, status,
     close_reason, legacy_request_id, legacy_digest, created_at, updated_at FROM recruit_requests WHERE legacy_request_uuid = $1`, [row.request_uuid]);
@@ -63,7 +65,7 @@ test("RECRUIT_IMPORT_REQUESTS: a planned request is inserted once, company-level
   });
   // History: no request activity row, no outbox event.
   assert.equal(await count("SELECT count(*)::int AS n FROM recruit_request_events WHERE request_id = $1", [id]), 0);
-  assert.equal(await count("SELECT count(*)::int AS n FROM recruit_outbox"), outbox);
+  assert.equal(await count(OWN_OUTBOX, [ORG]), outbox);
   // The company reads it, as a company-level request.
   const seen = await requests.get(OWNER, id as string);
   assert.equal(seen?.request.store_id ?? null, null);

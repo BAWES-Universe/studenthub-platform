@@ -18,6 +18,8 @@ const mutations = [
   ["duplicate-skills", "REC7_PARSE", "[...new Set(skills.filter((s) => s !== null))]", "skills.filter((s) => s !== null)"],
   ["open-job-form", "REC7_PARSE", "if (!closed(value, JOB_KEYS))", "if (false)"],
   ["apply-twice", "REC7_VIEW", "jobAcceptsApplications(row.status) && !row.application_status", "jobAcceptsApplications(row.status)"],
+  ["apply-imported", "REC7_VIEW", " && row.imported !== true,", ","],
+  ["unmark-imported", "REC7_VIEW", "...(row.imported === true ?", "...(false ?"],
 ];
 function run(pattern, module) {
   const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {

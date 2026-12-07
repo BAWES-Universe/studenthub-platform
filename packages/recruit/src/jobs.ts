@@ -121,6 +121,8 @@ export interface JobRow {
   readonly compensation_amount: string | null; readonly compensation_description: string | null; readonly compensation_description_ar: string | null; readonly min_age: number | null; readonly max_age: number | null;
   readonly gender: JobGender; readonly available_from: string | null; readonly available_to: string | null; readonly status: JobStatus; readonly skills: readonly string[]; readonly created_at: string | Date;
   readonly application_status?: ApplicationStatus | null;
+  /** Imported from legacy (R7): read-only history; legacy_status is legacy's own (10 or 0 draft, 1 active, 2 closed). */
+  readonly imported?: boolean; readonly legacy_status?: number | null;
 }
 const iso = (v: string | Date) => (v instanceof Date ? v : new Date(v)).toISOString();
 
@@ -130,7 +132,9 @@ export function jobView(row: JobRow) {
     jobId: row.id, company: row.org_name, store: row.store_name, area: row.area_name, position: row.position, positionAr: row.position_ar, description: row.description, descriptionAr: row.description_ar,
     hoursPerDay: row.hours_per_day, daysPerWeek: row.days_per_week, compensation: { type: row.compensation_type, amount: row.compensation_amount, description: row.compensation_description, descriptionAr: row.compensation_description_ar },
     criteria: { minAge: row.min_age, maxAge: row.max_age, gender: row.gender }, availableFrom: row.available_from, availableTo: row.available_to, status: row.status, skills: [...row.skills],
-    postedAt: iso(row.created_at), application: row.application_status ?? null, canApply: jobAcceptsApplications(row.status) && !row.application_status,
+    postedAt: iso(row.created_at), application: row.application_status ?? null, canApply: jobAcceptsApplications(row.status) && !row.application_status && row.imported !== true,
+    // Only an imported job carries these keys, so a native job's shape is unchanged.
+    ...(row.imported === true ? { imported: true as const, legacyStatus: row.legacy_status ?? null } : {}),
   };
 }
 export type JobView = ReturnType<typeof jobView>;
