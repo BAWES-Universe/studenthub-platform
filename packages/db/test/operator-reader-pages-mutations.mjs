@@ -22,6 +22,8 @@ const mutations = [
   ["search the reader's profile handle", "A20_EVIDENCE_SEARCH", directory, "...classified, phone: null, handle: null,", "...classified, phone: null,"],
   ["search more than the four shown digits", "A20_EVIDENCE_SEARCH", directory, "classified.phoneSuffix?.length === 4 ? classified.phoneSuffix : null", "classified.phoneSuffix"],
   ["find the Universe name behind a written one", "A20_EVIDENCE_SEARCH", directory, "(NOT $15::boolean OR pp.display_name IS NULL)", "(NOT $15::boolean OR true)"],
+  ["drop the Arabic name from the name search", "A20_EVIDENCE_SHOWN_NAMES", directory, "||' '||coalesce(pp.arabic_name,'')", ""],
+  ["hide the shown Universe name from the reader's search", "A20_EVIDENCE_SHOWN_NAMES", directory, "(NOT $15::boolean OR pp.display_name IS NULL)", "(NOT $15::boolean)"],
   ["give a read-only admin the staff row", "A20_EVIDENCE_FIELDS", built("apps/gateway/src/people-directory.js"), "rows: rows.map(peopleReaderRow)", "rows: rows"],
   ["let a read-only admin post to the operations page", "A20_EVIDENCE_ADJACENT", built("apps/gateway/src/reports/statistics-http.js"),
     'if (readerOnly && req.method !== "GET")\n        return notFound(req, res);', ""],

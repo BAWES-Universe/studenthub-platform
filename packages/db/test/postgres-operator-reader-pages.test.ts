@@ -23,9 +23,15 @@ const PHONE = `+9655${String(Math.floor(Math.random() * 1e7)).padStart(7, "0")}`
 const HANDLE = `ev${randomUUID().replaceAll("-", "").slice(0, 10)}`;
 const LEGACY_ID = String(100000 + Math.floor(Math.random() * 800000));
 const NATION = `Nation${letters()}`;
+// Two more people the list shows, for the positive name cases: one with a written Arabic name, and one with no written
+// name, whose shown name is the Universe name.
+const ARABIC_LETTERS = "ابتثجحخدذرزسشصضطظعغفقكلمنهوي";
+const ARABIC = [...randomUUID().replaceAll("-", "").slice(0, 7)].map((c) => ARABIC_LETTERS[parseInt(c, 16)]).join("");
+const SPOKEN = `Spoken${letters()}`;
+const FALLBACK = `Fallback${letters()}`;
 const READER_FIELDS = ["arabicName", "civilState", "detailsMissing", "employeeId", "imported", "name", "nationality", "phoneLast4", "workStatus"];
 const STAFF_FIELDS = ["arabicName", "civilState", "detailsMissing", "employeeId", "imported", "name", "nationality", "phoneLast4", "principalId", "universeName", "workStatus"];
-let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore, nationId: string;
+let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore, nationId: string, arabicId: string, fallbackId: string;
 const who: Record<"staff" | "reader" | "dual" | "paused" | "revoked" | "nobody" | "pausedNobody" | "subject" | "admin", string> = {} as never;
 const sessions: Partial<Record<keyof typeof who, string>> = {};
 
@@ -60,6 +66,13 @@ before(async () => {
   await pool.query(`INSERT INTO person_profiles(principal_id,display_name,display_name_written_at,phone,phone_written_at,profile_handle,profile_handle_written_at,job_search_status,job_search_status_written_at,nationality_id,nationality_id_written_at)
     VALUES($1,$2,now(),$3,now(),$4,now(),'active',now(),$5,now())`, [who.subject, `${TOKEN} Person`, PHONE, HANDLE, nationId]);
   await pool.query("INSERT INTO legacy_account_links(principal_id,legacy_candidate_id,linked_by_ref,method) VALUES($1,$2,$3,'staff')", [who.subject, LEGACY_ID, "c".repeat(64)]);
+  arabicId = `a20ev-arabic-${randomUUID()}`;
+  await authz.registerPrincipal(createPrincipal({ id: arabicId, pbuuids: [], displayName: "Person arabic", email: `${arabicId}@example.invalid` }));
+  await pool.query(`INSERT INTO person_profiles(principal_id,display_name,display_name_written_at,arabic_name,arabic_name_written_at,job_search_status,job_search_status_written_at)
+    VALUES($1,$2,now(),$3,now(),'active',now())`, [arabicId, `${SPOKEN} Person`, `${ARABIC} نور`]);
+  fallbackId = `a20ev-fallback-${randomUUID()}`;
+  await authz.registerPrincipal(createPrincipal({ id: fallbackId, pbuuids: [], displayName: `Universe ${FALLBACK}`, email: `${fallbackId}@example.invalid` }));
+  await pool.query("INSERT INTO person_profiles(principal_id,job_search_status,job_search_status_written_at) VALUES($1,'active',now())", [fallbackId]);
 });
 after(async () => { await logins?.close?.(); await pool?.end(); });
 
@@ -202,6 +215,39 @@ test("A20_EVIDENCE_SEARCH switched on, the reader searches only what the list sh
     assert.equal(json.rows.some((row) => row.name === `${TOKEN} Person`), included, `filter ${JSON.stringify(filter)}`);
     assert.equal(json.total, included ? 1 : 0, `filter ${JSON.stringify(filter)} total`);
   }
+});
+
+test("A20_EVIDENCE_SHOWN_NAMES switched on, the reader finds a person by the shown Arabic name and by the Universe name the list shows when no name is written", async (t) => {
+  const call = await gateway(t, "people");
+  // The Arabic name, whole and as a prefix: the reader's row carries it, and staff find the same person.
+  for (const q of [ARABIC, ARABIC.slice(0, 3), `${ARABIC} نور`]) {
+    const json = await people(call, "reader", { q });
+    assert.equal(json.readerOnly, true, `reader ${q}`);
+    assert.equal(json.total, 1, `reader finds one person by the Arabic name ${q}`);
+    assert.deepEqual(Object.keys(json.rows[0]!).sort(), READER_FIELDS, `reader row fields ${q}`);
+    assert.equal(json.rows[0]!.arabicName, `${ARABIC} نور`, `reader row Arabic name ${q}`);
+    assert.equal(json.rows[0]!.name, `${SPOKEN} Person`, `reader row written name ${q}`);
+    const staff = await people(call, "staff", { q });
+    assert.deepEqual(staff.rows.map((row) => row.principalId), [arabicId], `staff ${q}`);
+  }
+  const arabicHtml = await (await call(`/workspace/people?${new URLSearchParams({ q: ARABIC })}`, "reader")).text();
+  assert.match(arabicHtml, new RegExp(`<th scope="row">${SPOKEN} Person`), "reader page shows the person without a link");
+  assert.ok(arabicHtml.includes(`${ARABIC} نور`), "reader page shows the Arabic name");
+  assert.ok(!arabicHtml.includes(arabicId), "reader page carries no person id");
+  // No written name: the list shows the Universe name, so the reader can search it.
+  for (const q of [FALLBACK, `Universe ${FALLBACK}`]) {
+    const json = await people(call, "reader", { q });
+    assert.equal(json.total, 1, `reader finds the person by the shown Universe name ${q}`);
+    assert.deepEqual(Object.keys(json.rows[0]!).sort(), READER_FIELDS, `reader row fields ${q}`);
+    assert.equal(json.rows[0]!.name, `Universe ${FALLBACK}`, `reader row shows the Universe name ${q}`);
+    const staff = await people(call, "staff", { q });
+    assert.deepEqual(staff.rows.map((row) => row.principalId), [fallbackId], `staff ${q}`);
+  }
+  const fallbackHtml = await (await call(`/workspace/people?q=${FALLBACK}`, "reader")).text();
+  assert.match(fallbackHtml, new RegExp(`<th scope="row">Universe ${FALLBACK}`), "reader page shows the Universe name without a link");
+  assert.ok(!fallbackHtml.includes(fallbackId), "reader page carries no person id");
+  // The written name still hides the Universe name behind it.
+  assert.equal((await people(call, "reader", { q: HIDDEN_NAME })).total, 0, "reader: Universe name behind a written one");
 });
 
 test("A20_EVIDENCE_PERSONAS switched on: staff and dual-role staff keep the staff pages; paused and revoked readers are refused", async (t) => {
