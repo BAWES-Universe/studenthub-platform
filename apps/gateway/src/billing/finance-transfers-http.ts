@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
-import { FINANCE_TRANSFER_STATUSES, type BankFileManifestSummary, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage } from "@studenthub/db/billing";
+import { FINANCE_TRANSFER_STATUSES, type BankFileManifestSummaryPage, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage } from "@studenthub/db/billing";
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { sessionCookie } from "../recruit/http-common.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
@@ -28,18 +28,18 @@ export interface FinanceTransfersHttp {
   viewer(sessionId: string | undefined): Promise<string | undefined>;
   list(viewer: string, filter: { status?: CompanyTransferStatus; page: number }): Promise<FinanceTransferPage | null>;
   transfer(viewer: string, transferId: string): Promise<FinanceTransferDetail | null>;
-  /** A-19: a transfer's prepared bank file manifests as Finance's page shows them; null when not the viewer's, or when not wired. */
-  manifests(viewer: string, transferId: string): Promise<readonly BankFileManifestSummary[] | null>;
+  /** A-19: one page of a transfer's prepared bank file manifests as Finance's page shows them; null when not the viewer's, or when not wired. */
+  manifests(viewer: string, transferId: string, page: number): Promise<BankFileManifestSummaryPage | null>;
 }
 /** The A-19 store's read the bank files page uses; the store itself decides access again. */
-export interface BankFileManifestReads { summaries(principalId: string, transferId: string): Promise<readonly BankFileManifestSummary[] | null> }
+export interface BankFileManifestReads { summaries(principalId: string, transferId: string, page: number): Promise<BankFileManifestSummaryPage | null> }
 
 export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore, "get">; reads: FinanceTransferReads; bankFiles?: BankFileManifestReads }): FinanceTransfersHttp {
   return {
     async viewer(sessionId) { return sessionId ? (await ports.sessions.get(sessionId))?.personId : undefined; },
     list: (viewer, filter) => ports.reads.list(viewer, filter),
     transfer: (viewer, id) => ports.reads.transfer(viewer, id),
-    manifests: async (viewer, id) => ports.bankFiles ? ports.bankFiles.summaries(viewer, id) : null,
+    manifests: async (viewer, id, page) => ports.bankFiles ? ports.bankFiles.summaries(viewer, id, page) : null,
   };
 }
 

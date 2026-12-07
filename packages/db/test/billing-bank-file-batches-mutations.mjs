@@ -135,9 +135,15 @@ const mutations = [
   // Checking the date after the serial wait (not before) has no mutant: only a wait across Kuwait midnight shows it.
   ["show summaries to anyone", "BANK_FILE_SUMMARIES", store, "if (!t || !(await this.#sees(client, principalId, t.company_id)))", "if (!t)"],
   ["summarise the oldest manifest first", "BANK_FILE_SUMMARIES", store, "ORDER BY b.prepared_at DESC, b.id DESC", "ORDER BY b.prepared_at, b.id"],
-  ["show who voided a manifest", "BANK_FILE_SUMMARIES", store, "voided: m.voided ? { reason: m.voided.reason, at: m.voided.at } : null", "voided: m.voided"],
-  ["hide a payee freeze", "BANK_FILE_SUMMARIES", store, "payees: f ? {", "payees: null && f ? {"],
-  ["hide a file's facts", "BANK_FILE_SUMMARIES", store, "facts: x ? {", "facts: null && x ? {"],
+  ["hide a void", "BANK_FILE_SUMMARIES", store, "voided: r.voided_at ? {", "voided: null && r.voided_at ? {"],
+  ["hide a payee freeze", "BANK_FILE_SUMMARIES", store, "payees: r.payees_frozen_at ? {", "payees: null && r.payees_frozen_at ? {"],
+  ["hide a file's facts", "BANK_FILE_SUMMARIES", store, "facts: r.format_id ? {", "facts: null && r.format_id ? {"],
+  ["hide that a transfer was deleted", "BANK_FILE_SUMMARIES", store, "transferDeleted: t.deleted", "transferDeleted: false"],
+  ["never offer another page", "BANK_FILE_SUMMARIES", store, "more: rows.length > BANK_FILE_SUMMARY_PAGE_SIZE", "more: false"],
+  ["read every page from the start", "BANK_FILE_SUMMARIES", store, "(page - 1) * BANK_FILE_SUMMARY_PAGE_SIZE", "0"],
+  ["accept a page past the bound", "BANK_FILE_SUMMARIES", store, " || page > 100_000", ""],
+  // The repeatable-read snapshot has no mutant: the page is one statement, and only a concurrent writer
+  // between the transfer read and the page read could show the difference.
   ["let facts be deleted", "BANK_FILE_FACTS_DB", factsMigration,
     "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'"],
   ["allow truncating facts", "BANK_FILE_FACTS_DB", factsMigration,

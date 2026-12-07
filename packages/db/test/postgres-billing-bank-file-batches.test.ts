@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { after, afterEach, before, beforeEach, test } from "node:test";
 import pg from "pg";
 import { runMigrations } from "@studenthub/db";
-import { PostgresBankFileBatchStore, PostgresTransferInvoiceEffects, bankFileManifestDigest, bankFilePayeesDigest, operatorFinanceGate } from "@studenthub/db/billing";
+import { BANK_FILE_SUMMARY_PAGE_SIZE, PostgresBankFileBatchStore, PostgresTransferInvoiceEffects, bankFileManifestDigest, bankFilePayeesDigest, operatorFinanceGate } from "@studenthub/db/billing";
 import { APPROVED_BANK_FILE_FORMATS, renderBankFile, type BankFileFormat, type BankFileRenderInput } from "@studenthub/pay-contracts";
 import { TRANSFER_INVOICE_VOID_ROLE, transferInvoiceVoidDecision } from "../../billing/src/transfer-invoice-access.js";
 import { DEFAULT_OPERATOR_ORG_IDS } from "../../organizations/src/organizations.js";
@@ -570,7 +570,7 @@ test("BANK_FILE_FACTS_RACE a void racing a freeze or facts: void first leaves no
   assert.ok(serials.length >= 8);
 });
 
-test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, payee freeze and facts, newest first, with no line, person or payee", async () => {
+test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, payee freeze and facts, newest first, a page at a time, with no line, person or payee", async () => {
   await banks();
   await details("w1", BANK_A, IBAN_1, "Synthetic One");
   const store = batchesWith([fixture()]);
@@ -584,19 +584,38 @@ test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, pa
   const f = set.kind === "frozen" ? set.facts : assert.fail(JSON.stringify(set));
   const voided = await store.manifest("fin", old.batchId);
   const seen = await store.summaries("fin", "T-nov");
-  assert.deepEqual(seen, [
+  assert.deepEqual(seen, { transferDeleted: false, page: 1, more: false, manifests: [
     { batchId: m.batchId, transferVersion: m.transferVersion, currencyCode: "KWD", lineCount: 1, candidateTotal: "1.500", manifestSha256: m.manifestSha256,
       preparedAt: m.preparedAt, voided: null, payees: { payeeCount: 1, frozenAt: p.frozenAt },
       facts: { formatId: "test-only", formatVersion: "1", serial: f.serial, effectiveDate: f.effectiveDate } },
     { batchId: old.batchId, transferVersion: old.transferVersion, currencyCode: "KWD", lineCount: 1, candidateTotal: "1.500", manifestSha256: old.manifestSha256,
       preparedAt: old.preparedAt, voided: { reason: "prepared_in_error", at: voided!.voided!.at }, payees: null, facts: null },
-  ]);
+  ] });
   assert.doesNotMatch(JSON.stringify(seen), /KW81|Synthetic|w1|L-a|"fin"/, "no account, name, person, line or actor");
   await transfer("T-x", "X", [["L-9", "w2", "1.000"]], "lock");
   for (const who of ["cfin", "staff", "w1"]) assert.equal(await store.summaries(who, "T-nov"), null, who);
   assert.equal(await store.summaries("fin", "T-x"), null, "a company outside StudentHub's finance");
   assert.equal(await store.summaries("fin", "T-none"), null);
   assert.equal(await store.summaries("fin", "bad id!"), null);
+  for (const page of [0, 1.5, 100_001]) assert.equal(await store.summaries("fin", "T-nov", page), null, String(page));
   await transfer("T-dec", "P", [["L-d", "w1", "2.000"]], "lock");
-  assert.deepEqual(await store.summaries("fin", "T-dec"), [], "a transfer with nothing prepared");
+  assert.deepEqual(await store.summaries("fin", "T-dec"), { transferDeleted: false, manifests: [], page: 1, more: false }, "a transfer with nothing prepared");
+
+  // Pages of 20, newest first, with no manifest on two pages and none left out.
+  let last = (await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID()));
+  const all = [last.kind === "prepared" ? last.manifest.batchId : assert.fail()];
+  for (let i = 0; i < BANK_FILE_SUMMARY_PAGE_SIZE; i++) {
+    assert.equal((await store.void("fin", all[0]!, randomUUID())).kind, "voided");
+    last = await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID());
+    all.unshift(last.kind === "prepared" ? last.manifest.batchId : assert.fail());
+  }
+  const one = (await store.summaries("fin", "T-dec", 1))!, two = (await store.summaries("fin", "T-dec", 2))!;
+  assert.deepEqual([one.manifests.length, one.more, two.manifests.length, two.more], [BANK_FILE_SUMMARY_PAGE_SIZE, true, 1, false]);
+  assert.deepEqual([...one.manifests, ...two.manifests].map((x) => x.batchId), all, "every manifest once, newest first");
+  assert.deepEqual(await store.summaries("fin", "T-dec", 3), { transferDeleted: false, manifests: [], page: 3, more: false });
+
+  // A deleted transfer's manifests stay readable by its id, as history, and say the transfer was deleted.
+  await act("T-dec", "delete");
+  const gone = (await store.summaries("fin", "T-dec"))!;
+  assert.deepEqual([gone.transferDeleted, gone.manifests[0]?.batchId, gone.manifests[0]?.voided], [true, all[0], null]);
 });

@@ -71,7 +71,9 @@ export type BankFileVoid =
 
 /**
  * What Finance's page shows of a manifest: its receipt and where it stands, without its lines, people or payees. The
- * payee freeze and the facts appear as their headers only; no account number or name leaves the store here.
+ * payee freeze and the facts appear as their headers only; no account number or name leaves the store here. The
+ * line count and digest are the recorded ones: the database fixes the lines, their count and total once prepared,
+ * and the digest is checked against the lines wherever the lines themselves are read (`manifest`, `render`).
  */
 export interface BankFileManifestSummary {
   readonly batchId: string; readonly transferVersion: number; readonly currencyCode: string; readonly lineCount: number; readonly candidateTotal: string;
@@ -80,6 +82,12 @@ export interface BankFileManifestSummary {
   readonly payees: { readonly payeeCount: number; readonly frozenAt: string } | null;
   readonly facts: BankFileRenderFacts | null;
 }
+/** One page of a transfer's manifests, newest first. `transferDeleted`: the transfer was deleted; its manifests stay as history. */
+export interface BankFileManifestSummaryPage {
+  readonly transferDeleted: boolean; readonly manifests: readonly BankFileManifestSummary[]; readonly page: number; readonly more: boolean;
+}
+/** Manifests on one page of Finance's view. */
+export const BANK_FILE_SUMMARY_PAGE_SIZE = 20;
 
 /** The digest's exact input. Version 1; a change of shape is a new version, never an edit. */
 export function bankFileManifestDigest(input: { readonly transferId: string; readonly transferVersion: number; readonly currencyCode: string;
@@ -384,25 +392,38 @@ export class PostgresBankFileBatchStore {
     });
   }
 
-  /** Every manifest of a transfer as Finance's page shows it, newest first; null when the transfer is missing or not
-   * the reader's to see. Each manifest's digest is checked against its lines, as `manifests` does, before it is shown. */
-  async summaries(principalId: string, transferId: string): Promise<readonly BankFileManifestSummary[] | null> {
-    if (!principalId?.trim() || !TRANSFER_ID.test(transferId)) return null;
+  /**
+   * One page of a transfer's manifests as Finance's page shows them, newest first, `BANK_FILE_SUMMARY_PAGE_SIZE` a page;
+   * null when the transfer is missing or not the reader's to see. A deleted transfer's manifests are still shown, as
+   * history, and say so; A-18's lists leave deleted transfers out, and this read is reached by the transfer's own id.
+   * The transfer and the page are read in one snapshot, so a summary never mixes two states.
+   */
+  async summaries(principalId: string, transferId: string, page = 1): Promise<BankFileManifestSummaryPage | null> {
+    if (!principalId?.trim() || !TRANSFER_ID.test(transferId) || !Number.isSafeInteger(page) || page < 1 || page > 100_000) return null;
     return this.#transaction(async (client) => {
-      const t = (await client.query<{ company_id: string }>("SELECT company_id FROM pay_transfers WHERE id = $1", [transferId])).rows[0];
+      // One snapshot for the transfer and the page. Not READ ONLY: the finance gate locks its own rows FOR SHARE.
+      await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+      const t = (await client.query<{ company_id: string; deleted: boolean }>("SELECT company_id, deleted FROM pay_transfers WHERE id = $1", [transferId])).rows[0];
       if (!t || !(await this.#sees(client, principalId, t.company_id))) return null;
-      const rows = (await client.query<BatchRow>(`SELECT ${BATCH} FROM pay_bank_file_batches b WHERE b.transfer_id = $1 ORDER BY b.prepared_at DESC, b.id DESC`, [transferId])).rows;
-      const out: BankFileManifestSummary[] = [];
-      for (const row of rows) {
-        const m = await this.#manifest(client, row);
-        const f = (await client.query<FreezeRow>("SELECT batch_id, command_id, payee_count, payees_sha256, frozen_by, frozen_at FROM pay_bank_file_payee_freezes WHERE batch_id = $1", [row.id])).rows[0];
-        const x = (await client.query<FactsRow>(`SELECT ${FACTS} FROM pay_bank_file_batch_facts WHERE batch_id = $1`, [row.id])).rows[0];
-        out.push({ batchId: m.batchId, transferVersion: m.transferVersion, currencyCode: m.currencyCode, lineCount: m.lineCount, candidateTotal: m.candidateTotal,
-          manifestSha256: m.manifestSha256, preparedAt: m.preparedAt, voided: m.voided ? { reason: m.voided.reason, at: m.voided.at } : null,
-          payees: f ? { payeeCount: f.payee_count, frozenAt: f.frozen_at.toISOString() } : null,
-          facts: x ? { formatId: x.format_id, formatVersion: x.format_version, serial: x.serial, effectiveDate: x.effective_date } : null });
-      }
-      return out;
+      const rows = (await client.query<{ id: string; transfer_version: number; currency_code: string; line_count: number; candidate_total: string;
+        manifest_sha256: string; prepared_at: Date; void_reason: BankFileVoidReason | null; voided_at: Date | null; payee_count: number | null;
+        payees_frozen_at: Date | null; format_id: string | null; format_version: string | null; serial: number | null; effective_date: string | null }>(
+        `SELECT b.id, b.transfer_version, b.currency_code, b.line_count, b.candidate_total::text AS candidate_total, b.manifest_sha256, b.prepared_at,
+          b.void_reason, b.voided_at, f.payee_count, f.frozen_at AS payees_frozen_at, x.format_id, x.format_version, x.serial,
+          x.effective_date::text AS effective_date
+        FROM pay_bank_file_batches b
+        LEFT JOIN pay_bank_file_payee_freezes f ON f.batch_id = b.id
+        LEFT JOIN pay_bank_file_batch_facts x ON x.batch_id = b.id
+        WHERE b.transfer_id = $1 ORDER BY b.prepared_at DESC, b.id DESC LIMIT $2 OFFSET $3`,
+        [transferId, BANK_FILE_SUMMARY_PAGE_SIZE + 1, (page - 1) * BANK_FILE_SUMMARY_PAGE_SIZE])).rows;
+      const manifests = rows.slice(0, BANK_FILE_SUMMARY_PAGE_SIZE).map((r): BankFileManifestSummary => ({
+        batchId: r.id, transferVersion: r.transfer_version, currencyCode: r.currency_code, lineCount: r.line_count, candidateTotal: r.candidate_total,
+        manifestSha256: r.manifest_sha256, preparedAt: r.prepared_at.toISOString(),
+        voided: r.voided_at ? { reason: r.void_reason!, at: r.voided_at.toISOString() } : null,
+        payees: r.payees_frozen_at ? { payeeCount: r.payee_count!, frozenAt: r.payees_frozen_at.toISOString() } : null,
+        facts: r.format_id ? { formatId: r.format_id, formatVersion: r.format_version!, serial: r.serial!, effectiveDate: r.effective_date! } : null,
+      }));
+      return { transferDeleted: t.deleted, manifests, page, more: rows.length > BANK_FILE_SUMMARY_PAGE_SIZE };
     });
   }
 

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { BankFileManifestSummary, BankFileVoidReason, CompanyTransferEntry, CompanyTransferStatus, FinanceTransferPage } from "@studenthub/db/billing";
+import type { BankFileManifestSummary, BankFileManifestSummaryPage, BankFileVoidReason, CompanyTransferEntry, CompanyTransferStatus, FinanceTransferPage } from "@studenthub/db/billing";
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { sessionCookie } from "../recruit/http-common.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
@@ -14,10 +14,11 @@ import { FINANCE_TRANSFERS_PATH, type FinanceTransfersHttp } from "./finance-tra
  * (`?stage=sent&page=2`). Each transfer links to its lines and to its bank payments, and the page links to the
  * bank result files.
  *
- * GET /finance/bank-files/transfers/<id> shows a transfer's prepared bank file manifests, newest first: when each
- * was prepared, at which transfer version, its line count, total and digest, whether it was voided and why, whether
+ * GET /finance/bank-files/transfers/<id> shows a transfer's prepared bank file manifests, newest first, 20 a page
+ * (`?page=N`): when each was prepared (Kuwait time), at which transfer version, its line count, total and digest, whether it was voided and why, whether
  * its payees are frozen and its file facts (format, serial, effective date) set. It shows no line, person, account
- * number or name. Nothing on it prepares, voids or freezes anything.
+ * number or name. A deleted transfer's manifests stay readable here by its id, as history, and the page says the
+ * transfer was deleted; the lists above leave deleted transfers out. Nothing on it prepares, voids or freezes anything.
  *
  * Making, downloading or sending a bank file is not here: the bank file contract (docs/parity/bank-file-contract,
  * section 6) needs an immutable prepared file bound to the transfer's locked lines before any bytes are offered,
@@ -43,6 +44,15 @@ export function bankFileFilterOf(query: URLSearchParams): { stage: BankFileStage
   return { stage: (rawStage ?? "waiting") as BankFileStage, page: rawPage === null ? 1 : Number(rawPage) };
 }
 
+/** `page` absent is 1; any other parameter, a repeated one, or a page outside 1..100000 is undefined. */
+export function preparedPageOf(query: URLSearchParams): number | undefined {
+  const keys = [...query.keys()];
+  if (keys.length > 1 || keys.some((k) => k !== "page")) return undefined;
+  const raw = query.get("page");
+  if (raw === null) return 1;
+  return /^[1-9][0-9]{0,4}$/.test(raw) || raw === "100000" ? Number(raw) : undefined;
+}
+
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const listHref = (filter: { stage: BankFileStage; page: number }) => {
   const q = new URLSearchParams();
@@ -62,7 +72,9 @@ function row(t: CompanyTransferEntry): string {
 }
 
 const VOID_REASON: Readonly<Record<BankFileVoidReason, string>> = Object.freeze({ transfer_changed: "the transfer changed", prepared_in_error: "prepared in error" });
-const when = (iso: string) => esc(longDate(iso.slice(0, 10)));
+const KUWAIT_TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kuwait", dateStyle: "long", timeStyle: "short" });
+/** An instant as Kuwait date and time: a file prepared at 22:00 UTC is prepared the next day in Kuwait. */
+const when = (iso: string) => esc(KUWAIT_TIME.format(new Date(iso)));
 
 function manifestRow(m: BankFileManifestSummary): string {
   const state = m.voided ? `Voided on ${when(m.voided.at)}: ${esc(VOID_REASON[m.voided.reason])}` : "Live";
@@ -72,14 +84,20 @@ function manifestRow(m: BankFileManifestSummary): string {
     + `<td><code>${esc(m.manifestSha256.slice(0, 12))}</code></td><td>${state}</td><td>${payees}</td><td>${facts}</td></tr>`;
 }
 
-function manifestsHtml(transferId: string, manifests: readonly BankFileManifestSummary[]): string {
-  return `<main><h1>Prepared bank files</h1><p>Each prepared file fixes, once, which lines of the transfer it pays and the total. `
+const preparedPageHref = (transferId: string, page: number) => page > 1 ? `${preparedHref(transferId)}?page=${page}` : preparedHref(transferId);
+
+function manifestsHtml(transferId: string, result: BankFileManifestSummaryPage): string {
+  const nav = [result.page > 1 ? `<a href="${esc(preparedPageHref(transferId, result.page - 1))}">Newer</a>` : "",
+    result.more ? `<a href="${esc(preparedPageHref(transferId, result.page + 1))}">Older</a>` : ""].filter(Boolean).join(" ");
+  return `<main><h1>Prepared bank files</h1>`
+    + (result.transferDeleted ? "<p><strong>This transfer was deleted.</strong> Its prepared files are kept here as history.</p>" : "")
+    + `<p>Each prepared file fixes, once, which lines of the transfer it pays and the total. Times are Kuwait time. `
     + `Preparing, voiding and freezing aren't switched on here yet, and no file can be made until each bank's format is confirmed.</p>`
-    + (manifests.length
+    + (result.manifests.length
       ? `<table><caption>Prepared files, newest first</caption><thead><tr><th>Prepared</th><th>Transfer version</th><th>Lines</th><th>Total</th><th>Digest</th>`
-        + `<th>State</th><th>Payees</th><th>File facts</th></tr></thead><tbody>${manifests.map(manifestRow).join("")}</tbody></table>`
-      : "<p>No file has been prepared for this transfer.</p>")
-    + `<p><a href="${esc(`${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(transferId)}`)}">The transfer</a> · <a href="${FINANCE_BANK_FILES_PATH}">Bank files</a></p></main>`;
+        + `<th>State</th><th>Payees</th><th>File facts</th></tr></thead><tbody>${result.manifests.map(manifestRow).join("")}</tbody></table>`
+      : result.page > 1 ? "<p>No more prepared files.</p>" : "<p>No file has been prepared for this transfer.</p>")
+    + `${nav ? `<p>${nav}</p>` : ""}<p><a href="${esc(`${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(transferId)}`)}">The transfer</a> · <a href="${FINANCE_BANK_FILES_PATH}">Bank files</a></p></main>`;
 }
 
 function listHtml(result: FinanceTransferPage, stage: BankFileStage): string {
@@ -119,11 +137,12 @@ export async function handleFinanceBankFiles(req: IncomingMessage, res: ServerRe
     const viewer = await service.viewer(sessionCookie(req.headers.cookie));
     if (!viewer) return reply(req, res, 401, "unauthorized", "Sign in", "Sign in to see bank files.");
     if (transferId) {
-      if ([...url.searchParams.keys()].length) return notFound(req, res);
-      const manifests = await service.manifests(viewer, transferId);
-      if (!manifests) return notFound(req, res);
-      if (!wantsHtml(req.headers.accept)) return json(res, 200, { transferId, manifests });
-      writeHtml(res, 200, pageDocument("Prepared bank files", manifestsHtml(transferId, manifests)), { "cache-control": "no-store" }); return true;
+      const page = preparedPageOf(url.searchParams);
+      if (!page) return notFound(req, res);
+      const result = await service.manifests(viewer, transferId, page);
+      if (!result) return notFound(req, res);
+      if (!wantsHtml(req.headers.accept)) return json(res, 200, { transferId, ...result });
+      writeHtml(res, 200, pageDocument("Prepared bank files", manifestsHtml(transferId, result)), { "cache-control": "no-store" }); return true;
     }
     const filter = bankFileFilterOf(url.searchParams);
     if (!filter) return notFound(req, res);
