@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
  * A format turns one frozen manifest and its frozen payees into file bytes, or holds. It reads nothing else: no
  * profile, clock or configuration, so the same input always gives the same bytes. `renderBankFile` is the only
  * caller: it refuses any format that is not on the approved list, checks the format's count and total against the
- * manifest, and digests every file itself.
+ * manifest, and digests every file itself. The format and version are the ones frozen with the file's facts.
  *
  * No format is approved. Section 7 holds every bank format until Finance names the retained bank, its provider-issued
  * format and version, with a synthetic sample, and that is reviewed; the legacy serializer shapes in section 3 are
@@ -26,7 +26,10 @@ export interface BankFileRenderInput {
   readonly lines: readonly BankFileRenderLine[];
   readonly payeesSha256: string; readonly frozenAt: string;
   readonly payees: readonly BankFileRenderPayee[];
+  /** The file's own facts, frozen once at export prepare: the format it is made in, its serial and effective date. */
+  readonly facts: BankFileRenderFacts;
 }
+export interface BankFileRenderFacts { readonly formatId: string; readonly formatVersion: string; readonly serial: number; readonly effectiveDate: string }
 export interface BankFileFormatFile { readonly name: string; readonly mediaType: string; readonly bytes: Uint8Array }
 export type BankFileFormatResult =
   | { readonly kind: "rendered"; readonly files: readonly BankFileFormatFile[]; readonly lineCount: number; readonly candidateTotal: string }
@@ -58,8 +61,9 @@ function consistent(input: BankFileRenderInput): boolean {
     && input.lines.every((l, i) => l.position === i + 1) && input.payees.every((p, i) => p.position === i + 1);
 }
 
-export function renderBankFile(formats: readonly BankFileFormat[], formatId: string, formatVersion: string, input: BankFileRenderInput): BankFileRender {
-  const format = formats.find((f) => f.id === formatId && f.version === formatVersion);
+/** Renders in the format and version frozen in the input's facts. Production passes APPROVED_BANK_FILE_FORMATS only. */
+export function renderBankFile(formats: readonly BankFileFormat[], input: BankFileRenderInput): BankFileRender {
+  const format = formats.find((f) => f.id === input.facts.formatId && f.version === input.facts.formatVersion);
   if (!format) return { kind: "hold", code: "format_not_approved" };
   if (!consistent(input)) return { kind: "hold", code: "input_mismatch" };
   let result: BankFileFormatResult;

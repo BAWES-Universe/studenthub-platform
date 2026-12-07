@@ -376,6 +376,7 @@ test("SHU182_BANK_NOT_PROJECTED only the bank-details path can reach the table o
   assert.deepEqual(await namers(/candidate_bank_details/), [
     "packages/db/migrations/0183_candidate_bank_details.sql",
     "packages/db/migrations/0703_pay_bank_file_payees.sql",
+    "packages/db/migrations/0704_pay_bank_file_batch_facts.sql",
     "packages/db/src/postgres-bank-details-store.ts",
   ]);
   // Whatever can read the store or decode its value is the bank-details path itself, or exports and wires it.
