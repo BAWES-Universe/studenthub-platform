@@ -106,6 +106,10 @@ before(async () => {
 });
 after(async () => {
   if (grantedRootAdmin) await authz.revokeMany(grantedRootAdmin, [{ orgId: ROOT, role: "admin" }] as never);
+  // The suite's own operator grants go too, so the root organization's grants do not grow with every run.
+  if (who.finance) await authz.revokeMany(who.finance, [{ orgId: ROOT, role: "finance" }] as never);
+  if (who.staff) await authz.revokeMany(who.staff, [{ orgId: ROOT, role: "staff" }] as never);
+  if (who.financeSelf) await authz.revokeMany(who.financeSelf, [{ orgId: ROOT, role: "finance" }] as never);
   await logins?.close?.(); await pool?.end();
 });
 
