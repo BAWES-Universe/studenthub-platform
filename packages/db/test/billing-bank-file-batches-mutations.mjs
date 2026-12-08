@@ -139,9 +139,10 @@ const mutations = [
   ["hide a payee freeze", "BANK_FILE_SUMMARIES", store, "payees: r.payees_frozen_at ? {", "payees: null && r.payees_frozen_at ? {"],
   ["hide a file's facts", "BANK_FILE_SUMMARIES", store, "facts: r.format_id ? {", "facts: null && r.format_id ? {"],
   ["hide that a transfer was deleted", "BANK_FILE_SUMMARIES", store, "transferDeleted: t.deleted", "transferDeleted: false"],
-  ["never offer another page", "BANK_FILE_SUMMARIES", store, "more: rows.length > BANK_FILE_SUMMARY_PAGE_SIZE", "more: false"],
-  ["read every page from the start", "BANK_FILE_SUMMARIES", store, "(page - 1) * BANK_FILE_SUMMARY_PAGE_SIZE", "0"],
-  ["accept a page past the bound", "BANK_FILE_SUMMARIES", store, " || page > 100_000", ""],
+  ["never offer another page", "BANK_FILE_SUMMARIES", store, "next: rows.length > BANK_FILE_SUMMARY_PAGE_SIZE ?", "next: false ?"],
+  ["continue from the start, not the cursor", "BANK_FILE_SUMMARIES", store, "($3::uuid IS NULL OR (b.prepared_at, b.id) < (SELECT", "($3::uuid IS NULL OR (b.prepared_at, b.id) <> (SELECT"],
+  ["continue including the cursor", "BANK_FILE_SUMMARIES", store, "(b.prepared_at, b.id) < (SELECT", "(b.prepared_at, b.id) <= (SELECT"],
+  ["take another transfer's manifest as a cursor", "BANK_FILE_SUMMARIES", store, "WHERE id = $1 AND transfer_id = $2\", [after, transferId])).rowCount)", "WHERE id = $1 OR transfer_id = $2\", [after, transferId])).rowCount)"],
   // The repeatable-read snapshot has no mutant: the page is one statement, and only a concurrent writer
   // between the transfer read and the page read could show the difference.
   ["let facts be deleted", "BANK_FILE_FACTS_DB", factsMigration,

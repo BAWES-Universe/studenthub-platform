@@ -15,7 +15,7 @@ import { FINANCE_TRANSFERS_PATH, type FinanceTransfersHttp } from "./finance-tra
  * bank result files.
  *
  * GET /finance/bank-files/transfers/<id> shows a transfer's prepared bank file manifests, newest first, 20 a page
- * (`?page=N`): when each was prepared (Kuwait time), at which transfer version, its line count, total and digest, whether it was voided and why, whether
+ * (`?after=<batch id>` continues after the last one shown): when each was prepared (Kuwait time), at which transfer version, its line count, total and digest, whether it was voided and why, whether
  * its payees are frozen and its file facts (format, serial, effective date) set. It shows no line, person, account
  * number or name. A deleted transfer's manifests stay readable here by its id, as history, and the page says the
  * transfer was deleted; the lists above leave deleted transfers out. Nothing on it prepares, voids or freezes anything.
@@ -44,13 +44,14 @@ export function bankFileFilterOf(query: URLSearchParams): { stage: BankFileStage
   return { stage: (rawStage ?? "waiting") as BankFileStage, page: rawPage === null ? 1 : Number(rawPage) };
 }
 
-/** `page` absent is 1; any other parameter, a repeated one, or a page outside 1..100000 is undefined. */
-export function preparedPageOf(query: URLSearchParams): number | undefined {
+const BATCH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** No query is the newest page; `after` alone, a batch id, continues after that manifest. Anything else is undefined. */
+export function preparedCursorOf(query: URLSearchParams): { after: string | undefined } | undefined {
   const keys = [...query.keys()];
-  if (keys.length > 1 || keys.some((k) => k !== "page")) return undefined;
-  const raw = query.get("page");
-  if (raw === null) return 1;
-  return /^[1-9][0-9]{0,4}$/.test(raw) || raw === "100000" ? Number(raw) : undefined;
+  if (keys.length > 1 || keys.some((k) => k !== "after")) return undefined;
+  const raw = query.get("after");
+  if (raw === null) return { after: undefined };
+  return BATCH_ID.test(raw) ? { after: raw } : undefined;
 }
 
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -84,11 +85,11 @@ function manifestRow(m: BankFileManifestSummary): string {
     + `<td><code>${esc(m.manifestSha256.slice(0, 12))}</code></td><td>${state}</td><td>${payees}</td><td>${facts}</td></tr>`;
 }
 
-const preparedPageHref = (transferId: string, page: number) => page > 1 ? `${preparedHref(transferId)}?page=${page}` : preparedHref(transferId);
+const afterHref = (transferId: string, after: string) => `${preparedHref(transferId)}?after=${encodeURIComponent(after)}`;
 
-function manifestsHtml(transferId: string, result: BankFileManifestSummaryPage): string {
-  const nav = [result.page > 1 ? `<a href="${esc(preparedPageHref(transferId, result.page - 1))}">Newer</a>` : "",
-    result.more ? `<a href="${esc(preparedPageHref(transferId, result.page + 1))}">Older</a>` : ""].filter(Boolean).join(" ");
+function manifestsHtml(transferId: string, result: BankFileManifestSummaryPage, continued: boolean): string {
+  const nav = [continued ? `<a href="${esc(preparedHref(transferId))}">Newest</a>` : "",
+    result.next ? `<a href="${esc(afterHref(transferId, result.next))}">Older</a>` : ""].filter(Boolean).join(" ");
   return `<main><h1>Prepared bank files</h1>`
     + (result.transferDeleted ? "<p><strong>This transfer was deleted.</strong> Its prepared files are kept here as history.</p>" : "")
     + `<p>Each prepared file fixes, once, which lines of the transfer it pays and the total. Times are Kuwait time. `
@@ -96,7 +97,7 @@ function manifestsHtml(transferId: string, result: BankFileManifestSummaryPage):
     + (result.manifests.length
       ? `<table><caption>Prepared files, newest first</caption><thead><tr><th>Prepared</th><th>Transfer version</th><th>Lines</th><th>Total</th><th>Digest</th>`
         + `<th>State</th><th>Payees</th><th>File facts</th></tr></thead><tbody>${result.manifests.map(manifestRow).join("")}</tbody></table>`
-      : result.page > 1 ? "<p>No more prepared files.</p>" : "<p>No file has been prepared for this transfer.</p>")
+      : continued ? "<p>No more prepared files.</p>" : "<p>No file has been prepared for this transfer.</p>")
     + `${nav ? `<p>${nav}</p>` : ""}<p><a href="${esc(`${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(transferId)}`)}">The transfer</a> · <a href="${FINANCE_BANK_FILES_PATH}">Bank files</a></p></main>`;
 }
 
@@ -137,12 +138,12 @@ export async function handleFinanceBankFiles(req: IncomingMessage, res: ServerRe
     const viewer = await service.viewer(sessionCookie(req.headers.cookie));
     if (!viewer) return reply(req, res, 401, "unauthorized", "Sign in", "Sign in to see bank files.");
     if (transferId) {
-      const page = preparedPageOf(url.searchParams);
-      if (!page) return notFound(req, res);
-      const result = await service.manifests(viewer, transferId, page);
+      const cursor = preparedCursorOf(url.searchParams);
+      if (!cursor) return notFound(req, res);
+      const result = await service.manifests(viewer, transferId, cursor.after);
       if (!result) return notFound(req, res);
       if (!wantsHtml(req.headers.accept)) return json(res, 200, { transferId, ...result });
-      writeHtml(res, 200, pageDocument("Prepared bank files", manifestsHtml(transferId, result)), { "cache-control": "no-store" }); return true;
+      writeHtml(res, 200, pageDocument("Prepared bank files", manifestsHtml(transferId, result, cursor.after !== undefined)), { "cache-control": "no-store" }); return true;
     }
     const filter = bankFileFilterOf(url.searchParams);
     if (!filter) return notFound(req, res);

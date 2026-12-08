@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
 import type { BankFileManifestSummary, CompanyTransferEntry } from "@studenthub/db/billing";
-import { bankFileFilterOf, handleFinanceBankFiles, preparedPageOf } from "../src/billing/finance-bank-files-http.js";
+import { bankFileFilterOf, handleFinanceBankFiles, preparedCursorOf } from "../src/billing/finance-bank-files-http.js";
 import { createFinanceTransfersHttp, type BankFileManifestReads, type FinanceTransferReads } from "../src/billing/finance-transfers-http.js";
 
 // A-19 Finance bank files, first slice. Synthetic companies only.
@@ -27,12 +27,13 @@ async function rig(t: TestContext, reads?: Partial<FinanceTransferReads>, bankFi
   };
   const service = createFinanceTransfersHttp({ sessions: { get: async (id: string) => ({ [FIN]: { personId: "fin" }, [OTHER]: { personId: "company-fin" } } as Record<string, { personId: string }>)[id] as never },
     reads: { ...base, ...reads },
-    ...(bankFiles === null ? {} : { bankFiles: bankFiles ?? { async summaries(who, id, page) {
-      calls.push(`manifests:${who}:${id}:${page}`);
+    ...(bankFiles === null ? {} : { bankFiles: bankFiles ?? { async summaries(who, id, after) {
+      calls.push(`manifests:${who}:${id}:${after ?? "-"}`);
       if (who !== "fin") return null;
-      if (id === "t:nov.1") return page === 1 ? { transferDeleted: false, manifests: [LIVE, VOIDED], page, more: true } : { transferDeleted: false, manifests: [], page, more: false };
-      if (id === "t-gone") return { transferDeleted: true, manifests: [VOIDED], page, more: false };
-      return id === "t-empty" ? { transferDeleted: false, manifests: [], page, more: false } : null;
+      if (id === "t:nov.1") return after === undefined ? { transferDeleted: false, manifests: [LIVE, VOIDED], next: VOIDED.batchId }
+        : after === VOIDED.batchId ? { transferDeleted: false, manifests: [], next: null } : null;
+      if (id === "t-gone") return { transferDeleted: true, manifests: [VOIDED], next: null };
+      return id === "t-empty" ? { transferDeleted: false, manifests: [], next: null } : null;
     } } }) });
   const server = createServer(async (req, res) => { if (!await handleFinanceBankFiles(req, res, service)) { res.writeHead(418); res.end(); } });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -93,7 +94,7 @@ test("FINANCE_BANK_FILES_GATE unavailable when switched off or the reads fail", 
 test("FINANCE_BANK_FILES_PREPARED Finance sees a transfer's prepared files a page at a time, newest first, in Kuwait time, with no line, person or account", async (t) => {
   const x = await rig(t);
   assert.deepEqual(await (await x.call("/finance/bank-files/transfers/t%3Anov.1", FIN)).json(),
-    { transferId: "t:nov.1", transferDeleted: false, manifests: [LIVE, VOIDED], page: 1, more: true });
+    { transferId: "t:nov.1", transferDeleted: false, manifests: [LIVE, VOIDED], next: VOIDED.batchId });
   const page = await x.call("/finance/bank-files/transfers/t%3Anov.1", FIN, "text/html");
   assert.equal(page.status, 200); assert.equal(page.headers.get("cache-control"), "no-store");
   const html = await page.text();
@@ -101,11 +102,11 @@ test("FINANCE_BANK_FILES_PREPARED Finance sees a transfer's prepared files a pag
     "<tr><td>2 December 2026 at 01:00</td><td>4</td><td>3</td><td>27.500 KWD</td><td><code>abababababab</code></td><td>Live</td><td>Frozen on 3 December 2026 at 12:00 (3)</td>"
       + "<td>test&lt;only&gt; 1, serial 7, effective 6 December 2026</td></tr>",
     "<tr><td>30 November 2026 at 12:00</td><td>2</td><td>2</td><td>20.000 KWD</td><td><code>cdcdcdcdcdcd</code></td><td>Voided on 1 December 2026 at 12:00: the transfer changed</td><td>Not frozen</td><td>Not set</td></tr>",
-    '<a href="/finance/bank-files/transfers/t%3Anov.1?page=2">Older</a>', '<a href="/finance/transfers/t%3Anov.1">The transfer</a>', "aren't switched on here yet"]) assert.ok(html.includes(text), text);
+    '<a href="/finance/bank-files/transfers/t%3Anov.1?after=22222222-2222-4222-8222-222222222222">Older</a>', '<a href="/finance/transfers/t%3Anov.1">The transfer</a>', "aren't switched on here yet"]) assert.ok(html.includes(text), text);
   assert.ok(html.indexOf("27.500") < html.indexOf("20.000"), "newest first, as the store gives them");
-  assert.doesNotMatch(html, /test<only>|method="post"|<form|Newer|was deleted/);
-  const older = await (await x.call("/finance/bank-files/transfers/t%3Anov.1?page=2", FIN, "text/html")).text();
-  assert.ok(older.includes('<a href="/finance/bank-files/transfers/t%3Anov.1">Newer</a>'), older);
+  assert.doesNotMatch(html, /test<only>|method="post"|<form|Newest|was deleted/);
+  const older = await (await x.call("/finance/bank-files/transfers/t%3Anov.1?after=22222222-2222-4222-8222-222222222222", FIN, "text/html")).text();
+  assert.ok(older.includes('<a href="/finance/bank-files/transfers/t%3Anov.1">Newest</a>'), older);
   assert.ok(older.includes("No more prepared files."), older);
   const gone = await x.call("/finance/bank-files/transfers/t-gone", FIN, "text/html");
   assert.equal(gone.status, 200);
@@ -115,9 +116,10 @@ test("FINANCE_BANK_FILES_PREPARED Finance sees a transfer's prepared files a pag
   assert.ok(list.includes('<a href="/finance/bank-files/transfers/t%3Anov.1">Prepared files</a>'), list);
   assert.ok((await (await x.call("/finance/bank-files/transfers/t-empty", FIN, "text/html")).text()).includes("No file has been prepared for this transfer."));
   assert.deepEqual(x.calls.filter((c) => c.startsWith("manifests")),
-    ["manifests:fin:t:nov.1:1", "manifests:fin:t:nov.1:1", "manifests:fin:t:nov.1:2", "manifests:fin:t-gone:1", "manifests:fin:t-gone:1", "manifests:fin:t-empty:1"]);
-  assert.deepEqual(["", "page=1", "page=100000", "page=100001", "page=0", "page=01", "page=1&page=2", "x=1", "page=1&x=1"].map((q) => preparedPageOf(new URLSearchParams(q))),
-    [1, 1, 100000, undefined, undefined, undefined, undefined, undefined, undefined]);
+    ["manifests:fin:t:nov.1:-", "manifests:fin:t:nov.1:-", "manifests:fin:t:nov.1:22222222-2222-4222-8222-222222222222", "manifests:fin:t-gone:-", "manifests:fin:t-gone:-", "manifests:fin:t-empty:-"]);
+  const B = "22222222-2222-4222-8222-222222222222";
+  assert.deepEqual(["", `after=${B}`, "after=", "after=22222222-2222-4222-8222-22222222222Z", "after=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", `after=${B}&after=${B}`, "page=2", `after=${B}&x=1`]
+    .map((q) => preparedCursorOf(new URLSearchParams(q))), [{ after: undefined }, { after: B }, undefined, undefined, undefined, undefined, undefined, undefined]);
 });
 
 test("FINANCE_BANK_FILES_PREPARED anyone the store refuses, an unknown transfer, a bad id or a query, and an unwired store, get the same not found; writes are not allowed", async (t) => {
@@ -125,9 +127,10 @@ test("FINANCE_BANK_FILES_PREPARED anyone the store refuses, an unknown transfer,
   assert.equal((await x.call("/finance/bank-files/transfers/t%3Anov.1")).status, 401);
   const refused = await x.call("/finance/bank-files/transfers/t%3Anov.1", OTHER), unknown = await x.call("/finance/bank-files/transfers/t-dec", FIN);
   assert.equal(refused.status, 404); assert.equal(unknown.status, 404);
+  assert.equal((await x.call("/finance/bank-files/transfers/t%3Anov.1?after=11111111-1111-4111-8111-111111111111", FIN)).status, 404, "a cursor the store refuses");
   assert.deepEqual(await refused.json(), await unknown.json());
   const before = x.calls.length;
-  for (const path of ["/finance/bank-files/transfers/t%3Anov.1?x=1", "/finance/bank-files/transfers/t%3Anov.1?page=0", "/finance/bank-files/transfers/t%3Anov.1?page=2&page=3", "/finance/bank-files/transfers/-bad", "/finance/bank-files/transfers/t%3Anov.1/export",
+  for (const path of ["/finance/bank-files/transfers/t%3Anov.1?x=1", "/finance/bank-files/transfers/t%3Anov.1?page=2", "/finance/bank-files/transfers/t%3Anov.1?after=nope", "/finance/bank-files/transfers/-bad", "/finance/bank-files/transfers/t%3Anov.1/export",
     "/finance/bank-files/transfers/", "/finance/bank-files/transfers"]) assert.equal((await x.call(path, FIN)).status, 404, path);
   assert.equal(x.calls.length, before);
   for (const method of ["POST", "PUT", "DELETE"]) assert.equal((await x.call("/finance/bank-files/transfers/t%3Anov.1", FIN, "application/json", method)).status, 405, method);

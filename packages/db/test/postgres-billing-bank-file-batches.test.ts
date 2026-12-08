@@ -584,7 +584,7 @@ test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, pa
   const f = set.kind === "frozen" ? set.facts : assert.fail(JSON.stringify(set));
   const voided = await store.manifest("fin", old.batchId);
   const seen = await store.summaries("fin", "T-nov");
-  assert.deepEqual(seen, { transferDeleted: false, page: 1, more: false, manifests: [
+  assert.deepEqual(seen, { transferDeleted: false, next: null, manifests: [
     { batchId: m.batchId, transferVersion: m.transferVersion, currencyCode: "KWD", lineCount: 1, candidateTotal: "1.500", manifestSha256: m.manifestSha256,
       preparedAt: m.preparedAt, voided: null, payees: { payeeCount: 1, frozenAt: p.frozenAt },
       facts: { formatId: "test-only", formatVersion: "1", serial: f.serial, effectiveDate: f.effectiveDate } },
@@ -597,11 +597,13 @@ test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, pa
   assert.equal(await store.summaries("fin", "T-x"), null, "a company outside StudentHub's finance");
   assert.equal(await store.summaries("fin", "T-none"), null);
   assert.equal(await store.summaries("fin", "bad id!"), null);
-  for (const page of [0, 1.5, 100_001]) assert.equal(await store.summaries("fin", "T-nov", page), null, String(page));
+  assert.equal(await store.summaries("fin", "T-nov", "not-a-uuid"), null, "a malformed cursor");
   await transfer("T-dec", "P", [["L-d", "w1", "2.000"]], "lock");
-  assert.deepEqual(await store.summaries("fin", "T-dec"), { transferDeleted: false, manifests: [], page: 1, more: false }, "a transfer with nothing prepared");
+  assert.deepEqual(await store.summaries("fin", "T-dec"), { transferDeleted: false, manifests: [], next: null }, "a transfer with nothing prepared");
+  assert.equal(await store.summaries("fin", "T-dec", m.batchId), null, "another transfer's manifest is no cursor here");
+  assert.equal(await store.summaries("fin", "T-dec", C1), null, "nor is a missing one");
 
-  // Pages of 20, newest first, with no manifest on two pages and none left out.
+  // Pages of 20, newest first, continued from the last one shown: no manifest on two pages and none left out.
   let last = (await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID()));
   const all = [last.kind === "prepared" ? last.manifest.batchId : assert.fail()];
   for (let i = 0; i < BANK_FILE_SUMMARY_PAGE_SIZE; i++) {
@@ -609,13 +611,18 @@ test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, pa
     last = await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID());
     all.unshift(last.kind === "prepared" ? last.manifest.batchId : assert.fail());
   }
-  const one = (await store.summaries("fin", "T-dec", 1))!, two = (await store.summaries("fin", "T-dec", 2))!;
-  assert.deepEqual([one.manifests.length, one.more, two.manifests.length, two.more], [BANK_FILE_SUMMARY_PAGE_SIZE, true, 1, false]);
+  const one = (await store.summaries("fin", "T-dec"))!;
+  assert.deepEqual([one.manifests.length, one.next], [BANK_FILE_SUMMARY_PAGE_SIZE, all[BANK_FILE_SUMMARY_PAGE_SIZE - 1]]);
+  // A newer manifest prepared between the two pages is newer than the cursor: the second page neither repeats nor skips.
+  assert.equal((await store.void("fin", all[0]!, randomUUID())).kind, "voided");
+  const newer = await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID());
+  assert.equal(newer.kind, "prepared");
+  const two = (await store.summaries("fin", "T-dec", one.next!))!;
+  assert.deepEqual([two.manifests.length, two.next], [1, null]);
   assert.deepEqual([...one.manifests, ...two.manifests].map((x) => x.batchId), all, "every manifest once, newest first");
-  assert.deepEqual(await store.summaries("fin", "T-dec", 3), { transferDeleted: false, manifests: [], page: 3, more: false });
-
+  assert.deepEqual((await store.summaries("fin", "T-dec", two.manifests[0]!.batchId))?.manifests, [], "nothing older than the oldest");
   // A deleted transfer's manifests stay readable by its id, as history, and say the transfer was deleted.
   await act("T-dec", "delete");
   const gone = (await store.summaries("fin", "T-dec"))!;
-  assert.deepEqual([gone.transferDeleted, gone.manifests[0]?.batchId, gone.manifests[0]?.voided], [true, all[0], null]);
+  assert.deepEqual([gone.transferDeleted, gone.manifests[0]?.batchId, gone.manifests[0]?.voided], [true, newer.kind === "prepared" && newer.manifest.batchId, null]);
 });

@@ -82,9 +82,12 @@ export interface BankFileManifestSummary {
   readonly payees: { readonly payeeCount: number; readonly frozenAt: string } | null;
   readonly facts: BankFileRenderFacts | null;
 }
-/** One page of a transfer's manifests, newest first. `transferDeleted`: the transfer was deleted; its manifests stay as history. */
+/**
+ * One page of a transfer's manifests, newest first. `transferDeleted`: the transfer was deleted; its manifests stay as
+ * history. `next`: the batch id to continue after for the next, older page; null when none is left.
+ */
 export interface BankFileManifestSummaryPage {
-  readonly transferDeleted: boolean; readonly manifests: readonly BankFileManifestSummary[]; readonly page: number; readonly more: boolean;
+  readonly transferDeleted: boolean; readonly manifests: readonly BankFileManifestSummary[]; readonly next: string | null;
 }
 /** Manifests on one page of Finance's view. */
 export const BANK_FILE_SUMMARY_PAGE_SIZE = 20;
@@ -393,18 +396,23 @@ export class PostgresBankFileBatchStore {
   }
 
   /**
-   * One page of a transfer's manifests as Finance's page shows them, newest first, `BANK_FILE_SUMMARY_PAGE_SIZE` a page;
-   * null when the transfer is missing or not the reader's to see. A deleted transfer's manifests are still shown, as
+   * One page of a transfer's manifests as Finance's page shows them, newest first, `BANK_FILE_SUMMARY_PAGE_SIZE` a page,
+   * continuing after the manifest `after` (a batch id of this transfer from a previous page's `next`); null when the
+   * transfer is missing or not the reader's to see, or `after` is not one of its manifests. Each page is an index range
+   * scan from its cursor on `(prepared_at, id)`, so no page skips rows, and a manifest prepared while Finance pages
+   * through is newer than every cursor: it never shifts, repeats or hides an older one. A deleted transfer's manifests are still shown, as
    * history, and say so; A-18's lists leave deleted transfers out, and this read is reached by the transfer's own id.
    * The transfer and the page are read in one snapshot, so a summary never mixes two states.
    */
-  async summaries(principalId: string, transferId: string, page = 1): Promise<BankFileManifestSummaryPage | null> {
-    if (!principalId?.trim() || !TRANSFER_ID.test(transferId) || !Number.isSafeInteger(page) || page < 1 || page > 100_000) return null;
+  async summaries(principalId: string, transferId: string, after?: string): Promise<BankFileManifestSummaryPage | null> {
+    if (!principalId?.trim() || !TRANSFER_ID.test(transferId) || (after !== undefined && !UUID.test(after))) return null;
     return this.#transaction(async (client) => {
       // One snapshot for the transfer and the page. Not READ ONLY: the finance gate locks its own rows FOR SHARE.
       await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
       const t = (await client.query<{ company_id: string; deleted: boolean }>("SELECT company_id, deleted FROM pay_transfers WHERE id = $1", [transferId])).rows[0];
       if (!t || !(await this.#sees(client, principalId, t.company_id))) return null;
+      // The cursor stays in SQL: its prepared_at has microseconds a JavaScript Date would drop.
+      if (after !== undefined && !(await client.query("SELECT 1 FROM pay_bank_file_batches WHERE id = $1 AND transfer_id = $2", [after, transferId])).rowCount) return null;
       const rows = (await client.query<{ id: string; transfer_version: number; currency_code: string; line_count: number; candidate_total: string;
         manifest_sha256: string; prepared_at: Date; void_reason: BankFileVoidReason | null; voided_at: Date | null; payee_count: number | null;
         payees_frozen_at: Date | null; format_id: string | null; format_version: string | null; serial: number | null; effective_date: string | null }>(
@@ -414,8 +422,10 @@ export class PostgresBankFileBatchStore {
         FROM pay_bank_file_batches b
         LEFT JOIN pay_bank_file_payee_freezes f ON f.batch_id = b.id
         LEFT JOIN pay_bank_file_batch_facts x ON x.batch_id = b.id
-        WHERE b.transfer_id = $1 ORDER BY b.prepared_at DESC, b.id DESC LIMIT $2 OFFSET $3`,
-        [transferId, BANK_FILE_SUMMARY_PAGE_SIZE + 1, (page - 1) * BANK_FILE_SUMMARY_PAGE_SIZE])).rows;
+        WHERE b.transfer_id = $1
+          AND ($3::uuid IS NULL OR (b.prepared_at, b.id) < (SELECT c.prepared_at, c.id FROM pay_bank_file_batches c WHERE c.id = $3 AND c.transfer_id = $1))
+        ORDER BY b.prepared_at DESC, b.id DESC LIMIT $2`,
+        [transferId, BANK_FILE_SUMMARY_PAGE_SIZE + 1, after ?? null])).rows;
       const manifests = rows.slice(0, BANK_FILE_SUMMARY_PAGE_SIZE).map((r): BankFileManifestSummary => ({
         batchId: r.id, transferVersion: r.transfer_version, currencyCode: r.currency_code, lineCount: r.line_count, candidateTotal: r.candidate_total,
         manifestSha256: r.manifest_sha256, preparedAt: r.prepared_at.toISOString(),
@@ -423,7 +433,7 @@ export class PostgresBankFileBatchStore {
         payees: r.payees_frozen_at ? { payeeCount: r.payee_count!, frozenAt: r.payees_frozen_at.toISOString() } : null,
         facts: r.format_id ? { formatId: r.format_id, formatVersion: r.format_version!, serial: r.serial!, effectiveDate: r.effective_date! } : null,
       }));
-      return { transferDeleted: t.deleted, manifests, page, more: rows.length > BANK_FILE_SUMMARY_PAGE_SIZE };
+      return { transferDeleted: t.deleted, manifests, next: rows.length > BANK_FILE_SUMMARY_PAGE_SIZE ? manifests[manifests.length - 1]!.batchId : null };
     });
   }
 

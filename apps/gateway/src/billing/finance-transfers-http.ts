@@ -29,17 +29,17 @@ export interface FinanceTransfersHttp {
   list(viewer: string, filter: { status?: CompanyTransferStatus; page: number }): Promise<FinanceTransferPage | null>;
   transfer(viewer: string, transferId: string): Promise<FinanceTransferDetail | null>;
   /** A-19: one page of a transfer's prepared bank file manifests as Finance's page shows them; null when not the viewer's, or when not wired. */
-  manifests(viewer: string, transferId: string, page: number): Promise<BankFileManifestSummaryPage | null>;
+  manifests(viewer: string, transferId: string, after: string | undefined): Promise<BankFileManifestSummaryPage | null>;
 }
 /** The A-19 store's read the bank files page uses; the store itself decides access again. */
-export interface BankFileManifestReads { summaries(principalId: string, transferId: string, page: number): Promise<BankFileManifestSummaryPage | null> }
+export interface BankFileManifestReads { summaries(principalId: string, transferId: string, after?: string): Promise<BankFileManifestSummaryPage | null> }
 
 export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore, "get">; reads: FinanceTransferReads; bankFiles?: BankFileManifestReads }): FinanceTransfersHttp {
   return {
     async viewer(sessionId) { return sessionId ? (await ports.sessions.get(sessionId))?.personId : undefined; },
     list: (viewer, filter) => ports.reads.list(viewer, filter),
     transfer: (viewer, id) => ports.reads.transfer(viewer, id),
-    manifests: async (viewer, id, page) => ports.bankFiles ? ports.bankFiles.summaries(viewer, id, page) : null,
+    manifests: async (viewer, id, after) => ports.bankFiles ? ports.bankFiles.summaries(viewer, id, after) : null,
   };
 }
 
