@@ -74,6 +74,12 @@ test("RECRUIT_IMPORT_CHECKLIST_TICKS: a legacy tick lands on the exact imported 
   assert.equal((await store.importChecklistTicks(plan.ticks)).unchanged, 2);
   const a: RecruitImportChecklistTick = plan.ticks[0]!;
   assert.deepEqual((await store.importChecklistTicks([{ ...a, digest: "9".repeat(64) }])).conflicts, [{ legacyUuid: a.legacyUuid, existingDigest: a.digest, incomingDigest: "9".repeat(64) }]);
+  // The imported request's notes page shows the ticked step by its placeholder, with both ticks counted, and never as progress.
+  const lead = await admin();
+  const notesPage = (await checklist.requestNotes(lead, requestId))!;
+  const stepId = (await pool.query<{ id: string }>("SELECT id FROM recruit_checklist_items WHERE legacy_uuid = $1", [step.legacyUuid])).rows[0]!.id;
+  assert.deepEqual(notesPage.legacySteps, [{ id: stepId, name_en: step.nameEn, name_ar: step.nameAr, ticks: 2 }]);
+  assert.equal(notesPage.doneItemIds.includes(stepId), false, "a legacy tick is never native progress");
   const rec = await store.reconcileChecklistTicks(plan.ticks);
   assert.deepEqual([rec.missing, rec.changed, rec.held, rec.edited], [[], [], [], []]);
   assert.equal(rec.present, 2);
@@ -118,6 +124,8 @@ test("RECRUIT_IMPORT_CHECKLIST_TICKS_READ_ONLY: a tick names only imported rows,
     [randomUUID(), req, item, `nt-${randomUUID()}`]);
   await assert.rejects(insert(native, historyStep), /imported request only/);
   await assert.rejects(insert(requestId, nativeStep), /imported history step only/);
+  // A native request's page keeps its shape: no legacySteps key.
+  assert.equal(Object.hasOwn((await checklist.requestNotes(lead, native))!, "legacySteps"), false);
   // Native progress never counts a legacy tick: the imported request's page lists no history step and marks none done.
   const page = (await checklist.requestNotes(lead, requestId))!;
   assert.equal(page.items.some((i) => i.id === historyStep), false, "a request's steps never include a history step");
