@@ -23,7 +23,7 @@ const KEY = Buffer.alloc(32, 13).toString("base64");
 const TAG = `a6acc-${randomUUID().slice(0, 8)}`;
 const WRITE_TABLES = ["grants", "access_grant_events", "account_pauses", "store_manager_access", "login_sessions"] as const;
 
-type Persona = "admin" | "staff" | "target" | "operator" | "company" | "reader" | "nobody" | "unknown";
+type Persona = "admin" | "staff" | "target" | "operator" | "company" | "reader" | "caller" | "victim" | "unknown";
 let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore, company: string, companyName: string, store: string;
 let grantedRootAdmin: string | undefined;
 const who = {} as Record<Exclude<Persona, "unknown">, string>;
@@ -66,12 +66,13 @@ before(async () => {
   await runMigrations(pool);
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: URL });
-  if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
-  for (const key of ["staff", "target", "operator", "company", "reader", "nobody"] as const) who[key] = await principal(key);
   // The journey needs the root admin at "this organization and its sub-companies". A reused database whose root admin
-  // holds another scope cannot run it: stop with that reason, and leave someone else's grant alone.
+  // holds another scope cannot run it: stop with that reason before the suite writes anything, and leave someone else's
+  // grant alone.
   const existing = (await pool.query<{ principal_id: string; scope: string }>("SELECT principal_id, scope FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
   if (existing && existing.scope !== "subtree") throw Error(`this database's root admin holds scope "${existing.scope}", not "subtree"; run the A6 acceptance suite on a database whose root admin is at subtree or has none`);
+  if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
+  for (const key of ["staff", "target", "operator", "company", "reader", "caller", "victim"] as const) who[key] = await principal(key);
   if (existing) who.admin = existing.principal_id;
   else { who.admin = grantedRootAdmin = await principal("admin"); await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); }
   await authz.grantMany(who.staff, [{ orgId: ROOT, role: "staff", scope: "subtree" }]);
@@ -180,7 +181,7 @@ test("A6_ACCEPT_PAUSE staff pause a person: every role and store goes, every ses
   // Pausing again is refused and writes nothing.
   const before = await snapshot();
   const again = await call(`${person(target)}/pause`, "admin", { targetPrincipalId: target, action: "pause", reason: "Again" });
-  assert.equal(again.status, 409);
+  assert.equal(again.status, 409, "a second pause is refused");
   assert.match(await again.text(), /already paused/);
   assert.deepEqual(await snapshot(), before, "a second pause writes nothing");
 
@@ -235,22 +236,29 @@ test("A6_ACCEPT_GUARDS staff cannot pause StudentHub staff or themselves; an adm
 
 test("A6_ACCEPT_DENIED people without an operator grant get the signed-out 404 on pause and resume and write nothing; a cross-site post is refused", async (t) => {
   const call = await gateway(t);
-  const target = who.nobody;
+  // The person they try to pause, and a signed-in caller with no grant at all: separate people, neither touched by
+  // the earlier cases.
+  const victim = who.victim;
+  assert.deepEqual(await held(who.caller), [], "the caller starts with no grant");
+  assert.deepEqual(await held(victim), [], "the victim starts with no grant");
+  assert.deepEqual(await pauses(victim), [], "the victim starts unpaused");
+  assert.equal(await liveSessions(who.caller), 1, "the caller is signed in");
+  assert.deepEqual(await own(call, "caller"), [], "the caller's session works and holds nothing");
   const before = await snapshot();
   for (const action of ["pause", "resume"] as const) {
-    const path = `${person(target)}/${action}`, body = { targetPrincipalId: target, action, reason: "Denied" };
+    const path = `${person(victim)}/${action}`, body = { targetPrincipalId: victim, action, reason: "Denied" };
     const signedOut = await call(path, null, body);
     assert.equal(signedOut.status, 404, `signed out ${action}`);
     const expected = await signedOut.text();
-    for (const persona of ["unknown", "company", "reader", "target"] as const) {
+    for (const persona of ["unknown", "caller", "company", "reader"] as const) {
       const res = await call(path, persona, body);
-      assert.equal(res.status, 404, `${persona} ${action}`);
+      assert.equal(res.status, 404, `denied: ${persona} ${action} status`);
       assert.equal(res.headers.get("content-type"), signedOut.headers.get("content-type"));
       assert.equal(await res.text(), expected, `${persona} ${action}: the same bytes as signed out`);
     }
     const cross = await call(path, "admin", body, "https://elsewhere.test.invalid");
-    assert.equal(cross.status, 403, `cross-site ${action}`);
+    assert.equal(cross.status, 403, `cross-site ${action} status`);
   }
   assert.deepEqual(await snapshot(), before, "denied and cross-site requests write nothing");
-  assert.deepEqual(await pauses(target), []);
+  assert.deepEqual(await pauses(victim), []);
 });

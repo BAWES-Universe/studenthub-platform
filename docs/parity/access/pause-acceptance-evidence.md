@@ -23,7 +23,8 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
    - Staff pausing staff gets 403, staff pausing themselves gets 403, and the admin pausing themselves gets 403. The tables hash the same.
    - The admin can pause a staff member. That person's session then no longer opens Access. After the admin resumes them, a new session opens Access again.
 7. **Denied paths** (`A6_ACCEPT_DENIED`):
-   - Pause and resume POSTs get 404 with the signed-out bytes from: an unknown session, a company admin, a read-only admin, and a person with no grant.
+   - The person they try to pause and a signed-in caller with no grant are fresh, separate people, untouched by the earlier cases. The test checks that both start with no grant, that the target is not paused, and that the caller's session works.
+   - Pause and resume POSTs get 404 with the signed-out bytes from: an unknown session, the zero-grant caller, a company admin, and a read-only admin.
    - The admin's cross-site pause and resume get 403.
    - The tables hash the same, and no pause row is written.
 8. **Existing paths, run unchanged:** `apps/gateway/test/access-pause.test.ts` and the A1 grants acceptance DB suite.
@@ -36,9 +37,9 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 ## Output and run
 
 - Test: `packages/db/test/postgres-access-pause-acceptance.test.ts` (tokens `A6_ACCEPT_*`), in the existing `npm run test:db` group.
-- Fixture: the suite uses the database's root admin when it holds scope "subtree", and otherwise grants one for the run and takes it back. If the root admin holds another scope, setup stops with that reason and leaves the grant alone.
+- Fixture: the suite uses the database's root admin when it holds scope "subtree", and otherwise grants one for the run and takes it back. If the root admin holds another scope, setup stops with that reason before writing anything, and leaves the grant alone. This was checked on a fresh database seeded with a `self` root admin: the suite stopped with the message, and principals, organizations and grants were unchanged.
 - Run together with the A1 grants acceptance suite in one serial run: 6/6.
-- Mutations: `packages/db/test/access-pause-acceptance-mutations.mjs` (discovered as a DB mutation script). Each mutant rewrites one built module, and the named test must fail by assertion. Eight mutants, all killed:
+- Mutations: `packages/db/test/access-pause-acceptance-mutations.mjs` (discovered as a DB mutation script). Each mutant rewrites one built module, and the named test must fail by assertion with the message the mutant targets, not some other assertion. Eight mutants, all killed:
   - a pause leaves the person's sessions;
   - a pause leaves the person's roles;
   - a pause leaves the person's stores;
