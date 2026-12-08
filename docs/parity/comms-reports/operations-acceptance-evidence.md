@@ -40,7 +40,7 @@ The plan was proposed on #393 (comment 7479737046), and GPT Dot amended it (7480
      - requests and notes written by a company user rather than staff.
    - The team's staff count equals the operator staff grants.
    - The HTML shows every counter row and the staff links, but not the admin-only links. The operator admin sees the same numbers plus Standup and Staff time.
-   - All 23 tables the page reads are hashed by row count and content before and after the reads, and the hashes match.
+   - All 24 tables the page reads (and around the first read of the day) are hashed by row count and content before and after the reads, and the hashes match.
 6. **Denied paths** (`OPS_ACCEPT_DENIED`, with the reader page off):
    - These callers get 404 with the same bytes as a signed-out caller, in HTML and JSON:
      - an unknown session;
