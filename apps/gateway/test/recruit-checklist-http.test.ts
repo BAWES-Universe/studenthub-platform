@@ -20,6 +20,7 @@ const store: RecruitChecklistStore = {
   removeNote: async (_p, id) => { calls.push(`unnote:${id}`); return { kind: id === NOTE ? "removed" : "not_found" }; },
   requestNotes: async (_p, r) => r === ARCH ? {
     title: "Legacy cashier", imported: true, items, doneItemIds: [ITEM], cards: [],
+    legacySteps: [{ id: "h1", name_en: "Legacy step 0a1b <x>", name_ar: "خطوة من النظام السابق 0a1b", ticks: 2 }, { id: "h2", name_en: "Legacy step 9f8e", name_ar: null, ticks: 1 }],
     notes: [{ id: ARCH_NOTE, card_id: null, person_name: null, checklist_item_id: ITEM, checklist_name: "Brief <store>", note_type: "meeting", note_text: "Legacy meeting", author_name: null, created_at: "2024-03-01T07:00:00.000Z", updated_at: "2024-03-01T07:00:00.000Z" }],
   } : r !== REQ ? null : {
     title: "Cashier <x>", items, doneItemIds: [ITEM], cards: [{ id: CARD, person_name: "Huda <h>" }, { id: "c2", person_name: null }],
@@ -95,12 +96,19 @@ test("REC2B_HTTP_PAGE pages escape names and notes; forms drop blank fields and 
 test("REC2B_HTTP_IMPORTED an imported request's notes read as history: no add or remove, no step left to do; writes are refused; native unchanged", async () => {
   calls.length = 0;
   const json = (await call(`/recruit/staff/requests/${ARCH}/notes`)).json as { imported?: boolean; checklist: { itemId: string; done: boolean }[]; requiredRemaining: number; notes: { noteId: string }[] };
+  assert.equal(json.checklist.some((c) => c.itemId === "h1" || c.itemId === "h2"), false, "a legacy tick is never native progress");
   assert.deepEqual([json.imported, json.checklist.map((c) => [c.itemId, c.done]), json.requiredRemaining, json.notes.map((n) => n.noteId)], [true, [[ITEM, true]], 0, [ARCH_NOTE]]);
   const page = (await call(`/recruit/staff/requests/${ARCH}/notes`, { html: true })).page!;
   assert.equal(page.status, 200);
   assert.ok(page.body.includes("Imported from legacy StudentHub. These notes are read-only history"));
   assert.ok(page.body.includes("Checklist steps legacy notes recorded") && page.body.includes("Brief &lt;store&gt;") && page.body.includes("Legacy meeting"));
   for (const absent of ["Add a note", `action="/recruit/staff/requests/${ARCH}/notes"`, "/remove\"", "required", "○", "Optional"]) assert.ok(!page.body.includes(absent), `no ${absent}`);
+  // The legacy steps its legacy notes ticked (C2): placeholders, escaped, with counts; history only, never progress.
+  assert.deepEqual((json as unknown as { legacySteps: unknown }).legacySteps, [{ stepId: "h1", nameEn: "Legacy step 0a1b <x>", nameAr: "خطوة من النظام السابق 0a1b", ticks: 2 }, { stepId: "h2", nameEn: "Legacy step 9f8e", nameAr: null, ticks: 1 }],
+    "an imported request lists the legacy steps its notes ticked");
+  for (const present of ["Steps ticked in legacy", "shown as placeholders until their real names are approved", "Legacy step 0a1b &lt;x&gt;", "ticked by 2 legacy notes", "Legacy step 9f8e · ticked by 1 legacy note<", 'lang="ar">خطوة من النظام السابق 0a1b']) {
+    assert.ok(page.body.includes(present), `imported has ${present}`);
+  }
   // Writes there are refused, with nothing revealed.
   assert.deepEqual((await call(`/recruit/staff/requests/${ARCH}/notes`, post({ type: "email", text: "New" }))).json, { error: "not_found" });
   assert.deepEqual((await call(`/recruit/staff/notes/${ARCH_NOTE}/edit`, post({ type: "task", text: "Changed" }))).json, { error: "not_found" });
@@ -110,6 +118,8 @@ test("REC2B_HTTP_IMPORTED an imported request's notes read as history: no add or
   // Native: the same shape as before (no imported key), every step listed, and the forms are there.
   const native = (await call(`/recruit/staff/requests/${REQ}/notes`)).json as object;
   assert.equal(Object.hasOwn(native, "imported"), false);
+  assert.equal(Object.hasOwn(native, "legacySteps"), false, "a native request's body keeps its shape");
   const nativePage = (await call(`/recruit/staff/requests/${REQ}/notes`, { html: true })).page!.body;
   for (const present of ["Add a note", `/notes/${NOTE}/remove"`, "0 required steps left.", "○ Optional"]) assert.ok(nativePage.includes(present), `native has ${present}`);
+  assert.equal(nativePage.includes("Steps ticked in legacy"), false);
 });
