@@ -86,6 +86,12 @@ Lease extension, 2026-12-07 (orchestrator, recruit import C1: the legacy request
 - `importChecklist` / `reconcileChecklist` in `packages/db/src/recruit/import-store.ts`, with the `RecruitImportChecklistStep` export; no outbox row, event or notice is written
 - `packages/db/test/postgres-recruit-import-checklist.test.ts` (new)
 
+
+Lease extension, 2026-12-07 (orchestrator, recruit import C2: which legacy checklist steps were ticked on which request, GPT design agreement on #393 7469765789), additive. The cutover lane owns this slice:
+- migration 0710: `recruit_legacy_checklist_ticks` (new), one read-only row per legacy note that names a step: the imported request, the imported history step, the note's uuid and a digest, and nothing else (no text, type, time or author); a tick names an imported request and an imported history step only, and no writer changes or removes it
+- `importChecklistTicks` / `reconcileChecklistTicks` in `packages/db/src/recruit/import-store.ts`, with the `RecruitImportChecklistTick` exports; no native note, outbox row, event or notice is written
+- `packages/db/test/postgres-recruit-import-checklist-ticks.test.ts` (new)
+
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
 Excludes: workflows, `.github/coordinator/**`, `apps/gateway/src/index.ts`, `web-ui.ts`, any payroll path (GPT pay lease), any other lane's package.
