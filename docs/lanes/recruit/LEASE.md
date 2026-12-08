@@ -91,6 +91,7 @@ Lease extension, 2026-12-07 (orchestrator, recruit import C2: which legacy check
 - migration 0710: `recruit_legacy_checklist_ticks` (new), one read-only row per legacy note that names a step: the imported request, the imported history step, the note's uuid and a digest, and nothing else (no text, type, time or author); a tick names an imported request and an imported history step only, and no writer changes or removes it
 - `importChecklistTicks` / `reconcileChecklistTicks` in `packages/db/src/recruit/import-store.ts`, with the `RecruitImportChecklistTick` exports; no native note, outbox row, event or notice is written
 - `packages/db/test/postgres-recruit-import-checklist-ticks.test.ts` (new)
+- C3 (read model, same lease): `requestNotes` in `packages/db/src/recruit/postgres-recruit-checklist-store.ts` returns `legacySteps` on an imported request only, and `apps/gateway/src/recruit/checklist-http.ts` shows them on the imported notes page; `apps/gateway/test/recruit-checklist-ticks-mutations.mjs` (new)
 
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
