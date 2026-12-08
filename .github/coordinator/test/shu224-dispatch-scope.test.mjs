@@ -1749,10 +1749,12 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.match(contract.acceptance, /the test never inserts a second root admin grant and never deletes, revokes or changes an existing grant/, `SHU-224: ${id} never adds a second root admin or changes a grant`);
     assert.match(contract.acceptance, /The root admin lookup is fail-closed: .*if that slot is held at any scope other than subtree, the suite fails in before\(\), before writing any fixture/, `SHU-224: ${id} fails closed on a root admin slot held at another scope`);
     assert.match(contract.brief, /the defect becomes its own fix card/, `SHU-224: ${id} sends a source fix to its own card`);
+    assert.doesNotMatch(contract.acceptance.replace(/never the staff member of \(3\)/g, ""), /\b(?:staff member|principal|org-owner|outsider|session) of \(\d\)/, `SHU-224: ${id} never reuses another case's principal or session (every fixture is fresh in every case; only the root admin and the operator organization are shared)`);
     assert.match(contract.brief, /names the candidate revision, the full SHA of the commit the tests ran at, and names the main base separately/, `SHU-224: ${id} pins the candidate revision and the main base separately`);
     assert.doesNotMatch(contract.brief.replace(/Never call the result verified, a verified release or release-ready|Never the word verified for this evidence/g, ""), /\bverified\b/i, `SHU-224: ${id} never calls its evidence verified`);
     assert.doesNotMatch(contract.brief, /git fetch|origin coordinator/, `SHU-224: ${id} never asks for the network`);
   }
+  assert.match(contracts["SHU-905"].acceptance, /\(4\) REFDATA_ACCEPT_DENIED:.*a fresh operator staff member created in this case \(a fresh principal whose only grant is role staff, scope self, on the operator organization, with its own fresh session, never the staff member of \(3\)\) replaying the root admin's rendered intent/, "SHU-224: SHU-905's denied case creates its own operator staff member");
   assert.deepEqual(queued, ["SHU-871", "SHU-872", "SHU-873", "SHU-887", "SHU-901", "SHU-904", "SHU-905"]);
   assert.deepEqual(config.card_lanes.slice(-3, -2).map((entry) => entry.id), ["SHU-901"], "SHU-224: the refill 13 lane stays where it was appended");
   assert.deepEqual(config.card_lanes.slice(-2).map((entry) => entry.id), ["SHU-904", "SHU-905"], "SHU-224: the refill 14 lanes are appended last");
