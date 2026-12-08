@@ -12,6 +12,8 @@ type NoteType = "internal_note" | "phone_call" | "email" | "meeting" | "intervie
 
 export interface RecruitChecklistItemInput { readonly nameEn: string; readonly nameAr: string | null; readonly required: boolean; readonly sortOrder: number }
 export interface RecruitNoteInput { readonly type: NoteType; readonly text: string; readonly checklistItemId: string | null; readonly cardId: string | null }
+/** A legacy history step an imported request's legacy notes ticked (C2): placeholder names, and how many notes ticked it. */
+export interface RecruitLegacyStepRecord { id: string; name_en: string; name_ar: string | null; ticks: number }
 export interface RecruitChecklistItemRecord { id: string; name_en: string; name_ar: string | null; required: boolean; sort_order: number }
 export interface RecruitNoteRecord {
   id: string; card_id: string | null; person_name: string | null; checklist_item_id: string | null; checklist_name: string | null;
@@ -128,7 +130,7 @@ export class PostgresRecruitChecklistStore {
   }
 
   /** A request's notes (oldest first) and the checklist items any note has ticked, in three queries; null when refused or unknown. */
-  async requestNotes(principalId: string, requestId: string): Promise<{ title: string; imported: boolean; notes: RecruitNoteRecord[]; items: RecruitChecklistItemRecord[]; doneItemIds: string[]; cards: { id: string; person_name: string | null }[] } | null> {
+  async requestNotes(principalId: string, requestId: string): Promise<{ title: string; imported: boolean; notes: RecruitNoteRecord[]; items: RecruitChecklistItemRecord[]; doneItemIds: string[]; cards: { id: string; person_name: string | null }[]; legacySteps?: RecruitLegacyStepRecord[] } | null> {
     if (!this.options.notesDecision(await this.#grants(this.#pool, principalId))) return null;
     // An imported request's notes are read-only history (0462): the page shows them without any way to change them.
     const request = (await this.#pool.query<{ position_title: string; imported: boolean }>("SELECT position_title, legacy_request_uuid IS NOT NULL AS imported FROM recruit_requests WHERE id = $1::uuid", [requestId])).rows[0];
@@ -150,6 +152,13 @@ export class PostgresRecruitChecklistStore {
          WHERE c.request_id = $1::uuid ORDER BY c.created_at, c.id`, [requestId]),
     ]);
     const done = [...new Set(notes.rows.map((n) => n.checklist_item_id).filter((id): id is string => id !== null))];
-    return { title: request.position_title, imported: request.imported, notes: notes.rows, items: items.rows, doneItemIds: done, cards: cards.rows };
+    const base = { title: request.position_title, imported: request.imported, notes: notes.rows, items: items.rows, doneItemIds: done, cards: cards.rows };
+    if (!request.imported) return base;
+    // An imported request also shows the legacy steps its legacy notes ticked (C2, 0710), by their placeholder names, and how
+    // many legacy notes ticked each. They are history: never native progress, never in doneItemIds, and nothing to do.
+    const legacy = await this.#pool.query<RecruitLegacyStepRecord>(
+      `SELECT c.id, c.name_en, c.name_ar, count(*)::int AS ticks FROM recruit_legacy_checklist_ticks t JOIN recruit_checklist_items c ON c.id = t.checklist_item_id
+       WHERE t.request_id = $1::uuid AND c.status = 'history' GROUP BY c.id, c.name_en, c.name_ar ORDER BY c.name_en, c.id`, [requestId]);
+    return { ...base, legacySteps: legacy.rows };
   }
 }
