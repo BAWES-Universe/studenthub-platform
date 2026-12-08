@@ -58,7 +58,9 @@
       "SHU-872",
       "SHU-873",
       "SHU-887",
-      "SHU-901"
+      "SHU-901",
+      "SHU-904",
+      "SHU-905"
     ]
   },
   "adapter_pause_map": {},
@@ -11015,6 +11017,32 @@
       ],
       "revision_paths": [
         "packages/db/test/postgres-account-manager-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-904",
+      "authorization_ref": "SHU-904",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (A-06 company admin journey, following SHU-901): one new db test drives the root admin's and the company staff's status preview and confirm on /workspace/companies/:orgId/admin, the status history it shows and the refusals (out of scope 404, stale or rebound token 409, cross-origin 403, signed out 401) through createGatewayServer and real Postgres with the production role model, reading stored rows before and after each step; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request. The suite reuses the database's one root admin.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-company-admin-status-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-company-admin-status-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-905",
+      "authorization_ref": "SHU-905",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (A-07 reference data journey, following SHU-901): one new db test drives the root admin's add and an operator staff member's change and removal of a fresh tag entry on /reference-data/tag through createGatewayServer (with the runtime catalogue), real Postgres and the production navigation, reading the catalogue_items rows before and after each step, and pins the refusals (out of scope 404, rebound intent 400, stale or duplicate 409, cross-origin 403, signed out 401); test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request. The suite reuses the database's one root admin.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-reference-data-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-reference-data-acceptance.test.ts"
       ]
     }
   ],
