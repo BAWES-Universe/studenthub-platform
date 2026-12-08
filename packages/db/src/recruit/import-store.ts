@@ -240,6 +240,19 @@ export function checklistPlaceholderNames(legacyUuid: string): { readonly nameEn
   const key = createHash("sha256").update(`recruit-checklist:${legacyUuid}`).digest("hex").slice(0, 12);
   return { nameEn: `Legacy step ${key}`, nameAr: `خطوة من النظام السابق ${key}` };
 }
+/**
+ * A legacy checklist tick as the importer planned it (`tools/legacy-import/src/recruit-checklist-ticks.ts`): legacy step
+ * `stepUuid` was ticked on legacy request `requestUuid` by legacy note `legacyUuid`. No text, time or author.
+ */
+export interface RecruitImportChecklistTick {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly requestUuid: string;
+  readonly requestDigest: string;
+  readonly stepUuid: string;
+  readonly stepDigest: string;
+}
+export type RecruitImportChecklistTickRefusal = "no_request" | "request_not_accepted" | "no_step" | "step_not_accepted" | "invalid";
 export interface RecruitImportRowsResult<Code extends string> {
   readonly inserted: number;
   readonly unchanged: number;
@@ -1057,6 +1070,36 @@ export class PostgresRecruitImportStore {
     return this.#reconcile(planned, reported, rows, sameChecklistStep);
   }
 
+  /**
+   * Checklist ticks (C2). Each is checked against the imported request and the imported history step held under their
+   * uuids with the digests this run planned, and becomes a read-only tick (0710). It is never a native note: no note,
+   * outbox row, event or notice is written, and native progress never counts it.
+   */
+  async importChecklistTicks(rows: readonly RecruitImportChecklistTick[]): Promise<RecruitImportRowsResult<RecruitImportChecklistTickRefusal>> {
+    return this.#importBatch<RecruitImportChecklistTick, RecruitImportChecklistTickRefusal>("recruit_legacy_checklist_ticks", "legacy_note_uuid", rows,
+      (r) => LEGACY_UUID.test(r.requestUuid) && DIGEST.test(r.requestDigest) && LEGACY_UUID.test(r.stepUuid) && DIGEST.test(r.stepDigest),
+      async (client, row) => {
+        const request = (await client.query<{ id: string; legacy_digest: string }>("SELECT id, legacy_digest FROM recruit_requests WHERE legacy_request_uuid = $1 FOR SHARE", [row.requestUuid])).rows[0];
+        if (!request) return "no_request";
+        if (request.legacy_digest !== row.requestDigest) return "request_not_accepted";
+        const step = (await client.query<{ id: string; legacy_digest: string }>("SELECT id, legacy_digest FROM recruit_checklist_items WHERE legacy_uuid = $1 FOR SHARE", [row.stepUuid])).rows[0];
+        if (!step) return "no_step";
+        if (step.legacy_digest !== row.stepDigest) return "step_not_accepted";
+        await client.query(`INSERT INTO recruit_legacy_checklist_ticks(id, request_id, checklist_item_id, legacy_note_uuid, legacy_digest) VALUES($1::uuid, $2::uuid, $3::uuid, $4, $5)`,
+          [randomUUID(), request.id, step.id, row.legacyUuid, row.digest]);
+        return "insert";
+      }, () => undefined);
+  }
+
+  /** Imported checklist ticks against what the run covered: the request and step each names, with their digests. */
+  async reconcileChecklistTicks(planned: readonly RecruitImportChecklistTick[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    this.#checkPlanned(planned, reported);
+    const { rows } = await this.#pool.query<StoredChecklistTick>(`SELECT t.legacy_note_uuid AS u, t.legacy_digest AS digest, r.legacy_request_uuid AS request_uuid, r.legacy_digest AS request_digest,
+      c.legacy_uuid AS step_uuid, c.legacy_digest AS step_digest
+      FROM recruit_legacy_checklist_ticks t JOIN recruit_requests r ON r.id = t.request_id JOIN recruit_checklist_items c ON c.id = t.checklist_item_id ORDER BY 1`);
+    return this.#reconcile(planned, reported, rows, sameChecklistTick);
+  }
+
   /** Imported job interests against what the run covered: job and its digest, person, status, legacy status and times, and no note or decider. */
   async reconcileJobInterests(planned: readonly RecruitImportJobInterest[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
     this.#checkPlanned(planned, reported);
@@ -1097,6 +1140,13 @@ function sameChecklistStep(row: RecruitImportChecklistStep, s: StoredChecklistSt
   const live = [s.name_en, s.name_ar, s.legacy_required, s.required, s.sort_order, s.status, s.created_at, s.updated_at];
   const plan = [row.nameEn, row.nameAr, row.legacyRequired, false, 0, "history", iso(row.createdAt), iso(row.legacyUpdatedAt ?? row.createdAt)];
   return JSON.stringify(live) === JSON.stringify(plan);
+}
+
+interface StoredChecklistTick {
+  readonly u: string; readonly digest: string; readonly request_uuid: string | null; readonly request_digest: string | null; readonly step_uuid: string | null; readonly step_digest: string | null;
+}
+function sameChecklistTick(row: RecruitImportChecklistTick, s: StoredChecklistTick): boolean {
+  return JSON.stringify([s.request_uuid, s.request_digest, s.step_uuid, s.step_digest]) === JSON.stringify([row.requestUuid, row.requestDigest, row.stepUuid, row.stepDigest]);
 }
 
 interface StoredJobInterest {

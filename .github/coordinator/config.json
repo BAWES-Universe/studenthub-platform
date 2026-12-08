@@ -57,7 +57,8 @@
       "SHU-871",
       "SHU-872",
       "SHU-873",
-      "SHU-887"
+      "SHU-887",
+      "SHU-901"
     ]
   },
   "adapter_pause_map": {},
@@ -10996,6 +10997,19 @@
       "reviewer_lane": "claude-verifier",
       "writer_lane": "codex-builder",
       "note": "synthetic acceptance pilot (OR-09 account manager journey, GPT go on desk #393): one new db test drives the operator admin's preview and confirm, the company card and the directory's Me filter through createGatewayServer and real Postgres with the production role model, reading stored rows before and after each step; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-account-manager-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-account-manager-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-901",
+      "authorization_ref": "SHU-901",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "re-cut of SHU-887, whose builds failed setup on the one_root_admin_grant index: synthetic acceptance pilot (OR-09 account manager journey, GPT go on desk #393): one new db test drives the operator admin's preview and confirm, the company card and the directory's Me filter through createGatewayServer and real Postgres with the production role model, reading stored rows before and after each step; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request. The suite reuses the database's one root admin.",
       "initial_build_paths": [
         "packages/db/test/postgres-account-manager-acceptance.test.ts"
       ],
