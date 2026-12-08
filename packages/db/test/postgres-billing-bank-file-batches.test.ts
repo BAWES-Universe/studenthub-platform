@@ -633,3 +633,61 @@ test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, pa
   const gone = (await store.summaries("fin", "T-dec"))!;
   assert.deepEqual([gone.transferDeleted, gone.manifests[0]?.batchId, gone.manifests[0]?.voided], [true, newer.kind === "prepared" && newer.manifest.batchId, null]);
 });
+
+test("BANK_FILE_SUMMARIES_PLAN a continuation page is one index range scan from its cursor, under a generic plan, however deep", async () => {
+  await transfer("T-deep", "P", [["L-z", "w1", "1.000"]], "lock");
+  let made = await batches().prepare("fin", "T-deep", await version("T-deep"), randomUUID());
+  const ids = [made.kind === "prepared" ? made.manifest.batchId : assert.fail()];
+  for (let i = 0; i < 60; i++) {
+    assert.equal((await batches().void("fin", ids[0]!, randomUUID())).kind, "voided");
+    made = await batches().prepare("fin", "T-deep", await version("T-deep"), randomUUID());
+    ids.unshift(made.kind === "prepared" ? made.manifest.batchId : assert.fail());
+  }
+  // Walked a page at a time, the 61 come back once each, newest first, in pages of 20, 20, 20 and 1.
+  const walked: string[] = [];
+  const sizes: number[] = [];
+  let after: string | undefined;
+  do {
+    const page = (await batches().summaries("fin", "T-deep", after))!;
+    walked.push(...page.manifests.map((x) => x.batchId));
+    sizes.push(page.manifests.length);
+    after = page.next ?? undefined;
+  } while (after && sizes.length < 10);
+  assert.deepEqual([sizes, walked], [[20, 20, 20, 1], ids], "every page in order, newest first");
+  // The plans below are of the statements the store itself sends for a first page and a deep continuation.
+  const sent: string[] = [];
+  const watched = { connect: async () => {
+    const client = await pool.connect();
+    const query = client.query;
+    client.query = ((text: unknown, ...rest: unknown[]) => {
+      if (typeof text === "string" && text.includes("LEFT JOIN pay_bank_file_payee_freezes f")) sent.push(text);
+      return (query as (...a: unknown[]) => unknown).call(client, text, ...rest);
+    }) as typeof client.query;
+    const release = client.release;
+    client.release = ((...a: Parameters<typeof release>) => { client.query = query; client.release = release; return release.apply(client, a); }) as typeof release;
+    return client;
+  } } as unknown as pg.Pool;
+  const store = new PostgresBankFileBatchStore(watched, operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE), decision);
+  assert.equal((await store.summaries("fin", "T-deep"))?.manifests.length, 20);
+  assert.equal((await store.summaries("fin", "T-deep", ids[50]))?.manifests.length, 10);
+  assert.equal(sent.length, 2, "one statement a page");
+  const [SUMMARY_FIRST, SUMMARY_AFTER] = sent as [string, string];
+  await pool.query("ANALYZE pay_bank_file_batches");
+  const c = await pool.connect();
+  try {
+    await c.query("SET plan_cache_mode = force_generic_plan");
+    await c.query("SET enable_seqscan = off");
+    for (const [name, sql, args] of [["first", SUMMARY_FIRST, ["T-deep", 21]], ["after", SUMMARY_AFTER, ["T-deep", 21, ids[50]]]] as const) {
+      await c.query(`PREPARE plan_${name} AS ${sql}`);
+      const plan = (await c.query<{ "QUERY PLAN": string }>(`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE plan_${name}(${args.map((a) => typeof a === "number" ? a : c.escapeLiteral(a)).join(", ")})`))
+        .rows.map((r) => r["QUERY PLAN"]).join("\n");
+      const scan = plan.split("\n").find((l) => /Index Scan.* b\b|Index Scan.*pay_bank_file_batches_by_transfer/.test(l));
+      assert.ok(scan && /pay_bank_file_batches_by_transfer/.test(scan), `${name}: a range scan on the summary index\n${plan}`);
+      const cond = plan.slice(plan.indexOf(scan!)).split("\n").slice(1, 3).join(" ");
+      assert.match(cond, name === "after" ? /Index Cond: .*transfer_id.*prepared_at.*id/ : /Index Cond: .*transfer_id/, `${name}: the bound is an index condition\n${plan}`);
+      assert.doesNotMatch(cond, /Filter: .*prepared_at/, `${name}: never a filter over the history\n${plan}`);
+      const rows = Number(/actual rows=(\d+)/.exec(scan!)![1]);
+      assert.ok(rows <= 21, `${name}: visits at most one page (${rows})\n${plan}`);
+    }
+  } finally { await c.query("DEALLOCATE ALL"); await c.query("RESET ALL"); c.release(); }
+});

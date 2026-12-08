@@ -132,6 +132,23 @@ const PAYEE = `position, bank_id::text AS "bankId", bank_name AS "bankName", swi
 const facts = (r: FactsRow): BankFileFacts => ({ batchId: r.batch_id, formatId: r.format_id, formatVersion: r.format_version, serial: r.serial,
   effectiveDate: r.effective_date, frozenBy: r.frozen_by, frozenAt: r.frozen_at.toISOString() });
 
+// Finance's summary page. The first page and a continuation are separate statements, so each plans as one range scan
+// on pay_bank_file_batches_by_transfer: the continuation's (prepared_at, id) bound is an index condition, never a
+// filter over the transfer's whole history. The cursor stays in SQL: its microseconds would not survive a JS Date.
+const SUMMARY_SELECT = `SELECT b.id, b.transfer_version, b.currency_code, b.line_count, b.candidate_total::text AS candidate_total, b.manifest_sha256,
+    b.prepared_at, b.void_reason, b.voided_at, f.payee_count, f.frozen_at AS payees_frozen_at, x.format_id, x.format_version, x.serial,
+    x.effective_date::text AS effective_date
+  FROM pay_bank_file_batches b
+  LEFT JOIN pay_bank_file_payee_freezes f ON f.batch_id = b.id
+  LEFT JOIN pay_bank_file_batch_facts x ON x.batch_id = b.id`;
+/** The newest page of a transfer's manifests. Exported for the plan test only. */
+const SUMMARY_FIRST = `${SUMMARY_SELECT}
+  WHERE b.transfer_id = $1 ORDER BY b.prepared_at DESC, b.id DESC LIMIT $2`;
+/** The page after manifest $3 of transfer $1. Exported for the plan test only. */
+const SUMMARY_AFTER = `${SUMMARY_SELECT}
+  WHERE b.transfer_id = $1 AND (b.prepared_at, b.id) < ((SELECT c.prepared_at FROM pay_bank_file_batches c WHERE c.id = $3 AND c.transfer_id = $1), $3::uuid)
+  ORDER BY b.prepared_at DESC, b.id DESC LIMIT $2`;
+
 export class PostgresBankFileBatchStore {
   readonly #pool: pg.Pool;
   readonly #gate: BankResultFileGate;
@@ -416,16 +433,8 @@ export class PostgresBankFileBatchStore {
       const rows = (await client.query<{ id: string; transfer_version: number; currency_code: string; line_count: number; candidate_total: string;
         manifest_sha256: string; prepared_at: Date; void_reason: BankFileVoidReason | null; voided_at: Date | null; payee_count: number | null;
         payees_frozen_at: Date | null; format_id: string | null; format_version: string | null; serial: number | null; effective_date: string | null }>(
-        `SELECT b.id, b.transfer_version, b.currency_code, b.line_count, b.candidate_total::text AS candidate_total, b.manifest_sha256, b.prepared_at,
-          b.void_reason, b.voided_at, f.payee_count, f.frozen_at AS payees_frozen_at, x.format_id, x.format_version, x.serial,
-          x.effective_date::text AS effective_date
-        FROM pay_bank_file_batches b
-        LEFT JOIN pay_bank_file_payee_freezes f ON f.batch_id = b.id
-        LEFT JOIN pay_bank_file_batch_facts x ON x.batch_id = b.id
-        WHERE b.transfer_id = $1
-          AND ($3::uuid IS NULL OR (b.prepared_at, b.id) < (SELECT c.prepared_at, c.id FROM pay_bank_file_batches c WHERE c.id = $3 AND c.transfer_id = $1))
-        ORDER BY b.prepared_at DESC, b.id DESC LIMIT $2`,
-        [transferId, BANK_FILE_SUMMARY_PAGE_SIZE + 1, after ?? null])).rows;
+        after === undefined ? SUMMARY_FIRST : SUMMARY_AFTER,
+        after === undefined ? [transferId, BANK_FILE_SUMMARY_PAGE_SIZE + 1] : [transferId, BANK_FILE_SUMMARY_PAGE_SIZE + 1, after])).rows;
       const manifests = rows.slice(0, BANK_FILE_SUMMARY_PAGE_SIZE).map((r): BankFileManifestSummary => ({
         batchId: r.id, transferVersion: r.transfer_version, currencyCode: r.currency_code, lineCount: r.line_count, candidateTotal: r.candidate_total,
         manifestSha256: r.manifest_sha256, preparedAt: r.prepared_at.toISOString(),
