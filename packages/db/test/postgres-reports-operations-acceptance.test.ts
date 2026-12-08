@@ -25,7 +25,7 @@ const TAG = `opsacc-${randomUUID().slice(0, 8)}`;
 const READ_TABLES = ["organizations", "organization_commercial_terms", "organization_deletions", "work_assignments", "pay_transfers",
   "pay_transfer_lines", "recruit_requests", "recruit_pipeline_cards", "recruit_pipeline_events", "recruit_interviews", "recruit_request_notes",
   "recruit_invitations", "person_civil_ids", "id_cards", "candidate_bank_details", "grants", "account_pauses", "operator_read_access",
-  "morning_summary_runs", "morning_summary_subscriptions", "email_outbox", "login_sessions", "principals"] as const;
+  "morning_summary_runs", "morning_summary_subscriptions", "email_outbox", "login_sessions", "principals", "person_profiles"] as const;
 const PAGE_KEYS = ["attention", "day", "operatorAdmin", "status", "team"];
 
 type Persona = "staff" | "admin" | "reader" | "person" | "company" | "unknown";
@@ -208,8 +208,10 @@ async function seed(): Promise<void> {
 test("OPS_ACCEPT_NORMAL staff and the operator admin read today's counters and the team's day, and reading changes nothing", async (t) => {
   const call = await gateway(t, undefined);
   pinClock(t);
+  const empty = await snapshot();
   const baseline = await page(call, "staff");
   assert.equal(baseline.day, day, "the page's day is the pinned Kuwait day");
+  assert.deepEqual(await snapshot(), empty, "the first read of the day wrote nothing");
   await seed();
   const stored = await snapshot();
   const staff = await page(call, "staff");
@@ -228,7 +230,7 @@ test("OPS_ACCEPT_NORMAL staff and the operator admin read today's counters and t
   // The HTML is the same page: the counters, the team's day and the staff links, without the admin-only links.
   const html = await (await call("staff")).text();
   assert.match(html, new RegExp(`<h1>Operations</h1><p>Today, ${day} \\(Kuwait time\\)\\.</p>`));
-  for (const r of staff.attention) assert.ok(html.includes(`<tr><td>${r.label.replaceAll("&", "&amp;")}</td><td>${r.value === null ? "Not available" : r.value}`), `HTML row ${r.key}`);
+  for (const r of staff.attention) assert.ok(html.includes(`<tr><td>${r.label.replaceAll("&", "&amp;")}</td><td>${r.value === null ? "Not available <small>" : `${r.value}</td></tr>`}`), `HTML row ${r.key}`);
   assert.match(html, /<tr><td>Requests created<\/td><td>\d+<\/td><\/tr>/);
   assert.match(html, /<a href="\/workspace\/statistics\/recruiters">What each staff member did<\/a>/);
   assert.doesNotMatch(html, />Standup<|>Staff time</, "staff get no admin-only links");
