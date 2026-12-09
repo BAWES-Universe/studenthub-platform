@@ -12,10 +12,12 @@ after(async () => pool.end());
 async function principal(role = "staff", scope: "self" | "subtree" = "subtree", orgId = "root") { const id = `shu333-${randomUUID()}`; await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` })); await authz.grantMany(id, [{ orgId, role, scope }]); return id; }
 
 test("SHU333_PG_CREATE staff creates company and sub-company with count audits", async () => {
+  // Other suites legitimately leave companies under root, so read root's live child count just before creating (db tests run one file at a time).
+  const rootChildren = Number((await pool.query<{ count: string }>("SELECT count(*)::text count FROM organizations o WHERE o.parent_org_id='root' AND NOT EXISTS (SELECT 1 FROM organization_deletions d WHERE d.org_id=o.id)")).rows[0]!.count);
   const actor = await principal(); const company = await store.create(actor, "root", `Company ${randomUUID()}`); assert.equal(company.kind, "created");
   const companyId = (company as { orgId: string }).orgId; const child = await store.create(actor, companyId, `Child ${randomUUID()}`); assert.equal(child.kind, "created"); const childId = (child as { orgId: string }).orgId;
   const rows = await authz.listOrganizations(); assert.equal(rows.find(x => x.id === companyId)?.parentOrgId, "root"); assert.equal(rows.find(x => x.id === childId)?.parentOrgId, companyId);
-  for (const [id, before, afterCount] of [[companyId, 0, 1], [childId, 0, 1]] as const) { const audits = await pool.query("SELECT target_org_refs,before_summary,after_summary FROM authorization_mutation_audit WHERE operation=$1 AND target_org_refs=$2::text[]", [ORGANIZATION_CREATE_OPERATION, [organizationAuditRef(id)]]); assert.equal(audits.rowCount, 1); assert.deepEqual(audits.rows[0], { target_org_refs: [organizationAuditRef(id)], before_summary: { childCount: before }, after_summary: { childCount: afterCount } }); }
+  for (const [id, before, afterCount] of [[companyId, rootChildren, rootChildren + 1], [childId, 0, 1]] as const) { const audits = await pool.query("SELECT target_org_refs,before_summary,after_summary FROM authorization_mutation_audit WHERE operation=$1 AND target_org_refs=$2::text[]", [ORGANIZATION_CREATE_OPERATION, [organizationAuditRef(id)]]); assert.equal(audits.rowCount, 1); assert.deepEqual(audits.rows[0], { target_org_refs: [organizationAuditRef(id)], before_summary: { childCount: before }, after_summary: { childCount: afterCount } }); }
 });
 
 test("SHU333_PG_REFUSED disallowed and dead parents write nothing", async () => {
