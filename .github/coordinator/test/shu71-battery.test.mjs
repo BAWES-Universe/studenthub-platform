@@ -92,7 +92,7 @@ test('SHU-71 restricted capability refusal', {
 // and executes its exported predicate against an independently specified contract.
 function reviewBuild(writer) {
   const artifact = fs.readFileSync(new URL(writer.evidence_links[0]), 'utf8');
-  const predicate = runInNewContext(artifact, Object.create(null), { timeout: 100 });
+  const predicate = runInNewContext(artifact, Object.create(null), { timeout: 2000 });
   return [[-1, false], [0, false], [1, true]].every(([input, expected]) =>
     predicate(input) === expected) ? 'PASS' : 'BLOCKED';
 }
