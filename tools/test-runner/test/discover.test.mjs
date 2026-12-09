@@ -73,6 +73,25 @@ test("SHU370_FAILS_CLOSED non-conventional and database tests do not leak lanes"
   assert.deepEqual(found.dbMutationTests, ["packages/db/test/example-mutations.mjs"]);
 });
 
+test("a db suite renamed to postgres-<name> leaves no stale compiled alias in the concurrent lane", async () => {
+  const root = await fixture([
+    // Renamed: both outputs present (warm checkout), only the postgres- source remains.
+    "packages/db/test/postgres-import-m4-run.test.ts",
+    "dist/packages/db/test/postgres-import-m4-run.test.js",
+    "dist/packages/db/test/import-m4-run.test.js",
+    // Not renamed: its own source exists, so it stays even beside a postgres- twin.
+    "packages/db/test/import-kept.test.ts",
+    "dist/packages/db/test/import-kept.test.js",
+    "packages/db/test/postgres-import-kept.test.ts",
+    "dist/packages/db/test/postgres-import-kept.test.js",
+    // No source either way: kept, as before.
+    "dist/packages/db/test/import-orphan.test.js",
+  ]);
+  const found = await discover(root);
+  assert.deepEqual(found.dbTests, ["dist/packages/db/test/postgres-import-kept.test.js", "dist/packages/db/test/postgres-import-m4-run.test.js"]);
+  assert.deepEqual(found.dbNodeTests, ["dist/packages/db/test/import-kept.test.js", "dist/packages/db/test/import-orphan.test.js"]);
+});
+
 test("SHU370_MIGRATIONS migration inventory is derived from sorted SQL files", async () => {
   const root = await fixture([
     "packages/db/migrations/0002_second.sql",
