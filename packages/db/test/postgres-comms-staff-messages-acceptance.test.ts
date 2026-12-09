@@ -169,7 +169,7 @@ test("MSG_ACCEPT_NORMAL staff send three kinds once each, the person reads them 
   const page = await (await call("recipient", "/notifications", { accept: "text/html" })).text();
   assert.ok(page.includes(`aria-label="Notifications (3 unread)">Notifications <span class="badge">3</span></a>`), "the bell shows 3");
   assert.ok(page.includes(`<a href="/notifications">Message from StudentHub: Please bring your contract on Sunday &amp; ask for Huda &lt;front desk&gt;.</a>`), "the message is escaped");
-  assert.ok(page.includes(`<form method="post" action="/notifications/${mine.items[0]!.id}/read">`));
+  for (const item of mine.items) assert.ok(page.includes(`<form method="post" action="/notifications/${item.id}/read">`), `the row "${item.text}" has its own mark-read form`);
 
   // The other person sees only their own message, never the recipient's.
   const theirs = await feed(call, "other");
