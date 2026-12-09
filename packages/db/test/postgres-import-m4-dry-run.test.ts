@@ -16,6 +16,9 @@ import { fixtureIds } from "./legacy-fixture-ids.js";
 // every legacy row is either in the id map or set aside under a named rule in the private
 // report, by legacy id only; receipts carry counts and rule codes only. Synthetic data only:
 // no legacy copy is read and nothing here is a rehearsal on staging.
+// The file is named postgres-* so test:db runs it in the serial lane (--test-concurrency=1): it
+// owns the singleton legacy_import_target marker while it runs, and import-m4-run.test.ts, which
+// also uses it, runs in a later lane, never at the same time.
 
 const URL = process.env.DATABASE_URL ?? "";
 const ACTOR = createHash("sha256").update("legacy-import:dry-run").digest("hex");
