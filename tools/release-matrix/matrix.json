@@ -1884,7 +1884,7 @@
         },
         "dryRun": {
           "state": "done",
-          "evidence": "synthetic dry-run journey through the operator CLI (doccheck naming every document rule by legacy id, doccopy staging exactly the accepted set and resuming from its checkpoint, docpromote filling only linked people's empty slots; receipts counts and digests only; no object name, key or byte in any file) PR #942 at cc66cee8"
+          "evidence": "synthetic dry-run journey through the operator CLI (doccheck naming every document rule by legacy id, doccopy staging exactly the accepted set and resuming from its checkpoint, docpromote filling only linked people's empty slots; receipts counts and digests only; no object name, key or byte in any file) PR #942 at c61d60d1"
         },
         "rehearsal": {
           "state": "open"
