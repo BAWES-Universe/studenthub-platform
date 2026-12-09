@@ -1863,7 +1863,8 @@
           "evidence": "profile snapshots PR #686 at ed49440c, staging run step PR #688 at 3bf7da4e, contact mapper PR #693 at c77c1780, contact store PR #694 at bf144d1a, verified address PR #700 at ebe56efc, contact run step PR #704 at 246910c2, promotion PR #709 at a5038515, promote mode PR #712 at c723d98d"
         },
         "dryRun": {
-          "state": "open"
+          "state": "done",
+          "evidence": "synthetic dry-run journey through the operator CLI (plan, write, replay, promote; every candidate a snapshot or set aside by rule and legacy id, refused values not recorded, contacts staged for imported people and promoted to linked accounts only) PR #937 at c7e5d8f8"
         },
         "rehearsal": {
           "state": "open"
