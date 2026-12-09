@@ -17,6 +17,10 @@ import { fixtureIds } from "./legacy-fixture-ids.js";
 // refuses is imported as not recorded with its rule; contact values are staged only for imported
 // people and promoted only to linked accounts. Receipts carry counts and rule codes only.
 // Synthetic data only: no legacy copy is read and nothing here is a rehearsal on staging.
+// The file is named postgres-* so test:db runs it in the serial lane (--test-concurrency=1): it
+// owns the singleton legacy_import_target marker and clears staged contact rows outside its own
+// id block before promote, so no other suite that uses either (import-m4-run, import-person-contacts,
+// import-legacy-documents, all in a later lane) may run at the same time.
 
 const URL = process.env.DATABASE_URL ?? "";
 const ACTOR = createHash("sha256").update("legacy-import:m1-dry-run").digest("hex");
@@ -170,7 +174,7 @@ test("M-1 dry run: every candidate is a snapshot or set aside by rule; refused v
       await pool.query("INSERT INTO principals (id, display_name, email) VALUES ($1, 'Test Person', $2)", [who, `m1-${r}-${n}@example.invalid`]);
       await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [who, id(n), "a".repeat(64)]);
     }
-    // Rows another suite staged are not this write's input (promote refuses them); db suites run one file at a time.
+    // Rows another suite staged are not this write's input (promote refuses them); this lane is serial.
     await pool.query("DELETE FROM legacy_candidate_contacts WHERE NOT (legacy_candidate_id::bigint BETWEEN $1 AND $2)", range);
     const accepted = { M4_ACCEPTED_WRITE: replay.invocation, M4_EXPECTED_PLAN: plan.receipt.plan! };
     const promote = await h.run("promote", accepted);
