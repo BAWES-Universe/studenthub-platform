@@ -62,7 +62,9 @@
       "SHU-904",
       "SHU-905",
       "SHU-911",
-      "SHU-912"
+      "SHU-912",
+      "SHU-916",
+      "SHU-917"
     ]
   },
   "adapter_pause_map": {},
@@ -11071,6 +11073,32 @@
       ],
       "revision_paths": [
         "packages/db/test/postgres-campaigns-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-916",
+      "authorization_ref": "SHU-916",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (A-14 staff expense journey, the expenses half, following SHU-911): one new db test drives an operator staff member claiming, editing and cancelling an expense on /me/work/expenses and the root admin and a fresh finance principal approving, declining, cancelling and marking it paid back on /work/staff-expenses, through createGatewayServer with real cookie sessions (WORK_LANE_ENABLED and a synthetic SAFE_WRITE_SIGNING_KEY), real Postgres and the production role model, reading the work_staff_expenses rows before and after each step, and pins the refusals (invalid 400, signed out 401, not operator staff or not a reviewer 403, another staff member's expense 404, stale or already decided 409, cross-origin 403); every case makes its own fresh fixtures; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request. The suite reuses the database's one root admin.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-staff-expenses-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-staff-expenses-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-917",
+      "authorization_ref": "SHU-917",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (O-06 company notes journey, following SHU-904): one new db test drives a company admin previewing and saving notes on /organization/<company>/notes and an operator staff member and the root admin adding their own, through createGatewayServer with real cookie sessions (a synthetic SAFE_WRITE_SIGNING_KEY), real Postgres and the production role model, reading the organization_notes and audit rows before and after each step, and pins the refusals (invalid 400, signed out 401, no access 404, replayed, changed or foreign confirm 409, cross-origin 403); every case makes its own fresh fixtures; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request. The suite reuses the database's one root admin.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-company-notes-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-company-notes-acceptance.test.ts"
       ]
     }
   ],
