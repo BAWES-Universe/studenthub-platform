@@ -48,7 +48,12 @@ It follows the same shape as the A-31 (#921) and A1 (#920) evidence. It does not
 ## Output and run
 
 - Test: `packages/db/test/postgres-finance-settled-acceptance.test.ts` (tokens `SETTLED_ACCEPT_*`), in the existing `npm run test:db` group by its `postgres-` name.
-- Mutations: `packages/db/test/finance-settled-acceptance-mutations.mjs`. Each mutant rewrites one built module, and the named test must fail by assertion. The mutants:
+- Mutations: `packages/db/test/finance-settled-acceptance-mutations.mjs`. Each mutant rewrites one built module. It counts as killed only when:
+  - the child exits normally with status 1, with no signal and no spawn error;
+  - exactly one test fails, and it is the named test;
+  - that test's own TAP record says `failureType: 'testCodeFailure'` with `ERR_ASSERTION` / `AssertionError`.
+
+  A setup or hook failure, a timeout or any other failure is refused. A harness control breaks the fixture (the credit note is refused, so `before` fails its own assertion), checks that it is reported as `hookFailed`, and checks that the verdict does not count it. The mutants:
   - file a credited invoice under its payment status;
   - leave credit notes out of the balances;
   - list an unlocked transfer's invoice as due;
