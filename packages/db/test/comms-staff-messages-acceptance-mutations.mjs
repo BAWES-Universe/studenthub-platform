@@ -33,6 +33,8 @@ const mutations = [
   ["let anyone mark a feed row read", "MSG_ACCEPT_NORMAL", feed, "WHERE recipient_principal_id=$1 AND id=$2", "WHERE $1::text IS NOT NULL AND id=$2"],
   ["count read staff messages as unread", "MSG_ACCEPT_NORMAL", feed,
     "WHERE n.recipient_principal_id=$1 AND n.kind='staff.message' AND n.read_at IS NULL", "WHERE n.recipient_principal_id=$1 AND n.kind='staff.message'"],
+  ["give the form the same send key every time", "MSG_ACCEPT_NORMAL", http,
+    '<input type="hidden" name="send_key" value="${randomUUID()}">', '<input type="hidden" name="send_key" value="00000000-0000-4000-8000-000000000000">'],
   ["refuse a message of exactly the limit", "MSG_ACCEPT_NORMAL", rules, "[...body].length > STAFF_MESSAGE_BODY_MAX)", "[...body].length >= STAFF_MESSAGE_BODY_MAX)"],
   // Each same-site check is broken alone, so the journey must refuse on the other condition's own case.
   ["mark all read with no Origin", "MSG_ACCEPT_NORMAL", gateway, readAllGuard, readAllGuard.replace(" || request.headers.origin !== login?.web?.origin", "")],

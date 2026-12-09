@@ -12,7 +12,7 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 4. **Real entry point:** `GET`/`POST /workspace/people/<person>/message`, `GET /notifications`, `POST /notifications/<id>/read` and `POST /notifications/read-all`. All of them go through `createGatewayServer(createRuntimeLoginFromEnv(env).application)`, with cookie sessions in `login_sessions` over a migrated PostgreSQL fixture. Sessions are put in `login_sessions` by `PostgresLoginStore.sessions.put`, because the fixture has no identity provider. No service or store is called directly.
 5. **Fixture:** a recipient, a second person, operator staff, operator finance (not staff) and a company admin, each with a fresh tagged id. The database's single root admin is reused only if it is at subtree scope. If it holds another scope, the suite stops with a message naming that scope and leaves the grant as it is. If there is no root admin, the suite grants one for the run. The suite's own operator grants are revoked afterwards. Every write check reads the rows keyed to the fixture's two people. The whole-database row counts for `staff_messages` and `notifications` must also move by exactly the expected amount.
 6. **Normal path** (`MSG_ACCEPT_NORMAL`):
-   - Opening the form gives a fresh send key.
+   - Opening the form twice gives two distinct lower-case UUID send keys.
    - Staff send the two requests and the admin sends a message containing `&` and `<…>`. Each returns 201 `sent`.
    - These attempts return the status shown and write nothing:
      - the same key and kind again: 200 `already_sent`;
@@ -51,11 +51,12 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 ## Output and run
 
 - **Test:** `packages/db/test/postgres-comms-staff-messages-acceptance.test.ts` (tokens `MSG_ACCEPT_*`). It is in the existing `npm run test:db` group.
-- **Mutations:** `packages/db/test/comms-staff-messages-acceptance-mutations.mjs`. All 12 are killed, each by assertion in the named test:
+- **Mutations:** `packages/db/test/comms-staff-messages-acceptance-mutations.mjs`. All 13 are killed, each by assertion in the named test:
   - accept a send key reused for another kind;
   - count every person's unread staff messages;
   - let anyone mark a feed row read;
   - count read staff messages as unread;
+  - give the form the same send key every time;
   - refuse a message of exactly the limit;
   - mark all read with no Origin (only the Origin check removed);
   - mark all read from a cross-site request (only the fetch-site check removed);
@@ -72,5 +73,5 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 - **Commands** (disposable local PostgreSQL 16):
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-comms-staff-messages-acceptance.test.js` gives 2/2, and the same again on a second run.
-  - `DATABASE_URL=… node packages/db/test/comms-staff-messages-acceptance-mutations.mjs` gives 12/12 killed.
+  - `DATABASE_URL=… node packages/db/test/comms-staff-messages-acceptance-mutations.mjs` gives 13/13 killed.
 - **No changes outside tests and docs:** no product source, route, wiring, package or matrix row changed. No production data, credentials or hosts are used.

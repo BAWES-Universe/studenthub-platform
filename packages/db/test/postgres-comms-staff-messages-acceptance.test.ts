@@ -122,8 +122,12 @@ test("MSG_ACCEPT_NORMAL staff send three kinds once each, the person reads them 
   const form = await call("staff", messagePath(who.recipient), { accept: "text/html" });
   assert.equal(form.status, 200);
   const html = await form.text();
-  const key = /name="send_key" value="([0-9a-f-]{36})"/.exec(html)?.[1];
-  assert.ok(key, "the form carries a send key");
+  const KEY = /name="send_key" value="([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/;
+  const key = KEY.exec(html)?.[1];
+  assert.ok(key, "the form carries a lower-case UUID send key");
+  const reopened = KEY.exec(await (await call("staff", messagePath(who.recipient), { accept: "text/html" })).text())?.[1];
+  assert.ok(reopened, "the reopened form carries a send key too");
+  assert.notEqual(reopened, key, "opening the form again gives a different send key");
   assert.match(html, /<input type="radio" name="kind" value="message">/);
 
   const [photoKey, civilKey] = [randomUUID(), randomUUID()];
