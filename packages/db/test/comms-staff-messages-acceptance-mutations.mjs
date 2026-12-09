@@ -16,6 +16,11 @@ const gateway = built("apps/gateway/src/index.js");
 const suite = fileURLToPath(built("packages/db/test/postgres-comms-staff-messages-acceptance.test.js"));
 const readAllGuard = `requestPath(request.url) === "/notifications/read-all") {
                     if (request.headers["sec-fetch-site"] === "cross-site" || request.headers.origin !== login?.web?.origin) {`;
+const readOneGuard = `/^\\/notifications\\/[^/]+\\/read$/.test(requestPath(request.url))) {
+                    if (request.headers["sec-fetch-site"] === "cross-site" || request.headers.origin !== login?.web?.origin) {`;
+const sendGuard = `if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {
+        req.resume();
+        return reply(req, res, 403, { status: "forbidden" }, "Not sent"`;
 const mutations = [
   // Skipping the send-key lookup is not a mutant here: the unique key and the store's conflict path still answer
   // already_sent, so the repeat is pinned by the database. Reusing a key for another kind still has to be refused:
@@ -29,12 +34,14 @@ const mutations = [
   ["count read staff messages as unread", "MSG_ACCEPT_NORMAL", feed,
     "WHERE n.recipient_principal_id=$1 AND n.kind='staff.message' AND n.read_at IS NULL", "WHERE n.recipient_principal_id=$1 AND n.kind='staff.message'"],
   ["refuse a message of exactly the limit", "MSG_ACCEPT_NORMAL", rules, "[...body].length > STAFF_MESSAGE_BODY_MAX)", "[...body].length >= STAFF_MESSAGE_BODY_MAX)"],
-  ["mark all read from another site", "MSG_ACCEPT_NORMAL", gateway, readAllGuard,
-    readAllGuard.replace('request.headers["sec-fetch-site"] === "cross-site" || request.headers.origin !== login?.web?.origin', "false")],
+  // Each same-site check is broken alone, so the journey must refuse on the other condition's own case.
+  ["mark all read with no Origin", "MSG_ACCEPT_NORMAL", gateway, readAllGuard, readAllGuard.replace(" || request.headers.origin !== login?.web?.origin", "")],
+  ["mark all read from a cross-site request", "MSG_ACCEPT_NORMAL", gateway, readAllGuard, readAllGuard.replace('request.headers["sec-fetch-site"] === "cross-site" || ', "")],
+  ["mark one read with no Origin", "MSG_ACCEPT_NORMAL", gateway, readOneGuard, readOneGuard.replace(" || request.headers.origin !== login?.web?.origin", "")],
+  ["mark one read from a cross-site request", "MSG_ACCEPT_NORMAL", gateway, readOneGuard, readOneGuard.replace('request.headers["sec-fetch-site"] === "cross-site" || ', "")],
   ["let anyone signed in send", "MSG_ACCEPT_DENIED", http, "    if (!staff) {\n        req.resume();\n        return reply(req, res, 404, NOT_FOUND", "    if (false) {\n        req.resume();\n        return reply(req, res, 404, NOT_FOUND"],
-  ["let staff send from another site", "MSG_ACCEPT_DENIED", http,
-    "if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers[\"sec-fetch-site\"] === \"cross-site\") {\n        req.resume();\n        return reply(req, res, 403, { status: \"forbidden\" }, \"Not sent\"",
-    "if (false) {\n        req.resume();\n        return reply(req, res, 403, { status: \"forbidden\" }, \"Not sent\""],
+  ["let staff send with no Origin", "MSG_ACCEPT_DENIED", http, sendGuard, sendGuard.replace("!req.headers.origin || !origin || req.headers.origin !== origin || ", "")],
+  ["let staff send from a cross-site request", "MSG_ACCEPT_DENIED", http, sendGuard, sendGuard.replace(' || req.headers["sec-fetch-site"] === "cross-site"', "")],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 180_000 });

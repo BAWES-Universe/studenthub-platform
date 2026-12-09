@@ -23,12 +23,13 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
    - The second person sees only their own message, with a count of 1.
    - These read attempts return 404 and change nothing:
      - the second person marking the recipient's row;
-     - a cross-site request;
-     - a request with no Origin;
+     - a foreign Origin;
+     - no Origin header, sent with `Sec-Fetch-Site: same-origin`, so only the missing Origin can refuse it;
+     - the site's own Origin with `Sec-Fetch-Site: cross-site`, so only the fetch-site check can refuse it;
      - a malformed id.
 
      Signed out, the read returns 401, the same as the feed.
-   - The recipient marks one row read (303 to `/notifications`) and the count drops to 2. A cross-site or no-Origin read-all returns 404, and then a same-origin read-all brings it to 0. The second person's row stays unread.
+   - The recipient marks one row read (303 to `/notifications`) and the count drops to 2. Read-all returns 404 for the same three origin cases (a foreign Origin, no Origin with same-origin, and the own Origin with cross-site). A same-origin read-all then brings the count to 0. The second person's row stays unread.
    - Across the database, the journey added exactly 4 messages and 4 feed rows, and only 1 of them is still unread.
 7. **Denied paths** (`MSG_ACCEPT_DENIED`):
    - These callers get 404 with the same bytes as a signed-out caller, in HTML and JSON, for both GET and POST of the send page:
@@ -36,7 +37,7 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
      - the person themself;
      - operator finance;
      - an unknown session.
-   - Staff posting cross-site or with no Origin get 403.
+   - Staff posting with a foreign Origin, with no Origin (sent as same-origin) or with the own Origin marked cross-site get 403. The request helper sets Origin and `Sec-Fetch-Site` independently, so each check is tested on its own (review 7536164419).
    - A person who does not exist returns 404.
    - Signed out, the feed returns 401.
    - Nothing is written, both for the fixture's people and across the database.
@@ -50,15 +51,19 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 ## Output and run
 
 - **Test:** `packages/db/test/postgres-comms-staff-messages-acceptance.test.ts` (tokens `MSG_ACCEPT_*`). It is in the existing `npm run test:db` group.
-- **Mutations:** `packages/db/test/comms-staff-messages-acceptance-mutations.mjs`. All 8 are killed, each by assertion in the named test:
+- **Mutations:** `packages/db/test/comms-staff-messages-acceptance-mutations.mjs`. All 12 are killed, each by assertion in the named test:
   - accept a send key reused for another kind;
   - count every person's unread staff messages;
   - let anyone mark a feed row read;
   - count read staff messages as unread;
   - refuse a message of exactly the limit;
-  - mark all read from another site;
+  - mark all read with no Origin (only the Origin check removed);
+  - mark all read from a cross-site request (only the fetch-site check removed);
+  - mark one read with no Origin;
+  - mark one read from a cross-site request;
   - let anyone signed in send;
-  - let staff send from another site.
+  - let staff send with no Origin;
+  - let staff send from a cross-site request.
 - **Faults this journey cannot see, and why:**
   - **Skipping the send-key lookup.** The unique send key and the store's conflict path still answer `already_sent`.
   - **Listing every person's feed rows.** The staff message renderer reads each message only for its own recipient.
@@ -67,5 +72,5 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 - **Commands** (disposable local PostgreSQL 16):
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-comms-staff-messages-acceptance.test.js` gives 2/2, and the same again on a second run.
-  - `DATABASE_URL=… node packages/db/test/comms-staff-messages-acceptance-mutations.mjs` gives 8/8 killed.
+  - `DATABASE_URL=… node packages/db/test/comms-staff-messages-acceptance-mutations.mjs` gives 12/12 killed.
 - **No changes outside tests and docs:** no product source, route, wiring, package or matrix row changed. No production data, credentials or hosts are used.

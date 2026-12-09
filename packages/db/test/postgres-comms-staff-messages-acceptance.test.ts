@@ -77,10 +77,12 @@ async function gateway(t: TestContext) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  return (persona: Persona | null, path: string, { method = "GET", accept = "application/json", body, origin = ORIGIN as string | null }: { method?: string; accept?: string; body?: Record<string, string>; origin?: string | null } = {}) =>
+  // Origin and Sec-Fetch-Site are set independently, so each refusal below is pinned to one condition: a missing Origin
+  // is sent as same-origin, and a forged same Origin can still say cross-site.
+  return (persona: Persona | null, path: string, { method = "GET", accept = "application/json", body, origin = ORIGIN as string | null, site }: { method?: string; accept?: string; body?: Record<string, string>; origin?: string | null; site?: "same-origin" | "cross-site" } = {}) =>
     fetch(base + path, { method, redirect: "manual",
       headers: { accept, ...(persona ? { cookie: `__Host-studenthub_session=${sessions[persona]}` } : {}), ...(origin ? { origin } : {}),
-        "sec-fetch-site": origin === ORIGIN ? "same-origin" : "cross-site", ...(body ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
+        "sec-fetch-site": site ?? (origin !== null && origin !== ORIGIN ? "cross-site" : "same-origin"), ...(body ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
       ...(body ? { body: new URLSearchParams(body).toString() } : {}) });
 }
 type Call = Awaited<ReturnType<typeof gateway>>;
@@ -173,10 +175,11 @@ test("MSG_ACCEPT_NORMAL staff send three kinds once each, the person reads them 
   // Marking one read: only the owner can, same-origin only.
   const [first, second] = mine.items;
   const before = await owned();
-  for (const [persona, path, origin] of [["other", `/notifications/${first!.id}/read`, ORIGIN], ["recipient", `/notifications/${first!.id}/read`, "https://elsewhere.test.invalid"],
-    ["recipient", `/notifications/${first!.id}/read`, null], ["recipient", "/notifications/not-a-uuid/read", ORIGIN]] as const) {
-    const res = await call(persona, path, { method: "POST", origin });
-    assert.equal(res.status, 404, `${persona} ${path} from ${origin}`);
+  for (const [persona, path, origin, site] of [["other", `/notifications/${first!.id}/read`, ORIGIN, undefined], ["recipient", `/notifications/${first!.id}/read`, "https://elsewhere.test.invalid", undefined],
+    ["recipient", `/notifications/${first!.id}/read`, null, "same-origin"], ["recipient", `/notifications/${first!.id}/read`, ORIGIN, "cross-site"],
+    ["recipient", "/notifications/not-a-uuid/read", ORIGIN, undefined]] as const) {
+    const res = await call(persona, path, { method: "POST", origin, site });
+    assert.equal(res.status, 404, `${persona} ${path} from ${origin} (${site ?? "default"})`);
     await res.arrayBuffer();
   }
   const signedOut = await call(null, `/notifications/${first!.id}/read`, { method: "POST" });
@@ -190,7 +193,8 @@ test("MSG_ACCEPT_NORMAL staff send three kinds once each, the person reads them 
   assert.equal((await feed(call, "other")).unreadCount, 1, "the other person's count is untouched");
 
   // Mark all read: cross-site or with no origin changes nothing; same-origin reads the rest, the other person's stay unread.
-  for (const origin of ["https://elsewhere.test.invalid", null]) assert.equal((await call("recipient", "/notifications/read-all", { method: "POST", origin })).status, 404);
+  for (const [origin, site] of [["https://elsewhere.test.invalid", undefined], [null, "same-origin"], [ORIGIN, "cross-site"]] as const)
+    assert.equal((await call("recipient", "/notifications/read-all", { method: "POST", origin, site })).status, 404, `read-all from ${origin} (${site ?? "default"})`);
   assert.equal((await feed(call, "recipient")).unreadCount, 2);
   const all = await call("recipient", "/notifications/read-all", { method: "POST" });
   assert.equal(all.status, 303);
@@ -225,9 +229,9 @@ test("MSG_ACCEPT_DENIED a company admin, the person, operator finance, an unknow
     }
   }
   // Staff may send only from the site itself.
-  for (const origin of ["https://elsewhere.test.invalid", null]) {
-    const res = await call("staff", path, { method: "POST", origin, body: { kind: "message", send_key: randomUUID(), body: "Hello" } });
-    assert.equal(res.status, 403, `staff POST from ${origin}`);
+  for (const [origin, site] of [["https://elsewhere.test.invalid", undefined], [null, "same-origin"], [ORIGIN, "cross-site"]] as const) {
+    const res = await call("staff", path, { method: "POST", origin, site, body: { kind: "message", send_key: randomUUID(), body: "Hello" } });
+    assert.equal(res.status, 403, `staff POST from ${origin} (${site ?? "default"})`);
     await res.arrayBuffer();
   }
   // A person who does not exist is the same not found as no access.
