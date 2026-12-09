@@ -1904,7 +1904,7 @@
         },
         "dryRun": {
           "state": "done",
-          "evidence": "synthetic dry-run journey through the operator CLI (import, staff links, promote, then linkreport naming every rule by legacy id with a clean link in none; receipt counts only; writes nothing) PR #940 at 876adcbd"
+          "evidence": "synthetic dry-run journey through the operator CLI (import, staff links, promote, then linkreport naming every rule by legacy id with a clean link in none; receipt counts only; writes nothing) PR #940 at f41a9942"
         },
         "rehearsal": {
           "state": "open"
