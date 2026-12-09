@@ -36,8 +36,20 @@ export async function discover(root = process.cwd()) {
     filesBelow(root, "deploy/coolify/test"),
   ]);
   const source = [...apps, ...packages, ...tools];
+  // A db suite renamed to postgres-<name> (to run in the serial lane) leaves its old compiled
+  // output behind in a warm checkout: TypeScript never deletes dist files. That alias would run
+  // concurrently beside its serial replacement, so it is dropped, but only when its own source is
+  // gone and the postgres- source that replaced it exists. Any other compiled file is kept.
+  const sourceSet = new Set([...apps, ...packages, ...tools]);
+  const supersededDbAlias = (file) => {
+    const match = /^dist\/packages\/db\/test\/(.+)\.test\.js$/.exec(file);
+    if (!match || path.posix.basename(match[1]).startsWith("postgres-")) return false;
+    const dir = path.posix.dirname(match[1]), base = path.posix.basename(match[1]);
+    const source = (name) => `packages/db/test/${dir === "." ? "" : `${dir}/`}${name}.test.ts`;
+    return !sourceSet.has(source(base)) && sourceSet.has(source(`postgres-${base}`));
+  };
   const compiledTests = dist.filter((file) =>
-    /^dist\/(apps|packages|tools)\/.+\/test\/.+\.test\.js$/.test(file));
+    /^dist\/(apps|packages|tools)\/.+\/test\/.+\.test\.js$/.test(file) && !supersededDbAlias(file));
 
   const privilegedSourceTest = (file) =>
     file.startsWith("tools/test-runner/test/") ||
