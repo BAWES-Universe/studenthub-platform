@@ -220,16 +220,21 @@ test("MSG_ACCEPT_DENIED a company admin, the person, operator finance, an unknow
   const before = await owned(), beforeTotals = await totals();
   const path = messagePath(who.recipient);
   for (const accept of ["text/html", "application/json"]) {
-    const nobody = await call(null, path, { accept });
-    assert.equal(nobody.status, 404, `signed out ${accept}`);
-    const expected = await nobody.text();
+    const send = () => ({ kind: "message", send_key: randomUUID(), body: "Hello" });
+    // A signed-out reference for each method, so a denied POST is compared with a signed-out POST.
+    const nobodyGet = await call(null, path, { accept });
+    assert.equal(nobodyGet.status, 404, `signed out GET ${accept}`);
+    const expectedGet = await nobodyGet.text();
+    const nobodyPost = await call(null, path, { accept, method: "POST", body: send() });
+    assert.equal(nobodyPost.status, 404, `signed out POST ${accept}`);
+    const expectedPost = await nobodyPost.text();
     for (const persona of ["company", "recipient", "finance", "unknown"] as const) {
       const get = await call(persona, path, { accept });
       assert.equal(get.status, 404, `${persona} GET ${accept}`);
-      assert.equal(await get.text(), expected, `${persona} GET ${accept}: same bytes as signed out`);
-      const post = await call(persona, path, { accept, method: "POST", body: { kind: "message", send_key: randomUUID(), body: "Hello" } });
+      assert.equal(await get.text(), expectedGet, `${persona} GET ${accept}: same bytes as a signed-out GET`);
+      const post = await call(persona, path, { accept, method: "POST", body: send() });
       assert.equal(post.status, 404, `${persona} POST ${accept}`);
-      assert.equal(await post.text(), expected, `${persona} POST ${accept}: same bytes as signed out`);
+      assert.equal(await post.text(), expectedPost, `${persona} POST ${accept}: same bytes as a signed-out POST`);
     }
   }
   // Staff may send only from the site itself.

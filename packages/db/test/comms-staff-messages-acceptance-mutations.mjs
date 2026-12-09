@@ -18,6 +18,7 @@ const readAllGuard = `requestPath(request.url) === "/notifications/read-all") {
                     if (request.headers["sec-fetch-site"] === "cross-site" || request.headers.origin !== login?.web?.origin) {`;
 const readOneGuard = `/^\\/notifications\\/[^/]+\\/read$/.test(requestPath(request.url))) {
                     if (request.headers["sec-fetch-site"] === "cross-site" || request.headers.origin !== login?.web?.origin) {`;
+const signedOut = "    if (!sender) {\n        req.resume();\n        return reply(req, res, 404, NOT_FOUND, \"Not found\", \"The page could not be found.\");";
 const sendGuard = `if (!req.headers.origin || !origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {
         req.resume();
         return reply(req, res, 403, { status: "forbidden" }, "Not sent"`;
@@ -41,6 +42,9 @@ const mutations = [
   ["mark all read from a cross-site request", "MSG_ACCEPT_NORMAL", gateway, readAllGuard, readAllGuard.replace('request.headers["sec-fetch-site"] === "cross-site" || ', "")],
   ["mark one read with no Origin", "MSG_ACCEPT_NORMAL", gateway, readOneGuard, readOneGuard.replace(" || request.headers.origin !== login?.web?.origin", "")],
   ["mark one read from a cross-site request", "MSG_ACCEPT_NORMAL", gateway, readOneGuard, readOneGuard.replace('request.headers["sec-fetch-site"] === "cross-site" || ', "")],
+  // A signed-out POST that differs from a signed-out GET: the denied callers must be compared per method (review 7537835828).
+  ["answer a signed-out POST with 401", "MSG_ACCEPT_DENIED", http, signedOut, signedOut.replace("reply(req, res, 404,", 'reply(req, res, req.method === "POST" ? 401 : 404,')],
+  ["give a signed-out POST different not-found text", "MSG_ACCEPT_DENIED", http, signedOut, signedOut.replace('"The page could not be found."', 'req.method === "POST" ? "Sign in to send." : "The page could not be found."')],
   ["let anyone signed in send", "MSG_ACCEPT_DENIED", http, "    if (!staff) {\n        req.resume();\n        return reply(req, res, 404, NOT_FOUND", "    if (false) {\n        req.resume();\n        return reply(req, res, 404, NOT_FOUND"],
   ["let staff send with no Origin", "MSG_ACCEPT_DENIED", http, sendGuard, sendGuard.replace("!req.headers.origin || !origin || req.headers.origin !== origin || ", "")],
   ["let staff send from a cross-site request", "MSG_ACCEPT_DENIED", http, sendGuard, sendGuard.replace(' || req.headers["sec-fetch-site"] === "cross-site"', "")],

@@ -32,7 +32,7 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
    - The recipient marks one row read (303 to `/notifications`) and the count drops to 2. Read-all returns 404 for the same three origin cases (a foreign Origin, no Origin with same-origin, and the own Origin with cross-site). A same-origin read-all then brings the count to 0. The second person's row stays unread.
    - Across the database, the journey added exactly 4 messages and 4 feed rows, and only 1 of them is still unread.
 7. **Denied paths** (`MSG_ACCEPT_DENIED`):
-   - These callers get 404 with the same bytes as a signed-out caller, in HTML and JSON, for both GET and POST of the send page:
+   - These callers get 404 with the same bytes as a signed-out caller using the same method, in HTML and JSON. The suite sends a signed-out GET and a signed-out POST as references and compares each denied GET and POST with its own method (review 7537835828):
      - a company admin;
      - the person themself;
      - operator finance;
@@ -51,7 +51,7 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 ## Output and run
 
 - **Test:** `packages/db/test/postgres-comms-staff-messages-acceptance.test.ts` (tokens `MSG_ACCEPT_*`). It is in the existing `npm run test:db` group.
-- **Mutations:** `packages/db/test/comms-staff-messages-acceptance-mutations.mjs`. All 13 are killed, each by assertion in the named test:
+- **Mutations:** `packages/db/test/comms-staff-messages-acceptance-mutations.mjs`. All 15 are killed, each by assertion in the named test:
   - accept a send key reused for another kind;
   - count every person's unread staff messages;
   - let anyone mark a feed row read;
@@ -62,6 +62,8 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
   - mark all read from a cross-site request (only the fetch-site check removed);
   - mark one read with no Origin;
   - mark one read from a cross-site request;
+  - answer a signed-out POST with 401;
+  - give a signed-out POST different not-found text;
   - let anyone signed in send;
   - let staff send with no Origin;
   - let staff send from a cross-site request.
@@ -73,5 +75,5 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 - **Commands** (disposable local PostgreSQL 16):
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-comms-staff-messages-acceptance.test.js` gives 2/2, and the same again on a second run.
-  - `DATABASE_URL=… node packages/db/test/comms-staff-messages-acceptance-mutations.mjs` gives 13/13 killed.
+  - `DATABASE_URL=… node packages/db/test/comms-staff-messages-acceptance-mutations.mjs` gives 15/15 killed.
 - **No changes outside tests and docs:** no product source, route, wiring, package or matrix row changed. No production data, credentials or hosts are used.
