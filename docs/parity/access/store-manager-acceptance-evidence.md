@@ -38,7 +38,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 
 - Test: `packages/db/test/postgres-access-store-manager-acceptance.test.ts` (tokens `A4_ACCEPT_*`), in the existing `npm run test:db` group. The tests run in order: `A4_ACCEPT_NO_LEAK` and `A4_ACCEPT_DENIED` use the manager that `A4_ACCEPT_INVITE` creates.
 - Fixture: the root-admin scope guard runs after migrations and before any fixture write, as in A6 (#925).
-- Mutations: `packages/db/test/access-store-manager-acceptance-mutations.mjs` (discovered as a DB mutation script). Each mutant runs `A4_ACCEPT_INVITE` and the named test, and must fail the named test by assertion with the message the mutant targets. Seven mutants, all killed:
+- Mutations: `packages/db/test/access-store-manager-acceptance-mutations.mjs` (discovered as a DB mutation script). Each mutant runs `A4_ACCEPT_INVITE` and the named test. It uses the exact failure classifier from #934: a mutant counts as killed only when the child exits normally with status 1, exactly one test fails, that failure is the named test's own `testCodeFailure` with `ERR_ASSERTION`, and its error line is the assertion the mutant targets. A setup or hook failure, a timeout, a signal, a spawn error or another test's failure is not a kill; a control run with a failing setup checks this. Seven mutants, all killed (author-run, locally):
   - a manager opens a sibling store;
   - removed store access still holds;
   - a removed store still holds;

@@ -29,22 +29,65 @@ const mutations = [
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^(A4_ACCEPT_INVITE|${pattern}) `] : []), suite], { encoding: "utf8", timeout: 180_000 });
-assert.equal(run().status, 0, "the unmutated suite passes");
-for (const [name, expected, pattern, file, from, to] of mutations) {
-  const original = await readFile(file, "utf8");
-  assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${name}`);
-  try {
-    await writeFile(file, original.replace(from, to));
-    const result = run(pattern);
-    const output = result.stdout + result.stderr;
-    assert.notEqual(result.status, 0, `${name}: mutation survived\n${output}`);
-    assert.match(output, new RegExp(`not ok \\d+ - ${pattern} `), `${name}: named test did not fail\n${output}`);
-    assert.match(output, /AssertionError|ERR_ASSERTION/, `${name}: did not die by assertion\n${output}`);
-    assert.ok(output.includes(expected), `${name}: failed somewhere other than "${expected}"\n${output}`);
-    process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
-  } finally {
-    await writeFile(file, original);
+
+/**
+ * The #934 classifier, with the expected message pinned. A mutant counts as killed only when the child ran and exited
+ * normally with status 1, exactly one test failed, that failure is the named test's own assertion (its TAP record says
+ * `failureType: 'testCodeFailure'`, `code: 'ERR_ASSERTION'`, `name: 'AssertionError'`), and its error line is the
+ * assertion this mutant targets. A setup or hook failure, a timeout, a signal, a spawn error, another test's failure or
+ * another assertion is not a kill. A4_ACCEPT_INVITE runs with each named test (they use its manager) and must pass.
+ */
+function verdict(result, pattern, expected) {
+  if (result.error) return `spawn error: ${result.error.message}`;
+  if (result.signal !== null) return `killed by signal ${result.signal}`;
+  if (result.status !== 1) return `exit status ${result.status}, not 1`;
+  const lines = result.stdout.split("\n");
+  const failed = lines.filter((line) => /^not ok \d+ - /.test(line));
+  if (failed.length !== 1) return `${failed.length} failed tests, not exactly one`;
+  if (!new RegExp(`^not ok \\d+ - ${pattern} `).test(failed[0])) return `the failure is not ${pattern}: ${failed[0]}`;
+  if (!/^# fail 1$/m.test(result.stdout)) return "the run does not report exactly one failure";
+  const start = lines.indexOf(failed[0]);
+  const end = lines.indexOf("  ...", start);
+  if (end < 0) return "no diagnostic block for the failure";
+  const block = lines.slice(start + 1, end).join("\n");
+  if (!/^  failureType: 'testCodeFailure'$/m.test(block)) return `failure type is not testCodeFailure:\n${block}`;
+  if (!/^  code: 'ERR_ASSERTION'$/m.test(block) || !/^  name: 'AssertionError'$/m.test(block)) return `the failure is not an assertion:\n${block}`;
+  // The error value is one quoted line, or a YAML block scalar (`error: |-`) whose lines are indented further.
+  const at = lines.findIndex((line, index) => index > start && index < end && line.startsWith("  error: "));
+  if (at < 0) return "no error line for the failure";
+  const head = lines[at].slice("  error: ".length);
+  let error = head;
+  if (/^[|>]-?$/.test(head)) {
+    const body = [];
+    for (let index = at + 1; index < end && lines[index].startsWith("    "); index++) body.push(lines[index].trim());
+    error = body.join(" ");
   }
+  if (!error.includes(expected)) return `the failing assertion is not "${expected}": ${error}`;
+  return "killed";
 }
-assert.equal(run().status, 0, "the restored suite passes");
+async function mutate(file, from, to, work) {
+  const original = await readFile(file, "utf8");
+  assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
+  try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
+}
+
+const baseline = run();
+assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
+assert.match(baseline.stdout, /^# pass 4$/m);
+// Harness check: a suite whose setup fails (before() throws) fails the named test as a hook failure. That must not
+// count as a kill.
+const control = await mutate(suite, "sessions.unknown = token();", 'throw new Error("control: setup fails");', () => run("A4_ACCEPT_NO_LEAK"));
+assert.notEqual(control.status, 0, "the broken setup fails the run");
+assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken setup is reported as a hook failure");
+assert.notEqual(verdict(control, "A4_ACCEPT_NO_LEAK", "sibling store: manager GET status"), "killed", "a setup failure is never counted as a kill");
+process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control, "A4_ACCEPT_NO_LEAK", "sibling store: manager GET status").split("\n")[0]}\n`);
+
+for (const [name, expected, pattern, file, from, to] of mutations) {
+  const result = await mutate(file, from, to, () => run(pattern));
+  const outcome = verdict(result, pattern, expected);
+  assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
+  process.stdout.write(`KILLED ${name} -> ${pattern}: ${expected}\n`);
+}
+const restored = run();
+assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 process.stdout.write(`${mutations.length}/${mutations.length} access A4 acceptance mutations killed\n`);
