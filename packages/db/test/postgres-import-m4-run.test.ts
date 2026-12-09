@@ -383,7 +383,7 @@ test("civil ID key: keycheck provisions the target once; a well-formed wrong key
       const mixed = deps(accepted);
       assert.equal(await main(["promote"], mixed), 2);
       assert.equal(receipt(mixed, "promote").code, "stagedInput");
-      // The db suites run one file at a time, so no other test is using these rows now.
+      // test:db runs postgres-* files one at a time (--test-concurrency=1), so no other test is using these rows now.
       await pool.query("DELETE FROM legacy_candidate_contacts WHERE legacy_candidate_id <> $1", [String(c)]);
     }
     const promoted = deps(accepted);
