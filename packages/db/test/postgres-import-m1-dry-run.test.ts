@@ -3,11 +3,11 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { M4_SOURCES, type M4Report, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
-import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { isolatedImportDatabase, variantsOf, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-1 dry-run journey (release matrix gate `dryRun`): legacy candidates through the operator CLI
 // (plan, keycheck, write, replay, promote, promote again) on synthetic rows shaped like the legacy
@@ -28,8 +28,8 @@ const NOW = "2026-12-09T06:00:00.000Z";
 const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
 const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
 /** A fresh database of this test's own, with the operator organization. */
-async function isolated(): Promise<IsolatedImportDatabase & { operator: string }> {
-  const db = await isolatedImportDatabase(URL, "m1");
+async function isolated(t: TestContext): Promise<IsolatedImportDatabase & { operator: string }> {
+  const db = await isolatedImportDatabase(URL, "m1", (drop) => t.after(drop));
   const operator = `import-operator-${randomUUID()}`;
   await db.pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [operator]);
   return Object.assign(db, { operator });
@@ -114,14 +114,16 @@ const promotionRows = async (pool: IsolatedImportDatabase["pool"]) => (await poo
    UNION ALL SELECT 'u' || u::text FROM principals u ORDER BY 1`)).rows.map((x) => x.row);
 const byStep = (report: M4Report) => Object.fromEntries(report.steps.map((s) => [s.step, s]));
 
-test("M-1 dry run: every candidate is a snapshot or set aside by rule; refused values are not recorded; contacts follow imported people", async () => {
-  const db = await isolated(), { pool } = db;
+test("M-1 dry run: every candidate is a snapshot or set aside by rule; refused values are not recorded; contacts follow imported people", async (t) => {
+  const db = await isolated(t), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const sources = legacy(c, r);
   const h = await harness(db, () => sources);
   const id = (n: number) => String(c + n);
   try {
     assert.throws(() => db.own(URL), /isolation/, "a connection to the shared database is refused");
+    for (const other of variantsOf(db.url)) assert.throws(() => db.own(other), /isolation/, "the same name on another server, user or option is refused");
+    assert.equal(db.own(db.url), db.url);
     const plan = await h.run("plan");
     assert.equal(plan.exit, 0);
     const planned = byStep(plan.report());
@@ -205,6 +207,5 @@ test("M-1 dry run: every candidate is a snapshot or set aside by rule; refused v
     }
   } finally {
     await h.close();
-    await db.drop();
   }
 });
