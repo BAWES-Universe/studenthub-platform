@@ -13,7 +13,7 @@ export { PostgresRecruitJobsStore } from "./postgres-recruit-jobs-store.js";
 export type { RecruitApplyResult, RecruitDecideResult, RecruitJobApplicationRecord, RecruitJobInput, RecruitJobRecord, RecruitJobWriteResult, RecruitJobsStoreOptions } from "./postgres-recruit-jobs-store.js";
 export { PostgresRecruitPeopleSearchStore } from "./postgres-recruit-people-search-store.js";
 export type { RecruitPeopleSearchFacetRow, RecruitPeopleSearchOptions, RecruitPeopleSearchQuery, RecruitPeopleSearchRow } from "./postgres-recruit-people-search-store.js";
-export type { RecruitChecklistItemInput, RecruitChecklistItemRecord, RecruitChecklistStoreOptions, RecruitNoteInput, RecruitNoteRecord, RecruitNoteWriteResult } from "./postgres-recruit-checklist-store.js";
+export type { RecruitChecklistItemInput, RecruitChecklistItemRecord, RecruitLegacyStepRecord, RecruitChecklistStoreOptions, RecruitNoteInput, RecruitNoteRecord, RecruitNoteWriteResult } from "./postgres-recruit-checklist-store.js";
 export { PostgresRecruitRequestApplicationsStore } from "./postgres-recruit-request-applications-store.js";
 export type { RecruitOpenRequestQuery, RecruitOpenRequestRecord, RecruitRequestApplicationDecideResult, RecruitRequestApplicationRecord, RecruitRequestApplicationsStoreOptions, RecruitRequestApplyResult } from "./postgres-recruit-request-applications-store.js";
 export { PostgresRecruitImportStore, checklistPlaceholderNames } from "./import-store.js";

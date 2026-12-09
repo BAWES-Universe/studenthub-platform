@@ -133,6 +133,22 @@ const mutations = [
   ["allocate a direct writer's serial without the mutex", "BANK_FILE_FACTS_RACE", factsMigration, " PERFORM pay_bank_file_serial_mutex();\n", ""],
   ["allocate the store's serial without the mutex", "BANK_FILE_FACTS_RACE", store, "await client.query(\"SELECT pay_bank_file_serial_mutex()\");", ""],
   // Checking the date after the serial wait (not before) has no mutant: only a wait across Kuwait midnight shows it.
+  ["show summaries to anyone", "BANK_FILE_SUMMARIES", store, "if (!t || !(await this.#sees(client, principalId, t.company_id)))", "if (!t)"],
+  ["summarise the oldest manifest first", "BANK_FILE_SUMMARIES", store, "WHERE b.transfer_id = $1 ORDER BY b.prepared_at DESC, b.id DESC", "WHERE b.transfer_id = $1 ORDER BY b.prepared_at, b.id"],
+  ["continue with the oldest manifests first", "BANK_FILE_SUMMARIES_PLAN", store, "$3::uuid)\n  ORDER BY b.prepared_at DESC, b.id DESC", "$3::uuid)\n  ORDER BY b.prepared_at, b.id"],
+  ["hide a void", "BANK_FILE_SUMMARIES", store, "voided: r.voided_at ? {", "voided: null && r.voided_at ? {"],
+  ["hide a payee freeze", "BANK_FILE_SUMMARIES", store, "payees: r.payees_frozen_at ? {", "payees: null && r.payees_frozen_at ? {"],
+  ["hide a file's facts", "BANK_FILE_SUMMARIES", store, "facts: r.format_id ? {", "facts: null && r.format_id ? {"],
+  ["hide that a transfer was deleted", "BANK_FILE_SUMMARIES", store, "transferDeleted: t.deleted", "transferDeleted: false"],
+  ["never offer another page", "BANK_FILE_SUMMARIES", store, "next: rows.length > BANK_FILE_SUMMARY_PAGE_SIZE ?", "next: false ?"],
+  ["continue the wrong way from the cursor", "BANK_FILE_SUMMARIES", store, "(b.prepared_at, b.id) < ((SELECT c.prepared_at", "(b.prepared_at, b.id) > ((SELECT c.prepared_at"],
+  ["continue including the cursor", "BANK_FILE_SUMMARIES", store, "(b.prepared_at, b.id) < ((SELECT c.prepared_at", "(b.prepared_at, b.id) <= ((SELECT c.prepared_at"],
+  // Bounding by a row subquery, (SELECT c.prepared_at, c.id ...), has no mutant: PostgreSQL 17 also plans it as the same index range scan.
+  ["page from one statement with a nullable cursor", "BANK_FILE_SUMMARIES_PLAN", store,
+    "AND (b.prepared_at, b.id) < ((SELECT c.prepared_at FROM pay_bank_file_batches c WHERE c.id = $3 AND c.transfer_id = $1), $3::uuid)", "AND ($3::uuid IS NULL OR (b.prepared_at, b.id) < ((SELECT c.prepared_at FROM pay_bank_file_batches c WHERE c.id = $3 AND c.transfer_id = $1), $3::uuid))"],
+  ["take another transfer's manifest as a cursor", "BANK_FILE_SUMMARIES", store, "WHERE id = $1 AND transfer_id = $2\", [after, transferId])).rowCount)", "WHERE id = $1 OR transfer_id = $2\", [after, transferId])).rowCount)"],
+  // The repeatable-read snapshot has no mutant: the page is one statement, and only a concurrent writer
+  // between the transfer read and the page read could show the difference.
   ["let facts be deleted", "BANK_FILE_FACTS_DB", factsMigration,
     "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'", "IF TG_OP = 'TRUNCATE' THEN RAISE EXCEPTION 'bank file batch facts are frozen once'"],
   ["allow truncating facts", "BANK_FILE_FACTS_DB", factsMigration,
