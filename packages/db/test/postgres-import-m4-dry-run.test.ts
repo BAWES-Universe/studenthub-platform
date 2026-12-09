@@ -3,12 +3,11 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { after, before, test } from "node:test";
-import pg from "pg";
-import { runMigrations } from "@studenthub/db";
+import { test } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import type { M4Report, M4Sources, M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-4 dry-run journey (release matrix gate `dryRun`): the whole M-4 run, driven through the
 // operator CLI (plan, keycheck, write, replay, a changed row), on synthetic rows shaped like
@@ -16,24 +15,23 @@ import { fixtureIds } from "./legacy-fixture-ids.js";
 // every legacy row is either in the id map or set aside under a named rule in the private
 // report, by legacy id only; receipts carry counts and rule codes only. Synthetic data only:
 // no legacy copy is read and nothing here is a rehearsal on staging.
-// The file is named postgres-* so test:db runs it in the serial lane (--test-concurrency=1): it
-// owns the singleton legacy_import_target marker while it runs, and import-m4-run.test.ts, which
-// also uses it, runs in a later lane, never at the same time.
+// Each test runs in a database of its own (helpers/isolated-import-database): created, migrated
+// and proven fresh before any write, used by the test and every CLI connection, and dropped
+// afterwards, so the marker, id maps and staged rows it checks are its own and nothing shared is
+// deleted. The file is named postgres-* so test:db also runs it in the serial lane.
 
 const URL = process.env.DATABASE_URL ?? "";
 const ACTOR = createHash("sha256").update("legacy-import:dry-run").digest("hex");
 const NOW = "2026-12-09T06:00:00.000Z";
 const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
 const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
-let pool: pg.Pool, operator: string;
-before(async () => {
-  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
-  operator = `import-operator-${randomUUID()}`;
-  await pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [operator]);
-});
-after(async () => pool.end());
+/** A fresh database of this test's own, with the operator organization. */
+async function isolated(): Promise<IsolatedImportDatabase & { operator: string }> {
+  const db = await isolatedImportDatabase(URL, "m4");
+  const operator = `import-operator-${randomUUID()}`;
+  await db.pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [operator]);
+  return Object.assign(db, { operator });
+}
 
 type Row = Record<string, unknown>;
 
@@ -100,24 +98,26 @@ function legacyIds(sources: Record<M4Table, Row[]>): Record<string, string[]> {
 }
 
 /** A staging-marked target with its civil ID key provisioned, the CLI's deps, and the receipts it wrote. */
-async function harness(sourcesOf: () => Record<M4Table, Row[]>) {
+async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<M4Table, Row[]>) {
+  const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m4-dry-run-"));
-  await pool.query("DELETE FROM legacy_import_target");
   const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
   writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-09T01:00:00.000Z", finishedAt: "2026-12-09T01:05:00.000Z", totalRows: 1 }));
   const revision = "b".repeat(40), artifact = "d".repeat(64);
   const env = {
     M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: marker!.target_id, M4_OPERATOR_ORG_ID: operator,
     LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: path.join(dir, "lock"),
-    M4_IMPORT_ACTOR: ACTOR, M4_DATABASE_URL: URL, ...KEY_ENV,
+    M4_IMPORT_ACTOR: ACTOR, M4_DATABASE_URL: db.url, ...KEY_ENV,
   };
   // The legacy reader answers only the CLI's own allowlisted statements, from the synthetic rows.
+  // `reads` holds the tables the last run read, in order.
   const reads: string[] = [];
   const deps = (extra: Record<string, string> = {}): CliDeps => ({
     env: { ...env, ...extra, M4_INVOCATION: randomUUID() },
     lock: async () => ({ held: true, release: () => undefined }),
-    reader: () => ({ rows: async (sql) => { reads.push(sql); return sourcesOf()[/FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table]; } }),
-    target: (e) => postgresTarget(e.M4_DATABASE_URL!, ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
+    reader: () => ({ rows: async (sql) => { const t = /FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table; reads.push(t); return sourcesOf()[t]; } }),
+    // Every CLI connection is to this test's own database, or the run fails.
+    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
     provenance: () => ({ head: revision, clean: true, artifact }),
     now: () => new Date(NOW),
     log: () => undefined,
@@ -126,44 +126,47 @@ async function harness(sourcesOf: () => Record<M4Table, Row[]>) {
   const file = (d: CliDeps, kind: string, what: "receipt" | "report") => JSON.parse(readFileSync(path.join(dir, "out", `${d.env.M4_INVOCATION}.${kind}.${what}.json`), "utf8"));
   const run = async (mode: string, extra: Record<string, string> = {}) => {
     const d = deps(extra);
+    reads.length = 0;
     const exit = await main([mode], d);
     return { exit, receipt: file(d, mode, "receipt") as M4Receipt, report: () => file(d, mode, "report") as M4Report };
   };
   const files = () => readdirSync(path.join(dir, "out")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  const close = async () => {
-    await pool.query("ALTER TABLE legacy_import_target DISABLE TRIGGER legacy_import_target_civil_key_check_once");
-    await pool.query("DELETE FROM legacy_import_target");
-    await pool.query("ALTER TABLE legacy_import_target ENABLE TRIGGER legacy_import_target_civil_key_check_once");
-    rmSync(dir, { recursive: true, force: true });
-  };
+  // Only this run's files; the database is dropped by its owner.
+  const close = async () => { rmSync(dir, { recursive: true, force: true }); };
   return { run, files, reads, close };
 }
 
-/** The id map rows this fixture's legacy ids own, per legacy table. */
-async function idMap(ids: Record<string, string[]>): Promise<Record<string, string[]>> {
-  const all = [...new Set(Object.values(ids).flat())];
+/** The whole id map of this test's own database, unfiltered: legacy ids per legacy table. */
+async function idMap(pool: IsolatedImportDatabase["pool"]): Promise<Record<string, string[]>> {
   const { rows } = await pool.query<{ legacy_table: string; legacy_id: string }>(
-    "SELECT legacy_table, legacy_id FROM legacy_id_maps WHERE legacy_id = ANY($1::text[]) ORDER BY legacy_table, legacy_id", [all]);
+    "SELECT legacy_table, legacy_id FROM legacy_id_maps ORDER BY legacy_table, legacy_id");
   const out: Record<string, string[]> = {};
-  // A brand's company link is keyed by the brand's legacy id under its own table.
-  const owner = (table: string) => (table === "brand_company" ? "brand" : table);
-  for (const row of rows) if ((ids[owner(row.legacy_table)] ?? []).includes(row.legacy_id)) (out[row.legacy_table] ??= []).push(row.legacy_id);
+  for (const row of rows) (out[row.legacy_table] ??= []).push(row.legacy_id);
   return out;
 }
+/** Every column of every id map row, as text, for an exact before/after comparison. */
+const idMapRows = async (pool: IsolatedImportDatabase["pool"]) =>
+  (await pool.query<{ row: string }>("SELECT m::text AS row FROM legacy_id_maps m ORDER BY 1")).rows.map((x) => x.row);
 
+/** M-4's steps in run order; each appears once in a plan or write report. */
+const STEPS = ["catalogue.country", "catalogue.currency", "catalogue.bank", "catalogue.tag", "catalogue.brand", "catalogue.mall", "catalogue.university", "catalogue.area",
+  "company", "brand_company", "store", "company_contact", "candidate", "candidate_contact"];
 const byStep = (report: M4Report) => Object.fromEntries(report.steps.map((s) => [s.step, s]));
 
 test("dry run: plan, write and replay reconcile every legacy row to the id map or a named rule, by legacy id only", async () => {
+  const db = await isolated(), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const sources = legacy(c, r);
-  const h = await harness(() => sources);
+  const h = await harness(db, () => sources);
   const id = (n: number) => String(c + n);
   try {
+    assert.throws(() => db.own(URL), /isolation/, "a connection to the shared database is refused");
     // plan: reads each allowlisted table once and writes nothing to the platform.
     const plan = await h.run("plan");
     assert.equal(plan.exit, 0);
-    assert.equal(h.reads.length, Object.keys(sources).length, "one read per legacy table");
-    assert.deepEqual(await idMap(legacyIds(sources)), {}, "a plan writes nothing");
+    assert.deepEqual([...h.reads].sort(), Object.keys(sources).sort(), "each legacy table is read exactly once");
+    assert.deepEqual(await idMap(pool), {}, "a plan writes nothing");
+    assert.deepEqual(plan.report().steps.map((s) => s.step), STEPS, "each report step appears exactly once, in run order");
     const planned = byStep(plan.report());
 
     // The reconciliation a reviewer sees in the private report: every set-aside row by rule and legacy id.
@@ -189,29 +192,30 @@ test("dry run: plan, write and replay reconcile every legacy row to the id map o
     assert.equal((await h.run("keycheck")).exit, 0);
     const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
     assert.deepEqual([write.exit, write.receipt.status, write.receipt.plan], [0, "ok", plan.receipt.plan]);
+    assert.deepEqual([...h.reads].sort(), Object.keys(sources).sort(), "a write reads each legacy table exactly once");
+    assert.deepEqual(write.report().steps.map((s) => s.step), STEPS, "each write step appears exactly once, in run order");
     for (const s of write.report().steps) {
       const w = s.write!;
       assert.deepEqual([w.inserted + w.merged + w.adopted, w.unchanged, w.conflicts, w.refused], [s.mapped, 0, [], {}], `first write of ${s.step} imports every mapped row`);
     }
 
-    // Reconciled against the id map: exactly the mapped legacy ids, nothing set aside, nothing else.
+    // Reconciled against the whole id map (the complete delta: it was empty): exactly the mapped
+    // legacy ids, nothing set aside, nothing else.
     const mapped = (table: string, step: string) => legacyIds(sources)[table]!.filter((x) => !Object.values(setAside[step] ?? {}).flat().includes(x));
     const expected: Record<string, string[]> = {};
     for (const t of ["country", "currency", "bank", "tag", "brand", "mall", "university", "area"]) expected[t] = mapped(t, `catalogue.${t}`);
     Object.assign(expected, { company: mapped("company", "company"), store: mapped("store", "store"), company_contact: mapped("company_contact", "company_contact"), candidate: mapped("candidate", "candidate") });
-    const map = await idMap(legacyIds(sources));
-    // brand ids carry two map rows: the catalogue item and the brand's company link.
-    assert.deepEqual(Object.keys(map).sort(), [...Object.keys(expected), "brand_company"].sort());
-    for (const [t, ids] of Object.entries(expected)) assert.deepEqual(map[t], ids, `id map for ${t}`);
-    assert.deepEqual(map.brand_company, [`${r}-b1`]);
-    const { rows: [staged] } = await pool.query("SELECT count(*)::int AS n FROM legacy_candidate_contacts WHERE legacy_candidate_id = ANY($1::text[])", [[id(0), id(1)]]);
-    assert.equal(staged.n, 1, "only the imported candidate's contact values are staged");
+    // A brand carries two map rows: the catalogue item and the brand's company link.
+    assert.deepEqual(await idMap(pool), { ...expected, brand_company: [`${r}-b1`] }, "the complete id map delta");
+    const mapRows = await idMapRows(pool);
+    const { rows: staged } = await pool.query<{ id: string }>("SELECT legacy_candidate_id AS id FROM legacy_candidate_contacts ORDER BY 1");
+    assert.deepEqual(staged.map((x) => x.id), [id(0)], "only the imported candidate's contact values are staged");
 
     // Replay with the same plan: idempotent, everything unchanged.
     const replay = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
     assert.equal(replay.exit, 0);
     for (const s of replay.report().steps) assert.deepEqual([s.write!.inserted, s.write!.unchanged], [0, s.mapped], `replay of ${s.step}`);
-    assert.deepEqual(await idMap(legacyIds(sources)), map, "a replay adds no id map row");
+    assert.deepEqual(await idMapRows(pool), mapRows, "a replay changes no id map row");
     assert.equal((await h.run("plan")).receipt.plan, plan.receipt.plan, "the same rows on the same day plan the same identity");
 
     // Nothing private leaves the run: receipts carry no legacy id or value; reports carry ids, never values.
@@ -222,17 +226,20 @@ test("dry run: plan, write and replay reconcile every legacy row to the id map o
     }
   } finally {
     await h.close();
+    await db.drop();
   }
 });
 
 test("dry run: a write refuses orphans and holds a changed row as a conflict, named by legacy id, and overwrites nothing", async () => {
+  const db = await isolated(), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   let sources = legacy(c, r);
-  const h = await harness(() => sources);
+  const h = await harness(db, () => sources);
   try {
     assert.equal((await h.run("keycheck")).exit, 0);
     const first = await h.run("plan");
     assert.equal((await h.run("write", { M4_EXPECTED_PLAN: first.receipt.plan! })).exit, 0);
+    const imported = await idMapRows(pool);
 
     // Legacy moves on, first with two orphan rows: refused by legacy id, the run is not ok.
     sources = legacy(c, r, true);
@@ -243,6 +250,11 @@ test("dry run: a write refuses orphans and holds a changed row as a conflict, na
     assert.deepEqual(Object.values(refused.brand_company!.write!.refused).flat(), [`${r}-b2`]);
     assert.deepEqual(Object.values(refused.store!.write!.refused).flat(), [String(c + 2)]);
     assert.ok(orphans.report().steps.every((s) => s.write!.conflicts.length === 0));
+    // The complete delta: the orphan brand's catalogue item is new (catalogues need no company);
+    // its company link and the orphan store are refused and add nothing; no imported row changes.
+    const afterOrphans = await idMapRows(pool);
+    assert.deepEqual(afterOrphans.filter((x) => !imported.includes(x)).map((x) => x.split(",").slice(0, 3).join(",")), [`(brand,${r}-b2,catalogue_item`]);
+    assert.deepEqual(afterOrphans.filter((x) => imported.includes(x)), imported, "no imported id map row changes");
 
     // Then the orphans are gone and a company is renamed: held as a conflict, the run is not ok.
     sources = legacy(c, r);
@@ -260,9 +272,10 @@ test("dry run: a write refuses orphans and holds a changed row as a conflict, na
     const { rows } = await pool.query(
       "SELECT o.name FROM organizations o JOIN legacy_id_maps m ON m.platform_id = o.id WHERE m.legacy_table = 'company' AND m.legacy_id = $1", [String(c)]);
     assert.deepEqual(rows, [{ name: `Company ${r}` }], "a conflict never overwrites");
-    assert.equal((await pool.query("SELECT 1 FROM legacy_id_maps WHERE legacy_table = 'store' AND legacy_id = $1", [String(c + 2)])).rowCount, 0, "a refused row has no id map");
+    assert.deepEqual(await idMapRows(pool), afterOrphans, "a held conflict leaves the id map exactly as it was");
     for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r) && !f.text.includes(String(c)), `${f.name} carries no legacy id`);
   } finally {
     await h.close();
+    await db.drop();
   }
 });
