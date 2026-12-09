@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { M2_CANDIDATE_COUNT_SQL } from "../../../tools/legacy-import/src/m2-run.js";
 import type { LegacyObjectReader } from "../../../tools/legacy-import/src/m2-document-check.js";
@@ -12,7 +12,7 @@ import type { StagingObjects } from "../../../tools/legacy-import/src/m2-copy.js
 import { LegacyDocumentPromotion } from "../../../packages/private-documents/src/legacy-promotion.js";
 import { PostgresDocumentPartitions } from "../../../packages/private-documents/src/r2-storage.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
-import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { isolatedImportDatabase, variantsOf, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-2 dry-run journey (release matrix gate `dryRun`): legacy documents through the operator CLI,
 // doccheck, then doccopy into staging, then docpromote into linked people's empty slots. One
@@ -206,8 +206,8 @@ const promotionRows = async (pool: IsolatedImportDatabase["pool"]) => (await poo
 const slots = async (pool: IsolatedImportDatabase["pool"], principal: string) => (await pool.query<{ type: string; state: string }>(
   "SELECT type, state FROM candidate_document_slots WHERE person_id = $1 ORDER BY type", [principal])).rows.map((s) => `${s.type}:${s.state}`);
 
-test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted documents into linked people's empty slots, and a replay changes nothing", async () => {
-  const db = await isolatedImportDatabase(URL, "m2"), { pool } = db;
+test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted documents into linked people's empty slots, and a replay changes nothing", async (t) => {
+  const db = await isolatedImportDatabase(URL, "m2", (drop) => t.after(drop)), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const id = (n: number) => String(c + n);
   const fx = legacy(c, r);
@@ -215,6 +215,8 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
   const principal = (n: number) => `m2-${r}-${n}`;
   try {
     assert.throws(() => db.own(URL), /isolation/, "a connection to the shared database is refused");
+    for (const other of variantsOf(db.url)) assert.throws(() => db.own(other), /isolation/, "the same name on another server, user or option is refused");
+    assert.equal(db.own(db.url), db.url);
     // doccheck: reads the candidate table whole and each mapped object once; writes nothing.
     const check = await h.run("doccheck");
     assert.deepEqual([check.exit, check.receipt.status, check.receipt.mirror?.generation], [0, "ok", h.generation]);
@@ -300,6 +302,5 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
     assert.ok(h.sql.every((q) => !/password|token|secret/i.test(q)), "only the allowlisted statements are read");
   } finally {
     await h.close();
-    await db.drop();
   }
 });
