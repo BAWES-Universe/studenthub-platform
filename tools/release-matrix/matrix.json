@@ -1924,7 +1924,7 @@
         },
         "dryRun": {
           "state": "done",
-          "evidence": "synthetic dry-run journey through the operator CLI (plan, write, replay, orphan refusals, held conflict; every row reconciled to the id map or a named rule by legacy id) PR #936 at 193b24b3"
+          "evidence": "synthetic dry-run journey through the operator CLI (plan, write, replay, orphan refusals, held conflict; every row reconciled to the id map or a named rule by legacy id) PR #936 at 75f17de5"
         },
         "rehearsal": {
           "state": "open"
