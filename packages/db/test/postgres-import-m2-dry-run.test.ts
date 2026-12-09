@@ -10,12 +10,16 @@ import { M2_CANDIDATE_COUNT_SQL } from "../../../tools/legacy-import/src/m2-run.
 import type { LegacyObjectReader } from "../../../tools/legacy-import/src/m2-document-check.js";
 import type { StagingObjects } from "../../../tools/legacy-import/src/m2-copy.js";
 import { LegacyDocumentPromotion } from "../../../packages/private-documents/src/legacy-promotion.js";
-import { PostgresDocumentPartitions } from "../../../packages/private-documents/src/r2-storage.js";
+import { PartitionedR2DocumentStore, PostgresDocumentPartitions } from "../../../packages/private-documents/src/r2-storage.js";
+import { CandidateDocuments } from "../../../packages/private-documents/src/candidate-lifecycle.js";
+import { InMemoryAuthzStore } from "../../../packages/contracts/src/index.js";
+import { createIdempotencyKey } from "../../../packages/idempotency-contract/src/index.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
 import { isolatedImportDatabase, variantsOf, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-2 dry-run journey (release matrix gate `dryRun`): legacy documents through the operator CLI,
-// doccheck, then doccopy into staging, then docpromote into linked people's empty slots. One
+// doccheck, then doccopy into staging, then docpromote into linked people's empty slots (a slot the
+// person already filled with their own upload on the new site is left alone, recorded personHeld). One
 // candidate per document rule: four admitted documents, a missing object, a key that cannot name an
 // object, bytes that are not an admitted type, an object two people claim, an archived person's
 // object, and an object over the size limit. The legacy bucket, staging bucket and live document
@@ -157,7 +161,7 @@ function legacy(c: number, r: string) {
   });
   // Object names that look personal: none may leave memory.
   const name = (what: string) => `Named-Person-${r}-${what}`;
-  const bytes = { photo0: png(10), resume0: pdf(), front0: png(20), back0: png(30), photo7: png(70), shared: png(40), archived: png(50), back8: png(80) };
+  const bytes = { photo0: png(10), resume0: pdf(), front0: png(20), back0: png(30), photo7: png(70), shared: png(40), archived: png(50), back8: png(80), own0: png(90) };
   const objects = new Map<string, Buffer>([
     [`candidate-profile-photos/${name("photo-0")}.png`, bytes.photo0],
     [`candidate-resume/${name("cv-0")}.pdf`, bytes.resume0],
@@ -196,6 +200,26 @@ const linkAs = async (pool: IsolatedImportDatabase["pool"], principal: string, i
   await pool.query("INSERT INTO principals (id) VALUES ($1)", [principal]);
   await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [principal, id, "a".repeat(64)]);
 };
+/**
+ * The person's own document service over the same per-owner store and live bucket the promotion
+ * uses: an upload through it is an independently uploaded current document, as on the live site.
+ */
+async function ownDocuments(db: IsolatedImportDatabase, live: ReturnType<typeof memoryBucket>, principal: string) {
+  const partitions = new PostgresDocumentPartitions(db.own(db.url));
+  const credential = randomUUID();
+  const authz = new InMemoryAuthzStore({ organizations: [{ id: LIVE.org, name: "Synthetic" }], principals: [{ id: principal, pbuuids: [] }] });
+  const service = new CandidateDocuments({ store: new PartitionedR2DocumentStore(partitions, live.live), authz, orgId: LIVE.org,
+    origin: "https://documents.example.test", signingKey: Buffer.alloc(32, 7), authenticate: async (c: unknown) => c === credential ? { kind: "principal", principalId: principal } : null });
+  return {
+    async upload(bytes: Buffer) {
+      const a = (await service.authorizeUpload(credential, createIdempotencyKey(), { type: "personal-photo", mime: "image/png", size: bytes.length, expectedVersion: null })).body as { uploadId: string; objectKey: string; credential: string };
+      await service.put(credential, createIdempotencyKey(), a.uploadId, a.objectKey, a.credential, bytes);
+      return ((await service.finalize(credential, createIdempotencyKey(), { uploadId: a.uploadId })).body as { metadata: { id: string; version: string } }).metadata;
+    },
+    list: () => service.list(credential),
+    close: () => partitions.close(),
+  };
+}
 /** The whole promotion record, unfiltered: the database is this test's own. */
 const promotions = async (pool: IsolatedImportDatabase["pool"]) => (await pool.query<{ principal_id: string; kind: string; legacy_candidate_id: string; outcome: string; sha256: string }>(
   "SELECT principal_id, kind, legacy_candidate_id, outcome, sha256 FROM legacy_document_promotions ORDER BY principal_id, kind")).rows;
@@ -206,13 +230,14 @@ const promotionRows = async (pool: IsolatedImportDatabase["pool"]) => (await poo
 const slots = async (pool: IsolatedImportDatabase["pool"], principal: string) => (await pool.query<{ type: string; state: string }>(
   "SELECT type, state FROM candidate_document_slots WHERE person_id = $1 ORDER BY type", [principal])).rows.map((s) => `${s.type}:${s.state}`);
 
-test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted documents into linked people's empty slots, and a replay changes nothing", async (t) => {
+test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted documents into linked people's empty slots, never over a person's own upload, and a replay changes nothing", async (t) => {
   const db = await isolatedImportDatabase(URL, "m2", (drop) => t.after(drop)), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const id = (n: number) => String(c + n);
   const fx = legacy(c, r);
   const h = await harness(db, () => fx.sources, fx.objects, fx.tooLarge);
   const principal = (n: number) => `m2-${r}-${n}`;
+  let closeOwn = async () => {};
   try {
     assert.throws(() => db.own(URL), /isolation/, "a connection to the shared database is refused");
     for (const other of variantsOf(db.url)) assert.throws(() => db.own(other), /isolation/, "the same name on another server, user or option is refused");
@@ -260,8 +285,16 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
     assert.equal(h.staging.log.puts.length, stagingPuts, "a replay writes no staging object");
     assert.deepEqual(await allStaged(), stagedBefore, "a replay changes no staged row");
 
-    // docpromote: only the linked person's documents move; 7 is staged but not linked yet.
+    // docpromote: only the linked person's empty slots are filled; 7 is staged but not linked yet.
+    // 0 has already uploaded a photo of their own on the new site: that slot is theirs.
     await linkAs(pool, principal(0), id(0));
+    const own = await ownDocuments(db, h.live, principal(0));
+    closeOwn = () => own.close();
+    const ownPhoto = await own.upload(fx.bytes.own0);
+    const ownBefore = JSON.stringify(await own.list());
+    assert.deepEqual(JSON.parse(ownBefore).map((d: { id: string; type: string }) => [d.id, d.type]), [[ownPhoto.id, "personal-photo"]]);
+    const ownKeys = [...h.live.objects.keys()];
+    assert.ok(ownKeys.length > 0 && ownKeys.every((k) => h.live.objects.get(k)!.equals(fx.bytes.own0)), "the live bucket holds the person's own photo only");
     const expected = { M4_ACCEPTED_DOCCOPY: copy.invocation, M4_EXPECTED_STAGED: docs.set };
     const wrong = await h.run("docpromote", { ...expected, M4_EXPECTED_STAGED: "e".repeat(64) });
     assert.deepEqual([wrong.exit, wrong.receipt.status, wrong.receipt.code], [2, "refused", "acceptedCopy"]);
@@ -269,14 +302,17 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
     const promote = await h.run("docpromote", expected);
     assert.deepEqual([promote.exit, promote.receipt.status], [0, "ok"]);
     const p = promote.receipt.docPromotion!;
-    assert.deepEqual([p.selected, p.handled, p.rules.promoted, p.complete, p.bounded, p.staged], [5, 4, 4, true, false, docs.set]);
-    assert.deepEqual(Object.entries(p.rules).filter(([k, n]) => k !== "promoted" && n !== 0), [], "no other outcome");
+    assert.deepEqual([p.selected, p.handled, p.rules.promoted, p.rules.personHeld, p.complete, p.bounded, p.staged], [5, 4, 3, 1, true, false, docs.set]);
+    assert.deepEqual(Object.entries(p.rules).filter(([k, n]) => k !== "promoted" && k !== "personHeld" && n !== 0), [], "no other outcome");
     const byKind = new Map(stagedRows.map((s) => [`${s.id}/${s.kind}`, s.sha256]));
     assert.deepEqual((await promotions(pool)).map((x) => [x.principal_id, x.kind, x.legacy_candidate_id, x.outcome, x.sha256]),
-      ["civil-id-back", "civil-id-front", "personal-photo", "resume"].map((k) => [principal(0), k, id(0), "promoted", byKind.get(`${id(0)}/${k}`)]));
+      ["civil-id-back", "civil-id-front", "personal-photo", "resume"].map((k) => [principal(0), k, id(0), k === "personal-photo" ? "personHeld" : "promoted", byKind.get(`${id(0)}/${k}`)]));
     assert.deepEqual(await slots(pool, principal(0)), ["civil-id-back:active", "civil-id-front:active", "personal-photo:active", "resume:active"]);
-    const liveObjects = [...h.live.objects.values()].map(sha256).sort();
-    assert.deepEqual(liveObjects, [fx.bytes.photo0, fx.bytes.resume0, fx.bytes.front0, fx.bytes.back0].map(sha256).sort(), "the live bucket holds 0's four documents only");
+    const ownAfter = (await own.list()).find((d) => d.type === "personal-photo");
+    assert.deepEqual(ownAfter, JSON.parse(ownBefore)[0], "the person's own photo is not overwritten: same id, version and metadata");
+    assert.ok(ownKeys.every((k) => h.live.objects.get(k)!.equals(fx.bytes.own0)), "and its objects are unchanged");
+    const liveObjects = [...h.live.objects].filter(([k]) => !ownKeys.includes(k)).map(([, b]) => sha256(b)).sort();
+    assert.deepEqual(liveObjects, [fx.bytes.resume0, fx.bytes.front0, fx.bytes.back0].map(sha256).sort(), "besides the person's own photo, the live bucket gains 0's three promoted documents only");
 
     // Linking 7 later: a fresh run promotes 7 only; 0's slots are not walked again.
     await linkAs(pool, principal(7), id(7));
@@ -301,6 +337,7 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
     }
     assert.ok(h.sql.every((q) => !/password|token|secret/i.test(q)), "only the allowlisted statements are read");
   } finally {
+    await closeOwn();
     await h.close();
   }
 });
