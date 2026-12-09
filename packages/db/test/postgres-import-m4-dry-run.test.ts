@@ -3,11 +3,11 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import type { M4Report, M4Sources, M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
-import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { isolatedImportDatabase, variantsOf, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-4 dry-run journey (release matrix gate `dryRun`): the whole M-4 run, driven through the
 // operator CLI (plan, keycheck, write, replay, a changed row), on synthetic rows shaped like
@@ -26,8 +26,8 @@ const NOW = "2026-12-09T06:00:00.000Z";
 const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
 const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
 /** A fresh database of this test's own, with the operator organization. */
-async function isolated(): Promise<IsolatedImportDatabase & { operator: string }> {
-  const db = await isolatedImportDatabase(URL, "m4");
+async function isolated(t: TestContext): Promise<IsolatedImportDatabase & { operator: string }> {
+  const db = await isolatedImportDatabase(URL, "m4", (drop) => t.after(drop));
   const operator = `import-operator-${randomUUID()}`;
   await db.pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [operator]);
   return Object.assign(db, { operator });
@@ -153,14 +153,16 @@ const STEPS = ["catalogue.country", "catalogue.currency", "catalogue.bank", "cat
   "company", "brand_company", "store", "company_contact", "candidate", "candidate_contact"];
 const byStep = (report: M4Report) => Object.fromEntries(report.steps.map((s) => [s.step, s]));
 
-test("dry run: plan, write and replay reconcile every legacy row to the id map or a named rule, by legacy id only", async () => {
-  const db = await isolated(), { pool } = db;
+test("dry run: plan, write and replay reconcile every legacy row to the id map or a named rule, by legacy id only", async (t) => {
+  const db = await isolated(t), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const sources = legacy(c, r);
   const h = await harness(db, () => sources);
   const id = (n: number) => String(c + n);
   try {
     assert.throws(() => db.own(URL), /isolation/, "a connection to the shared database is refused");
+    for (const other of variantsOf(db.url)) assert.throws(() => db.own(other), /isolation/, "the same name on another server, user or option is refused");
+    assert.equal(db.own(db.url), db.url);
     // plan: reads each allowlisted table once and writes nothing to the platform.
     const plan = await h.run("plan");
     assert.equal(plan.exit, 0);
@@ -226,12 +228,11 @@ test("dry run: plan, write and replay reconcile every legacy row to the id map o
     }
   } finally {
     await h.close();
-    await db.drop();
   }
 });
 
-test("dry run: a write refuses orphans and holds a changed row as a conflict, named by legacy id, and overwrites nothing", async () => {
-  const db = await isolated(), { pool } = db;
+test("dry run: a write refuses orphans and holds a changed row as a conflict, named by legacy id, and overwrites nothing", async (t) => {
+  const db = await isolated(t), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   let sources = legacy(c, r);
   const h = await harness(db, () => sources);
@@ -276,6 +277,5 @@ test("dry run: a write refuses orphans and holds a changed row as a conflict, na
     for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r) && !f.text.includes(String(c)), `${f.name} carries no legacy id`);
   } finally {
     await h.close();
-    await db.drop();
   }
 });
