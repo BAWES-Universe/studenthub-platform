@@ -45,6 +45,12 @@ database and private-document tests; general source `.mjs` tests under `tools`
 are not included. The separate search command is `npm run test:search-integration`
 in [root package.json](../../package.json).
 
+A database suite renamed to `postgres-<name>` to join the serial lane leaves its
+old compiled `<name>.test.js` in a warm checkout, because TypeScript never deletes
+output. Discovery drops that alias from every lane when `packages/db/test/<name>.test.ts`
+is gone and `packages/db/test/postgres-<name>.test.ts` exists, so it cannot run
+concurrently beside its serial replacement. Any other compiled file is kept.
+
 [discover.mjs](discover.mjs) rejects empty overall discovery and paths appearing
 in multiple groups through `assertRunnableDiscovery`. Within the runner's own
 test directory it also rejects unclassified filenames with test/spec/mutation
