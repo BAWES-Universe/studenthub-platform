@@ -81,9 +81,11 @@ jobs:
     # test:db 13m59s) and the job hit the bound 4s into cleanup; a sibling head took
     # 24m43s the same hour while main took 16m. 40 then cancelled a green run on
     # 28 Nov: every test step passed (npm test 12m40s, test:db 25m31s) and the job
-    # was cut 45s into npm run build, an hour after another head took 31m. 60 keeps
-    # a hang bounded with room for the larger suite and runner variance.
-    timeout-minutes: 60
+    # was cut 45s into npm run build, an hour after another head took 31m. 60 then
+    # ran out on 9 Dec: main passed in 59m53s (npm test 20m07s, test:db 37m51s) and
+    # #934's run, its sibling that hour, was cancelled at 60m15s. 90 keeps a hang
+    # bounded with room for the growing acceptance suites and runner variance.
+    timeout-minutes: 90
     # The db suite (packages/db) runs against a real Postgres on every PR:
     # migrations apply to a scratch database and the store's integrity +
     # concurrency tests execute there — the same reason Opus asked for CI to
