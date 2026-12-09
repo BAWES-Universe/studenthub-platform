@@ -21,6 +21,7 @@ const mutations = [
   ["list an unlocked transfer's invoice as due", "SETTLED_ACCEPT_NORMAL", invoices, "t.status IN ('locked', 'payment_sent')", "t.status IN ('locked', 'payment_sent', 'draft')"],
   ["forget that a company was deleted", "SETTLED_ACCEPT_NORMAL", settled, "FROM organization_deletions WHERE org_id = ANY($1::text[])", "FROM organization_deletions WHERE false AND org_id = ANY($1::text[])"],
   ["never offer an older page", "SETTLED_ACCEPT_NORMAL", settled, "const more = rows.length > limit;", "const more = false;"],
+  ["list the oldest issued first", "SETTLED_ACCEPT_NORMAL", settled, "ORDER BY i.invoice_date DESC, i.issued_at DESC, i.invoice_number DESC", "ORDER BY i.invoice_date DESC, i.issued_at, i.invoice_number"],
   ["show the first page again as the second", "SETTLED_ACCEPT_NORMAL", settled, "(page - 1) * limit]", "0]"],
   ["link a deleted company's closed invoices page", "SETTLED_ACCEPT_NORMAL", http, "const company = (orgId, name) => deleted.has(orgId) ?", "const company = (orgId, name) => false ?"],
   ["accept a repeated filter", "SETTLED_ACCEPT_NORMAL", http, "if (new Set(keys).size !== keys.length || ", "if ("],

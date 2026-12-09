@@ -26,7 +26,7 @@ It follows the same shape as the A-31 (#921) and A1 (#920) evidence. It does not
      - August: 96 Sultan Co invoices of 0.001, unpaid, so the list runs to a second page.
 6. **Normal path** (`SETTLED_ACCEPT_NORMAL`):
    - Balances, by company name: Gone Co 0.750 invoiced and owed; Sultan Co 7.096 invoiced, 4.000 paid, 3.000 credited, 0.096 owed; Sultan Kids 3.750 invoiced, 2.500 paid, 1.250 owed. Outside Co and the unlocked invoice appear nowhere. Gone Co is reported as deleted.
-   - Invoices: 101 in all, 100 on page 1 (with `more`) and 1 on page 2, never overlapping, newest first. The five named invoices have exact company, total, status and credit. Paid invoices carry a payment date.
+   - Invoices: 101 in all, 100 on page 1 (with `more`) and 1 on page 2, never overlapping, and in exactly the reverse of the order they were issued (newest first, including the `issued_at` tie-break within one invoice date). The five named invoices have exact company, total, status and credit. Paid invoices carry a payment date.
    - Filters: credited is only the credited invoice (whatever its payment status); paid is the two paid ones; unpaid is the 98 unpaid ones, credited excluded. These are 404: an unknown status, page 0, a repeated parameter, an unknown parameter.
    - Each company's own page returns exactly its balance and whether it is deleted. Outside Co, the operator organization, an unknown id and a query string are 404.
    - The HTML is matched on whole cells: both live balances with their links, Gone Co named "(deleted company)" without a link, the credited invoice's credit note and date, a paid invoice row, and the Older link. Outside Co is absent.
@@ -53,6 +53,7 @@ It follows the same shape as the A-31 (#921) and A1 (#920) evidence. It does not
   - leave credit notes out of the balances;
   - list an unlocked transfer's invoice as due;
   - forget that a company was deleted;
+  - list the oldest issued invoice first;
   - never offer an older page;
   - show the first page again as the second;
   - link a deleted company's closed invoices page;
@@ -65,5 +66,5 @@ It follows the same shape as the A-31 (#921) and A1 (#920) evidence. It does not
 - Commands, with a disposable local PostgreSQL:
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-finance-settled-acceptance.test.js`: 2/2
-  - `DATABASE_URL=… node packages/db/test/finance-settled-acceptance-mutations.mjs`: 13/13 killed
+  - `DATABASE_URL=… node packages/db/test/finance-settled-acceptance-mutations.mjs`: 14/14 killed
 - No product source, routes, wiring, packages or matrix row changed. No production data, credentials or hosts are used.

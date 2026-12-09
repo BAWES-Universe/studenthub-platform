@@ -41,6 +41,8 @@ const shop: Record<string, string> = {};
 const sessions = {} as Record<Persona, string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 let credited = "";
+/** Every invoice the page shows, in the order it was issued (one transfer's invoices together, by number). */
+const issued: string[] = [];
 
 // Fixture only: this policy lets the suite move its own transfers through the pay lane's lifecycle. It is not the
 // authorization under test; who may read the page is decided by the real gateway wiring.
@@ -54,6 +56,8 @@ async function transfer(company: string, month: string, lines: readonly [org: st
       VALUES($1,$2,'worker',$3,'KWD','0.001',$4,'synthetic','{}')`, [randomUUID(), id, shop[org], total]);
   const lifecycle = new TransferLifecycleService(new PostgresTransferLifecycleStore(pool, policy, new PostgresTransferInvoiceEffects()), () => new Date("2026-11-22T10:00:00Z"));
   for (const action of actions) assert.equal((await lifecycle.transition({ principalId: "fin", actingAs: false }, id, action)).kind, "changed", action);
+  if (company !== "X" && !actions.includes("admin_unlock"))
+    issued.push(...(await listTransferInvoices(pool, id)).filter((i) => !i.deleted).map((i) => i.invoiceNumber).sort());
   return id;
 }
 
@@ -167,8 +171,7 @@ test("SETTLED_ACCEPT_NORMAL central Finance reads every StudentHub company's bal
   assert.deepEqual([first.page, first.more, first.invoices.length, second.page, second.more, second.invoices.length], [1, true, 100, 2, false, 1]);
   const all = [...first.invoices, ...second.invoices];
   assert.equal(new Set(all.map((i) => i.invoiceNumber)).size, 101, "the pages never overlap");
-  const order = all.map((i) => `${i.invoiceDate}`);
-  assert.deepEqual(order, [...order].sort().reverse(), "newest first");
+  assert.deepEqual(all.map((i) => i.invoiceNumber), [...issued].reverse(), "newest first: the last issued leads, across both pages");
   const named = all.filter((i) => i.total !== "0.001").map(shape).sort((a, b) => String(a).localeCompare(String(b)));
   assert.deepEqual(named, [
     ["C", "Sultan Kids", "1.250", "unpaid", null],
