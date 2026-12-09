@@ -4,10 +4,12 @@ import { runMigrations } from "@studenthub/db";
 
 // An import dry run owns singleton state: the legacy_import_target marker and its once-only
 // civil key check, the staged contact table promote reads whole, the id maps. So each dry run
-// gets a database of its own, created here from the server DATABASE_URL names, migrated, and
-// proven fresh before any write: the test's pool and every CLI connection use this database
-// only (`own` refuses any other URL), nothing is deleted anywhere else, and teardown drops only
-// the database this call created. Synthetic data only.
+// gets a database of its own on the DATABASE_URL server. This helper creates it, registers its
+// drop at once (so a failed setup or harness cannot leave it behind), checks that the connection
+// really reaches that new, empty database before migrating, migrates it, and checks the import
+// tables are fresh. The test's pool and every CLI connection use only the URL this helper made:
+// `own` accepts that exact URL and nothing else, and returns the helper's own copy. Nothing is
+// deleted anywhere else; teardown drops only the database this call created. Synthetic data only.
 
 const PREFIX = "import_dry_run_";
 
@@ -17,27 +19,35 @@ export interface IsolatedImportDatabase {
   readonly name: string;
   /** A pool on this run's own database. */
   readonly pool: pg.Pool;
-  /** Throws unless `url` names this run's own database: every CLI connection passes through it. */
+  /**
+   * Returns this run's own URL when `url` is exactly it (same server, port, user, database and
+   * options); throws otherwise, without connecting. Every CLI connection passes through it.
+   */
   own(url: string | undefined): string;
-  /** Ends the pool and drops this run's own database, and nothing else. */
+  /** Ends the pool and drops this run's own database, and nothing else. Safe to call twice. */
   drop(): Promise<void>;
 }
 
-const databaseOf = (url: string): string => decodeURIComponent(new URL(url).pathname.replace(/^\//, ""));
-
-export async function isolatedImportDatabase(base: string | undefined, label: string): Promise<IsolatedImportDatabase> {
+/**
+ * Creates the database. `cleanup` registers the drop with the caller's test (for example
+ * `(fn) => t.after(fn)`) as soon as the database exists, before anything else can fail.
+ */
+export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void): Promise<IsolatedImportDatabase> {
   if (!base) throw new Error("DATABASE_URL is required to run the db suite");
   if (!/^[a-z0-9]{1,12}$/.test(label)) throw new Error("isolation: bad label");
   const name = `${PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   const at = (database: string) => { const u = new URL(base); u.pathname = `/${database}`; return u.toString(); };
+  const url = at(name);
   const admin = new pg.Client({ connectionString: at("postgres") });
   await admin.connect();
   try { await admin.query(`CREATE DATABASE "${name}"`); } finally { await admin.end(); }
-  const url = at(name);
+
   const pool = new pg.Pool({ connectionString: url });
+  let dropped = false;
   const drop = async () => {
+    if (dropped) return;
+    dropped = true;
     await pool.end().catch(() => undefined);
-    if (!name.startsWith(PREFIX)) throw new Error("isolation: refusing to drop a database this run did not create");
     const a = new pg.Client({ connectionString: at("postgres") });
     await a.connect();
     try {
@@ -45,20 +55,35 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
       await a.query(`DROP DATABASE IF EXISTS "${name}"`);
     } finally { await a.end(); }
   };
-  try {
-    await runMigrations(pool);
-    // Fresh, before any write: this database, no marker, nothing staged, nothing mapped.
-    const { rows: [r] } = await pool.query<{ db: string; markers: number; contacts: number; maps: number; snapshots: number }>(
-      `SELECT current_database() AS db, (SELECT count(*)::int FROM legacy_import_target) AS markers,
-              (SELECT count(*)::int FROM legacy_candidate_contacts) AS contacts, (SELECT count(*)::int FROM legacy_id_maps) AS maps,
-              (SELECT count(*)::int FROM legacy_candidate_snapshots) AS snapshots`);
-    if (r?.db !== name || r.markers || r.contacts || r.maps || r.snapshots) throw new Error("isolation: the database is not fresh");
-  } catch (error) { await drop(); throw error; }
+  cleanup(drop);
+
+  // Before migrating: the pool reaches the database just created, and it holds no table yet.
+  const { rows: [target] } = await pool.query<{ db: string; tables: number }>(
+    "SELECT current_database() AS db, (SELECT count(*)::int FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')) AS tables");
+  if (target?.db !== name || target.tables !== 0) throw new Error("isolation: the target is not the new, empty database");
+  await runMigrations(pool);
+  // After migrating: no marker, nothing staged, nothing mapped, no snapshot.
+  const { rows: [r] } = await pool.query<{ db: string; markers: number; contacts: number; maps: number; snapshots: number }>(
+    `SELECT current_database() AS db, (SELECT count(*)::int FROM legacy_import_target) AS markers,
+            (SELECT count(*)::int FROM legacy_candidate_contacts) AS contacts, (SELECT count(*)::int FROM legacy_id_maps) AS maps,
+            (SELECT count(*)::int FROM legacy_candidate_snapshots) AS snapshots`);
+  if (r?.db !== name || r.markers || r.contacts || r.maps || r.snapshots) throw new Error("isolation: the database is not fresh");
   return {
     url, name, pool, drop,
     own: (u) => {
-      if (!u || databaseOf(u) !== name) throw new Error("isolation: a connection outside this run's own database");
-      return u;
+      if (u !== url) throw new Error("isolation: a connection outside this run's own database");
+      return url;
     },
   };
+}
+
+/** For the tests' negative checks: `url` with one part changed (another host, port, user or option), same database name. */
+export function variantsOf(url: string): string[] {
+  const out: string[] = [];
+  const v = (f: (u: URL) => void) => { const u = new URL(url); f(u); out.push(u.toString()); };
+  v((u) => { u.hostname = u.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1"; });
+  v((u) => { u.port = String(Number(u.port || 5432) + 1); });
+  v((u) => { u.username = `${u.username || "postgres"}x`; });
+  v((u) => { u.searchParams.set("options", "-c search_path=other"); });
+  return out;
 }
