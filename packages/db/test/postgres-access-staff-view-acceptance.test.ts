@@ -4,6 +4,7 @@ import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { PostgresAuthzStore, PostgresLoginStore, runMigrations } from "@studenthub/db";
+import { InMemoryApprovedProfileAdapter, SYNTHETIC_PROFILE_FIXTURES } from "../../profile/src/index.js";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
 
@@ -22,11 +23,14 @@ const TAG = `a9acc-${randomUUID().slice(0, 8)}`;
 const nameOf = (id: string) => `Person ${id.split("-")[2]} ${TAG}`;
 /** The person's own My profile document, as the gateway renders it for them. */
 const MY_PROFILE = /<title>My profile · StudentHub<\/title>[\s\S]*<h1 id="profile-heading">My profile<\/h1>/;
+/** Distinct synthetic profile values for the target and for the staff member, read through the existing profile adapter. */
+const TARGET_MARKER = `Target objective ${TAG}`;
+const STAFF_MARKER = `Staff objective ${TAG}`;
 const WRITE_TABLES = ["staff_views", "login_sessions", "grants", "person_profiles"] as const;
 
-type Persona = "admin" | "staff" | "target" | "operator" | "company" | "reader" | "caller" | "victim" | "unknown";
+type Persona = "admin" | "staff" | "target" | "operator" | "company" | "reader" | "caller" | "victim" | "expired" | "unknown";
 let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore;
-let grantedRootAdmin: string | undefined;
+let grantedRootAdmin: string | undefined, profiles: InMemoryApprovedProfileAdapter;
 const who = {} as Record<Exclude<Persona, "unknown">, string>;
 const sessions = {} as Record<Persona, string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
@@ -65,7 +69,7 @@ before(async () => {
   const existing = (await pool.query<{ principal_id: string; scope: string }>("SELECT principal_id, scope FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
   if (existing && existing.scope !== "subtree") throw Error(`this database's root admin holds scope "${existing.scope}", not "subtree"; run the A9 acceptance suite on a database whose root admin is at subtree or has none`);
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
-  for (const key of ["staff", "target", "operator", "company", "reader", "caller", "victim"] as const) who[key] = await principal(key);
+  for (const key of ["staff", "target", "operator", "company", "reader", "caller", "victim", "expired"] as const) who[key] = await principal(key);
   if (existing) who.admin = existing.principal_id;
   else { who.admin = grantedRootAdmin = await principal("admin"); await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); }
   await authz.grantMany(who.staff, [{ orgId: ROOT, role: "staff", scope: "subtree" }]);
@@ -76,6 +80,15 @@ before(async () => {
   await pool.query("INSERT INTO operator_read_access (id, principal_id, granted_by) VALUES ($1, $2, $3)", [randomUUID(), who.reader, who.admin]);
   for (const key of Object.keys(who) as (keyof typeof who)[]) { sessions[key] = token(); await logins.sessions.put({ id: sessions[key], personId: who[key] }); }
   sessions.unknown = token();
+  profiles = new InMemoryApprovedProfileAdapter({
+    links: [{ principalId: who.target, candidateRef: `${TAG}-target` }, { principalId: who.staff, candidateRef: `${TAG}-staff` },
+      { principalId: who.expired, candidateRef: `${TAG}-expired` }],
+    rows: new Map([
+      [`${TAG}-target`, { ...SYNTHETIC_PROFILE_FIXTURES.populated, candidate_objective: TARGET_MARKER, candidate_language_pref: "en" }],
+      [`${TAG}-staff`, { ...SYNTHETIC_PROFILE_FIXTURES.populated, candidate_objective: STAFF_MARKER, candidate_language_pref: "en" }],
+      [`${TAG}-expired`, { ...SYNTHETIC_PROFILE_FIXTURES.populated, candidate_objective: `Expired objective ${TAG}`, candidate_language_pref: "en" }],
+    ]),
+  });
 });
 after(async () => {
   if (grantedRootAdmin) await authz.revokeMany(grantedRootAdmin, [{ orgId: ROOT, role: "admin" }] as never);
@@ -92,7 +105,7 @@ async function gateway(t: TestContext) {
   const saved = process.env.OPERATOR_READER_PAGES;
   delete process.env.OPERATOR_READER_PAGES;
   let runtime;
-  try { runtime = createRuntimeLoginFromEnv(env)!; } finally { if (saved !== undefined) process.env.OPERATOR_READER_PAGES = saved; }
+  try { runtime = createRuntimeLoginFromEnv(env, profiles)!; } finally { if (saved !== undefined) process.env.OPERATOR_READER_PAGES = saved; }
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
   t.after(async () => { server.closeAllConnections(); server.close(); await runtime.close(); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -116,11 +129,17 @@ test("A9_ACCEPT_VIEW staff start a view with a reason and see the person's own p
   const call = await gateway(t);
   const target = who.target;
   const sessionsBefore = await sessionsOf(target);
+  // The adapter is live and tells the two apart: each person's own My profile shows their own value only.
+  const targetOwn = await (await call("/profile", "target")).text();
+  assert.ok(targetOwn.includes(TARGET_MARKER) && !targetOwn.includes(STAFF_MARKER), "the target's own profile shows the target's value");
+  const staffOwn = await (await call("/profile", "staff")).text();
+  assert.ok(staffOwn.includes(STAFF_MARKER) && !staffOwn.includes(TARGET_MARKER), "the staff member's own profile shows the staff value");
   const start = await call(viewPath(target), "staff");
   assert.equal(start.status, 200);
   const startHtml = await start.text();
   assert.match(startHtml, new RegExp(`View as ${nameOf(target)} for 15 minutes`), "the start form names the person and the 15 minutes");
   assert.doesNotMatch(startHtml, MY_PROFILE, "before a view: the profile is not shown");
+  assert.ok(!startHtml.includes(TARGET_MARKER), "before a view: none of the profile's values are shown");
 
   const reason = `Support ticket ${TAG}`;
   const started = await call(viewPath(target), "staff", { targetPrincipalId: target, reason });
@@ -135,6 +154,8 @@ test("A9_ACCEPT_VIEW staff start a view with a reason and see the person's own p
   assert.match(page.headers.get("content-security-policy") ?? "", /form-action 'none'/, "the browser refuses any form submission from the view");
   const html = await page.text();
   assert.match(html, MY_PROFILE, "the view shows the person's own My profile document");
+  assert.ok(html.includes(TARGET_MARKER), "the view shows the target's own profile values");
+  assert.ok(!html.includes(STAFF_MARKER), "the view shows none of the staff member's own profile values");
   assert.match(html, new RegExp(`Viewing as ${nameOf(target)}, read-only, until \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\.`), "the banner says read-only and until when");
   assert.doesNotMatch(html, /<form\b|<script\b|<input\b|<button\b|<textarea\b|<select\b/i, "nothing on the view can act");
   assert.deepEqual([...html.matchAll(/<a\b[^>]*href="([^"]*)"/gi)].map((m) => m[1]), [`/admin/access/people/${encodeURIComponent(target)}`], "the only link is the banner's way back");
@@ -149,17 +170,20 @@ test("A9_ACCEPT_VIEW staff start a view with a reason and see the person's own p
 
 test("A9_ACCEPT_EXPIRY a view older than 15 minutes shows nothing of the profile; starting again records a new view", async (t) => {
   const call = await gateway(t);
-  const target = await principal("expired");
+  const target = who.expired;
   // A view this staff member started 20 minutes ago (the table is append-only, so the fixture writes it already ended).
   await pool.query(`INSERT INTO staff_views (id, staff_principal_id, target_principal_id, reason, started_at, expires_at)
     SELECT $1, $2, $3, 'Earlier ticket', t, t + interval '15 minutes' FROM (SELECT clock_timestamp() - interval '20 minutes' AS t) x`, [randomUUID(), who.staff, target]);
   const ended = await (await call(viewPath(target), "staff")).text();
   assert.doesNotMatch(ended, MY_PROFILE, "an ended view shows nothing of the profile");
+  assert.ok(!ended.includes(`Expired objective ${TAG}`), "an ended view shows none of the profile's values");
   assert.match(ended, /for 15 minutes<\/button>/, "an ended view offers a new one");
   const started = await call(viewPath(target), "staff", { targetPrincipalId: target, reason: `New ticket ${TAG}` });
   assert.equal(started.status, 303);
   assert.equal((await views(target)).length, 2, "a new view is its own row");
-  assert.match(await (await call(viewPath(target), "staff")).text(), MY_PROFILE, "the new view shows the profile");
+  const renewed = await (await call(viewPath(target), "staff")).text();
+  assert.match(renewed, MY_PROFILE, "the new view shows the profile");
+  assert.ok(renewed.includes(`Expired objective ${TAG}`), "the new view shows the person's own values");
 });
 
 test("A9_ACCEPT_GUARDS staff cannot view StudentHub staff or themselves; an admin can view staff; refused views write nothing", async (t) => {

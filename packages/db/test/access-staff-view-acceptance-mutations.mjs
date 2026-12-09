@@ -12,6 +12,8 @@ const handler = built("apps/gateway/src/access/staff-view.js");
 const suite = fileURLToPath(built("packages/db/test/postgres-access-staff-view-acceptance.test.js"));
 const mutations = [
   ["the view keeps the profile's forms", "nothing on the view can act", "A9_ACCEPT_VIEW", handler, '.replace(/<form\\b[\\s\\S]*?<\\/form>/gi, "")', ""],
+  ["the view renders the staff member's own profile", "the view shows the target's own profile values", "A9_ACCEPT_VIEW", handler,
+    "await ports.render(targetId)", "await ports.render(caller)"],
   ["the view keeps the profile's links", "the only link is the banner's way back", "A9_ACCEPT_VIEW", handler, '.replace(/<a\\b[^>]*>/gi, "<span>")', ""],
   ["the person is not told of the view", "the person sees the date of the view", "A9_ACCEPT_VIEW", built("apps/gateway/src/access/admin-access.js"),
     "ports.views ? ports.views.viewedOn(caller) : Promise.resolve([])", "Promise.resolve([])"],
