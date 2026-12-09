@@ -1864,7 +1864,7 @@
         },
         "dryRun": {
           "state": "done",
-          "evidence": "synthetic dry-run journey through the operator CLI (plan, write, replay, promote; every candidate a snapshot or set aside by rule and legacy id, refused values not recorded, contacts staged for imported people and promoted to linked accounts only) PR #937 at e5c13a77"
+          "evidence": "synthetic dry-run journey through the operator CLI (plan, write, replay, promote; every candidate a snapshot or set aside by rule and legacy id, refused values not recorded, contacts staged for imported people and promoted to linked accounts only) PR #937 at c7e5d8f8"
         },
         "rehearsal": {
           "state": "open"
