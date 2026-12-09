@@ -4,9 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { after, before, test } from "node:test";
-import pg from "pg";
-import { runMigrations } from "@studenthub/db";
+import { test } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { M2_CANDIDATE_COUNT_SQL } from "../../../tools/legacy-import/src/m2-run.js";
 import type { LegacyObjectReader } from "../../../tools/legacy-import/src/m2-document-check.js";
@@ -14,6 +12,7 @@ import type { StagingObjects } from "../../../tools/legacy-import/src/m2-copy.js
 import { LegacyDocumentPromotion } from "../../../packages/private-documents/src/legacy-promotion.js";
 import { PostgresDocumentPartitions } from "../../../packages/private-documents/src/r2-storage.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-2 dry-run journey (release matrix gate `dryRun`): legacy documents through the operator CLI,
 // doccheck, then doccopy into staging, then docpromote into linked people's empty slots. One
@@ -23,20 +22,15 @@ import { fixtureIds } from "./legacy-fixture-ids.js";
 // bucket are in memory; the staging table, copy checkpoint, promotion record and person document
 // store are real PostgreSQL. Receipts carry counts and digests only; no file carries an object name
 // or a byte. Synthetic data only: no legacy copy or bucket is read and nothing here is a rehearsal
-// on staging. The file is named postgres-* so test:db runs it in the serial lane: it owns the
-// singleton legacy_import_target marker.
+// on staging. It runs in a database of its own (helpers/isolated-import-database): created,
+// migrated and proven fresh before any write, used by the test, every CLI connection and the
+// promotion's document store, and dropped afterwards, so every table it checks is read whole and
+// nothing shared is deleted. The file is named postgres-* so test:db also runs it in the serial lane.
 const URL = process.env.DATABASE_URL ?? "";
 const NOW = "2026-12-09T06:00:00.000Z";
 const MIRROR_ID = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
 const STAGING = { account: "0123456789abcdef".repeat(2), bucket: "sh-staging-legacy-docs" };
 const LIVE = { account: "a1b2c3d4e5f60718".repeat(2), bucket: "sh-live-docs", org: "org-docs" };
-let pool: pg.Pool;
-before(async () => {
-  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
-});
-after(async () => pool.end());
 
 type Row = Record<string, unknown>;
 const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex");
@@ -89,10 +83,10 @@ function memoryBucket() {
  * refresh report with mirror provenance for `candidates` rows, the CLI's deps over three in-memory
  * buckets, and the receipts it wrote.
  */
-async function harness(sourcesOf: () => Record<string, Row[]>, legacyObjects: ReadonlyMap<string, Buffer>, tooLarge: ReadonlySet<string>) {
+async function harness(db: IsolatedImportDatabase, sourcesOf: () => Record<string, Row[]>, legacyObjects: ReadonlyMap<string, Buffer>, tooLarge: ReadonlySet<string>) {
+  const { pool } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m2-dry-run-"));
   const generation = randomUUID();
-  await pool.query("DELETE FROM legacy_import_target");
   const { rows: [marker] } = await pool.query<{ target_id: string }>(
     `INSERT INTO legacy_import_target (environment, document_account, document_bucket, promotion_account, promotion_bucket, promotion_org)
      VALUES ('staging', $1, $2, $3, $4, $5) RETURNING target_id::text`, [STAGING.account, STAGING.bucket, LIVE.account, LIVE.bucket, LIVE.org]);
@@ -102,7 +96,7 @@ async function harness(sourcesOf: () => Record<string, Row[]>, legacyObjects: Re
   const revision = "b".repeat(40), artifact = "d".repeat(64);
   const env = {
     M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: marker!.target_id,
-    LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: lock, M4_DATABASE_URL: URL,
+    LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: lock, M4_DATABASE_URL: db.url,
     M4_STAGING_DOCUMENT_ACCOUNT_ID: STAGING.account, M4_STAGING_DOCUMENT_BUCKET: STAGING.bucket, M4_LEGACY_BUCKET: "sh-legacy-bucket",
     M4_LIVE_DOCUMENT_ACCOUNT_ID: LIVE.account, M4_LIVE_DOCUMENT_BUCKET: LIVE.bucket, M4_DOCUMENT_ORG_ID: LIVE.org,
   };
@@ -126,11 +120,12 @@ async function harness(sourcesOf: () => Record<string, Row[]>, legacyObjects: Re
       if (q === M2_CANDIDATE_COUNT_SQL) return [{ n: sourcesOf().candidate!.length }];
       return sourcesOf()[/FROM `([a-z_]+)`$/.exec(q)![1]!]!;
     } }),
-    target: (e) => postgresTarget(e.M4_DATABASE_URL!, "c".repeat(64), "unused-operator", { digest: Buffer.alloc(32, 1), civilId: Buffer.alloc(32, 2) }),
+    // Every CLI connection is to this test's own database, or the run fails.
+    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), "unused-operator", { digest: Buffer.alloc(32, 1), civilId: Buffer.alloc(32, 2) }),
     bucket: () => legacy,
     staging: () => staging.staging,
-    promoter: () => {
-      const partitions = new PostgresDocumentPartitions(URL);
+    promoter: (e) => {
+      const partitions = new PostgresDocumentPartitions(db.own(e.M4_DATABASE_URL));
       const promotion = new LegacyDocumentPromotion({ partitions, objects: live.live, orgId: LIVE.org });
       return { promote: (p, s, b, binding) => promotion.promote(p, s, b, binding), close: async () => { await partitions.close(); } };
     },
@@ -146,10 +141,8 @@ async function harness(sourcesOf: () => Record<string, Row[]>, legacyObjects: Re
     return { exit, invocation: d.env.M4_INVOCATION!, receipt: file(d, mode, "receipt") as M4Receipt, report: () => file(d, mode, "report") as Record<string, any> };
   };
   const files = () => readdirSync(path.join(dir, "out")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  const close = async () => {
-    await pool.query("DELETE FROM legacy_import_target");
-    rmSync(dir, { recursive: true, force: true });
-  };
+  // Only this run's files; the database is dropped by its owner.
+  const close = async () => { rmSync(dir, { recursive: true, force: true }); };
   return { run, files, generation, staging, live, legacyReads, sql, close };
 }
 
@@ -199,22 +192,29 @@ function legacy(c: number, r: string) {
   return { sources, objects, tooLarge, bytes, names };
 }
 
-const linkAs = async (principal: string, id: string) => {
+const linkAs = async (pool: IsolatedImportDatabase["pool"], principal: string, id: string) => {
   await pool.query("INSERT INTO principals (id) VALUES ($1)", [principal]);
   await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [principal, id, "a".repeat(64)]);
 };
-const promotions = async (ids: readonly string[]) => (await pool.query<{ principal_id: string; kind: string; legacy_candidate_id: string; outcome: string; sha256: string }>(
-  "SELECT principal_id, kind, legacy_candidate_id, outcome, sha256 FROM legacy_document_promotions WHERE legacy_candidate_id = ANY($1) ORDER BY principal_id, kind", [ids])).rows;
-const slots = async (principal: string) => (await pool.query<{ type: string; state: string }>(
+/** The whole promotion record, unfiltered: the database is this test's own. */
+const promotions = async (pool: IsolatedImportDatabase["pool"]) => (await pool.query<{ principal_id: string; kind: string; legacy_candidate_id: string; outcome: string; sha256: string }>(
+  "SELECT principal_id, kind, legacy_candidate_id, outcome, sha256 FROM legacy_document_promotions ORDER BY principal_id, kind")).rows;
+/** Every row a promotion touches, as text, for an exact before/after comparison. */
+const promotionRows = async (pool: IsolatedImportDatabase["pool"]) => (await pool.query<{ row: string }>(
+  `SELECT 'p' || p::text AS row FROM legacy_document_promotions p UNION ALL SELECT 's' || s::text FROM candidate_document_slots s
+   UNION ALL SELECT 'd' || d::text FROM candidate_document_partitions d ORDER BY 1`)).rows.map((x) => x.row);
+const slots = async (pool: IsolatedImportDatabase["pool"], principal: string) => (await pool.query<{ type: string; state: string }>(
   "SELECT type, state FROM candidate_document_slots WHERE person_id = $1 ORDER BY type", [principal])).rows.map((s) => `${s.type}:${s.state}`);
 
 test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted documents into linked people's empty slots, and a replay changes nothing", async () => {
+  const db = await isolatedImportDatabase(URL, "m2"), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const id = (n: number) => String(c + n);
   const fx = legacy(c, r);
-  const h = await harness(() => fx.sources, fx.objects, fx.tooLarge);
+  const h = await harness(db, () => fx.sources, fx.objects, fx.tooLarge);
   const principal = (n: number) => `m2-${r}-${n}`;
   try {
+    assert.throws(() => db.own(URL), /isolation/, "a connection to the shared database is refused");
     // doccheck: reads the candidate table whole and each mapped object once; writes nothing.
     const check = await h.run("doccheck");
     assert.deepEqual([check.exit, check.receipt.status, check.receipt.mirror?.generation], [0, "ok", h.generation]);
@@ -234,7 +234,7 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
       ["document.sharedObject", id(5), "candidate_personal_photo"], ["document.tooLarge", id(8), "candidate_civil_photo_back"],
     ]);
     assert.ok(!h.legacyReads.some((k) => k.includes("archived-6") || k.includes("shared") || k.includes("cv-2")), "unmapped objects are never read");
-    assert.equal((await pool.query("SELECT count(*)::int AS n FROM legacy_candidate_documents WHERE generation = $1", [h.generation])).rows[0].n, 0, "doccheck stages nothing");
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM legacy_candidate_documents")).rows[0].n, 0, "doccheck stages nothing");
 
     // doccopy: stages exactly the accepted set in this generation; a replay resumes and stages nothing new.
     const copy = await h.run("doccopy", { M4_ACCEPTED_DOCCHECK: check.invocation });
@@ -244,46 +244,48 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
       [5, 5, docs.set, true, true, 0, false]);
     const staged = async () => (await pool.query<{ id: string; kind: string; sha256: string; object_key: string }>(
       "SELECT legacy_candidate_id AS id, kind, sha256, object_key FROM legacy_candidate_documents WHERE generation = $1 ORDER BY 1, 2", [h.generation])).rows;
+    const allStaged = async () => (await pool.query<{ row: string }>("SELECT d::text AS row FROM legacy_candidate_documents d ORDER BY 1")).rows.map((x) => x.row);
     const stagedRows = await staged();
     assert.deepEqual(stagedRows.map((s) => [s.id, s.kind]), [[id(0), "civil-id-back"], [id(0), "civil-id-front"], [id(0), "personal-photo"], [id(0), "resume"], [id(7), "personal-photo"]]);
     assert.deepEqual([...h.staging.objects.keys()].sort(), stagedRows.map((s) => s.object_key).sort(), "the staging bucket holds exactly the staged rows' objects");
     for (const s of stagedRows) assert.equal(sha256(h.staging.objects.get(s.object_key)!), s.sha256);
-    const legacyReads = h.legacyReads.length, stagingPuts = h.staging.log.puts.length;
+    const legacyReads = h.legacyReads.length, stagingPuts = h.staging.log.puts.length, stagedBefore = await allStaged();
+    assert.equal(stagedBefore.length, 5, "the whole staging table is this generation's five rows");
     const recopy = await h.run("doccopy", { M4_ACCEPTED_DOCCHECK: check.invocation });
     assert.deepEqual([recopy.exit, recopy.receipt.copy!.staged, recopy.receipt.copy!.complete], [0, docs.set, true]);
     assert.deepEqual([counts.checkpoint, recopy.receipt.copy!.checkpoint], [{ credit: "none", from: 0, next: 5 }, { credit: "resumed", from: 5, next: 5 }], "the replay resumes from its own checkpoint");
     assert.equal(h.legacyReads.length, legacyReads, "a replay reads no legacy object");
     assert.equal(h.staging.log.puts.length, stagingPuts, "a replay writes no staging object");
-    assert.deepEqual(await staged(), stagedRows);
+    assert.deepEqual(await allStaged(), stagedBefore, "a replay changes no staged row");
 
     // docpromote: only the linked person's documents move; 7 is staged but not linked yet.
-    await linkAs(principal(0), id(0));
+    await linkAs(pool, principal(0), id(0));
     const expected = { M4_ACCEPTED_DOCCOPY: copy.invocation, M4_EXPECTED_STAGED: docs.set };
     const wrong = await h.run("docpromote", { ...expected, M4_EXPECTED_STAGED: "e".repeat(64) });
     assert.deepEqual([wrong.exit, wrong.receipt.status, wrong.receipt.code], [2, "refused", "acceptedCopy"]);
-    assert.deepEqual(await promotions([id(0), id(7)]), [], "a refused run records nothing");
+    assert.deepEqual(await promotions(pool), [], "a refused run records nothing");
     const promote = await h.run("docpromote", expected);
     assert.deepEqual([promote.exit, promote.receipt.status], [0, "ok"]);
     const p = promote.receipt.docPromotion!;
     assert.deepEqual([p.selected, p.handled, p.rules.promoted, p.complete, p.bounded, p.staged], [5, 4, 4, true, false, docs.set]);
     assert.deepEqual(Object.entries(p.rules).filter(([k, n]) => k !== "promoted" && n !== 0), [], "no other outcome");
     const byKind = new Map(stagedRows.map((s) => [`${s.id}/${s.kind}`, s.sha256]));
-    assert.deepEqual((await promotions([id(0), id(7)])).map((x) => [x.principal_id, x.kind, x.legacy_candidate_id, x.outcome, x.sha256]),
+    assert.deepEqual((await promotions(pool)).map((x) => [x.principal_id, x.kind, x.legacy_candidate_id, x.outcome, x.sha256]),
       ["civil-id-back", "civil-id-front", "personal-photo", "resume"].map((k) => [principal(0), k, id(0), "promoted", byKind.get(`${id(0)}/${k}`)]));
-    assert.deepEqual(await slots(principal(0)), ["civil-id-back:active", "civil-id-front:active", "personal-photo:active", "resume:active"]);
+    assert.deepEqual(await slots(pool, principal(0)), ["civil-id-back:active", "civil-id-front:active", "personal-photo:active", "resume:active"]);
     const liveObjects = [...h.live.objects.values()].map(sha256).sort();
     assert.deepEqual(liveObjects, [fx.bytes.photo0, fx.bytes.resume0, fx.bytes.front0, fx.bytes.back0].map(sha256).sort(), "the live bucket holds 0's four documents only");
 
     // Linking 7 later: a fresh run promotes 7 only; 0's slots are not walked again.
-    await linkAs(principal(7), id(7));
+    await linkAs(pool, principal(7), id(7));
     const later = await h.run("docpromote", expected);
     assert.deepEqual([later.exit, later.receipt.docPromotion!.handled, later.receipt.docPromotion!.rules.promoted, later.receipt.docPromotion!.complete], [0, 1, 1, true]);
-    assert.deepEqual(await slots(principal(7)), ["personal-photo:active"]);
+    assert.deepEqual(await slots(pool, principal(7)), ["personal-photo:active"]);
     // A replay finds nothing left and writes nothing.
-    const before = { rows: await promotions([id(0), id(7)]), puts: h.live.log.puts.length };
+    const before = { rows: await promotionRows(pool), puts: h.live.log.puts.length };
     const replay = await h.run("docpromote", expected);
     assert.deepEqual([replay.exit, replay.receipt.docPromotion!.handled, replay.receipt.docPromotion!.complete], [0, 0, true]);
-    assert.deepEqual(await promotions([id(0), id(7)]), before.rows);
+    assert.deepEqual(await promotionRows(pool), before.rows, "a replay changes no promotion, slot or document store row");
     assert.equal(h.live.log.puts.length, before.puts);
 
     // No file carries an object name or a byte; receipts carry no legacy id.
@@ -298,5 +300,6 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
     assert.ok(h.sql.every((q) => !/password|token|secret/i.test(q)), "only the allowlisted statements are read");
   } finally {
     await h.close();
+    await db.drop();
   }
 });
