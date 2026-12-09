@@ -60,7 +60,9 @@
       "SHU-887",
       "SHU-901",
       "SHU-904",
-      "SHU-905"
+      "SHU-905",
+      "SHU-911",
+      "SHU-912"
     ]
   },
   "adapter_pause_map": {},
@@ -11043,6 +11045,32 @@
       ],
       "revision_paths": [
         "packages/db/test/postgres-reference-data-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-911",
+      "authorization_ref": "SHU-911",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (A-14 staff leave journey, the leave half, following SHU-905): one new db test drives an operator staff member asking for leave on /me/work/leave, the root admin approving or declining it on /work/staff-leave and the staff member withdrawing a pending request, through createGatewayServer with real cookie sessions (WORK_LANE_ENABLED and a synthetic SAFE_WRITE_SIGNING_KEY), real Postgres and the production role model, reading the work_staff_leave rows before and after each step, and pins the refusals (signed out 401, not operator staff 403, another staff member's request 404, already decided 409, cross-origin 403); every case makes its own fresh fixtures; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request. The suite reuses the database's one root admin.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-staff-leave-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-staff-leave-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-912",
+      "authorization_ref": "SHU-912",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (A-22 marketing campaign journey, the UTM half, following SHU-905): one new db test drives an operator staff member creating a UTM campaign on /communications/campaigns and the root admin editing and retiring it, through createGatewayServer with real cookie sessions, real Postgres and the production staff check, reading the marketing_campaigns rows before and after each step, and pins the refusals (signed out or not operator staff 404, duplicate, retired or invalid 400, cross-origin 403 after the staff check); every case makes its own fresh fixtures; test-only, no source change, a defect becomes its own fix card. It waits on nothing and shares no path with any open lane pull request. The suite reuses the database's one root admin.",
+      "initial_build_paths": [
+        "packages/db/test/postgres-campaigns-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-campaigns-acceptance.test.ts"
       ]
     }
   ],
