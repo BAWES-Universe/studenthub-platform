@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { after, afterEach, before, beforeEach, test } from "node:test";
 import pg from "pg";
 import { runMigrations } from "@studenthub/db";
-import { PostgresBankFileBatchStore, PostgresTransferInvoiceEffects, bankFileManifestDigest, bankFilePayeesDigest, operatorFinanceGate } from "@studenthub/db/billing";
+import { BANK_FILE_SUMMARY_PAGE_SIZE, PostgresBankFileBatchStore, PostgresTransferInvoiceEffects, bankFileManifestDigest, bankFilePayeesDigest, operatorFinanceGate } from "@studenthub/db/billing";
 import { APPROVED_BANK_FILE_FORMATS, renderBankFile, type BankFileFormat, type BankFileRenderInput } from "@studenthub/pay-contracts";
 import { TRANSFER_INVOICE_VOID_ROLE, transferInvoiceVoidDecision } from "../../billing/src/transfer-invoice-access.js";
 import { DEFAULT_OPERATOR_ORG_IDS } from "../../organizations/src/organizations.js";
@@ -575,4 +575,119 @@ test("BANK_FILE_FACTS_RACE a void racing a freeze or facts: void first leaves no
   const serials = (await pool.query("SELECT serial FROM pay_bank_file_batch_facts ORDER BY serial")).rows.map((r) => r.serial);
   assert.deepEqual(serials, serials.map((_, x) => x + 1), "serials run 1..n with no gap and none twice");
   assert.ok(serials.length >= 8);
+});
+
+test("BANK_FILE_SUMMARIES Finance's page reads each manifest's receipt, void, payee freeze and facts, newest first, a page at a time, with no line, person or payee", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  const store = batchesWith([fixture()]);
+  const old = await prepared("T-nov", [["L-a", "w1", "1.500"]], C1);
+  assert.equal((await store.void("fin", old.batchId, C2)).kind, "voided");
+  const live = (await store.prepare("fin", "T-nov", await version("T-nov"), C3));
+  const m = live.kind === "prepared" ? live.manifest : assert.fail(JSON.stringify(live));
+  const frozen = await store.freezePayees("fin", m.batchId, C5);
+  const p = frozen.kind === "frozen" ? frozen.payees : assert.fail(JSON.stringify(frozen));
+  const set = await store.freezeFacts("fin", m.batchId, await testFacts(), C6);
+  const f = set.kind === "frozen" ? set.facts : assert.fail(JSON.stringify(set));
+  const voided = await store.manifest("fin", old.batchId);
+  const seen = await store.summaries("fin", "T-nov");
+  assert.deepEqual(seen, { transferDeleted: false, next: null, manifests: [
+    { batchId: m.batchId, transferVersion: m.transferVersion, currencyCode: "KWD", lineCount: 1, candidateTotal: "1.500", manifestSha256: m.manifestSha256,
+      preparedAt: m.preparedAt, voided: null, payees: { payeeCount: 1, frozenAt: p.frozenAt },
+      facts: { formatId: "test-only", formatVersion: "1", serial: f.serial, effectiveDate: f.effectiveDate } },
+    { batchId: old.batchId, transferVersion: old.transferVersion, currencyCode: "KWD", lineCount: 1, candidateTotal: "1.500", manifestSha256: old.manifestSha256,
+      preparedAt: old.preparedAt, voided: { reason: "prepared_in_error", at: voided!.voided!.at }, payees: null, facts: null },
+  ] });
+  assert.doesNotMatch(JSON.stringify(seen), /KW81|Synthetic|w1|L-a|"fin"/, "no account, name, person, line or actor");
+  await transfer("T-x", "X", [["L-9", "w2", "1.000"]], "lock");
+  for (const who of ["cfin", "staff", "w1"]) assert.equal(await store.summaries(who, "T-nov"), null, who);
+  assert.equal(await store.summaries("fin", "T-x"), null, "a company outside StudentHub's finance");
+  assert.equal(await store.summaries("fin", "T-none"), null);
+  assert.equal(await store.summaries("fin", "bad id!"), null);
+  assert.equal(await store.summaries("fin", "T-nov", "not-a-uuid"), null, "a malformed cursor");
+  await transfer("T-dec", "P", [["L-d", "w1", "2.000"]], "lock");
+  assert.deepEqual(await store.summaries("fin", "T-dec"), { transferDeleted: false, manifests: [], next: null }, "a transfer with nothing prepared");
+  assert.equal(await store.summaries("fin", "T-dec", m.batchId), null, "another transfer's manifest is no cursor here");
+  assert.equal(await store.summaries("fin", "T-dec", C1), null, "nor is a missing one");
+
+  // Pages of 20, newest first, continued from the last one shown: no manifest on two pages and none left out.
+  let last = (await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID()));
+  const all = [last.kind === "prepared" ? last.manifest.batchId : assert.fail()];
+  for (let i = 0; i < BANK_FILE_SUMMARY_PAGE_SIZE; i++) {
+    assert.equal((await store.void("fin", all[0]!, randomUUID())).kind, "voided");
+    last = await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID());
+    all.unshift(last.kind === "prepared" ? last.manifest.batchId : assert.fail());
+  }
+  const one = (await store.summaries("fin", "T-dec"))!;
+  assert.deepEqual([one.manifests.length, one.next], [BANK_FILE_SUMMARY_PAGE_SIZE, all[BANK_FILE_SUMMARY_PAGE_SIZE - 1]]);
+  // A newer manifest prepared between the two pages is newer than the cursor: the second page neither repeats nor skips.
+  assert.equal((await store.void("fin", all[0]!, randomUUID())).kind, "voided");
+  const newer = await store.prepare("fin", "T-dec", await version("T-dec"), randomUUID());
+  assert.equal(newer.kind, "prepared");
+  const two = (await store.summaries("fin", "T-dec", one.next!))!;
+  assert.deepEqual([two.manifests.length, two.next], [1, null]);
+  assert.deepEqual([...one.manifests, ...two.manifests].map((x) => x.batchId), all, "every manifest once, newest first");
+  assert.deepEqual((await store.summaries("fin", "T-dec", two.manifests[0]!.batchId))?.manifests, [], "nothing older than the oldest");
+  // A deleted transfer's manifests stay readable by its id, as history, and say the transfer was deleted.
+  await act("T-dec", "delete");
+  const gone = (await store.summaries("fin", "T-dec"))!;
+  assert.deepEqual([gone.transferDeleted, gone.manifests[0]?.batchId, gone.manifests[0]?.voided], [true, newer.kind === "prepared" && newer.manifest.batchId, null]);
+});
+
+test("BANK_FILE_SUMMARIES_PLAN a continuation page is one index range scan from its cursor, under a generic plan, however deep", async () => {
+  await transfer("T-deep", "P", [["L-z", "w1", "1.000"]], "lock");
+  let made = await batches().prepare("fin", "T-deep", await version("T-deep"), randomUUID());
+  const ids = [made.kind === "prepared" ? made.manifest.batchId : assert.fail()];
+  for (let i = 0; i < 60; i++) {
+    assert.equal((await batches().void("fin", ids[0]!, randomUUID())).kind, "voided");
+    made = await batches().prepare("fin", "T-deep", await version("T-deep"), randomUUID());
+    ids.unshift(made.kind === "prepared" ? made.manifest.batchId : assert.fail());
+  }
+  // Walked a page at a time, the 61 come back once each, newest first, in pages of 20, 20, 20 and 1.
+  const walked: string[] = [];
+  const sizes: number[] = [];
+  let after: string | undefined;
+  do {
+    const page = (await batches().summaries("fin", "T-deep", after))!;
+    walked.push(...page.manifests.map((x) => x.batchId));
+    sizes.push(page.manifests.length);
+    after = page.next ?? undefined;
+  } while (after && sizes.length < 10);
+  assert.deepEqual([sizes, walked], [[20, 20, 20, 1], ids], "every page in order, newest first");
+  // The plans below are of the statements the store itself sends for a first page and a deep continuation.
+  const sent: string[] = [];
+  const watched = { connect: async () => {
+    const client = await pool.connect();
+    const query = client.query;
+    client.query = ((text: unknown, ...rest: unknown[]) => {
+      if (typeof text === "string" && text.includes("LEFT JOIN pay_bank_file_payee_freezes f")) sent.push(text);
+      return (query as (...a: unknown[]) => unknown).call(client, text, ...rest);
+    }) as typeof client.query;
+    const release = client.release;
+    client.release = ((...a: Parameters<typeof release>) => { client.query = query; client.release = release; return release.apply(client, a); }) as typeof release;
+    return client;
+  } } as unknown as pg.Pool;
+  const store = new PostgresBankFileBatchStore(watched, operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE), decision);
+  assert.equal((await store.summaries("fin", "T-deep"))?.manifests.length, 20);
+  assert.equal((await store.summaries("fin", "T-deep", ids[50]))?.manifests.length, 10);
+  assert.equal(sent.length, 2, "one statement a page");
+  const [SUMMARY_FIRST, SUMMARY_AFTER] = sent as [string, string];
+  await pool.query("ANALYZE pay_bank_file_batches");
+  const c = await pool.connect();
+  try {
+    await c.query("SET plan_cache_mode = force_generic_plan");
+    await c.query("SET enable_seqscan = off");
+    for (const [name, sql, args] of [["first", SUMMARY_FIRST, ["T-deep", 21]], ["after", SUMMARY_AFTER, ["T-deep", 21, ids[50]]]] as const) {
+      await c.query(`PREPARE plan_${name} AS ${sql}`);
+      const plan = (await c.query<{ "QUERY PLAN": string }>(`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE plan_${name}(${args.map((a) => typeof a === "number" ? a : c.escapeLiteral(a)).join(", ")})`))
+        .rows.map((r) => r["QUERY PLAN"]).join("\n");
+      const scan = plan.split("\n").find((l) => /Index Scan.* b\b|Index Scan.*pay_bank_file_batches_by_transfer/.test(l));
+      assert.ok(scan && /pay_bank_file_batches_by_transfer/.test(scan), `${name}: a range scan on the summary index\n${plan}`);
+      const cond = plan.slice(plan.indexOf(scan!)).split("\n").slice(1, 3).join(" ");
+      assert.match(cond, name === "after" ? /Index Cond: .*transfer_id.*prepared_at.*id/ : /Index Cond: .*transfer_id/, `${name}: the bound is an index condition\n${plan}`);
+      assert.doesNotMatch(cond, /Filter: .*prepared_at/, `${name}: never a filter over the history\n${plan}`);
+      const rows = Number(/actual rows=(\d+)/.exec(scan!)![1]);
+      assert.ok(rows <= 21, `${name}: visits at most one page (${rows})\n${plan}`);
+    }
+  } finally { await c.query("DEALLOCATE ALL"); await c.query("RESET ALL"); c.release(); }
 });

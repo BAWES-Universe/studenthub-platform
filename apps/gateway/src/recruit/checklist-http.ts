@@ -25,6 +25,7 @@ export interface RecruitChecklistStore {
   removeNote(principalId: string, noteId: string): Promise<{ kind: "created"; noteId: string } | { kind: "updated" | "removed" | "not_found" | "item_not_found" | "card_not_found" }>;
   requestNotes(principalId: string, requestId: string): Promise<{
     title: string; imported?: boolean; items: readonly ChecklistItemRow[]; doneItemIds: readonly string[]; cards: readonly { id: string; person_name: string | null }[];
+    legacySteps?: readonly { id: string; name_en: string; name_ar: string | null; ticks: number }[];
     notes: readonly { id: string; card_id: string | null; person_name: string | null; checklist_item_id: string | null; checklist_name: string | null; note_type: NoteType; note_text: string; author_name: string | null; created_at: string | Date; updated_at: string | Date }[];
   } | null>;
 }
@@ -37,6 +38,11 @@ export interface RequestNotesBody {
    * notes recorded, and nothing is left to do (requiredRemaining 0); a native request's body has no imported key.
    */
   readonly imported?: true;
+  /**
+   * An imported request only: the legacy steps its legacy notes ticked (C2), shown by placeholder until real names are
+   * approved, with how many legacy notes ticked each. History only, never progress.
+   */
+  readonly legacySteps?: readonly { readonly stepId: string; readonly nameEn: string; readonly nameAr: string | null; readonly ticks: number }[];
 }
 export interface ChecklistItemView { readonly itemId: string; readonly nameEn: string; readonly nameAr: string | null; readonly required: boolean; readonly sortOrder: number }
 
@@ -96,7 +102,8 @@ export function createRecruitChecklist(p: { sessions: Pick<SessionStore, "get">;
       const progress = checklistProgress(r.items, new Set(r.doneItemIds));
       const imported = r.imported === true;
       return { status: 200, body: {
-        requestId: requestId.toLowerCase(), title: r.title, ...(imported ? { imported: true as const } : {}),
+        requestId: requestId.toLowerCase(), title: r.title,
+        ...(imported ? { imported: true as const, legacySteps: (r.legacySteps ?? []).map((l) => ({ stepId: l.id, nameEn: l.name_en, nameAr: l.name_ar, ticks: l.ticks })) } : {}),
         checklist: imported ? progress.steps.filter((step) => step.done) : progress.steps, requiredRemaining: imported ? 0 : progress.requiredRemaining,
         cards: r.cards.map((c) => ({ cardId: c.id, name: c.person_name })),
         notes: r.notes.map((n) => ({ noteId: n.id, type: n.note_type, text: n.note_text, cardId: n.card_id, personName: n.person_name, checklistItemId: n.checklist_item_id, checklistName: n.checklist_name, author: n.author_name, createdAt: iso(n.created_at), edited: iso(n.updated_at) !== iso(n.created_at) })),
@@ -147,10 +154,16 @@ export function renderRequestNotes(body: RequestNotesBody): string {
   const select = (name: string, options: readonly [string, string][], blank: string) => `<select id="${name}" name="${name}"><option value="">${html(blank)}</option>${options.map(([v, l]) => `<option value="${html(v)}">${html(l)}</option>`).join("")}</select>`;
   // An imported request's notes are legacy history: no add or remove, and no step left to do.
   const checklist = body.imported
-    ? `<p>Imported from legacy StudentHub. These notes are read-only history: nothing can be added, edited or removed.</p><section><h2>Checklist steps legacy notes recorded</h2>${steps ? `<ul>${steps}</ul>` : "<p>None.</p>"}</section>`
+    ? `<p>Imported from legacy StudentHub. These notes are read-only history: nothing can be added, edited or removed.</p><section><h2>Checklist steps legacy notes recorded</h2>${steps ? `<ul>${steps}</ul>` : "<p>None.</p>"}</section>${legacySteps(body)}`
     : `<section><h2>Checklist</h2>${steps ? `<ul>${steps}</ul><p>${body.requiredRemaining} required step${body.requiredRemaining === 1 ? "" : "s"} left.</p>` : "<p>No checklist steps are set up.</p>"}</section>`;
   const addNote = body.imported ? "" : `<section><h2>Add a note</h2><form method="post" action="/recruit/staff/requests/${html(body.requestId)}/notes"><p><label for="type">Type</label> <select id="type" name="type">${NOTE_TYPES.map((t) => `<option value="${t}">${html(TYPE_LABEL[t])}</option>`).join("")}</select></p><p><label for="checklistItemId">Checklist step</label> ${select("checklistItemId", body.checklist.map((s) => [s.itemId, s.nameEn]), "None")}</p>${cards.length ? `<p><label for="cardId">Person</label> ${select("cardId", cards.map((c) => [c.cardId, c.name ?? "Unnamed person"]), "The whole request")}</p>` : ""}<p><label for="text">Note</label><br><textarea id="text" name="text" required maxlength="5000"></textarea></p><button class="button primary" type="submit">Add note</button></form></section>`;
   return `<main id="main" class="profile-main"><h1>${html(body.title)}: notes<span class="accent">.</span></h1>${checklist}${addNote}<section><h2>Notes</h2>${notes ? `<ol>${notes}</ol>` : "<p>No notes yet.</p>"}</section><p><a class="text-link" href="/recruit/staff/requests/${html(body.requestId)}">Back to the pipeline</a></p></main>`;
+}
+
+/** An imported request's legacy ticked steps: placeholder names until real names are approved, and a count; nothing to do. */
+function legacySteps(body: RequestNotesBody): string {
+  const rows = (body.legacySteps ?? []).map((l) => `<li>✓ ${html(l.nameEn)}${l.nameAr ? ` <span dir="rtl" lang="ar">${html(l.nameAr)}</span>` : ""} · ticked by ${l.ticks} legacy note${l.ticks === 1 ? "" : "s"}</li>`).join("");
+  return `<section><h2>Steps ticked in legacy</h2>${rows ? `<p>Legacy step names are shown as placeholders until their real names are approved.</p><ul>${rows}</ul>` : "<p>None.</p>"}</section>`;
 }
 
 function renderRequestNote(body: RequestNotesBody, note: NoteView): string {
