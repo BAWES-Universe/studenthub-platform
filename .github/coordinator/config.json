@@ -64,7 +64,9 @@
       "SHU-911",
       "SHU-912",
       "SHU-916",
-      "SHU-917"
+      "SHU-917",
+      "SHU-923",
+      "SHU-924"
     ]
   },
   "adapter_pause_map": {},
@@ -11099,6 +11101,32 @@
       ],
       "revision_paths": [
         "packages/db/test/postgres-company-notes-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-923",
+      "authorization_ref": "SHU-923",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (O-03 company details edit journey, following SHU-917): one new db test drives a company owner previewing and saving company details on /organization/<company>/edit through createGatewayServer with real cookie sessions over Postgres, with replay, stale, race, invalid, denied and origin cases; test-only, no source change",
+      "initial_build_paths": [
+        "packages/db/test/postgres-company-edit-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-company-edit-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-924",
+      "authorization_ref": "SHU-924",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (O-05 company stores journey, following SHU-917): one new db test drives a company owner, a company admin and operator staff creating, changing and removing stores through the store API and the stores pages, through createGatewayServer with real cookie sessions over Postgres, with unchanged, invalid, denied and origin cases; test-only, no source change",
+      "initial_build_paths": [
+        "packages/db/test/postgres-company-stores-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-company-stores-acceptance.test.ts"
       ]
     }
   ],
