@@ -161,11 +161,12 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
     assert.deepEqual([promote.exit, promote.receipt.status], [0, "ok"]);
 
     const tables = ["legacy_id_maps", "legacy_account_links", "legacy_account_link_events", "legacy_contact_promotions", "legacy_candidate_snapshots", "legacy_candidate_contacts"];
-    const counts = async () => Promise.all(tables.map(async (t) => (await pool.query(`SELECT count(*)::int AS n FROM ${t}`)).rows[0].n));
+    // Every row's whole content, not only counts: an update in place would change the digest.
+    const counts = async () => Promise.all(tables.map(async (t) => (await pool.query(`SELECT count(*)::int AS n, md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) AS digest FROM ${t} x`)).rows[0]));
     const before = await counts();
     const report = await h.run("linkreport");
     assert.deepEqual([report.exit, report.receipt.status], [0, "ok"]);
-    assert.deepEqual(await counts(), before, "the link report writes nothing");
+    assert.deepEqual(await counts(), before, "the link report changes no row");
 
     // The report is database-wide: assertions are about this run's own id block.
     const mine = (ids: readonly string[]) => ids.filter((x) => BigInt(x) >= BigInt(c) && BigInt(x) <= BigInt(c + 9));
@@ -183,10 +184,11 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
     assert.ok(links.imported >= 6 && links.linked >= 4 && links.linked <= links.imported);
 
     // Nothing private leaves the run: receipts carry no legacy id, principal or value; reports no principal or value.
-    const values = ["Test Person", "@example.invalid", "+9655", `m1-${r}`, `m3-${r}`];
+    const civilIds = [0, 1, 2, 3, 4, 5, 6].map((n) => `2${String(c + n).slice(-11)}`);
+    const values = ["Test Person", "@example.invalid", "+9655", `m1-${r}`, `m3-${r}`, ...civilIds];
     for (const f of h.files()) {
       for (const v of values) assert.ok(!f.text.includes(v), `${f.name} carries no legacy value or principal`);
-      if (f.name.endsWith(".receipt.json")) assert.ok(!f.text.includes(id(0)) && !f.text.includes(r), `${f.name} carries no legacy id`);
+      if (f.name.endsWith(".receipt.json")) assert.ok([0, 1, 2, 3, 4, 5, 6].every((n) => !f.text.includes(id(n))) && !f.text.includes(r), `${f.name} carries no legacy id`);
     }
   } finally {
     await h.close();
