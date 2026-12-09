@@ -206,6 +206,10 @@ Two active rows of one kind whose names normalize the same become one item: the 
   - The walk's order check compares in the database's C order (UTF-8 bytes), not JavaScript's. Exit 0 when the walk reached the end and every pair it met is settled (`promoted`, `personHeld`, `alreadyPromoted`, `ineligible`); 3 when a bound stopped it or a pair is left to retry; 2 refused; 1 failed (each person commits on their own, so a re-run takes only the rest). People who link later are picked up by the next run.
 - Legacy's public objects stay where they are until SHU-54 is fixed.
 
+### M-2 synthetic dry run (gate `dryRun`)
+
+`packages/db/test/postgres-import-m2-dry-run.test.ts` runs `doccheck`, `doccopy` and `docpromote` through the operator CLI against PostgreSQL, with the legacy, staging and live buckets in memory. One candidate per rule: four admitted documents, a missing object, a CV value that cannot name an object, bytes that are not an admitted type, one object claimed by two people, an archived person's object (never read) and an object over the size limit. The check lists each issue by legacy id and column; the copy stages exactly the accepted set, and a replay resumes from its own checkpoint without reading legacy or writing staging. Promotion fills only linked people's empty slots; a person linked later is promoted by a fresh run, a replay finds nothing to do, and a wrong expected digest is refused before anything is recorded. Receipts carry counts and digests only, and no file carries an object name, bucket key or byte. This closes `dryRun` only; `rehearsal` and `reconciled` close on staging.
+
 ## M-3 identity link report
 
 Q14-L gives each person a self-service link (legacy sign-in) and staff a manual one. M-3 adds the bulk report staff follow up from (`readLinkReport`, `@studenthub/db/import`; `tools/legacy-import/m4 linkreport`). Links stay keyed by principal and legacy id, never by email, and nothing here links anyone.
