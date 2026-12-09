@@ -3,12 +3,11 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { after, before, test } from "node:test";
-import pg from "pg";
-import { runMigrations } from "@studenthub/db";
+import { test } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { M4_SOURCES, type M4Report, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-3 dry-run journey (release matrix gate `dryRun`): the identity link report through the operator
 // CLI after a synthetic M-4 run. Candidates are imported (plan, keycheck, write), linked by staff,
@@ -16,35 +15,35 @@ import { fixtureIds } from "./legacy-fixture-ids.js";
 // linked but not imported, linked to more than one principal over time, a contact value another
 // person already holds, and a verified address that does not match the linked account. The receipt
 // carries totals and counts only, and the report run writes nothing. Synthetic data only: no legacy
-// copy is read and nothing here is a rehearsal on staging. The file is named postgres-* so test:db
-// runs it in the serial lane: it owns the singleton legacy_import_target marker and clears staged
-// contact rows outside its own id block before promote.
+// copy is read and nothing here is a rehearsal on staging. It runs in a database of its own
+// (helpers/isolated-import-database): created, migrated and proven fresh before any write, used by
+// the test and every CLI connection, and dropped afterwards, so the report it checks is whole and
+// unfiltered and nothing shared is deleted. The file is named postgres-* so test:db also runs it in
+// the serial lane.
 const URL = process.env.DATABASE_URL ?? "";
 const ACTOR = createHash("sha256").update("legacy-import:m3-dry-run").digest("hex");
 const NOW = "2026-12-09T06:00:00.000Z";
 const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
 const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
-let pool: pg.Pool, operator: string;
-before(async () => {
-  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
-  operator = `import-operator-${randomUUID()}`;
-  await pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [operator]);
-});
-after(async () => pool.end());
+/** A fresh database of this test's own, with the operator organization. */
+async function isolated(): Promise<IsolatedImportDatabase & { operator: string }> {
+  const db = await isolatedImportDatabase(URL, "m3");
+  const operator = `import-operator-${randomUUID()}`;
+  await db.pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [operator]);
+  return Object.assign(db, { operator });
+}
 
 /** A staging-marked target with its civil ID key provisioned, the CLI's deps, and the receipts it wrote. */
-async function harness(sourcesOf: () => Record<M4Table, Row[]>) {
+async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<M4Table, Row[]>) {
+  const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m3-dry-run-"));
-  await pool.query("DELETE FROM legacy_import_target");
   const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
   writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-09T01:00:00.000Z", finishedAt: "2026-12-09T01:05:00.000Z", totalRows: 1 }));
   const revision = "b".repeat(40), artifact = "d".repeat(64);
   const env = {
     M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: marker!.target_id, M4_OPERATOR_ORG_ID: operator,
     LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: path.join(dir, "lock"),
-    M4_IMPORT_ACTOR: ACTOR, M4_DATABASE_URL: URL, ...KEY_ENV,
+    M4_IMPORT_ACTOR: ACTOR, M4_DATABASE_URL: db.url, ...KEY_ENV,
   };
   // The legacy reader answers only the CLI's own allowlisted statements, from the synthetic rows.
   const reads: string[] = [];
@@ -52,7 +51,8 @@ async function harness(sourcesOf: () => Record<M4Table, Row[]>) {
     env: { ...env, ...extra, M4_INVOCATION: randomUUID() },
     lock: async () => ({ held: true, release: () => undefined }),
     reader: () => ({ rows: async (sql) => { reads.push(sql); return sourcesOf()[/FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table]; } }),
-    target: (e) => postgresTarget(e.M4_DATABASE_URL!, ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
+    // Every CLI connection is to this test's own database, or the run fails.
+    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
     provenance: () => ({ head: revision, clean: true, artifact }),
     now: () => new Date(NOW),
     log: () => undefined,
@@ -65,12 +65,8 @@ async function harness(sourcesOf: () => Record<M4Table, Row[]>) {
     return { exit, invocation: d.env.M4_INVOCATION!, receipt: file(d, mode, "receipt") as M4Receipt, report: () => file(d, mode, "report") as M4Report };
   };
   const files = () => readdirSync(path.join(dir, "out")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  const close = async () => {
-    await pool.query("ALTER TABLE legacy_import_target DISABLE TRIGGER legacy_import_target_civil_key_check_once");
-    await pool.query("DELETE FROM legacy_import_target");
-    await pool.query("ALTER TABLE legacy_import_target ENABLE TRIGGER legacy_import_target_civil_key_check_once");
-    rmSync(dir, { recursive: true, force: true });
-  };
+  // Only this run's files; the database is dropped by its owner.
+  const close = async () => { rmSync(dir, { recursive: true, force: true }); };
   return { run, files, reads, close };
 }
 
@@ -107,16 +103,17 @@ function legacy(c: number, r: string): Record<M4Table, Row[]> {
 }
 
 
-const linkAs = async (principal: string, id: string) => {
+const linkAs = async (pool: IsolatedImportDatabase["pool"], principal: string, id: string) => {
   await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [principal, id, "a".repeat(64)]);
   await pool.query("INSERT INTO legacy_account_link_events (principal_id, legacy_candidate_id, kind, actor_ref, method) VALUES ($1, $2, 'linked', $3, 'staff')", [principal, id, "a".repeat(64)]);
 };
-const unlinkAs = async (principal: string, id: string) => {
+const unlinkAs = async (pool: IsolatedImportDatabase["pool"], principal: string, id: string) => {
   await pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [principal]);
   await pool.query("INSERT INTO legacy_account_link_events (principal_id, legacy_candidate_id, kind, actor_ref, method) VALUES ($1, $2, 'unlinked', $3, 'staff')", [principal, id, "a".repeat(64)]);
 };
 
 test("M-3 dry run: after import, links and promotion, the link report names every rule by legacy id and the receipt counts only", async () => {
+  const db = await isolated(), { pool } = db;
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const all = legacy(c, r);
   // Seven clean candidates from the M-1 template, each with its own contact values; 6 is archived in legacy.
@@ -124,16 +121,17 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
   const clean = (n: number, extra: Row = {}): Row => ({ ...template, candidate_id: c + n, candidate_phone: `+9655${String(c + n).slice(-7)}`,
     profile_url: `m1-${r}-${n}`, candidate_civil_id: `2${String(c + n).slice(-11)}`, candidate_email: `m1-${r}-${n}@example.invalid`, ...extra });
   const sources = { ...all, candidate: [clean(0), clean(1), clean(2), clean(3), clean(4), clean(5), clean(6, { deleted: 1 })] };
-  const h = await harness(() => sources);
+  const h = await harness(db, () => sources);
   const id = (n: number) => String(c + n);
   const principal = (n: string) => `m3-${r}-${n}`;
   try {
+    assert.throws(() => db.own(URL), /isolation/, "a connection to the shared database is refused");
     const plan = await h.run("plan");
     assert.equal(plan.exit, 0);
     assert.equal((await h.run("keycheck")).exit, 0);
     const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
     assert.deepEqual([write.exit, write.receipt.status], [0, "ok"]);
-    const { rows: imported } = await pool.query("SELECT legacy_candidate_id AS id FROM legacy_candidate_snapshots WHERE legacy_candidate_id::bigint BETWEEN $1 AND $2 ORDER BY 1", [c, c + 9]);
+    const { rows: imported } = await pool.query("SELECT legacy_candidate_id AS id FROM legacy_candidate_snapshots ORDER BY 1");
     assert.deepEqual(imported.map((x) => x.id), [0, 1, 2, 3, 4, 5].map(id), "0 to 5 imported, 6 archived");
 
     const people = [
@@ -141,22 +139,20 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
       ["archived", `a-${r}@example.invalid`], ["first", `f-${r}@example.invalid`], ["second", `m1-${r}-5@example.invalid`], ["holder", `h-${r}@example.invalid`],
     ];
     for (const [n, email] of people) await pool.query("INSERT INTO principals (id, display_name, email) VALUES ($1, 'Test Person', $2)", [principal(n!), email]);
-    await linkAs(principal("clean"), id(0));        // linked, promoted cleanly: in no rule
-    await unlinkAs(principal("clean"), id(0));      // one person relinking is not linked to several
-    await linkAs(principal("clean"), id(0));
+    await linkAs(pool, principal("clean"), id(0));        // linked, promoted cleanly: in no rule
+    await unlinkAs(pool, principal("clean"), id(0));      // one person relinking is not linked to several
+    await linkAs(pool, principal("clean"), id(0));
     // 1 stays unlinked.
-    await linkAs(principal("taken"), id(2));        // its staged phone is already someone else's
+    await linkAs(pool, principal("taken"), id(2));        // its staged phone is already someone else's
     await pool.query("INSERT INTO person_profiles (principal_id, phone, phone_written_at) VALUES ($1, $2, clock_timestamp())",
       [principal("holder"), sources.candidate[2]!.candidate_phone]);
-    await linkAs(principal("mismatch"), id(3));     // the account's address is not the candidate's verified one
-    await linkAs(principal("archived"), id(6));     // linked to a candidate the import does not carry
-    await linkAs(principal("first"), id(5));        // linked, unlinked, then linked to someone else
-    await unlinkAs(principal("first"), id(5));
-    await linkAs(principal("second"), id(5));
+    await linkAs(pool, principal("mismatch"), id(3));     // the account's address is not the candidate's verified one
+    await linkAs(pool, principal("archived"), id(6));     // linked to a candidate the import does not carry
+    await linkAs(pool, principal("first"), id(5));        // linked, unlinked, then linked to someone else
+    await unlinkAs(pool, principal("first"), id(5));
+    await linkAs(pool, principal("second"), id(5));
     // 4 is imported and never linked, like 1.
 
-    // Rows another suite staged are not this write's input (promote refuses them); this lane is serial.
-    await pool.query("DELETE FROM legacy_candidate_contacts WHERE NOT (legacy_candidate_id::bigint BETWEEN $1 AND $2)", [c, c + 9]);
     const promote = await h.run("promote", { M4_ACCEPTED_WRITE: write.invocation, M4_EXPECTED_PLAN: plan.receipt.plan! });
     assert.deepEqual([promote.exit, promote.receipt.status], [0, "ok"]);
 
@@ -168,10 +164,9 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
     assert.deepEqual([report.exit, report.receipt.status], [0, "ok"]);
     assert.deepEqual(await counts(), before, "the link report changes no row");
 
-    // The report is database-wide: assertions are about this run's own id block.
-    const mine = (ids: readonly string[]) => ids.filter((x) => BigInt(x) >= BigInt(c) && BigInt(x) <= BigInt(c + 9));
+    // The report is database-wide, and the database is this test's own: the lists are exact, unfiltered.
     const ids = (report.report() as unknown as { ids: Record<string, string[]> }).ids;
-    assert.deepEqual(Object.fromEntries(Object.entries(ids).map(([rule, list]) => [rule, mine(list)])), {
+    assert.deepEqual(ids, {
       "link.unlinked": [id(1), id(4)],
       "link.notImported": [id(6)],
       "link.multiplePrincipals": [id(5)],
@@ -180,8 +175,9 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
     }, "every rule by legacy id; the clean link is in none");
     // The receipt counts what the private report lists, and nothing more.
     const links = report.receipt.links!;
-    assert.deepEqual(links.rules, Object.fromEntries(Object.entries(ids).map(([rule, list]) => [rule, list.length])), "the receipt counts each rule");
-    assert.ok(links.imported >= 6 && links.linked >= 4 && links.linked <= links.imported);
+    // The whole receipt block, exactly: 0 to 5 imported; 0, 2, 3 and 5 linked among them (6 is linked but not imported).
+    assert.deepEqual(links, { imported: 6, linked: 4,
+      rules: { "link.unlinked": 2, "link.notImported": 1, "link.multiplePrincipals": 1, "link.contactTaken": 1, "link.emailMismatch": 1 } }, "the receipt totals and counts each rule");
 
     // Nothing private leaves the run: receipts carry no legacy id, principal or value; reports no principal or value.
     const civilIds = [0, 1, 2, 3, 4, 5, 6].map((n) => `2${String(c + n).slice(-11)}`);
@@ -192,5 +188,6 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
     }
   } finally {
     await h.close();
+    await db.drop();
   }
 });
