@@ -195,6 +195,16 @@ test("CERT_ACCEPT_DENIED nobody sees another person's certificate, one not start
     for (const [persona, id] of [["worker", A.startsToday], ["worker", A.tomorrow], ["second", A.endsToday], ["second", A.ended], ["empty", A.startsToday],
       ["company", A.endsToday]] as const)
       assert.deepEqual(shape(await call(persona, `${LIST}/${id}.pdf`, { accept })), missing, `${persona} downloads ${id} as ${accept}`);
+    // Staff are not refused on the own PDF path: the PDF service lets StudentHub staff download any started
+    // certificate, as on the staff PDF path, so this is a download and not the not-found answer.
+    const staffPdf = shape(await call("staff", `${LIST}/${A.endsToday}.pdf`, { accept }));
+    assert.deepEqual([staffPdf.status, staffPdf.type], [200, "application/pdf"], `staff downloads on the own PDF path as ${accept}`);
+    // A PDF path whose id is malformed or upper case is not a certificate path at all: it gets the gateway's own
+    // not-found answer, byte for byte the same as a path that does not exist.
+    const unknownPath = shape(await call("worker", `/no-such-path-${randomUUID()}`, { accept }));
+    assert.equal(unknownPath.status, 404);
+    for (const id of ["not-an-id", A.endsToday.toUpperCase()])
+      assert.deepEqual(shape(await call("worker", `${LIST}/${id}.pdf`, { accept })), unknownPath, `worker downloads ${id} as ${accept}`);
   }
 
   // Signed out, or with a session the gateway does not know, is asked to sign in, the same on every own path.

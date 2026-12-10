@@ -51,13 +51,17 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
      - the ended ones keep their end dates.
      - Every list, detail and PDF is checked again.
 7. **Denied paths** (`CERT_ACCEPT_DENIED`):
-   - **Same not found:** each of these gets the same 404, byte for byte, in JSON (`{"status":"not_found"}`) and in HTML:
+   - **Same not found on the detail path:** each of these gets the same 404, byte for byte, in JSON (`{"status":"not_found"}`) and in HTML:
      - someone else's assignment;
      - the person's own assignment that has not started;
      - an id that does not exist;
      - a malformed id;
      - an upper-case id.
-     - It applies on the detail path and on the PDF path. The callers are the worker, the second person, the person with no assignments, the company admin, and staff on the person's own path.
+
+     The callers are the worker, the second person, the person with no assignments, the company admin, and staff on the person's own path.
+   - **Same not found on the PDF path:** someone else's assignment, the person's own assignment that has not started, and an id that does not exist get that same 404, byte for byte. The callers are the worker, the second person, the person with no assignments and the company admin.
+   - **Not a certificate path:** a PDF path with a malformed or upper-case id does not match the certificate route. It gets the gateway's own not-found answer, byte for byte the same as a path that does not exist.
+   - **Staff on the person's own PDF path:** staff are not refused there. The PDF service lets StudentHub staff download any started certificate, as on the staff PDF path, so the test checks for a 200 PDF.
    - **Sign in:** signed out and an unknown session get the same 401 on the list, the detail and the PDF: `{"status":"unauthenticated"}`, or the sign-in page.
    - **Other methods:** POST, PUT, DELETE and PATCH on the three own paths get 405 `Allow: GET` with an empty body, signed in or not.
    - **Staff paths:**
@@ -82,7 +86,7 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
 - **Mutations:** `packages/db/test/people-certificates-acceptance-mutations.mjs`.
   - It uses the #934 classifier. A mutant counts only when exactly one test fails, and that failure is the named test's own `AssertionError` (`testCodeFailure`).
   - A control run first breaks the fixture in setup. It must be reported as a hook failure and never counted as a kill.
-  - All 15 are killed:
+  - All 16 are killed:
     - keep an assignment running on its last day;
     - date a running assignment to its end date;
     - leave out an assignment that starts today;
@@ -97,11 +101,12 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
     - print a certificate before its assignment starts;
     - let anyone signed in onto the staff paths;
     - answer a signed-out caller with not found;
+    - accept an upper-case id on the person's PDF path;
     - answer a POST on the person's paths like a GET.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
   - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-certificates-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
-  - `DATABASE_URL=… node packages/db/test/people-certificates-acceptance-mutations.mjs` gives 15/15 killed.
+  - `DATABASE_URL=… node packages/db/test/people-certificates-acceptance-mutations.mjs` gives 16/16 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
   - No production data, credentials or hosts are used.

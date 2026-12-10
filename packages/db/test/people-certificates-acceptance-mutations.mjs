@@ -29,6 +29,7 @@ const mutations = [
   ["print a certificate before its assignment starts", "CERT_ACCEPT_DENIED", service, " || facts.startDate > today", ""],
   ["let anyone signed in onto the staff paths", "CERT_ACCEPT_DENIED", http, "if (!service || !person || !allowed)", "if (!service || !person)"],
   ["answer a signed-out caller with not found", "CERT_ACCEPT_DENIED", http, 'return reply(req, res, 401, { status: "unauthenticated" }', 'return notFound(req, res) || reply(req, res, 401, { status: "unauthenticated" }'],
+  ["accept an upper-case id on the person's PDF path", "CERT_ACCEPT_DENIED", http, "OWN_PDF = /^\\/profile\\/certificates\\/([0-9a-f-]{36})\\.pdf$/,", "OWN_PDF = /^\\/profile\\/certificates\\/([0-9a-fA-F-]{36})\\.pdf$/,"],
   ["answer a POST on the person's paths like a GET", "CERT_ACCEPT_DENIED", http, 'notFound(req, res);\n    if (req.method !== "GET") {', "notFound(req, res);\n    if (false) {"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
