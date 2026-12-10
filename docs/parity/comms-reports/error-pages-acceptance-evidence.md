@@ -24,7 +24,7 @@ The plan was proposed on #393 (comment 7594636461), in the same shape as the C-0
      - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
      - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - One new person, Noor, with a session and a display name, plus an unknown session and a signed-out visitor.
-   - Noor's session count, profile row and the number of audit rows are compared before and after each test.
+   - What is compared before and after each test: Noor's number of sessions, her display name, and the number of audit rows in the suite's database. Nothing else is compared.
 6. **Normal path** (`ERRORS_ACCEPT_NORMAL`):
    - **Signed in:** Noor's profile carries the signed-in shell, so the session is real.
    - **Every kind, three visitors:** Noor, a signed-out visitor and an unknown session get the same bytes, equal to `errorPage(kind)`. Each page has:
@@ -38,7 +38,7 @@ The plan was proposed on #393 (comment 7594636461), in the same shape as the C-0
    - **HEAD** answers like GET, with no body.
    - **Distinct pages:** the four pages differ.
    - **No echo:** a query string with markup is never echoed.
-   - **Afterwards:** `/` answers 200 and Noor is still signed in. Nothing was stored.
+   - **Afterwards:** `/` answers 200 and Noor is still signed in. Her session count, display name and the audit row count are unchanged.
 7. **Denied paths** (`ERRORS_ACCEPT_DENIED`):
    - **Other methods:** POST, PUT, DELETE and PATCH on `/error/server` give 405 with `Allow: GET, HEAD` and no body, signed in or out.
    - **Not a kind:** `/error/whatever`, `/error/SERVER`, `/error/%73erver`, `/error/server/extra`, `/error/` and `/error` give the not-found page (404), and the not-found JSON to an API caller.
@@ -52,7 +52,7 @@ The plan was proposed on #393 (comment 7594636461), in the same shape as the C-0
    - **Unhandled failure:** with the database unreachable, Noor's request for `/workspace/people`:
      - gives a browser the server page with 503, showing no error detail;
      - gives an API caller 503 `{"ok":false,"error":"service_unavailable"}`.
-   - **Nothing stored:** Noor is still signed in, and nothing was stored.
+   - **Afterwards:** Noor is still signed in. Her session count, display name and the audit row count are unchanged.
 8. **Existing paths, run unchanged:** `apps/gateway/test/error-pages.test.ts` (6/6).
 9. **Still needed:**
    - a real browser check, including an app sending a person to `/error/offline`;
