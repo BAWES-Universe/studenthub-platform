@@ -14,6 +14,11 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
    - These run through `createGatewayServer(createRuntimeLoginFromEnv(env).application)`, with cookie sessions in `login_sessions`, over a migrated PostgreSQL fixture.
    - The certificates service, the ID cards store and the PDF writer are never called directly. Who is staff is decided only by the real wiring over the grants in the database.
 5. **Fixture:**
+   - **Database:** the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
+     - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
+     - Every fixture write, the login store and the gateway use only that database's exact URL.
+     - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
+     - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - The clock is pinned to 15 June 1990 in Kuwait.
    - The worker's assignments:
      - one that ended on 30 June 1989, at a company with no trading name;
@@ -27,7 +32,7 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
      - a staff member whose grant is revoked during the run;
      - an admin of the fixture company;
      - an unknown session.
-   - Every company, person, assignment and session is new for each run. The fixture companies have no parent. The suite revokes its staff grants afterwards and grants no root admin.
+   - Every company, person, assignment and session is new for each run. The fixture companies have no parent. The suite grants no root admin, and its staff grants go with its database.
 6. **Normal path** (`CERT_ACCEPT_NORMAL`):
    - **List as JSON:** exactly `{status: "ok", rows}`. It holds only started assignments, latest first, each with company, store, start and end dates, `until` and `ongoing`.
      - The assignment ending today is not ongoing and is dated to its end.
@@ -95,7 +100,7 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
     - answer a POST on the person's paths like a GET.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-certificates-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-certificates-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
   - `DATABASE_URL=… node packages/db/test/people-certificates-acceptance-mutations.mjs` gives 15/15 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
