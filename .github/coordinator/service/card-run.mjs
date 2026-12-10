@@ -1482,7 +1482,13 @@ export async function autoRun({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
   if (io.uid() !== 0) refuse("CARD_RUN_NOT_ROOT", "run as root on the orchestrator host");
   const skip = (skipped, reason) => ({ ok: true, trigger: "timer", skipped, reason });
   if (io.fs.existsSync(paths.pause)) return skip("PAUSED", `${paths.pause} exists`);
-  if (io.fs.existsSync(paths.lock)) {
+  // 2026-12-10: an install that died holds this worker's run lock and the
+  // install lock with the same pid (installMain takes both): that is the dead
+  // install's, recovered below, never a dead card run's. Any other run lock
+  // goes through the gate as before.
+  const deadInstall = deadInstallHolder(io, paths.installLock ?? INSTALL_LOCK);
+  const deadInstallRunLock = deadInstall !== null && io.fs.existsSync(paths.lock) && lockHolder(io, paths.lock).pid === deadInstall;
+  if (io.fs.existsSync(paths.lock) && !deadInstallRunLock) {
     // 2026-11-14: a card worker's lock left by a run that died is recovered.
     const holder = workerOf(paths) > 1 ? lockHolder(io, paths.lock) : null;
     if (!holder || holder.alive) return skip("LOCKED", `${paths.lock} exists`);
@@ -1491,15 +1497,15 @@ export async function autoRun({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
   // M15 W5: a worker's timer outlives a config that turns it off again.
   let workers = 1;
   try { workers = cardWorkers(readConfig(io, paths)); } catch { /* read again below */ }
-  if (workerOf(paths) > workers) return skip("NOT_READY", `card worker ${workerOf(paths)} is off: workers.max is ${workers}`);
+  if (!deadInstallRunLock && workerOf(paths) > workers) return skip("NOT_READY", `card worker ${workerOf(paths)} is off: workers.max is ${workers}`);
   // 2026-12-10: an install lock left by an install that died is recovered by
   // the next start that finds the host idle (recoverDeadInstall): the
   // installed revision is put back, then the lock is let go. It runs no card.
-  const deadInstall = deadInstallHolder(io, paths.installLock ?? INSTALL_LOCK);
   if (deadInstall !== null) {
     let installed = null;
     try { installed = readConfig(io, paths); } catch { /* the recovery fails closed without the repository */ }
-    const recovered = await recoverDeadInstall({ io, paths, config: installed, limits, pid: deadInstall, deps: { busyReasons: hostBusyReasons } });
+    const recovered = await recoverDeadInstall({ io, paths, config: installed, limits, pid: deadInstall,
+      runLockPid: deadInstallRunLock ? deadInstall : null, deps: { busyReasons: hostBusyReasons } });
     if (recovered.result) return recovered.result;
     return skip(recovered.skipped, recovered.reason);
   }
@@ -2768,8 +2774,10 @@ export async function main(argv, io = defaultIO, paths = CARD_RUN_PATHS) {
     if (command === "auto") {
       const result = await autoRun({ io, paths: cardRunPaths(worker, paths) });
       // A landing recovery arms nothing, so it has nothing to revert: it ends
-      // well when it landed.
-      return { code: result.skipped || (result.ok && (result.revert?.reverted || result.kind === "install" || result.outcome === "LANDING_RECOVERY")) ? 0 : 1, output: result };
+      // well when it landed. An install lock recovery runs no card and writes
+      // no run status: it exits 0 when recovered, so the watch reads no failed
+      // start, and nonzero when it failed closed (it paused the host itself).
+      return { code: result.skipped || (result.ok && (result.revert?.reverted || result.kind === "install" || result.kind === "install-recovery" || result.outcome === "LANDING_RECOVERY")) ? 0 : 1, output: result };
     }
     // A queue keeps its order only through the timer's claims, so it is run by
     // the timer alone.

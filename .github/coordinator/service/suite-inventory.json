@@ -5013,6 +5013,10 @@
     "install lock recovery: a busy host or a lock that changed is left for a later start",
     "install lock recovery fails closed: a failed install that kept its pid, a rollback or restore that fails, a recovery that died",
     "install lock recovery: the timer start recovers before anything else and runs no card",
+    "install lock recovery: the timer start takes over the run lock a dead install left with the install lock, and leaves any other run lock to the run gate",
+    "install lock recovery: a takeover that cannot be published keeps the old holder and pauses, and a lock that cannot be removed is not called recovered",
+    "install lock recovery: a report says the host state is not known when the dead install's claim could not be told",
+    "install lock recovery: the timer command exits 0 when recovered and nonzero when it failed closed",
     "SHU-322 mutation M30 install an owner-only path",
     "SHU-322 mutation M31 let code change the self-install policy",
     "SHU-322 mutation M32 read the policy from main",
@@ -35725,6 +35729,22 @@
     },
     {
       "name": "install lock recovery: the timer start recovers before anything else and runs no card",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: the timer start takes over the run lock a dead install left with the install lock, and leaves any other run lock to the run gate",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a takeover that cannot be published keeps the old holder and pauses, and a lock that cannot be removed is not called recovered",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a report says the host state is not known when the dead install's claim could not be told",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: the timer command exits 0 when recovered and nonzero when it failed closed",
       "capabilities": []
     },
     {
