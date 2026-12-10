@@ -200,7 +200,10 @@ test("M-1 dry run: every candidate is a snapshot or set aside by rule; refused v
     assert.deepEqual(await promotionRows(pool), promotedRows, "and changes no promotion, profile or principal row");
 
     // Nothing private leaves the run.
-    const values = ["Test Person", "Twin Person", "Single", "@example.invalid", "+9655", "Bad Handle", `m1-${r}`, "2000-01-15", "2015-01-15", `National ${r}`];
+    // Every well-formed fixture civil ID (the short refused "123" would match unrelated text).
+    const civilIds = [...new Set(sources.candidate.map((x) => String(x.candidate_civil_id)).filter((v) => v.length === 12))];
+    assert.equal(civilIds.length, 7, "the scan covers each well-formed civil ID: six people's own and the shared one");
+    const values = ["Test Person", "Twin Person", "Single", "@example.invalid", "+9655", "Bad Handle", `m1-${r}`, "2000-01-15", "2015-01-15", `National ${r}`, ...civilIds];
     for (const f of h.files()) {
       for (const v of values) assert.ok(!f.text.includes(v), `${f.name} carries no legacy value`);
       if (f.name.endsWith(".receipt.json")) for (let n = 0; n <= 8; n++) assert.ok(!f.text.includes(id(n)) && !f.text.includes(r), `${f.name} carries no legacy id`);
