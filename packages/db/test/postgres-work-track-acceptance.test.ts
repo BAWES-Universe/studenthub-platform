@@ -37,6 +37,8 @@ const sessions = {} as Record<Persona, string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 const placed = {} as Record<"amal" | "badr", string>;
 let today = "";
+/** The database's Kuwait date now; read again at each step that depends on it, so a run across Kuwait midnight stays right. */
+const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d;
 const day = (offset: number) => new Date(Date.parse(`${today}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10);
 
 /** Row count and an order-independent hash of every watched table. */
@@ -64,7 +66,7 @@ before(async () => {
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   assert.deepEqual((await pool.query("SELECT (SELECT count(*)::int FROM grants) AS g, (SELECT count(*)::int FROM work_sessions) AS s")).rows, [{ g: 0, s: 0 }],
     "the suite's own database starts with no grant and no hours");
-  today = (await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d;
+  today = await kuwaitToday();
   // root is StudentHub; Sultan Co (P) is a company under it with two shops.
   await pool.query("INSERT INTO organizations(id,name,parent_org_id) VALUES ('root','StudentHub',NULL),('P','Sultan Co','root')");
   for (const [key, name] of [["avenues", "Avenues"], ["marina", "Marina"]] as const) {
@@ -134,6 +136,7 @@ const error = (code: string) => `<section class="p-notice p-notice-error" role="
 const success = (outcome: string) => `<section class="p-notice p-notice-success" role="status"><p>${esc(EN.done[outcome]!)}</p></section>`;
 
 test("WORK_TRACK_ACCEPT_NORMAL a person clocks in and out with their location, discards a mistaken session and logs forgotten hours, each stored exactly and waiting for approval", async (t) => {
+  today = await kuwaitToday();
   const { page, done } = await gateway(t);
   const before = (await rows("amal")).length;
   const idle = await page("amal");
@@ -143,11 +146,15 @@ test("WORK_TRACK_ACCEPT_NORMAL a person clocks in and out with their location, d
   assert.ok((await page("amal", "/work/track/start", 400, { latitude: "", longitude: "" })).includes(error("location_required")), "a location is required");
   assert.equal((await rows("amal")).length, before, "no session row added for Amal without a location");
 
-  // Clock in.
+  // Clock in. The gateway dates the timer from its own clock, so the Kuwait date is read just before and just after: the
+  // timer's date must be one of them (the same date unless the post crossed Kuwait midnight), and later steps use the later one.
+  const startedOn = await kuwaitToday();
   await done("amal", "start", HERE, "started");
+  today = await kuwaitToday();
   const [running] = (await rows("amal")).slice(before);
   assert.ok(running);
-  assert.deepEqual({ ...running, id: "", started_at: null }, { id: "", assignment_id: placed.amal, person_principal_id: "amal", store_id: shop.marina, work_date: today, started_at: null,
+  assert.ok([startedOn, today].includes(running.work_date), `the timer is dated ${running.work_date}, the Kuwait date when it started`);
+  assert.deepEqual({ ...running, id: "", started_at: null }, { id: "", assignment_id: placed.amal, person_principal_id: "amal", store_id: shop.marina, work_date: startedOn === today ? today : running.work_date, started_at: null,
     ended_at: null, duration_seconds: null, start_latitude: HERE.latitude, start_longitude: HERE.longitude, end_latitude: null, end_longitude: null, source: "timer", status: "pending",
     flags: [], note: null, deleted: false, delete_reason: null, created_by: "amal" }, "one running timer at Marina, today, where Amal was");
   const clockedIn = await page("amal", "/work/track?done=started");
@@ -194,6 +201,7 @@ test("WORK_TRACK_ACCEPT_NORMAL a person clocks in and out with their location, d
 });
 
 test("WORK_TRACK_ACCEPT_DENIED another person cannot stop or discard someone's session, the unplaced cannot clock in, cross-site and signed-out posts are refused, and none of them stores anything", async (t) => {
+  today = await kuwaitToday();
   const { send, page, done } = await gateway(t);
   await done("amal", "start", HERE, "started");
   const open = (await rows("amal")).find((r) => r.ended_at === null && !r.deleted)!;
