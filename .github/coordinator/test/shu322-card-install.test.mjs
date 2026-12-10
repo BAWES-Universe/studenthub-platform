@@ -14,6 +14,7 @@ import {
   readApproval, ownerOnlyPath, codeInstallPolicy, workersSetting, carryClaims, revisionClaim, OWNER_ONLY_PATHS, ROOT_INSTALL_TOOLS, contractChangeRefusal, RUNTIME_TEST_MODULES,
   INSTALL_LOCK,
   INSTALL_LOCK_KEPT,
+  INSTALL_DIED, INSTALL_RECOVERED, INSTALL_RECOVER_FAILED, deadInstallHolder, recoverDeadInstall, installRecoverMarker, diedInstallRecord,
 } from "../service/card-install.mjs";
 import { autoRun, autoClaim, busyReasons, queueConfigPath, reviewClaim } from "../service/card-run.mjs";
 
@@ -1437,7 +1438,7 @@ test("M15 W5: an install lock whose holder died is never taken over, and one who
   stale.put(INSTALL_LOCK, "424242");
   const out = await install(stale);
   assert.equal(out.skipped, "INSTALL_LOCKED");
-  assert.match(out.reason, /by pid 424242, which is gone: that install died and may have left the host half-installed; the owner recovers it and removes the lock/);
+  assert.match(out.reason, /by pid 424242, which is gone: that install died and may have left the host half-installed; the next timer start on an idle host recovers it/);
   assert.equal(stale.files.get(INSTALL_LOCK).text, "424242", "the dead holder's lock stands");
   assert.equal([...stale.files.keys()].some((file) => file.startsWith(`${INSTALL_LOCK}.`)), false, "nothing is set aside");
   untouched(stale);
@@ -1466,4 +1467,197 @@ test("M15 W5: an install lock whose holder died is never taken over, and one who
   assert.equal((await install(after)).skipped, "INSTALL_LOCKED");
   assert.equal(after.files.get(INSTALL_LOCK).text, "424243");
   untouched(after);
+});
+
+// 2026-12-10: worker 2's install of main died after install(N) with its pid in
+// the install lock, and every start skipped HOST_BUSY until a person rolled
+// the receipt back by hand. The next idle timer start now does that itself.
+const DEAD = 424242;
+const recover = (host, edit = {}) => recoverDeadInstall({ io: host.io, paths: PATHS, config: QUEUE_ONLY, pid: DEAD, deps, ...edit });
+function diedHost({ claim = { main: N, revision: R, queue: NEW_IDS, claimed_at: "2026-12-10T06:30:14.739Z" }, receipt = { version: 1, revision: N, state: "INSTALLING", effects: [] }, merged = true } = {}) {
+  const host = fakeHost();
+  host.put(INSTALL_LOCK, String(DEAD), { mode: 0o600 });
+  if (claim) host.put(installClaim(PATHS, N), JSON.stringify(claim), { mode: 0o600 });
+  if (receipt) host.put(PATHS.receipt, JSON.stringify(receipt), { mode: 0o600 });
+  else host.files.delete(PATHS.receipt);
+  if (merged) { host.head = N; host.branch = N; }
+  return host;
+}
+const released = (host) => {
+  for (const file of [INSTALL_LOCK, PATHS.lock, installRecoverMarker()]) assert.equal(host.files.has(file), false, `${file} is gone`);
+};
+
+test("install lock recovery: only a numeric pid that is gone is a dead holder", () => {
+  const host = fakeHost();
+  assert.equal(deadInstallHolder(host.io), null, "no lock");
+  host.put(INSTALL_LOCK, String(DEAD));
+  assert.equal(deadInstallHolder(host.io), DEAD);
+  host.put(`/proc/${DEAD}`, "");
+  assert.equal(deadInstallHolder(host.io), null, "a live holder keeps it");
+  for (const text of [INSTALL_LOCK_KEPT, "", "hermes-install 959 2026-12-10T13:03:01Z", String(process.pid)]) {
+    host.put(INSTALL_LOCK, text);
+    assert.equal(deadInstallHolder(host.io), null, JSON.stringify(text));
+  }
+});
+
+test("install lock recovery: an install that died mid-way is rolled back from its journal, R is put back, and N may install once more", async () => {
+  const host = diedHost();
+  const out = await recover(host);
+  const result = out.result ?? {};
+  assert.equal(result.outcome, INSTALL_RECOVERED, JSON.stringify(out));
+  assert.equal(result.ok, true);
+  assert.deepEqual(host.steps, [`rollback ${N}`, `checkout ${R}`, `install ${R}`, `verify ${R}`, `precondition ${R}`]);
+  assert.deepEqual(result.steps, ["rollback", "checkout", "install", "verify", "precondition", "claim"]);
+  assert.equal(host.head, R);
+  assert.deepEqual(JSON.parse(host.files.get(PATHS.receipt).text).revision, R);
+  released(host);
+  assert.equal(host.files.has(PATHS.pause), false);
+  assert.equal(host.files.has(installClaim(PATHS, N)), false, "the dead claim is set aside");
+  const died = JSON.parse(host.files.get(diedInstallRecord(PATHS, N)).text);
+  assert.equal(died.outcome, INSTALL_DIED);
+  assert.equal(died.pid, DEAD);
+  assert.equal(host.reports.length, 1);
+  assert.match(host.reports[0], /^<!-- card-run-report card-install-recover-424242 -->/);
+  assert.match(host.reports[0], /Install lock recovery: INSTALL_RECOVERED/);
+  assert.match(host.reports[0], new RegExp(`may install ${N} again`));
+  // The next start installs N from the top, and its claim names its pid.
+  host.steps.length = 0;
+  const again = await install(host);
+  assert.equal(again.result?.outcome, "INSTALLED", JSON.stringify(again));
+  assert.equal(claimOf(host).pid, process.pid);
+  // A recovery reports once, whatever happens after.
+  assert.equal(host.reports.filter((body) => body.includes("card-install-recover-")).length, 1);
+});
+
+test("install lock recovery: a VERIFIED receipt at N whose plan never ran is put back to R the same way", async () => {
+  const host = diedHost({ receipt: { version: 1, revision: N, state: "VERIFIED", effects: [] } });
+  assert.equal((await recover(host)).result?.outcome, INSTALL_RECOVERED);
+  assert.deepEqual(host.steps, [`rollback ${N}`, `checkout ${R}`, `install ${R}`, `verify ${R}`, `precondition ${R}`]);
+  released(host);
+  // Died before the merge: R's receipt, R's checkout; R comes off and goes back.
+  const early = diedHost({ receipt: { version: 1, revision: R, state: "VERIFIED", effects: [] }, merged: false });
+  assert.equal((await recover(early)).result?.outcome, INSTALL_RECOVERED);
+  assert.deepEqual(early.steps, [`rollback ${R}`, `checkout ${R}`, `install ${R}`, `verify ${R}`, `precondition ${R}`]);
+  // Died after rolling R back and before installing N: no receipt to roll back.
+  const bare = diedHost({ receipt: null });
+  assert.equal((await recover(bare)).result?.outcome, INSTALL_RECOVERED);
+  assert.deepEqual(bare.steps, [`checkout ${R}`, `install ${R}`, `verify ${R}`, `precondition ${R}`]);
+});
+
+test("install lock recovery: N that dies a second time is not tried again", async () => {
+  const host = diedHost();
+  host.put(diedInstallRecord(PATHS, N), JSON.stringify({ main: N, revision: R, outcome: INSTALL_DIED, pid: 1 }), { mode: 0o600 });
+  const result = (await recover(host)).result ?? {};
+  assert.equal(result.outcome, INSTALL_RECOVERED);
+  assert.equal(result.retry, false);
+  assert.equal(JSON.parse(host.files.get(installClaim(PATHS, N)).text).outcome, INSTALL_DIED);
+  assert.match(host.reports[0], /is not tried again/);
+  released(host);
+  assert.deepEqual(await install(host), { silent: true });
+});
+
+test("install lock recovery: an install that died before its claim leaves the host as it was, which is checked before the lock goes", async () => {
+  const host = diedHost({ claim: null, receipt: { version: 1, revision: R, state: "VERIFIED", effects: [] }, merged: false });
+  const result = (await recover(host)).result ?? {};
+  assert.equal(result.outcome, INSTALL_RECOVERED);
+  assert.deepEqual(host.steps, [`verify ${R}`, `precondition ${R}`]);
+  assert.equal(host.merged, false);
+  released(host);
+  assert.match(host.reports[0], /had not claimed a main yet/);
+  // One that does not verify fails closed.
+  const bad = diedHost({ claim: null, receipt: { version: 1, revision: R, state: "VERIFIED", effects: [] }, merged: false });
+  bad.provisionFails[`precondition ${R}`] = true;
+  const failed = (await recover(bad)).result ?? {};
+  assert.equal(failed.outcome, INSTALL_RECOVER_FAILED);
+  assert.equal(failed.failed_step, "check");
+  assert.equal(bad.files.has(PATHS.pause), true);
+  const stuck = diedHost({ claim: null, receipt: { version: 1, revision: N, state: "INSTALLING", effects: [] } });
+  assert.equal((await recover(stuck)).result?.outcome, INSTALL_RECOVER_FAILED);
+  assert.deepEqual(stuck.steps, [], "an INSTALLING receipt with no claim is never guessed at");
+});
+
+test("install lock recovery: a busy host or a lock that changed is left for a later start", async () => {
+  const busy = diedHost();
+  busy.workers = true;
+  const out = await recover(busy);
+  assert.equal(out.skipped, "HOST_BUSY");
+  assert.equal(busy.files.get(INSTALL_LOCK).text, String(DEAD));
+  assert.equal(busy.files.has(PATHS.lock), false);
+  assert.equal(busy.files.has(installRecoverMarker()), false);
+  assert.deepEqual(busy.steps, []);
+  assert.equal(busy.reports.length, 0);
+  // Another start is recovering it.
+  const racing = diedHost();
+  racing.put(installRecoverMarker(), "777");
+  racing.put("/proc/777", "");
+  assert.equal((await recover(racing)).skipped, "LOCKED");
+  assert.equal(racing.files.get(INSTALL_LOCK).text, String(DEAD));
+  // This worker's own run lock is held.
+  const locked = diedHost();
+  locked.put(PATHS.lock, "888");
+  assert.equal((await recover(locked)).skipped, "LOCKED");
+  assert.equal(locked.files.get(PATHS.lock).text, "888");
+  assert.equal(locked.files.get(INSTALL_LOCK).text, String(DEAD));
+});
+
+test("install lock recovery fails closed: a failed install that kept its pid, a rollback or restore that fails, a recovery that died", async () => {
+  // The dead pid's own claim has an outcome: a failed install whose pause and
+  // kept reason could not be written. Nothing moves and the host is paused.
+  const kept = diedHost({ claim: { main: N, revision: R, pid: DEAD, outcome: "INSTALL_FAILED", ok: false } });
+  const keptOut = (await recover(kept)).result ?? {};
+  assert.equal(keptOut.outcome, INSTALL_RECOVER_FAILED);
+  assert.equal(keptOut.failed_step, "claim");
+  assert.equal(kept.files.get(INSTALL_LOCK).text, String(DEAD));
+  assert.equal(kept.files.has(PATHS.pause), true);
+  assert.deepEqual(kept.steps, []);
+  // The provisioner's rollback refuses (a drifted file): paused, nothing else.
+  const rolled = diedHost();
+  rolled.provisionFails[`rollback ${N}`] = true;
+  const rolledOut = (await recover(rolled)).result ?? {};
+  assert.equal(rolledOut.outcome, INSTALL_RECOVER_FAILED);
+  assert.equal(rolledOut.failed_step, "rollback");
+  assert.equal(rolled.files.has(PATHS.pause), true);
+  assert.equal(rolled.files.has(INSTALL_LOCK), false, "the pause holds the host, as after a failed install");
+  // R cannot be put back, and the pause cannot be written: the lock is kept.
+  const restore = diedHost();
+  restore.restoreFails = true;
+  const write = restore.fs.writeFileSync;
+  restore.fs.writeFileSync = (file, text, options) => {
+    if (file === PATHS.pause) throw Object.assign(new Error(`EIO ${file}`), { code: "EIO" });
+    return write(file, text, options);
+  };
+  const restoreOut = (await recover(restore)).result ?? {};
+  assert.equal(restoreOut.outcome, INSTALL_RECOVER_FAILED);
+  assert.equal(restoreOut.failed_step, "restore");
+  assert.equal(restoreOut.lock_kept, true);
+  assert.equal(restore.files.get(INSTALL_LOCK).text, INSTALL_LOCK_KEPT);
+  assert.equal(deadInstallHolder(restore.io), null, "a kept lock is never recovered");
+  // A recovery that itself died left its marker: paused, the lock stands.
+  const marked = diedHost();
+  marked.put(installRecoverMarker(), "999");
+  const markedOut = (await recover(marked)).result ?? {};
+  assert.equal(markedOut.outcome, INSTALL_RECOVER_FAILED);
+  assert.equal(markedOut.failed_step, "marker");
+  assert.equal(marked.files.get(INSTALL_LOCK).text, String(DEAD));
+  assert.equal(marked.files.has(PATHS.pause), true);
+  // Two install claims could be the dead one's: paused, nothing guessed.
+  const two = diedHost();
+  const other = "f".repeat(40);
+  two.put(installClaim(PATHS, other), JSON.stringify({ main: other, revision: R }), { mode: 0o600 });
+  assert.equal((await recover(two)).result?.failed_step, "claim");
+  assert.deepEqual(two.steps, []);
+});
+
+test("install lock recovery: the timer start recovers before anything else and runs no card", async () => {
+  const host = diedHost();
+  const out = await autoRun({ io: host.io, paths: PATHS });
+  assert.equal(out.kind, "install-recovery", JSON.stringify(out));
+  assert.equal(out.outcome, INSTALL_RECOVERED);
+  released(host);
+  assert.equal(host.files.has(PATHS.activation), false);
+  // A paused host is left alone.
+  const paused = diedHost();
+  paused.put(PATHS.pause, "owner\n");
+  assert.equal((await autoRun({ io: paused.io, paths: PATHS })).skipped, "PAUSED");
+  assert.equal(paused.files.get(INSTALL_LOCK).text, String(DEAD));
 });

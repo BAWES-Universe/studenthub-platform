@@ -100,7 +100,7 @@ import { landCard, readLandToken, boundedFetch, github, updatedHeadHolds, CARD_L
 import { cardLanded } from "./card-landed.mjs";
 import { recoverCandidate, recoverStep, recoverRecordPath, claimRecovery, carriedRecoverStep, landingRecoveries, explicitRecoverStep, noteSubmittedHead } from "./card-recover.mjs";
 import { threadReviewer } from "./card-threads.mjs";
-import { selfInstall, RUNTIME_TEST_MODULES, INSTALL_LOCK, installLockHeld } from "./card-install.mjs";
+import { selfInstall, RUNTIME_TEST_MODULES, INSTALL_LOCK, installLockHeld, deadInstallHolder, recoverDeadInstall } from "./card-install.mjs";
 import { selfLandQueue } from "./card-queue-land.mjs";
 import { WORKSPACE_STATE_DIR, workerWorkspaceStateDir, SUPERVISOR_STORE_DIRNAME, workerUnitsFromInstalled } from "./units.mjs";
 import { createWatch, parseWatchLine } from "./card-watch.mjs";
@@ -1492,6 +1492,17 @@ export async function autoRun({ io, paths = CARD_RUN_PATHS, limits = CARD_RUN_LI
   let workers = 1;
   try { workers = cardWorkers(readConfig(io, paths)); } catch { /* read again below */ }
   if (workerOf(paths) > workers) return skip("NOT_READY", `card worker ${workerOf(paths)} is off: workers.max is ${workers}`);
+  // 2026-12-10: an install lock left by an install that died is recovered by
+  // the next start that finds the host idle (recoverDeadInstall): the
+  // installed revision is put back, then the lock is let go. It runs no card.
+  const deadInstall = deadInstallHolder(io, paths.installLock ?? INSTALL_LOCK);
+  if (deadInstall !== null) {
+    let installed = null;
+    try { installed = readConfig(io, paths); } catch { /* the recovery fails closed without the repository */ }
+    const recovered = await recoverDeadInstall({ io, paths, config: installed, limits, pid: deadInstall, deps: { busyReasons: hostBusyReasons } });
+    if (recovered.result) return recovered.result;
+    return skip(recovered.skipped, recovered.reason);
+  }
   const busy = [...installing(io, paths), ...busyReasons(io, paths)];
   if (busy.length) return skip("HOST_BUSY", busy.join("; "));
   let revision;

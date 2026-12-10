@@ -105,8 +105,8 @@ const CASES = [
   },
   {
     name: "M16 claim an install without the exclusive flag",
-    from: "...(code ? { code, approval } : {}), claimed_at: io.now().toISOString() })}\\n`, { flag: \"wx\", mode: 0o600 });",
-    to: "...(code ? { code, approval } : {}), claimed_at: io.now().toISOString() })}\\n`, { flag: \"w\", mode: 0o600 }); // SHU322-M16",
+    from: "...(code ? { code, approval } : {}), pid: process.pid, claimed_at: io.now().toISOString() })}\\n`, { flag: \"wx\", mode: 0o600 });",
+    to: "...(code ? { code, approval } : {}), pid: process.pid, claimed_at: io.now().toISOString() })}\\n`, { flag: \"w\", mode: 0o600 }); // SHU322-M16",
     pattern: "SHU-322 B10:",
   },
   {

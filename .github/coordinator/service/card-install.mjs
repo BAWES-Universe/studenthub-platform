@@ -104,13 +104,15 @@ export const INSTALL_REQUEST_TIMEOUT_MS = 30 * 1000;
 // takes its own run lock before it looks for this one, so a run and an
 // install never both go ahead. A failed install that keeps its run lock keeps
 // this one too, so no worker starts on a half-installed host: it then holds
-// a reason instead of the pid. The install lock is never taken over, not even
-// from an install that died: a crash after the install step leaves a receipt
-// VERIFIED at HEAD whose precondition and plan never ran, which no run can
-// tell from a sound install, so the lock stands, naming the dead holder, until
-// the owner removes it (as worker 1's own run lock, which the crash left too,
-// always did). A kept lock whose reason could not be written still holds the
-// pid, and stands the same way.
+// a reason instead of the pid. The install lock is never taken over by another
+// install or run, not even from an install that died: a crash after the
+// install step leaves a receipt VERIFIED at HEAD whose precondition and plan
+// never ran, which no run can tell from a sound install. 2026-12-10: a lock
+// whose holder died is recovered by the next timer start on an idle host
+// (recoverDeadInstall, below), which puts the installed revision back before
+// it lets the lock go. A kept lock (INSTALL_LOCK_KEPT), and a failed install's
+// own whose kept reason could not be written while its process still runs,
+// stand until the owner removes them.
 export const INSTALL_LOCK = "/run/lock/shu-card-install.lock";
 export const INSTALL_LOCK_KEPT = "kept: a failed install whose pause could not be written";
 // Why a held install lock keeps a run or an install off the host.
@@ -118,7 +120,7 @@ export function installLockHeld(io, file = INSTALL_LOCK) {
   let holder = "";
   try { holder = String(io.fs.readFileSync(file, "utf8")).trim(); } catch { /* named without its holder */ }
   if (/^[1-9]\d*$/.test(holder) && !io.fs.existsSync(`/proc/${holder}`)) {
-    return `install lock held: ${file}, by pid ${holder}, which is gone: that install died and may have left the host half-installed; the owner recovers it and removes the lock`;
+    return `install lock held: ${file}, by pid ${holder}, which is gone: that install died and may have left the host half-installed; the next timer start on an idle host recovers it`;
   }
   return `install lock held: ${file}${holder === INSTALL_LOCK_KEPT ? ` (${INSTALL_LOCK_KEPT})` : ""}`;
 }
@@ -759,7 +761,7 @@ async function installMain({ io, paths, deps, credentials, repo, revision, main,
     // host before it gives N back for a later start.
     if (paused()) return { paused: true, reason: `${paths.pause} exists` };
     try {
-      io.fs.writeFileSync(claim, `${JSON.stringify({ main, revision, queue, ...(code ? { code, approval } : {}), claimed_at: io.now().toISOString() })}\n`, { flag: "wx", mode: 0o600 });
+      io.fs.writeFileSync(claim, `${JSON.stringify({ main, revision, queue, ...(code ? { code, approval } : {}), pid: process.pid, claimed_at: io.now().toISOString() })}\n`, { flag: "wx", mode: 0o600 });
     } catch (error) {
       if (error.code === "EEXIST") return { silent: true };
       return { skipped: "INSTALL_UNREADABLE", reason: `the claim cannot be written: ${error.code ?? error.message}` };
@@ -835,8 +837,216 @@ async function installMain({ io, paths, deps, credentials, repo, revision, main,
   }
   let claimError = null;
   try {
-    io.fs.writeFileSync(claim, `${JSON.stringify({ main, revision, queue, ...(code ? { code, approval } : {}), outcome: result.outcome, ok: result.ok, steps: result.steps,
+    io.fs.writeFileSync(claim, `${JSON.stringify({ main, revision, queue, ...(code ? { code, approval } : {}), pid: process.pid, outcome: result.outcome, ok: result.ok, steps: result.steps,
       ...(result.reason ? { reason: result.reason } : {}) })}\n`, { mode: 0o600 });
   } catch (error) { claimError = error.code ?? "CLAIM_WRITE_FAILED"; }
   return { result: { ...(await report(result)), claim, ...(claimError ? { claim_error: claimError } : {}) } };
+}
+
+// 2026-12-10: an install that died. Worker 2's 06:30Z start took the install
+// lock for main N, got through install(N) and was gone before its own finally
+// ran, so its pid stayed in the lock and every start on every worker skipped
+// HOST_BUSY for seven hours until a person recovered the host by hand. The
+// lock still never goes to another install: a timer start that finds it held
+// by a pid that is plainly gone (a number, not this process, no /proc entry)
+// recovers the host itself, as that person did, and only then lets go of it.
+// A kept lock (INSTALL_LOCK_KEPT), an unreadable one, or a live holder stands
+// as before.
+//
+// The recovery puts the installed revision R back, whatever step the dead
+// install reached: the prerequisites of whatever receipt is there come off
+// through the provisioner's own rollback (its write-ahead journal undoes an
+// INSTALLING receipt exactly as it does a VERIFIED one), and then R is checked
+// out, installed, verified and its precondition read (restoreRevision). R and
+// N are read from the dead install's claim: the card-install-auto-<N>.json
+// naming its pid, or, for an install from before claims named one, the one
+// with no outcome. A claim of that pid with an outcome is a failed install
+// that kept its lock, which the owner recovers. An install that died before
+// writing its claim changed nothing on the host: the installed revision is
+// verified and its precondition read, and then the lock is let go. A dead
+// install's claim is set aside once,
+// so the next start may install N again from the top; an install of N that
+// dies a second time leaves its claim with outcome INSTALL_DIED, so N is not
+// tried again and the report says so (the next main installs as usual).
+//
+// The recovery holds what an install holds: its own run lock and the install
+// lock, both with its pid, under an exclusive marker next to the install lock,
+// and only when no worker is busy (deps.busyReasons, the host-wide reasons an
+// install waits for). Any doubt fails closed: the pause file is written and,
+// if it cannot be, the install lock is kept with INSTALL_LOCK_KEPT, so no card
+// runs on a host whose state is not known. One report goes to SHU-71.
+export const INSTALL_DIED = "INSTALL_DIED";
+export const INSTALL_RECOVERED = "INSTALL_RECOVERED";
+export const INSTALL_RECOVER_FAILED = "INSTALL_RECOVER_FAILED";
+export const installRecoverMarker = (lock = INSTALL_LOCK) => `${lock}.recover`;
+export const diedInstallRecord = (paths, main) => path.join(paths.stateDir, `card-install-auto-${main}.died.json`);
+const INSTALL_CLAIM_RE = /^card-install-auto-([0-9a-f]{40})\.json$/;
+const PID_RE = /^[1-9]\d{0,9}$/;
+
+// The pid of a dead install lock's holder, or null when the lock stands (no
+// lock, a kept or unreadable one, this process, or a holder still running).
+export function deadInstallHolder(io, lock = INSTALL_LOCK) {
+  let text;
+  try { text = String(io.fs.readFileSync(lock, "utf8")).trim(); } catch { return null; }
+  if (!PID_RE.test(text)) return null;
+  const pid = Number(text);
+  if (pid === process.pid || io.fs.existsSync(`/proc/${pid}`)) return null;
+  return pid;
+}
+
+// The install claims that can be the dead holder's: those naming its pid
+// (installs write their pid into the claim since 2026-12-10), and those with
+// no outcome and no pid (an install from before that, which never finished).
+function deadInstallClaims(io, paths, pid) {
+  const own = [];
+  const legacy = [];
+  for (const name of io.fs.readdirSync(paths.stateDir)) {
+    const match = INSTALL_CLAIM_RE.exec(name);
+    if (!match) continue;
+    const file = path.join(paths.stateDir, name);
+    const claim = parse(String(io.fs.readFileSync(file, "utf8")));
+    if (!plainObject(claim)) throw new Error(`${file} cannot be read`);
+    const named = Object.hasOwn(claim, "pid");
+    if (named ? claim.pid !== pid : Object.hasOwn(claim, "outcome")) continue;
+    if (claim.main !== match[1] || !SHA_RE.test(claim.revision ?? "")) throw new Error(`${file} does not name its main and installed revision`);
+    (named ? own : legacy).push({ file, main: claim.main, revision: claim.revision, claim });
+  }
+  return own.length ? own : legacy;
+}
+
+export const INSTALL_RECOVER_TEXT = Object.freeze({
+  [INSTALL_RECOVERED]: "the install lock of an install that died is released and the installed revision is in place, so the box runs again",
+  [INSTALL_RECOVER_FAILED]: "the install lock of an install that died could not be recovered safely, so card runs are paused",
+});
+export function renderInstallRecoveryReport(result) {
+  const lines = [
+    reportMarker(result.activation_id),
+    `Install lock recovery: ${result.outcome}, ${INSTALL_RECOVER_TEXT[result.outcome] ?? "an outcome this runner does not know"}.`,
+    `The install lock was held by pid ${result.pid}, which is no longer running.`,
+  ];
+  if (result.main) lines.push(`The install that died was of main at ${result.main} over installed revision ${result.revision}.`);
+  else lines.push("The install that died had not claimed a main yet, so the host was not changed.");
+  if (result.reason) lines.push(`Reason: ${plainReason(result.reason)}`);
+  if (result.steps?.length) lines.push(`Steps done: ${result.steps.join(", ")}.`);
+  if (result.failed_step) lines.push(`Stopped at: ${result.failed_step}.`);
+  if (result.retry === true) lines.push(`The next timer start may install ${result.main} again.`);
+  else if (result.retry === false) lines.push(`An install of ${result.main} died before, so it is not tried again; the next main installs as usual.`);
+  if (result.pause) lines.push(result.pause.written ? "Wrote /etc/shu/card-run.paused; the owner removes it."
+    : result.pause.held ? "A pause file is already in place."
+      : `The pause file could not be written (${result.pause.code}), so the install lock is kept: every timer start skips until the owner recovers the host and removes the lock.`);
+  return lines.join("\n");
+}
+
+export async function recoverDeadInstall({ io, paths, config, pid, deps, limits = {} }) {
+  const installLock = paths.installLock ?? INSTALL_LOCK;
+  const marker = installRecoverMarker(installLock);
+  const own = String(process.pid);
+  const holds = (file) => { try { return String(io.fs.readFileSync(file, "utf8")).trim() === own; } catch { return false; } };
+  const release = (file) => { if (holds(file)) { try { io.fs.unlinkSync(file); } catch { /* gone already */ } } };
+  let credentials = null;
+  try { credentials = readCoordinatorCredentials(io, paths.coordinatorEnv); } catch { /* reported as not posted */ }
+  const base = { ok: false, kind: "install-recovery", trigger: "timer", activation_id: `card-install-recover-${pid}`, pid };
+  const report = async (result) => ({ ...result,
+    report: await postRunReport({ io, credentials, result, timeoutMs: limits.reportTimeoutMs ?? INSTALL_REQUEST_TIMEOUT_MS, render: renderInstallRecoveryReport }) });
+  // Fails closed: paused, and the install lock kept when the pause is not in
+  // place. Nothing else is undone.
+  const failClosed = async (extra, { tookInstallLock }) => {
+    const pause = pauseHost(io, paths, `install lock recovery of pid ${pid}: ${extra.failed_step}: ${extra.reason}`);
+    const keep = !pause.held;
+    if (tookInstallLock) {
+      if (keep) { try { io.fs.writeFileSync(installLock, INSTALL_LOCK_KEPT, { mode: 0o600 }); } catch { /* it still holds this pid */ } }
+      else release(installLock);
+    }
+    release(paths.lock);
+    return { result: await report({ ...base, outcome: INSTALL_RECOVER_FAILED, ...extra, pause, ...(keep ? { lock_kept: true } : {}) }) };
+  };
+
+  try { io.fs.writeFileSync(marker, own, { flag: "wx", mode: 0o600 }); }
+  catch (error) {
+    if (error.code !== "EEXIST") return { skipped: "INSTALL_UNREADABLE", reason: `${marker} could not be created (${error.code ?? "unknown"})` };
+    if (deadInstallHolder(io, marker) === null) return { skipped: "LOCKED", reason: `${marker} exists: a recovery of ${installLock} is in progress` };
+    return failClosed({ failed_step: "marker", reason: `${marker} was left by a recovery that did not finish` }, { tookInstallLock: false });
+  }
+  try {
+    try { io.fs.writeFileSync(paths.lock, own, { flag: "wx", mode: 0o600 }); }
+    catch { return { skipped: "LOCKED", reason: `${paths.lock} exists` }; }
+    if (deadInstallHolder(io, installLock) !== pid) { release(paths.lock); return { skipped: "LOCKED", reason: `${installLock} changed while the recovery started` }; }
+    let busy;
+    try { busy = deps.busyReasons(io, paths); } catch (error) { busy = [`the host cannot be read: ${error.message}`]; }
+    if (busy.length) { release(paths.lock); return { skipped: "HOST_BUSY", reason: `the recovery of ${installLock} waits for an idle host: ${busy.join("; ")}` }; }
+    let claims;
+    try { claims = deadInstallClaims(io, paths, pid); }
+    catch (error) { return failClosed({ failed_step: "claim", reason: error.message }, { tookInstallLock: false }); }
+    if (claims.length > 1) return failClosed({ failed_step: "claim", reason: `${claims.length} install claims can be the dead install's: ${claims.map((c) => path.basename(c.file)).join(", ")}` }, { tookInstallLock: false });
+    // A failed install that kept its pid in the lock (its pause and kept
+    // reason could not be written) finished with an outcome: the owner looks.
+    if (claims[0] && Object.hasOwn(claims[0].claim, "outcome")) {
+      return failClosed({ main: claims[0].main, revision: claims[0].revision, failed_step: "claim",
+        reason: `the install of ${claims[0].main} ended ${plainReason(claims[0].claim.outcome)} and kept its lock` }, { tookInstallLock: false });
+    }
+    // The dead pid's lock becomes this start's, as an install's own is.
+    try {
+      if (deadInstallHolder(io, installLock) !== pid) throw Object.assign(new Error("lock changed"), { code: "LOCK_CHANGED" });
+      io.fs.unlinkSync(installLock);
+      io.fs.writeFileSync(installLock, own, { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      release(paths.lock);
+      return { skipped: "LOCKED", reason: `${installLock} could not be taken over (${error.code ?? "unknown"})` };
+    }
+    const dead = claims[0] ?? null;
+    const steps = [];
+    let retry = null;
+    if (dead) {
+      const extra = { main: dead.main, revision: dead.revision };
+      if (io.fs.existsSync(paths.pause)) return failClosed({ ...extra, failed_step: "pause", reason: `${paths.pause} exists` }, { tookInstallLock: true });
+      try {
+        let receipt = null;
+        if (io.fs.existsSync(paths.receipt)) {
+          receipt = parse(String(io.fs.readFileSync(paths.receipt, "utf8")));
+          if (!plainObject(receipt)) throw new Error("the prerequisite receipt cannot be read");
+        }
+        if (receipt) { provision(io, paths, "rollback", SHA_RE.test(receipt.revision ?? "") ? receipt.revision : dead.revision); steps.push("rollback"); }
+      } catch (error) {
+        return failClosed({ ...extra, steps, failed_step: "rollback", reason: error.message }, { tookInstallLock: true });
+      }
+      if (!credentials) return failClosed({ ...extra, steps, failed_step: "restore", reason: "the coordinator credentials cannot be read" }, { tookInstallLock: true });
+      const restored = restoreRevision(io, credentials, paths, config?.pilot_repo, { revision: dead.revision, main: dead.main, installed: false });
+      steps.push(...restored.steps);
+      if (!restored.ok) return failClosed({ ...extra, steps, failed_step: "restore", reason: restored.reason }, { tookInstallLock: true });
+      const died = diedInstallRecord(paths, dead.main);
+      const record = `${JSON.stringify({ ...dead.claim, outcome: INSTALL_DIED, ok: false, pid, recovered_at: io.now().toISOString() })}\n`;
+      try {
+        if (io.fs.existsSync(died)) {
+          io.fs.writeFileSync(dead.file, record, { mode: 0o600 });
+          retry = false;
+        } else {
+          io.fs.writeFileSync(died, record, { flag: "wx", mode: 0o600 });
+          io.fs.unlinkSync(dead.file);
+          retry = true;
+        }
+        steps.push("claim");
+      } catch (error) {
+        return failClosed({ ...extra, steps, failed_step: "claim", reason: `the claim could not be set aside (${error.code ?? error.message})` }, { tookInstallLock: true });
+      }
+    }
+    if (!dead) {
+      // No claim: the install died before it claimed a main, so the host is
+      // as the installed revision left it. That is checked, not assumed.
+      try {
+        const receipt = parse(String(io.fs.readFileSync(paths.receipt, "utf8")));
+        if (!plainObject(receipt) || receipt.state !== "VERIFIED" || !SHA_RE.test(receipt.revision ?? "")) throw new Error("the prerequisite receipt is not VERIFIED");
+        for (const action of ["verify", "precondition"]) { provision(io, paths, action, receipt.revision); steps.push(action); }
+      } catch (error) {
+        return failClosed({ steps, failed_step: "check", reason: error.message }, { tookInstallLock: true });
+      }
+    }
+    release(installLock);
+    release(paths.lock);
+    const result = { ...base, ok: true, outcome: INSTALL_RECOVERED, steps,
+      ...(dead ? { main: dead.main, revision: dead.revision, retry } : {}),
+      reason: dead ? `${dead.revision} is installed again` : "the install died before it claimed a main; the installed revision verifies" };
+    return { result: await report(result) };
+  } finally {
+    try { io.fs.unlinkSync(marker); } catch { /* gone already */ }
+  }
 }

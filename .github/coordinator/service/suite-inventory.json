@@ -4734,7 +4734,7 @@
     "M15 W5: timer-install puts each card worker's timer on the host with its state directories and resident drop-ins; timer-remove takes them all off",
     "M15 W5: auto --worker N runs as card worker N, and a worker the config turns off skips",
     "M15 W5: no card run starts while the install lock is held",
-    "M15 W5: a card run never takes over an install lock whose holder died, and says so",
+    "M15 W5: a card run never takes over an install lock whose holder died; the timer start recovers it first and fails closed when it cannot check the host",
     "M15 W4: a landing lock whose holder died is taken over under a takeover marker, and a lock that changed hands or a takeover under way is left alone",
     "M15: a card a person merged at the head a landing updated it to counts as landed when that head holds the passed blobs, and not otherwise",
     "M15: with two workers a landing repair runs at the head a landing updated the pull request to, beside the other worker's run, which passes the live round over",
@@ -5005,6 +5005,14 @@
     "M16 Q7: a test file a runtime module imports is never a queue's to change",
     "M15 W5: a self-install holds the host-wide install lock, never takes another worker's, and keeps it with the run lock",
     "M15 W5: an install lock whose holder died is never taken over, and one whose kept reason could not be written stands the same way",
+    "install lock recovery: only a numeric pid that is gone is a dead holder",
+    "install lock recovery: an install that died mid-way is rolled back from its journal, R is put back, and N may install once more",
+    "install lock recovery: a VERIFIED receipt at N whose plan never ran is put back to R the same way",
+    "install lock recovery: N that dies a second time is not tried again",
+    "install lock recovery: an install that died before its claim leaves the host as it was, which is checked before the lock goes",
+    "install lock recovery: a busy host or a lock that changed is left for a later start",
+    "install lock recovery fails closed: a failed install that kept its pid, a rollback or restore that fails, a recovery that died",
+    "install lock recovery: the timer start recovers before anything else and runs no card",
     "SHU-322 mutation M30 install an owner-only path",
     "SHU-322 mutation M31 let code change the self-install policy",
     "SHU-322 mutation M32 read the policy from main",
@@ -34580,7 +34588,7 @@
       "capabilities": []
     },
     {
-      "name": "M15 W5: a card run never takes over an install lock whose holder died, and says so",
+      "name": "M15 W5: a card run never takes over an install lock whose holder died; the timer start recovers it first and fails closed when it cannot check the host",
       "capabilities": []
     },
     {
@@ -35685,6 +35693,38 @@
     },
     {
       "name": "M15 W5: an install lock whose holder died is never taken over, and one whose kept reason could not be written stands the same way",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: only a numeric pid that is gone is a dead holder",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: an install that died mid-way is rolled back from its journal, R is put back, and N may install once more",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a VERIFIED receipt at N whose plan never ran is put back to R the same way",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: N that dies a second time is not tried again",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: an install that died before its claim leaves the host as it was, which is checked before the lock goes",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a busy host or a lock that changed is left for a later start",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery fails closed: a failed install that kept its pid, a rollback or restore that fails, a recovery that died",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: the timer start recovers before anything else and runs no card",
       "capabilities": []
     },
     {
