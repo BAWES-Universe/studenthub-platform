@@ -66,7 +66,9 @@
       "SHU-916",
       "SHU-917",
       "SHU-923",
-      "SHU-924"
+      "SHU-924",
+      "SHU-930",
+      "SHU-931"
     ]
   },
   "adapter_pause_map": {},
@@ -11127,6 +11129,32 @@
       ],
       "revision_paths": [
         "packages/db/test/postgres-company-stores-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-930",
+      "authorization_ref": "SHU-930",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (C-15 candidate bank details journey, following SHU-917): one new db test drives a candidate adding and changing their own bank details on /profile/bank through review and confirm, and the bank details JSON API, through createGatewayServer with real cookie sessions over Postgres, with replay, stale, retired bank, invalid, denied and origin cases; test-only, no source change",
+      "initial_build_paths": [
+        "packages/db/test/postgres-bank-details-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-bank-details-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-931",
+      "authorization_ref": "SHU-931",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (A-02 staff warnings and tags journey, following SHU-917): one new db test drives operator staff warning a person, correcting a warning, and adding and removing tags on /workspace/people/<person>/lifecycle through createGatewayServer with real cookie sessions over Postgres, with notice email, stale, duplicate, invalid, denied and origin cases; test-only, no source change",
+      "initial_build_paths": [
+        "packages/db/test/postgres-person-lifecycle-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-person-lifecycle-acceptance.test.ts"
       ]
     }
   ],
