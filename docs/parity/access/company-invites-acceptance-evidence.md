@@ -39,7 +39,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 ## Output and run
 
 - Test: `packages/db/test/postgres-access-company-invites-acceptance.test.ts` (tokens `A2_ACCEPT_*`), in the existing `npm run test:db` group. Each test stands alone.
-- Fixture: the root-admin scope guard runs after migrations and before any fixture write, as in A6 (#925).
+- Fixture: a database of the suite's own (see the entry point above), which starts with no grant; the suite makes its own root admin at "this organization and its sub-companies".
 - Mutations: `packages/db/test/access-company-invites-acceptance-mutations.mjs` (discovered as a DB mutation script). It uses the exact failure classifier from #934: a mutant counts as killed only when the child exits normally with status 1, exactly one test fails, that failure is the named test's own `testCodeFailure` with `ERR_ASSERTION`, and its error line is the assertion the mutant targets. A setup or hook failure, a timeout, a signal, a spawn error or another test's failure is not a kill; a control run with a failing setup checks this. Seven mutants, all killed (author-run, locally):
   - an owner of this organization only is offered its sub-companies;
   - a grant at this organization only reaches its sub-companies;
