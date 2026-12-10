@@ -27,7 +27,7 @@ It has the same shape as the A-20 evidence (#934, `settled-acceptance-evidence.m
    - Amal's line is marked paid directly as fixture. In production the bank result files set it, which their own suites cover.
    - **Authorization under test** is only the real wiring: `operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, "finance")`, then the per-company settle decision.
 6. **Normal path** (`TRANSFERS_ACCEPT_NORMAL`):
-   - **List:** 101 transfers, 100 on page 1 (with `more`) and 1 on page 2. They are in exactly the expected order: December, November, October, September, then the older months. The deleted transfer and Outside Co's transfer appear nowhere. September's, October's, November's and December's status, period, line and person counts, company total and payment-received date are exact.
+   - **List:** 101 transfers, 100 on page 1 (with `more`) and 1 on page 2. They are in exactly the expected order: December, November, October, September, then the older months. The deleted transfer and Outside Co's transfer appear nowhere. September's, October's, November's and December's status, period, line and person counts and company total are exact. The payment-received date is checked only for its format (September has one, October and November have none) and for showing the same date in the HTML row; the test does not expect a particular calendar date.
    - **Filters:** each status returns exactly its transfers, and `complete` returns an empty page. These are 404: an unknown status, page 0, a repeated parameter and an unknown parameter.
    - **Detail:** September's detail equals its list entry, plus a salary total of 1.700, 1.000 paid so far and 1 of 2 lines paid. It lists both lines by person name, exactly (person, store, salary, billed, paid). Badr's line page returns the transfer's heading fields and that line.
    - **Not found (404):** Outside Co's transfer and its line, the deleted transfer, an unknown id, a line of another transfer, an unknown line and an extra path segment.
@@ -39,13 +39,13 @@ It has the same shape as the A-20 evidence (#934, `settled-acceptance-evidence.m
      - the bank payments link.
 
      Outside Co is absent.
-   - The nine tables the pages read are hashed before and after, and the hashes match.
+   - The nine tables the pages read are hashed before and after, and the hashes match. "Unchanged" in this note means those nine snapshotted tables, not the whole database.
 7. **Denied paths** (`TRANSFERS_ACCEPT_DENIED`): on the list, a filtered list, a detail and a line page, in HTML and JSON:
    - the operator admin without finance, operator staff, finance scoped to the operator organization only, a company's own finance user and a person with no grant get 404, with the same bytes as a transfer that does not exist;
    - signed out and an unknown session get the same 401;
    - a POST from Finance, the admin or a person, same-origin or cross-site, gets 405 `Allow: GET`.
 
-   The table hashes are unchanged.
+   The hashes of the nine snapshotted tables are unchanged.
 8. **Existing paths, run unchanged:** `apps/gateway/test/billing-finance-transfers-http.test.ts` and `packages/db/test/postgres-billing-finance-transfers.test.ts`.
 9. **Still needed:**
    - legacy parity against legacy's transfer list on real rows;
