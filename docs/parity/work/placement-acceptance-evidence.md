@@ -21,6 +21,7 @@ It has the same shape as the finance acceptance evidence (#948, #958, #964, #968
    - Each person has an hourly pay contract at each shop they are placed at. Placements are made by the work lane's own `PlacementService` as StudentHub staff (staff on root, subtree). Dates are counted from the database's Kuwait date:
      - Amal: Avenues from 60 to 31 days ago (before), Marina from 30 days ago to 5 days ahead (now), Avenues from 10 to 40 days ahead (coming up). Amal has no saved language.
      - Badr: Salmiya from 5 days ago with no end date. Badr's saved language is Arabic.
+     - The gateway sorts placements by the Kuwait date of its own clock, not the database's. Every placement edge is at least five days from the fixture's date, so the expected pages hold for any gateway date within five days of it. Each page read in the first test takes the gateway's Kuwait date just before and just after the request and asserts both are in that window, so a run across Kuwait midnight checks the same pages.
      - A person with no placement, and the staff member.
    - **Authorization under test** is only the real wiring: the session's person, and `PlacementService.mine` over `PostgresWorkPlacementStore`.
 6. **Normal path** (`WORK_PLACEMENT_ACCEPT_NORMAL`):

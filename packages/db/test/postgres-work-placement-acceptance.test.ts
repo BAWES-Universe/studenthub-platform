@@ -4,7 +4,7 @@ import { after, before, test, type TestContext } from "node:test";
 import type pg from "pg";
 import { PostgresAuthzStore, PostgresLoginStore } from "@studenthub/db";
 import { PostgresWorkPlacementStore } from "@studenthub/db/work";
-import { PlacementService } from "../../work/src/index.js";
+import { PlacementService, kuwaitDate } from "../../work/src/index.js";
 import { WORK_COPY } from "../../../apps/gateway/src/work/copy.js";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
@@ -37,6 +37,20 @@ const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 4
 const placed = {} as Record<"past" | "current" | "next" | "badr", string>;
 let today = "";
 const day = (offset: number) => new Date(Date.parse(`${today}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10);
+/**
+ * The gateway sorts placements into now, coming up and before by kuwaitDate(new Date()) on its own live clock, not by the
+ * fixture's `today`. Every placement edge is at least five days from `today` (now: day(-30) to day(5); coming up from
+ * day(10); before until day(-31); Badr from day(-5)), so the expected markup holds for any gateway date from day(-5) to
+ * day(5). This reads the gateway's Kuwait date just before and just after a page and checks both fall in that window, so
+ * a run across Kuwait midnight (or a fixture and gateway a day apart) still checks the same markup.
+ */
+async function onGatewayDay<T>(read: () => Promise<T>): Promise<T> {
+  const first = kuwaitDate(new Date());
+  const out = await read();
+  for (const seen of [first, kuwaitDate(new Date())])
+    assert.ok(seen >= day(-5) && seen <= day(5), `the gateway's Kuwait date ${seen} is within five days of the fixture's ${today}`);
+  return out;
+}
 
 /** Row count and an order-independent hash of every table the pages read. */
 async function snapshot(): Promise<Record<string, string>> {
@@ -128,7 +142,7 @@ test("WORK_PLACEMENT_ACCEPT_NORMAL a person sees where they work now, next and b
   const p = EN.placement;
   /** A page: 200, not cached, and nothing of anyone else's anywhere in the whole response. */
   const htmlOf = async (persona: Persona, path: string, never: readonly string[] = NEVER) => {
-    const res = await call(persona, path);
+    const res = await onGatewayDay(() => call(persona, path));
     assert.equal(res.status, 200, `${persona} opens ${path}`);
     assert.equal(res.headers.get("cache-control"), "no-store", `${path}: not cached`);
     const text = await res.text();
