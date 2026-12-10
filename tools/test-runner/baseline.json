@@ -169,7 +169,8 @@
     "dist/packages/db/test/postgres-pay-contract-safe-write.test.js",
     "dist/packages/db/test/postgres-pay-contracts.test.js",
     "dist/packages/db/test/postgres-profile-records.test.js",
-    "dist/packages/db/test/postgres-reference-catalogue.test.js"
+    "dist/packages/db/test/postgres-reference-catalogue.test.js",
+    "dist/packages/db/test/postgres-work-appeals-acceptance.test.js"
   ],
   "dbNodeTests": [
     "dist/packages/db/test/safe-write-store.test.js"
@@ -177,6 +178,7 @@
   "dbMutationTests": [
     "packages/db/test/bank-details-mutations.mjs",
     "packages/db/test/organization-deletion-guards-mutations.mjs",
-    "packages/db/test/safe-write-mutations.mjs"
+    "packages/db/test/safe-write-mutations.mjs",
+    "packages/db/test/work-appeals-acceptance-mutations.mjs"
   ]
 }
