@@ -23,7 +23,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //
 // The suite runs in a database of its own (helpers/isolated-import-database): created on the DATABASE_URL server,
 // proven new and empty, migrated, used by every fixture write, the login store and the gateway, and dropped afterwards.
-// Nothing outside that database is read or written, and teardown drops only it, after closing every pool.
+// Teardown drops only it, after closing every pool. This scopes the suite's own connections; it is not a claim
+// about anything else on that server.
 
 const URL = process.env.DATABASE_URL ?? "";
 const ROOT = "root";
