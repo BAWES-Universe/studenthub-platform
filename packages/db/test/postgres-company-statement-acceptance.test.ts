@@ -175,6 +175,20 @@ interface Member extends Totals { orgId: string; companyName: string }
 interface Currency extends Totals { currencyCode: string; members: Member[] }
 interface Entry { date: string; kind: string; invoiceNumber: string; creditNumber: string | null; orgId: string; companyName: string; currencyCode: string; amount: string }
 interface Statement { orgId: string; name: string; from: string; to: string; currencies: Currency[]; entries: Entry[] }
+/** The database's Kuwait date now. */
+const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d;
+/**
+ * A default-window read, whose end is the gateway's own Kuwait today: the date is read before and after it, and the read is
+ * repeated if Kuwait midnight fell in between, so the expected end is the date the gateway used. (A run across a month-end
+ * midnight still fails, because the documents then fall in the previous month.)
+ */
+async function onOneDay<T>(read: () => Promise<T>): Promise<[T, string]> {
+  for (;;) {
+    const before = await kuwaitToday();
+    const got = await read();
+    if ((await kuwaitToday()) === before) return [got, before];
+  }
+}
 async function statement(call: Call, persona: Persona, path: string): Promise<Statement> {
   const res = await call(persona, "application/json", "GET", path);
   assert.equal(res.status, 200, `${persona} reads ${path}`);
@@ -211,13 +225,16 @@ test("COMPANY_STATEMENT_ACCEPT_NORMAL a company's owners, finance, and StudentHu
   const entries = [...issued, ...paid, move("credit", no.credited, sultan, "1.250", "KWD", no.creditNote)];
   const thisMonth = { orgId: "P", name: "Sultan Co", from: month, to: today, currencies: [kwd, usd], entries };
   for (const persona of ["owner", "staff", "admin"] as const) {
-    assert.deepEqual(await statement(call, persona, P), thisMonth, `${persona}: this month by default, exactly`);
+    const [got, now] = await onOneDay(() => statement(call, persona, P));
+    assert.deepEqual(got, { ...thisMonth, to: now }, `${persona}: this month by default, exactly`);
     assert.deepEqual(await statement(call, persona, `${P}?from=${today}&to=${today}`), { ...thisMonth, from: today }, `${persona}: today alone`);
   }
   // A grant on the company itself does not reach its sub-company; a grant on the sub-company reads only the sub-company.
-  assert.deepEqual(await statement(call, "financeSelf", P), { ...thisMonth, currencies: [{ currencyCode: "KWD", ...totals("0.000", "13.805", "4.000", "1.250", "8.555"), members: [kwd.members[1]] }],
+  const [self, selfNow] = await onOneDay(() => statement(call, "financeSelf", P));
+  assert.deepEqual(self, { ...thisMonth, to: selfNow, currencies: [{ currencyCode: "KWD", ...totals("0.000", "13.805", "4.000", "1.250", "8.555"), members: [kwd.members[1]] }],
     entries: entries.filter((e) => e.orgId === "P") }, "finance on Sultan Co itself: Sultan Co only");
-  assert.deepEqual(await statement(call, "financeKids", C), { orgId: "C", name: "Sultan Kids", from: month, to: today,
+  const [kidsOwn, kidsNow] = await onOneDay(() => statement(call, "financeKids", C));
+  assert.deepEqual(kidsOwn, { orgId: "C", name: "Sultan Kids", from: month, to: kidsNow,
     currencies: [{ currencyCode: "KWD", ...totals("0.000", "2.500", "2.500", "0.000", "0.000"), members: [kwd.members[0]] }, usd],
     entries: entries.filter((e) => e.orgId === "C") }, "finance on Sultan Kids: Sultan Kids only");
   // After today, everything is the opening balance and there is no movement; before today there is nothing at all.
@@ -240,8 +257,8 @@ test("COMPANY_STATEMENT_ACCEPT_NORMAL a company's owners, finance, and StudentHu
     for (const word of NEVER) assert.equal(text.includes(word), false, `${path}: ${word} never shows`);
     return text;
   };
-  const html = await htmlOf(P);
-  assert.ok(html.includes(`<p>Sultan Co, ${longDate(month)} to ${longDate(today)}. Amounts owed for transfers of the company and its sub-companies.</p>`), "the heading");
+  const [html, htmlNow] = await onOneDay(() => htmlOf(P));
+  assert.ok(html.includes(`<p>Sultan Co, ${longDate(month)} to ${longDate(htmlNow)}. Amounts owed for transfers of the company and its sub-companies.</p>`), "the heading");
   assert.ok(html.includes(`<tr><td>Sultan Co</td><td>KWD 0.000</td><td>KWD 13.805</td><td>KWD 4.000</td><td>KWD 1.250</td><td>KWD 8.555</td></tr>`), "Sultan Co's KWD line");
   assert.ok(html.includes(`<tfoot><tr><th>Total</th><th>KWD 0.000</th><th>KWD 16.305</th><th>KWD 6.500</th><th>KWD 1.250</th><th>KWD 8.555</th></tr></tfoot>`), "the KWD total");
   assert.ok(html.includes(`<tr><td>Sultan Kids</td><td>USD 0.000</td><td>USD 1.500</td><td>USD 0.000</td><td>USD 0.000</td><td>USD 1.500</td></tr>`), "Sultan Kids' USD line");
