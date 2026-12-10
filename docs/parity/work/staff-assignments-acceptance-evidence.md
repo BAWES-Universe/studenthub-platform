@@ -2,7 +2,7 @@
 
 This is synthetic acceptance evidence for one built journey, against fixtures. It is **not release verification**. Row A-12 stays "built" in the release matrix until the separate release check signs it off.
 
-It has the same shape as the finance and C-10 to C-13 acceptance evidence, including GPT's strict mutant verdict, the shared disposable database and one helper for every page. It does not approve dispatch, parity, activation or release, and it does not switch the work lane on anywhere.
+It has the same shape as the finance and C-10 to C-13 acceptance evidence, including GPT's strict mutant verdict, the shared disposable database and one helper for the pages it reads. It does not approve dispatch, parity, activation or release, and it does not switch the work lane on anywhere.
 
 ## Template
 
@@ -40,7 +40,7 @@ It has the same shape as the finance and C-10 to C-13 acceptance evidence, inclu
    - A malformed company id gets 400; malformed log filters get 400.
    - Cross-site posts to place, decide and remove get 403. Signed out and an unknown session get 401 on placements and logs. GET on the place, decide and restore paths gets 405.
    - The hashes of the eight watched tables (`work_assignments`, `work_assignment_requests`, `work_sessions`, `work_decisions`, `work_events`, `principals`, `grants`, `login_sessions`) are unchanged across every denied call.
-   - Every page is checked whole through one helper: its status, `no-store`, and no trace of Other Co's shop.
+   - Pages read through the suite's `page` helper (every page on the two normal paths, and the denied pages above whose heading or message is quoted, except the cross-site ones) are checked whole: status, `no-store`, and no trace of Other Co's shop. The removal page for Other Co's owner and Amal is checked for its 404 status only, and the cross-site refusals for their 403 status and heading, through the raw request helper.
 9. **Existing paths, run unchanged:** `apps/gateway/test/work-pages.test.ts`.
 10. **Still needed:**
     - legacy parity against legacy's staff assignment and work log screens on real rows;
