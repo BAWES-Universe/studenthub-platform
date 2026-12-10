@@ -254,7 +254,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   const config = JSON.parse(fs.readFileSync(new URL("../config.json", import.meta.url), "utf8"));
   assert.equal(config.enable_dispatch, false);
   assert.deepEqual(Object.keys(config.dispatch_scope), ["issue_ids"]);
-  assert.deepEqual(config.dispatch_scope.issue_ids, ["SHU-871", "SHU-872", "SHU-873", "SHU-887", "SHU-901", "SHU-904", "SHU-905", "SHU-911", "SHU-912", "SHU-916", "SHU-917", "SHU-923", "SHU-924"], "SHU-224: the scope appends to the installed queue (SHU-312, Velocity A3): the installed SHU-871, SHU-872, SHU-873, SHU-887, SHU-901, SHU-904, SHU-905, SHU-911 and SHU-912 stay in order, and SHU-916 and SHU-917 (synthetic acceptance for the staff expense journey, A-14, and the company notes journey, O-06, each a test-only db test) are appended");
+  assert.deepEqual(config.dispatch_scope.issue_ids, ["SHU-871", "SHU-872", "SHU-873", "SHU-887", "SHU-901", "SHU-904", "SHU-905", "SHU-911", "SHU-912", "SHU-916", "SHU-917", "SHU-923", "SHU-924", "SHU-930", "SHU-931"], "SHU-224: the scope appends to the installed queue (SHU-312, Velocity A3): the installed SHU-871, SHU-872, SHU-873, SHU-887, SHU-901, SHU-904, SHU-905, SHU-911 and SHU-912 stay in order, and SHU-916 and SHU-917 (synthetic acceptance for the staff expense journey, A-14, and the company notes journey, O-06, each a test-only db test) are appended");
   const after = (id) => config.card_lanes.find((lane) => lane.id === id).after;
   // Only the real waits: the box keeps cards that share files apart by itself
   // (Velocity A), so no card waits on another just to stay off its files.
@@ -1247,7 +1247,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   assert.match(notedet, /the receipt API GET \/organization\/notes\/<orgId>\/receipts\/<ref> keeps its positive coverage/, "SHU-224: SHU-784 keeps the receipt API's positive coverage");
   assert.match(notedet, /no router, route order or permission change is made to make any of these pass/, "SHU-224: SHU-784 changes no router or permission to pass");
   for (const id of ["SHU-784", "SHU-785", "SHU-786", "SHU-796", "SHU-797", "SHU-802", "SHU-803", "SHU-804", "SHU-807", "SHU-808", "SHU-809"]) assert.ok(!queued.includes(id), `SHU-224: landed ${id} is not dispatched again`);
-  assert.deepEqual(config.card_lanes.slice(-44, -41).map((entry) => entry.id), ["SHU-784", "SHU-785", "SHU-786"], "SHU-224: the re-queued lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-46, -43).map((entry) => entry.id), ["SHU-784", "SHU-785", "SHU-786"], "SHU-224: the re-queued lanes stay where they were appended");
   // SHU-796 (pipeline card page, recruit, O-09/A-08 suggestion half; legacy
   // staff GET v1/suggestion/<id>) and SHU-797 (company contact page, access
   // A3; legacy staff GET v1/company-contact/<id>), agreed with GPT on desk
@@ -1274,7 +1274,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.doesNotMatch(contracts[id].brief, /git fetch|origin coordinator/, `SHU-224: ${id} never asks for the network`);
     assert.ok(!contracts[id].initial_build_paths.some((path) => path.startsWith("apps/gateway/src/routes/") || path.startsWith("apps/gateway/src/wiring/") || path.startsWith("packages/") || path.endsWith("routes-order.test.ts") || path === "apps/gateway/src/work/staff-pages.ts"), `SHU-224: ${id} adds no route, wiring or package change and stays off work/staff-pages.ts`);
   }
-  assert.deepEqual(config.card_lanes.slice(-41, -39).map((entry) => entry.id), ["SHU-796", "SHU-797"], "SHU-224: the first companion page lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-43, -41).map((entry) => entry.id), ["SHU-796", "SHU-797"], "SHU-224: the first companion page lanes stay where they were appended");
   // SHU-802 (company contract page, pay, O-12 detail half; legacy company
   // GET v1/contract/<id>), SHU-803 (request interview page, recruit; legacy
   // staff GET v1/interview-evaluation/<id>) and SHU-804 (background record
@@ -1300,7 +1300,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   assert.match(contracts["SHU-804"].acceptance, /the detail path is an HTML page only and has no JSON form/, "SHU-224: SHU-804 has no JSON detail");
   assert.match(contracts["SHU-803"].acceptance, /the internal note is shown only when the request page body's seesInternal is true/, "SHU-224: SHU-803 keeps the internal-note rule");
   assert.match(contracts["SHU-804"].acceptance, /no path segment ever names an owner/, "SHU-224: SHU-804 reads only the session's own records");
-  assert.deepEqual(config.card_lanes.slice(-39, -36).map((entry) => entry.id), ["SHU-802", "SHU-803", "SHU-804"], "SHU-224: the second companion page lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-41, -38).map((entry) => entry.id), ["SHU-802", "SHU-803", "SHU-804"], "SHU-224: the second companion page lanes stay where they were appended");
   // SHU-807 (company sign-up page, access, O-01 staff detail half; legacy
   // staff GET v1/companies/<id>), SHU-808 (request note page, recruit, A-08
   // sub-slice; legacy staff GET v1/notes/<id>) and SHU-809 (job application
@@ -1313,7 +1313,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   assert.match(contracts["SHU-807"].acceptance, /the page has no JSON form/, "SHU-224: SHU-807 has no JSON detail");
   assert.match(contracts["SHU-808"].acceptance, /\{ requestId, title, note \} where requestId and title are the request notes body.s and note is, unchanged, the NoteView .* and no other key \(no checklist, requiredRemaining, notes or cards\)/, "SHU-224: SHU-808 names its exact JSON shape");
   assert.match(contracts["SHU-809"].acceptance, /\{ job: \{ jobId, position, company, store \}, application \} where application is, unchanged, the ApplicationView .* and no other key/, "SHU-224: SHU-809 names its exact JSON shape");
-  assert.deepEqual(config.card_lanes.slice(-36, -33).map((entry) => entry.id), ["SHU-807", "SHU-808", "SHU-809"], "SHU-224: the staff detail page lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-38, -35).map((entry) => entry.id), ["SHU-807", "SHU-808", "SHU-809"], "SHU-224: the staff detail page lanes stay where they were appended");
   // SHU-811 (Finance transfer line page, A-18 companion; legacy admin
   // TransferCandidateController::actionView), SHU-812 (company transfer line
   // page, O-13 companion; legacy company TransferController::actionView) and
@@ -1330,7 +1330,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   assert.match(contracts["SHU-812"].acceptance, /\{ transfer: \{ transferId, orgId, companyName, periodStart, periodEnd, currencyCode, status \}, line \} where .* line is, unchanged, the CompanyTransferLine .* and no other key/, "SHU-224: SHU-812 names its exact JSON shape");
   assert.match(contracts["SHU-813"].acceptance, /\{ orgId, companyName, deleted, balances \} where .* and no other key \(no invoices, page, more or deletedOrgIds, and no other company's balance\)/, "SHU-224: SHU-813 names its exact JSON shape");
   assert.match(contracts["SHU-813"].acceptance, /when <orgId> is in deletedOrgIds the company is named as deleted \('\(deleted company\)'\) with no link/, "SHU-224: SHU-813 keeps the deleted company rule");
-  assert.deepEqual(config.card_lanes.slice(-33, -30).map((entry) => entry.id), ["SHU-811", "SHU-812", "SHU-813"], "SHU-224: the billing detail page lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-35, -32).map((entry) => entry.id), ["SHU-811", "SHU-812", "SHU-813"], "SHU-224: the billing detail page lanes stay where they were appended");
   // SHU-821 re-queues SHU-804 under a fresh id: SHU-804's run stopped after a
   // review that read its page as correct but held on two unpinned acceptance
   // cases, and coordinator/SHU-804 carries commits card-prepare never moves.
@@ -1513,10 +1513,10 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.match(contracts[id].acceptance, new RegExp(`on the ${list} now links to its page .*the test pins that link on the ${list}`), `SHU-224: ${id}'s list links to its page, pinned`);
     assert.doesNotMatch(contracts[id].acceptance + contracts[id].brief, /may link to its page|an optional link/, `SHU-224: ${id}'s list link is required, not optional`);
   }
-  assert.deepEqual(config.card_lanes.slice(-30, -28).map((entry) => entry.id), ["SHU-821", "SHU-824"], "SHU-224: the SHU-804 and SHU-807 re-queue lanes stay where they were appended");
-  assert.deepEqual(config.card_lanes.slice(-28, -26).map((entry) => entry.id), ["SHU-828", "SHU-829"], "SHU-224: the SHU-812 and SHU-813 re-queue lanes stay where they were appended");
-  assert.deepEqual(config.card_lanes.slice(-26, -25).map((entry) => entry.id), ["SHU-834"], "SHU-224: the SHU-821 re-queue lane stays where it was appended");
-  assert.deepEqual(config.card_lanes.slice(-25, -22).map((entry) => entry.id), ["SHU-842", "SHU-843", "SHU-844"], "SHU-224: the refill 7 companion page lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-32, -30).map((entry) => entry.id), ["SHU-821", "SHU-824"], "SHU-224: the SHU-804 and SHU-807 re-queue lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-30, -28).map((entry) => entry.id), ["SHU-828", "SHU-829"], "SHU-224: the SHU-812 and SHU-813 re-queue lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-28, -27).map((entry) => entry.id), ["SHU-834"], "SHU-224: the SHU-821 re-queue lane stays where it was appended");
+  assert.deepEqual(config.card_lanes.slice(-27, -24).map((entry) => entry.id), ["SHU-842", "SHU-843", "SHU-844"], "SHU-224: the refill 7 companion page lanes stay where they were appended");
   // SHU-849 (one company's ended placements), SHU-850 (one month of revenue in
   // one currency) and SHU-851 (one person's experience certificate for staff)
   // are new read-only companion pages, each adding one GET path to one
@@ -1557,7 +1557,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.match(item, /the handler adds no catch, error page or wiring of its own for this .* this test never uses the standalone handleIdCards harness/, `SHU-224: ${id} adds no handler-local error behavior`);
     assert.match(contracts[id].brief, /never add a catch, an error page or a wiring change to the handler only to make the standalone harness answer/, `SHU-224: ${id}'s guards forbid harness-only error handling`);
   }
-  assert.deepEqual(config.card_lanes.slice(-22, -19).map((entry) => entry.id), ["SHU-849", "SHU-850", "SHU-851"], "SHU-224: the refill 8 companion page lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-24, -21).map((entry) => entry.id), ["SHU-849", "SHU-850", "SHU-851"], "SHU-224: the refill 8 companion page lanes stay where they were appended");
   // SHU-855 re-queues SHU-849 under a fresh id: its run stopped when its change
   // to the shared staff gate left another mutation script's needle binding no
   // times. SHU-856 (one scheduled job of the operations page) and SHU-857 (one
@@ -1595,7 +1595,7 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     assert.match(contracts[id].acceptance, new RegExp(`on the ${list}(?:'s 'Roles:' line)? now links to its page .*the test pins that link on the ${list}`), `SHU-224: ${id}'s list links to its page, pinned`);
     assert.doesNotMatch(contracts[id].acceptance + contracts[id].brief, /may link to its page|an optional link/, `SHU-224: ${id}'s list link is required, not optional`);
   }
-  assert.deepEqual(config.card_lanes.slice(-19, -16).map((entry) => entry.id), ["SHU-855", "SHU-856", "SHU-857"], "SHU-224: the refill 9 lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-21, -18).map((entry) => entry.id), ["SHU-855", "SHU-856", "SHU-857"], "SHU-224: the refill 9 lanes stay where they were appended");
   // SHU-860 (one department of the candidate evaluation question bank, A-30),
   // SHU-861 (one invitation of a hiring request for staff, A-08) and SHU-862
   // (one applicant of a hiring request, A-08) are new read-only companion
@@ -1739,6 +1739,8 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
     ["SHU-917", "packages/db/test/postgres-company-notes-acceptance.test.ts", "NOTES_ACCEPT", ["PREVIEW_STORES_NOTHING", "CONFIRM_ONCE", "OPERATOR_STAFF", "INVALID", "DENIED", "ORIGIN"]],
     ["SHU-923", "packages/db/test/postgres-company-edit-acceptance.test.ts", "EDIT_ACCEPT", ["PREVIEW_STORES_NOTHING", "CONFIRM_ONCE", "STALE", "INVALID", "DENIED", "ORIGIN"]],
     ["SHU-924", "packages/db/test/postgres-company-stores-acceptance.test.ts", "STORES_ACCEPT", ["CREATE", "UPDATE", "REMOVE", "INVALID", "DENIED", "ORIGIN"]],
+    ["SHU-930", "packages/db/test/postgres-bank-details-acceptance.test.ts", "BANK_ACCEPT", ["ADD", "CHANGE_ONCE", "STALE", "INVALID", "DENIED", "ORIGIN"]],
+    ["SHU-931", "packages/db/test/postgres-person-lifecycle-acceptance.test.ts", "LIFECYCLE_ACCEPT", ["WARN", "CORRECT_AND_STALE", "TAG_REMOVE", "INVALID", "DENIED", "ORIGIN"]],
   ]) {
     const lane = config.card_lanes.find((entry) => entry.id === id), contract = contracts[id];
     assert.equal(lane.after, undefined, `SHU-224: ${id} waits on nothing`);
@@ -1762,10 +1764,12 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   }
   // SHU-911 (staff leave, A-14), SHU-912 (marketing campaigns, A-22),
   // SHU-916 (staff expenses, A-14), SHU-917 (company notes, O-06),
-  // SHU-923 (company details edit, O-03) and SHU-924 (company stores, O-05)
+  // SHU-923 (company details edit, O-03), SHU-924 (company stores, O-05),
+  // SHU-930 (candidate bank details, C-15) and SHU-931 (staff warnings and
+  // tags, A-02)
   // carry no exemption: no case may name another case's principal, staff
   // member, company, session or record, and every case makes its own.
-  for (const [id, prefix] of [["SHU-911", "LEAVE_ACCEPT"], ["SHU-912", "CAMPAIGN_ACCEPT"], ["SHU-916", "EXPENSE_ACCEPT"], ["SHU-917", "NOTES_ACCEPT"], ["SHU-923", "EDIT_ACCEPT"], ["SHU-924", "STORES_ACCEPT"]]) {
+  for (const [id, prefix] of [["SHU-911", "LEAVE_ACCEPT"], ["SHU-912", "CAMPAIGN_ACCEPT"], ["SHU-916", "EXPENSE_ACCEPT"], ["SHU-917", "NOTES_ACCEPT"], ["SHU-923", "EDIT_ACCEPT"], ["SHU-924", "STORES_ACCEPT"], ["SHU-930", "BANK_ACCEPT"], ["SHU-931", "LIFECYCLE_ACCEPT"]]) {
     const acceptance = contracts[id].acceptance;
     assert.doesNotMatch(acceptance, /\b(?:staff member|principal|org-owner|outsider|session|company|admin|leave|campaign|record) of \(\d\)/, `SHU-224: ${id} never reuses another case's fixture, not even with a "never" exemption`);
     const cases = acceptance.split(new RegExp(`\\(\\d\\) ${prefix}_`)).slice(1);
@@ -1784,18 +1788,24 @@ test("SHU-224: committed scope is pinned to the current card lanes while dispatc
   assert.match(contracts["SHU-917"].acceptance, /carries a synthetic SAFE_WRITE_SIGNING_KEY \(base64 of 32 bytes\); without it the notes page answers 503/, "SHU-224: SHU-917 signs its notes with a synthetic key");
   assert.match(contracts["SHU-923"].acceptance, /carries a synthetic SAFE_WRITE_SIGNING_KEY \(base64 of 32 bytes\); without it the edit forms are disabled/, "SHU-224: SHU-923 signs its edits with a synthetic key");
   assert.match(contracts["SHU-924"].acceptance, /\(5\) STORES_ACCEPT_DENIED:.*a fresh recruiter of that company \(role recruiter, scope self, on it\) opens the stores page .* with 200 but its create, update and remove each answer 404/, "SHU-224: SHU-924's recruiters read but never write");
+  assert.match(contracts["SHU-930"].acceptance, /carries the same synthetic values as the landed acceptance tests and a synthetic SAFE_WRITE_SIGNING_KEY \(base64 of 32 bytes\); without it \/profile\/bank answers 404/, "SHU-224: SHU-930 signs its bank details with a synthetic key");
+  assert.match(contracts["SHU-930"].acceptance, /the full IBAN appears nowhere in either page, and after the review the candidate's candidate_bank_details and audit rows .* deep-equal the read before it: a review stores nothing/, "SHU-224: SHU-930's review masks the IBAN and stores nothing");
+  assert.match(contracts["SHU-930"].acceptance, /a refused origin never uses up the review/, "SHU-224: SHU-930's refused origin leaves the review usable");
+  assert.match(contracts["SHU-931"].acceptance, /the second's is not..*no person_warning_notices or email_outbox row/, "SHU-224: SHU-931 queues a notice only for a confirmed address");
+  assert.match(contracts["SHU-931"].acceptance, /\(5\) LIFECYCLE_ACCEPT_DENIED:.*the person themself, a fresh principal whose only grant is role staff, scope self, on root, and a fresh company admin .* each get 404/, "SHU-224: SHU-931 refuses everyone but operator staff with 404");
   assert.match(contracts["SHU-912"].acceptance, /\(5\) CAMPAIGN_ACCEPT_DENIED:.*404 with the 'Not found' page, never 401 or 403/, "SHU-224: SHU-912's outsiders get 404, not 401 or 403");
   assert.match(contracts["SHU-912"].acceptance, /\(6\) CAMPAIGN_ACCEPT_ORIGIN: the staff check runs before the origin check, so this case uses a fresh operator staff member/, "SHU-224: SHU-912's origin case needs a staff session");
   assert.match(contracts["SHU-905"].acceptance, /\(4\) REFDATA_ACCEPT_DENIED:.*a fresh operator staff member created in this case \(a fresh principal whose only grant is role staff, scope self, on the operator organization, with its own fresh session, never the staff member of \(3\)\) replaying the root admin's rendered intent/, "SHU-224: SHU-905's denied case creates its own operator staff member");
-  assert.deepEqual(queued, ["SHU-871", "SHU-872", "SHU-873", "SHU-887", "SHU-901", "SHU-904", "SHU-905", "SHU-911", "SHU-912", "SHU-916", "SHU-917", "SHU-923", "SHU-924"]);
-  assert.deepEqual(config.card_lanes.slice(-9, -8).map((entry) => entry.id), ["SHU-901"], "SHU-224: the refill 13 lane stays where it was appended");
-  assert.deepEqual(config.card_lanes.slice(-8, -6).map((entry) => entry.id), ["SHU-904", "SHU-905"], "SHU-224: the refill 14 lanes stay where they were appended");
-  assert.deepEqual(config.card_lanes.slice(-6, -4).map((entry) => entry.id), ["SHU-911", "SHU-912"], "SHU-224: the refill 15 lanes stay where they were appended");
-  assert.deepEqual(config.card_lanes.slice(-4, -2).map((entry) => entry.id), ["SHU-916", "SHU-917"], "SHU-224: the refill 16 lanes stay where they were appended");
-  assert.deepEqual(config.card_lanes.slice(-2).map((entry) => entry.id), ["SHU-923", "SHU-924"], "SHU-224: the refill 17 lanes are appended last");
-  assert.deepEqual(config.card_lanes.slice(-10, -9).map((entry) => entry.id), ["SHU-887"], "SHU-224: the refill 12 lane stays where it was appended");
-  assert.deepEqual(config.card_lanes.slice(-13, -10).map((entry) => entry.id), ["SHU-871", "SHU-872", "SHU-873"], "SHU-224: the refill 11 lanes stay where they were appended");
-  assert.deepEqual(config.card_lanes.slice(-16, -13).map((entry) => entry.id), ["SHU-860", "SHU-861", "SHU-862"], "SHU-224: the refill 10 lanes stay where they were appended");
+  assert.deepEqual(queued, ["SHU-871", "SHU-872", "SHU-873", "SHU-887", "SHU-901", "SHU-904", "SHU-905", "SHU-911", "SHU-912", "SHU-916", "SHU-917", "SHU-923", "SHU-924", "SHU-930", "SHU-931"]);
+  assert.deepEqual(config.card_lanes.slice(-11, -10).map((entry) => entry.id), ["SHU-901"], "SHU-224: the refill 13 lane stays where it was appended");
+  assert.deepEqual(config.card_lanes.slice(-10, -8).map((entry) => entry.id), ["SHU-904", "SHU-905"], "SHU-224: the refill 14 lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-8, -6).map((entry) => entry.id), ["SHU-911", "SHU-912"], "SHU-224: the refill 15 lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-6, -4).map((entry) => entry.id), ["SHU-916", "SHU-917"], "SHU-224: the refill 16 lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-4, -2).map((entry) => entry.id), ["SHU-923", "SHU-924"], "SHU-224: the refill 17 lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-2).map((entry) => entry.id), ["SHU-930", "SHU-931"], "SHU-224: the refill 18 lanes are appended last");
+  assert.deepEqual(config.card_lanes.slice(-12, -11).map((entry) => entry.id), ["SHU-887"], "SHU-224: the refill 12 lane stays where it was appended");
+  assert.deepEqual(config.card_lanes.slice(-15, -12).map((entry) => entry.id), ["SHU-871", "SHU-872", "SHU-873"], "SHU-224: the refill 11 lanes stay where they were appended");
+  assert.deepEqual(config.card_lanes.slice(-18, -15).map((entry) => entry.id), ["SHU-860", "SHU-861", "SHU-862"], "SHU-224: the refill 10 lanes stay where they were appended");
   assert.match(contracts["SHU-749"].acceptance, /\(2\) ORGCON_COMPANY_TERMS: the page shows only the company's side of each contract/, "SHU-224: SHU-749's page shows only the company's terms");
   assert.equal(contracts["SHU-641"].brief, contracts["SHU-636"].brief.replace(/\bSHU-(635|636)\b/g, (id) => ({ "SHU-635": "SHU-640", "SHU-636": "SHU-641" })[id]).replace(contracts["SHU-636"].acceptance.replace(/\bSHU-(635|636)\b/g, (id) => ({ "SHU-635": "SHU-640", "SHU-636": "SHU-641" })[id]), contracts["SHU-641"].acceptance), "SHU-224: SHU-641's brief is SHU-636's with only the ids and the re-queue sentence changed");
   assert.doesNotMatch(contracts["SHU-581"].brief + contracts["SHU-581"].acceptance, /waits on SHU-576/, "SHU-224: SHU-581 does not wait on the landed rules card");
