@@ -3,25 +3,27 @@ import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { PostgresAuthzStore, PostgresLoginStore, runMigrations } from "@studenthub/db";
+import { PostgresAuthzStore, PostgresLoginStore } from "@studenthub/db";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
 import { errorPage } from "../../../apps/gateway/src/shell/error-pages.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic acceptance evidence for release row A-28, platform operations (/platform/operations and
 // /platform/operations/jobs/<name>). It is not release verification: the row stays "built" until the separate release
 // check signs it off.
 //
-// The page shows the whole platform's job runs and email outbox, so the journey runs in a PostgreSQL schema of its own
-// (search_path set on every connection, the runtime's included), migrated from empty and dropped afterwards: every run,
-// message and attempt the page counts is one this suite wrote. The real gateway (createGatewayServer over
+// The page shows the whole platform's job runs and email outbox, so the journey runs in a database of its own
+// (helpers/isolated-import-database), proven new and empty, migrated, and dropped afterwards even if setup or a close
+// fails: every run, message and attempt the page counts is one this suite wrote. The real gateway (createGatewayServer over
 // createRuntimeLoginFromEnv, cookie sessions in login_sessions, grants in PostgreSQL) serves it with the clock pinned.
 // An admin at the operator organization sees the platform go from never run, to healthy, to four things needing
 // attention, job by job; everyone else, and every request the page does not serve, gets the not-found answer.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
-const SCHEMA = `ops_platform_${randomUUID().replaceAll("-", "")}`;
-const URL = BASE_URL && `${BASE_URL}${BASE_URL.includes("?") ? "&" : "?"}options=${encodeURIComponent(`-c search_path=${SCHEMA}`)}`;
+/** This run's own database (helpers/isolated-import-database), set in before(); every connection uses only it. */
+let URL = "";
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
 const ROOT = "root";
 const ORIGIN = "https://studenthub.test.invalid";
 const PAGE = "/platform/operations";
@@ -32,19 +34,23 @@ const ago = (ms: number) => new Date(NOW - ms);
 const SECRET = "Private heading for the operations journey";
 
 type Persona = "admin" | "staff" | "companyAdmin" | "nobody";
-let admin: pg.Pool, pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore;
+let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore;
 const who = {} as Record<Persona, string>;
 const sessions = {} as Record<Persona | "unknown", string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 
 before(async () => {
   if (!BASE_URL) throw Error("DATABASE_URL is required to run the db suite");
-  admin = new pg.Pool({ connectionString: BASE_URL });
-  await admin.query(`CREATE SCHEMA ${SCHEMA}`);
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
+  // The drop is registered the moment the database exists, before anything else can fail; the helper proves the pool
+  // reaches that new, empty database before it migrates, and every fixture write, the login store and the gateway use
+  // only its exact URL.
+  db = await isolatedImportDatabase(BASE_URL, "a28", (drop) => { dropDb = drop; }, "operations_acceptance_");
+  pool = db.pool;
+  URL = db.own(db.url);
+  assert.deepEqual((await pool.query("SELECT (SELECT count(*)::int FROM job_runs) AS runs, (SELECT count(*)::int FROM email_outbox) AS messages, (SELECT count(*)::int FROM email_attempts) AS attempts")).rows,
+    [{ runs: 0, messages: 0, attempts: 0 }], "the suite's own database starts with no job run, message or attempt");
   authz = new PostgresAuthzStore(pool);
-  logins = new PostgresLoginStore({ connectionString: URL });
+  logins = new PostgresLoginStore({ connectionString: db.own(URL) });
   await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
   const company = "company-operations";
   await authz.upsertOrganization(createOrganization({ id: company, name: "Company", parentId: ROOT } as never));
@@ -59,13 +65,13 @@ before(async () => {
   sessions.unknown = token();
 });
 after(async () => {
-  await logins?.close?.(); await pool?.end();
-  if (admin) { await admin.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`); await admin.end(); }
+  // Close the login store, then drop the suite's own database (which ends its pool), even if the close fails.
+  try { await logins?.close?.(); } finally { await dropDb?.(); }
 });
 
 async function gateway(t: TestContext) {
   const env: NodeJS.ProcessEnv = {
-    DATABASE_URL: URL, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    DATABASE_URL: db!.own(URL), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,

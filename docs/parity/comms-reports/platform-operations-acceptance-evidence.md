@@ -14,11 +14,12 @@ The plan was proposed on #393 (comment 7595149000), in the same shape as the A-2
    - These run through `createGatewayServer` over `createRuntimeLoginFromEnv`, with cookie sessions and grants in PostgreSQL.
    - The production job-runs and email-outbox stores and the job registry's lateness rule are used. The operations service is never called directly.
 5. **Fixture:**
-   - **Isolation:** the page counts every job run, message and attempt in the database, so the journey runs in a PostgreSQL schema of its own.
-     - The schema is migrated from empty.
-     - `search_path` is set through the connection string's `options` on every connection, the runtime gateway's included, as `postgres-email-delivery-summary` does.
-     - The schema is dropped afterwards, even when setup fails.
-     - Every row the page counts is one this suite wrote.
+   - **Database:** the page counts every job run, message and attempt in the database, so the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
+     - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
+     - The suite then checks it holds no job run, message or attempt.
+     - Every fixture write, the login store and the gateway use only that database's exact URL.
+     - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
+     - Every row the page counts is one this suite wrote. Nothing in the shared database is read or written.
    - **Clock:** pinned to 2031-03-12 09:00 UTC (12:00 Kuwait).
    - **People:** a root admin, root staff, an admin of a company, a person with no grant, an unknown session and a signed-out visitor.
    - **No writes:** job runs, messages, attempts, leases and the audit table are compared before and after each read.
@@ -114,7 +115,7 @@ The plan was proposed on #393 (comment 7595149000), in the same shape as the A-2
     - keep a person's grants after they are taken back.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-platform-operations-acceptance.test.js` gives 2/2 on three runs against the same database. Each run leaves no schema behind.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-platform-operations-acceptance.test.js` gives 2/2 on each of two runs. Each run uses a new database of its own and leaves no database behind.
   - `DATABASE_URL=… node packages/db/test/platform-operations-acceptance-mutations.mjs` gives 25/25 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
