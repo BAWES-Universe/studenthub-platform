@@ -62,7 +62,7 @@ The plan was proposed on #393 (comment 7594204009), in the same shape as the C-0
      - The JSON change and remove answer `{"error":"not_found"}`.
      - Sara's own list holds none of Noor's records.
    - **Only this site:**
-     - For the HTML remove, another Origin (sent as same-origin), no Origin, and this Origin marked cross-site each get the same 403 page.
+     - In HTML, another Origin (sent as same-origin) on an add gets the 403 page, and a remove with no Origin or with this Origin marked cross-site gets the same 403 page.
      - For the JSON create, two of those three are sampled, another Origin and cross-site. Each gets 403 `{"error":"forbidden"}`.
    - **Not the page's form:**
      - an owner field, a repeated field, a body on remove and a JSON body to the page each come back to `?error=invalid_profile_record`;
