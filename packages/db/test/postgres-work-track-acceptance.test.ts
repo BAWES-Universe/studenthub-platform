@@ -183,7 +183,9 @@ test("WORK_TRACK_ACCEPT_NORMAL a person clocks in and out with their location, d
   assert.deepEqual((({ deleted, delete_reason, ended_at }) => ({ deleted, delete_reason, ended_at }))((await rows("amal")).find((r) => r.id === mistake.id)!),
     { deleted: true, delete_reason: "discarded by the person", ended_at: null }, "the mistaken session is discarded, kept and marked");
 
-  // Forgotten hours: yesterday 09:00 to 11:15 Kuwait time, with a note.
+  // Forgotten hours: yesterday 09:00 to 11:15 Kuwait time, with a note. The date is read again first, so "yesterday" and the
+  // refused cases below are relative to the Kuwait date when they are posted.
+  today = await kuwaitToday();
   const manual = { startedAt: `${day(-1)}T09:00`, endedAt: `${day(-1)}T11:15`, note: "Forgot to clock in" };
   await done("amal", "manual", manual, "added");
   const logged = (await rows("amal")).find((r) => r.source === "manual")!;
