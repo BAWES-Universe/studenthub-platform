@@ -32,6 +32,7 @@ const mutations = [
   ["switch the spike email from a cross-site request", "STAT_ACCEPT_NORMAL", http, postGuard, postGuard.replace(' || req.headers["sec-fetch-site"] === "cross-site"', "")],
   ["accept a switch with extra fields", "STAT_ACCEPT_NORMAL", http, 'if (keys.length !== 1 || keys[0] !== "email")', 'if (keys[0] !== "email")'],
   ["never turn the spike email off", "STAT_ACCEPT_NORMAL", spike, "DELETE FROM firing_spike_subscriptions WHERE principal_id = $1", "SELECT $1::text"],
+  ["turn the spike email off for everyone", "STAT_ACCEPT_NORMAL", spike, "DELETE FROM firing_spike_subscriptions WHERE principal_id = $1", "DELETE FROM firing_spike_subscriptions WHERE $1::text IS NOT NULL"],
   ["let anyone signed in read statistics", "STAT_ACCEPT_DENIED", http, "if (!service || !person || !allowed || (", "if (!service || !person || ("],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",

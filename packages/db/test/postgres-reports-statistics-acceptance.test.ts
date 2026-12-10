@@ -27,7 +27,7 @@ const NAME = "Firing & Sons <Main>";
 const FIRINGS = "/workspace/statistics/firings";
 const MAP_KEYS = ["companies", "day", "months", "spikeEmail", "status"];
 
-type Persona = "admin" | "staff" | "finance" | "company" | "person" | "unknown";
+type Persona = "admin" | "staff" | "bystander" | "finance" | "company" | "person" | "unknown";
 let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore;
 let grantedRootAdmin: string | undefined;
 const who = {} as Record<Exclude<Persona, "unknown">, string>;
@@ -61,20 +61,24 @@ before(async () => {
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: URL });
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
-  for (const key of ["staff", "finance", "company", "person"] as const) who[key] = await principal(key);
+  for (const key of ["staff", "bystander", "finance", "company", "person"] as const) who[key] = await principal(key);
   // A database holds one root admin. Use the one there is (it must be at subtree); otherwise grant one and take it back after.
   const existing = (await pool.query<{ principal_id: string; scope: string }>("SELECT principal_id, scope FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
   if (existing && existing.scope !== "subtree") throw Error(`this database's root admin holds scope "${existing.scope}", not "subtree"; run the A-25 acceptance suite on a database whose root admin is at subtree or has none`);
   if (existing) who.admin = existing.principal_id;
   else { who.admin = grantedRootAdmin = await principal("admin"); await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); }
-  await authz.grantMany(who.staff, [{ orgId: ROOT, role: "staff", scope: "subtree" }]);
+  for (const key of ["staff", "bystander"] as const) await authz.grantMany(who[key], [{ orgId: ROOT, role: "staff", scope: "subtree" }]);
   await authz.grantMany(who.finance, [{ orgId: ROOT, role: "finance", scope: "subtree" }]);
+  // The company admin: an admin grant at a company of the suite's own (no parent, so root's children are unchanged).
+  const company = `${TAG}-company-${randomUUID()}`;
+  await authz.upsertOrganization(createOrganization({ id: company, name: "Statistics company" }));
+  await authz.grantMany(who.company, [{ orgId: company, role: "admin", scope: "subtree" }]);
   for (const key of Object.keys(who) as (keyof typeof who)[]) { sessions[key] = token(); await logins.sessions.put({ id: sessions[key], personId: who[key] }); }
   sessions.unknown = token();
 });
 after(async () => {
   if (grantedRootAdmin) await authz.revokeMany(grantedRootAdmin, [{ orgId: ROOT, role: "admin" }] as never);
-  if (who.staff) await authz.revokeMany(who.staff, [{ orgId: ROOT, role: "staff" }] as never);
+  for (const key of ["staff", "bystander"] as const) if (who[key]) await authz.revokeMany(who[key], [{ orgId: ROOT, role: "staff" }] as never);
   if (who.finance) await authz.revokeMany(who.finance, [{ orgId: ROOT, role: "finance" }] as never);
   await logins?.close?.(); await pool?.end();
 });
@@ -154,7 +158,8 @@ test("STAT_ACCEPT_NORMAL staff read statistics and the firing hit map with known
   assert.equal(map.day, DAY);
   assert.deepEqual(map.months, MONTHS);
   assert.equal(map.spikeEmail, false, "a new staff member does not get the spike email");
-  const ours = map.companies.filter(r => r.orgId.startsWith(TAG));
+  // The company admin's own company is a top-level company too; the journey's companies are the "-org-" ones.
+  const ours = map.companies.filter(r => r.orgId.startsWith(`${TAG}-org-`));
   assert.deepEqual(ours.map(r => r.orgId).sort(), [main.id, quiet.id].sort(), "only top-level live companies are rows");
   const expected = [5, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 4];
   const levels = ["danger", null, "warning", null, null, null, null, null, null, null, null, "danger"];
@@ -186,6 +191,11 @@ test("STAT_ACCEPT_NORMAL staff read statistics and the firing hit map with known
     await res.arrayBuffer();
   }
 
+  // A second staff member is subscribed throughout, so turning one person's email off must leave theirs alone.
+  const bystander = await call("bystander", FIRINGS, { method: "POST", body: "email=on" });
+  assert.deepEqual([bystander.status, await bystander.json()], [200, { status: "ok", spikeEmail: true }]);
+  assert.equal(await subscribed(who.bystander), 1);
+
   // The spike email: refused from anywhere but the site itself, and refused with anything but one email=on|off field.
   const count = await subscriptions();
   for (const [origin, site] of [["https://elsewhere.test.invalid", undefined], [null, "same-origin"], [ORIGIN, "cross-site"]] as const) {
@@ -214,8 +224,13 @@ test("STAT_ACCEPT_NORMAL staff read statistics and the firing hit map with known
   const off = await call("staff", FIRINGS, { method: "POST", body: "email=off" });
   assert.deepEqual([off.status, await off.json()], [200, { status: "ok", spikeEmail: false }]);
   assert.equal(await subscribed(who.staff), 0);
+  assert.equal(await subscribed(who.bystander), 1, "turning one person's email off leaves everyone else's on");
   assert.equal(await subscriptions(), count);
   assert.equal((await hitMap(call, "staff")).spikeEmail, false);
+  assert.equal((await hitMap(call, "bystander")).spikeEmail, true);
+  const done = await call("bystander", FIRINGS, { method: "POST", body: "email=off" });
+  assert.deepEqual([done.status, await done.json()], [200, { status: "ok", spikeEmail: false }]);
+  assert.equal(await subscribed(who.bystander), 0);
 
   // Other methods are not allowed.
   const put = await call("staff", FIRINGS, { method: "PUT" });

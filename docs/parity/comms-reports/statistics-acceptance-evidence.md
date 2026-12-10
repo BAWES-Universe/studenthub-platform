@@ -58,13 +58,13 @@ The plan was proposed on #393 (comment 7556810270). It has the same shape as the
        - an empty body.
      - `email=on` from HTML gets a 303 to the map and writes the staff member's one row. The map then says `spikeEmail: true` and offers to turn it off.
      - Turning it on again keeps exactly one row.
-     - `email=off` removes the row, and the database total returns to where it started.
+     - `email=off` removes the row, and the database total returns to where it started. A second staff member, subscribed throughout, stays subscribed until they turn their own email off (CodeRabbit review on #960).
    - A PUT gets 405 `Allow: GET, POST`.
 7. **Denied paths** (`STAT_ACCEPT_DENIED`):
    - These callers get 404 with the same bytes as a signed-out request using the same method:
      - an unknown session;
      - a person with no grant;
-     - a company admin;
+     - a company admin (an admin grant at a company of the suite's own, with no parent, so root's children are unchanged);
      - operator finance (not staff).
    - This covers statistics, the hit map, a company's detail and the staff report, in HTML and JSON, for both GET and POST.
    - A cross-site POST from finance is the same 404, because authorization comes before the origin check.
@@ -81,7 +81,7 @@ The plan was proposed on #393 (comment 7556810270). It has the same shape as the
 ## Output and run
 
 - **Test:** `packages/db/test/postgres-reports-statistics-acceptance.test.ts` (tokens `STAT_ACCEPT_*`). Its `postgres-` name puts it in the existing `npm run test:db` group, so no runner change is needed.
-- **Mutations:** `packages/db/test/reports-statistics-acceptance-mutations.mjs`. All 12 are killed, each by assertion in the named test:
+- **Mutations:** `packages/db/test/reports-statistics-acceptance-mutations.mjs`. All 13 are killed, each by assertion in the named test:
   - mark a month at exactly twice the average as danger;
   - mark a month at exactly the average as warning;
   - show thirteen months;
@@ -93,10 +93,11 @@ The plan was proposed on #393 (comment 7556810270). It has the same shape as the
   - switch the spike email from a cross-site request;
   - accept a switch with extra fields;
   - never turn the spike email off;
+  - turn the spike email off for everyone;
   - let anyone signed in read statistics.
 - **Equivalent mutant, recorded with the reason:** dropping the hit map's lower date bound is not a mutant here, because the month list filter leaves out the same rows.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
   - `DATABASE_URL=… node --test dist/packages/db/test/postgres-reports-statistics-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
-  - `DATABASE_URL=… node packages/db/test/reports-statistics-acceptance-mutations.mjs` gives 12/12 killed.
+  - `DATABASE_URL=… node packages/db/test/reports-statistics-acceptance-mutations.mjs` gives 13/13 killed.
 - No product source, routes, wiring, packages or matrix rows changed. No production data, credentials or hosts are used. Universe is untouched.
