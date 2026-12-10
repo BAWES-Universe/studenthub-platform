@@ -25,7 +25,7 @@ The plan was proposed on #393 (comment 7594204009), in the same shape as the C-0
      - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
      - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - Two new people, Noor and Sara, each with a session, and an unknown session.
-   - Every write is checked against `candidate_profile_records` and the `profile_record.*` rows in `authorization_mutation_audit`.
+   - The compared state is each person's records in `candidate_profile_records` as kind and state, in the order made, and their `profile_record.*` operations in `authorization_mutation_audit`, in order. Record fields are checked on the pages and in the JSON, not in that comparison.
    - No catalogue entry is used (education is a school that isn't listed), so nothing depends on the catalogue.
 6. **Normal path** (`BACKGROUND_ACCEPT_NORMAL`):
    - **Empty page:** the page shows four empty sections and their forms.
@@ -41,7 +41,7 @@ The plan was proposed on #393 (comment 7594204009), in the same shape as the C-0
    - **The JSON** holds exactly what was entered: years as numbers, and the blank end year left out.
    - **Writes:** four rows and four `profile_record.create` audit rows.
    - **Record page:** the experience page's role, employer, years, state and dates are exact.
-   - **Refused entries** come back on the page with the exact reason, the person's draft kept and the form open. Nothing is written for any of them:
+   - **Refused entries** come back on the page with the exact reason, the person's draft kept and the form open. Afterwards Noor still has exactly four records (the count is what is compared):
      - a duplicate skill " excel " gets 409;
      - an end year before the start gets 400;
      - a `javascript:` link gets 400;
@@ -62,11 +62,12 @@ The plan was proposed on #393 (comment 7594204009), in the same shape as the C-0
      - The JSON change and remove answer `{"error":"not_found"}`.
      - Sara's own list holds none of Noor's records.
    - **Only this site:**
-     - another Origin (sent as same-origin), no Origin, and this Origin marked cross-site each get 403, the same page in HTML and `{"error":"forbidden"}` in JSON.
+     - For the HTML remove, another Origin (sent as same-origin), no Origin, and this Origin marked cross-site each get the same 403 page.
+     - For the JSON create, two of those three are sampled, another Origin and cross-site. Each gets 403 `{"error":"forbidden"}`.
    - **Not the page's form:**
      - an owner field, a repeated field, a body on remove and a JSON body to the page each come back to `?error=invalid_profile_record`;
      - a JSON create with an owner field gets 400.
-   - **Nothing else writes:** nothing more is written for Noor, and nothing for Sara.
+   - **What is compared afterwards:** Noor's and Sara's records (kind and state) and their `profile_record.*` audit operations are unchanged from before the denied checks.
 8. **Existing paths, run unchanged:**
    - `apps/gateway/test/profile-records-http.test.ts`
    - `packages/profile-records/test/records.test.ts`
