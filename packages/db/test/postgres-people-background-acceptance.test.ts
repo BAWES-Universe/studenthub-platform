@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { PostgresAuthzStore, PostgresLoginStore, principalAuditRef, runMigrations } from "@studenthub/db";
+import { PostgresAuthzStore, PostgresLoginStore, principalAuditRef } from "@studenthub/db";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
 import { createRuntimeProfileRecordsFromEnv } from "../../../apps/gateway/src/profile-records-runtime.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic acceptance evidence for release row C-03, a person's education, experience, skills and links
 // (/profile/background, its add, remove and restore forms, the record pages and the /profile/records JSON). It is not
@@ -17,7 +18,10 @@ import { createRuntimeProfileRecordsFromEnv } from "../../../apps/gateway/src/pr
 // two new people. Every write is checked against candidate_profile_records and the profile_record audit rows; every
 // refusal is checked to write nothing. No catalogue entry is used, so nothing depends on the shared catalogue.
 
-const URL = process.env.DATABASE_URL ?? "";
+const BASE_URL = process.env.DATABASE_URL ?? "";
+/** This run's own database (helpers/isolated-import-database), set in before(); every connection uses only it. */
+let URL = "";
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
 const ROOT = "root";
 const ORIGIN = "https://studenthub.test.invalid";
 const TAG = `bgacc-${randomUUID().slice(0, 8)}`;
@@ -30,11 +34,15 @@ const sessions = {} as Record<Persona, string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 
 before(async () => {
-  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
+  if (!BASE_URL) throw Error("DATABASE_URL is required to run the db suite");
+  // The suite runs in a database of its own on the DATABASE_URL server. The drop is registered the moment it exists,
+  // before anything else can fail; the helper proves the pool reaches that new, empty database before it migrates, and
+  // every fixture write, the login store and the gateway use only its exact URL.
+  db = await isolatedImportDatabase(BASE_URL, "c03", (drop) => { dropDb = drop; }, "background_acceptance_");
+  pool = db.pool;
+  URL = db.own(db.url);
   authz = new PostgresAuthzStore(pool);
-  logins = new PostgresLoginStore({ connectionString: URL });
+  logins = new PostgresLoginStore({ connectionString: db.own(URL) });
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
   for (const key of ["noor", "sara"] as const) {
     who[key] = `${TAG}-${key}-${randomUUID()}`;
@@ -43,11 +51,14 @@ before(async () => {
   }
   sessions.unknown = token();
 });
-after(async () => { await logins?.close?.(); await pool?.end(); });
+after(async () => {
+  // Close the login store, then drop the suite's own database (which ends its pool), even if the close fails.
+  try { await logins?.close?.(); } finally { await dropDb?.(); }
+});
 
 async function gateway(t: TestContext) {
   const env: NodeJS.ProcessEnv = {
-    DATABASE_URL: URL, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    DATABASE_URL: db!.own(URL), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,

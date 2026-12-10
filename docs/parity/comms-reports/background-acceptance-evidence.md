@@ -19,9 +19,14 @@ The plan was proposed on #393 (comment 7594204009), in the same shape as the C-0
    - These run through `createGatewayServer` over `createRuntimeLoginFromEnv`, with the production profile records runtime (`createRuntimeProfileRecordsFromEnv`) and cookie sessions in `login_sessions`, over a migrated PostgreSQL fixture.
    - The profile records service and store are never called directly.
 5. **Fixture:**
+   - **Database:** the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
+     - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
+     - Every fixture write, the login store and the gateway use only that database's exact URL.
+     - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
+     - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - Two new people, Noor and Sara, each with a session, and an unknown session.
    - Every write is checked against `candidate_profile_records` and the `profile_record.*` rows in `authorization_mutation_audit`.
-   - No catalogue entry is used (education is a school that isn't listed), so nothing depends on the shared catalogue.
+   - No catalogue entry is used (education is a school that isn't listed), so nothing depends on the catalogue.
 6. **Normal path** (`BACKGROUND_ACCEPT_NORMAL`):
    - **Empty page:** the page shows four empty sections and their forms.
    - **Adding from the forms:** each form gives 303 to `?saved=<kind>#<kind>` with `no-store`. The four entries are:
@@ -94,7 +99,7 @@ The plan was proposed on #393 (comment 7594204009), in the same shape as the C-0
     - take the last of a repeated form field.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-background-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-background-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
   - `DATABASE_URL=… node packages/db/test/people-background-acceptance-mutations.mjs` gives 12/12 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
