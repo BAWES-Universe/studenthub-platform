@@ -32,9 +32,10 @@ It has the same shape as the finance and C-10 to C-12 acceptance evidence, inclu
    - The list shows exactly her one appeal with "Raised <today>", "Being looked at" and her reason.
    - Every page is checked whole through one helper: its status, `no-store`, and none of Badr's shop or reason or the staff-only correction reason (and none of Amal's shop on Badr's page).
 7. **Denied paths** (`WORK_APPEALS_ACCEPT_DENIED`):
-   - The appeal form for her approved hours, for either of Badr's sessions, for another day, or for a bad date gives the same 404 page as hours that do not exist.
-   - Posting an appeal on her approved hours or on either of Badr's sessions gives the same 404 page.
-   - Badr's appeal gives Amal the same 404 page as an appeal that does not exist; Badr still sees it in his own list.
+   - The "hours not found" page is pinned once: a made-up session answers 404 with that heading. The checks below compare response bodies only (not status) against that page.
+   - The appeal form for her approved hours, for either of Badr's sessions, for another day, or for a bad date returns exactly that page's body.
+   - Posting an appeal on her approved hours or on either of Badr's sessions returns exactly that page's body.
+   - The "appeal not found" page is pinned the same way (a made-up appeal answers 404 with that heading); Badr's appeal returns exactly that page's body to Amal. Badr still sees it in his own list.
    - A malformed list page gets 400. A cross-site post gets 403. Signed out and an unknown session get 401 on the list, a post and an appeal page. A POST to an appeal page gets 405.
    - The hashes of the seven watched tables (`work_appeals`, `work_appeal_updates`, `work_sessions`, `work_decisions`, `principals`, `grants`, `login_sessions`) are unchanged across every denied call.
 8. **Existing paths, run unchanged:** `apps/gateway/test/work-pages.test.ts`.
