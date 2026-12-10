@@ -7,6 +7,12 @@ on:
     # coordinator spends a review round on it (config ci_before_review).
     branches: [main, "coordinator/**"]
 
+concurrency:
+  # A newer push to the same pull request supersedes this run; main and
+  # coordinator pushes are keyed by commit, so they are never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
