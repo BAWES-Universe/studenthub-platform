@@ -30,8 +30,8 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
    - **Confirmation:**
      - `/profile` with that cookie shows the exact "Save confirmed" notice and the new name, and clears the cookie (`Max-Age=0`, same attributes).
      - Without the cookie there is no notice.
-   - **Replay:** the same form posted again with the same value is 303 and writes nothing more.
-   - **Refused values:** each is a 400 with the form offered again and the exact reason, and none is written:
+   - **Replay:** the same form posted again with the same value is 303. Noor's `profile.safe_write` audit count stays at 1 (the count is what is compared).
+   - **Refused values:** each is a 400 with the form offered again and the exact reason. Afterwards Noor's profile row (name, gender, birth date, phone, objective, introduction) and her audit count are unchanged:
      - a one-word name;
      - a birth date in 2999;
      - 1990-02-30;
@@ -42,8 +42,8 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
      - The first saves.
      - The second gets 409 "This value changed since you opened the form…", showing the current value and keeping the draft on a new form.
      - The first form's spent token with yet another value gets 409 "This save attempt contains a different change…".
-     - Only the first value is written.
-   - **Phone:** Noor saves a phone number. Sara saving the same number gets 400 "This contact value is not available.", and nothing is written for Sara.
+     - Afterwards Noor's profile row holds the first value and her audit count is one more, from the first save only.
+   - **Phone:** Noor saves a phone number. Sara saving the same number gets 400 "This contact value is not available.", and Sara's `profile.safe_write` audit count stays at 0. Only that audit count is compared here, not Sara's profile row.
 7. **Denied paths** (`SELFEDIT_ACCEPT_DENIED`):
    - **Sign in:** signed out and an unknown session get the same 401 "Sign in again to continue safely." page, byte for byte, for the form and for the save.
    - **Wrong token:**
@@ -59,7 +59,7 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
      - a missing value gets 400.
    - **Other methods:** PUT and GET on the save path, and POST and DELETE on the form path, each get 404. A field that cannot be edited has no form (404).
    - **Confirmation cookie:** Noor's cookie shown with Sara's session, and Noor's cookie with a changed signature, each show no confirmation.
-   - **Nothing else writes:** only Noor's one real save wrote an audit row. That save set her objective to "Learn" and left her introduction and every other field unchanged. Nothing was written for Sara.
+   - **What is compared afterwards:** Noor's audit count is one more than before the denied checks, from her one real save. Her profile row equals the earlier row with only the objective set to "Learn", so her introduction and the other compared fields are unchanged. Sara's profile row and audit count are unchanged.
 8. **Existing paths, run unchanged:**
    - `apps/gateway/test/profile-browser-edit-http.test.ts`
    - `apps/gateway/test/web-ui.test.ts`
