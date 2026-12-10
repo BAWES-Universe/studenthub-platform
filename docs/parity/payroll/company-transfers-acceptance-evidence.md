@@ -43,7 +43,7 @@ It has the same shape as the A-20, A-18 and A-17 evidence (#934, #948, #958), in
    - **Not found (404):**
      - for the owner: the deleted transfer, Outside Co's transfer and line, an unknown id, a line of another transfer, an unknown line and an extra path segment;
      - for Sultan Co's own finance: Sultan Kids' transfer and line.
-   - **Company side only:** no JSON or HTML answer contains `candidateTotal`, `personId`, `hourlyRate`, `calculation`, any person's amount, the rate, the note, or Outside Co's name or shop.
+   - **Company side only:** every JSON answer read, and the whole of each HTML page checked (the list, September's transfer and Amal's line page, each also asserted 200 and `no-store`), contains none of `candidateTotal`, `personId`, `hourlyRate`, `calculation`, any person's amount, the rate, the note, or Outside Co's name or shop.
    - **HTML,** matched on whole cells:
      - September's and Sultan Kids' October list rows;
      - the Invoices link;

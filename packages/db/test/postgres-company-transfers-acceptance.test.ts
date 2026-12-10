@@ -196,17 +196,24 @@ test("COMPANY_TRANSFERS_ACCEPT_NORMAL a company's owners, finance, and StudentHu
     assert.equal((await call(persona, "application/json", "GET", path)).status, 404, `${persona} ${path}: not found`);
 
   // The HTML, matched on whole cells, with nothing of the person's side.
-  const html = await (await call("owner")).text();
-  for (const word of NEVER) assert.equal(html.includes(word), false, `the list page: ${word} never shows`);
+  /** An HTML page: 200, not cached, and nothing of the person's side anywhere in the whole response. */
+  const htmlOf = async (path: string) => {
+    const res = await call("owner", "text/html", "GET", path);
+    assert.equal(res.status, 200, `the owner opens ${path}`);
+    assert.equal(res.headers.get("cache-control"), "no-store", `${path}: not cached`);
+    const text = await res.text();
+    for (const word of NEVER) assert.equal(text.includes(word), false, `${path}: ${word} never shows`);
+    return text;
+  };
+  const html = await htmlOf(P);
   assert.ok(html.includes(`<tr><td><a href="${P}/${ids.september}">${longDate("2026-09-01")} to ${longDate("2026-09-30")}</a></td><td>Sultan Co</td><td>2</td><td>KWD 6.500</td><td>Received, paying salaries (payment received ${longDate(september.paymentReceivedOn!)})</td></tr>`), "September row");
   assert.ok(html.includes(`<tr><td><a href="${P}/${ids.kidsOctober}">${longDate("2026-10-01")} to ${longDate("2026-10-31")}</a></td><td>Sultan Kids</td><td>1</td><td>KWD 1.750</td>`), "Sultan Kids' October row");
   assert.ok(html.includes(`<a href="/organization/invoices/P">Invoices</a>`), "the invoices link");
-  const page = await (await call("owner", "text/html", "GET", `${P}/${ids.september}`)).text();
-  for (const word of NEVER) assert.equal(page.includes(word), false, `the transfer page: ${word} never shows`);
+  const page = await htmlOf(`${P}/${ids.september}`);
   assert.ok(page.includes(`<p>Amount: KWD 6.500 for 2 people.</p>`), "the amount");
   assert.ok(page.includes(`<tr><td>Amal Synthetic</td><td>Avenues</td><td>5 h 15 min</td><td>KWD 4.000</td><td>Paid</td></tr>`), "Amal's paid line");
   assert.ok(page.includes(`<tr><td>Badr Synthetic</td><td>Marina</td><td></td><td>KWD 2.500</td><td>Not paid yet</td></tr>`), "Badr's unpaid line");
-  const linePage = await (await call("owner", "text/html", "GET", `${P}/${ids.september}/lines/${lineIds.amal}`)).text();
+  const linePage = await htmlOf(`${P}/${ids.september}/lines/${lineIds.amal}`);
   assert.ok(linePage.includes(`<dl><dt>Store</dt><dd>Avenues</dd><dt>Worked</dt><dd>5 h 15 min</dd><dt>Amount</dt><dd>KWD 4.000</dd><dt>Status</dt><dd>Paid</dd></dl>`), "Amal's line page");
   assert.deepEqual(await snapshot(), stored, "reading the pages wrote nothing to the ten tables they read");
 });
