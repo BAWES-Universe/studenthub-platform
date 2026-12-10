@@ -3,9 +3,10 @@ import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { PostgresAuthzStore, PostgresLoginStore, runMigrations, safeWritePrincipalRef } from "@studenthub/db";
+import { PostgresAuthzStore, PostgresLoginStore, safeWritePrincipalRef } from "@studenthub/db";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic acceptance evidence for release row C-02, a person's safe self edits (/profile/edit/<field>, its save and
 // the confirmation on /profile). It is not release verification: the row stays "built" until the separate release
@@ -16,7 +17,10 @@ import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runti
 // own signed token, follows the redirect to their profile and sees the confirmation. Every save is checked against
 // person_profiles and the profile.safe_write audit rows; every refusal is checked to write nothing.
 
-const URL = process.env.DATABASE_URL ?? "";
+const BASE_URL = process.env.DATABASE_URL ?? "";
+/** This run's own database (helpers/isolated-import-database), set in before(); every connection uses only it. */
+let URL = "";
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
 const ROOT = "root";
 const ORIGIN = "https://studenthub.test.invalid";
 const KEY = Buffer.alloc(32, 23).toString("base64");
@@ -32,11 +36,15 @@ const sessions = {} as Record<Persona, string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 
 before(async () => {
-  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
+  if (!BASE_URL) throw Error("DATABASE_URL is required to run the db suite");
+  // The suite runs in a database of its own on the DATABASE_URL server. The drop is registered the moment it exists,
+  // before anything else can fail; the helper proves the pool reaches that new, empty database before it migrates, and
+  // every fixture write, the login store and the gateway use only its exact URL.
+  db = await isolatedImportDatabase(BASE_URL, "c02", (drop) => { dropDb = drop; }, "selfedit_acceptance_");
+  pool = db.pool;
+  URL = db.own(db.url);
   authz = new PostgresAuthzStore(pool);
-  logins = new PostgresLoginStore({ connectionString: URL });
+  logins = new PostgresLoginStore({ connectionString: db.own(URL) });
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
   for (const key of ["noor", "sara"] as const) {
     who[key] = `${TAG}-${key}-${randomUUID()}`;
@@ -45,11 +53,14 @@ before(async () => {
   }
   sessions.unknown = token();
 });
-after(async () => { await logins?.close?.(); await pool?.end(); });
+after(async () => {
+  // Close the login store, then drop the suite's own database (which ends its pool), even if the close fails.
+  try { await logins?.close?.(); } finally { await dropDb?.(); }
+});
 
 async function gateway(t: TestContext) {
   const env: NodeJS.ProcessEnv = {
-    DATABASE_URL: URL, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    DATABASE_URL: db!.own(URL), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`, SAFE_WRITE_SIGNING_KEY: KEY,
@@ -93,7 +104,7 @@ const save = (call: Call, persona: Persona | null, field: string, form: [string,
   call(persona, `/profile/edit/${field}/save`, { method: "POST", body: form, ...options });
 /** What a person's profile row and safe-write audit hold now. */
 async function stored(persona: "noor" | "sara") {
-  const row = (await pool.query("SELECT display_name, gender, birth_date::text AS birth_date, phone FROM person_profiles WHERE principal_id = $1", [who[persona]])).rows[0] ?? null;
+  const row = (await pool.query("SELECT display_name, gender, birth_date::text AS birth_date, phone, objective, introduction FROM person_profiles WHERE principal_id = $1", [who[persona]])).rows[0] ?? null;
   const audits = (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM authorization_mutation_audit WHERE target_principal_ref = $1 AND operation = 'profile.safe_write'", [safeWritePrincipalRef(who[persona])])).rows[0]!.n;
   return { row, audits };
 }
@@ -115,7 +126,7 @@ test("SELFEDIT_ACCEPT_NORMAL a person opens a field, saves it with the form's to
   assert.equal(saved.headers.get("referrer-policy"), "no-referrer");
   const notice = saved.headers.get("set-cookie") ?? "";
   assert.match(notice, /^studenthub_profile_notice=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}; Max-Age=120; Path=\/profile; HttpOnly; SameSite=Strict; Secure$/);
-  assert.deepEqual((await stored("noor")), { row: { display_name: name, gender: null, birth_date: null, phone: null }, audits: 1 });
+  assert.deepEqual((await stored("noor")), { row: { display_name: name, gender: null, birth_date: null, phone: null, objective: null, introduction: null }, audits: 1 });
 
   // Following the redirect: the profile confirms the save once, shows the new name, and clears the cookie.
   const pair = notice.split(";")[0]!;
@@ -149,14 +160,14 @@ test("SELFEDIT_ACCEPT_NORMAL a person opens a field, saves it with the form's to
   const none = await save(call, "noor", "gender", [["token", radio.token]]);
   assert.equal(none.status, 400);
   assert.ok(none.text.includes("Choose one of the available options."));
-  assert.deepEqual(await stored("noor"), { row: { display_name: name, gender: null, birth_date: null, phone: null }, audits: 1 }, "no refused value was written");
+  assert.deepEqual(await stored("noor"), { row: { display_name: name, gender: null, birth_date: null, phone: null, objective: null, introduction: null }, audits: 1 }, "no refused value was written");
 
   // Choices and dates save too.
   const female = await save(call, "noor", "gender", [["token", (await open(call, "noor", "gender")).token], ["value", "female"]]);
   assert.equal(female.status, 303);
   const born = await save(call, "noor", "birthDate", [["token", (await open(call, "noor", "birthDate")).token], ["value", "1999-04-30"]]);
   assert.equal(born.status, 303);
-  assert.deepEqual(await stored("noor"), { row: { display_name: name, gender: "female", birth_date: "1999-04-30", phone: null }, audits: 3 });
+  assert.deepEqual(await stored("noor"), { row: { display_name: name, gender: "female", birth_date: "1999-04-30", phone: null, objective: null, introduction: null }, audits: 3 });
 
   // Two forms open at once: the second save finds the value changed, keeps the first, and shows both.
   const a = await open(call, "noor", "displayName"), b = await open(call, "noor", "displayName");
@@ -170,7 +181,7 @@ test("SELFEDIT_ACCEPT_NORMAL a person opens a field, saves it with the form's to
   const different = await save(call, "noor", "displayName", [["token", a.token], ["value", `Noor Gamma ${WORD}`]]);
   assert.equal(different.status, 409);
   assert.ok(different.text.includes("This save attempt contains a different change. Review your draft before saving again."));
-  assert.deepEqual(await stored("noor"), { row: { display_name: `Noor Alpha ${WORD}`, gender: "female", birth_date: "1999-04-30", phone: null }, audits: 4 });
+  assert.deepEqual(await stored("noor"), { row: { display_name: `Noor Alpha ${WORD}`, gender: "female", birth_date: "1999-04-30", phone: null, objective: null, introduction: null }, audits: 4 });
 
   // A phone number belongs to one person: a second person is told only that it is not available.
   const phone = `+9655${String(Math.floor(Math.random() * 1e7)).padStart(7, "0")}`;
@@ -230,6 +241,8 @@ test("SELFEDIT_ACCEPT_DENIED a save needs the person's own live session, their o
     assert.equal(page.status, 200);
     assert.ok(!page.text.includes("profile-notice-heading"), `${persona} sees no confirmation`);
   }
-  assert.equal((await stored("noor")).audits, before.audits + 1, "only Noor's own save wrote");
+  const saved = await stored("noor");
+  assert.equal(saved.audits, before.audits + 1, "only Noor's own save wrote");
+  assert.deepEqual(saved.row, { ...before.row!, objective: "Learn" }, "the valid save set the objective and nothing else; the introduction is unchanged");
   assert.deepEqual(await stored("sara"), sara, "nothing was written for Sara");
 });

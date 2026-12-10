@@ -14,9 +14,14 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
    - These run through `createGatewayServer(createRuntimeLoginFromEnv(env).application)` with `SAFE_WRITE_SIGNING_KEY`, cookie sessions in `login_sessions`, over a migrated PostgreSQL fixture.
    - The browser edit service, the profile store and the token signer are never called directly. The test reads the token from the form, as a browser would.
 5. **Fixture:**
+   - **Database:** the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
+     - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
+     - Every fixture write, the login store and the gateway use only that database's exact URL.
+     - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
+     - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - Two new people, Noor and Sara, each with a session, and an unknown session.
    - Every save is checked against the person's `person_profiles` row and their `profile.safe_write` rows in `authorization_mutation_audit`.
-   - The phone number is random for each run. Nothing outside the two people is read or written.
+   - The phone number is random for each run.
 6. **Normal path** (`SELFEDIT_ACCEPT_NORMAL`):
    - **Save:** Noor opens the name form and posts it back with its token and a new name.
      - The answer is 303 to `/profile#field-displayName`, with `no-store` and `no-referrer`.
@@ -54,7 +59,7 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
      - a missing value gets 400.
    - **Other methods:** PUT and GET on the save path, and POST and DELETE on the form path, each get 404. A field that cannot be edited has no form (404).
    - **Confirmation cookie:** Noor's cookie shown with Sara's session, and Noor's cookie with a changed signature, each show no confirmation.
-   - **Nothing else writes:** only Noor's one real save wrote an audit row, and nothing was written for Sara.
+   - **Nothing else writes:** only Noor's one real save wrote an audit row. That save set her objective to "Learn" and left her introduction and every other field unchanged. Nothing was written for Sara.
 8. **Existing paths, run unchanged:**
    - `apps/gateway/test/profile-browser-edit-http.test.ts`
    - `apps/gateway/test/web-ui.test.ts`
@@ -91,7 +96,7 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
     - trust a confirmation cookie without its signature.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-self-edit-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-self-edit-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
   - `DATABASE_URL=… node packages/db/test/people-self-edit-acceptance-mutations.mjs` gives 15/15 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
