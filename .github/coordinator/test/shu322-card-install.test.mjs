@@ -994,10 +994,11 @@ test("Velocity A3: an install main has ready holds new card starts until the hos
   const carried = JSON.parse(host.files.get(autoClaim(PATHS, N, stopped)).text);
   assert.deepEqual(carried, { card: stopped, revision: R, outcome: "STOPPED", ok: false, land: null, carried_from: R });
   assert.equal(host.files.has(autoClaim(PATHS, N, PRIOR[0])), false, "a card that never ran has nothing to carry");
-  // A claim already at N is left as it is.
+  // A claim already at N that is not the carry of the one at R is left as
+  // it is, and the carry stops: what ran is not known.
   host.put(autoClaim(PATHS, N, PRIOR[0]), "{\"card\":\"kept\"}", { mode: 0o600 });
   host.put(autoClaim(PATHS, R, PRIOR[0]), "{\"card\":\"old\"}", { mode: 0o600 });
-  assert.deepEqual(carryClaims(host.io, PATHS, R, N, PRIOR), []);
+  assert.throws(() => carryClaims(host.io, PATHS, R, N, [PRIOR[0]]), /is not the carry of its claim/);
   assert.equal(host.files.get(autoClaim(PATHS, N, PRIOR[0])).text, "{\"card\":\"kept\"}");
   assert.equal(revisionClaim(PATHS, R, "SHU-1"), autoClaim(PATHS, R, "SHU-1"), "the install names claims as card-run does");
   // A claim with no outcome whose writer is gone (a run that died before its
@@ -1007,6 +1008,58 @@ test("Velocity A3: an install main has ready holds new card starts until the hos
   host.put(autoClaim(PATHS, R, reporter), JSON.stringify(died), { mode: 0o600 });
   assert.deepEqual(carryClaims(host.io, PATHS, R, N, [reporter]), [reporter]);
   assert.deepEqual(JSON.parse(host.files.get(autoClaim(PATHS, N, reporter)).text), { ...died, carried_from: R });
+});
+
+// GPT #393 AMEND: an appended install that died in its carry, was
+// recovered (R put back, claim set aside) and is retried finds what the
+// first carry left at N. Every case runs on its own disposable host.
+test("Velocity A3: an install interrupted in its carry reuses a complete carried claim and fails closed on any other", async () => {
+  const stopped = PRIOR.at(-1);
+  const atR = { card: stopped, revision: R, outcome: "STOPPED", ok: false, land: null };
+  const interrupted = (target) => {
+    const host = fakeHost({ landedQueue: false, mainConfig: appended() });
+    host.put(autoClaim(PATHS, R, stopped), JSON.stringify(atR), { mode: 0o600 });
+    if (target !== undefined) host.put(autoClaim(PATHS, N, stopped), target, { mode: 0o600 });
+    const queue = [...PRIOR, ...NEW_IDS];
+    const prepare = { branch: { action: "create" }, card: { action: "move-to-todo" } };
+    host.plan = { id: PRIOR[0], queue, next: { id: PRIOR[0] }, busy: [], prepare,
+      queued: queue.map((id) => ({ id, prepare: id === stopped ? { refused: "CARD_RUN_BRANCH_DIVERGED", reason: "moved" } : prepare })) };
+    return host;
+  };
+  const failsClosed = (host, out, target) => {
+    assert.equal(out.outcome, "INSTALL_FAILED", JSON.stringify(out));
+    assert.notEqual(out.ok, true, "an ambiguous carry is never a success");
+    assert.equal(out.failed_step, "carry");
+    assert.equal(out.steps.includes("plan"), false, "the plan check is not reached");
+    assert.ok(host.files.has(PATHS.pause), "card runs are paused");
+    assert.equal(host.files.get(autoClaim(PATHS, N, stopped))?.text, target, "what the first carry left is kept for the owner");
+  };
+  // (a) The first carry published its claim whole: it is reused and counted,
+  // so the plan check does not ask the stopped card to prepare again.
+  const complete = `${JSON.stringify({ ...atR, carried_from: R })}\n`;
+  const reused = interrupted(complete);
+  const out = await autoRun({ io: reused.io, paths: PATHS });
+  assert.equal(out.outcome, "INSTALLED", JSON.stringify(out));
+  assert.ok(out.steps.includes("carry") && out.steps.includes("plan"));
+  assert.equal(reused.files.get(autoClaim(PATHS, N, stopped)).text, complete, "a complete carry is reused as it is");
+  assert.equal(reused.files.has(PATHS.pause), false);
+  // (b) A partial record, or a whole one that is not the carry of R's claim,
+  // is a state the install cannot read: it fails closed.
+  for (const target of [complete.slice(0, 20), JSON.stringify({ ...atR, outcome: "PASS", carried_from: R }), "{}"]) {
+    const host = interrupted(target);
+    failsClosed(host, await autoRun({ io: host.io, paths: PATHS }), target);
+  }
+  // The copy is published whole: an install that dies between the write and
+  // the rename leaves no claim at N, and no temporary file is left behind.
+  const torn = interrupted();
+  const rename = torn.fs.renameSync;
+  torn.fs.renameSync = (from, to) => {
+    if (to === autoClaim(PATHS, N, stopped)) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    return rename(from, to);
+  };
+  const died = await autoRun({ io: torn.io, paths: PATHS });
+  failsClosed(torn, died, undefined);
+  assert.deepEqual([...torn.files.keys()].filter((file) => file.includes(".carry")), []);
 });
 
 test("M11 C7: every module the root install tools import, at any depth, is owner-only or installable", () => {

@@ -560,22 +560,41 @@ function planCheck(io, paths, queue) {
 
 // Velocity A3: a card's timer claim at a revision, as card-run.mjs names it
 // (autoClaim). An appended queue installs at N with each of its cards' claims
-// at R copied to N, so a card that ran at R is not run again at N. A claim
-// already at N is left as it is.
+// at R copied to N, so a card that ran at R is not run again at N.
+// Each copy is published whole: written beside its name and renamed onto it,
+// so an install that dies in the carry leaves either no claim at N or a
+// complete one. A claim already at N (an install of N that died after its
+// carry and was recovered, then retried) is reused only when it is exactly
+// the carry of the claim at R; any other claim there is a state the install
+// cannot read, so the carry throws and the install fails closed.
 export const revisionClaim = (paths, revision, id) => path.join(paths.stateDir, `card-run-auto-${revision}-${id}.json`);
 export function carryClaims(io, paths, revision, main, queue) {
   const carried = [];
   for (const id of queue) {
     const from = revisionClaim(paths, revision, id);
     const to = revisionClaim(paths, main, id);
-    if (!io.fs.existsSync(from) || io.fs.existsSync(to)) continue;
-    const text = String(io.fs.readFileSync(from, "utf8"));
-    const claim = parse(text);
+    if (!io.fs.existsSync(from)) continue;
+    const claim = parse(String(io.fs.readFileSync(from, "utf8")));
     if (!plainObject(claim)) throw new Error(`the claim of ${id} at ${revision} cannot be read`);
     // A claim with no outcome is carried too: the host was idle for this
     // install, which waits for a run still reporting (hostBusyReasons), so
     // its run is gone, and the card stays stopped at N as it was at R.
-    io.fs.writeFileSync(to, `${JSON.stringify({ ...claim, carried_from: revision })}\n`, { flag: "wx", mode: 0o600 });
+    const copy = { ...claim, carried_from: revision };
+    if (io.fs.existsSync(to)) {
+      if (!isDeepStrictEqual(parse(String(io.fs.readFileSync(to, "utf8"))), copy)) {
+        throw new Error(`the claim of ${id} at ${main} is not the carry of its claim at ${revision}, so what ran is not known`);
+      }
+      carried.push(id);
+      continue;
+    }
+    const next = `${to}.${process.pid}.carry`;
+    try {
+      io.fs.writeFileSync(next, `${JSON.stringify(copy)}\n`, { flag: "wx", mode: 0o600 });
+      io.fs.renameSync(next, to);
+    } catch (error) {
+      try { io.fs.unlinkSync(next); } catch { /* not written */ }
+      throw error;
+    }
     carried.push(id);
   }
   return carried;
