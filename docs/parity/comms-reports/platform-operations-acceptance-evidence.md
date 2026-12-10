@@ -22,7 +22,7 @@ The plan was proposed on #393 (comment 7595149000), in the same shape as the A-2
      - Every row the page counts is one this suite wrote. Nothing in the shared database is read or written.
    - **Clock:** pinned to 2031-03-12 09:00 UTC (12:00 Kuwait).
    - **People:** a root admin, root staff, an admin of a company, a person with no grant, an unknown session and a signed-out visitor.
-   - **No writes:** job runs, messages, attempts, leases and the audit table are compared before and after each read.
+   - **What is compared for writes:** each job run's id and outcome; each message's id, state, attempt count and next attempt time; and the number of attempts, leases and audit rows. This is compared around one read in the healthy state, around a page read and a job JSON read in the trouble state, and across all the denied requests. It is not compared after every request, and no other table or field is compared.
 6. **Normal path** (`OPERATIONS_ACCEPT_NORMAL`):
    - **Never run:**
      - "3 things need attention.", "Checked 12 Mar 2031, 12:00 Kuwait time.".
@@ -52,7 +52,7 @@ The plan was proposed on #393 (comment 7595149000), in the same shape as the A-2
      - Email delivery shows the skipped outcome.
      - A job's JSON is exactly `{status, checkedAt, job}`.
    - **HEAD** answers like GET with no body.
-   - **Nothing stored:** reading the page and a job changes nothing.
+   - **Compared state unchanged:** the job and outbox fields and counts above are the same after reading the page and a job's JSON.
 7. **Denied paths** (`OPERATIONS_ACCEPT_DENIED`):
    - **Not an operator admin:** these all get the gateway's not-found answer for the page and a job:
      - root staff;
@@ -70,7 +70,7 @@ The plan was proposed on #393 (comment 7595149000), in the same shape as the A-2
      - `jobs/` and `jobs`;
      - an undecodable name;
      - `/platform/operationsx` and `/platform/operations/heartbeat`.
-   - **Nothing stored:** no refusal writes anything.
+   - **Compared state unchanged:** the same job and outbox fields and counts are the same after all the refusals above.
    - **Grant taken back:** the very next request for the page or a job is the not-found answer.
 8. **Existing paths, run unchanged:**
    - `apps/gateway/test/platform-operations.test.ts` and `apps/gateway/test/platform-operations-job.test.ts` (12/12);
