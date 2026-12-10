@@ -22,7 +22,7 @@ It has the same shape as the finance and C-10 acceptance evidence, including GPT
    - Every hour is written by the page's own form posts and read back from `work_sessions`.
 6. **Normal path** (`WORK_TRACK_ACCEPT_NORMAL`), for Amal:
    - Track shows "Not clocked in", "You're placed at Marina today." with the clock-in form, and the forgotten-hours form.
-   - Clocking in without a location is refused ("We need your location…", 400) and stores nothing.
+   - Clocking in without a location is refused ("We need your location…", 400), and no session row is added for Amal.
    - **Clock in** answers 303 to `/work/track?done=started`. The stored row is exactly one running timer: Amal's Marina placement and shop, today's Kuwait date, the location sent, no end, pending, no flags, no note, not deleted, created by Amal. The page then shows the notice, "Since <start time> at Marina", and the session id in the stop and discard forms.
    - A second clock-in (409, already clocked in) and a stop with another session id (409, changed in another tab) are refused, and the six watched tables are unchanged.
    - **Clock out** answers 303 to `done=stopped`. The row now ends after it started, its duration is the whole seconds between, its end location is the one sent, and it is still pending.

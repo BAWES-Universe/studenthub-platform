@@ -141,7 +141,7 @@ test("WORK_TRACK_ACCEPT_NORMAL a person clocks in and out with their location, d
   assert.ok(idle.includes(`<form method="post" action="/work/track/manual">`), "the forgotten-hours form");
   // Without a location nothing starts.
   assert.ok((await page("amal", "/work/track/start", 400, { latitude: "", longitude: "" })).includes(error("location_required")), "a location is required");
-  assert.equal((await rows("amal")).length, before, "nothing stored without a location");
+  assert.equal((await rows("amal")).length, before, "no session row added for Amal without a location");
 
   // Clock in.
   await done("amal", "start", HERE, "started");
