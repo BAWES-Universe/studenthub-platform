@@ -84,4 +84,5 @@ for (const [name, pattern, file, from, to] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
+assert.match(restored.stdout, /^# pass 2$/m, "the restored suite runs both tests");
 process.stdout.write(`${mutations.length}/${mutations.length} settled acceptance mutations killed\n`);
