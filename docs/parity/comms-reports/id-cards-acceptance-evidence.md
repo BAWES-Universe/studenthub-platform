@@ -14,6 +14,11 @@ The plan was proposed on #393 (comment 7593905645), in the same shape as the C-1
    - These run through `createGatewayServer(createRuntimeLoginFromEnv(env).application)`, with cookie sessions in `login_sessions`, over a migrated PostgreSQL fixture.
    - The ID cards service, its store and the PDF writer are never called directly. Who is staff is decided only by the real wiring over the grants in the database.
 5. **Fixture:**
+   - **Database:** the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
+     - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
+     - Every fixture write, the login store and the gateway use only that database's exact URL.
+     - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
+     - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - The clock is pinned to 15 June 1990 in Kuwait, then moved.
    - People, at one company whose trading name is `Sultan & <Co> "One"` and store `Avenues 'A'`:
      - Alia, working since January;
@@ -24,7 +29,7 @@ The plan was proposed on #393 (comment 7593905645), in the same shape as the C-1
      - Zed, never placed.
    - Other personas: a staff member, a staff member whose grant is revoked during the run, an admin of the fixture company, and an unknown session.
    - The staff lists cover every person in the database. Every list call therefore searches by the run's own word, which only the fixture's names carry, so the totals are exact.
-   - Every company, person and session is new for each run. The fixture company has no parent. The suite revokes its staff grants afterwards and grants no root admin. Card events are read only for the fixture's people.
+   - Every company, person and session is new for each run. The fixture company has no parent. The suite grants no root admin, and its staff grants go with its database. Card events are read only for the fixture's people.
 6. **Normal path** (`ID_ACCEPT_NORMAL`):
    - **Needs a card:** exactly Alia, Badr, Faris and Omar, sorted by name, as JSON (`total`, `today`, rows with name, no employee ID, no card and the placement).
      - An upcoming assignment counts, and so does one whose last day is today. An ended one and none do not.
@@ -115,7 +120,7 @@ The plan was proposed on #393 (comment 7593905645), in the same shape as the C-1
     - answer a signed-out own card with not found.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-id-cards-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-id-cards-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
   - `DATABASE_URL=… node packages/db/test/people-id-cards-acceptance-mutations.mjs` gives 14/14 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
