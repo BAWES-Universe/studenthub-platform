@@ -223,10 +223,13 @@ test("WORK_STAFF_LOGS_ACCEPT_NORMAL staff see every company's hours, approve and
   ], "both decisions stored as posted");
   assert.deepEqual([(await sessionRow(hours.morning)).status, (await sessionRow(hours.afternoon)).status], ["approved", "rejected"], "the hours carry them");
   const shown = await page("stf", `${back}&done=decided`);
-  const decidedOn = await kuwaitDayOf("(SELECT max(decided_at) FROM work_decisions)", []);
+  // Each decision's own stored day.
+  const decidedOn = async (session: string, outcome: string) =>
+    kuwaitDayOf("(SELECT decided_at FROM work_decisions WHERE $1 = ANY(session_ids::text[]) AND outcome = $2)", [session, outcome]);
+  const approvedOn = await decidedOn(hours.morning, "approved"), rejectedOn = await decidedOn(hours.afternoon, "rejected");
   assert.ok(shown.includes(`<section class="p-notice p-notice-success" role="status"><p>${R.done.decided}</p></section>`), "the decided notice");
-  assert.ok(shown.includes(`<p>${esc(R.note(true, "public-note"))}</p><p>${R.rating(4)}</p><p>${esc(R.decided(EN.longDate(decidedOn), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.morning}">${R.undo}</button>`), "the approval");
-  assert.ok(shown.includes(`<p>${esc(R.reason("No shift that afternoon"))}</p><p>${esc(R.decided(EN.longDate(decidedOn), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.afternoon}">${R.undo}</button>`), "the rejection");
+  assert.ok(shown.includes(`<p>${esc(R.note(true, "public-note"))}</p><p>${R.rating(4)}</p><p>${esc(R.decided(EN.longDate(approvedOn), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.morning}">${R.undo}</button>`), "the approval");
+  assert.ok(shown.includes(`<p>${esc(R.reason("No shift that afternoon"))}</p><p>${esc(R.decided(EN.longDate(rejectedOn), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.afternoon}">${R.undo}</button>`), "the rejection");
 
   // Undo the rejection: the afternoon is waiting again.
   await posted("stf", "/work/logs/decide", { undo: hours.afternoon, back }, `${back}&done=undone`);
