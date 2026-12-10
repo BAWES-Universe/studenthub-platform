@@ -16,8 +16,9 @@ on:
 # This is an additive, initially non-required check. No deploy credentials.
 concurrency:
   # A newer push to the same pull request supersedes this run; main and
-  # coordinator pushes are keyed by commit, so they are never cancelled.
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # coordinator pushes are keyed by their own run, so they are never cancelled
+  # or replaced.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
