@@ -4,10 +4,11 @@ import { readFileSync } from "node:fs";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { PostgresAuthzStore, PostgresLoginStore, runMigrations } from "@studenthub/db";
+import { PostgresAuthzStore, PostgresLoginStore } from "@studenthub/db";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
 import { errorPage } from "../../../apps/gateway/src/shell/error-pages.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic acceptance evidence for release row A-27, the platform integrations register (/platform/integrations and
 // /platform/integrations/<id>). It is not release verification: the row stays "built" until the separate release check
@@ -19,7 +20,10 @@ import { errorPage } from "../../../apps/gateway/src/shell/error-pages.js";
 // cards never reach the page. Everyone else, and every request the page does not serve, gets the gateway's not-found
 // answer byte for byte.
 
-const URL = process.env.DATABASE_URL ?? "";
+const BASE_URL = process.env.DATABASE_URL ?? "";
+/** This run's own database (helpers/isolated-import-database), set in before(); every connection uses only it. */
+let URL = "";
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
 const ROOT = "root";
 const ORIGIN = "https://studenthub.test.invalid";
 const TAG = `intacc-${randomUUID().slice(0, 8)}`;
@@ -37,43 +41,41 @@ type Persona = "admin" | "staff" | "companyAdmin" | "nobody";
 let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore;
 const who = {} as Record<Persona, string>;
 const sessions = {} as Record<Persona | "unknown", string>;
-let ownAdmin = false;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 
 before(async () => {
-  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
+  if (!BASE_URL) throw Error("DATABASE_URL is required to run the db suite");
+  // The suite runs in a database of its own on the DATABASE_URL server. The drop is registered the moment it exists,
+  // before anything else can fail; the helper proves the pool reaches that new, empty database before it migrates, and
+  // every fixture write, the login store and the gateway use only its exact URL.
+  db = await isolatedImportDatabase(BASE_URL, "a27", (drop) => { dropDb = drop; }, "integrations_acceptance_");
+  pool = db.pool;
+  URL = db.own(db.url);
   authz = new PostgresAuthzStore(pool);
-  logins = new PostgresLoginStore({ connectionString: URL });
+  logins = new PostgresLoginStore({ connectionString: db.own(URL) });
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
   const company = `${TAG}-company`;
   await authz.upsertOrganization(createOrganization({ id: company, name: `Company ${TAG}`, parentId: ROOT } as never));
-  // One root admin per database (one_root_admin_grant): reuse it when another suite made it first, else make one.
-  const existing = (await pool.query<{ principal_id: string }>("SELECT principal_id FROM grants WHERE org_id = 'root' AND role = 'admin' AND scope = 'subtree' LIMIT 1")).rows[0]?.principal_id;
+  // The suite's own database starts with no root admin (one per database, one_root_admin_grant), so it makes its own.
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM grants WHERE org_id = 'root' AND role = 'admin'")).rows[0].n, 0);
   for (const key of ["admin", "staff", "companyAdmin", "nobody"] as const) {
-    if (key === "admin" && existing) who.admin = existing;
-    else {
-      who[key] = `${TAG}-${key}-${randomUUID()}`;
-      await authz.registerPrincipal(createPrincipal({ id: who[key], pbuuids: [], email: `${who[key]}@example.invalid` }));
-    }
+    who[key] = `${TAG}-${key}-${randomUUID()}`;
+    await authz.registerPrincipal(createPrincipal({ id: who[key], pbuuids: [], email: `${who[key]}@example.invalid` }));
     sessions[key] = token(); await logins.sessions.put({ id: sessions[key], personId: who[key] });
   }
-  if (!existing) { await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); ownAdmin = true; }
+  await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]);
   await authz.grantMany(who.staff, [{ orgId: ROOT, role: "staff", scope: "subtree" }]);
   await authz.grantMany(who.companyAdmin, [{ orgId: company, role: "admin", scope: "subtree" }]);
   sessions.unknown = token();
 });
 after(async () => {
-  // The database is left as found: the root admin this suite made, and its staff member, are taken back.
-  if (ownAdmin) await authz.revokeMany(who.admin, [{ orgId: ROOT, role: "admin" }] as never);
-  if (who.staff) await authz.revokeMany(who.staff, [{ orgId: ROOT, role: "staff" }] as never);
-  await logins?.close?.(); await pool?.end();
+  // Close the login store, then drop the suite's own database (which ends its pool), even if the close fails.
+  try { await logins?.close?.(); } finally { await dropDb?.(); }
 });
 
 async function gateway(t: TestContext) {
   const env: NodeJS.ProcessEnv = {
-    DATABASE_URL: URL, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    DATABASE_URL: db!.own(URL), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
@@ -96,7 +98,7 @@ async function gateway(t: TestContext) {
 type Call = Awaited<ReturnType<typeof gateway>>;
 type Answer = Awaited<ReturnType<Call>>;
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-const auditTail = async () => (await pool.query<{ last: string }>("SELECT coalesce(max(id), 0)::text AS last FROM authorization_mutation_audit")).rows[0]!.last;
+const auditTail = async () => (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM authorization_mutation_audit")).rows[0]!.n;
 
 /** Nothing the deploy register keeps back (credential names, owner cards) is on a page or in its JSON. */
 function keepsBack(answer: Answer, label: string) {
@@ -178,10 +180,7 @@ test("INTEGRATIONS_ACCEPT_DENIED anyone but an operator admin, any change and an
     assert.equal((await call(persona, path, { method: "HEAD" })).status, 404, `HEAD ${path} as ${persona ?? "signed out"}`);
   }
 
-  // Even the admin cannot change anything: other methods are the not-found answer. The per-person write brake (429 past
-  // 120 writes in ten minutes) is its own journey; the root admin may be shared by many runs, so its write count is
-  // reset first and the answer below is the page's own.
-  await pool.query("DELETE FROM person_request_counts WHERE principal_id = $1 AND kind = 'write'", [who.admin]);
+  // Even the admin cannot change anything: other methods are the not-found answer.
   for (const method of ["POST", "PUT", "PATCH", "DELETE"]) for (const path of [PAGE, `${PAGE}/INT-01`]) {
     for (const accept of ["text/html", "application/json"]) isNotFound(await call("admin", path, { method, accept }), accept, `${method} ${path} ${accept}`);
   }
@@ -196,11 +195,10 @@ test("INTEGRATIONS_ACCEPT_DENIED anyone but an operator admin, any change and an
   assert.equal(await auditTail(), audits, "no refusal stores anything");
 
   // The admin reads the page until the root admin grant is taken back, loses it on the very next request, and has it
-  // again once the grant is restored (restored whatever happens, since the grant may belong to another suite).
+  // again once the grant is restored.
   isOk(await call("admin", PAGE), "html", "the admin before revocation");
   await authz.revokeMany(who.admin, [{ orgId: ROOT, role: "admin" }] as never);
-  try {
-    for (const path of [PAGE, `${PAGE}/INT-01`]) for (const accept of ["text/html", "application/json"]) isNotFound(await call("admin", path, { accept }), accept, `${path} ${accept} after revocation`);
-  } finally { await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); }
+  for (const path of [PAGE, `${PAGE}/INT-01`]) for (const accept of ["text/html", "application/json"]) isNotFound(await call("admin", path, { accept }), accept, `${path} ${accept} after revocation`);
+  await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]);
   isOk(await call("admin", PAGE), "html", "the admin once the grant is restored");
 });

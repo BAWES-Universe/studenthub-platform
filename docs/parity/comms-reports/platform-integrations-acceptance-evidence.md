@@ -14,11 +14,16 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
    - These run through `createGatewayServer` over `createRuntimeLoginFromEnv`, with cookie sessions in `login_sessions` and grants in PostgreSQL, over a migrated fixture.
    - The integrations service is never called directly.
 5. **Fixture:**
+   - **Database:** the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
+     - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
+     - Every fixture write, the login store and the gateway use only that database's exact URL.
+     - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
+     - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - A root admin.
-     - There is one root admin per database (`one_root_admin_grant`). The suite reuses an existing root admin, as the work suites do, or makes one and takes it back afterwards.
+     - There is one root admin per database (`one_root_admin_grant`). The suite's own database starts with none, which setup checks, so the suite makes its own.
    - Operator staff (taken back afterwards), an admin of a new company, a person with no grant, an unknown session and a signed-out visitor.
    - The expected register is read from `deploy/coolify/integration-register.json`, the source of truth. The page's labels and the counts (7 keep, 6 replace, 7 drop, 7 waiting) are pinned as literal text.
-   - The audit table's last id is compared before and after.
+   - The number of audit rows in the suite's own database is compared before and after.
 6. **Normal path** (`INTEGRATIONS_ACCEPT_NORMAL`):
    - **Register page:**
      - 200, `no-store` and `Vary: Accept`.
@@ -40,7 +45,7 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
      - a signed-out visitor.
 
      It is byte for byte the shared not-found page for a browser, and `{"ok":false,"error":"not_found"}` for an API caller. HEAD gets 404 too.
-   - **No changes, even for the admin:** POST, PUT, PATCH and DELETE on the register and an entry get the not-found answer. The admin's per-person write count is reset first, so the write limit (429 past 120 writes in ten minutes, a separate journey) doesn't answer instead of the page.
+   - **No changes, even for the admin:** POST, PUT, PATCH and DELETE on the register and an entry get the not-found answer. The admin is new in each run's own database, so the per-person write limit (a separate journey) never answers instead of the page.
    - **Paths the page does not serve:** these all get the not-found answer, while the admin's session still reads the register afterwards:
      - `INT-99`, `int-01`, `INT-1`;
      - `INT-01/history`;
@@ -48,7 +53,7 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
      - an empty id;
      - an id that does not decode;
      - `/platform/integrationsx`.
-   - **Grant taken back:** the admin reads the register, the root admin grant is taken back, and the very next request for the register or an entry is the not-found answer. Once the grant is restored, the page is back. The grant is restored even if a check fails.
+   - **Grant taken back:** the admin reads the register, the root admin grant is taken back, and the very next request for the register or an entry is the not-found answer. Once the grant is given again, the page is back.
    - **Nothing stored:** no refusal writes an audit row.
 8. **Existing paths, run unchanged:** `apps/gateway/test/platform-integrations.test.ts` and `apps/gateway/test/platform-integration-detail.test.ts` (11/11). The first also checks the shown register against the deploy register.
 9. **Still needed:**
@@ -87,7 +92,7 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
   - One candidate was dropped as equivalent: removing `no-store` from the register page's own headers. The shared HTML writer always sets `no-store`, so that change cannot be seen. The JSON one is used instead.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-platform-integrations-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database. It was run both with and without a root admin already present.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-platform-integrations-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
   - `DATABASE_URL=… node packages/db/test/platform-integrations-acceptance-mutations.mjs` gives 20/20 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
