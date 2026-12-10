@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { PostgresAuthzStore, PostgresLoginStore, runMigrations } from "@studenthub/db";
+import { PostgresAuthzStore, PostgresLoginStore } from "@studenthub/db";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
 import { ERROR_KINDS, errorPage } from "../../../apps/gateway/src/shell/error-pages.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic acceptance evidence for release row U-07, the shared failure states (/error/<kind>, the gateway's
 // not-found wildcard and its unhandled-failure page). It is not release verification: the row stays "built" until the
@@ -17,7 +18,10 @@ import { ERROR_KINDS, errorPage } from "../../../apps/gateway/src/shell/error-pa
 // failure page and must get the same bytes, with nothing about the account. Refusals (other methods, unknown kinds,
 // routes that hide a refusal as a missing page) must answer exactly like the wildcard and change nothing stored.
 
-const URL = process.env.DATABASE_URL ?? "";
+const BASE_URL = process.env.DATABASE_URL ?? "";
+/** This run's own database (helpers/isolated-import-database), set in before(); every connection uses only it. */
+let URL = "";
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
 const ROOT = "root";
 const ORIGIN = "https://studenthub.test.invalid";
 const TAG = `erracc-${randomUUID().slice(0, 8)}`;
@@ -35,11 +39,15 @@ let noor = "", noorSession = "", unknownSession = "";
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 
 before(async () => {
-  if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
+  if (!BASE_URL) throw Error("DATABASE_URL is required to run the db suite");
+  // The suite runs in a database of its own on the DATABASE_URL server. The drop is registered the moment it exists,
+  // before anything else can fail; the helper proves the pool reaches that new, empty database before it migrates, and
+  // every fixture write, the login store and the gateway use only its exact URL.
+  db = await isolatedImportDatabase(BASE_URL, "u07", (drop) => { dropDb = drop; }, "errors_acceptance_");
+  pool = db.pool;
+  URL = db.own(db.url);
   authz = new PostgresAuthzStore(pool);
-  logins = new PostgresLoginStore({ connectionString: URL });
+  logins = new PostgresLoginStore({ connectionString: db.own(URL) });
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
   noor = `${TAG}-noor-${randomUUID()}`;
   await authz.registerPrincipal(createPrincipal({ id: noor, pbuuids: [], email: `${noor}@example.invalid` }));
@@ -47,11 +55,20 @@ before(async () => {
   noorSession = token(); await logins.sessions.put({ id: noorSession, personId: noor });
   unknownSession = token();
 });
-after(async () => { await logins?.close?.(); await pool?.end(); });
+after(async () => {
+  // Close the login store, then drop the suite's own database (which ends its pool), even if the close fails.
+  try { await logins?.close?.(); } finally { await dropDb?.(); }
+});
 
-async function gateway(t: TestContext, databaseUrl = URL) {
+/**
+ * The gateway over this run's own database; with `unreachable`, over a URL for the same database name on a port where no
+ * PostgreSQL listens (127.0.0.1:1), so every query fails and nothing anywhere can be read or written.
+ */
+async function gateway(t: TestContext, unreachable = false) {
+  const own = db!.own(URL), dead = new globalThis.URL(own);
+  dead.hostname = "127.0.0.1"; dead.port = "1";
   const env: NodeJS.ProcessEnv = {
-    DATABASE_URL: databaseUrl, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    DATABASE_URL: unreachable ? dead.toString() : own, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
@@ -79,8 +96,8 @@ type Answer = Awaited<ReturnType<Call>>;
 async function stored() {
   const sessions = (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM login_sessions WHERE person_id = $1", [noor])).rows[0]!.n;
   const profile = (await pool.query("SELECT display_name FROM person_profiles WHERE principal_id = $1", [noor])).rows[0] ?? null;
-  // Audit refs are hashed, so "nothing audited" is "no audit row appended anywhere"; postgres-* suites run one at a time.
-  const audits = (await pool.query<{ last: string }>("SELECT coalesce(max(id), 0)::text AS last FROM authorization_mutation_audit")).rows[0]!.last;
+  // The suite's own database: any audit row appended after setup was written by a request here.
+  const audits = (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM authorization_mutation_audit")).rows[0]!.n;
   return { sessions, profile, audits };
 }
 /** A failure page as a browser sees it: the kind's status, the shared page bytes, no caching and nothing personal. */
@@ -184,7 +201,7 @@ test("ERRORS_ACCEPT_DENIED other methods, unknown kinds, the wildcard, refusals 
 
   // A real failure: the gateway cannot reach its database, so a signed-in request fails unhandled. A browser gets the
   // shared server page (503), an API caller the JSON it always had, and nothing about the error is shown.
-  const broken = await gateway(t, `postgres://postgres:pw@127.0.0.1:1/${WORD.toLowerCase()}`);
+  const broken = await gateway(t, true);
   const failed = await broken("noor", "/workspace/people");
   isPage(failed, "server", 503, "an unhandled failure");
   assert.doesNotMatch(failed.text, /ECONNREFUSED|postgres|Error/);

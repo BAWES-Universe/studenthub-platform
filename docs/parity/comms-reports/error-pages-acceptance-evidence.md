@@ -16,10 +16,15 @@ The plan was proposed on #393 (comment 7594636461), in the same shape as the C-0
      - refusals hidden as missing pages (`/workspace/people` for a person without a staff grant, `/profile/edit/salary`);
      - the unhandled-failure page.
    - These run through `createGatewayServer` over `createRuntimeLoginFromEnv`, with cookie sessions in `login_sessions`, over a migrated PostgreSQL fixture.
-   - The unhandled failure uses a second runtime gateway whose database cannot be reached.
+   - The unhandled failure uses a second runtime gateway pointed at the same database name on 127.0.0.1 port 1, where no PostgreSQL listens, so every query fails and nothing anywhere can be read or written.
 5. **Fixture:**
+   - **Database:** the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
+     - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
+     - Every fixture write, the login store and the gateway use only that database's exact URL.
+     - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
+     - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
    - One new person, Noor, with a session and a display name, plus an unknown session and a signed-out visitor.
-   - Noor's session count, profile row and the audit table's last id are compared before and after each test.
+   - Noor's session count, profile row and the number of audit rows are compared before and after each test.
 6. **Normal path** (`ERRORS_ACCEPT_NORMAL`):
    - **Signed in:** Noor's profile carries the signed-in shell, so the session is real.
    - **Every kind, three visitors:** Noor, a signed-out visitor and an unknown session get the same bytes, equal to `errorPage(kind)`. Each page has:
@@ -83,7 +88,7 @@ The plan was proposed on #393 (comment 7594636461), in the same shape as the C-0
     - send API callers the page on an unhandled failure.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-shell-error-pages-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-shell-error-pages-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
   - `DATABASE_URL=… node packages/db/test/shell-error-pages-acceptance-mutations.mjs` gives 20/20 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
