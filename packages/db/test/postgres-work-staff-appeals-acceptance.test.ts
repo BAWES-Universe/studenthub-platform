@@ -53,6 +53,8 @@ async function snapshot(): Promise<Record<string, string>> {
   }
   return out;
 }
+/** The Kuwait date of a stored timestamp, so a date the gateway stamped is checked against what it stored, across midnight too. */
+const kuwaitDayOf = async (sql: string, args: unknown[]) => (await pool.query<{ d: string }>(`SELECT (${sql} AT TIME ZONE 'Asia/Kuwait')::date::text AS d`, args)).rows[0]!.d;
 /** The hours entered by staff (corrections and added time), oldest first. */
 const entered = async () => (await pool.query<{ id: string; source: string; started: string; ended: string; status: string; corrects: string | null; appeal: string | null; created_by: string; reason: string; decided_by: string }>(
   `SELECT s.id::text AS id, s.source, to_char(s.started_at AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD"T"HH24:MI') AS started, to_char(s.ended_at AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD"T"HH24:MI') AS ended,
@@ -163,8 +165,9 @@ const time = (from: string, to: string, seconds: number) => T.common.timeRange(E
 
 test("WORK_STAFF_APPEALS_ACCEPT_NORMAL staff list appeals by company and status, open one, reply, set its status, correct the appealed hours and add missing time, each stored as posted", async (t) => {
   const { page, posted } = await gateway(t);
+  const raisedOn = await kuwaitDayOf("(SELECT created_at FROM work_appeals WHERE id = $1)", [appealOf.amal]);
   const line = (person: "amal" | "badr", name: string, reason: string) =>
-    `<li><a href="/work/appeals/${appealOf[person]}">${name}</a>${esc(S.appealLine(EN.longDate(today)))}<strong>${S.appealStatus.submitted}</strong>. ${reason}</li>`;
+    `<li><a href="/work/appeals/${appealOf[person]}">${name}</a>${esc(S.appealLine(EN.longDate(raisedOn)))}<strong>${S.appealStatus.submitted}</strong>. ${reason}</li>`;
   // StudentHub staff see every company's appeals; Sultan Co's staff see Sultan Co's.
   const all = await page("stf", "/work/appeals?as=staff");
   assert.ok(all.includes(line("amal", "Amal Q", "amal-reason")) && all.includes(line("badr", "Badr K", "badr-reason")), "both appeals");
@@ -176,7 +179,7 @@ test("WORK_STAFF_APPEALS_ACCEPT_NORMAL staff list appeals by company and status,
   // Amal's appeal, as Sultan Co's staff.
   const id = appealOf.amal, at = `/work/appeals/${id}`;
   const open = await page("stfP", at);
-  assert.ok(open.includes(`<h2>Amal Q: ${S.appealStatus.submitted}</h2><p>${esc(S.raisedAbout(EN.longDate(today), time("09:00", "11:00", 7200), "Marina", EN.status.rejected!))}</p><p>${esc(S.theirReason("amal-reason"))}</p>`), "the appeal");
+  assert.ok(open.includes(`<h2>Amal Q: ${S.appealStatus.submitted}</h2><p>${esc(S.raisedAbout(EN.longDate(raisedOn), time("09:00", "11:00", 7200), "Marina", EN.status.rejected!))}</p><p>${esc(S.theirReason("amal-reason"))}</p>`), "the appeal");
   assert.ok(open.includes(`<div class="p-empty"><p>${S.noReplies}</p></div><form method="post" action="${at}/reply">`), "no reply yet, and the reply form");
   assert.ok(open.includes(`<form method="post" action="/work/corrections"><input type="hidden" name="sessionId" value="${hours.rejected}"><input type="hidden" name="appealId" value="${id}">`), "the correction form for the appealed hours");
 
@@ -203,10 +206,11 @@ test("WORK_STAFF_APPEALS_ACCEPT_NORMAL staff list appeals by company and status,
   ], "the correction and the added time, each approved by staff against the appeal");
   assert.deepEqual((await pool.query("SELECT status, deleted_at FROM work_sessions WHERE id = $1", [hours.rejected])).rows, [{ status: "rejected", deleted_at: null }], "the original stays on record");
   const done = await page("stfP", `${at}?done=entered`);
+  const repliedOn = await kuwaitDayOf("(SELECT created_at FROM work_appeal_updates WHERE appeal_id = $1)", [id]);
   assert.ok(done.includes(notice(S.done.entered!)), "the entered notice");
   assert.ok(done.includes(`<h2>${S.changesMade}</h2><ul><li>${S.correctedTo} ${esc(time("09:00", "12:00", 10800))}</li><li>${S.added} ${esc(time("15:00", "16:00", 3600))}</li></ul>`), "both changes listed");
   assert.ok(done.includes(`<h2>Amal Q: ${S.appealStatus.in_progress}</h2>`), "in progress");
-  assert.ok(done.includes(`<li class="p-card"><h3>We checked</h3><p>Your manager confirmed the morning.</p><p>${EN.longDate(today)} · Staff Pari</p></li>`), "the reply, by Staff Pari");
+  assert.ok(done.includes(`<li class="p-card"><h3>We checked</h3><p>Your manager confirmed the morning.</p><p>${EN.longDate(repliedOn)} · Staff Pari</p></li>`), "the reply, by Staff Pari");
   // Resolve it; the list now shows it resolved.
   await posted("stfP", `${at}/status`, { status: "resolved" }, `${at}?done=updated`);
   assert.ok((await page("stfP", "/work/appeals?as=staff&org=P&status=resolved")).includes(`<strong>${S.appealStatus.resolved}</strong>. amal-reason</li>`), "resolved");
