@@ -13,7 +13,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //
 // The real gateway (createGatewayServer over createRuntimeLoginFromEnv, cookie sessions in login_sessions) runs over a
 // migrated PostgreSQL fixture, behind a trusted proxy at 127.0.0.1 (GATEWAY_TRUSTED_PROXIES), so X-Forwarded-For names
-// the client. An operator admin blocks a network with a reason: every page refuses it (but /health), and unblocking
+// the client. An operator admin blocks a network with a reason: each sampled route refuses it (but /health), and unblocking
 // lets it back. Forwarding headers count only from the configured proxy. A person past the write limit gets a 429 page
 // with Retry-After on every session, may still read and sign out, and nobody else is limited. Refusals are pages, and
 // refused requests write nothing.
@@ -113,7 +113,7 @@ async function signedOut(call: Call, path: string, body?: Record<string, string>
   return res.text();
 }
 
-test("A8_ACCEPT_BLOCK an admin blocks a network with a reason; every page refuses it but /health; unblocking lets it back", async (t) => {
+test("A8_ACCEPT_BLOCK an admin blocks a network with a reason; the sampled routes refuse it but /health; unblocking lets it back", async (t) => {
   const call = await gateway(t);
   const page = await call("/admin/ip-blocks", "admin", ADMIN_AT);
   assert.equal(page.status, 200, "the admin opens the block list");
@@ -165,7 +165,7 @@ test("A8_ACCEPT_PROXY forwarding headers count only from the configured proxy", 
 
 test("A8_ACCEPT_LIMIT a person past the write limit is refused on every session with Retry-After, may still read and sign out; others are not limited", async (t) => {
   const call = await gateway(t);
-  // The person has used the whole write allowance in this window and the next (so a window edge mid-test changes nothing).
+  // The person's write counter is pre-seeded at the allowance in this window and the next (no 120 writes are made; a window edge mid-test is covered).
   const now = Math.floor(Date.now() / 1000);
   const start = now - (now % WRITE.windowSeconds);
   for (const at of [start, start + WRITE.windowSeconds])
@@ -179,14 +179,14 @@ test("A8_ACCEPT_LIMIT a person past the write limit is refused on every session 
     assert.ok((await res.text()).includes("Please slow down."), `limited: ${which} gets the refusal page`);
   }
   assert.equal((await call("/account", sessions.busy, ELSEWHERE_AT)).status, 200, "limited: reading still works");
-  assert.equal((await pool.query("SELECT 1 FROM login_sessions WHERE person_id = $1", [who.busy])).rowCount, 2, "limited: the refused post changed nothing");
+  assert.equal((await pool.query("SELECT 1 FROM login_sessions WHERE person_id = $1", [who.busy])).rowCount, 2, "limited: after the refused post both sessions remain");
   const calm = await call("/account/sign-out-everywhere", sessions.calm, ELSEWHERE_AT, write);
   assert.equal(calm.status, 400, "another person: not limited");
   const out = await call("/logout", sessions.busy, ELSEWHERE_AT, {});
   assert.equal(out.status, 303, "limited: signing out is never limited");
 });
 
-test("A8_ACCEPT_DENIED staff, a zero-grant caller and an unknown session get the signed-out 404 on the block list; a cross-site change writes nothing", async (t) => {
+test("A8_ACCEPT_DENIED staff, a zero-grant caller and an unknown session get the signed-out 404 on the block list; a cross-site change leaves ip_blocks unchanged", async (t) => {
   const call = await gateway(t);
   // A fresh signed-in caller with no grant, separate from every target.
   assert.equal((await pool.query("SELECT 1 FROM grants WHERE principal_id = $1", [who.caller])).rowCount, 0, "starting state: the caller holds no role");

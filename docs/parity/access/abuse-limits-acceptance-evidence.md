@@ -10,15 +10,15 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 4. **Real entry point:** `createGatewayServer(createRuntimeLoginFromEnv(env).application)` over a migrated PostgreSQL fixture, with `GATEWAY_TRUSTED_PROXIES` naming the loopback address the test connects from, so `X-Forwarded-For` names the client (one test also runs a gateway with no proxy configured). The fixture is a database of the suite's own (`helpers/isolated-import-database`, prefix `access_acceptance_`): created on the `DATABASE_URL` server, proven new and empty, migrated, and used by every fixture write, the login store and the gateway. Teardown closes the login store's pool and then drops only that database, even if closing fails. Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`. Addresses are from the documentation ranges (RFC 5737).
 5. **Block** (`A8_ACCEPT_BLOCK`):
    - An operator admin opens the empty block list and blocks `203.0.113.0/24` with a reason. One `ip_blocks` row records who and why, and the list shows it.
-   - From `203.0.113.7`, a signed-out page, a signed-in page, the block list itself and a post each answer 403 with the refusal page "We can’t accept requests from your network."; `/health` still answers; another network is served.
-   - Blocking the admin's own address answers 409 and writes nothing.
+   - From `203.0.113.7`, the sampled routes answer 403: `GET /signed-out` (signed out), `GET /profile/access` (signed in) and `GET /admin/ip-blocks` (the admin) each show the refusal page "We can’t accept requests from your network.", and `POST /companies/register` is refused. `/health` still answers, and `GET /signed-out` from another network is served. Other routes are not sampled.
+   - Blocking the admin's own address answers 409, and no extra `ip_blocks` row appears (still one row).
    - Unblocking keeps the row with who and why, and the address is served again.
 6. **Proxy trust** (`A8_ACCEPT_PROXY`):
    - Behind the proxy, the blocked forwarded address is refused, and the hop the proxy appended last decides: a forged earlier hop is ignored.
    - With no proxy configured, a forwarded address is not trusted.
 7. **Limit** (`A8_ACCEPT_LIMIT`):
-   - A person who has used the whole write allowance (120 per 10 minutes) gets 429 with `Retry-After` and the "Please slow down." page, in this browser and in another browser of theirs: the count is per person.
-   - They can still read, the refused post changed nothing, and signing out is never limited.
+   - A person whose write counter is pre-seeded at the allowance (120 per 10 minutes, in `person_request_counts` for this window and the next; the suite does not make 120 writes) gets 429 on `POST /account/sign-out-everywhere` with `Retry-After` and the "Please slow down." page, in this browser and in another browser of theirs: the count is per person.
+   - They can still read (`GET /account`), both of their sessions are still in `login_sessions` after the refused post (the only effect checked), and signing out (`POST /logout`) is not limited.
    - Another person is not limited.
 8. **Denied paths** (`A8_ACCEPT_DENIED`):
    - A fresh signed-in caller with no grant (starting state asserted), separate from every target.
