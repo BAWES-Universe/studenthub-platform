@@ -53,6 +53,8 @@ async function snapshot(): Promise<Record<string, string>> {
 }
 const placementRows = async () => (await pool.query<{ id: string; person: string; store_id: string; start_date: string; end_date: string | null; source: string; request_id: string | null; created_by: string }>(
   "SELECT id, person_principal_id AS person, store_id::text AS store_id, start_date::text AS start_date, end_date::text AS end_date, source, request_id::text AS request_id, created_by FROM work_assignments ORDER BY person_principal_id, start_date")).rows;
+/** The Kuwait date of a stored timestamp, so a date the gateway stamped is checked against what it stored, across midnight too. */
+const kuwaitDayOf = async (sql: string, args: unknown[]) => (await pool.query<{ d: string }>(`SELECT (${sql} AT TIME ZONE 'Asia/Kuwait')::date::text AS d`, args)).rows[0]!.d;
 const sessionRow = async (id: string) => (await pool.query<{ status: string; decision_id: string | null; deleted_by: string | null; delete_reason: string | null; deleted: boolean }>(
   "SELECT status, decision_id::text AS decision_id, deleted_by, delete_reason, deleted_at IS NOT NULL AS deleted FROM work_sessions WHERE id = $1", [id])).rows[0]!;
 
@@ -156,8 +158,9 @@ test("WORK_STAFF_ASSIGN_ACCEPT_NORMAL staff open a company, see its waiting requ
 
   // Sultan Co: Rana's request waiting, Amal placed at Marina, and a place form offering only Sultan Co's shops.
   const company = await page("stf", "/work/assignments?org=P");
+  const askedOn = await kuwaitDayOf("(SELECT requested_at FROM work_assignment_requests WHERE id = $1)", [requestId]);
   const hidden = `<input type="hidden" name="org" value="P">`;
-  assert.ok(company.includes(`<li class="p-card"><h3>Rana S</h3><p>Avenues · ${esc(S.asked(EN.longDate(today)))} · ${S.requestStatus.pending}</p><p>${esc(S.theirNote("rana-note"))}</p>`), "Rana's request, waiting");
+  assert.ok(company.includes(`<li class="p-card"><h3>Rana S</h3><p>Avenues · ${esc(S.asked(EN.longDate(askedOn)))} · ${S.requestStatus.pending}</p><p>${esc(S.theirNote("rana-note"))}</p>`), "Rana's request, waiting");
   assert.ok(company.includes(`<form method="post" action="/work/assignments/request">${hidden}<input type="hidden" name="requestId" value="${requestId}">`), "the request form");
   assert.ok(company.includes(`<h3>Amal Q</h3><p>Marina · ${esc(S.period(EN.longDate(`${lastMonth}-01`), null))} · <strong>${S.stateCurrent}</strong> · ${S.placedBy.staff}</p>`), "Amal at Marina, current");
   assert.ok(company.includes(`<select name="storeId" required><option value="${shop.avenues}">Avenues</option><option value="${shop.marina}">Marina</option></select>`), "Sultan Co's shops only");
@@ -220,9 +223,10 @@ test("WORK_STAFF_LOGS_ACCEPT_NORMAL staff see every company's hours, approve and
   ], "both decisions stored as posted");
   assert.deepEqual([(await sessionRow(hours.morning)).status, (await sessionRow(hours.afternoon)).status], ["approved", "rejected"], "the hours carry them");
   const shown = await page("stf", `${back}&done=decided`);
+  const decidedOn = await kuwaitDayOf("(SELECT max(decided_at) FROM work_decisions)", []);
   assert.ok(shown.includes(`<section class="p-notice p-notice-success" role="status"><p>${R.done.decided}</p></section>`), "the decided notice");
-  assert.ok(shown.includes(`<p>${esc(R.note(true, "public-note"))}</p><p>${R.rating(4)}</p><p>${esc(R.decided(EN.longDate(today), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.morning}">${R.undo}</button>`), "the approval");
-  assert.ok(shown.includes(`<p>${esc(R.reason("No shift that afternoon"))}</p><p>${esc(R.decided(EN.longDate(today), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.afternoon}">${R.undo}</button>`), "the rejection");
+  assert.ok(shown.includes(`<p>${esc(R.note(true, "public-note"))}</p><p>${R.rating(4)}</p><p>${esc(R.decided(EN.longDate(decidedOn), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.morning}">${R.undo}</button>`), "the approval");
+  assert.ok(shown.includes(`<p>${esc(R.reason("No shift that afternoon"))}</p><p>${esc(R.decided(EN.longDate(decidedOn), "Staff Sara"))}</p><button type="submit" name="undo" value="${hours.afternoon}">${R.undo}</button>`), "the rejection");
 
   // Undo the rejection: the afternoon is waiting again.
   await posted("stf", "/work/logs/decide", { undo: hours.afternoon, back }, `${back}&done=undone`);
