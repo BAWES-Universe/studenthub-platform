@@ -150,6 +150,7 @@
     "dist/packages/db/test/postgres-bank-details.test.js",
     "dist/packages/db/test/postgres-catalogue-bank-payment-details.test.js",
     "dist/packages/db/test/postgres-catalogue-currency-details.test.js",
+    "dist/packages/db/test/postgres-company-statement-acceptance.test.js",
     "dist/packages/db/test/postgres-organization-account-manager-reads.test.js",
     "dist/packages/db/test/postgres-organization-account-manager.test.js",
     "dist/packages/db/test/postgres-organization-approved-to-hire.test.js",
@@ -176,6 +177,7 @@
   ],
   "dbMutationTests": [
     "packages/db/test/bank-details-mutations.mjs",
+    "packages/db/test/company-statement-acceptance-mutations.mjs",
     "packages/db/test/organization-deletion-guards-mutations.mjs",
     "packages/db/test/safe-write-mutations.mjs"
   ]
