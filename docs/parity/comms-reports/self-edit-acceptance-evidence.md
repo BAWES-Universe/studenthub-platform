@@ -1,0 +1,99 @@
+# C-02 profile self edits: synthetic acceptance evidence
+
+This is synthetic acceptance evidence for one built journey, against fixtures. It is **not release verification**. Row C-02 stays "built" in the release matrix until the separate release check signs it off.
+
+The plan was proposed on #393 (comment 7594074822), in the same shape as the C-16 and A-04 evidence. Linear: SHU-938. The row is in the people lane; the orchestrator gave it to the comms lane for this evidence. This evidence does not approve dispatch, parity, activation or release.
+
+## Template
+
+1. **Journey and row:** C-02, served at `/profile/edit/<field>`. A person opens one field's form, saves it with the form's own signed token, and lands back on their profile with a confirmation.
+2. **Revision:** `422fa122` (main when built). The run below is at the PR head on that base.
+3. **Named reviewer:** the box product review, or GPT Dot if GPT picks it up on #393.
+4. **Real entry point:**
+   - Routes: `GET /profile/edit/<field>`, `POST /profile/edit/<field>/save` and `GET /profile`.
+   - These run through `createGatewayServer(createRuntimeLoginFromEnv(env).application)` with `SAFE_WRITE_SIGNING_KEY`, cookie sessions in `login_sessions`, over a migrated PostgreSQL fixture.
+   - The browser edit service, the profile store and the token signer are never called directly. The test reads the token from the form, as a browser would.
+5. **Fixture:**
+   - Two new people, Noor and Sara, each with a session, and an unknown session.
+   - Every save is checked against the person's `person_profiles` row and their `profile.safe_write` rows in `authorization_mutation_audit`.
+   - The phone number is random for each run. Nothing outside the two people is read or written.
+6. **Normal path** (`SELFEDIT_ACCEPT_NORMAL`):
+   - **Save:** Noor opens the name form and posts it back with its token and a new name.
+     - The answer is 303 to `/profile#field-displayName`, with `no-store` and `no-referrer`.
+     - The confirmation cookie is `studenthub_profile_notice=<data>.<mac>; Max-Age=120; Path=/profile; HttpOnly; SameSite=Strict; Secure`.
+     - The row holds the name, and there is one audit row.
+   - **Confirmation:**
+     - `/profile` with that cookie shows the exact "Save confirmed" notice and the new name, and clears the cookie (`Max-Age=0`, same attributes).
+     - Without the cookie there is no notice.
+   - **Replay:** the same form posted again with the same value is 303 and writes nothing more.
+   - **Refused values:** each is a 400 with the form offered again and the exact reason, and none is written:
+     - a one-word name;
+     - a birth date in 2999;
+     - 1990-02-30;
+     - the gender `Male`;
+     - a gender form posted with nothing chosen.
+   - **Choices and dates:** gender `female` and birth date `1999-04-30` save, giving three audit rows.
+   - **Two forms open at once:**
+     - The first saves.
+     - The second gets 409 "This value changed since you opened the form…", showing the current value and keeping the draft on a new form.
+     - The first form's spent token with yet another value gets 409 "This save attempt contains a different change…".
+     - Only the first value is written.
+   - **Phone:** Noor saves a phone number. Sara saving the same number gets 400 "This contact value is not available.", and nothing is written for Sara.
+7. **Denied paths** (`SELFEDIT_ACCEPT_DENIED`):
+   - **Sign in:** signed out and an unknown session get the same 401 "Sign in again to continue safely." page, byte for byte, for the form and for the save.
+   - **Wrong token:**
+     - Sara posting Noor's token gets 403.
+     - Noor posting her objective token to the intro field gets 403.
+     - A token with a forged mac gets 401.
+     - `{}` as a token gets 403.
+   - **Only this site's form:**
+     - another Origin (sent as same-origin), no Origin, and this Origin marked cross-site each get 403;
+     - a JSON content type gets 400;
+     - a repeated key gets 400;
+     - an extra key gets 400;
+     - a missing value gets 400.
+   - **Other methods:** PUT and GET on the save path, and POST and DELETE on the form path, each get 404. A field that cannot be edited has no form (404).
+   - **Confirmation cookie:** Noor's cookie shown with Sara's session, and Noor's cookie with a changed signature, each show no confirmation.
+   - **Nothing else writes:** only Noor's one real save wrote an audit row, and nothing was written for Sara.
+8. **Existing paths, run unchanged:**
+   - `apps/gateway/test/profile-browser-edit-http.test.ts`
+   - `apps/gateway/test/web-ui.test.ts`
+   - `packages/db/test/postgres-person-profile.test.ts`
+9. **Still needed:**
+   - the Arabic interface;
+   - the nationality, university and Kuwaiti-mother choices against the live catalogue;
+   - fields with imported legacy values;
+   - recovery after a dropped commit, which is covered only by the store tests;
+   - a real browser check;
+   - the operator's sign-off for the release row.
+
+## Output and run
+
+- **Test:** `packages/db/test/postgres-people-self-edit-acceptance.test.ts` (tokens `SELFEDIT_ACCEPT_*`). Its `postgres-` name puts it in the existing `npm run test:db` group, so no runner change is needed.
+- **Mutations:** `packages/db/test/people-self-edit-acceptance-mutations.mjs`.
+  - It uses the #934 classifier. A mutant counts only when exactly one test fails, and that failure is the named test's own `AssertionError` (`testCodeFailure`).
+  - A control run first breaks the fixture in setup. It must be reported as a hook failure and never counted as a kill.
+  - All 15 are killed:
+    - save over a value that changed since the form opened;
+    - treat a replayed save as a different change;
+    - take a spent token's different change as already saved;
+    - let a second person take a phone number;
+    - accept a birth date in the future;
+    - skip the field rules on save;
+    - keep the confirmation cookie after it is shown;
+    - send the confirmation cookie cross-site;
+    - redirect to the top of the profile;
+    - accept a save from any Origin;
+    - accept a cross-site save;
+    - accept a token for another field;
+    - accept another person's token;
+    - save on any method;
+    - trust a confirmation cookie without its signature.
+- **Commands,** with a disposable local PostgreSQL:
+  - `npm run build`
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-self-edit-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
+  - `DATABASE_URL=… node packages/db/test/people-self-edit-acceptance-mutations.mjs` gives 15/15 killed.
+- **Scope:**
+  - No product source, routes, wiring, packages or matrix rows changed.
+  - No production data, credentials or hosts are used.
+  - Universe is untouched.
