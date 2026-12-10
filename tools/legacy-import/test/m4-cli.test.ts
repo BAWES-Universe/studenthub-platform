@@ -11,7 +11,7 @@ import { acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint,
 import { DocumentPromotionError, type DocumentPromotionOutcome } from "../../../packages/private-documents/src/legacy-promotion.js";
 import type { LegacyObjectReader } from "../src/m2-document-check.js";
 import type { StagedDocument, StagingObjects } from "../src/m2-copy.js";
-import { ContactPromotionError, LinkReportError, type ContactPromotionResult, type LinkReport } from "@studenthub/db/import";
+import { ContactPromotionError, LinkReportError, type ContactPromotionResult, type LegacyPayHistoryTransferRow, type LinkReport } from "@studenthub/db/import";
 
 // Synthetic legacy rows only. SECRET marks every value that must never reach a receipt or a log.
 const SECRET = "Secret";
@@ -97,6 +97,13 @@ interface FakeDb {
   candidateWorkReady: boolean;
   candidateLinks: Map<string, string>;
   storeMap: Map<string, { storeId: string; orgId: string }>;
+  /** Whether the pay history read model (0664) is migrated; legacy company id to organization; the read model's transfers by ref. */
+  payHistoryReady: boolean;
+  companyMap: Map<string, string>;
+  payStored: Map<string, LegacyPayHistoryTransferRow>;
+  /** Transfer refs the read model refuses (`missing_reference`); a pay history call that throws. */
+  payRefuse: Set<string>;
+  payFailOn?: "write" | "stored" | "loseAfterWrite";
   /** The promotion destination recorded on the staging marker row (0662). */
   promotionDestination: { account: string; bucket: string; org: string } | null;
   /** What the promotion was handed: principal, kind, sha256 of the bytes. */
@@ -107,7 +114,7 @@ const fakeDb = (): FakeDb => ({ marker: { environment: "staging", targetId: TARG
   links: { imported: 0, linked: 0, ids: { "link.unlinked": [], "link.notImported": [], "link.multiplePrincipals": [], "link.contactTaken": [], "link.emailMismatch": [] } },
   documentsReady: true, documentBucket: { account: STAGING_ACCOUNT, bucket: STAGING_BUCKET_NAME }, stagedDocuments: new Map(), checkpoints: new Map(), checkpointLoads: 0,
   docPromotionReady: true, promotionDestination: LIVE_DESTINATION, staffWorkReady: true, staffPeople: [], staffImported: new Map(),
-  candidateWorkReady: true, candidateLinks: new Map(), storeMap: new Map(), docLinks: new Map(), docLedger: new Map(), docOutcomes: new Map(), docPromoted: [] });
+  candidateWorkReady: true, candidateLinks: new Map(), storeMap: new Map(), payHistoryReady: true, companyMap: new Map(), payStored: new Map(), payRefuse: new Set(), docLinks: new Map(), docLedger: new Map(), docOutcomes: new Map(), docPromoted: [] });
 
 interface HarnessOptions {
   env?: Record<string, string | undefined>;
@@ -144,7 +151,7 @@ interface Harness {
   readonly err: string[];
   readonly state: { locked: boolean; released: number; closed: number; reads: number; receiptAtRelease: string | undefined; halted: number[] };
   readonly file: (name: string) => string;
-  readonly receipt: (mode: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework") => M4Receipt;
+  readonly receipt: (mode: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => M4Receipt;
 }
 
 function harness(opts: HarnessOptions = {}): Harness {
@@ -303,6 +310,43 @@ function harness(opts: HarnessOptions = {}): Harness {
           clean: !missing.length && !skipped.length && !extra.length && !h.length };
       }
     },
+    payHistoryReady: async () => db.payHistoryReady,
+    companyMap: () => async (ids) => new Map(ids.filter((i) => db.companyMap.has(i)).map((i) => [i, db.companyMap.get(i)!])),
+    payHistory: () => {
+      assert.equal(db.writer, me, "the read model is used only by the lock holder");
+      return {
+        // Like the store: same digest unchanged, another digest a conflict that overwrites nothing.
+        importTransfers: async (transfers) => {
+          if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
+          if (db.payFailOn === "write") throw new Error("synthetic write failure");
+          calls.push(`payhistory.import:${transfers.length}`);
+          let inserted = 0, unchanged = 0;
+          const conflicts: { legacyRef: string; existingDigest: string; incomingDigest: string }[] = [];
+          const refused: { legacyRef: string; code: "missing_reference" }[] = [];
+          for (const t of transfers) {
+            const held = db.payStored.get(t.legacyRef);
+            if (held) { if (held.digest === t.digest) unchanged++; else conflicts.push({ legacyRef: t.legacyRef, existingDigest: held.digest, incomingDigest: t.digest }); continue; }
+            if (db.payRefuse.has(t.legacyRef)) { refused.push({ legacyRef: t.legacyRef, code: "missing_reference" }); continue; }
+            db.payStored.set(t.legacyRef, structuredClone(t));
+            inserted++;
+          }
+          // The batch committed, then the lock session was lost.
+          if (db.payFailOn === "loseAfterWrite") db.sessionLost = true;
+          return { inserted, unchanged, conflicts, refused };
+        },
+        stored: async () => {
+          calls.push("payhistory.stored");
+          if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
+          if (db.payFailOn === "stored") throw new Error("synthetic read failure");
+          const ts = [...db.payStored.values()];
+          return {
+            transfers: ts.map((t) => ({ legacyRef: t.legacyRef, digest: t.digest, children: t.children.map((c) => ({ ...c })) })),
+            lines: ts.flatMap((t) => t.lines.map((l) => ({ legacyRef: l.legacyRef, digest: l.digest, transferRef: t.legacyRef,
+              candidateTotal: l.candidateTotal, companyTotal: l.companyTotal, settled: l.settled }))),
+          };
+        },
+      };
+    },
     stillHeld: async () => db.writer === me && !db.sessionLost,
     lost: () => db.writer === me && db.sessionLost,
     close: async () => {
@@ -377,7 +421,7 @@ function harness(opts: HarnessOptions = {}): Harness {
       err.push(line);
     },
   };
-  const receipt = (mode: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
+  const receipt = (mode: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
   return { dir, invocation, deps, calls, out, err, state, file, receipt };
 }
 
@@ -1777,6 +1821,126 @@ test("candidatework is refused before any mirror read or write without its build
   assert.equal(await run("operator", { db: { ...candidateDb(), operators: new Set() } }), 0);
   assert.equal(await run("schema", { db: { ...candidateDb(), candidateWorkReady: false } }), 0);
   assert.equal(await run("writerBusy", { db: { ...candidateDb(), writer: {} } }), 0);
+  assert.equal(await run("locked", { lockHeld: false }), 0);
+  const plain = mkdtempSync(path.join(tmpdir(), "m4-cli-"));
+  writeFileSync(path.join(plain, "refresh.json"), JSON.stringify(REFRESH));
+  assert.equal(await run("refreshProvenance", { dir: plain }), 0, "a refresh without provenance is not enough");
+  assert.equal(await run("generationMismatch", { markers: ["0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c3d"] }), 1);
+  assert.ok(await run("inputIncomplete", { countDrift: 1 }) > 1);
+});
+
+// payhistory (M-5 finance history). Synthetic rows; links, store and company maps and the read model are fakes over the FakeDb.
+const payTransfer = (id: number, extra: Record<string, unknown> = {}) => ({
+  transfer_id: id, parent_transfer_id: null, company_id: 7, total: "21.500", company_total: "30.000", currency_code: "KWD", transfer_status: 4,
+  start_date: "2026-10-01", end_date: "2026-10-31 23:59:59", deleted: 0, ...extra,
+});
+// 8 h 30 m at 2.000 an hour, bonus 5.000 less 0.500 commission: 21.500.
+const payLine = (id: number, transferId: number, extra: Record<string, unknown> = {}) => ({
+  tc_id: id, deleted: 0, transfer_id: transferId, candidate_id: 1, store_id: 10, company_id: 7, contract_uuid: null,
+  candidate_hourly_rate: "2.000", hours: 8, minutes: 30, seconds: 0, bonus: "5.000", bonus_commission: "0.500",
+  candidate_total: "21.500", company_total: "30.000", currency_code: "KWD", paid: 1, ...extra,
+});
+// Transfer 100 is linked, mapped and complete; transfer 200's only line is an unlinked candidate's, so 200 is held.
+const paySources = (over: Record<string, unknown[]> = {}) => ({
+  transfer: [payTransfer(100), payTransfer(200)],
+  transfer_candidate: [payLine(1000, 100), payLine(2000, 200, { candidate_id: 2 })],
+  contract: [{ contract_uuid: "c-hour", type: "HOURLY" }],
+  ...over,
+}) as unknown as M4Sources;
+const payDb = () => ({ ...fakeDb(), candidateLinks: new Map([["1", "principal-pay-1"]]),
+  storeMap: new Map([["10", { storeId: "0b1c2d3e-4f50-4a6b-8c7d-8e9f0a1b2c3d", orgId: "company-7" }]]), companyMap: new Map([["7", "company-7"]]) });
+
+test("payhistory writes the planned transfers into the read model, reconciles them from the store, reports held rows privately and publishes counts only", async () => {
+  const db = payDb();
+  const h = harness({ dir: provenancedDir(), db, rows: paySources(), env: staffEnv });
+  try {
+    assert.equal(await main(["payhistory"], h.deps), 0, h.err.join(" "));
+    const r = h.receipt("payhistory");
+    assert.deepEqual([r.status, r.target, r.operator, r.mirror], ["ok", TARGET, OPERATOR, { generation: GENERATION_ID }]);
+    const c = r.payHistory!;
+    assert.deepEqual(c.lookups, { candidates: { looked: 2, linked: 1 }, stores: { looked: 1, mapped: 1 }, companies: { looked: 1, mapped: 1 } });
+    assert.deepEqual([c.plan.transfers, c.plan.lines, c.plan.settledLines, c.plan.held], [1, 1, 1, { transfers: { lines_held: 1 }, lines: { no_person: 1 } }]);
+    assert.deepEqual(c.write, { inserted: 1, unchanged: 0, conflicts: 0, refused: {} });
+    assert.deepEqual([c.reconciliation.storeMatchesPlan, c.reconciliation.sourceComplete, c.reconciliation.totalsAgree], [true, false, true]);
+    assert.deepEqual([c.complete, c.clean], [true, false], "a held transfer is reported for disposition, not clean");
+    assert.deepEqual(h.calls.filter((x) => x.startsWith("payhistory.")), ["payhistory.import:1", "payhistory.stored"], "one write, then the read-back");
+    assert.deepEqual([...db.payStored.keys()], ["lht:100"]);
+    assert.equal(db.writer, null, "the writer lock is released");
+    assert.equal(h.state.locked, false, "the refresh lock is released");
+    const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.payhistory.report.json`), "utf8"));
+    assert.deepEqual(report.held, { transfers: [{ legacyRef: "lht:200", code: "lines_held" }], lines: [{ legacyRef: "lhl:2000", code: "no_person" }] });
+    assert.deepEqual(report.reconciliation.totals.stored, { candidate: "21.500", company: "30.000", settledCandidate: "21.500" }, "sums stay in the private report");
+    const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
+    for (const v of ["lht:", "lhl:", "principal-pay-1", "company-7", "21.500", "30.000", "2026-10", "0b1c2d3e"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
+    cleanup(h);
+    const again = harness({ dir: provenancedDir(), db, rows: paySources(), env: staffEnv });
+    assert.equal(await main(["payhistory"], again.deps), 0, again.err.join(" "));
+    assert.deepEqual(again.receipt("payhistory").payHistory!.write, { inserted: 0, unchanged: 1, conflicts: 0, refused: {} }, "a re-run writes nothing new");
+    cleanup(again);
+  } finally { cleanup(h); }
+});
+
+test("payhistory holds a changed transfer as a conflict and a refused one as refused, overwrites nothing and exits 3", async () => {
+  const db = payDb();
+  const first = harness({ dir: provenancedDir(), db, rows: paySources(), env: staffEnv });
+  try { assert.equal(await main(["payhistory"], first.deps), 0, first.err.join(" ")); } finally { cleanup(first); }
+  const before = structuredClone(db.payStored.get("lht:100"));
+  // Legacy moves on: transfer 100 gains a bonus, and a new linked transfer 300 names a reference the store refuses.
+  db.payRefuse.add("lht:300");
+  const changed = paySources({
+    transfer: [payTransfer(100, { total: "22.500" }), payTransfer(200), payTransfer(300)],
+    transfer_candidate: [payLine(1000, 100, { bonus: "6.000", candidate_total: "22.500" }), payLine(2000, 200, { candidate_id: 2 }), payLine(3000, 300)],
+  });
+  const h = harness({ dir: provenancedDir(), db, rows: changed, env: staffEnv });
+  try {
+    assert.equal(await main(["payhistory"], h.deps), 3, h.err.join(" "));
+    const r = h.receipt("payhistory");
+    assert.equal(r.status, "incomplete");
+    assert.deepEqual(r.payHistory!.write, { inserted: 0, unchanged: 0, conflicts: 1, refused: { missing_reference: 1 } });
+    assert.deepEqual(r.payHistory!.reconciliation.transfers, { missing: 1, extra: 0, changed: 1, duplicated: 0, childrenDiffer: 0 });
+    assert.deepEqual([r.payHistory!.reconciliation.storeMatchesPlan, r.payHistory!.complete], [false, false]);
+    assert.deepEqual(db.payStored.get("lht:100"), before, "the stored transfer is not overwritten");
+    const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.payhistory.report.json`), "utf8"));
+    assert.deepEqual([report.write.conflicts.map((x: { legacyRef: string }) => x.legacyRef), report.write.refused], [["lht:100"], [{ legacyRef: "lht:300", code: "missing_reference" }]]);
+    assert.ok(!JSON.stringify(r).includes("lht:"), "the receipt holds no ref");
+  } finally { cleanup(h); }
+});
+
+test("a payhistory write or read-back that fails, or a lost writer lock, is published as failed with the read model unconfirmed", async () => {
+  for (const [failOn, code] of [["write", "m5pay.write"], ["stored", "m5pay.reconcile"], ["loseAfterWrite", "m4.writerLost"]] as const) {
+    const db = { ...payDb(), payFailOn: failOn };
+    const h = harness({ dir: provenancedDir(), db, rows: paySources(), env: staffEnv });
+    try {
+      assert.equal(await main(["payhistory"], h.deps), 1, code);
+      const r = h.receipt("payhistory");
+      assert.deepEqual([r.status, r.code, r.payHistory, r.unconfirmed], ["failed", code, undefined, ["legacy_pay_history"]], code);
+      assert.equal(db.writer, null, `${code}: the writer lock is released`);
+      assert.ok(!h.calls.includes("payhistory.stored") || failOn === "stored", `${code}: no read-back is evidence once the write failed or the lock was lost`);
+    } finally { cleanup(h); }
+  }
+});
+
+test("payhistory is refused before any mirror read or write without its build, operator, target, schema, writer lock, refresh provenance or a whole read", async () => {
+  const run = async (code: string, opts: HarnessOptions = {}, exit = 2) => {
+    const db = opts.db ?? payDb();
+    const h = harness({ dir: opts.dir ?? provenancedDir(), rows: paySources(), ...opts, db, env: { ...staffEnv, ...opts.env } });
+    try {
+      assert.equal(await main(["payhistory"], h.deps), exit, code);
+      const r = h.receipt("payhistory");
+      assert.deepEqual([r.status, r.code, r.payHistory], [exit === 2 ? "refused" : "failed", code, undefined], code);
+      assert.equal(db.payStored.size, 0, `${code}: nothing written`);
+      assert.ok(!h.calls.some((x) => x.startsWith("payhistory.")), `${code}: the read model is not touched`);
+      if (code !== "writerBusy") assert.equal(db.writer, null, `${code}: the writer lock is released`);
+      return h.state.reads;
+    } finally { cleanup(h); }
+  };
+  assert.equal(await run("provenance", { provenance: { clean: false } }), 0);
+  assert.equal(await run("destination", { env: { M4_OPERATOR_ORG_ID: undefined } }), 0);
+  assert.equal(await run("destination", { env: { M4_DATABASE_URL: undefined } }), 0);
+  assert.equal(await run("target", { db: { ...payDb(), marker: { environment: "staging", targetId: randomUUID() } } }), 0);
+  assert.equal(await run("operator", { db: { ...payDb(), operators: new Set() } }), 0);
+  assert.equal(await run("schema", { db: { ...payDb(), payHistoryReady: false } }), 0);
+  assert.equal(await run("writerBusy", { db: { ...payDb(), writer: {} } }), 0);
   assert.equal(await run("locked", { lockHeld: false }), 0);
   const plain = mkdtempSync(path.join(tmpdir(), "m4-cli-"));
   writeFileSync(path.join(plain, "refresh.json"), JSON.stringify(REFRESH));

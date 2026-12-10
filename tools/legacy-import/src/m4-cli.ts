@@ -14,6 +14,7 @@
  *   tools/legacy-import/m4 doccheck   (M-2: each imported person's legacy documents, read-only, see `docCheck`)
  *   tools/legacy-import/m4 staffwork  (M-5: legacy staff time, stand-up and hours per day, see `staffWorkRun`)
  *   tools/legacy-import/m4 candidatework  (M-5: legacy candidates' placements, hours and decisions, see `candidateWorkRun`)
+ *   tools/legacy-import/m4 payhistory  (M-5: legacy pay transfers into the legacy pay history read model, see `payHistoryRun`)
  * (a shell entry that clears the environment and starts Node on tools/legacy-import/m4-launch.mjs).
  * This module is not an entry point: run directly, it evaluates its imports but never calls `main`.
  *
@@ -100,7 +101,7 @@ import { createHash, createHmac } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
-import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, personContactDigest } from "@studenthub/db/import";
+import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, PostgresLegacyPayHistoryStore, personContactDigest } from "@studenthub/db/import";
 import { CivilIdVault, PROFILE_PARITY_REVISION } from "@studenthub/profile";
 import { ORGANIZATION_PARITY_REVISION } from "@studenthub/organizations";
 import { copyCounts, copyLegacyDocuments, M2_DOCUMENT_COPY_REVISION, M2CopyError, selectApproved, type CopyCheckpointStore, type CopyRule, type DocumentStagingStore, type StagingObjects } from "./m2-copy.js";
@@ -119,6 +120,8 @@ import { M5_STAFF_REVISION, M5_STAFF_TABLES, M5InputError, planStaffWork, readM5
 import { CANDIDATE_LINK_SQL, M5_CANDIDATE_REVISION, M5_CANDIDATE_TABLES, M5CandidateInputError, STORE_MAP_SQL, candidateLookupIds, checkCandidateDays, planCandidateWork, readM5CandidateSources,
   runCandidateWork, type CandidateDayCounts, type CandidateLinkLookup, type CandidateWorkOutcome, type MappedStore, type StoreLookup } from "./m5-candidate.js";
 import { PostgresWorkImportStore } from "@studenthub/db/work";
+import { COMPANY_MAP_SQL, M5_PAY_REVISION, M5PayInputError, payHistoryCounts, payLookupIds, planPayHistory, readM5PaySources, reconcilePayHistory,
+  type HistoryReconciliation, type PayCompanyMap } from "./m5-pay.js";
 import { DocumentPromotionError, LegacyDocumentPromotion, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
 import { PostgresDocumentPartitions, R2Objects } from "../../../packages/private-documents/src/r2-storage.js";
 import type { StagedDocument } from "./m2-copy.js";
@@ -190,7 +193,7 @@ export function receipt(report: M4Report): string[] {
 export interface M4Receipt {
   readonly schemaVersion: 2;
   readonly invocation: string;
-  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework";
+  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
   readonly at: string;
   /** Set once the run got as far as computing them. */
@@ -244,6 +247,33 @@ export interface M4Receipt {
   readonly staffWork?: StaffWorkCounts;
   /** For `candidatework` (M-5): people and store lookup counts, and per table counts per code only. */
   readonly candidateWork?: CandidateWorkCounts;
+  /** For `payhistory` (M-5): lookup, plan, write and reconciliation counts per code only. */
+  readonly payHistory?: PayHistoryCounts;
+}
+
+/**
+ * What `payhistory` publishes: counts per code only, never a legacy ref, principal, amount or date.
+ * Refs, digests and sums are in the private report.
+ */
+export interface PayHistoryCounts {
+  readonly lookups: {
+    readonly candidates: { readonly looked: number; readonly linked: number };
+    readonly stores: { readonly looked: number; readonly mapped: number };
+    readonly companies: { readonly looked: number; readonly mapped: number };
+  };
+  readonly plan: ReturnType<typeof payHistoryCounts>;
+  readonly write: { readonly inserted: number; readonly unchanged: number; readonly conflicts: number; readonly refused: Readonly<Record<string, number>> };
+  readonly reconciliation: {
+    readonly transfers: Readonly<Record<"missing" | "extra" | "changed" | "duplicated" | "childrenDiffer", number>>;
+    readonly lines: Readonly<Record<"missing" | "extra" | "changed" | "duplicated" | "badAmount" | "amountDiffers" | "settlementDiffers" | "groupingDiffers", number>>;
+    readonly totalsAgree: boolean;
+    readonly storeMatchesPlan: boolean;
+    readonly sourceComplete: boolean;
+  };
+  /** The store holds exactly this plan and the write refused nothing and met no conflict. */
+  readonly complete: boolean;
+  /** Complete, and the plan covers the whole source (nothing held or unaccounted). */
+  readonly clean: boolean;
 }
 
 /** What `candidatework` publishes: counts only, never a legacy ref, principal, time or place. */
@@ -506,6 +536,12 @@ export interface WriteTarget {
   candidateLinks(): CandidateLinkLookup;
   /** Legacy store ids to the platform store and its organization, through the M-4 id map. */
   storeMap(): StoreLookup;
+  /** Whether the pay history read model (0664), the account links (0215), stores (0202) and id maps (0650) are migrated. */
+  payHistoryReady(): Promise<boolean>;
+  /** Legacy company ids to the platform organization, through the M-4 organization map. */
+  companyMap(): (ids: readonly string[]) => Promise<PayCompanyMap>;
+  /** The legacy pay history read model on the lock-holding session; only after claimWriter. */
+  payHistory(): Pick<PostgresLegacyPayHistoryStore, "importTransfers" | "stored">;
   /** Whether the lock session was lost or broken at any point. Once true, stays true. */
   lost(): boolean;
   /** Releases the writer lock and the connections. */
@@ -555,6 +591,11 @@ export const M5_CANDIDATE_REQUIRED_MIGRATIONS = ["0202_organization_stores", "02
   "0502_work_decisions", "0504_work_legacy_import", "0650_legacy_id_maps"] as const;
 export const CANDIDATE_WORK_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${M5_CANDIDATE_REQUIRED_MIGRATIONS.length}
   AND to_regclass('public.legacy_id_maps') IS NOT NULL AND to_regclass('public.legacy_account_links') IS NOT NULL AS ready`;
+export const M5_PAY_REQUIRED_MIGRATIONS = ["0202_organization_stores", "0215_legacy_account_links", "0650_legacy_id_maps", "0664_legacy_pay_history"] as const;
+export const PAY_HISTORY_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${M5_PAY_REQUIRED_MIGRATIONS.length}
+  AND to_regclass('public.legacy_pay_history_transfers') IS NOT NULL AND to_regclass('public.legacy_pay_history_lines') IS NOT NULL
+  AND to_regclass('public.legacy_pay_history_children') IS NOT NULL AND to_regclass('public.legacy_id_maps') IS NOT NULL
+  AND to_regclass('public.legacy_account_links') IS NOT NULL AS ready`;
 export const DOC_PROMOTION_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_DOCPROMOTE_REQUIRED_MIGRATION}')
   AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0661_candidate_document_partitions')
   AND to_regclass('public.legacy_document_promotions') IS NOT NULL
@@ -791,6 +832,17 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       if (!writer) throw new Error("m4.writerNotClaimed");
       return new PostgresWorkImportStore(writer);
     },
+    payHistoryReady: async () => {
+      try { return (await pool.query<{ ready: boolean }>(PAY_HISTORY_READY_SQL, [M5_PAY_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
+    },
+    companyMap: () => async (ids) => {
+      const { rows } = await pool.query<{ legacy_id: string; org_id: string }>(COMPANY_MAP_SQL, [[...ids]]);
+      return new Map(rows.map((r) => [r.legacy_id, r.org_id]));
+    },
+    payHistory: () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      return new PostgresLegacyPayHistoryStore(writer);
+    },
     lost: () => wasLost || (writer?.lost ?? false),
     close: async () => {
       if (writer) { wasLost ||= writer.lost; writer.close(); writer = undefined; }
@@ -877,7 +929,7 @@ class Refusal extends Error {}
 export async function main(argv: readonly string[], deps: CliDeps): Promise<number> {
   const { env } = deps;
   const mode = argv[0];
-  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework") { deps.error("m4: refused.usage"); return 2; }
+  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory") { deps.error("m4: refused.usage"); return 2; }
   const invocation = env.M4_INVOCATION ?? "";
   // Without a fresh, unclaimed name there is nowhere this run's outcome could be published.
   if (!UUID.test(invocation)) { deps.error("m4: refused.invocation"); return 2; }
@@ -896,11 +948,12 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let docPromotion: M4Receipt["docPromotion"];
   let staffWork: M4Receipt["staffWork"];
   let candidateWork: M4Receipt["candidateWork"];
+  let payHistory: M4Receipt["payHistory"];
   const publish = (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => {
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -927,6 +980,9 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     }
     if (mode === "candidatework") {
       return await candidateWorkRun(deps, revision, targetId, publish, reportPath, (b, w) => { bound = b; candidateWork = w; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
+    }
+    if (mode === "payhistory") {
+      return await payHistoryRun(deps, revision, targetId, publish, reportPath, (b, c) => { bound = b; payHistory = c; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
     }
     if (mode === "promote") return await promote(deps, revision, targetId, publish, (b) => { bound = b; }, (t) => { target = t; });
     const operator = env.M4_OPERATOR_ORG_ID ?? "";
@@ -1661,6 +1717,128 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   deps.log(`candidatework days compared=${days.counts.compared} notCompared=${days.counts.notCompared} drift=${Object.values(days.counts.drift).reduce((a, b) => a + (b ?? 0), 0)} clean=${days.counts.clean}`);
   deps.log(`m4 candidatework ${outcome.complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} linked=${links.size} people=${outcome.people} unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
   return outcome.complete ? 0 : 3;
+}
+
+/**
+ * `payhistory` (M-5 finance history): legacy pay transfers into the tagged, immutable legacy pay
+ * history read model (migration 0664), never into the pay lane's own tables.
+ *
+ * Before any mirror read it requires the verified build (`provenance`), the destination and operator,
+ * the staging marker and target, the read model, links, stores and id maps (`schema`), the one-writer
+ * lock (`writerBusy`), the refresh lock and an `ok` refresh with provenance, and the mirror bound to
+ * that refresh's generation. It then reads `transfer`, `transfer_candidate` and `contract` whole with
+ * fixed columns (`inputIncomplete` when a table changes during its read), resolves people through
+ * `legacy_account_links` only, stores and companies through the M-4 id map, plans (`planPayHistory`),
+ * writes every planned transfer whole on the lock-holding session (a replay with the same digest is
+ * unchanged; another digest is a conflict, never overwritten), and reconciles the stored read model to
+ * the plan from its persisted rows while it still holds the writer lock.
+ *
+ * The receipt carries counts per code only; refs, digests and sums are in the private report. Exit 0
+ * when the store holds exactly the plan and the write refused nothing and met no conflict (held source
+ * rows are reported for disposition, not hidden); 3 when not; 2 refused; 1 failed.
+ */
+async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
+  publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
+  bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, counts?: PayHistoryCounts) => void,
+  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void, trackOrder: (order: readonly string[]) => void): Promise<number> {
+  const { env } = deps;
+  const refuse = (code: string): number => {
+    deps.error(`m4: refused.${code}`);
+    try { publish("refused", code); } catch { return 1; }
+    return 2;
+  };
+  const fail = (code: string): number => {
+    deps.error(`m4: ${code}`);
+    try { publish("failed", code); } catch { /* the exit code still says failed */ }
+    return 1;
+  };
+  const operator = env.M4_OPERATOR_ORG_ID ?? "";
+  if (!UUID.test(targetId) || !ORG_ID.test(operator) || !env.M4_DATABASE_URL) return refuse("destination");
+  const artifact = env.M4_ARTIFACT_DIGEST ?? "";
+  const built = deps.provenance();
+  if (!HEX64.test(artifact) || built.head !== revision || !built.clean || built.artifact !== artifact) return refuse("provenance");
+  const base = { revision, artifact, target: targetId, operator };
+  bind(base);
+  const target = deps.target(env);
+  trackTarget(target);
+  const marker = await target.marker();
+  if (marker?.environment !== "staging" || marker.targetId !== targetId) return refuse("target");
+  if (!await target.hasOperator(operator)) return refuse("operator");
+  if (!await target.payHistoryReady()) return refuse("schema");
+  if (!await target.claimWriter()) return refuse("writerBusy");
+
+  const lock = await deps.lock(lockPathFrom(env));
+  trackLock(lock);
+  if (!lock.held) return refuse("locked");
+  let last: unknown;
+  try { last = JSON.parse(readFileSync(env.LEGACY_REFRESH_REPORT || REFRESH_REPORT_PATH, "utf8")); } catch { last = undefined; }
+  const refresh = refreshIdentity(last);
+  if (!refresh) return refuse("refreshNotOk");
+  const provenance = refreshProvenance(last);
+  if (!provenance) return refuse("refreshProvenance");
+  const reader = deps.reader(env);
+  const bad = await mirrorBinding(env, reader, provenance);
+  if (bad) return "refuse" in bad ? refuse(bad.refuse) : fail(bad.fail);
+  const bound = { ...base, refresh, mirror: { generation: provenance.generation } };
+  bind(bound);
+  let sources;
+  try { sources = await readM5PaySources(reader); } catch (error) {
+    if (error instanceof M5PayInputError && error.code === "m5pay.inputIncomplete") return refuse("inputIncomplete");
+    return fail(error instanceof M5PayInputError ? error.code : "m5pay.read");
+  }
+
+  publish("started");
+  const ids = payLookupIds(sources);
+  let links: ReadonlyMap<string, string>, stores: ReadonlyMap<string, MappedStore>, companies: PayCompanyMap;
+  try {
+    links = await target.candidateLinks()(ids.candidates);
+    stores = await target.storeMap()(ids.stores);
+    companies = await target.companyMap()(ids.companies);
+  } catch { return fail("m5pay.resolve"); }
+  const plan = planPayHistory(sources, links, stores, companies);
+  // Recorded before the write: a failure from here lists the read model as unconfirmed.
+  trackOrder(["legacy_pay_history"]);
+  let written: Awaited<ReturnType<PostgresLegacyPayHistoryStore["importTransfers"]>>;
+  try { written = await target.payHistory().importTransfers(plan.transfers); } catch { return fail(await target.stillHeld() ? "m5pay.write" : "m4.writerLost"); }
+  if (!await target.stillHeld()) return fail("m4.writerLost");
+  // Reads only, on the writer session: the read model as persisted, against this plan.
+  let reconciled: HistoryReconciliation;
+  try { reconciled = reconcilePayHistory(plan, await target.payHistory().stored()); } catch { return fail(await target.stillHeld() ? "m5pay.reconcile" : "m4.writerLost"); }
+  // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
+  if (!await target.stillHeld()) return fail("m4.writerLost");
+
+  const refused: Record<string, number> = {};
+  for (const r of written.refused) refused[r.code] = (refused[r.code] ?? 0) + 1;
+  const t = reconciled.transfers, l = reconciled.lines;
+  const complete = reconciled.storeMatchesPlan && written.conflicts.length === 0 && written.refused.length === 0;
+  const counts: PayHistoryCounts = {
+    lookups: {
+      candidates: { looked: ids.candidates.length, linked: links.size },
+      stores: { looked: ids.stores.length, mapped: stores.size },
+      companies: { looked: ids.companies.length, mapped: companies.size },
+    },
+    plan: payHistoryCounts(plan),
+    write: { inserted: written.inserted, unchanged: written.unchanged, conflicts: written.conflicts.length, refused: Object.fromEntries(Object.entries(refused).sort(([a], [b]) => a.localeCompare(b))) },
+    reconciliation: {
+      transfers: { missing: t.missing.length, extra: t.extra.length, changed: t.changed.length, duplicated: t.duplicated.length, childrenDiffer: t.childrenDiffer.length },
+      lines: { missing: l.missing.length, extra: l.extra.length, changed: l.changed.length, duplicated: l.duplicated.length, badAmount: l.badAmount.length,
+        amountDiffers: l.amountDiffers.length, settlementDiffers: l.settlementDiffers.length, groupingDiffers: l.groupingDiffers.length },
+      totalsAgree: JSON.stringify(reconciled.totals.planned) === JSON.stringify(reconciled.totals.stored),
+      storeMatchesPlan: reconciled.storeMatchesPlan, sourceComplete: reconciled.sourceComplete,
+    },
+    complete, clean: complete && reconciled.sourceComplete,
+  };
+  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "payhistory", at: deps.now().toISOString(), ...bound,
+    revisions: { pay: M5_PAY_REVISION }, held: plan.held, tracked: plan.tracked, excluded: plan.excluded,
+    excludedUnaccounted: plan.excludedUnaccounted, unaccounted: plan.unaccounted,
+    write: { inserted: written.inserted, unchanged: written.unchanged, conflicts: written.conflicts, refused: written.refused },
+    reconciliation: reconciled });
+  bind(bound, counts);
+  publish(complete ? "ok" : "incomplete");
+  deps.log(`payhistory plan transfers=${counts.plan.transfers} lines=${counts.plan.lines} settledLines=${counts.plan.settledLines} heldTransfers=${plan.held.transfers.length} heldLines=${plan.held.lines.length} excluded=${counts.plan.excluded}`);
+  deps.log(`payhistory write inserted=${written.inserted} unchanged=${written.unchanged} conflicts=${written.conflicts.length} refused=${written.refused.length}`);
+  deps.log(`m4 payhistory ${complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} storeMatchesPlan=${reconciled.storeMatchesPlan} sourceComplete=${reconciled.sourceComplete} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
+  return complete ? 0 : 3;
 }
 
 /**
