@@ -2,18 +2,20 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
-import { PostgresFinanceReferenceResolver, PostgresLoginStore, PostgresPayContractStore, runMigrations } from "@studenthub/db";
+import { PostgresFinanceReferenceResolver, PostgresLoginStore, PostgresPayContractStore } from "@studenthub/db";
 import { PayContracts } from "@studenthub/pay-contracts";
 import { longDate } from "../../reports/src/id-card-pdf.js";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic acceptance evidence for release row A-17, Finance contracts (/finance/contracts and one contract). It is not
 // release verification: the row stays "built" until the separate release check signs it off.
 //
 // The real gateway (createGatewayServer over createRuntimeLoginFromEnv, cookie sessions in login_sessions) runs over a
-// freshly migrated PostgreSQL schema of its own, so every contract in it is this suite's and every figure is asserted
-// exactly. Contracts are created and deleted through the pay lane's own service (PayContracts over its PostgreSQL store
+// database of its own (helpers/isolated-import-database): created on the DATABASE_URL server, proven new and empty
+// before any write, migrated, used by every fixture write, the login store and the gateway, and dropped afterwards even
+// if setup or a close fails. So every contract in it is this suite's and every figure is asserted exactly. Contracts are created and deleted through the pay lane's own service (PayContracts over its PostgreSQL store
 // and currency resolver), never written in their final state. Who may read the pages is decided only by the real
 // wiring (the central finance gate and per-company settle rule). The pages show the company's side of a contract only:
 // nothing the person is paid, and no transfer cost, ever leaves. The pages read and never write: every table they read
@@ -22,7 +24,6 @@ import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runti
 const BASE_URL = process.env.DATABASE_URL ?? "";
 const ORIGIN = "https://studenthub.test.invalid";
 const PATH = "/finance/contracts";
-const SCHEMA = `contracts_acceptance_${randomUUID().replaceAll("-", "")}`;
 /** Older hourly contracts of one person at Avenues, one a month back from August 2026, so the list runs to a second page. */
 const EXTRA = 98;
 // The tables the contract pages read: contracts, people and their profiles, companies, their names and shops, the
@@ -35,7 +36,8 @@ const COMPANY_KEYS = ["autoGenerate", "candidateId", "companyId", "currencyId", 
 const NEVER = ["candidateHourlyRate", "candidateTotal", "transferCost", "createdAt", "updatedAt", "1.250", "300.000", "90.000", "0.100", "0.777", "Elsewhere"];
 
 type Persona = "finance" | "admin" | "staff" | "financeSelf" | "financeCompany" | "person" | "unknown";
-let admin: pg.Pool, pool: pg.Pool, logins: PostgresLoginStore, url: string;
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
+let pool: pg.Pool, logins: PostgresLoginStore | undefined;
 const shop: Record<string, string> = {};
 const sessions = {} as Record<Persona, string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
@@ -56,14 +58,13 @@ async function snapshot(): Promise<Record<string, string>> {
 
 before(async () => {
   if (!BASE_URL) throw Error("DATABASE_URL is required to run the db suite");
-  admin = new pg.Pool({ connectionString: BASE_URL });
-  await admin.query(`CREATE SCHEMA ${SCHEMA}`);
-  const scoped = new globalThis.URL(BASE_URL);
-  scoped.searchParams.set("options", `-c search_path=${SCHEMA}`);
-  url = scoped.toString();
-  pool = new pg.Pool({ connectionString: url });
-  await runMigrations(pool);
-  logins = new PostgresLoginStore({ connectionString: url });
+  // The drop is registered the moment the database exists, before anything else can fail; the helper proves the pool
+  // reaches that new, empty database before it migrates, and every connection below uses only its exact URL.
+  db = await isolatedImportDatabase(BASE_URL, "a17", (drop) => { dropDb = drop; }, "finance_acceptance_");
+  pool = db.pool;
+  logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
+  assert.deepEqual((await pool.query("SELECT (SELECT count(*)::int FROM grants) AS g, (SELECT count(*)::int FROM pay_contracts) AS c")).rows, [{ g: 0, c: 0 }],
+    "the suite's own database starts with no grant and no contract");
   // root is StudentHub. Sultan Co (P) and its sub-company Sultan Kids (C) sit under it. Outside Co (X) is outside StudentHub.
   await pool.query("INSERT INTO organizations(id,name,parent_org_id) VALUES ('root','StudentHub',NULL),('P','P legal','root'),('C','C legal','P'),('X','X legal',NULL)");
   await pool.query("INSERT INTO organization_profiles(org_id,name_en) VALUES ('P','Sultan Co'),('C','Sultan Kids'),('X','Outside Co')");
@@ -80,13 +81,13 @@ before(async () => {
     await pool.query("INSERT INTO principals(id,display_name) VALUES($1,$2)", [id, name]);
   await pool.query(`INSERT INTO grants(principal_id,org_id,role,scope) VALUES ('fin','root','finance','subtree'),('adm','root','admin','subtree'),
     ('stf','root','staff','subtree'),('fself','root','finance','self'),('fco','P','finance','subtree')`);
-  for (const [persona, id] of Object.entries(people)) { sessions[persona as Persona] = token(); await logins.sessions.put({ id: sessions[persona as Persona], personId: id }); }
+  for (const [persona, id] of Object.entries(people)) { sessions[persona as Persona] = token(); await logins!.sessions.put({ id: sessions[persona as Persona], personId: id }); }
   sessions.unknown = token();
   await contracts();
 });
 after(async () => {
-  await logins?.close?.(); await pool?.end();
-  if (admin) { await admin.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`); await admin.end(); }
+  // Close the login store's pool, then drop the suite's own database (which ends its pool), even if the first step fails.
+  try { await logins?.close?.(); } finally { await dropDb?.(); }
 });
 
 /**
@@ -117,14 +118,14 @@ async function contracts(): Promise<void> {
 
 async function gateway(t: TestContext) {
   const env: NodeJS.ProcessEnv = {
-    DATABASE_URL: url, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    DATABASE_URL: db!.own(db!.url), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
   };
   const runtime = createRuntimeLoginFromEnv(env)!;
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
-  t.after(async () => { server.closeAllConnections(); server.close(); await runtime.close(); });
+  t.after(async () => { try { server.closeAllConnections(); server.close(); } finally { await runtime.close(); } });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;

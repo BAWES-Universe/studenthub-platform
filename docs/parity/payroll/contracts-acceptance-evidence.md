@@ -11,11 +11,11 @@ It has the same shape as the A-20 and A-18 evidence (#934 `settled-acceptance-ev
    - each contract on its own page.
 
    Both show the company's side of the contract only: what the company is billed, never the person's rate or total, the transfer cost or timestamps.
-2. **Revision:** main at `a54adff1` (built on `2b57e3b2`; no contracts, gate or wiring source changed between them). The suite was rerun at the PR head on `a54adff1`; the mutation run was on `2b57e3b2`.
+2. **Revision:** main at `60532cf1`, merged in for the shared disposable-database helper (#955). The suite and the mutation run below are at the PR head on that base.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `GET /finance/contracts[?status=…&page=…]` and `GET /finance/contracts/<id>` through `createGatewayServer(createRuntimeLoginFromEnv(env).application)`. Cookie sessions are in `login_sessions`, put there by `PostgresLoginStore.sessions.put`.
 5. **Fixture:**
-   - The suite migrates a fresh schema of its own (`search_path` in the connection's `options`), which the gateway also uses, and drops it afterwards. Every figure is therefore exact.
+   - The suite runs in a database of its own, made by the shared helper `helpers/isolated-import-database.ts` (as the A2 journey, #955, does). The helper creates it on the `DATABASE_URL` server and registers its drop at once, before anything else can fail. It proves the pool reaches that new, empty database before migrating. Every fixture write, the login store and the gateway use only that database's exact URL (`own`). Teardown closes the login store and then drops the database in a `finally`, so a failed close cannot skip the drop. The suite also asserts that the database starts with no grant and no contract. Every figure is therefore exact.
    - Organizations: root is StudentHub; Sultan Co sits under it with its sub-company Sultan Kids; Outside Co is outside StudentHub. Shops: Avenues and Souq (Sultan Co), Elsewhere (Outside Co). Currency: a KWD catalogue item.
    - Contracts are created through the pay lane's own service (`PayContracts` over `PostgresPayContractStore`), each with a transfer cost of 0.777:
      - Amal, hourly at Avenues from 1 September 2026 (person 1.250, company 2.000);
