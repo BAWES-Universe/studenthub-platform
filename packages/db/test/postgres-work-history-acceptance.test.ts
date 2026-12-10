@@ -40,6 +40,16 @@ const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 4
 const hours = {} as Record<"approved" | "rejected" | "late" | "running", string>;
 let today = "", month = "", lastMonth = "", monthBefore = "";
 const shift = (m: string, by: number) => { const d = new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1 + by, 1)); return d.toISOString().slice(0, 7); };
+/** The database's Kuwait date now. */
+const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d;
+/** A read that depends on the gateway's own Kuwait date, with that date: read before and after, repeated if midnight fell in between. */
+async function onOneDay<T>(read: () => Promise<T>): Promise<[T, string]> {
+  for (;;) {
+    const before = await kuwaitToday();
+    const got = await read();
+    if ((await kuwaitToday()) === before) return [got, before];
+  }
+}
 
 /** Row count and an order-independent hash of every table the pages read. */
 async function snapshot(): Promise<Record<string, string>> {
@@ -155,11 +165,17 @@ test("WORK_HISTORY_ACCEPT_NORMAL a person reads their hours by month and by day:
     + `<div><dt>${esc(h.waiting)}</dt><dd>${EN.duration(waiting)}</dd></div><div><dt>${h.rejected}</dt><dd>${EN.duration(rejected)}</dd></div></dl>`;
 
   // This month, the default: today's session is in progress and counts in no total yet.
-  const now = await htmlOf("amal", "/work/history");
+  // The default is the gateway's current month. A run across a month-end midnight has moved past the fixture's month, so
+  // then that month is opened by name, and the current month's missing next link can't be checked against it.
+  const [byDefault, onDay] = await onOneDay(() => htmlOf("amal", "/work/history"));
+  const current = onDay.slice(0, 7) === month;
+  const now = current ? byDefault : await htmlOf("amal", `/work/history?month=${month}`);
   assert.ok(now.includes(`<h2 id="month-heading">${EN.monthLabel(month)}</h2>${summary(0, 0, 0)}`), "this month's totals");
   assert.ok(now.includes(`<li><a href="/work/history/${today}">${esc(EN.longDate(today))}</a>: ${h.sessions(1)}${h.inProgressPart}</li>`), "today, in progress");
-  assert.ok(now.includes(`<a href="/work/history?month=${lastMonth}">${h.previous}</a></nav>`), "a link to last month and none to next month");
-  assert.equal(now.includes(h.next), false, "no next month from the current one");
+  if (current) {
+    assert.ok(now.includes(`<a href="/work/history?month=${lastMonth}">${h.previous}</a></nav>`), "a link to last month and none to next month");
+    assert.equal(now.includes(h.next), false, "no next month from the current one");
+  }
 
   // Last month: 2 h approved, 2 h waiting, 1 h 30 min rejected; the days newest first.
   const last = await htmlOf("amal", `/work/history?month=${lastMonth}`);
@@ -198,8 +214,10 @@ test("WORK_HISTORY_ACCEPT_NORMAL a person reads their hours by month and by day:
 test("WORK_HISTORY_ACCEPT_DENIED a future or malformed month, an impossible day and a bad page are refused; signed out and unknown sessions sign in; the pages only read", async (t) => {
   const { call } = await gateway(t);
   const stored = await snapshot();
-  for (const query of [`month=${shift(month, 1)}`, "month=2026-13", "month=26-01", "month="]) {
-    const res = await call("amal", `/work/history?${query}`);
+  // Next month is the one after the gateway's own current month, read around the request.
+  const [future] = await onOneDay(async () => call("amal", `/work/history?month=${shift((await kuwaitToday()).slice(0, 7), 1)}`));
+  for (const query of ["next month", "month=2026-13", "month=26-01", "month="]) {
+    const res = query === "next month" ? future : await call("amal", `/work/history?${query}`);
     assert.equal(res.status, 400, `${query}: refused`);
     assert.ok(res.body.includes(`<h1>${EN.errors.monthNotFound![0]}</h1>`), `${query}: month not found`);
   }
