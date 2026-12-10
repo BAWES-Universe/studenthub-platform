@@ -2,7 +2,7 @@
 
 This is synthetic acceptance evidence for one built journey, against fixtures. It is **not release verification**. Row A-13 stays "built" in the release matrix until the separate release check signs it off.
 
-It has the same shape as the finance and C-10 to A-12 acceptance evidence, including GPT's strict mutant verdict, the shared disposable database and one helper for every page. It does not approve dispatch, parity, activation or release, and it does not switch the work lane on anywhere.
+It has the same shape as the finance and C-10 to A-12 acceptance evidence, including GPT's strict mutant verdict, the shared disposable database and one helper for the pages it reads. It does not approve dispatch, parity, activation or release, and it does not switch the work lane on anywhere.
 
 ## Template
 
@@ -40,7 +40,7 @@ It has the same shape as the finance and C-10 to A-12 acceptance evidence, inclu
    - Sultan Co's staff correcting Badr's hours is 404 "Those hours no longer exist, or aren't in a company you look after." Amal and Other Co's owner get 404 on the correction page and on a correction post.
    - A broken list cursor and a malformed company id get 400. Cross-site posts to a reply and to corrections get 403. Signed out and an unknown session get 401 on the list and the correction page. GET on `/work/corrections` (without a notice) and on a reply path gets 405.
    - The hashes of the eight watched tables (`work_appeals`, `work_appeal_updates`, `work_sessions`, `work_decisions`, `work_events`, `principals`, `grants`, `login_sessions`) are unchanged across every denied call.
-   - Every page is checked whole through one helper: its status, `no-store`, and, for everyone but StudentHub staff, no trace of Other Co's shop or Badr's reason.
+   - Pages read through the suite's `page` helper (every page on the two normal paths, and the denied pages above whose heading or message is quoted, except the cross-site ones) are checked whole: status, `no-store`, and, for everyone but StudentHub staff, no trace of Other Co's shop or Badr's reason. The correction posts by Amal and Other Co's owner are checked for their 404 status only, and the cross-site refusals for their 403 status and heading, through the raw request helper.
 9. **Existing paths, run unchanged:** `apps/gateway/test/work-pages.test.ts`.
 10. **Still needed:**
     - legacy parity against legacy's appeal and correction screens on real rows;
