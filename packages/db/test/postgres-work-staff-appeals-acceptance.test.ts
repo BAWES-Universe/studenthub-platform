@@ -165,9 +165,11 @@ const time = (from: string, to: string, seconds: number) => T.common.timeRange(E
 
 test("WORK_STAFF_APPEALS_ACCEPT_NORMAL staff list appeals by company and status, open one, reply, set its status, correct the appealed hours and add missing time, each stored as posted", async (t) => {
   const { page, posted } = await gateway(t);
-  const raisedOn = await kuwaitDayOf("(SELECT created_at FROM work_appeals WHERE id = $1)", [appealOf.amal]);
+  // Each appeal's own stored day.
+  const raisedOn = {} as Record<"amal" | "badr", string>;
+  for (const person of ["amal", "badr"] as const) raisedOn[person] = await kuwaitDayOf("(SELECT created_at FROM work_appeals WHERE id = $1)", [appealOf[person]]);
   const line = (person: "amal" | "badr", name: string, reason: string) =>
-    `<li><a href="/work/appeals/${appealOf[person]}">${name}</a>${esc(S.appealLine(EN.longDate(raisedOn)))}<strong>${S.appealStatus.submitted}</strong>. ${reason}</li>`;
+    `<li><a href="/work/appeals/${appealOf[person]}">${name}</a>${esc(S.appealLine(EN.longDate(raisedOn[person])))}<strong>${S.appealStatus.submitted}</strong>. ${reason}</li>`;
   // StudentHub staff see every company's appeals; Sultan Co's staff see Sultan Co's.
   const all = await page("stf", "/work/appeals?as=staff");
   assert.ok(all.includes(line("amal", "Amal Q", "amal-reason")) && all.includes(line("badr", "Badr K", "badr-reason")), "both appeals");
@@ -179,7 +181,7 @@ test("WORK_STAFF_APPEALS_ACCEPT_NORMAL staff list appeals by company and status,
   // Amal's appeal, as Sultan Co's staff.
   const id = appealOf.amal, at = `/work/appeals/${id}`;
   const open = await page("stfP", at);
-  assert.ok(open.includes(`<h2>Amal Q: ${S.appealStatus.submitted}</h2><p>${esc(S.raisedAbout(EN.longDate(raisedOn), time("09:00", "11:00", 7200), "Marina", EN.status.rejected!))}</p><p>${esc(S.theirReason("amal-reason"))}</p>`), "the appeal");
+  assert.ok(open.includes(`<h2>Amal Q: ${S.appealStatus.submitted}</h2><p>${esc(S.raisedAbout(EN.longDate(raisedOn.amal), time("09:00", "11:00", 7200), "Marina", EN.status.rejected!))}</p><p>${esc(S.theirReason("amal-reason"))}</p>`), "the appeal");
   assert.ok(open.includes(`<div class="p-empty"><p>${S.noReplies}</p></div><form method="post" action="${at}/reply">`), "no reply yet, and the reply form");
   assert.ok(open.includes(`<form method="post" action="/work/corrections"><input type="hidden" name="sessionId" value="${hours.rejected}"><input type="hidden" name="appealId" value="${id}">`), "the correction form for the appealed hours");
 
