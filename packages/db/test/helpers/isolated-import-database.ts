@@ -29,13 +29,15 @@ export interface IsolatedImportDatabase {
 }
 
 /**
- * Creates the database. `cleanup` registers the drop with the caller's test (for example
+ * Creates the database. Other suites that need a database of their own (for example the access acceptance journeys)
+ * pass their own `prefix`, so the name says which suite made it. `cleanup` registers the drop with the caller's test (for example
  * `(fn) => t.after(fn)`) as soon as the database exists, before anything else can fail.
  */
-export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void): Promise<IsolatedImportDatabase> {
+export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX): Promise<IsolatedImportDatabase> {
   if (!base) throw new Error("DATABASE_URL is required to run the db suite");
   if (!/^[a-z0-9]{1,12}$/.test(label)) throw new Error("isolation: bad label");
-  const name = `${PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  if (!/^[a-z][a-z0-9_]{0,23}_$/.test(prefix)) throw new Error("isolation: bad prefix");
+  const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   const at = (database: string) => { const u = new URL(base); u.pathname = `/${database}`; return u.toString(); };
   const url = at(name);
   const admin = new pg.Client({ connectionString: at("postgres") });

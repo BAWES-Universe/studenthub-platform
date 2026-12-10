@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
-import pg from "pg";
+import type pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
-import { PostgresAuthzStore, PostgresLoginStore, runMigrations } from "@studenthub/db";
+import { PostgresAuthzStore, PostgresLoginStore } from "@studenthub/db";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic acceptance evidence for release row A2 (SHU-152): a company invites people to its team. It is not release
 // verification: the row stays "built" until the separate release check signs it off.
@@ -15,6 +16,10 @@ import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runti
 // invitee opens the link signed in and accepts. The grant is created on acceptance, never before, and the link works
 // once. Revoked and expired links are dead, owners remove members, and the last owner cannot be removed. Refused and
 // denied requests write nothing.
+//
+// The suite runs in a database of its own (helpers/isolated-import-database): created on the DATABASE_URL server,
+// proven new and empty, migrated, used by every fixture write, the login store and the gateway, and dropped afterwards.
+// Nothing outside that database is read or written, and teardown drops only it, after closing every pool.
 
 const URL = process.env.DATABASE_URL ?? "";
 const ROOT = "root";
@@ -27,8 +32,8 @@ const SUBTREE = "This organization and its sub-companies";
 
 type Persona = "admin" | "owner" | "holdingOwner" | "soloOwner" | "member" | "bystander" | "invitee" | "coOwner" | "groupOwner"
   | "revoked" | "late" | "caller" | "victim" | "unknown";
-let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore;
-let grantedRootAdmin: string | undefined;
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
+let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore | undefined;
 const who = {} as Record<Exclude<Persona, "unknown">, string>;
 const sessions = {} as Record<Persona, string>;
 const org = {} as Record<"acme" | "acmeKid" | "holding" | "holdingKid" | "solo", string>;
@@ -67,19 +72,16 @@ const invitation = async (principalId: string) => (await pool.query<{ id: string
 
 before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  pool = new pg.Pool({ connectionString: URL });
-  await runMigrations(pool);
+  // The drop is registered the moment the database exists, before anything else can fail.
+  db = await isolatedImportDatabase(URL, "a2", (drop) => { dropDb = drop; }, "access_acceptance_");
+  pool = db.pool;
   authz = new PostgresAuthzStore(pool);
-  logins = new PostgresLoginStore({ connectionString: URL });
-  // The journey needs the root admin at "this organization and its sub-companies". A reused database whose root admin
-  // holds another scope cannot run it: stop with that reason before the suite writes anything, and leave someone else's
-  // grant alone.
-  const existing = (await pool.query<{ principal_id: string; scope: string }>("SELECT principal_id, scope FROM grants WHERE org_id = $1 AND role = 'admin'", [ROOT])).rows[0];
-  if (existing && existing.scope !== "subtree") throw Error(`this database's root admin holds scope "${existing.scope}", not "subtree"; run the A2 acceptance suite on a database whose root admin is at subtree or has none`);
-  if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
-  for (const key of ["owner", "holdingOwner", "soloOwner", "member", "bystander", "invitee", "coOwner", "groupOwner", "revoked", "late", "caller", "victim"] as const) who[key] = await principal(key);
-  if (existing) who.admin = existing.principal_id;
-  else { who.admin = grantedRootAdmin = await principal("admin"); await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]); }
+  logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
+  // A new database holds no root admin; the journey makes its own at "this organization and its sub-companies".
+  assert.equal((await pool.query("SELECT 1 FROM grants")).rowCount, 0, "the suite's own database starts with no grant");
+  await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
+  for (const key of ["admin", "owner", "holdingOwner", "soloOwner", "member", "bystander", "invitee", "coOwner", "groupOwner", "revoked", "late", "caller", "victim"] as const) who[key] = await principal(key);
+  await authz.grantMany(who.admin, [{ orgId: ROOT, role: "admin", scope: "subtree" }]);
   org.acme = await company("acme", ROOT);
   org.acmeKid = await company("acmeKid", org.acme);
   org.holding = await company("holding", ROOT);
@@ -94,13 +96,13 @@ before(async () => {
   sessions.unknown = token();
 });
 after(async () => {
-  if (grantedRootAdmin) await authz.revokeMany(grantedRootAdmin, [{ orgId: ROOT, role: "admin" }] as never);
-  await logins?.close?.(); await pool?.end();
+  // Close the login store's pool, then drop the suite's own database (which ends its pool), even if the first step fails.
+  try { await logins?.close?.(); } finally { await dropDb?.(); }
 });
 
 async function gateway(t: TestContext) {
   const env: NodeJS.ProcessEnv = {
-    DATABASE_URL: URL, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    DATABASE_URL: db!.own(db!.url), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
@@ -110,7 +112,7 @@ async function gateway(t: TestContext) {
   let runtime;
   try { runtime = createRuntimeLoginFromEnv(env)!; } finally { if (saved !== undefined) process.env.OPERATOR_READER_PAGES = saved; }
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
-  t.after(async () => { server.closeAllConnections(); server.close(); await runtime.close(); });
+  t.after(async () => { try { server.closeAllConnections(); server.close(); } finally { await runtime.close(); } });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
