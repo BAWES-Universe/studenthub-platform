@@ -1721,6 +1721,23 @@ test("install lock recovery: a takeover that cannot be published keeps the old h
   assert.equal(stuckOut.failed_step, "release");
   assert.equal(stuck.files.get(INSTALL_LOCK).text, String(process.pid), "the exclusion stays");
   assert.equal(stuck.files.has(PATHS.pause), true);
+  // The install lock cannot even be read back at the end: not released either.
+  const unread = diedHost();
+  const read = unread.fs.readFileSync;
+  let restored = false;
+  unread.fs.readFileSync = (file, ...rest) => {
+    if (file === INSTALL_LOCK && unread.files.get(INSTALL_LOCK)?.text === String(process.pid) && unread.steps.includes(`precondition ${R}`)) {
+      restored = true;
+      throw Object.assign(new Error(`EIO ${file}`), { code: "EIO" });
+    }
+    return read(file, ...rest);
+  };
+  const unreadOut = (await recover(unread)).result ?? {};
+  assert.equal(restored, true, "the read failed after the host was put back");
+  assert.equal(unreadOut.outcome, INSTALL_RECOVER_FAILED, JSON.stringify(unreadOut));
+  assert.equal(unreadOut.failed_step, "release");
+  assert.equal(unread.files.get(INSTALL_LOCK).text, String(process.pid), "the exclusion stays");
+  assert.equal(unread.files.has(PATHS.pause), true);
 });
 
 test("install lock recovery: a report says the host state is not known when the dead install's claim could not be told", async () => {

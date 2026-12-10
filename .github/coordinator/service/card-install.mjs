@@ -944,11 +944,14 @@ export async function recoverDeadInstall({ io, paths, config, pid, deps, limits 
   const installLock = paths.installLock ?? INSTALL_LOCK;
   const marker = installRecoverMarker(installLock);
   const own = String(process.pid);
-  const holds = (file) => { try { return String(io.fs.readFileSync(file, "utf8")).trim() === own; } catch { return false; } };
   // True once the file no longer holds this process's pid: removed, already
-  // gone, or another holder's. Any other failure keeps it and says so.
+  // gone, or another holder's. A lock that cannot be read or removed is not
+  // released: it keeps the exclusion and says so.
   const release = (file) => {
-    if (!holds(file)) return true;
+    let text;
+    try { text = String(io.fs.readFileSync(file, "utf8")).trim(); }
+    catch (error) { return error.code === "ENOENT"; }
+    if (text !== own) return true;
     try { io.fs.unlinkSync(file); return true; } catch (error) { return error.code === "ENOENT"; }
   };
   // A dead holder's lock is replaced, never removed first: the new holder is
