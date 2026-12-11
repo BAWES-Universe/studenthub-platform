@@ -13,12 +13,11 @@ const reads = new URL("../dist/billing/postgres-pay-history-reads.js", import.me
 const page = built("apps/gateway/src/billing/pay-history-http.js");
 const storeSuite = fileURLToPath(built("packages/db/test/postgres-billing-legacy-pay-history-reads.test.js"));
 const pageSuite = fileURLToPath(built("apps/gateway/test/billing-pay-history-http.test.js"));
-const S = "LEGACY_PAY_HISTORY_READS_OWN", H = "PAY_HISTORY_HTTP_LEGACY";
+const S = "LEGACY_PAY_HISTORY_READS_OWN", H = "PAY_HISTORY_HTTP_LEGACY", F = "PAY_HISTORY_HTTP_LEGACY_DOWN";
 const mutations = [
-  ["read everyone's earlier pay", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE $1::text IS NOT NULL AND lp.paid AND tr.legacy_status", "thirteen received lines, two pages"],
-  ["show an unpaid earlier line", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE lp.person_id = $1 AND tr.legacy_status", "thirteen received lines, two pages"],
-  ["show lines of a transfer not yet distributed", S, storeSuite, reads, "tr.legacy_status IN ('distributing', 'complete')", "tr.legacy_status IN ('payment_sent', 'distributing', 'complete')", "thirteen received lines, two pages"],
-  ["show a split transfer's part that is still locked", S, storeSuite, reads, "c.legacy_status NOT IN ('distributing', 'complete')", "c.legacy_status = 'none'", "thirteen received lines, two pages"],
+  ["read everyone's earlier pay", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE $1::text IS NOT NULL AND lp.paid AND tr.legacy_status", "fourteen received lines, two pages"],
+  ["show an unpaid earlier line", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE lp.person_id = $1 AND tr.legacy_status", "fourteen received lines, two pages"],
+  ["show lines of a transfer not yet distributed", S, storeSuite, reads, "tr.legacy_status IN ('distributing', 'complete')", "tr.legacy_status IN ('payment_sent', 'distributing', 'complete')", "fourteen received lines, two pages"],
   ["name the transfer's company instead of the line's", S, storeSuite, reads, "JOIN organizations o ON o.id = lp.org_id LEFT JOIN organization_profiles p ON p.org_id = lp.org_id", "JOIN organizations o ON o.id = tr.org_id LEFT JOIN organization_profiles p ON p.org_id = tr.org_id", "the line's own company"],
   ["order legacy line ids as text", S, storeSuite, reads, "length(lp.legacy_line_id) DESC, ", "", "within a period, the newest legacy line first"],
   ["put earlier pay in every JSON answer", H, pageSuite, page, "(html || rawLegacy !== null)", "true", "no legacy key by default"],
@@ -26,6 +25,9 @@ const mutations = [
   ["show the section to someone with no earlier pay", H, pageSuite, page, "if (legacy.total === 0)", "if (false)", "previous system"],
   ["send a malformed earlier page to the store", H, pageSuite, page, "(!PAGE.test(rawLegacy) || !service.legacyList)", "(!service.legacyList)", "/pay?legacy=0"],
   ["drop the native page from the earlier pager", H, pageSuite, page, "${page > 1 ? `page=${page}&amp;` : \"\"}", "", "earlier newer keeps the native page"],
+  ["let a failed earlier-pay read take native pay down", F, pageSuite, page, ".catch(() => \"unavailable\")", "", "native pay still answers"],
+  ["show a failed earlier-pay read as no section", F, pageSuite, page, "`${LEGACY_HEADING}<p role=\"status\">Earlier pay is temporarily unavailable. Please try again later.</p></section>`", "\"\"", "marked unavailable"],
+  ["drop the unavailable earlier pay from JSON", F, pageSuite, page, "legacy === \"unavailable\" ? { ...page, legacy: { error: \"legacy_pay_history_unavailable\" } } :", "legacy === \"unavailable\" ? page :", "native pay and the unavailable earlier pay"],
 ];
 const run = (suite, pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000 });
@@ -59,7 +61,7 @@ async function mutate(file, from, to, work) {
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
 
-for (const [suite, n] of [[storeSuite, 1], [pageSuite, 7]]) {
+for (const [suite, n] of [[storeSuite, 1], [pageSuite, 8]]) {
   const baseline = run(suite);
   assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
   assert.match(baseline.stdout, new RegExp(`^# pass ${n}$`, "m"));
@@ -78,7 +80,7 @@ for (const [name, pattern, suite, file, from, to, expected] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
 }
-for (const [suite, n] of [[storeSuite, 1], [pageSuite, 7]]) {
+for (const [suite, n] of [[storeSuite, 1], [pageSuite, 8]]) {
   const restored = run(suite);
   assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
   assert.match(restored.stdout, new RegExp(`^# pass ${n}$`, "m"), "the restored suite runs every test");

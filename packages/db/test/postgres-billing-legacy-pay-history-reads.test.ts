@@ -47,31 +47,35 @@ before(async () => {
     transfer("2", "B", "2025-11-01", "2025-11-30", "distributing", [{ id: "21", person: "me", org: "B", total: "60.250", paid: true }]),
     // December 2025, payment sent but not yet distributed: not received.
     transfer("3", "A", "2025-12-01", "2025-12-31", "payment_sent", [{ id: "31", person: "me", org: "A", total: "33.000", paid: true }]),
-    // September 2025, split across B (complete) and C (still locked): only B's part was received.
+    // September 2025, a complete parent split across B (complete) and C (still locked): legacy judged both lines by the
+    // parent they sit on, so both show.
     transfer("4", "A", "2025-09-01", "2025-09-30", "complete", [{ id: "41", person: "me", org: "B", total: "10.000", paid: true }, { id: "42", person: "me", org: "C", total: "20.000", paid: true }],
       [{ id: "5", org: "B", status: "complete" }, { id: "6", org: "C", status: "locked" }]),
+    // August 2025, a parent with payment sent split to B, whose own part is complete: the parent governs, so it doesn't show.
+    transfer("9", "A", "2025-08-01", "2025-08-31", "payment_sent", [{ id: "91", person: "me", org: "B", total: "55.000", paid: true }], [{ id: "10", org: "B", status: "complete" }]),
     // June 2024, complete: ten lines, ids 99 to 108.
     transfer("8", "A", "2024-06-01", "2024-06-30", "complete", june),
   ]);
-  assert.deepEqual([result.inserted, result.refused, result.conflicts], [5, [], []], "the import store took every synthetic transfer");
+  assert.deepEqual([result.inserted, result.refused, result.conflicts], [6, [], []], "the import store took every synthetic transfer");
   reads = new PostgresPayHistoryReads({ pool });
 });
 after(async () => { try { await reads?.close(); } finally { await dropDb?.(); } });
 
 test("LEGACY_PAY_HISTORY_READS_OWN a person sees only their own received lines from the previous system, newest first, the candidate side only", async () => {
   const first = await reads.legacyList("me", 1);
-  assert.deepEqual([first.page, first.pageCount, first.total], [1, 2, 13], "thirteen received lines, two pages");
-  assert.deepEqual(first.entries.slice(0, 3), [
+  assert.deepEqual([first.page, first.pageCount, first.total], [1, 2, 14], "fourteen received lines, two pages");
+  assert.deepEqual(first.entries.slice(0, 4), [
     { companyName: "B legal", storeName: "B mall shop", periodStart: "2025-11-01", periodEnd: "2025-11-30", currencyCode: "KWD", total: "60.250", status: "paid", source: "legacy" },
     { companyName: "Alpha Trading", storeName: "A mall shop", periodStart: "2025-10-01", periodEnd: "2025-10-31", currencyCode: "KWD", total: "120.500", status: "paid", source: "legacy" },
+    { companyName: "C legal", storeName: "C mall shop", periodStart: "2025-09-01", periodEnd: "2025-09-30", currencyCode: "KWD", total: "20.000", status: "paid", source: "legacy" },
     { companyName: "B legal", storeName: "B mall shop", periodStart: "2025-09-01", periodEnd: "2025-09-30", currencyCode: "KWD", total: "10.000", status: "paid", source: "legacy" },
-  ], "newest period first; the line's own company, by its profile name or its legal name when that is blank");
-  assert.deepEqual(first.entries.slice(3).map((e) => e.total), ["10.000", "9.000", "8.000", "7.000", "6.000", "5.000", "4.000"], "within a period, the newest legacy line first");
-  assert.deepEqual((await reads.legacyList("me", 2)).entries.map((e) => e.total), ["3.000", "2.000", "1.000"], "line 100 before line 99: by number, not by text");
+  ], "newest period first; a split parent's lines by the parent's status; the line's own company, by its profile name or its legal name when that is blank");
+  assert.deepEqual(first.entries.slice(4).map((e) => e.total), ["10.000", "9.000", "8.000", "7.000", "6.000", "5.000"], "within a period, the newest legacy line first");
+  assert.deepEqual((await reads.legacyList("me", 2)).entries.map((e) => e.total), ["4.000", "3.000", "2.000", "1.000"], "line 100 before line 99: by number, not by text");
   assert.deepEqual((await reads.legacyList("me", 3)).entries, [], "a page past the end is empty");
   for (const page of [first, await reads.legacyList("me", 2)]) {
     const text = JSON.stringify(page);
-    for (const hidden of ["777.777", "33.000", "20.000", "80.000", "lhl:", "lht:", "HOURLY", "formula"]) assert.equal(text.includes(hidden), false, `${hidden} never leaves the store`);
+    for (const hidden of ["777.777", "33.000", "55.000", "80.000", "lhl:", "lht:", "HOURLY", "formula"]) assert.equal(text.includes(hidden), false, `${hidden} never leaves the store`);
   }
   assert.deepEqual((await reads.legacyList("other", 1)).entries.map((e) => e.total), ["80.000"], "another person's own line");
   assert.deepEqual(await reads.legacyList("nobody", 1), { page: 1, pageCount: 1, total: 0, entries: [] }, "no history, no rows");

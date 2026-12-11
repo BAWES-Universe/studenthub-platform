@@ -56,16 +56,15 @@ const FROM = `FROM pay_transfer_lines l JOIN pay_transfers t ON t.id = l.transfe
   WHERE l.person_id = $1 AND l.paid AND NOT t.deleted AND t.status IN ('distributing', 'complete')`;
 const ORDER = `ORDER BY t.period_end DESC, t.period_start DESC, l.id DESC`;
 
-// Legacy's own salary page listed a person's paid lines of transfers being distributed or complete. A line shows on
-// the same terms: marked paid, its transfer distributing or complete, and its company's part of a split transfer too.
-// The company is the line's own (a split transfer covers several); only the candidate's side is read.
+// Legacy's own salary page (AccountController::actionSalary) listed a person's lines marked paid whose transfer, the one
+// the line names, was being distributed or complete. Legacy keeps every line on the parent transfer, so the parent's
+// status governs here; a split transfer's children (one per sub-company, each with its own status) don't change what
+// legacy showed. The company is the line's own (a split transfer covers several); only the candidate's side is read.
 const LEGACY_SELECT = `COALESCE(NULLIF(btrim(p.name_en), ''), o.name) AS "companyName", s.name AS "storeName",
   tr.period_start::text AS "periodStart", tr.period_end::text AS "periodEnd", lp.currency_code AS "currencyCode", lp.candidate_total::text AS total`;
 const LEGACY_FROM = `FROM legacy_pay_history_lines lp JOIN legacy_pay_history_transfers tr ON tr.legacy_ref = lp.transfer_ref
   JOIN organization_stores s ON s.id = lp.store_id JOIN organizations o ON o.id = lp.org_id LEFT JOIN organization_profiles p ON p.org_id = lp.org_id
-  WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status IN ('distributing', 'complete')
-    AND NOT EXISTS (SELECT 1 FROM legacy_pay_history_children c WHERE c.transfer_ref = tr.legacy_ref AND c.org_id = lp.org_id
-      AND c.legacy_status NOT IN ('distributing', 'complete'))`;
+  WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status IN ('distributing', 'complete')`;
 /** The same ten to a page as native pay, counted apart. */
 const LEGACY_PAGE_SIZE: number = PAY_HISTORY_PAGE_SIZE;
 const LEGACY_ORDER = `ORDER BY tr.period_end DESC, tr.period_start DESC, length(lp.legacy_line_id) DESC, lp.legacy_line_id DESC`;
