@@ -44,9 +44,9 @@ It has the same shape as the A-17 Finance contracts evidence (`contracts-accepta
      - Sultan Co's owner on Outside Co;
      - staff and admin on the operator's own page (`root`);
      - an unknown company, and two malformed company ids.
-   - Signed out and an unknown session get the same 401, `no-store`, on the list and a contract's page: in HTML a `text/html` page with `<p>Sign in to see contracts.</p>`, in JSON exactly `{"error":"unauthorized"}`.
+   - Signed out gets 401, `no-store`, on the list and a contract's page: in HTML a `text/html` page with `<p>Sign in to see contracts.</p>`, in JSON exactly `{"error":"unauthorized"}`. An unknown session gets the same status and body as signed out; its headers are not checked separately.
    - A query string gets 400, `no-store`: in HTML a `text/html` page with `<p>The request is not valid.</p>`, in JSON exactly `{"error":"invalid_request"}`.
-   - POST, PUT and DELETE, same-origin or cross-site, are not the pages' methods. They get the same status and body as an unknown route; that answer's format is the gateway's own and is compared, not described.
+   - POST, PUT and DELETE, same-origin or cross-site, are not the pages' methods. Sent as JSON requests only (`accept: application/json`), they get the same status and body as an unknown route; that answer's format is the gateway's own and is compared, not described.
    - The nine watched tables named above hash unchanged across the denied test.
 8. **Existing paths, run unchanged:** `apps/gateway/test/organization-contracts-page.test.ts`.
 9. **Still needed:**
