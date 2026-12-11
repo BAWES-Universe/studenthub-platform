@@ -16,7 +16,7 @@ It follows the O-05 and O-06 evidence in this folder and uses GPT's strict mutan
 
    Cookie sessions are in `login_sessions`, put there by `PostgresLoginStore.sessions.put`.
 5. **Fixture:**
-   - The suite runs in a database of its own, made by the shared helper `helpers/isolated-import-database.ts` with the prefix `org_edit_acceptance_`. The helper registers the drop as soon as the database exists and proves the database is new and empty before migrating. Every fixture write, the login store and the gateway use only that database. The suite asserts it starts with no grant and no profile.
+   - The suite runs in a database of its own, made by the shared helper `helpers/isolated-import-database.ts` with the prefix `org_edit_acceptance_`. The helper registers the drop as soon as the database exists and proves the database is new and empty before migrating. Every fixture write, the login store and the gateway use only that database. Each test's gateway registers its cleanup before the login runtime is acquired: the runtime's close is queued the moment it exists, before the gateway is built, so a later setup failure cannot leak it; resources close in reverse order and every step runs. The suite asserts it starts with no grant and no profile.
    - **Organizations:**
      - root is StudentHub, the operator;
      - Sultan Co (registry name "Sultan Trading W.L.L.") sits under root, with its sub-company Sultan Kids;
@@ -34,14 +34,14 @@ It follows the O-05 and O-06 evidence in this folder and uses GPT's strict mutan
      - the page opens through the navigation's org-owner context;
      - the write goes through the profile safe write, where `organizationOwnerDecision` (an owner grant on the company itself) runs inside `PostgresOrganizationProfileStore`.
 6. **Normal path** (`ORG_EDIT_ACCEPT_NORMAL`):
-   - **The page:** for both owners, `<main>` is matched whole. It shows the registry name read-only and one form per field holding its current value, with the description escaped. HEAD answers 200, `no-store`, with no body. Opening the page writes nothing.
+   - **The page:** for both owners, `<main>` is matched whole. It shows the registry name read-only and one form per field holding its current value, with the description escaped. HEAD answers 200, `no-store`, with no body. The seven watched tables (listed below) hash unchanged after opening the page.
    - **A change:**
-     - The owner previews a new website. The review is matched whole: field, current value and new value. It carries the change and the seven token fields, and it saves nothing.
+     - The owner previews a new website. The review is matched whole: field, current value and new value. It carries the change and the seven token fields, and the seven watched tables hash unchanged after the preview.
      - Confirming answers 303 to `/organization/P/edit?saved=website`, `no-store`.
      - The profile then holds the new website, with every other field unchanged. `authorization_mutation_audit` holds one `organization.profile.safe_write` row.
      - The page shows "Saved. Website: https://sultan.test" and the new value in its form.
-   - **Replay:** confirming the same token again answers 409 "The company changed while you were reviewing." The watched tables are unchanged after the replay.
-   - **Two owners:** each owner previews a different Arabic description. The second owner confirms first. The first owner's now stale confirm gets the same 409, and the second owner's value stands.
+   - **Replay:** confirming the same token again answers 409 "The company changed while you were reviewing." The seven watched tables hash unchanged after the replay.
+   - **Two owners:** each owner previews a different Arabic description. The second owner confirms first. The first owner's now stale confirm gets the same 409, and the second owner's value stands. The seven watched tables hash unchanged after the stale preview.
    - **Watched tables,** compared by hash: `organization_profiles`, `authorization_mutation_audit`, `organizations`, `organization_deletions`, `principals`, `grants` and `login_sessions`.
 7. **Denied paths** (`ORG_EDIT_ACCEPT_DENIED`):
    - **Same 404 page:** each of the following gets 404 with the same bytes as a company that does not exist. That page is pinned once from staff's answer for an unknown company.
@@ -68,7 +68,7 @@ It follows the O-05 and O-06 evidence in this folder and uses GPT's strict mutan
 8. **Switched off** (`ORG_EDIT_ACCEPT_OFF`): without `SAFE_WRITE_SIGNING_KEY`, the profile write is not wired.
    - The owner still sees the details, with "Editing is unavailable right now." and all ten inputs and buttons disabled.
    - A preview answers 503 "Editing unavailable".
-   - Nothing changes.
+   - The seven watched tables hash unchanged across the test.
 9. **Existing paths, run unchanged:** `apps/gateway/test/organization-edit-page.test.ts`.
 10. **Observed in the mutation run:**
     - Making `organizationProfileStateDecision` always true does not let the stale preview through. The safe write also compares the token's `expectedBeforeDigest` with the current value, so the stale confirm is still refused. That mutant is equivalent, and it is left out.

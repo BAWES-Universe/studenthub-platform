@@ -81,9 +81,18 @@ async function gateway(t: TestContext, signing = true) {
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`, ...(signing ? { SAFE_WRITE_SIGNING_KEY: randomBytes(32).toString("base64") } : {}),
   };
+  // Each resource's cleanup is registered as soon as it is acquired, before the next step can fail, and they close in
+  // reverse order. Every step runs; the first failure is rethrown.
+  const cleanups: Array<() => unknown> = [];
+  t.after(async () => {
+    let failure: unknown;
+    for (const step of cleanups.reverse()) { try { await step(); } catch (error) { failure ??= error; } }
+    if (failure !== undefined) throw failure;
+  });
   const runtime = createRuntimeLoginFromEnv(env)!;
+  cleanups.push(() => runtime.close());
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
-  t.after(async () => { try { server.closeAllConnections(); server.close(); } finally { await runtime.close(); } });
+  cleanups.push(() => { server.closeAllConnections(); server.close(); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
@@ -131,14 +140,14 @@ test("ORG_EDIT_ACCEPT_NORMAL a company's owner sees its details and changes one 
     assert.ok((await shown(persona, page("P"))).includes(`<main id="main" class="profile-main"><h1>Edit company details</h1>${LEGAL}${FORMS("P", SULTAN)}<a class="text-link" href="/organization/P">Back to company</a></main>`), `${persona}: the whole page`);
   const head = await call("owner", page("P"), "HEAD");
   assert.deepEqual([head.status, head.headers.get("cache-control"), await head.text()], [200, "no-store", ""], "HEAD answers without a body");
-  assert.deepEqual(await snapshot(), held, "opening the page wrote nothing");
+  assert.deepEqual(await snapshot(), held, "opening the page left the seven watched tables unchanged");
 
   // A change: the preview shows the current and new value and carries a token; it saves nothing.
   const preview = await shown("owner", page("P", "/preview"), 200, { field: "website", value: "https://sultan.test" });
   assert.ok(preview.includes(`<h1>Review company change</h1><dl class="profile-fields"><div><dt>Field</dt><dd class="field-label">Website</dd></div><div><dt>Current value</dt><dd class="current-value">https://sultan.example</dd></div><div><dt>New value</dt><dd class="new-value">https://sultan.test</dd></div></dl><form method="post" action="/organization/P/edit/confirm">`), "the review, whole");
   const form = hidden(preview);
   assert.deepEqual(Object.keys(form).sort(), ["orgId", "field", "value", ...TOKEN_KEYS.map((k) => `token.${k}`)].sort(), "the confirm form carries the change and its token");
-  assert.deepEqual(await snapshot(), held, "a preview saves nothing");
+  assert.deepEqual(await snapshot(), held, "a preview left the seven watched tables unchanged");
   const saved = await call("owner", page("P", "/confirm"), "POST", form);
   assert.deepEqual([saved.status, saved.headers.get("location"), saved.headers.get("cache-control")], [303, "/organization/P/edit?saved=website", "no-store"], "saved, back to the page");
   assert.deepEqual(await profile("P"), { name_en: "Sultan Co", name_ar: "سلطان", description_en: "Retail <stores> & cafes.", description_ar: null, website: "https://sultan.test" }, "only the website changed");
@@ -147,7 +156,7 @@ test("ORG_EDIT_ACCEPT_NORMAL a company's owner sees its details and changes one 
   // The same token again is refused and saves nothing more.
   const once = await snapshot();
   assert.ok((await shown("owner", page("P", "/confirm"), 409, form)).includes(CONFLICT), "a token works once");
-  assert.deepEqual(await snapshot(), once, "the replay saved nothing");
+  assert.deepEqual(await snapshot(), once, "the replay left the seven watched tables unchanged");
 
   // Two owners: a preview made before the other owner's change can't overwrite it.
   const stale = hidden(await shown("owner", page("P", "/preview"), 200, { field: "description_ar", value: "متاجر" }));
@@ -155,7 +164,7 @@ test("ORG_EDIT_ACCEPT_NORMAL a company's owner sees its details and changes one 
   assert.equal((await call("ownerSelf", page("P", "/confirm"), "POST", newer)).status, 303, "the other owner saves first");
   const settled = await snapshot();
   assert.ok((await shown("owner", page("P", "/confirm"), 409, stale)).includes(CONFLICT), "the stale preview is refused");
-  assert.deepEqual(await snapshot(), settled, "the stale preview saved nothing");
+  assert.deepEqual(await snapshot(), settled, "the stale preview left the seven watched tables unchanged");
   assert.equal((await profile("P")).description_ar, "متاجر ومقاهي", "the newer change stands");
 });
 
@@ -211,5 +220,5 @@ test("ORG_EDIT_ACCEPT_OFF without a safe-write key the owner sees the details wi
   assert.ok(off.includes(`<h1>Edit company details</h1><section class="notice" role="status"><strong>Editing is unavailable right now.</strong></section>${LEGAL}`), "editing is off");
   assert.equal((off.match(/ disabled>/g) ?? []).length, 10, "every field and button is disabled");
   assert.ok((await shown("owner", page("P", "/preview"), 503, { field: "website", value: "https://sultan.test" })).includes("<h1>Editing unavailable</h1>"), "a change is unavailable");
-  assert.deepEqual(await snapshot(), held, "nothing changed");
+  assert.deepEqual(await snapshot(), held, "the seven watched tables are unchanged with editing off");
 });
