@@ -29,7 +29,9 @@ const TAG = `editacc-${randomUUID().slice(0, 8)}`;
 const WORD = `W${TAG.slice(8).replace(/[0-9]/g, d => "ghijklmnop"[Number(d)]!)}`;
 const SIGN_IN = "Sign in again to continue safely.", VERIFY = "We could not verify this request. Reopen the form and try again.";
 
-type Persona = "noor" | "sara" | "unknown";
+// Dana is used only by SELFEDIT_ACCEPT_DENIED, so that journey starts from its own fresh fixture whether it runs alone or
+// after SELFEDIT_ACCEPT_NORMAL.
+type Persona = "noor" | "sara" | "dana" | "unknown";
 let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore;
 const who = {} as Record<Exclude<Persona, "unknown">, string>;
 const sessions = {} as Record<Persona, string>;
@@ -46,7 +48,7 @@ before(async () => {
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(URL) });
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
-  for (const key of ["noor", "sara"] as const) {
+  for (const key of ["noor", "sara", "dana"] as const) {
     who[key] = `${TAG}-${key}-${randomUUID()}`;
     await authz.registerPrincipal(createPrincipal({ id: who[key], pbuuids: [], email: `${who[key]}@example.invalid` }));
     sessions[key] = token(); await logins.sessions.put({ id: sessions[key], personId: who[key] });
@@ -103,7 +105,7 @@ async function open(call: Call, persona: Persona, field: string): Promise<{ page
 const save = (call: Call, persona: Persona | null, field: string, form: [string, string][], options: Omit<Parameters<Call>[2] & {}, "method" | "body"> = {}) =>
   call(persona, `/profile/edit/${field}/save`, { method: "POST", body: form, ...options });
 /** What a person's profile row and safe-write audit hold now. */
-async function stored(persona: "noor" | "sara") {
+async function stored(persona: Exclude<Persona, "unknown">) {
   const row = (await pool.query("SELECT display_name, gender, birth_date::text AS birth_date, phone, objective, introduction FROM person_profiles WHERE principal_id = $1", [who[persona]])).rows[0] ?? null;
   const audits = (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM authorization_mutation_audit WHERE target_principal_ref = $1 AND operation = 'profile.safe_write'", [safeWritePrincipalRef(who[persona])])).rows[0]!.n;
   return { row, audits };
@@ -194,8 +196,9 @@ test("SELFEDIT_ACCEPT_NORMAL a person opens a field, saves it with the form's to
 
 test("SELFEDIT_ACCEPT_DENIED a save needs the person's own live session, their own token for that field and this site's form; nothing else writes", async (t) => {
   const call = await gateway(t);
-  const noor = await open(call, "noor", "objective"), before = await stored("noor"), sara = await stored("sara");
-  const form: [string, string][] = [["token", noor.token], ["value", "Learn"]];
+  const dana = await open(call, "dana", "objective"), sara = await stored("sara");
+  assert.deepEqual(await stored("dana"), { row: null, audits: 0 }, "Dana starts with no profile row and no save");
+  const form: [string, string][] = [["token", dana.token], ["value", "Learn"]];
 
   // Signed out and an unknown session: the same sign-in page, byte for byte, for the form and the save.
   const out = await call(null, "/profile/edit/objective");
@@ -207,42 +210,41 @@ test("SELFEDIT_ACCEPT_DENIED a save needs the person's own live session, their o
     assert.equal(res.text, out.text);
   }
 
-  // Another person posting Noor's token, or Noor's token on another field, is refused.
+  // Another person posting Dana's token, or Dana's token on another field, is refused.
   unavailable(await save(call, "sara", "objective", form), 403, VERIFY);
-  unavailable(await save(call, "noor", "intro", form), 403, VERIFY);
+  unavailable(await save(call, "dana", "intro", form), 403, VERIFY);
   // A token that is not exactly the form's own.
-  const forged = JSON.stringify({ ...JSON.parse(noor.token) as Record<string, string>, mac: "A".repeat(43) });
-  const res = await save(call, "noor", "objective", [["token", forged], ["value", "Learn"]]);
+  const forged = JSON.stringify({ ...JSON.parse(dana.token) as Record<string, string>, mac: "A".repeat(43) });
+  const res = await save(call, "dana", "objective", [["token", forged], ["value", "Learn"]]);
   unavailable(res, 401, SIGN_IN);
-  unavailable(await save(call, "noor", "objective", [["token", "{}"], ["value", "Learn"]]), 403, VERIFY);
+  unavailable(await save(call, "dana", "objective", [["token", "{}"], ["value", "Learn"]]), 403, VERIFY);
 
   // Only this site's form: another Origin, no Origin, a cross-site request, another body type, and a body that is not
   // exactly token and value.
-  unavailable(await save(call, "noor", "objective", form, { origin: "https://elsewhere.test.invalid", site: "same-origin" }), 403, "We could not verify this request.");
-  unavailable(await save(call, "noor", "objective", form, { origin: null, site: "same-origin" }), 403, "We could not verify this request.");
-  unavailable(await save(call, "noor", "objective", form, { site: "cross-site" }), 403, "We could not verify this request.");
-  unavailable(await save(call, "noor", "objective", form, { contentType: "application/json" }), 400, "Invalid request.");
-  unavailable(await call("noor", "/profile/edit/objective/save", { method: "POST", raw: `${new URLSearchParams(form).toString()}&value=Again` }), 400, "Invalid request.");
-  unavailable(await save(call, "noor", "objective", [...form, ["extra", "1"]]), 400, VERIFY);
-  unavailable(await save(call, "noor", "objective", [["token", noor.token]]), 400, VERIFY);
+  unavailable(await save(call, "dana", "objective", form, { origin: "https://elsewhere.test.invalid", site: "same-origin" }), 403, "We could not verify this request.");
+  unavailable(await save(call, "dana", "objective", form, { origin: null, site: "same-origin" }), 403, "We could not verify this request.");
+  unavailable(await save(call, "dana", "objective", form, { site: "cross-site" }), 403, "We could not verify this request.");
+  unavailable(await save(call, "dana", "objective", form, { contentType: "application/json" }), 400, "Invalid request.");
+  unavailable(await call("dana", "/profile/edit/objective/save", { method: "POST", raw: `${new URLSearchParams(form).toString()}&value=Again` }), 400, "Invalid request.");
+  unavailable(await save(call, "dana", "objective", [...form, ["extra", "1"]]), 400, VERIFY);
+  unavailable(await save(call, "dana", "objective", [["token", dana.token]]), 400, VERIFY);
 
   // Other methods and paths: only GET opens a form and only POST saves.
   for (const [method, path] of [["PUT", "/profile/edit/objective/save"], ["GET", "/profile/edit/objective/save"], ["POST", "/profile/edit/objective"], ["DELETE", "/profile/edit/objective"]] as const)
-    unavailable(await call("noor", path, { method, body: form }), 404, "This page is not available.");
-  assert.equal((await call("noor", "/profile/edit/salary")).status, 404, "a field that cannot be edited has no form");
+    unavailable(await call("dana", path, { method, body: form }), 404, "This page is not available.");
+  assert.equal((await call("dana", "/profile/edit/salary")).status, 404, "a field that cannot be edited has no form");
 
   // A confirmation cookie that is forged, or that belongs to someone else's session, confirms nothing.
-  const done = await save(call, "noor", "objective", [["token", (await open(call, "noor", "objective")).token], ["value", "Learn"]]);
+  const done = await save(call, "dana", "objective", [["token", (await open(call, "dana", "objective")).token], ["value", "Learn"]]);
   assert.equal(done.status, 303);
   const pair = (done.headers.get("set-cookie") ?? "").split(";")[0]!;
   const [cookieName, value] = pair.split("=") as [string, string];
-  for (const [persona, cookie] of [["sara", pair], ["noor", `${cookieName}=${value.slice(0, -1)}${value.endsWith("A") ? "B" : "A"}`]] as const) {
+  for (const [persona, cookie] of [["sara", pair], ["dana", `${cookieName}=${value.slice(0, -1)}${value.endsWith("A") ? "B" : "A"}`]] as const) {
     const page = await call(persona, "/profile", { cookie });
     assert.equal(page.status, 200);
     assert.ok(!page.text.includes("profile-notice-heading"), `${persona} sees no confirmation`);
   }
-  const saved = await stored("noor");
-  assert.equal(saved.audits, before.audits + 1, "only Noor's own save wrote");
-  assert.deepEqual(saved.row, { ...before.row!, objective: "Learn" }, "the valid save set the objective and nothing else; the introduction is unchanged");
+  assert.deepEqual(await stored("dana"), { row: { display_name: null, gender: null, birth_date: null, phone: null, objective: "Learn", introduction: null }, audits: 1 },
+    "only Dana's own valid save wrote, and it set the objective and nothing else");
   assert.deepEqual(await stored("sara"), sara, "nothing was written for Sara");
 });

@@ -64,6 +64,17 @@ async function mutate(file, from, to, work) {
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 2$/m);
+// Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name). Otherwise a journey
+// that depends on another test's leftovers would fail by itself and every mutant scored against it would count as a
+// kill for the wrong reason.
+for (const pattern of [...new Set(mutations.map(([, p]) => p))]) {
+  const alone = run(pattern);
+  assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${pattern} passes alone, unmutated\n${alone.stdout}${alone.stderr}`);
+  assert.match(alone.stdout, /^# pass 1$/m, `${pattern} runs alone as exactly one passing test`);
+  assert.match(alone.stdout, /^# fail 0$/m, `${pattern} has no failure alone`);
+  assert.match(alone.stdout, new RegExp(`^ok \\d+ - ${pattern} `, "m"), `the passing test is ${pattern}`);
+  process.stdout.write(`ALONE ${pattern} passes unmutated\n`);
+}
 // Harness check: a fixture that fails in setup (a session for a person who does not exist is refused, so before()
 // throws) fails the named test as a hook failure. That must not count as a kill.
 const control = await mutate(suiteFile, "await logins.sessions.put({ id: sessions[key], personId: who[key] });", "await logins.sessions.put({ id: sessions[key], personId: `${who[key]}-missing` });",

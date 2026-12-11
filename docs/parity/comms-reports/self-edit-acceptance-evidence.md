@@ -19,7 +19,7 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
      - Every fixture write, the login store and the gateway use only that database's exact URL.
      - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
      - Setup's own writes stay in that database: it creates the root organization there, and saving a session clears expired sessions there. Nothing in the shared database is read or written.
-   - Two new people, Noor and Sara, each with a session, and an unknown session.
+   - Three new people, Noor, Sara and Dana, each with a session, and an unknown session. Dana is used only by the denied-path journey, so that journey starts from its own fresh fixture and does not depend on the normal journey having run first.
    - Every save is checked against the person's `person_profiles` row and their `profile.safe_write` rows in `authorization_mutation_audit`.
    - The phone number is random for each run.
 6. **Normal path** (`SELFEDIT_ACCEPT_NORMAL`):
@@ -47,8 +47,8 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
 7. **Denied paths** (`SELFEDIT_ACCEPT_DENIED`):
    - **Sign in:** signed out and an unknown session get the same 401 "Sign in again to continue safely." page, byte for byte, for the form and for the save.
    - **Wrong token:**
-     - Sara posting Noor's token gets 403.
-     - Noor posting her objective token to the intro field gets 403.
+     - Sara posting Dana's token gets 403.
+     - Dana posting her objective token to the intro field gets 403.
      - A token with a forged mac gets 401.
      - `{}` as a token gets 403.
    - **Only this site's form:**
@@ -58,8 +58,8 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
      - an extra key gets 400;
      - a missing value gets 400.
    - **Other methods:** PUT and GET on the save path, and POST and DELETE on the form path, each get 404. A field that cannot be edited has no form (404).
-   - **Confirmation cookie:** Noor's cookie shown with Sara's session, and Noor's cookie with a changed signature, each show no confirmation.
-   - **What is compared afterwards:** Noor's audit count is one more than before the denied checks, from her one real save. Her profile row equals the earlier row with only the objective set to "Learn", so her introduction and the other compared fields are unchanged. Sara's profile row and audit count are unchanged.
+   - **Confirmation cookie:** Dana's cookie shown with Sara's session, and Dana's cookie with a changed signature, each show no confirmation.
+   - **What is compared:** before the denied checks, Dana has no profile row and no `profile.safe_write` audit row. Afterwards her audit count is 1, from her one real save, and her whole compared row is the expected one: objective "Learn" and name, gender, birth date, phone and introduction all empty. Sara's profile row and audit count are unchanged from the start of the journey.
 8. **Existing paths, run unchanged:**
    - `apps/gateway/test/profile-browser-edit-http.test.ts`
    - `apps/gateway/test/web-ui.test.ts`
@@ -77,7 +77,8 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
 - **Test:** `packages/db/test/postgres-people-self-edit-acceptance.test.ts` (tokens `SELFEDIT_ACCEPT_*`). Its `postgres-` name puts it in the existing `npm run test:db` group, so no runner change is needed.
 - **Mutations:** `packages/db/test/people-self-edit-acceptance-mutations.mjs`.
   - It uses the #934 classifier. A mutant counts only when exactly one test fails, and that failure is the named test's own `AssertionError` (`testCodeFailure`).
-  - A control run first breaks the fixture in setup. It must be reported as a hook failure and never counted as a kill.
+  - Before any mutant, each journey is run alone, unmutated, with the same name filter the mutants use. It must pass as exactly one test, so a mutant is never scored against a journey that already fails on its own.
+  - A control run then breaks the fixture in setup. It must be reported as a hook failure and never counted as a kill.
   - All 15 are killed:
     - save over a value that changed since the form opened;
     - treat a replayed save as a different change;
@@ -96,7 +97,7 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
     - trust a confirmation cookie without its signature.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
-  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-self-edit-acceptance.test.js` gives 2/2, and 2/2 again on a second run, each run in a new database of its own that is dropped afterwards.
+  - `DATABASE_URL=… node --test dist/packages/db/test/postgres-people-self-edit-acceptance.test.js` gives 2/2, and 2/2 again on a second run. With `--test-name-pattern="^SELFEDIT_ACCEPT_DENIED "` it gives 1/1. Each run is in a new database of its own that is dropped afterwards.
   - `DATABASE_URL=… node packages/db/test/people-self-edit-acceptance-mutations.mjs` gives 15/15 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
