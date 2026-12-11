@@ -16,7 +16,7 @@ The plan was proposed on #393 (comment 7594636461), in the same shape as the C-0
      - refusals hidden as missing pages (`/workspace/people` for a person without a staff grant, `/profile/edit/salary`);
      - the unhandled-failure page.
    - These run through `createGatewayServer` over `createRuntimeLoginFromEnv`, with cookie sessions in `login_sessions`, over a migrated PostgreSQL fixture.
-   - The unhandled failure uses a second runtime gateway pointed at the same database name on 127.0.0.1 port 1, where no PostgreSQL listens, so every query fails and nothing anywhere can be read or written.
+   - The unhandled failure uses a second runtime gateway pointed at the same database name on 127.0.0.1 port 1, where no PostgreSQL listens, so every query fails and nothing anywhere can be read or written. That URL drops any `host`, `hostaddr` or `port` query parameter copied from `DATABASE_URL`, because one would override the address and could reach a live database. The suite asserts that none is left. The normal URL is unchanged.
 5. **Fixture:**
    - **Database:** the suite runs in a database of its own, made by the shared helper `packages/db/test/helpers/isolated-import-database.ts` on the `DATABASE_URL` server.
      - The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating.
