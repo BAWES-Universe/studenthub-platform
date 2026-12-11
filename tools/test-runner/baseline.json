@@ -211,6 +211,7 @@
     "dist/packages/db/test/postgres-platform-integrations-acceptance.test.js",
     "dist/packages/db/test/postgres-platform-operations-acceptance.test.js",
     "dist/packages/db/test/postgres-profile-records.test.js",
+    "dist/packages/db/test/postgres-recruit-import-stories.test.js",
     "dist/packages/db/test/postgres-recruit-invitations-acceptance.test.js",
     "dist/packages/db/test/postgres-recruit-job-board-acceptance.test.js",
     "dist/packages/db/test/postgres-recruit-my-interviews-acceptance.test.js",
