@@ -20,9 +20,11 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // The real gateway (createGatewayServer over createRuntimeLoginFromEnv and the candidate documents runtime on synthetic
 // file storage, cookie sessions in login_sessions) runs over a synthetic fixture in a database of its own. A person
 // uploads a photo, a CV and a civil ID front through the page's own forms, views each through its short signed link,
-// replaces the photo and removes the CV, and the page and the stored documents show exactly that. Every refusal (no
-// session, someone else, another site, a wrong or oversized file, a stale stamp, other methods) is checked to answer
-// exactly and to change no stored document.
+// replaces the photo and removes the CV, and the page and the stored documents show exactly that. Each refusal tested
+// here (no session, someone else, another site, a wrong or oversized file, a stale stamp, other methods) is checked for
+// its status and the response fields named in the test, and for leaving unchanged the storage's document and retired
+// arrays and five tables: principals, grants, login_sessions, authorization_mutation_audit and person_profiles. Nothing
+// else in storage, and no other side effect, is compared.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 /** This run's own database (helpers/isolated-import-database), set in before(); every connection uses only it. */
@@ -175,7 +177,7 @@ async function documents(persona: Exclude<Persona, "unknown">) {
   return { held: mine(state.documents), retired: mine(state.retired) };
 }
 const held = (type: Slot, mime: string, bytes: Buffer) => ({ type, mime, size: bytes.length, data: bytes.toString("base64") });
-/** Everything a refusal could change: stored and retired documents in full, and every row of the compared tables, whole and unfiltered. */
+/** What a refusal is compared on: the stored and retired document arrays in full, and every row of the five compared tables, whole and unfiltered. */
 async function stored() {
   const state = JSON.parse(await readFile(join(documentRoot, "state.json"), "utf8")) as { documents: unknown; retired: unknown };
   const rows = async (table: string) => (await pool.query<{ r: string }>(`SELECT t::text AS r FROM ${table} t ORDER BY t::text`)).rows.map((row) => row.r);
@@ -303,9 +305,9 @@ test("OWNDOCS_ACCEPT_DENIED no session, someone else, another site, a wrong or o
     assert.deepEqual([answer.status, answer.headers.get("cache-control"), answer.bytes.length], [404, "no-store", 0], `${method} ${path}`);
   }
 
-  // Nothing above changed a document: stored and retired documents, people, grants, sessions, audits and profiles are
-  // all as they were, and Sara's photo is still hers and still served to her.
-  assert.deepEqual(await stored(), before, "no refusal changed anything stored");
+  // None of the refusals above changed the document or retired arrays, or a row of principals, grants, sessions, audits
+  // or profiles; Sara's photo is still hers and still served to her. No other storage field or side effect is compared.
+  assert.deepEqual(await stored(), before, "the document and retired arrays and the five compared tables are unchanged by the refusals");
   assert.deepEqual(saraBefore, { held: [held("personal-photo", "image/jpeg", validJpeg)], retired: [] });
   served(await call("sara", await view(call, "sara", "personal-photo")), validJpeg, "image/jpeg", "Sara's photo, still");
 });

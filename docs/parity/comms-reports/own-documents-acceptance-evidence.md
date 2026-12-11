@@ -6,7 +6,7 @@ The plan was proposed on #393 (comment 7609535159), in the same shape as the C-0
 
 ## Template
 
-1. **Journey and row:** C-04, a person's own private documents. The person opens `/profile/documents`, uploads a photo, a CV and civil ID photos through the page's own forms, views a document through a short signed link, replaces one and removes one.
+1. **Journey and row:** C-04, a person's own private documents. The person opens `/profile/documents`, uploads a photo, a CV and a civil ID front through the page's own forms, views a document through a short signed link, replaces one and removes one.
 2. **Revision:** `d97b78e4` (main when built). The run below is at the PR head on that base.
 3. **Named reviewer:** the box product review, or GPT Dot if GPT picks it up on #393.
 4. **Real entry point:**
@@ -66,7 +66,8 @@ The plan was proposed on #393 (comment 7609535159), in the same shape as the C-0
      - every stored and retired document in storage, in full;
      - every row of `principals`, `grants`, `login_sessions`, `authorization_mutation_audit` and `person_profiles`, whole and unfiltered (`row::text`).
      - All are the same before and after. Sara's photo is still hers and is still served to her.
-     - Upload tickets and read audit entries in storage are not compared, because reads append audit entries and a refused upload can leave an unused ticket.
+     - Nothing else is compared. In storage that means upload tickets, receipts and read audit entries are not compared, because reads append audit entries and a refused upload can leave an unused ticket. No other side effect is checked.
+   - Each answer is checked only for the status and the response fields named above (body text, content type, cache, location and connection headers where listed).
 
 ## Output and run
 
