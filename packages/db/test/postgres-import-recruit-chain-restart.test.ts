@@ -20,8 +20,11 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //   - stopped between slices (after suggestions), or inside a batch (one interview's insert throws an error the store
 //     does not map, so that whole batch rolls back), the database holds only the slices that finished, each whole;
 //   - the re-run writes the rest, finds every earlier row unchanged, and meets no conflict and no refusal;
-//   - the ten import tables then match a twin database that ran the chain once without stopping, row for row;
-//   - every other table is byte for byte what it was before the first run, and a third run changes no byte anywhere.
+//   - the tables of the original ten slices (not S1 stories) then match a twin database that ran the chain once
+//     without stopping, row for row;
+//   - after the re-run converges, the rows of every other public table (as pg_tables lists them) are what they were
+//     before the first run, and a third run changes no row of any public table. Rows only: no schema, sequence or
+//     catalog state is compared.
 // The twin comparison writes each import row's id, which the store draws at random, as that row's legacy uuid wherever
 // it appears, and leaves out only the one column the database fills from its own clock on an imported row (a tick's
 // imported_at; the name is asserted). Every other column of the import tables is compared as text.
