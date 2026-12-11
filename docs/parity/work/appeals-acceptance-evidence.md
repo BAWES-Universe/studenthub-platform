@@ -26,10 +26,10 @@ It has the same shape as the finance and C-10 to C-12 acceptance evidence, inclu
    - With no appeal, the list says how to appeal, with a link to History.
    - The form for her rejected hours shows the day and time, "Marina · Rejected", and posts that session and day.
    - A blank reason is refused (400, "Tell us what is wrong with these hours.") and the seven watched tables are unchanged.
-   - **Appeal:** the post answers 303 to `/work/appeals/<id>?done=raised`. Exactly one appeal is stored: Amal's, about those hours, at Marina, with her reason, status "submitted". The page shows the sent notice, "Sent", "Raised <today> about <hours> at Marina.", her reason, and "No reply yet."
+   - **Appeal:** the post answers 303 to `/work/appeals/<id>?done=raised`. Exactly one appeal is stored: Amal's, about those hours, at Marina, with her reason, status "submitted". The page shows the sent notice, "Sent", "Raised <day> about <hours> at Marina." (the Kuwait date of the stored appeal's `created_at`), her reason, and "No reply yet."
    - A second appeal on the same hours is refused (400, "You already have an open appeal…") and the watched tables are unchanged.
-   - **After StudentHub's reply:** the page shows "Being looked at", "Corrected to <day>, 13:00 to 15:00 (2h)", and the reply with its title, text, date and " · New". The reply is then marked read in `work_appeal_updates` (the page is sent first and the receipt written after it, so the suite waits up to 5 s for it), and the next view no longer marks it new.
-   - The list shows exactly her one appeal with "Raised <today>", "Being looked at" and her reason.
+   - **After StudentHub's reply:** the page shows "Being looked at", "Corrected to <day>, 13:00 to 15:00 (2h)", and the reply with its title, text, date (the Kuwait date of the stored reply's `created_at`) and " · New". The reply is then marked read in `work_appeal_updates` (the page is sent first and the receipt written after it, so the suite waits up to 5 s for it), and the next view no longer marks it new.
+   - The list shows exactly her one appeal with "Raised <day>" (from the appeal's `created_at`), "Being looked at" and her reason.
    - Every page is checked whole through one helper: its status, `no-store`, and none of Badr's shop or reason or the staff-only correction reason (and none of Amal's shop on Badr's page).
 7. **Denied paths** (`WORK_APPEALS_ACCEPT_DENIED`):
    - The "hours not found" page is pinned once: a made-up session answers 404 with that heading. The checks below compare response bodies only (not status) against that page.

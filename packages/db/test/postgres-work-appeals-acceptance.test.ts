@@ -163,8 +163,11 @@ test("WORK_APPEALS_ACCEPT_NORMAL a person appeals rejected hours, follows the ap
     "Amal's appeal about those hours, sent");
   const sent = await page("amal", `/work/appeals/${appeal.id}?done=raised`);
   assert.ok(sent.includes(`<section class="p-notice p-notice-success" role="status"><p>${esc(EN.appealDone.raised!)}</p></section>`), "the sent notice");
-  const today = EN.longDate((await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d);
-  assert.ok(sent.includes(`<h2>${EN.appealStatus.submitted}</h2><p>${esc(A.raisedAbout(today, time("13:00", "14:30"), "Marina"))}</p><p>${A.yourReason} I worked that afternoon at Marina</p>`), "status, hours and reason");
+  // The pages show each record's own stored time as a Kuwait date, so each expected day comes from that record's created_at
+  // (never from a date read at another moment, which a run across Kuwait midnight would split).
+  const kuwaitDayOf = async (sql: string, id: string) => EN.longDate((await pool.query<{ d: string }>(sql, [id])).rows[0]!.d);
+  const raisedDay = await kuwaitDayOf("SELECT (created_at AT TIME ZONE 'Asia/Kuwait')::date::text AS d FROM work_appeals WHERE id = $1", appeal.id);
+  assert.ok(sent.includes(`<h2>${EN.appealStatus.submitted}</h2><p>${esc(A.raisedAbout(raisedDay, time("13:00", "14:30"), "Marina"))}</p><p>${A.yourReason} I worked that afternoon at Marina</p>`), "status, hours and reason");
   assert.ok(sent.includes(`<div class="p-empty"><p>${A.noReply}</p></div>`), "no reply yet");
   // A second appeal on the same hours is refused while the first is open.
   const open = await snapshot();
@@ -175,18 +178,19 @@ test("WORK_APPEALS_ACCEPT_NORMAL a person appeals rejected hours, follows the ap
   assert.equal((await appeals.postUpdate("stf", appeal.id, { title: "We checked", detail: "Your manager confirmed the afternoon." })).kind, "posted");
   assert.equal((await appeals.correct("stf", hours.rejected, { startedAt: `${tenth}T13:00:00+03:00`, endedAt: `${tenth}T15:00:00+03:00`, reason: "staff-only-reason", appealId: appeal.id })).kind, "entered");
   assert.equal((await appeals.setStatus("stf", appeal.id, "in_progress")).kind, "updated");
+  const replyDay = await kuwaitDayOf("SELECT (created_at AT TIME ZONE 'Asia/Kuwait')::date::text AS d FROM work_appeal_updates WHERE appeal_id = $1", appeal.id);
   const replied = await page("amal", `/work/appeals/${appeal.id}`);
   assert.ok(replied.includes(`<h2>${EN.appealStatus.in_progress}</h2>`), "being looked at");
   assert.ok(replied.includes(`<h2>${A.changes}</h2><ul><li>${A.correctedTo} ${esc(time("13:00", "15:00"))} (${EN.duration(7200)})</li></ul>`), "the correction to Amal's hours");
-  assert.ok(replied.includes(`<li class="p-card"><h3>We checked</h3><p>Your manager confirmed the afternoon.</p><p>${today}${A.newMark}</p></li>`), "the reply, marked new");
+  assert.ok(replied.includes(`<li class="p-card"><h3>We checked</h3><p>Your manager confirmed the afternoon.</p><p>${replyDay}${A.newMark}</p></li>`), "the reply, marked new");
   // The page is sent first and the reply marked read after it (a failed receipt never replaces the page), so wait up to 5 s for the receipt.
   const read = async () => (await pool.query<{ read: boolean }>("SELECT read_at IS NOT NULL AS read FROM work_appeal_updates u JOIN work_appeals a ON a.id = u.appeal_id WHERE a.person_principal_id = 'amal'")).rows;
   for (let waited = 0; waited < 5000 && !(await read()).every((r) => r.read); waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(await read(), [{ read: true }], "opening the appeal marked the reply read");
-  assert.ok((await page("amal", `/work/appeals/${appeal.id}`)).includes(`<p>${today}</p></li>`), "the reply is no longer new");
+  assert.ok((await page("amal", `/work/appeals/${appeal.id}`)).includes(`<p>${replyDay}</p></li>`), "the reply is no longer new");
   // The list: Amal's one appeal, with its status and reason.
   const list = await page("amal", "/work/appeals");
-  assert.ok(list.includes(`<ul><li><a href="/work/appeals/${appeal.id}">${A.raised(today)}</a>: <strong>${EN.appealStatus.in_progress}</strong>. I worked that afternoon at Marina</li></ul>`), "the list");
+  assert.ok(list.includes(`<ul><li><a href="/work/appeals/${appeal.id}">${A.raised(raisedDay)}</a>: <strong>${EN.appealStatus.in_progress}</strong>. I worked that afternoon at Marina</li></ul>`), "the list");
   assert.equal(list.match(/href="\/work\/appeals\/[0-9a-f-]{36}"/g)?.length, 1, "only Amal's appeal");
 });
 
