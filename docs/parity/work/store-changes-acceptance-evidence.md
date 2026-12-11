@@ -41,7 +41,7 @@ It has the same shape as the O-11, M-03, C-10 to C-13 and A-12/A-13 acceptance e
      - The post answers 303 to `?done=requested`.
      - The stored request is Rana, Sultan Co, Marina, waiting, with that note, asked by the manager and not yet decided.
      - The page shows the notice and Rana's request ("Waiting for StudentHub", asked day, note, cancel button), two requests in all.
-   - **Ask again** for Rana while that request waits: 409 "There is already a waiting request for this person here." The watched tables are unchanged.
+   - **Ask again** for Rana while that request waits: 409 "There is already a waiting request for this person here." The seven watched tables are unchanged.
    - **Cancel** Rana's request:
      - The post answers 303 to `?done=cancelled`.
      - The request is stored as cancelled, decided by the manager.

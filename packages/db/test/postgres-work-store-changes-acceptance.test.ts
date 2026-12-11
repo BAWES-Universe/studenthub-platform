@@ -160,10 +160,10 @@ test("WORK_STORE_CHANGES_ACCEPT_NORMAL a store's manager follows the store's req
   assert.ok(sent.includes(`<li class="p-card"><h3>Rana S</h3><p><strong>${R.requestStatus.pending}</strong> · ${esc(R.asked(await askedOn(rana.id)))}</p><p>${esc(R.yourNote("Weekend cover"))}</p>${cancelForm(rana.id)}</li>`), "Rana's request, waiting, with its cancel button");
   assert.equal(items(sent), 2, "Marina's two requests");
 
-  // Asking again while it waits is refused and stores nothing.
+  // Asking again while it waits is refused, and the seven watched tables stay unchanged.
   const held = await snapshot();
   assert.ok((await page("manager", `${base()}/request`, 409, { personId: "rana", note: "" })).includes(refusal(R.requestRefusals.duplicate_request!)), "already waiting");
-  assert.deepEqual(await snapshot(), held, "the second request stored nothing");
+  assert.deepEqual(await snapshot(), held, "the seven watched tables are unchanged after the second request");
 
   // Cancel it.
   await posted("manager", `${base()}/cancel`, { requestId: rana.id }, `${base()}?done=cancelled`);
