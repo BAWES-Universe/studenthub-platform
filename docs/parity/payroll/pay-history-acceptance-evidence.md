@@ -57,7 +57,7 @@ It has the same shape as the other pay acceptance evidence (#934, #948, #958, #9
 7. **Denied paths** (`PAY_HISTORY_ACCEPT_DENIED`), in HTML and JSON:
    - Amal on Badr's line, and Badr, the person with no pay and the operator admin on Amal's line (the admin also on Badr's), get 404 with the same bytes as a line that does not exist;
    - signed out and an unknown session get the same 401 on the list, page 2 and a line;
-   - a POST from Amal, the admin or the person with no pay, same-origin or cross-site, gets 405 `Allow: GET`.
+   - a POST from Amal, the admin or the person with no pay, same-origin or cross-site, gets 405 `Allow: GET`. These POSTs are sent asking for JSON only; the HTML form of the refusal is not checked.
 
    The hashes of the eight snapshotted tables are unchanged.
 8. **Existing paths, run unchanged:** `apps/gateway/test/billing-pay-history-http.test.ts` and `packages/db/test/postgres-billing-pay-history-reads.test.ts`.

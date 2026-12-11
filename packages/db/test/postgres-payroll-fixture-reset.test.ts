@@ -39,6 +39,8 @@ test("fixture scope assertion checks inert pool options before any database use"
   assert.throws(() => assertDisposableFixturePool(fakePool(remote), { DATABASE_URL: remote, TEST_DISPOSABLE_DATABASE_URL: remote }), /explicit local disposable database/);
   assert.throws(() => assertDisposableFixturePool(fakePool(ci), { DATABASE_URL: ci, CI: "true" }), /attestation/);
   assert.doesNotThrow(() => assertDisposableFixturePool(fakePool(ci), ciEnv));
+  assert.doesNotThrow(() => assertDisposableFixturePool(fakePool(ci), { ...ciEnv, GITHUB_JOB: "db-mutation-checks" }));
+  assert.throws(() => assertDisposableFixturePool(fakePool(ci), { ...ciEnv, GITHUB_JOB: "coordinator-tests" }), /attestation/);
   assert.throws(() => assertDisposableFixturePool(fakePool(ci), { ...ciEnv, RUNNER_ENVIRONMENT: "self-hosted" }), /attestation/);
   assert.throws(() => assertDisposableFixturePool(fakePool(local), { ...ciEnv, DATABASE_URL: local }), /attestation/);
 });

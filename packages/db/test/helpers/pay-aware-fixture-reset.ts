@@ -19,14 +19,15 @@ export function assertDisposableFixturePool(
       !/^\/[a-zA-Z0-9_]+$/.test(url.pathname) || ["/postgres", "/template0", "/template1"].includes(url.pathname) || url.search || url.hash) {
     throw new Error("Fixture reset requires an explicit local disposable database");
   }
-  // The existing application-checks job provisions this service for each job.
-  // A matching database name or loopback address alone is not a CI attestation.
+  // The application-checks and db-mutation-checks jobs each provision this
+  // service for their own job. A matching database name or loopback address
+  // alone is not a CI attestation.
   const hostedScratch =
     env.GITHUB_ACTIONS === "true" &&
     env.RUNNER_ENVIRONMENT === "github-hosted" &&
     env.GITHUB_REPOSITORY?.toLowerCase() === "bawes-universe/studenthub-platform" &&
     env.GITHUB_WORKFLOW === "Platform CI" &&
-    env.GITHUB_JOB === "application-checks" &&
+    (env.GITHUB_JOB === "application-checks" || env.GITHUB_JOB === "db-mutation-checks") &&
     /^(pull_request|push)$/.test(env.GITHUB_EVENT_NAME ?? "") &&
     /^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID ?? "") &&
     url.hostname === "localhost" && url.port === "55432" &&
