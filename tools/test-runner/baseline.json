@@ -275,6 +275,7 @@
     "packages/db/test/billing-legacy-pay-history-mutations.mjs",
     "packages/db/test/campaigns-acceptance-mutations.mjs",
     "packages/db/test/comms-staff-messages-acceptance-mutations.mjs",
+    "packages/db/test/company-admin-status-acceptance-mutations.mjs",
     "packages/db/test/company-candidates-acceptance-mutations.mjs",
     "packages/db/test/company-statement-acceptance-mutations.mjs",
     "packages/db/test/company-transfers-acceptance-mutations.mjs",
