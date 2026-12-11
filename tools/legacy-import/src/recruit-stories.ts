@@ -11,10 +11,16 @@
 //   absent one (`no_card_ref`, `no_request_ref`), a well-formed one the run did not accept (`unresolved_card`,
 //   `unresolved_request`) and a request that is not the card's (`request_mismatch`) are held apart, never guessed.
 // - Legacy's `story_status` and `is_old` are kept as opaque raw values. Legacy `Story.php` (55119d36) defines status 0 to 7
-//   and its validation admits 0 to 5, but no export lineage or display mapping is verified, so no value changes a card's
-//   stage or a request's status, and no meaning is inferred for `is_old`. A value that is not an integer is malformed
-//   (`bad_status`, `bad_is_old`); an integer outside the defined constants (status 0 to 7, `is_old` 0 or 1) is unknown
-//   (`unknown_status`, `unknown_is_old`). Both are held.
+//   and its validation admits 0 to 5; it types `is_old` as an integer and defines no constants for it. No export lineage
+//   or display mapping is verified, so no value changes a card's stage or a request's status, and no meaning is inferred
+//   for `is_old`. A value that is not an integer is malformed (`bad_status`, `bad_is_old`). A status outside Story.php's
+//   constants (0 to 7) is unknown (`unknown_status`). For `is_old`, only 0 and 1 are admitted, as a conservative rule
+//   pending export provenance (it is a `tinyInteger(1)` flag), not as constants legacy defines: any other integer is
+//   held as `unknown_is_old`. Both kinds are held.
+// - An integer is accepted as a JSON number or as its decimal digits, alike: a safe integer, optionally signed, with no
+//   other characters. Each field then checks its own range, so a value the column holds is accepted in either form.
+// - Every source row is accounted for once: planned, held under one blocking code, or unaccounted (no usable uuid).
+//   `storyAccounting` checks the sum, and `storyReceipt` combines it with the store's reconciliation.
 // - Time spent and the number of employees are kept as legacy's integers (not negative); anything else is held
 //   (`bad_time_spent`, `bad_number`). Both times are Asia/Kuwait instants or null; a zero or malformed time is held
 //   (`bad_timestamp`).
@@ -87,7 +93,7 @@ export type StoryIssueCode = "duplicate_ref"
   | "request_mismatch"
   /** Not an integer: malformed. */
   | "bad_status" | "bad_is_old"
-  /** An integer outside legacy's defined constants: unknown. */
+  /** A status outside Story.php's constants (0 to 7), or an is_old other than 0 or 1 (a conservative admission rule pending export provenance): unknown. */
   | "unknown_status" | "unknown_is_old"
   | "bad_time_spent" | "bad_number" | "bad_timestamp"
   /** Imported anyway, with no recruiter: a staff id the M-5 rule does not resolve one to one. */
@@ -123,6 +129,8 @@ export interface StoryPlan {
   /** Story rows whose own uuid is not usable: counted only. */
   readonly unaccounted: number;
   readonly legacyRefs: readonly string[];
+  /** Every row the read returned: planned, held or unaccounted, each once. */
+  readonly sourceRows: number;
 }
 /** The imported card a story may hang off: legacy suggestion uuid to its digest and its request, as the R2 plan wrote them. */
 export interface StoryCardParent { readonly digest: string; readonly requestUuid: string; readonly requestDigest: string }
@@ -139,9 +147,11 @@ const absent = (v: unknown) => v === null || v === undefined || (typeof v === "s
 /** Absent, usable, or malformed (`false`). */
 const ref = (v: unknown): string | null | false => absent(v) ? null : typeof v === "string" && RAW_REF.test(v.trim()) ? v.trim() : false;
 const digestOf = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
-/** An integer as legacy stores it (a number or its digits), or undefined. */
-const integer = (v: unknown): number | undefined =>
-  typeof v === "number" ? (Number.isSafeInteger(v) ? v : undefined) : typeof v === "string" && /^-?\d{1,9}$/.test(v.trim()) ? Number(v.trim()) : undefined;
+/** An integer as legacy stores it, a JSON number or its decimal digits alike (optionally signed), within the safe range; or undefined. */
+const integer = (v: unknown): number | undefined => {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^-?\d{1,16}$/.test(v.trim()) ? Number(v.trim()) : NaN;
+  return Number.isSafeInteger(n) ? n : undefined;
+};
 const time = (v: unknown): string | null | undefined => absent(v) ? null : kuwaitInstant(v) ?? undefined;
 /** Not negative and within a Postgres integer; null where absent. */
 const count0 = (v: unknown): number | null | undefined => {
@@ -209,7 +219,50 @@ export function planStories(rows: readonly Row[], cards: StoryCardParents, reque
     revision: RECRUIT_STORY_REVISION,
     stories: Object.freeze(planned.sort((a, b) => a.legacyRef.localeCompare(b.legacyRef))),
     issues: Object.freeze(issues.sort((a, b) => a.legacyRef.localeCompare(b.legacyRef) || a.code.localeCompare(b.code))),
-    unaccounted, legacyRefs: Object.freeze(refs.sort()),
+    unaccounted, legacyRefs: Object.freeze(refs.sort()), sourceRows: rows.length,
+  });
+}
+
+/** How every source row was accounted for: planned, held under a blocking code (one per row) or unaccounted. */
+export interface StoryAccounting {
+  readonly sourceRows: number;
+  readonly planned: number;
+  readonly heldRows: number;
+  readonly unaccounted: number;
+  /** planned + heldRows + unaccounted equals the rows read. */
+  readonly balanced: boolean;
+  /** No row held and none unaccounted. */
+  readonly sourceComplete: boolean;
+}
+const blocking = (plan: StoryPlan) => plan.issues.filter((i) => !STORY_NONBLOCKING.has(i.code));
+export function storyAccounting(plan: StoryPlan): StoryAccounting {
+  const heldRows = blocking(plan).length;
+  return Object.freeze({ sourceRows: plan.sourceRows, planned: plan.stories.length, heldRows, unaccounted: plan.unaccounted,
+    balanced: plan.stories.length + heldRows + plan.unaccounted === plan.sourceRows, sourceComplete: heldRows === 0 && plan.unaccounted === 0 });
+}
+/** The uuids of held rows, each once (a repeated uuid is one entry): what the store must not hold, for its reconciliation. */
+export function storyHeldUuids(plan: StoryPlan): readonly string[] {
+  return [...new Set(blocking(plan).map((i) => i.legacyRef.slice(3)))].sort();
+}
+/** The store's reconciliation, as `PostgresRecruitImportStore.reconcileStories` returns it. */
+export interface StoryReconciliation {
+  readonly present: number;
+  readonly missing: readonly string[]; readonly changed: readonly string[]; readonly extra: readonly string[];
+  readonly held: readonly string[]; readonly edited: readonly string[];
+  readonly receiptMatchesPlan: boolean; readonly liveMatchesPlan: boolean;
+}
+/**
+ * What a receipt may carry: the source accounting and the store's reconciliation, as counts. `complete` needs every row
+ * accounted for and the store holding exactly the plan; `clean` needs that and no held or unaccounted row.
+ */
+export function storyReceipt(plan: StoryPlan, reconciliation: StoryReconciliation) {
+  const accounting = storyAccounting(plan);
+  const r = reconciliation;
+  const complete = accounting.balanced && r.receiptMatchesPlan && r.liveMatchesPlan;
+  return Object.freeze({
+    counts: storyCounts(plan), accounting,
+    store: Object.freeze({ present: r.present, missing: r.missing.length, changed: r.changed.length, extra: r.extra.length, held: r.held.length, edited: r.edited.length }),
+    complete, clean: complete && accounting.sourceComplete,
   });
 }
 

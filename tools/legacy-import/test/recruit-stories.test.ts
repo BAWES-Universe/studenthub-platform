@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   RECRUIT_STORY_COLUMNS, RECRUIT_STORY_REVISION, RecruitStoryInputError, STORY_NONBLOCKING, planStories, readRecruitStorySources, recruitStorySourceSql,
-  storyCounts, storyParents, storyRef, storyStaffIds,
+  storyAccounting, storyCounts, storyHeldUuids, storyParents, storyReceipt, storyRef, storyStaffIds,
 } from "../src/recruit-stories.js";
 import type { LegacyReader } from "../src/twin/journey.js";
 
@@ -73,6 +73,34 @@ test("an unresolved recruiter is non-blocking: the story is imported with no rec
   assert.ok(STORY_NONBLOCKING.has("recruiter_unresolved"));
   assert.deepEqual(storyCounts(p), { planned: 3, issues: { recruiter_unresolved: 2, unresolved_card: 1 }, unaccounted: 1, byLegacyStatus: { "3": 2, "5": 1 } });
   assert.equal(JSON.stringify(storyCounts(p)).includes("st-"), false, "counts carry no ref");
+});
+
+test("an integer is accepted as a number or its digits alike, then range-checked per field", () => {
+  const p = plan([story("st-a", { story_time_spent: "2147483647", number_of_employees: 2147483647, story_status: "07", is_old: " 1 " })]);
+  assert.deepEqual(p.issues, []);
+  assert.deepEqual([p.stories[0]!.timeSpent, p.stories[0]!.numberOfEmployees, p.stories[0]!.legacyStatus, p.stories[0]!.legacyIsOld], [2147483647, 2147483647, 7, 1]);
+  // The same value is accepted or refused the same way in either form.
+  for (const v of [2147483648, "2147483648", "9007199254740993", 1e21, "1e3", "12.0", "+5", "0x10"]) {
+    assert.deepEqual(codes([story("st-b", { story_time_spent: v })]), ["st:st-b:bad_time_spent"], String(v));
+  }
+  assert.deepEqual(codes([story("st-c", { story_status: "8" }), story("st-d", { story_status: 8 })]), ["st:st-c:unknown_status", "st:st-d:unknown_status"]);
+  assert.deepEqual(codes([story("st-e", { story_status: "99999999999" })]), ["st:st-e:unknown_status"], "a long integer string is an integer, outside the constants");
+});
+
+test("every source row is accounted for once; the receipt combines that with the store's reconciliation", () => {
+  const p = plan([story(S1), story(S2, { staff_id: 99 }), story("st-dup"), story("st-dup"), story(" "), story("st-x", { suggestion_uuid: "sg-other" })]);
+  assert.deepEqual(storyAccounting(p), { sourceRows: 6, planned: 2, heldRows: 3, unaccounted: 1, balanced: true, sourceComplete: false });
+  assert.deepEqual(storyHeldUuids(p), ["st-dup", "st-x"], "a repeated uuid is one held entry; a non-blocking code is not held");
+  const ok = { present: 2, missing: [], changed: [], extra: [], held: [], edited: [], receiptMatchesPlan: true, liveMatchesPlan: true };
+  const r = storyReceipt(p, ok);
+  assert.deepEqual([r.complete, r.clean, r.store], [true, false, { present: 2, missing: 0, changed: 0, extra: 0, held: 0, edited: 0 }]);
+  assert.equal(JSON.stringify(r).includes("st-"), false, "the receipt carries no ref");
+  assert.equal(storyReceipt(p, { ...ok, liveMatchesPlan: false, edited: ["st-0001"] }).complete, false);
+  assert.equal(storyReceipt(p, { ...ok, receiptMatchesPlan: false, held: ["st-dup"] }).complete, false);
+  // A plan whose rows do not add up is never complete.
+  assert.equal(storyReceipt({ ...p, sourceRows: 7 }, ok).complete, false);
+  const tidy = plan([story(S1), story(S2)]);
+  assert.deepEqual([storyReceipt(tidy, ok).complete, storyReceipt(tidy, ok).clean], [true, true]);
 });
 
 test("the read: ten fixed columns of story, refused unless the count holds; errors carry a code only", async () => {

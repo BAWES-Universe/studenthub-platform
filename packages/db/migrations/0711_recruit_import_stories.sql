@@ -4,8 +4,9 @@
 --
 -- A legacy story names a suggestion (an imported card, 0460/0463) and that card's request. Kept here, and nothing else:
 --   - the card and its request, both imported, and the request is the card's own;
---   - legacy's story_status and is_old as raw values, never mapped: legacy Story.php defines status 0 to 7, is_old is an
---     integer flag with no established meaning; neither moves a card's stage or a request's status;
+--   - legacy's story_status and is_old as raw values, never mapped: legacy Story.php defines status 0 to 7; it types is_old
+--     as an integer and defines no constants for it, so only 0 and 1 are admitted, as a conservative rule pending export
+--     provenance, with no meaning given; neither moves a card's stage or a request's status;
 --   - legacy's time spent and number of employees as integers, and its two times;
 --   - the recruiter legacy named, resolved through the M-5 staff rule, as history only: it grants no read or write on the
 --     request, the card or the person on it, and it is forgotten when that person is deleted (ON DELETE SET NULL).

@@ -6,7 +6,7 @@ import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { PostgresAuthzStore, PostgresRecruitImportStore, runMigrations, type RecruitImportStory } from "@studenthub/db";
 import { planRequests } from "../../../tools/legacy-import/src/recruit-requests.js";
 import { planSuggestions, suggestionParents } from "../../../tools/legacy-import/src/recruit-suggestions.js";
-import { planStories, storyParents } from "../../../tools/legacy-import/src/recruit-stories.js";
+import { planStories, storyHeldUuids, storyParents, storyReceipt } from "../../../tools/legacy-import/src/recruit-stories.js";
 
 // Recruit import S1 (0711): a legacy story becomes read-only history on the exact imported card and that card's own
 // request, with legacy's raw status and is_old kept opaque. Nothing native moves: no card stage, request status, pipeline
@@ -71,9 +71,12 @@ const storiesOn = (cardId: string) => count("SELECT count(*)::int AS n FROM recr
 test("RECRUIT_IMPORT_STORIES: a legacy story lands on the exact imported card and request with raw values; nothing native moves", async () => {
   const { request, suggestion, requestId, cardId, cards, requests } = await staged();
   const recruiter = await person([{ orgId: OPS_ORG, role: "staff", scope: "subtree" }]);
-  const plan = planStories([legacyStory(request.legacyUuid, suggestion.legacyUuid), legacyStory(request.legacyUuid, suggestion.legacyUuid, { story_status: 7, is_old: 1, staff_id: 99 })],
+  // Two stories to import, a uuid two rows share (both held), a row with no usable uuid and one on an unknown card.
+  const dup = legacyStory(request.legacyUuid, suggestion.legacyUuid);
+  const plan = planStories([legacyStory(request.legacyUuid, suggestion.legacyUuid), legacyStory(request.legacyUuid, suggestion.legacyUuid, { story_status: 7, is_old: 1, staff_id: 99 }),
+    dup, { ...dup }, legacyStory(request.legacyUuid, suggestion.legacyUuid, { story_uuid: null }), legacyStory(request.legacyUuid, `sg-${randomUUID()}`)],
     cards, requests, { principals: new Map([["12", recruiter]]) });
-  assert.deepEqual(plan.issues.map((i) => i.code), ["recruiter_unresolved"]);
+  assert.deepEqual(plan.issues.map((i) => i.code).sort(), ["duplicate_ref", "duplicate_ref", "recruiter_unresolved", "unresolved_card"]);
   const before = await nativeState(requestId);
   const r = await store.importStories(plan.stories);
   assert.deepEqual([r.inserted, r.unchanged, r.conflicts, r.refused], [2, 0, [], []]);
@@ -93,11 +96,16 @@ test("RECRUIT_IMPORT_STORIES: a legacy story lands on the exact imported card an
   assert.deepEqual((await store.importStories([{ ...a, legacyStatus: 4, digest: "9".repeat(64) }])).conflicts, [{ legacyUuid: a.legacyUuid, existingDigest: a.digest, incomingDigest: "9".repeat(64) }]);
   assert.deepEqual(await rows(), snapshot, "replay and conflict change no row");
   assert.deepEqual(await nativeState(requestId), before);
-  const rec = await store.reconcileStories(plan.stories);
+  const rec = await store.reconcileStories(plan.stories, storyHeldUuids(plan));
   assert.deepEqual([rec.missing, rec.changed, rec.held, rec.edited, rec.present, rec.liveMatchesPlan], [[], [], [], [], 2, true]);
+  // Every source row is accounted for (2 planned, 3 held, 1 unaccounted) and the store holds exactly the plan: complete, not clean.
+  const receipt = storyReceipt(plan, rec);
+  assert.deepEqual([receipt.accounting, receipt.complete, receipt.clean],
+    [{ sourceRows: 6, planned: 2, heldRows: 3, unaccounted: 1, balanced: true, sourceComplete: false }, true, false]);
   // A planned value the store does not hold is caught by the live check.
-  const off = await store.reconcileStories([{ ...a, timeSpent: 46 }, plan.stories[1]!]);
+  const off = await store.reconcileStories([{ ...a, timeSpent: 46 }, plan.stories[1]!], storyHeldUuids(plan));
   assert.deepEqual(off.edited, [a.legacyUuid]);
+  assert.equal(storyReceipt(plan, off).complete, false, "a store that does not hold the plan is never complete");
 });
 
 test("RECRUIT_IMPORT_STORIES_UNRESOLVED: the store refuses a card or request the run did not accept, or a request that is not the card's", async () => {
