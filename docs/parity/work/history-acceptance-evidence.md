@@ -18,7 +18,7 @@ It has the same shape as the finance, C-10 and C-11 acceptance evidence, includi
 5. **Fixture:**
    - The suite runs in a database of its own, made by the shared helper `helpers/isolated-import-database.ts`. The helper registers the drop as soon as the database exists, and proves the pool reaches that new, empty database before migrating. Every fixture write, the login store and the gateway use only that database's exact URL. Teardown closes the login store and drops the database in a `finally`. The suite also asserts that the database starts with no grant and no hours.
    - Organizations: root is StudentHub, and Sultan Co is a company under it with two shops, Avenues and Marina.
-   - Everything is made by the work lane's own services: `PlacementService` and `DecisionService` as StudentHub staff, `SessionService` as the person. Months are counted from the database's Kuwait date.
+   - Everything is made by the work lane's own services: `PlacementService` and `DecisionService` as StudentHub staff, `SessionService` as the person. One fixture instant is captured: today and the months are its Kuwait date, and `SessionService` is given that instant as its clock, so the running session is stamped on the same day even if setup crosses Kuwait midnight.
      - Amal is placed at Marina, and Badr at Avenues, from the first of the month before last.
      - Last month, on the 10th, Amal logged 09:00 to 11:00 (approved, with the public note "Great shift" and a rating of 5) and 13:00 to 14:30 (rejected, reason "Wrong store", with a private note). On the 12th she logged 10:00 to 12:00 with her own note (waiting). Today she is clocked in.
      - Badr logged the 10th at Avenues (approved, with his own public note).

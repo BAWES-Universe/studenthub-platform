@@ -4,7 +4,7 @@ import { after, before, test, type TestContext } from "node:test";
 import type pg from "pg";
 import { PostgresAuthzStore, PostgresLoginStore } from "@studenthub/db";
 import { PostgresWorkDecisionStore, PostgresWorkPlacementStore, PostgresWorkSessionStore } from "@studenthub/db/work";
-import { DecisionService, PlacementService, SessionService } from "../../work/src/index.js";
+import { DecisionService, PlacementService, SessionService, kuwaitDate } from "../../work/src/index.js";
 import { WORK_COPY } from "../../../apps/gateway/src/work/copy.js";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
@@ -39,6 +39,8 @@ const sessions = {} as Record<Persona, string>;
 const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
 const hours = {} as Record<"approved" | "rejected" | "late" | "running", string>;
 let today = "", month = "", lastMonth = "", monthBefore = "";
+/** One fixture instant: `today` and the months come from it, and SessionService stamps the running session with it. */
+let fixtureInstant = new Date(0);
 const shift = (m: string, by: number) => { const d = new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1 + by, 1)); return d.toISOString().slice(0, 7); };
 /** The database's Kuwait date now. */
 const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d;
@@ -70,7 +72,8 @@ before(async () => {
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   assert.deepEqual((await pool.query("SELECT (SELECT count(*)::int FROM grants) AS g, (SELECT count(*)::int FROM work_sessions) AS s")).rows, [{ g: 0, s: 0 }],
     "the suite's own database starts with no grant and no hours");
-  today = (await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d;
+  fixtureInstant = new Date();
+  today = kuwaitDate(fixtureInstant);
   month = today.slice(0, 7); lastMonth = shift(month, -1); monthBefore = shift(month, -2);
   // root is StudentHub; Sultan Co (P) is a company under it with two shops.
   await pool.query("INSERT INTO organizations(id,name,parent_org_id) VALUES ('root','StudentHub',NULL),('P','Sultan Co','root')");
@@ -107,7 +110,7 @@ async function fixture(): Promise<void> {
     const out = await placements.place("stf", { personId: person, storeId: store, startDate: `${monthBefore}-01`, endDate: null });
     assert.equal(out.kind, "placed", `placed ${person}`);
   }
-  const work = new SessionService({ store: new PostgresWorkSessionStore(pool), newId });
+  const work = new SessionService({ store: new PostgresWorkSessionStore(pool), newId, now: () => fixtureInstant });
   const log = async (person: string, date: string, from: string, to: string, note?: string) => {
     const out = await work.addManual(person, { startedAt: `${date}T${from}:00+03:00`, endedAt: `${date}T${to}:00+03:00`, ...(note ? { note } : {}) });
     assert.equal(out.kind, "added", `${person} ${date} ${from}`);
