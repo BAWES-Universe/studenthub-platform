@@ -67,6 +67,10 @@ after(async () => {
 async function gateway(t: TestContext, unreachable = false) {
   const own = db!.own(URL), dead = new globalThis.URL(own);
   dead.hostname = "127.0.0.1"; dead.port = "1";
+  // A host, hostaddr or port query parameter would override the address above and could reach a live database, so the
+  // dead URL drops them. The normal URL is left exactly as it is.
+  for (const key of ["host", "hostaddr", "port"]) dead.searchParams.delete(key);
+  assert.deepEqual(["host", "hostaddr", "port"].filter((key) => dead.searchParams.has(key)), [], "the dead URL carries no address override");
   const env: NodeJS.ProcessEnv = {
     DATABASE_URL: unreachable ? dead.toString() : own, OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
