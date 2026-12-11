@@ -28,6 +28,7 @@ It has the same shape as the A-18, A-17, O-13 and C-14 evidence (#948, #958, #96
      - Sultan Kids: a locked 1.500 in USD.
      - Outside Co: a locked 9.000.
    - Every document is issued today, because the lifecycle and the credit note stamp the database's Kuwait date. So the windows are this month (the default) and today alone, a day after today (everything is opening balance) and a day before today (nothing). The suite reads today, yesterday and tomorrow from the database.
+   - **Kuwait midnight:** the suite reads the database's Kuwait date before and after building the fixture. If the two differ (setup crossed midnight, so documents could fall on two days), it drops the database and builds it again, up to three times, so every document carries the one `today` the checks use. Each default-window read takes the date before and after the request and repeats the read if midnight fell in between; its expected end is that date. If a month-end midnight has passed since setup, the fixture's month is opened by name up to the fixture's day instead, and the default window itself is not checked in that run.
    - **Readers:**
      - the owner of Sultan Co, at subtree;
      - Sultan Co's finance, on Sultan Co itself only;

@@ -93,6 +93,19 @@ async function snapshot(): Promise<Record<string, string>> {
 
 before(async () => {
   if (!BASE_URL) throw Error("DATABASE_URL is required to run the db suite");
+  // Every document is stamped with the database's Kuwait date when it is made, and that date can't be set. So the fixture is
+  // built and the date read before and after it; if Kuwait midnight fell during setup (documents on two days), the whole
+  // database is dropped and built again, so every document carries the one `today` the checks use.
+  for (let attempt = 1; ; attempt++) {
+    const built = await fixture();
+    if (built === today) break;
+    try { await logins?.close?.(); } finally { await dropDb?.(); dropDb = undefined; logins = undefined; }
+    assert.ok(attempt < 3, "the fixture was built on one Kuwait day within three attempts");
+  }
+});
+
+/** A fresh database with the whole fixture. Returns the database's Kuwait date read after the last document. */
+async function fixture(): Promise<string> {
   // The drop is registered the moment the database exists, before anything else can fail; the helper proves the pool
   // reaches that new, empty database before it migrates, and every connection below uses only its exact URL.
   db = await isolatedImportDatabase(BASE_URL, "o14", (drop) => { dropDb = drop; }, "pay_acceptance_");
@@ -116,7 +129,8 @@ before(async () => {
   for (const [persona, id] of Object.entries(people)) { sessions[persona as Persona] = token(); await logins.sessions.put({ id: sessions[persona as Persona], personId: id }); }
   sessions.unknown = token();
   await documents();
-});
+  return kuwaitToday();
+}
 after(async () => {
   // Close the login store's pool, then drop the suite's own database (which ends its pool), even if the first step fails.
   try { await logins?.close?.(); } finally { await dropDb?.(); }
@@ -179,8 +193,8 @@ interface Statement { orgId: string; name: string; from: string; to: string; cur
 const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT (now() AT TIME ZONE 'Asia/Kuwait')::date::text AS d")).rows[0]!.d;
 /**
  * A default-window read, whose end is the gateway's own Kuwait today: the date is read before and after it, and the read is
- * repeated if Kuwait midnight fell in between, so the expected end is the date the gateway used. (A run across a month-end
- * midnight still fails, because the documents then fall in the previous month.)
+ * repeated if Kuwait midnight fell in between, so the expected end is the date the gateway used. (After a month-end midnight
+ * the documents fall in the previous month; byDefault and the page check handle that.)
  */
 async function onOneDay<T>(read: () => Promise<T>): Promise<[T, string]> {
   for (;;) {
@@ -204,6 +218,16 @@ async function statement(call: Call, persona: Persona, path: string): Promise<St
   for (const e of body.entries) assert.deepEqual(Object.keys(e).sort(), ENTRY_KEYS, "a movement's fields and no others");
   return body;
 }
+/**
+ * The default window (this month to the gateway's today), read on one day. If a month-end midnight has passed since the
+ * fixture was built, the default is a new, empty month, so the fixture's month is then opened by name up to the fixture's
+ * day instead, and the default itself can't be checked against the fixture.
+ */
+async function byDefault(call: Call, persona: Persona, path: string): Promise<[Statement, string]> {
+  const [got, now] = await onOneDay(() => statement(call, persona, path));
+  if (now.slice(0, 7) === today.slice(0, 7)) return [got, now];
+  return [await statement(call, persona, `${path}?from=${today.slice(0, 8)}01&to=${today}`), today];
+}
 const totals = (opening: string, invoiced: string, paid: string, credited: string, closing: string): Totals => ({ opening, invoiced, paid, credited, closing });
 
 test("COMPANY_STATEMENT_ACCEPT_NORMAL a company's owners, finance, and StudentHub staff and admins read its statement, each balance and movement exactly, and reading changes nothing", async (t) => {
@@ -225,15 +249,15 @@ test("COMPANY_STATEMENT_ACCEPT_NORMAL a company's owners, finance, and StudentHu
   const entries = [...issued, ...paid, move("credit", no.credited, sultan, "1.250", "KWD", no.creditNote)];
   const thisMonth = { orgId: "P", name: "Sultan Co", from: month, to: today, currencies: [kwd, usd], entries };
   for (const persona of ["owner", "staff", "admin"] as const) {
-    const [got, now] = await onOneDay(() => statement(call, persona, P));
+    const [got, now] = await byDefault(call, persona, P);
     assert.deepEqual(got, { ...thisMonth, to: now }, `${persona}: this month by default, exactly`);
     assert.deepEqual(await statement(call, persona, `${P}?from=${today}&to=${today}`), { ...thisMonth, from: today }, `${persona}: today alone`);
   }
   // A grant on the company itself does not reach its sub-company; a grant on the sub-company reads only the sub-company.
-  const [self, selfNow] = await onOneDay(() => statement(call, "financeSelf", P));
+  const [self, selfNow] = await byDefault(call, "financeSelf", P);
   assert.deepEqual(self, { ...thisMonth, to: selfNow, currencies: [{ currencyCode: "KWD", ...totals("0.000", "13.805", "4.000", "1.250", "8.555"), members: [kwd.members[1]] }],
     entries: entries.filter((e) => e.orgId === "P") }, "finance on Sultan Co itself: Sultan Co only");
-  const [kidsOwn, kidsNow] = await onOneDay(() => statement(call, "financeKids", C));
+  const [kidsOwn, kidsNow] = await byDefault(call, "financeKids", C);
   assert.deepEqual(kidsOwn, { orgId: "C", name: "Sultan Kids", from: month, to: kidsNow,
     currencies: [{ currencyCode: "KWD", ...totals("0.000", "2.500", "2.500", "0.000", "0.000"), members: [kwd.members[0]] }, usd],
     entries: entries.filter((e) => e.orgId === "C") }, "finance on Sultan Kids: Sultan Kids only");
@@ -257,7 +281,9 @@ test("COMPANY_STATEMENT_ACCEPT_NORMAL a company's owners, finance, and StudentHu
     for (const word of NEVER) assert.equal(text.includes(word), false, `${path}: ${word} never shows`);
     return text;
   };
-  const [html, htmlNow] = await onOneDay(() => htmlOf(P));
+  const [byDefaultHtml, onDay] = await onOneDay(() => htmlOf(P));
+  // As for byDefault: after a month-end midnight the fixture's month is opened by name, up to the fixture's day.
+  const [html, htmlNow] = onDay.slice(0, 7) === today.slice(0, 7) ? [byDefaultHtml, onDay] : [await htmlOf(`${P}?from=${month}&to=${today}`), today];
   assert.ok(html.includes(`<p>Sultan Co, ${longDate(month)} to ${longDate(htmlNow)}. Amounts owed for transfers of the company and its sub-companies.</p>`), "the heading");
   assert.ok(html.includes(`<tr><td>Sultan Co</td><td>KWD 0.000</td><td>KWD 13.805</td><td>KWD 4.000</td><td>KWD 1.250</td><td>KWD 8.555</td></tr>`), "Sultan Co's KWD line");
   assert.ok(html.includes(`<tfoot><tr><th>Total</th><th>KWD 0.000</th><th>KWD 16.305</th><th>KWD 6.500</th><th>KWD 1.250</th><th>KWD 8.555</th></tr></tfoot>`), "the KWD total");
