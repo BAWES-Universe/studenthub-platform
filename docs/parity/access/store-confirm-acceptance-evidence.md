@@ -20,6 +20,7 @@ This is synthetic acceptance evidence for one built journey, run against fixture
      - one company with one store;
      - a company admin and a person with no role.
    - Each journey makes its own target person, so each journey also passes alone.
+   - **Snapshots:** "changes" and "writes nothing" below are judged on snapshots of every enumerated public table (`pg_tables`, schema `public`). Each table's snapshot is its row count and an order-independent hash of its rows' text. The abuse gate's request counter is the one table a signed-in POST always changes, so it is named wherever it changes.
    - Every form the suite posts is read from the page before it: the person page's give or take-away form, then the review page's confirm form.
 
 ## What the journeys assert
@@ -32,12 +33,12 @@ This is synthetic acceptance evidence for one built journey, run against fixture
      - one `access_grant_events` row: `store-manager`, `store`, `grant`, the admin, the reason, the store and the confirmed review's token id.
    - It adds no role or scope to the person. No other public table changes except the abuse gate's request counter.
    - The person page says "Store manager access was given." and lists the store with its company.
-   - The same confirm again answers 409 "This change was already confirmed." and writes nothing.
+   - The same confirm again answers 409 "This change was already confirmed.". It writes no access and no event. The replay still changes the abuse gate's request counter, as every signed-in POST does, and that counter is the only table it changes.
 6. **Take away** (`STORE_CONFIRM_ACCEPT_REVOKE`):
    - After the admin gives access, operator staff are offered taking it away on the person page. The review says what is taken away.
    - The confirm answers 303 with `done=store-revoked`.
    - The row stays, revoked by staff. One more event is written: revoke, by staff, with its own review. Nothing else changes except the request counter.
-   - The page says "Store manager access was taken away." and that the person manages no store.
+   - The follow-up person page is checked for its content only, not its response status: it says "Store manager access was taken away." and that the person manages no store.
 7. **Stale and concurrent** (`STORE_CONFIRM_ACCEPT_STALE`):
    - Two reviews of the same grant: once the first is confirmed, the second answers 409 "This person's store access changed while you were reviewing. Review it again." It writes nothing.
    - One review confirmed twice at once gives one 303 and one 409. One access row and one event are written.
