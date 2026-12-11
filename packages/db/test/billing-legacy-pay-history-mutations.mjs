@@ -13,7 +13,7 @@ const reads = new URL("../dist/billing/postgres-pay-history-reads.js", import.me
 const page = built("apps/gateway/src/billing/pay-history-http.js");
 const storeSuite = fileURLToPath(built("packages/db/test/postgres-billing-legacy-pay-history-reads.test.js"));
 const pageSuite = fileURLToPath(built("apps/gateway/test/billing-pay-history-http.test.js"));
-const S = "LEGACY_PAY_HISTORY_READS_OWN", H = "PAY_HISTORY_HTTP_LEGACY", F = "PAY_HISTORY_HTTP_LEGACY_DOWN";
+const S = "LEGACY_PAY_HISTORY_READS_OWN", H = "PAY_HISTORY_HTTP_LEGACY", F = "PAY_HISTORY_HTTP_LEGACY_DOWN", W = "PAY_HISTORY_HTTP_LEGACY_SLOW";
 const mutations = [
   ["read everyone's earlier pay", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE $1::text IS NOT NULL AND lp.paid AND tr.legacy_status", "fourteen received lines, two pages"],
   ["show an unpaid earlier line", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE lp.person_id = $1 AND tr.legacy_status", "fourteen received lines, two pages"],
@@ -28,6 +28,8 @@ const mutations = [
   ["let a failed earlier-pay read take native pay down", F, pageSuite, page, ".catch(() => \"unavailable\")", "", "native pay still answers"],
   ["show a failed earlier-pay read as no section", F, pageSuite, page, "`${LEGACY_HEADING}<p role=\"status\">Earlier pay is temporarily unavailable. Please try again later.</p></section>`", "\"\"", "marked unavailable"],
   ["drop the unavailable earlier pay from JSON", F, pageSuite, page, "legacy === \"unavailable\" ? { ...page, legacy: { error: \"legacy_pay_history_unavailable\" } } :", "legacy === \"unavailable\" ? page :", "native pay and the unavailable earlier pay"],
+  ["wait as long as the earlier-pay read takes", W, pageSuite, page, "Promise.race([read.catch(() => \"unavailable\"), late])", "read.catch(() => \"unavailable\")", "native pay answered without waiting"],
+  ["ignore the page's wait for the earlier pay", W, pageSuite, page, "options.legacyWaitMs ?? LEGACY_READ_WAIT_MS", "LEGACY_READ_WAIT_MS", "native pay answered without waiting"],
 ];
 const run = (suite, pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000 });
@@ -61,7 +63,7 @@ async function mutate(file, from, to, work) {
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
 
-for (const [suite, n] of [[storeSuite, 1], [pageSuite, 8]]) {
+for (const [suite, n] of [[storeSuite, 1], [pageSuite, 9]]) {
   const baseline = run(suite);
   assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
   assert.match(baseline.stdout, new RegExp(`^# pass ${n}$`, "m"));
@@ -80,7 +82,7 @@ for (const [name, pattern, suite, file, from, to, expected] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
 }
-for (const [suite, n] of [[storeSuite, 1], [pageSuite, 8]]) {
+for (const [suite, n] of [[storeSuite, 1], [pageSuite, 9]]) {
   const restored = run(suite);
   assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
   assert.match(restored.stdout, new RegExp(`^# pass ${n}$`, "m"), "the restored suite runs every test");

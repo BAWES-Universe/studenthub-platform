@@ -180,3 +180,28 @@ test("PAY_HISTORY_HTTP_LEGACY_DOWN a failed earlier-pay read leaves native pay s
   assert.match(empty, /No pay has been received in this system yet\./); assert.doesNotMatch(empty, /No pay has been received yet/);
   assert.match(empty, /Earlier pay is temporarily unavailable/);
 });
+
+test("PAY_HISTORY_HTTP_LEGACY_SLOW a slow earlier-pay read doesn't hold up native pay: past the wait it shows as unavailable", async (t) => {
+  let release: () => void = () => {};
+  const hung = new Promise<void>(r => { release = r; });
+  t.after(() => release());
+  const service = createPayHistoryHttp({ sessions: { get: async () => ({ personId: "me" }) as never },
+    reads: { list: async (_, page) => ({ page, pageCount: 1, total: 1, entries: [OCT] }), detail: async () => null,
+      legacyList: async (_, page) => { await hung; return { page, pageCount: 1, total: 0, entries: [] }; } } });
+  const server = createServer(async (req, res) => { await handlePayHistory(req, res, service, { legacyWaitMs: 50 }); });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // Each answer must come well inside the page's real 2-second wait; a request that waits for the hung read gets null.
+  const timed = (path: string, accept: string) => fetch(base + path, { headers: { cookie: `__Host-studenthub_session=${ME}`, accept }, signal: AbortSignal.timeout(1000) })
+    .then(async r => ({ status: r.status, body: await r.text() }), () => null);
+  const page = await timed("/pay", "text/html");
+  assert.ok(page !== null, "native pay answered without waiting for the hung earlier-pay read");
+  assert.equal(page.status, 200);
+  assert.match(page.body, /KWD 120\.500/, "the native row");
+  assert.ok(page.body.includes('<p role="status">Earlier pay is temporarily unavailable. Please try again later.</p>'), "a slow read is shown as unavailable");
+  const asked = await timed("/pay?legacy=1", "application/json");
+  assert.ok(asked !== null, "asked-for JSON answered without waiting for the hung read");
+  const body = JSON.parse(asked.body) as { total: number; legacy: unknown };
+  assert.deepEqual([asked.status, body.total, body.legacy], [200, 1, { error: "legacy_pay_history_unavailable" }], "asked-for JSON says unavailable beside native pay");
+});
