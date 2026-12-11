@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
-import type { PayHistoryDetail, PayHistoryEntry } from "@studenthub/db/billing";
+import type { LegacyPayHistoryEntry, PayHistoryDetail, PayHistoryEntry } from "@studenthub/db/billing";
 import { createPayHistoryHttp, handlePayHistory, type PayHistoryReads } from "../src/billing/pay-history-http.js";
 import { createInvoicesHttp } from "../src/billing/invoices-http.js";
 
@@ -11,9 +11,12 @@ const ME = "m".repeat(43), OTHER = "o".repeat(43);
 const OCT: PayHistoryEntry = { lineId: "line-1", companyName: "Alpha <Trading>", storeName: "Mall shop", periodStart: "2026-10-01", periodEnd: "2026-10-31", currencyCode: "KWD", total: "120.500", status: "paid" };
 const DETAIL: PayHistoryDetail = { ...OCT, worked: { hours: "73", minutes: 15, hourlyRate: "0.500" } };
 
-async function rig(t: TestContext) {
+const OLD: LegacyPayHistoryEntry = { companyName: "Beta <Co>", storeName: "Old shop", periodStart: "2025-06-01", periodEnd: "2025-06-30", currencyCode: "KWD", total: "44.125", status: "paid", source: "legacy" };
+
+async function rig(t: TestContext, legacy = false) {
   const calls: string[] = [];
   const reads: PayHistoryReads = {
+    ...(legacy ? { async legacyList(person: string, page: number) { calls.push(`legacy:${person}:${page}`); return person === "me" ? { page, pageCount: 3, total: 21, entries: page <= 3 ? [OLD] : [] } : { page, pageCount: 1, total: 0, entries: [] }; } } : {}),
     async list(person, page) { calls.push(`list:${person}:${page}`); return person === "me" ? { page, pageCount: 2, total: 11, entries: page === 1 ? [OCT] : [] } : { page, pageCount: 1, total: 0, entries: [] }; },
     async detail(person, lineId) { calls.push(`detail:${person}:${lineId}`); return person === "me" && lineId === "line-1" ? DETAIL : null; },
   };
@@ -98,4 +101,82 @@ test("PAY_HISTORY_ROUTE the gateway's route table reaches the pay history handle
   const detail = await fetch(`${base}/pay/line-1`, { headers });
   assert.equal(detail.status, 200); assert.deepEqual(await detail.json(), DETAIL);
   assert.equal((await fetch(`${base}/organization/invoices/P`, { headers })).status, 404, "invoices still answer their own paths");
+});
+
+test("PAY_HISTORY_HTTP_LEGACY pay from the previous system shows in its own labelled section and pager, apart from native pay", async (t) => {
+  const x = await rig(t, true);
+  const html = await (await x.call("/pay", ME, "text/html")).text();
+  const [native, legacy] = html.split('<section aria-labelledby="legacy-pay">');
+  assert.ok(legacy, "a section of its own");
+  assert.match(native!, /KWD 120\.500/); assert.doesNotMatch(native!, /44\.125/, "never in the native table");
+  assert.ok(legacy!.startsWith('<h2 id="legacy-pay">Earlier pay (from the previous system)</h2>'), "labelled as the previous system's");
+  assert.ok(legacy!.includes("<tr><td>1 June 2025 to 30 June 2025</td><td>Beta &lt;Co&gt;</td><td>Old shop</td><td>KWD 44.125</td><td>Recorded as paid</td></tr>"), "the earlier line, escaped, recorded as paid, with no details link");
+  assert.match(legacy!, /Page 1 of 3/); assert.match(legacy!, /href="\/pay\?legacy=2">Older/);
+  assert.match(native!, /Page 1 of 2/, "the native pager keeps its own count");
+  // Each pager keeps the other where it was.
+  const second = await (await x.call("/pay?legacy=2", ME, "text/html")).text();
+  assert.match(second, /href="\/pay\?page=2&amp;legacy=2">Older/, "native older keeps the earlier page");
+  assert.match(second, /href="\/pay\?legacy=1">Newer/); assert.match(second, /href="\/pay\?legacy=3">Older/);
+  const both = await (await x.call("/pay?page=2&legacy=2", ME, "text/html")).text();
+  assert.match(both, /href="\/pay\?page=2&amp;legacy=1">Newer/, "earlier newer keeps the native page");
+  assert.match(both, /href="\/pay\?page=2&amp;legacy=3">Older/);
+  const past = await (await x.call("/pay?legacy=4", ME, "text/html")).text();
+  assert.match(past, /There is no earlier pay on page 4/); assert.match(past, /href="\/pay">Back to my pay/);
+  // JSON keeps its shape unless the earlier pay is asked for.
+  const plain = await (await x.call("/pay", ME)).json() as Record<string, unknown>;
+  assert.equal("legacy" in plain, false, "no legacy key by default");
+  const asked = await (await x.call("/pay?legacy=1", ME)).json() as { legacy: { total: number; entries: LegacyPayHistoryEntry[] } };
+  assert.deepEqual([asked.legacy.total, asked.legacy.entries], [21, [OLD]]);
+  assert.deepEqual(x.calls.filter(c => c.startsWith("legacy:")), ["legacy:me:1", "legacy:me:2", "legacy:me:2", "legacy:me:4", "legacy:me:1"], "read for the page always, for JSON only when asked");
+  // Someone with no earlier pay sees no section; a malformed earlier page never reaches the store.
+  assert.doesNotMatch(await (await x.call("/pay", OTHER, "text/html")).text(), /previous system/);
+  const before = x.calls.length;
+  for (const bad of ["/pay?legacy=0", "/pay?legacy=x", "/pay?legacy=1000000"]) assert.equal((await x.call(bad, ME)).status, 404, bad);
+  assert.equal(x.calls.length, before, "malformed earlier pages never reach the store");
+});
+
+test("PAY_HISTORY_HTTP_LEGACY_ONLY only earlier pay: the native part says nothing came through this system yet; unwired, ?legacy is not found", async (t) => {
+  const onlyOld = createPayHistoryHttp({ sessions: { get: async () => ({ personId: "me" }) as never },
+    reads: { list: async (_, page) => ({ page, pageCount: 1, total: 0, entries: [] }), detail: async () => null, legacyList: async (_, page) => ({ page, pageCount: 1, total: 1, entries: [OLD] }) } });
+  const server = createServer(async (req, res) => { await handlePayHistory(req, res, onlyOld); });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>(r => server.close(() => r())));
+  const html = await (await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/pay`, { headers: { cookie: `__Host-studenthub_session=${ME}`, accept: "text/html" } })).text();
+  assert.match(html, /No pay has been received in this system yet\./); assert.doesNotMatch(html, /No pay has been received yet/);
+  assert.match(html, /KWD 44\.125/);
+  const x = await rig(t);
+  assert.equal((await x.call("/pay?legacy=1", ME)).status, 404, "no earlier pay wired, no such page");
+});
+
+test("PAY_HISTORY_HTTP_LEGACY_DOWN a failed earlier-pay read leaves native pay showing, marked unavailable, never as no history", async (t) => {
+  const calls: string[] = [];
+  const service = (native: boolean) => createPayHistoryHttp({ sessions: { get: async () => ({ personId: "me" }) as never },
+    reads: { list: async (_, page) => native ? { page, pageCount: 1, total: 1, entries: [OCT] } : { page, pageCount: 1, total: 0, entries: [] }, detail: async () => null,
+      legacyList: async (_, page) => { calls.push(`legacy:${page}`); throw new Error("legacy db down: secret"); } } });
+  const bases: string[] = [];
+  for (const native of [true, false]) {
+    const server = createServer(async (req, res) => { await handlePayHistory(req, res, service(native)); });
+    await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+    t.after(() => new Promise<void>(r => server.close(() => r())));
+    bases.push(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  }
+  const get = (base: string, path: string, accept: string) => fetch(base + path, { headers: { cookie: `__Host-studenthub_session=${ME}`, accept } });
+  const page = await get(bases[0]!, "/pay", "text/html");
+  assert.equal(page.status, 200, "native pay still answers");
+  const html = await page.text();
+  assert.match(html, /KWD 120\.500/, "the native row");
+  assert.ok(html.includes('<h2 id="legacy-pay">Earlier pay (from the previous system)</h2><p role="status">Earlier pay is temporarily unavailable. Please try again later.</p></section>'), "marked unavailable");
+  assert.doesNotMatch(html, /secret/);
+  // JSON keeps its shape without ?legacy and never reads the earlier pay; asked for, it says unavailable beside native pay.
+  const plain = await (await get(bases[0]!, "/pay", "application/json")).json() as Record<string, unknown>;
+  assert.equal("legacy" in plain, false, "no legacy key by default");
+  const asked = await get(bases[0]!, "/pay?legacy=2", "application/json");
+  assert.equal(asked.status, 200);
+  const body = await asked.json() as { total: number; legacy: unknown };
+  assert.deepEqual([body.total, body.legacy], [1, { error: "legacy_pay_history_unavailable" }], "native pay and the unavailable earlier pay");
+  assert.deepEqual(calls, ["legacy:1", "legacy:2"], "read for the page, and for JSON only when asked");
+  // With no native pay, the page does not claim there was never any.
+  const empty = await (await get(bases[1]!, "/pay", "text/html")).text();
+  assert.match(empty, /No pay has been received in this system yet\./); assert.doesNotMatch(empty, /No pay has been received yet/);
+  assert.match(empty, /Earlier pay is temporarily unavailable/);
 });

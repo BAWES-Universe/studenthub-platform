@@ -19,14 +19,15 @@ export function assertDisposableFixturePool(
       !/^\/[a-zA-Z0-9_]+$/.test(url.pathname) || ["/postgres", "/template0", "/template1"].includes(url.pathname) || url.search || url.hash) {
     throw new Error("Fixture reset requires an explicit local disposable database");
   }
-  // The existing application-checks job provisions this service for each job.
-  // A matching database name or loopback address alone is not a CI attestation.
+  // The application-checks and db-mutation-checks jobs each provision this
+  // service for their own job. A matching database name or loopback address
+  // alone is not a CI attestation.
   const hostedScratch =
     env.GITHUB_ACTIONS === "true" &&
     env.RUNNER_ENVIRONMENT === "github-hosted" &&
     env.GITHUB_REPOSITORY?.toLowerCase() === "bawes-universe/studenthub-platform" &&
     env.GITHUB_WORKFLOW === "Platform CI" &&
-    env.GITHUB_JOB === "application-checks" &&
+    (env.GITHUB_JOB === "application-checks" || env.GITHUB_JOB === "db-mutation-checks") &&
     /^(pull_request|push)$/.test(env.GITHUB_EVENT_NAME ?? "") &&
     /^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID ?? "") &&
     url.hostname === "localhost" && url.port === "55432" &&
@@ -79,6 +80,8 @@ const guards = [
   ["legacy_pay_history_lines", "legacy_pay_history_lines_no_truncate"],
   // Legacy checklist ticks (cutover lane, recruit C2) cascade from organizations through imported requests.
   ["recruit_legacy_checklist_ticks", "recruit_legacy_checklist_ticks_no_truncate"],
+  // Legacy stories (cutover lane, recruit S1) cascade from principals and organizations through imported cards and requests.
+  ["recruit_legacy_stories", "recruit_legacy_stories_no_truncate"],
 ] as const;
 
 export async function resetPayAwareFixture(pool: pg.Pool, statement: string): Promise<void> {

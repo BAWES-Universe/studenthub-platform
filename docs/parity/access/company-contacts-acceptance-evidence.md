@@ -5,6 +5,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 ## Template
 
 1. **Journey and row:** A3 (SHU-162, O4). A company's owners keep extra contacts (name, role title, phone numbers, email addresses) at `/workspace/companies/:orgId/contacts`; contacts never get access. A person with roles in several companies switches between them from the workspace (`/workspace?org_id=…&role=…`, OR-18).
+   - **Rows covered:** U-08 (the context chooser at `/workspace`): `A3_ACCEPT_SWITCH`, a person with roles in two companies sees both in the chooser, switches between them, is refused a workspace they do not hold, and loses a role from the chooser on the next request after it ends.
 2. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `createGatewayServer(createRuntimeLoginFromEnv(env).application)` over a migrated PostgreSQL fixture. The fixture is a database of the suite's own (`helpers/isolated-import-database`, prefix `access_acceptance_`): created on the `DATABASE_URL` server, proven new and empty, migrated, and used by every fixture write, the login store and the gateway. Teardown closes the login store's pool and then drops only that database, even if closing fails. Nothing outside it is read or written. Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, the same store the sign-in callback writes to.

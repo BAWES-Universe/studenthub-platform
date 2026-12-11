@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { buildRunPlan, runDiscovered, runTests } from "../run.mjs";
+import { buildRunPlan, parseShard, runDiscovered, runTests } from "../run.mjs";
 
 const groups = ["runnerTests", "runnerMutationTests", "nodeTests", "mutationTests", "assertionTests",
   "deploymentTests", "documentTests", "exerciseTests", "dbTests", "dbNodeTests", "dbMutationTests", "dbDocumentTests"];
@@ -176,4 +176,29 @@ test("SHU377_ENTRY importing is inert and direct CLI preserves normal and databa
     assert.match(result.stdout, db ? /DATABASE_MARKER/ : /NORMAL_MARKER/);
     assert.doesNotMatch(result.stdout, db ? /NORMAL_MARKER/ : /DATABASE_MARKER/);
   }
+});
+
+test("DB_SPLIT db suites plus every mutation shard run exactly the full db lane", () => {
+  const discovered = {
+    ...empty(),
+    dbTests: ["a.test.js", "b.test.js"],
+    dbNodeTests: ["n.test.mjs"],
+    dbMutationTests: ["m1.mjs", "m2.mjs", "m3.mjs", "m4.mjs", "m5.mjs", "m6.mjs", "m7.mjs"],
+    dbDocumentTests: ["d.test.mjs"],
+  };
+  const key = ({ command, args }) => JSON.stringify([command, args]);
+  const full = buildRunPlan(discovered, { db: true }).map(key);
+  const suites = buildRunPlan(discovered, { db: true, dbPart: "tests" }).map(key);
+  const shards = [1, 2, 3].map((index) =>
+    buildRunPlan(discovered, { db: true, dbPart: "mutations", shard: parseShard(`${index}/3`) }).map(key));
+  assert.deepEqual([...suites, ...shards.flat()].sort(), [...full].sort());
+  assert.equal(new Set(shards.flat()).size, discovered.dbMutationTests.length);
+  for (const shard of shards) assert.ok(shard.length >= 2 && shard.length <= 3);
+  assert.ok(suites.every((entry) => !entry.includes("m1.mjs")));
+  assert.deepEqual(buildRunPlan(discovered, { db: true, dbPart: "mutations" }).map(key),
+    discovered.dbMutationTests.map((file) => key({ command: process.execPath, args: [file] })));
+  for (const bad of ["0/3", "4/3", "1/0", "x", "", "1/3/2", "9007199254740993/9007199254740992"]) assert.throws(() => parseShard(bad), /invalid shard/);
+  assert.throws(() => buildRunPlan(discovered, { db: true, dbPart: "other" }), /invalid db part/);
+  assert.throws(() => buildRunPlan(discovered, { db: true, dbPart: "tests", shard: parseShard("1/2") }), /only to the db mutation/);
+  assert.throws(() => buildRunPlan(discovered, { shard: parseShard("1/3") }), /only to the db mutation/);
 });
