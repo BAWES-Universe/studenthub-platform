@@ -311,6 +311,7 @@
     "packages/db/test/recruit-staff-interviews-acceptance-mutations.mjs",
     "packages/db/test/recruit-staff-matches-jobs-acceptance-mutations.mjs",
     "packages/db/test/recruit-staff-people-acceptance-mutations.mjs",
+    "packages/db/test/reference-data-acceptance-mutations.mjs",
     "packages/db/test/reports-list-exports-acceptance-mutations.mjs",
     "packages/db/test/reports-operations-acceptance-mutations.mjs",
     "packages/db/test/reports-revenue-acceptance-mutations.mjs",
