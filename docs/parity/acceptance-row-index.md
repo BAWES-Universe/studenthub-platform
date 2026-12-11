@@ -1,0 +1,20 @@
+# Release rows covered by suites under other names
+
+Some built release rows are covered by synthetic acceptance suites that were named after their lane's own journey (A1, A9 and so on), not after the release row. This index maps those rows to the suites and journeys that cover them. It lists only what the named journeys assert. A row listed here is still only "built" in the release matrix. Synthetic evidence is not release verification.
+
+| Row | Served at | Suite (`packages/db/test/`) and journeys | Evidence note | Not asserted in a synthetic PG acceptance journey |
+|---|---|---|---|---|
+| A-06 | `/workspace/companies/:orgId/admin` | `postgres-company-admin-status-acceptance.test.ts`: `COADMIN_ACCEPT_PREVIEW_STORES_NOTHING`, `COADMIN_ACCEPT_CONFIRM_ONCE`, `COADMIN_ACCEPT_STAFF_LIMIT`, `COADMIN_ACCEPT_DENIED_SCOPE`, `COADMIN_ACCEPT_STALE`, `COADMIN_ACCEPT_ORIGIN` (#932) | none; the suite's test names are the record | no evidence note or mutation harness |
+| A-07 | `/reference-data/:catalogue` | `postgres-reference-data-acceptance.test.ts`: `REFDATA_ACCEPT_ADD_PREVIEW_STORES_NOTHING`, `REFDATA_ACCEPT_ADD_CONFIRM_ONCE`, `REFDATA_ACCEPT_CHANGE_REMOVE`, `REFDATA_ACCEPT_DENIED`, `REFDATA_ACCEPT_STALE`, `REFDATA_ACCEPT_ORIGIN` (#929) | none; the suite's test names are the record | catalogues other than `tag`; no evidence note or mutation harness |
+| A-15 | `/admin/access` | `postgres-access-grants-acceptance.test.ts`: `A1_ACCEPT_OPERATOR` (opens after a staff grant, refused after the revoke), `A1_ACCEPT_COMPANY` (a company role never opens it), `A1_ACCEPT_DENIED` (signed-out 404 without an operator grant) | `access/grants-acceptance-evidence.md` | search results |
+| A-16 | `/admin/access/people/:principalId/view` | `postgres-access-staff-view-acceptance.test.ts`: `A9_ACCEPT_VIEW`, `A9_ACCEPT_EXPIRY`, `A9_ACCEPT_GUARDS`, `A9_ACCEPT_DENIED` | `access/staff-view-acceptance-evidence.md` | none named; a read-only view, not acting as the person |
+| G-01 | `/admin/access/catalogue` | `postgres-access-grants-acceptance.test.ts`: `A1_ACCEPT_DENIED` only (signed-out 404 without an operator grant) | `access/grants-acceptance-evidence.md` | what an operator sees on the page |
+| G-02 | `/admin/access/people/:principalId`, `/admin/access/store-preview` | `postgres-access-grants-acceptance.test.ts`: `A1_ACCEPT_OPERATOR`, `A1_ACCEPT_COMPANY`, `A1_ACCEPT_DENIED` (person page, preview and confirm) | `access/grants-acceptance-evidence.md` | `/admin/access/store-preview` |
+| G-03 | `/admin/access/people/:principalId/audit` | `postgres-access-grants-acceptance.test.ts`: `A1_ACCEPT_DENIED` only (signed-out 404 without an operator grant) | `access/grants-acceptance-evidence.md` | what an operator sees on the page |
+| O-04 | `/workspace/companies/:orgId/team` | `postgres-access-company-invites-acceptance.test.ts`: `A2_ACCEPT_INVITE`, `A2_ACCEPT_SCOPE`, `A2_ACCEPT_ENDS`, `A2_ACCEPT_DENIED` | `access/company-invites-acceptance-evidence.md` | as that note's "Still needed" |
+| U-03 | `/account` | `postgres-access-sign-out-acceptance.test.ts`: `A5_ACCEPT_SIGN_OUT`, `A5_ACCEPT_EVERYWHERE`, `A5_ACCEPT_BOUND`, `A5_ACCEPT_DENIED` | `access/sign-out-acceptance-evidence.md` | the account page beyond signing out |
+| U-08 | `/workspace` (context chooser) | `postgres-access-contacts-acceptance.test.ts`: `A3_ACCEPT_SWITCH` | `access/company-contacts-acceptance-evidence.md` | as that note's "Still needed" |
+
+The last column means only that no synthetic PostgreSQL acceptance journey asserts it; the gateway's in-memory tests (`apps/gateway/test/access-admin.test.ts` for the catalogue, the audit page and `/admin/access`; `access-store-grants.test.ts` for store preview; `access-account.test.ts` for `/account`) do touch those pages. The access lane is building one suite in the A1 shape for G-01, G-03, A-15 search, G-02 store preview and the U-03 account page.
+
+Each evidence note above carries a matching "Rows covered" line under its first template item. U-02 (`/sign-in`, `/auth/callback`) is not listed: its own suite is in review (#1010).
