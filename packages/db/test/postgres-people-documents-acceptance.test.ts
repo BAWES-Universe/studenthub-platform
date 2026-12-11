@@ -115,15 +115,26 @@ async function gateway(t: TestContext) {
   delete process.env.OPERATOR_READER_PAGES;
   // The staff documents page is wired with the civil ID review, which reads its key from the process environment.
   process.env.CIVIL_ID_ENCRYPTION_KEY = Buffer.alloc(32, 59).toString("base64");
+  // Each resource is closed in reverse order of acquisition, and its cleanup is registered as soon as it is acquired, so a
+  // later setup failure cannot leak it. Every step runs; the first failure is rethrown.
+  const cleanups: Array<() => unknown> = [];
+  t.after(async () => {
+    let failure: unknown;
+    for (const step of cleanups.reverse()) { try { await step(); } catch (error) { failure ??= error; } }
+    if (failure !== undefined) throw failure;
+  });
   let runtime;
   try { runtime = createRuntimeLoginFromEnv(env)!; } finally {
     if (saved.reader !== undefined) process.env.OPERATOR_READER_PAGES = saved.reader;
     if (saved.civil === undefined) delete process.env.CIVIL_ID_ENCRYPTION_KEY; else process.env.CIVIL_ID_ENCRYPTION_KEY = saved.civil;
   }
+  const login = runtime;
+  cleanups.push(() => login.close());
   const documents = await createRuntimeCandidateDocumentsFromEnv(env);
   assert.ok(documents, "the documents runtime is configured");
+  cleanups.push(() => documents.close());
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application, undefined, undefined, documents.service);
-  t.after(async () => { try { server.closeAllConnections(); server.close(); } finally { try { await runtime.close(); } finally { await documents.close(); } } });
+  cleanups.push(() => { server.closeAllConnections(); server.close(); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
