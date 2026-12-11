@@ -12,8 +12,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // `staff_work_session`, `daily_standup_question` and `daily_standup_answer` tables, into the work lane's
 // staff tables of a migrated test database. Legacy staff resolve to principals only by the issuer-verified
 // address key with an operator staff or admin grant, one to one; everyone else is counted by reason. The
-// run writes the planned rows, changes no other table, a replay changes nothing, legacy closing an open
-// session is the one update, and a changed question is held as a conflict, never overwritten. Receipts
+// run writes the planned rows and changes no other enumerated public table, a replay leaves every
+// enumerated public table's count and digest unchanged, legacy closing an open session is the one update, and a changed question is held as a conflict, never overwritten. Receipts
 // carry counts and codes only: no address, principal, legacy ref, text or time.
 // Synthetic data only: no legacy copy is read and nothing here is a rehearsal on staging.
 // It runs in a database of its own (helpers/isolated-import-database): created, migrated and proven fresh
@@ -98,7 +98,7 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
     M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: otherTarget ? randomUUID() : marker!.target_id, M4_OPERATOR_ORG_ID: operator,
     LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: lock, M4_DATABASE_URL: db.url,
   };
-  // The legacy reader answers only the CLI's own statements, from the synthetic rows; `shrink` drops a row after the first count.
+  // The legacy reader answers only the CLI's own statements, from the synthetic rows; `shrink` drops a row after the first count (a cardinality change, not an arbitrary edit).
   const reads: string[] = [];
   let shrink: string | undefined;
   const deps = (): CliDeps => ({
@@ -130,7 +130,7 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
   return { run, files, reads, close, shrinkNext: (table: string | undefined) => { shrink = table; } };
 }
 
-/** Every table in the database, each row's whole content, as a count and an order-independent digest. */
+/** Every enumerated public table in the database (pg_tables, schema public), each row's whole content, as a count and an order-independent digest. */
 async function tables(pool: IsolatedImportDatabase["pool"]) {
   const { rows: all } = await pool.query<{ t: string }>("SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables WHERE schemaname = 'public' ORDER BY 1");
   const named = all.map((x) => x.t);
@@ -140,7 +140,7 @@ async function tables(pool: IsolatedImportDatabase["pool"]) {
   return { named, digests, rows };
 }
 
-test("M-5 staff time dry run: staffwork resolves staff by the verified address only, writes the planned rows into the work tables, changes no other table, closes an open session once legacy does, and a replay or a changed question overwrites nothing", async (t) => {
+test("M-5 staff time dry run: staffwork resolves staff by the verified address only, writes the planned rows into the work tables, changes no other enumerated public table, closes an open session once legacy does, and a replay or a changed question overwrites nothing", async (t) => {
   const db = await isolated(t), { pool, people } = db;
   const emails = Object.fromEntries(Object.entries(people).map(([k, p]) => [k, p.email])) as Record<keyof typeof people, string>;
   let sources = legacy(emails);
@@ -187,7 +187,7 @@ test("M-5 staff time dry run: staffwork resolves staff by the verified address o
     const replay = await h.run();
     assert.equal(replay.exit, 0);
     assert.deepEqual(WORK.map((n) => replay.receipt.staffWork!.tables[n.slice("public.".length) as keyof typeof c.tables].unchanged), [2, 2, 1, 1]);
-    assert.deepEqual(await digests(), after, "a replay changes nothing");
+    assert.deepEqual(await digests(), after, "a replay leaves every enumerated public table's count and digest unchanged");
 
     // Legacy closes Bader's session: the one update, and nothing else changes.
     sources = { ...sources, staff_work_session: sources.staff_work_session!.map((x) => x.work_session_uuid === S2 ? { ...x, total_minutes: 240, updated_at: "2026-11-02 12:00:00" } : x) };
@@ -221,7 +221,7 @@ test("M-5 staff time dry run: staffwork resolves staff by the verified address o
   }
 });
 
-test("M-5 staff time dry run refusals: a run naming another target, and a source that changes during its read, are refused before any write", async (t) => {
+test("M-5 staff time dry run refusals: a run naming another target, and a source whose row count changes during its read, are refused before any write", async (t) => {
   for (const kind of ["otherTarget", "torn"] as const) {
     const db = await isolated(t), { pool, people } = db;
     const sources = legacy(Object.fromEntries(Object.entries(people).map(([k, p]) => [k, p.email])) as Record<keyof typeof people, string>);
@@ -235,9 +235,9 @@ test("M-5 staff time dry run refusals: a run naming another target, and a source
         assert.deepEqual([refused.exit, refused.receipt.status, refused.receipt.code], [2, "refused", "target"], "a run naming another target is refused");
         assert.equal(h.reads.length, 0, "a refused target reads nothing from legacy");
       } else {
-        assert.deepEqual([refused.exit, refused.receipt.status, refused.receipt.code], [2, "refused", "inputIncomplete"], "a read that is not the whole table is refused");
+        assert.deepEqual([refused.exit, refused.receipt.status, refused.receipt.code], [2, "refused", "inputIncomplete"], "a read whose row count differs from its count is refused");
       }
-      assert.deepEqual(await digests(), before, `${kind}: nothing in the database changes`);
+      assert.deepEqual(await digests(), before, `${kind}: every enumerated public table keeps its count and digest`);
     } finally { await h.close(); }
   }
 });

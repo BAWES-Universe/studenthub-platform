@@ -13,7 +13,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // work lane's tables of a migrated test database. A candidate resolves only through the link its person
 // made (legacy_account_links) and a store only through the M-4 id map; everything else is counted by
 // reason. The run writes the planned rows, checks legacy day totals against the stored sessions, changes
-// no other table, a replay changes nothing, and a changed session is held as a conflict, never
+// no other enumerated public table, a replay leaves their counts and digests unchanged, and a changed session is held as a conflict, never
 // overwritten. Receipts carry counts and codes only: no person, store, company, legacy ref, place or time.
 // Synthetic data only: no legacy copy is read and nothing here is a rehearsal on staging.
 // It runs in a database of its own (helpers/isolated-import-database): created, migrated and proven fresh
@@ -91,7 +91,7 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
     M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: otherTarget ? randomUUID() : marker!.target_id, M4_OPERATOR_ORG_ID: operator,
     LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: lock, M4_DATABASE_URL: db.url,
   };
-  // The legacy reader answers only the CLI's own statements, from the synthetic rows; `shrink` drops a row after the first count.
+  // The legacy reader answers only the CLI's own statements, from the synthetic rows; `shrink` drops a row after the first count (a cardinality change, not an arbitrary edit).
   const reads: string[] = [];
   let shrink: string | undefined;
   const deps = (): CliDeps => ({
@@ -123,7 +123,7 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
   return { run, files, reads, close, shrinkNext: (table: string | undefined) => { shrink = table; } };
 }
 
-/** Every table in the database, each row's whole content, as a count and an order-independent digest. */
+/** Every enumerated public table in the database (pg_tables, schema public), each row's whole content, as a count and an order-independent digest. */
 async function tables(pool: IsolatedImportDatabase["pool"]) {
   const { rows: all } = await pool.query<{ t: string }>("SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables WHERE schemaname = 'public' ORDER BY 1");
   const named = all.map((x) => x.t);
@@ -133,7 +133,7 @@ async function tables(pool: IsolatedImportDatabase["pool"]) {
   return { named, digests, rows };
 }
 
-test("M-5 candidate hours dry run: candidatework resolves people by their link and stores by the M-4 map, writes the planned placements, sessions and decisions, checks legacy day totals, changes no other table, and a replay or a changed session overwrites nothing", async (t) => {
+test("M-5 candidate hours dry run: candidatework resolves people by their link and stores by the M-4 map, writes the planned placements, sessions and decisions, checks legacy day totals, changes no other enumerated public table, and a replay or a changed session overwrites nothing", async (t) => {
   const db = await isolated(t), { pool } = db;
   let sources = legacy();
   const h = await harness(t, db, () => sources);
@@ -176,7 +176,7 @@ test("M-5 candidate hours dry run: candidatework resolves people by their link a
     const replay = await h.run();
     assert.equal(replay.exit, 0);
     assert.deepEqual(WORK.map((n) => replay.receipt.candidateWork!.tables[n.slice("public.".length) as keyof typeof c.tables].unchanged), [1, 2, 2]);
-    assert.deepEqual(await digests(), after, "a replay changes nothing");
+    assert.deepEqual(await digests(), after, "a replay leaves every enumerated public table's count and digest unchanged");
 
     // Legacy later lengthens hour 1: the session is held as a conflict, its decision held with it, nothing overwritten,
     // and 1 November now shows as day drift.
@@ -205,7 +205,7 @@ test("M-5 candidate hours dry run: candidatework resolves people by their link a
   }
 });
 
-test("M-5 candidate hours dry run refusals: a run naming another target, and a source that changes during its read, are refused before any write", async (t) => {
+test("M-5 candidate hours dry run refusals: a run naming another target, and a source whose row count changes during its read, are refused before any write", async (t) => {
   for (const kind of ["otherTarget", "torn"] as const) {
     const db = await isolated(t);
     const { digests } = await tables(db.pool);
@@ -218,9 +218,9 @@ test("M-5 candidate hours dry run refusals: a run naming another target, and a s
         assert.deepEqual([refused.exit, refused.receipt.status, refused.receipt.code], [2, "refused", "target"], "a run naming another target is refused");
         assert.equal(h.reads.length, 0, "a refused target reads nothing from legacy");
       } else {
-        assert.deepEqual([refused.exit, refused.receipt.status, refused.receipt.code], [2, "refused", "inputIncomplete"], "a read that is not the whole table is refused");
+        assert.deepEqual([refused.exit, refused.receipt.status, refused.receipt.code], [2, "refused", "inputIncomplete"], "a read whose row count differs from its count is refused");
       }
-      assert.deepEqual(await digests(), before, `${kind}: nothing in the database changes`);
+      assert.deepEqual(await digests(), before, `${kind}: every enumerated public table keeps its count and digest`);
     } finally { await h.close(); }
   }
 });
