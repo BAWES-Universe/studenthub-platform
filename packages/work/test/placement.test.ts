@@ -325,7 +325,7 @@ test("W1_REQUEST_LIST staff, the company and the store's manager list requests; 
   store.requestFilters.length = 0;
   assert.deepEqual((await svc.requestsFor("manager", "company"))?.map((r) => r.storeId), [STORE]);
   assert.deepEqual((await svc.requestsFor("owner", "company", { storeId: STORE.toUpperCase() }))?.map((r) => r.storeId), [STORE]);
-  assert.deepEqual((await svc.requestsFor("manager", "company", { storeId: "5c6d7e8f-0000-4000-8000-000000000001" })), []);
+  assert.equal(await svc.requestsFor("manager", "company", { storeId: "5c6d7e8f-0000-4000-8000-000000000001" }), undefined, "a store they don't manage is not theirs, like any outsider's");
   assert.deepEqual(store.requestFilters.map((f) => f.storeIds), [[STORE], [STORE]]);
   assert.equal(await svc.requestsFor("manager", "rival"), undefined);
   assert.equal(await svc.requestsFor("rivalOwner", "company"), undefined);
