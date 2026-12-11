@@ -13,7 +13,7 @@ It has the same shape as the O-12 company contracts evidence (`docs/parity/payro
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `GET`/`HEAD /organization/<org>/stores[/<store>]` through `createGatewayServer(createRuntimeLoginFromEnv(env).application)`. The pages are HTML only. Cookie sessions are in `login_sessions`, put there by `PostgresLoginStore.sessions.put`.
 5. **Fixture:**
-   - The suite runs in a database of its own, made by the shared helper `helpers/isolated-import-database.ts` with the prefix `org_stores_acceptance_`. The helper registers the drop as soon as the database exists and proves it is new and empty before migrating. Every fixture write, the login store and the gateway use only that database. The suite asserts it starts with no grant and no store.
+   - The suite runs in a database of its own, made by the shared helper `helpers/isolated-import-database.ts` with the prefix `org_stores_acceptance_`. The helper registers the drop as soon as the database exists and proves it is new and empty before migrating. Every fixture write, the login store and the gateway use only that database. Each test's gateway registers its cleanup before the login runtime is acquired: the runtime's close is queued the moment it exists, before the gateway is built, so a later setup failure cannot leak it; resources close in reverse order and every step runs. The suite asserts it starts with no grant and no store.
    - **Organizations:**
      - root is StudentHub, the operator;
      - Sultan Co sits under root, with its sub-companies Sultan Kids and Sultan Empty (no stores);

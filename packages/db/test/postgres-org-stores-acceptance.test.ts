@@ -97,9 +97,18 @@ async function gateway(t: TestContext) {
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
   };
+  // Each resource's cleanup is registered as soon as it is acquired, before the next step can fail, and they close in
+  // reverse order. Every step runs; the first failure is rethrown.
+  const cleanups: Array<() => unknown> = [];
+  t.after(async () => {
+    let failure: unknown;
+    for (const step of cleanups.reverse()) { try { await step(); } catch (error) { failure ??= error; } }
+    if (failure !== undefined) throw failure;
+  });
   const runtime = createRuntimeLoginFromEnv(env)!;
+  cleanups.push(() => runtime.close());
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
-  t.after(async () => { try { server.closeAllConnections(); server.close(); } finally { await runtime.close(); } });
+  cleanups.push(() => { server.closeAllConnections(); server.close(); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
