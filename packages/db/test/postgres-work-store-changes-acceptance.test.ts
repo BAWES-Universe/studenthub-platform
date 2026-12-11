@@ -182,17 +182,17 @@ test("WORK_STORE_CHANGES_ACCEPT_DENIED another store's manager, another company,
   const { send, page } = await gateway(t);
   const held = await snapshot();
   for (const persona of ["ownerQ", "amal"] as const) assert.ok((await page(persona, base(), 403)).includes(`<h1>${R.denied[0]}</h1>`), `${persona}: not theirs`);
-  // Observed, not judged here: another store's manager in the same company gets this store's page with an empty list
-  // (PlacementService.requestsFor answers [] for a store they don't manage), and none of its requests.
-  const sibling = await page("managerA", base(), 200, undefined, [...NEVER, "Badr K", "badr-note", "No vacancy"]);
-  assert.ok(sibling.includes(`<div class="p-empty"><p>${esc(R.noRequests)}</p></div>`), "Avenues' manager sees no request of Marina's");
+  // Another store's manager in the same company is refused like any outsider: the same denied page, without this
+  // store's name or any of its requests.
+  const sibling = [...NEVER, "Badr K", "badr-note", "No vacancy", "Marina"];
+  assert.equal(await page("managerA", base(), 403, undefined, sibling), await page("ownerQ", base(), 403), "Avenues' manager gets the same denied page as another company's owner");
   for (const persona of [null, "unknown"] as const) assert.ok((await page(persona, base(), 401)).includes(`<h1>${T.common.signIn}</h1>`), `${persona ?? "signed out"}: sign in`);
   assert.ok((await page("manager", `/store/${randomUUID()}/assignment-changes`, 404)).includes(`<h1>${R.storeNotFound[0]}</h1>`), "a store that doesn't exist");
   assert.ok((await page("manager", `${base()}/decide`, 404, { sessionId: randomUUID() })).includes(`<h1>${R.pageNotFound[0]}</h1>`), "this screen decides no hours");
   // Asking.
   for (const persona of ["ownerQ", "amal"] as const)
     assert.ok((await page(persona, `${base()}/request`, 403, { personId: "rana", note: "" })).includes(`<h1>${R.denied[0]}</h1>`), `${persona} can't ask for people at Marina`);
-  assert.ok((await page("managerA", `${base()}/request`, 403, { personId: "rana", note: "" }, [...NEVER, "Badr K"])).includes(refusal(R.requestRefusals.forbidden!)), "Avenues' manager can't ask for people at Marina");
+  assert.ok((await page("managerA", `${base()}/request`, 403, { personId: "rana", note: "" }, sibling)).includes(`<h1>${R.denied[0]}</h1>`), "Avenues' manager can't ask for people at Marina");
   assert.ok((await page("manager", `${base()}/request`, 400, { personId: "nobody-here", note: "" })).includes(refusal(R.requestRefusals.person_not_found!)), "a person who doesn't exist");
   assert.ok((await page("manager", `${base()}/request`, 400, { personId: " ", note: "" })).includes(refusal(R.requestRefusals.invalid_input!)), "no person given");
   // Cancelling.
