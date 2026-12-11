@@ -8042,16 +8042,22 @@ test("M15 W5: no card run starts while the install lock is held", async () => {
   assert.equal(timed.files.has(autoClaim(PATHS, REV, "SHU-301")), false);
 });
 
-test("M15 W5: a card run never takes over an install lock whose holder died, and says so", async () => {
+test("M15 W5: a card run never takes over an install lock whose holder died; the timer start recovers it first and fails closed when it cannot check the host", async () => {
   const host = fakeHost({ onTick: passOnFirstTick });
   host.files.set(INSTALL_LOCK, { text: "424242", mode: 0o600, uid: 0, gid: 0 });
-  const skipped = await autoRun({ io: host.io, paths: PATHS });
-  assert.equal(skipped.skipped, "HOST_BUSY");
-  assert.match(skipped.reason, /install lock held: \/run\/lock\/shu-card-install\.lock, by pid 424242, which is gone/);
-  assert.equal(host.files.get(INSTALL_LOCK).text, "424242", "the dead installer's lock stands");
-  assert.equal([...host.files.keys()].some((file) => file.startsWith(`${INSTALL_LOCK}.`)), false, "nothing is set aside");
+  // runCard by hand still refuses on any install lock.
   await assert.rejects(runCard({ io: host.io, paths: PATHS }), { code: "CARD_RUN_HOST_BUSY" });
   assert.equal(host.files.get(INSTALL_LOCK).text, "424242");
+  // The timer start recovers it. This host's provisioner answers nothing, so
+  // the installed revision cannot be verified: it pauses and runs no card.
+  const out = await autoRun({ io: host.io, paths: PATHS });
+  assert.equal(out.kind, "install-recovery");
+  assert.equal(out.outcome, "INSTALL_RECOVER_FAILED");
+  assert.equal(out.failed_step, "check");
+  assert.equal(host.files.has(PATHS.pause), true);
+  assert.equal(host.files.has(PATHS.lock), false);
+  assert.equal(host.files.has(`${INSTALL_LOCK}.recover`), false);
+  assert.equal((await autoRun({ io: host.io, paths: PATHS })).skipped, "PAUSED");
   noArming(host);
 });
 
