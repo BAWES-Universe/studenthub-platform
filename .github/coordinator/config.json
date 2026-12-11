@@ -68,7 +68,10 @@
       "SHU-923",
       "SHU-924",
       "SHU-930",
-      "SHU-931"
+      "SHU-931",
+      "SHU-944",
+      "SHU-945",
+      "SHU-946"
     ]
   },
   "adapter_pause_map": {},
@@ -11155,6 +11158,45 @@
       ],
       "revision_paths": [
         "packages/db/test/postgres-person-lifecycle-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-944",
+      "authorization_ref": "SHU-944",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (C-05 a person's own civil ID journey, following SHU-931): one new db test drives a person adding and changing their own civil ID on /profile/civil-id through createGatewayServer with real cookie sessions over Postgres and the real vault, with replay, stale, duplicate, invalid, signed-out and origin cases; test-only, no source change",
+      "initial_build_paths": [
+        "packages/db/test/postgres-civil-id-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-civil-id-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-945",
+      "authorization_ref": "SHU-945",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (A-05 staff company directory journey, following SHU-931): one new db test drives operator staff and a company admin searching and filtering /workspace/companies and exporting and downloading its CSV through createGatewayServer with real cookie sessions over Postgres, with invalid, denied and origin cases; test-only, no source change",
+      "initial_build_paths": [
+        "packages/db/test/postgres-company-directory-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-company-directory-acceptance.test.ts"
+      ]
+    },
+    {
+      "id": "SHU-946",
+      "authorization_ref": "SHU-946",
+      "reviewer_lane": "claude-verifier",
+      "writer_lane": "codex-builder",
+      "note": "synthetic acceptance (O-02 company overview journey, following SHU-931): one new db test drives a company owner, a recruiter, operator staff and the root admin opening /organization/<company> through createGatewayServer with real cookie sessions over Postgres, with role choice, invalid and denied cases; test-only, no source change",
+      "initial_build_paths": [
+        "packages/db/test/postgres-company-overview-acceptance.test.ts"
+      ],
+      "revision_paths": [
+        "packages/db/test/postgres-company-overview-acceptance.test.ts"
       ]
     }
   ],
