@@ -20,7 +20,7 @@ The suite was built by the box (#929). This note and the mutation harness were a
 5. **Add preview** (`REFDATA_ACCEPT_ADD_PREVIEW_STORES_NOTHING`):
    - The Tags list page has the add form.
    - The review page says "Add this entry to Tags.", shows the name and the code in capitals, and carries only the signed `intent`.
-   - No `tag` row with the entry's name exists after the review (the only state this step checks).
+   - The `tag` rows matching the entry's name are the same before and after the review (the only state this step checks).
 6. **Add confirm** (`REFDATA_ACCEPT_ADD_CONFIRM_ONCE`):
    - Confirming answers 303 to the list. Exactly one `tag` row is written:
      - the code in capitals and the name's lowercase sort key;
