@@ -92,6 +92,12 @@ async function mutate(file, from, to, work) {
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 5$/m);
+// Each journey passes on its own, unmutated, so a kill below is never a journey that only fails when run alone.
+for (const pattern of [...new Set(mutations.map((m) => m[2]))]) {
+  const alone = run(pattern);
+  assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${pattern} passes alone\n${alone.stdout}${alone.stderr}`);
+  assert.match(alone.stdout, /^# pass 1$/m, `${pattern} runs exactly one test`);
+}
 // Harness check: a suite whose setup fails (before() throws) fails the named test as a hook failure. That must not
 // count as a kill.
 const control = await mutate(suite, 'who[persona] = await principal(persona, name);', 'throw new Error("control: setup fails");', () => run("PAGES_ACCEPT_ACCOUNT"));

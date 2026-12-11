@@ -30,7 +30,9 @@ const TAG = `pgacc${randomUUID().slice(0, 6)}`;
 const REF = "e".repeat(64);
 
 type Persona = "admin" | "staff" | "coadmin" | "nobody" | "target" | "holder" | "owner" | "zara" | "zane" | "account" | "other";
-let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
+let db: IsolatedImportDatabase | undefined;
+/** Teardown steps, each registered the moment its resource exists; run last-first, every one even if another fails. */
+const cleanups: (() => Promise<unknown>)[] = [];
 let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore | undefined;
 const who = {} as Record<Persona, string>;
 const sessions = {} as Record<Persona, string>;
@@ -56,15 +58,19 @@ async function snapshot(): Promise<Record<string, string>> {
   }
   return out;
 }
-const changed = (a: Record<string, string>, b: Record<string, string>) => Object.keys(b).filter((k) => a[k] !== b[k]);
+/** Tables whose count or hash differs, over the union of both snapshots' table names (a table that appears or disappears counts). */
+const changed = (a: Record<string, string>, b: Record<string, string>) => [...new Set([...Object.keys(a), ...Object.keys(b)])].sort().filter((k) => a[k] !== b[k]);
 
 before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   // The drop is registered the moment the database exists, before anything else can fail.
-  db = await isolatedImportDatabase(URL, "pages", (drop) => { dropDb = drop; }, "access_acceptance_");
+  db = await isolatedImportDatabase(URL, "pages", (drop) => { cleanups.push(drop); }, "access_acceptance_");
   pool = db.pool;
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
+  // Its close is registered at once, before any fixture write or gateway; it runs before the database drop.
+  const loginStore = logins;
+  cleanups.push(async () => loginStore.close?.());
   assert.deepEqual((await pool.query("SELECT (SELECT count(*)::int FROM principals) AS p, (SELECT count(*)::int FROM grants) AS g, (SELECT count(*)::int FROM login_sessions) AS s")).rows,
     [{ p: 0, g: 0, s: 0 }], "the suite's own database starts with no person, grant or session");
   await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
@@ -86,8 +92,10 @@ before(async () => {
   for (const persona of Object.keys(who) as Persona[]) { sessions[persona] = token(); await logins.sessions.put({ id: sessions[persona], personId: who[persona] }); }
 });
 after(async () => {
-  // Close the login store's pool, then drop the suite's own database (which ends its pool), even if the first step fails.
-  try { await logins?.close?.(); } finally { await dropDb?.(); }
+  // Last-first: the login store's pool, then the suite's own database (which ends its pool). Every step runs.
+  const errors: unknown[] = [];
+  for (const step of cleanups.reverse()) { try { await step(); } catch (error) { errors.push(error); } }
+  if (errors.length) throw errors[0];
 });
 
 async function gateway(t: TestContext) {
@@ -101,8 +109,12 @@ async function gateway(t: TestContext) {
   delete process.env.OPERATOR_READER_PAGES;
   let runtime;
   try { runtime = createRuntimeLoginFromEnv(env)!; } finally { if (saved !== undefined) process.env.OPERATOR_READER_PAGES = saved; }
-  const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
-  t.after(async () => { try { server.closeAllConnections(); server.close(); } finally { await runtime.close(); } });
+  // The runtime's close is registered as soon as it exists, before the gateway is built. The server, once built,
+  // is closed first in the same step.
+  const opened = runtime;
+  let server: ReturnType<typeof createGatewayServer> | undefined;
+  t.after(async () => { try { server?.closeAllConnections(); server?.close(); } finally { await opened.close(); } });
+  server = createGatewayServer(undefined, undefined, undefined, runtime.application);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
