@@ -139,14 +139,14 @@ test("ORG_NOTES_ACCEPT_NORMAL StudentHub staff read a company's notes newest fir
   for (const rest of [`/${notes.kids}`, `/${notes.outside}`, "/999999", "/abc", "/0"]) await shown("staff", page("P", rest), 404);
   const head = await call("staff", page("P"), "HEAD");
   assert.deepEqual([head.status, head.headers.get("cache-control"), await head.text()], [200, "no-store", ""], "HEAD answers without a body");
-  assert.deepEqual(await snapshot(), held, "reading the pages wrote nothing to the watched tables");
+  assert.deepEqual(await snapshot(), held, "reading the pages left the seven watched tables unchanged");
 
   // Adding a note: the preview shows it and carries a token; confirming saves it once, as a phone call by staff.
   const preview = await shown("staff", page("P", "/preview"), 200, { field: "note_phone_call", value: "Agreed on two cashiers from January." });
   assert.ok(preview.includes(`<h1>Preview note</h1><dl><div><dt>Type</dt><dd>Phone call</dd></div><div><dt>Note</dt><dd>Agreed on two cashiers from January.</dd></div></dl><form method="post" action="/organization/P/notes/confirm">`), "the preview, whole");
   const form = hidden(preview);
   assert.deepEqual(Object.keys(form).sort(), ["field", "value", ...TOKEN_KEYS.map((k) => `token.${k}`)].sort(), "the confirm form carries the note and its token");
-  assert.deepEqual(await snapshot(), held, "a preview saves nothing");
+  assert.deepEqual(await snapshot(), held, "a preview left the seven watched tables unchanged");
   const saved = await call("staff", page("P", "/confirm"), "POST", form);
   assert.deepEqual([saved.status, saved.headers.get("location"), saved.headers.get("cache-control")], [303, "/organization/P/notes?saved=note", "no-store"], "saved, back to the notes");
   assert.deepEqual(await noteRows("P"), [
@@ -158,10 +158,10 @@ test("ORG_NOTES_ACCEPT_NORMAL StudentHub staff read a company's notes newest fir
   const after = await shown("staff", page("P", "?saved=note"));
   assert.ok(after.includes(`<h1>Notes</h1><section class="notice" role="status"><strong>Note saved.</strong></section><ol><li><strong>Phone call</strong>`), "the saved notice, the new note first");
   assert.ok(after.includes("<p>Agreed on two cashiers from January.</p></li>"), "the new note");
-  // The same token again is refused and saves nothing more.
+  // The same token again is refused and the seven watched tables stay unchanged.
   const before = await snapshot();
   assert.ok((await shown("staff", page("P", "/confirm"), 409, form)).includes("This note was already saved or its preview expired."), "a token works once");
-  assert.deepEqual(await snapshot(), before, "the replay saved nothing");
+  assert.deepEqual(await snapshot(), before, "the replay left the seven watched tables unchanged");
 });
 
 test("ORG_NOTES_ACCEPT_DENIED a company's own people, another company, a person, the operator's own page, a deleted company and unknown ones can't read or add notes; signed out, cross-site, malformed and tampered requests are refused and change nothing", async (t) => {
@@ -198,7 +198,7 @@ test("ORG_NOTES_ACCEPT_DENIED a company's own people, another company, a person,
     assert.ok(res.status >= 400, `${method} ${path} is refused`);
     assert.deepEqual([res.status, await res.text()], [other.status, await other.text()], `${method} ${path}: the same answer as an unknown route`);
   }
-  assert.deepEqual(await snapshot(), held, "no denied call changed the watched tables");
+  assert.deepEqual(await snapshot(), held, "no denied call changed the seven watched tables");
 });
 
 test("ORG_NOTES_ACCEPT_OFF without a safe-write key the notes pages answer unavailable, even to staff", async (t) => {

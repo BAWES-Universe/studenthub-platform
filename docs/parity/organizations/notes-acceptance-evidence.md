@@ -39,11 +39,11 @@ It follows the O-05 company stores evidence (`stores-acceptance-evidence.md`) an
    - **HEAD** answers 200, `no-store`, with no body.
    - **Reading changes nothing:** the seven watched tables hash unchanged after the reads: `organization_notes`, `authorization_mutation_audit`, `organizations`, `organization_deletions`, `principals`, `grants`, `login_sessions`.
    - **Adding a note:**
-     - Staff preview a phone call. The preview page is matched whole and carries the note and the seven token fields. The watched tables are unchanged after the preview.
+     - Staff preview a phone call. The preview page is matched whole and carries the note and the seven token fields. The seven watched tables hash unchanged after the preview.
      - Confirming answers 303 to `/organization/P/notes?saved=note`, `no-store`.
      - `organization_notes` then holds exactly one new row: a phone call by staff with the text as typed. `authorization_mutation_audit` holds one `organization.note.safe_write` row.
      - The list shows "Note saved." with the new note first.
-   - **Replay:** confirming the same token again answers 409 "This note was already saved or its preview expired." The watched tables are unchanged after the replay.
+   - **Replay:** confirming the same token again answers 409 "This note was already saved or its preview expired." The seven watched tables hash unchanged after the replay.
    - No 200 page shows another company's note, except Sultan Kids' own page.
 7. **Denied paths** (`ORG_NOTES_ACCEPT_DENIED`):
    - These get 404 with the same bytes as a company that does not exist, pinned once from staff's unknown-company answer:
@@ -61,7 +61,7 @@ It follows the O-05 company stores evidence (`stores-acceptance-evidence.md`) an
    - **Cross-site:** a cross-site preview gets 403 "This note must be added from StudentHub itself."
    - **Tampering:** a token used with different text, or at another company, gets 409.
    - **Other methods:** PUT and DELETE get the same status and body as an unknown route.
-   - **Nothing changed:** the seven watched tables hash unchanged across the denied test.
+   - **Watched tables unchanged:** the seven watched tables named above hash unchanged across the denied test.
 8. **Switched off** (`ORG_NOTES_ACCEPT_OFF`): without `SAFE_WRITE_SIGNING_KEY` the notes service is not wired. The list and a note's page answer 503 "Notes unavailable" to staff, with no note text.
 9. **Existing paths, run unchanged:** `apps/gateway/test/organization-notes-page.test.ts` and `apps/gateway/test/organization-note-detail.test.ts`.
 10. **Observed in the mutation run:** without the page's own read check before a preview, the owner's preview is still refused, because the safe-write store checks again. That check is the mutant "preview a note without reading the company first". The owner's confirm then reaches the token check and gets 409 instead of the not-found answer, so that mutant is pinned there.
