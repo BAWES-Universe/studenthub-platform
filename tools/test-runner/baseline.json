@@ -212,6 +212,7 @@
     "dist/packages/db/test/postgres-work-appeals-acceptance.test.js",
     "dist/packages/db/test/postgres-work-history-acceptance.test.js",
     "dist/packages/db/test/postgres-work-placement-acceptance.test.js",
+    "dist/packages/db/test/postgres-work-staff-appeals-acceptance.test.js",
     "dist/packages/db/test/postgres-work-staff-assignments-acceptance.test.js",
     "dist/packages/db/test/postgres-work-track-acceptance.test.js"
   ],
@@ -251,6 +252,7 @@
     "packages/db/test/work-appeals-acceptance-mutations.mjs",
     "packages/db/test/work-history-acceptance-mutations.mjs",
     "packages/db/test/work-placement-acceptance-mutations.mjs",
+    "packages/db/test/work-staff-appeals-acceptance-mutations.mjs",
     "packages/db/test/work-staff-assignments-acceptance-mutations.mjs",
     "packages/db/test/work-track-acceptance-mutations.mjs"
   ]
