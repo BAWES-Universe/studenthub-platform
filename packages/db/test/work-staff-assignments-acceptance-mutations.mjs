@@ -18,7 +18,9 @@ const reviewPages = built("apps/gateway/src/work/review-pages.js");
 const suite = fileURLToPath(built("packages/db/test/postgres-work-staff-assignments-acceptance.test.js"));
 const A = "WORK_STAFF_ASSIGN_ACCEPT_NORMAL", L = "WORK_STAFF_LOGS_ACCEPT_NORMAL", D = "WORK_STAFF_ACCEPT_DENIED";
 const mutations = [
-  ["offer another company's shops in the place form", A, store, "WHERE org_id = $1 AND status = 'active'", "WHERE status = 'active'"],
+  // $1 stays referenced (storesOf still binds the org id), so the page renders every company's shops and the kill is the
+  // page's own check that Salmiya (another company's shop) never shows, not a 503 from a broken query.
+  ["offer another company's shops in the place form", A, store, "WHERE org_id = $1 AND status = 'active'", "WHERE $1::text IS NOT NULL AND status = 'active'", "stf /work/assignments?org=P: Salmiya never shows"],
   ["hide the waiting requests", A, staffPages, "requests.map(requestItem)", "[]"],
   ["ignore the posted end date", A, staffPages, "(form.assignmentId ?? \"\").toLowerCase(), form.endDate ? form.endDate : null)", "(form.assignmentId ?? \"\").toLowerCase(), null)"],
   ["answer an overlapping placement as a plain refusal", A, staffPages, "/overlaps|ambiguous", "/ambiguous"],
@@ -42,7 +44,7 @@ const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter
  * that failure is the named test's own assertion: its TAP record says `failureType: 'testCodeFailure'` with an
  * assertion error. A setup or hook failure, a timeout, a signal, a spawn error or any other failure is not a kill.
  */
-function verdict(result, pattern) {
+function verdict(result, pattern, expected) {
   if (result.error) return `spawn error: ${result.error.message}`;
   if (result.signal !== null) return `killed by signal ${result.signal}`;
   if (result.status !== 1) return `exit status ${result.status}, not 1`;
@@ -57,6 +59,7 @@ function verdict(result, pattern) {
   const block = lines.slice(start + 1, end).join("\n");
   if (!/^  failureType: 'testCodeFailure'$/m.test(block)) return `failure type is not testCodeFailure:\n${block}`;
   if (!/^  code: 'ERR_ASSERTION'$/m.test(block) || !/^  name: 'AssertionError'$/m.test(block)) return `the failure is not an assertion:\n${block}`;
+  if (expected && !block.includes(expected)) return `the failure is not the expected assertion "${expected}":\n${block}`;
   return "killed";
 }
 async function mutate(file, from, to, work) {
@@ -76,9 +79,9 @@ assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken fixture is
 assert.notEqual(verdict(control, A), "killed", "a setup failure is never counted as a kill");
 process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(control, A).split("\n")[0]}\n`);
 
-for (const [name, pattern, file, from, to] of mutations) {
+for (const [name, pattern, file, from, to, expected] of mutations) {
   const result = await mutate(file, from, to, () => run(pattern));
-  const outcome = verdict(result, pattern);
+  const outcome = verdict(result, pattern, expected);
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
 }

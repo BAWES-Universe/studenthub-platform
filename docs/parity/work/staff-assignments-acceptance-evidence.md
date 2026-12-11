@@ -55,6 +55,7 @@ It has the same shape as the finance and C-10 to C-13 acceptance evidence, inclu
   - **What counts as killed:** a mutant counts only when the child exits normally with status 1, exactly one test fails, that test is the named one, and its own TAP record is `failureType: 'testCodeFailure'` with an assertion error.
   - **Control:** a harness control breaks the suite's own fixture (the placement assertion in `before`) and checks that the resulting `hookFailed` is not counted.
   - **Baseline:** the baseline and restored runs must report `# pass 3`.
+  - **Pinned failure:** the shop-scope mutant keeps the query's `$1` bound, so the page renders every company's shops. It counts only when the failing assertion is the page's own check that Other Co's shop (Salmiya) never shows.
   - **The mutants:**
     - offer another company's shops in the place form;
     - hide the waiting requests;
