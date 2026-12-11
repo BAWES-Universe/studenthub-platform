@@ -17,7 +17,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // editor. Operator staff and the operator admin list them, find one by a word of the name and by status, and open one
 // person's page. A bad filter is refused and an unknown person is not found. Candidates, staff granted only for
 // themselves, staff of a company and a caller with no role get the not-found page for both, signed-out and unknown
-// sessions get the sign-in page, and reading writes nothing.
+// sessions get the sign-in page. Across these reads principals, grants, person_profiles and
+// authorization_mutation_audit hash the same.
 //
 // The suite runs in a database of its own (helpers/isolated-import-database): created on the DATABASE_URL server,
 // proven new and empty, migrated, used by every fixture write, the login store and the gateway, and dropped afterwards.
@@ -178,7 +179,7 @@ test("A01_ACCEPT_LIST operator staff and the operator admin list people, find on
 
   const bad = await call(`${PEOPLE}?status=retired`, "staff");
   assert.equal(bad.status, 400, "an unknown status filter: status");
-  assert.deepEqual(await snapshot(), before, "listing writes nothing");
+  assert.deepEqual(await snapshot(), before, "listing: principals, grants, person_profiles and authorization_mutation_audit unchanged");
 });
 
 test("A01_ACCEPT_DETAIL operator staff and the admin open one person's page; an unknown person is not found", async (t) => {
@@ -194,7 +195,7 @@ test("A01_ACCEPT_DETAIL operator staff and the admin open one person's page; an 
   }
   const unknown = await call(`${PEOPLE}/${encodeURIComponent(`${TAG}-nobody-${randomUUID()}`)}`, "staff");
   assert.equal(unknown.status, 404, "an unknown person: status");
-  assert.deepEqual(await snapshot(), before, "opening a person writes nothing");
+  assert.deepEqual(await snapshot(), before, "opening a person: principals, grants, person_profiles and authorization_mutation_audit unchanged");
 });
 
 test("A01_ACCEPT_DENIED candidates, self-scoped staff, company staff and a caller with no role get not-found; signed-out and unknown sessions get the sign-in page", async (t) => {
@@ -219,5 +220,5 @@ test("A01_ACCEPT_DENIED candidates, self-scoped staff, company staff and a calle
     assert.equal(res.status, expected.status, `unknown session: ${path} status as signed out`);
     assert.equal(await res.text(), expected.text, `unknown session: ${path} the same bytes as signed out`);
   }
-  assert.deepEqual(await snapshot(), before, "refused reads write nothing");
+  assert.deepEqual(await snapshot(), before, "refused reads: principals, grants, person_profiles and authorization_mutation_audit unchanged");
 });
