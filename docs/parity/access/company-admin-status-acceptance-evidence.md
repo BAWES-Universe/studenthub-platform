@@ -1,0 +1,93 @@
+# A-06 company admin, status changes: synthetic acceptance evidence
+
+This is synthetic acceptance evidence for one built journey, run against fixtures. It is **not release verification**. Row A-06 stays "built" in the release matrix until the separate release check signs it off.
+
+The suite was built by the box (#932). This note and the mutation harness were added afterwards. Neither changes the suite.
+
+## Template
+
+1. **Journey and row:** the staff and admin Company admin page, `/workspace/companies/:orgId/admin`, with `/preview` and `/confirm`. An operator opens a company's admin page, previews a change and confirms it with the single-use token the review page carries.
+   - **Rows covered:** A-06, in part. The suite covers the status override from start to finish. For the other fields it covers only which ones the page offers to admin and to staff, and that staff are refused one admin-only field (hourly rate). The tests are `COADMIN_ACCEPT_PREVIEW_STORES_NOTHING`, `COADMIN_ACCEPT_CONFIRM_ONCE`, `COADMIN_ACCEPT_STAFF_LIMIT`, `COADMIN_ACCEPT_DENIED_SCOPE`, `COADMIN_ACCEPT_STALE` and `COADMIN_ACCEPT_ORIGIN`.
+2. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
+3. **Named reviewer:** GPT Dot (#393).
+4. **Real entry point:** `createGatewayServer(... createRuntimeLoginFromEnv(env).application)` with `SAFE_WRITE_SIGNING_KEY` set, over a migrated PostgreSQL database.
+   - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`.
+   - Each test makes its own company under StudentHub, with a staff member (`staff`, this company only) and an owner (`org-owner`).
+   - The admin is the database's root admin (StudentHub `admin`, scope `subtree`). If the database has no root admin, one is made. If its root admin has another scope, setup stops.
+   - The confirm form's hidden fields, including the token, are read from the review page's HTML.
+
+## What the journeys assert
+
+5. **Admin page and preview** (`COADMIN_ACCEPT_PREVIEW_STORES_NOTHING`):
+   - The admin sees the company's name and "Status: Not set".
+   - The page has the status, hourly rate, bonus commission, currency and deletion forms, and an empty status history.
+   - A status preview to Active shows the field, "Not set" as the current value and "Active" as the new value.
+   - The preview writes nothing to the status override, status events, audit or notification rows.
+6. **Confirm once** (`COADMIN_ACCEPT_CONFIRM_ONCE`):
+   - The review form carries exactly the field, the company, the value and the seven token fields.
+   - Confirming answers 303 back to the company admin page.
+   - The confirm writes exactly these rows, with nothing for another company:
+     - one override row (Active);
+     - one status event (from none to Active);
+     - one audit row, keyed by that event's receipt;
+     - one `organization.status_changed` notification to the company's owner, with the receipt as its dedupe key.
+   - The page then shows "Status: Active" and one "Not set → Active" history line.
+   - Replaying the same token answers 409 "The company changed while you were reviewing" and writes nothing.
+7. **Staff limit** (`COADMIN_ACCEPT_STAFF_LIMIT`):
+   - Staff are offered status and approved to hire. They are not offered hourly rate, bonus commission, currency or deletion.
+   - A status change by staff writes one event (none to Under review). Its audit row names the staff member as actor, and the page shows the history line.
+   - Staff previewing hourly rate get the gateway's 404. So do staff confirming an admin's hourly rate token. Neither request writes status or commercial terms rows.
+8. **Denied** (`COADMIN_ACCEPT_DENIED_SCOPE`):
+   - These callers get the 404 page on the page, the preview and the confirm, and write nothing:
+     - an admin of another company;
+     - the company's own owner.
+   - Staff confirming the admin's token get 409 and write nothing.
+   - A signed-out preview or confirm gets 401 "Let's get you signed in." and writes nothing.
+9. **Stale and concurrent** (`COADMIN_ACCEPT_STALE`):
+   - A token reviewed before another change was confirmed answers 409 and writes nothing.
+   - Two confirms of different values sent at once give exactly one 303 and one 409. One event, one audit row and the winner's override are written.
+10. **Origin** (`COADMIN_ACCEPT_ORIGIN`): a preview or confirm from another origin, or marked `sec-fetch-site: cross-site`, answers 403 "This change must be made from StudentHub itself." and writes nothing.
+
+## Output and run
+
+- Test: `packages/db/test/postgres-company-admin-status-acceptance.test.ts` (tokens `COADMIN_ACCEPT_*`), in the existing `npm run test:db` group. This note doesn't change it.
+- Mutations: `packages/db/test/company-admin-status-acceptance-mutations.mjs` (discovered as a DB mutation script).
+  - It uses the exact failure classifier from #934. A mutant counts as killed only when all of these hold:
+    - the child exits normally with status 1;
+    - exactly one test fails, and it is the named journey;
+    - the failure is that journey's own `testCodeFailure` with `ERR_ASSERTION`;
+    - its error text holds the pinned part;
+    - the assertion was raised on the pinned suite line.
+  - The suite's assertions have no messages of their own. So each pin is a part of the assertion's own error text plus the built suite line it must be raised on. The line is found by its text, after the journey's own `test(`.
+  - A setup failure, a timeout, a signal, a spawn error or another test's failure is not a kill. A control run, whose setup throws, checks this.
+  - Before scoring, each journey runs alone, unmutated, filtered by name. It must exit 0 with exactly one passing test.
+  - Every run gets a new, migrated database of its own, which is dropped afterwards. The suite signs every write in as the root admin, and the gateway allows one person 120 writes per 10 minutes. On one shared database the harness would hit that limit part way through and fail with 429 for the wrong reason.
+  - Fifteen mutants, all killed (run by the author, locally):
+    - a status change records no event;
+    - the event records the new status as the old one (the database refuses the row, so the confirm answers 503);
+    - the change is told to the company's staff, not its owner;
+    - the audit row is keyed by the token, not the receipt;
+    - the audit row names the company, not the staff member, as actor;
+    - a confirm returns to the workspace;
+    - a status is shown by its code, not its name;
+    - the history shows a change backwards;
+    - staff are offered admin-only fields;
+    - staff are not offered approved to hire;
+    - staff confirm an admin-only field (the gateway relays it, and the service answers 409, not the gateway's 404);
+    - the company's owner opens the admin page;
+    - a signed-out request reads as not found;
+    - another origin is taken;
+    - a cross-site fetch is taken.
+  - Two more mutants were tried and survive, because another layer refuses the same request. They are left out of the harness:
+    - the store's own state check taking a stale confirm (the safe write's digest check still answers 409);
+    - the page relaying staff's preview of an admin-only field (the commercial terms service still refuses staff).
+  - The concurrency lock is not mutated. Removing it would make the race in `COADMIN_ACCEPT_STALE` depend on timing, not on the code.
+- Baseline: one `dbMutationTests` entry in `tools/test-runner/baseline.json`. The suite already had its `dbTests` entry.
+
+## Still needed
+
+- approved to hire, commercial terms (hourly rate, bonus commission, currency) and deletion, from preview to confirm, on this page;
+- the "Some changes are unavailable right now" state and the 503 page;
+- legacy parity: legacy company status values compared with the override and the history;
+- a real browser check;
+- the operator's sign-off for the release row.
