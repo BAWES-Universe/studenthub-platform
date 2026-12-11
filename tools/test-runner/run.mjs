@@ -11,8 +11,11 @@ import { assertBaseline, assertRunnableDiscovery, discover, formatRun, loadBasel
 // them as parallel jobs; dbPart "all" is the full serial lane.
 export function parseShard(value) {
   const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value ?? "");
-  if (!match || Number(match[1]) > Number(match[2])) throw new Error(`invalid shard: ${value}`);
-  return { index: Number(match[1]), total: Number(match[2]) };
+  const index = Number(match?.[1]), total = Number(match?.[2]);
+  if (!match || !Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index > total) {
+    throw new Error(`invalid shard: ${value}`);
+  }
+  return { index, total };
 }
 
 export function buildRunPlan(discovered, { db = false, dbPart = "all", shard } = {}) {
@@ -22,9 +25,9 @@ export function buildRunPlan(discovered, { db = false, dbPart = "all", shard } =
     if (files.length === 0) return;
     add(process.execPath, ["--test", ...flags, ...files]);
   };
+  if (shard && !(db && dbPart === "mutations")) throw new Error("a shard applies only to the db mutation harnesses");
   if (db) {
     if (!["all", "tests", "mutations"].includes(dbPart)) throw new Error(`invalid db part: ${dbPart}`);
-    if (shard && dbPart !== "mutations") throw new Error("a shard applies only to the db mutation harnesses");
     const suites = dbPart !== "mutations";
     const mutations = dbPart !== "tests";
     if (suites) {
