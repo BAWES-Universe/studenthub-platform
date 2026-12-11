@@ -16,8 +16,10 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // before any write, migrated, used by every fixture write, the login store and the gateway, and dropped afterwards even
 // if setup or a close fails. Contracts are created and deleted through the pay lane's own service (PayContracts over
 // its PostgreSQL store and currency resolver), never written in their final state. Who may read the pages is decided
-// only by the real wiring (payContractReadAccess with the default operator organizations). The pages show the
-// company's side of a contract only, and they read and never write: every table they read is hashed before and after.
+// only by the real wiring (payContractReadAccess with the default operator organizations). What is asserted as the
+// journey is the company view: the company's readers get the company side only, in HTML and JSON, and every reader's
+// HTML and contract page shows the company side only. StudentHub staff and admin get the full view in the list JSON;
+// that is recorded as observed and unresolved, not approved. The nine watched tables are hashed before and after.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 const ORIGIN = "https://studenthub.test.invalid";
@@ -110,9 +112,18 @@ async function gateway(t: TestContext) {
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
   };
+  // Each resource's cleanup is registered as soon as it is acquired, before the next step can fail, and they close in
+  // reverse order. Every step runs; the first failure is rethrown.
+  const cleanups: Array<() => unknown> = [];
+  t.after(async () => {
+    let failure: unknown;
+    for (const step of cleanups.reverse()) { try { await step(); } catch (error) { failure ??= error; } }
+    if (failure !== undefined) throw failure;
+  });
   const runtime = createRuntimeLoginFromEnv(env)!;
+  cleanups.push(() => runtime.close());
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
-  t.after(async () => { try { server.closeAllConnections(); server.close(); } finally { await runtime.close(); } });
+  cleanups.push(() => { server.closeAllConnections(); server.close(); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
@@ -139,7 +150,7 @@ const row = (start: string, end: string, status: string, model: string, pays: st
 const ROWS = row("2026-11-01", "Open-ended", "Active", "Fixed price", "120.000 (40% complete)") + row("2026-10-01", "2026-10-31", "Inactive", "Monthly salary", "350.000 (salary day 25)")
   + row("2026-09-01", "Open-ended", "Active", "Hourly", "2.000 per hour");
 
-test("ORG_CONTRACTS_ACCEPT_NORMAL a company's owner and finance read its contracts, company side only and latest first; StudentHub staff see the same page; reading changes nothing", async (t) => {
+test("ORG_CONTRACTS_ACCEPT_NORMAL the company view: a company's owner and finance read its contracts, company side only and latest first, and every reader's HTML shows the company side only; staff and admin list JSON is recorded as observed; the nine watched tables are unchanged", async (t) => {
   const call = await gateway(t);
   const stored = await snapshot();
   const fixed = company(ids.fixed, "chadi", "P", shop.souq!, "2026-11-01", { payModel: "fixed_price", companyTotal: "120.000", completionPercentage: 40 });
@@ -151,14 +162,15 @@ test("ORG_CONTRACTS_ACCEPT_NORMAL a company's owner and finance read its contrac
   for (const persona of ["owner", "finance", "ownerSelf"] as const)
     assert.deepEqual(JSON.parse(await shown(call, persona, page("P"), "application/json")), { view: "company", contracts: [fixed, monthly, hourly] }, `${persona}: the company view`);
   assert.equal(await shown(call, "owner", page("P"), "application/json"), await shown(call, "owner", "/pay-contracts/company/P", "application/json"), "the page's JSON is the company API's");
-  // StudentHub's staff and admin get the full view in JSON, the person's side included (observed as built).
+  // Observed, not approved: StudentHub's staff and admin get the full view in the list JSON, the person's side included.
+  // This pins today's behaviour so a change is noticed; whether staff should see it here is an open product question.
   for (const persona of ["staff", "admin"] as const) {
     const body = JSON.parse(await shown(call, persona, page("P"), "application/json", [])) as { view: string; contracts: Array<Record<string, unknown>> };
     assert.equal(body.view, "full", `${persona}: the full view`);
     assert.deepEqual(body.contracts.map((c) => [c.id, c.transferCost, c.terms]), [
       [ids.fixed, "0.777", { payModel: "fixed_price", candidateTotal: "90.000", companyTotal: "120.000", completionPercentage: 40 }],
       [ids.monthly, "0.777", { payModel: "monthly_salary", candidateTotal: "300.000", companyTotal: "350.000", salaryDay: 25 }],
-      [ids.hourly, "0.777", { payModel: "hourly", candidateHourlyRate: "1.250", companyHourlyRate: "2.000" }]], `${persona}: every contract with both sides`);
+      [ids.hourly, "0.777", { payModel: "hourly", candidateHourlyRate: "1.250", companyHourlyRate: "2.000" }]], `${persona}: observed full view, both sides`);
   }
 
   // HTML: every reader, staff included, sees only what the company pays, in the same three rows.
@@ -187,16 +199,29 @@ test("ORG_CONTRACTS_ACCEPT_NORMAL a company's owner and finance read its contrac
     assert.equal((await call("owner", page("P", id), "application/json")).status, 404, `${id}: not on Sultan Co's pages`);
   const head = await call("owner", page("P"), "text/html", "HEAD");
   assert.deepEqual([head.status, head.headers.get("cache-control"), await head.text()], [200, "no-store", ""], "HEAD answers without a body");
-  assert.deepEqual(await snapshot(), stored, "reading the pages wrote nothing to the watched tables");
+  assert.deepEqual(await snapshot(), stored, "reading the pages left the nine watched tables unchanged");
 });
 
-test("ORG_CONTRACTS_ACCEPT_DENIED another company's owner, a recruiter, a person, a self-scoped owner on a sub-company, the operator's own page and an unknown company get the same not found; signed out and unknown sessions sign in; the pages only read", async (t) => {
+test("ORG_CONTRACTS_ACCEPT_DENIED another company's owner, a recruiter, a person, a self-scoped owner on a sub-company, the operator's own page and an unknown company get the same not found (an HTML page or JSON not_found); signed out and unknown sessions get 401; a query string gets 400; other methods answer as an unknown route; the nine watched tables are unchanged", async (t) => {
   const call = await gateway(t);
   const stored = await snapshot();
   for (const accept of ["text/html", "application/json"]) {
+    const html = accept === "text/html";
+    // Each refusal's format is asserted: an HTML page saying why, or a JSON error object, never cached.
+    const format = (res: Response, body: string, message: string, error: string, label: string) => {
+      assert.equal(res.headers.get("cache-control"), "no-store", `${label}: never cached`);
+      if (html) {
+        assert.match(res.headers.get("content-type") ?? "", /^text\/html/, `${label}: an HTML page`);
+        assert.ok(body.includes(`<main><h1>Contracts</h1><p>${message}</p></main>`), `${label}: the HTML page says "${message}"`);
+      } else {
+        assert.equal(res.headers.get("content-type"), "application/json", `${label}: JSON`);
+        assert.equal(body, JSON.stringify({ error }), `${label}: the JSON error ${error}`);
+      }
+    };
     const missing = await call("staff", page("nope"), accept);
     assert.equal(missing.status, 404, `an unknown company ${accept}`);
     const expected = await missing.text();
+    format(missing, expected, "The page could not be found.", "not_found", `an unknown company ${accept}`);
     const refusals: Array<[Persona, string]> = [["ownerX", page("P")], ["ownerX", page("P", ids.hourly)], ["recruiter", page("P")], ["recruiter", page("P", ids.hourly)],
       ["person", page("P")], ["person", page("P", ids.hourly)], ["ownerSelf", page("C")], ["ownerSelf", page("C", ids.kids)], ["finance", page("C")],
       ["owner", page("X")], ["staff", page("root")], ["admin", page("root")], ["staff", page("nope", ids.hourly)],
@@ -211,12 +236,12 @@ test("ORG_CONTRACTS_ACCEPT_DENIED another company's owner, a recruiter, a person
       const signedOut = await call(null, path, accept);
       assert.equal(signedOut.status, 401, `signed out ${path} ${accept}`);
       const signIn = await signedOut.text();
-      assert.ok(signIn.includes(accept === "text/html" ? "Sign in to see contracts." : `{"error":"unauthorized"}`), `signed out ${path} ${accept}: sign in`);
+      format(signedOut, signIn, "Sign in to see contracts.", "unauthorized", `signed out ${path} ${accept}`);
       const unknown = await call("unknown", path, accept);
       assert.deepEqual([unknown.status, await unknown.text()], [401, signIn], `an unknown session ${path} ${accept}`);
       const query = await call("owner", `${path}?x=1`, accept);
       assert.equal(query.status, 400, `a query string on ${path} ${accept}`);
-      await query.arrayBuffer();
+      format(query, await query.text(), "The request is not valid.", "invalid_request", `a query string on ${path} ${accept}`);
     }
   }
   // The pages only read: other methods are not theirs and fall through to the gateway's own answer for an unknown route.
@@ -225,5 +250,5 @@ test("ORG_CONTRACTS_ACCEPT_DENIED another company's owner, a recruiter, a person
     assert.ok(res.status >= 400, `${method} ${path} from ${origin} is refused`);
     assert.deepEqual([res.status, await res.text()], [other.status, await other.text()], `${method} ${path} from ${origin}: the same answer as an unknown route`);
   }
-  assert.deepEqual(await snapshot(), stored, "no denied call wrote anything to the watched tables");
+  assert.deepEqual(await snapshot(), stored, "no denied call changed the nine watched tables");
 });
