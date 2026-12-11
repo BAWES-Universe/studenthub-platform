@@ -12,12 +12,12 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // verification: the row stays "built" until the separate release check signs it off.
 //
 // The real gateway (createGatewayServer over createRuntimeLoginFromEnv, cookie sessions in login_sessions) runs over a
-// migrated PostgreSQL fixture. A new candidate's profile shows every field as unavailable or not recorded, each with its
-// edit link. After the candidate saves a name and an Arabic name through the profile editor, /profile shows both, the
+// migrated PostgreSQL fixture. A new candidate's profile shows the name as unavailable and the phone as not recorded,
+// and an edit link for each of twelve editable fields. After the candidate saves a name and an Arabic name through the profile editor, /profile shows both, the
 // name heads the page, and the update history says "Updated by you". Asking for someone else's profile with
 // ?person_id= answers the not-available page without their values, for another candidate and for a signed-in caller
-// with no role, whose own profile shows nothing of the candidate's. Signed-out and unknown sessions are refused, and
-// reading writes nothing.
+// with no role, whose own profile shows nothing of the candidate's. Signed-out and unknown sessions are refused. Across
+// these reads the hashes of person_profiles and authorization_mutation_audit stay the same.
 //
 // The suite runs in a database of its own (helpers/isolated-import-database): created on the DATABASE_URL server,
 // proven new and empty, migrated, used by every fixture write, the login store and the gateway, and dropped afterwards.
@@ -139,7 +139,7 @@ const row = (page: string, field: string) => {
 };
 const EDITABLE = ["objective", "intro", "preferredTime", "displayName", "arabicName", "phone", "handle", "gender", "birthDate", "nationality", "drivingLicence", "university"];
 
-test("C01_ACCEPT_OWN a new candidate's profile shows each field as missing with its edit link; saved values then show, with their history", async (t) => {
+test("C01_ACCEPT_OWN a new candidate's profile shows the name and phone as missing and twelve edit links; saved values then show, with their history", async (t) => {
   const call = await gateway(t);
   assert.equal(await displayName(who.owner), null, "starting state: no saved profile");
   const first = await call(PROFILE, "owner");
@@ -161,7 +161,7 @@ test("C01_ACCEPT_OWN a new candidate's profile shows each field as missing with 
   assert.ok(row(page, "displayName").includes('<bdi class="p-value" dir="auto">Noor Al Sabah</bdi>'), "saved profile: the name row");
   assert.ok(row(page, "arabicName").includes('<bdi class="p-value" dir="auto">نور الصباح</bdi>'), "saved profile: the Arabic name row");
   assert.ok(page.includes("<dt>Display name</dt><dd>Updated by you on ") && page.includes("<dt>Arabic name</dt><dd>Updated by you on "), "saved profile: both show as updated by the candidate");
-  assert.deepEqual(await snapshot(), before, "reading the profile writes nothing");
+  assert.deepEqual(await snapshot(), before, "reading the profile: person_profiles and authorization_mutation_audit unchanged");
 });
 
 test("C01_ACCEPT_PRIVATE another candidate and a caller with no role asking for the candidate's profile get the not-available page without the candidate's values", async (t) => {
@@ -185,7 +185,7 @@ test("C01_ACCEPT_PRIVATE another candidate and a caller with no role asking for 
     const theirs = await (await call(PROFILE, persona)).text();
     assert.ok(!theirs.includes(name), `${persona}: their own profile shows nothing of the candidate's`);
   }
-  assert.deepEqual(await snapshot(), before, "refused and own reads write nothing");
+  assert.deepEqual(await snapshot(), before, "refused and own reads: person_profiles and authorization_mutation_audit unchanged");
 });
 
 test("C01_ACCEPT_DENIED signed-out and unknown sessions get the sign-in page for the profile, with or without person_id", async (t) => {
@@ -198,5 +198,5 @@ test("C01_ACCEPT_DENIED signed-out and unknown sessions get the sign-in page for
     assert.equal(res.status, expected.status, `unknown session: ${path} status as signed out`);
     assert.equal(await res.text(), expected.text, `unknown session: ${path} the same bytes as signed out`);
   }
-  assert.deepEqual(await snapshot(), before, "refused reads write nothing");
+  assert.deepEqual(await snapshot(), before, "refused reads: person_profiles and authorization_mutation_audit unchanged");
 });
