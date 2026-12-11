@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
-import type { PayHistoryDetail, PayHistoryPage } from "@studenthub/db/billing";
+import type { LegacyPayHistoryPage, PayHistoryDetail, PayHistoryPage } from "@studenthub/db/billing";
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
 
@@ -10,15 +10,24 @@ import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
  * GET /pay lists the signed-in person's paid pay lines, newest first, ten to a page (`?page=n`).
  * GET /pay/<lineId> is one of them. Each person reads only their own lines; anyone else's line,
  * an unpaid one and a missing one are the same not found. Only the candidate's side is shown.
+ *
+ * Pay received in the previous system (the imported legacy pay history) shows below, in its own labelled section with
+ * its own pager (`?legacy=n`), when the reads offer it. It is never merged into the native list, counts or pager, it has
+ * no detail page, and the JSON list carries it only when asked for with `?legacy=n`. It is optional: when its read
+ * fails, native pay still shows, with the earlier pay marked temporarily unavailable (never as no history), and JSON
+ * that asked for it carries `legacy: { error: "legacy_pay_history_unavailable" }` beside the native page.
  */
 export interface PayHistoryReads {
   list(personId: string, page: number): Promise<PayHistoryPage>;
   detail(personId: string, lineId: string): Promise<PayHistoryDetail | null>;
+  legacyList?(personId: string, page: number): Promise<LegacyPayHistoryPage>;
 }
 export interface PayHistoryHttp {
   viewer(sessionId: string | undefined): Promise<string | undefined>;
   list(viewer: string, page: number): Promise<PayHistoryPage>;
   detail(viewer: string, lineId: string): Promise<PayHistoryDetail | null>;
+  /** The viewer's pay from the previous system; undefined where the legacy history isn't wired. */
+  legacyList?(viewer: string, page: number): Promise<LegacyPayHistoryPage>;
 }
 
 export function createPayHistoryHttp(ports: { sessions: Pick<SessionStore, "get">; reads: PayHistoryReads }): PayHistoryHttp {
@@ -26,6 +35,7 @@ export function createPayHistoryHttp(ports: { sessions: Pick<SessionStore, "get"
     async viewer(sessionId) { return sessionId ? (await ports.sessions.get(sessionId))?.personId : undefined; },
     list: (viewer, page) => ports.reads.list(viewer, page),
     detail: (viewer, lineId) => ports.reads.detail(viewer, lineId),
+    ...(ports.reads.legacyList ? { legacyList: (viewer: string, page: number) => ports.reads.legacyList!(viewer, page) } : {}),
   };
 }
 
@@ -53,19 +63,42 @@ function reply(req: IncomingMessage, res: ServerResponse, status: number, error:
 const notFound = (req: IncomingMessage, res: ServerResponse) => reply(req, res, 404, "not_found", "Not found", "The page could not be found.");
 const period = (e: { periodStart: string; periodEnd: string }) => `${longDate(e.periodStart)} to ${longDate(e.periodEnd)}`;
 
-function listHtml(page: PayHistoryPage): string {
+/** A pager link: the pager's own page always, the other pager's only where it has moved off its first page. */
+const nativeLink = (page: number, legacy: number | null) => `${PAY_HISTORY_PATH}?page=${page}${legacy !== null && legacy > 1 ? `&amp;legacy=${legacy}` : ""}`;
+const legacyLink = (page: number, legacy: number) => `${PAY_HISTORY_PATH}?${page > 1 ? `page=${page}&amp;` : ""}legacy=${legacy}`;
+
+const LEGACY_HEADING = `<section aria-labelledby="legacy-pay"><h2 id="legacy-pay">Earlier pay (from the previous system)</h2>`;
+/** The earlier pay as read, "unavailable" when its read failed, or null when it isn't wired or wasn't read. */
+type LegacyState = LegacyPayHistoryPage | "unavailable" | null;
+
+function legacyHtml(legacy: LegacyPayHistoryPage | "unavailable", page: number): string {
+  if (legacy === "unavailable") return `${LEGACY_HEADING}<p role="status">Earlier pay is temporarily unavailable. Please try again later.</p></section>`;
+  if (legacy.total === 0) return "";
+  const rows = legacy.entries.map(e => `<tr><td>${esc(period(e))}</td><td>${esc(e.companyName)}</td><td>${esc(e.storeName)}</td>`
+    + `<td>${esc(e.currencyCode)} ${esc(e.total)}</td><td>Recorded as paid</td></tr>`).join("");
+  const nav = [legacy.page > 1 ? `<a href="${legacyLink(page, legacy.page - 1)}">Newer</a>` : "", legacy.page < legacy.pageCount ? `<a href="${legacyLink(page, legacy.page + 1)}">Older</a>` : ""]
+    .filter(Boolean).join(" ");
+  const body = legacy.entries.length
+    ? `<table><thead><tr><th>Period</th><th>Company</th><th>Store</th><th>Amount</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`
+      + `<p>Page ${legacy.page} of ${legacy.pageCount}</p>${nav ? `<nav>${nav}</nav>` : ""}`
+    : `<p>There is no earlier pay on page ${legacy.page}.</p><nav><a href="${PAY_HISTORY_PATH}">Back to my pay</a></nav>`;
+  return `${LEGACY_HEADING}<p>Pay you received before StudentHub moved to this system, as the previous system recorded it.</p>${body}</section>`;
+}
+
+function listHtml(page: PayHistoryPage, legacy: LegacyState = null, legacyPage: number | null = null): string {
   const rows = page.entries.map(e => `<tr><td>${esc(period(e))}</td><td>${esc(e.companyName)}</td><td>${esc(e.storeName)}</td>`
     + `<td>${esc(e.currencyCode)} ${esc(e.total)}</td><td>Paid</td><td><a href="${esc(`${PAY_HISTORY_PATH}/${encodeURIComponent(e.lineId)}`)}">Details</a></td></tr>`).join("");
-  const nav = [page.page > 1 ? `<a href="${PAY_HISTORY_PATH}?page=${page.page - 1}">Newer</a>` : "", page.page < page.pageCount ? `<a href="${PAY_HISTORY_PATH}?page=${page.page + 1}">Older</a>` : ""]
+  const keep = legacy ? legacyPage : null;
+  const nav = [page.page > 1 ? `<a href="${nativeLink(page.page - 1, keep)}">Newer</a>` : "", page.page < page.pageCount ? `<a href="${nativeLink(page.page + 1, keep)}">Older</a>` : ""]
     .filter(Boolean).join(" ");
   // A page past the end keeps its way back: only an empty history says there is nothing at all.
   const body = page.entries.length
     ? `<table><thead><tr><th>Period</th><th>Company</th><th>Store</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
       + `<p>Page ${page.page} of ${page.pageCount}</p>${nav ? `<nav>${nav}</nav>` : ""}`
     : page.total === 0
-      ? "<p>No pay has been received yet.</p>"
+      ? legacy === "unavailable" || (legacy && legacy.total > 0) ? "<p>No pay has been received in this system yet.</p>" : "<p>No pay has been received yet.</p>"
       : `<p>There is no pay on page ${page.page}.</p><nav><a href="${PAY_HISTORY_PATH}">Back to my pay</a></nav>`;
-  return `<main><h1>My pay</h1><p>Pay you have received, newest first.</p>${body}</main>`;
+  return `<main><h1>My pay</h1><p>Pay you have received, newest first.</p>${body}${legacy ? legacyHtml(legacy, page.page) : ""}</main>`;
 }
 function detailHtml(d: PayHistoryDetail): string {
   const worked = d.worked ? `<dt>Hours worked</dt><dd>${esc(d.worked.hours)} h ${d.worked.minutes} min</dd><dt>Hourly rate</dt><dd>${esc(d.currencyCode)} ${esc(d.worked.hourlyRate)}</dd>` : "";
@@ -94,11 +127,20 @@ export async function handlePayHistory(req: IncomingMessage, res: ServerResponse
       writeHtml(res, 200, pageDocument("Pay details", detailHtml(line)), { "cache-control": "no-store" });
       return true;
     }
-    const raw = url.searchParams.get("page");
+    const raw = url.searchParams.get("page"), rawLegacy = url.searchParams.get("legacy");
     if (raw !== null && !PAGE.test(raw)) return notFound(req, res);
-    const page = await service.list(viewer, raw === null ? 1 : Number(raw));
-    if (!wantsHtml(req.headers.accept)) return json(res, 200, page);
-    writeHtml(res, 200, pageDocument("My pay", listHtml(page)), { "cache-control": "no-store" });
+    if (rawLegacy !== null && (!PAGE.test(rawLegacy) || !service.legacyList)) return notFound(req, res);
+    const html = wantsHtml(req.headers.accept);
+    const legacyPage = rawLegacy === null ? 1 : Number(rawLegacy);
+    const [page, legacy] = await Promise.all([
+      service.list(viewer, raw === null ? 1 : Number(raw)),
+      // The page shows the earlier pay whenever it is wired; JSON carries it only when asked for, so its shape is unchanged.
+      // The earlier pay is optional: a failed read never takes native pay down with it.
+      service.legacyList && (html || rawLegacy !== null)
+        ? service.legacyList(viewer, legacyPage).catch((): "unavailable" => "unavailable") : Promise.resolve<LegacyState>(null),
+    ]);
+    if (!html) return json(res, 200, legacy === "unavailable" ? { ...page, legacy: { error: "legacy_pay_history_unavailable" } } : legacy ? { ...page, legacy } : page);
+    writeHtml(res, 200, pageDocument("My pay", listHtml(page, legacy, legacyPage)), { "cache-control": "no-store" });
     return true;
   } catch {
     if (!res.headersSent) return reply(req, res, 503, "pay_history_unavailable", "Pay unavailable", "Your pay history is not available right now.");

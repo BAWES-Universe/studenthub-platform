@@ -80,6 +80,8 @@ const guards = [
   ["legacy_pay_history_lines", "legacy_pay_history_lines_no_truncate"],
   // Legacy checklist ticks (cutover lane, recruit C2) cascade from organizations through imported requests.
   ["recruit_legacy_checklist_ticks", "recruit_legacy_checklist_ticks_no_truncate"],
+  // Legacy stories (cutover lane, recruit S1) cascade from principals and organizations through imported cards and requests.
+  ["recruit_legacy_stories", "recruit_legacy_stories_no_truncate"],
 ] as const;
 
 export async function resetPayAwareFixture(pool: pg.Pool, statement: string): Promise<void> {

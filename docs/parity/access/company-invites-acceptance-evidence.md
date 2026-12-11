@@ -5,6 +5,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 ## Template
 
 1. **Journey and row:** A2 (SHU-152). An owner opens their company's Team page at `/workspace/companies/:orgId/team` and invites an address with a role (owner, recruiter, finance) and a scope. The invitee opens the link signed in and accepts at `/invitations/:token`. The grant is created on acceptance, never before. Owners revoke invitations and remove members; the last owner cannot be removed.
+   - **Rows covered:** O-04 (served at `/workspace/companies/:orgId/team`): `A2_ACCEPT_INVITE`, `A2_ACCEPT_SCOPE`, `A2_ACCEPT_ENDS` and `A2_ACCEPT_DENIED`, as described below.
 2. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `createGatewayServer(createRuntimeLoginFromEnv(env).application)` over a migrated PostgreSQL fixture. The fixture is a database of the suite's own (`helpers/isolated-import-database`, prefix `access_acceptance_`): created on the `DATABASE_URL` server, proven new and empty, migrated, and used by every fixture write, the login store and the gateway. Teardown closes the login store's pool and then drops only that database, even if closing fails. Nothing outside it is read or written. Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, the same store the sign-in callback writes to.

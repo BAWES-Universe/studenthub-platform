@@ -5,6 +5,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 ## Template
 
 1. **Journey and row:** A9 (SHU-156, decision D2/SHU-201 kept it as a read-only view), `/admin/access/people/:principalId/view`. Staff start a view of a person's account with a reason. For 15 minutes they see the person's own My profile with every form, script and link taken out. Staff never hold a session as the person. The person sees the date of the view, never who opened it.
+   - **Rows covered:** A-16 (served at `/admin/access/people/:principalId/view`): `A9_ACCEPT_VIEW`, `A9_ACCEPT_EXPIRY`, `A9_ACCEPT_GUARDS` and `A9_ACCEPT_DENIED`, as described below. It is a read-only view (decision D2/SHU-201), not acting as the person.
 2. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `createGatewayServer(createRuntimeLoginFromEnv(env, profiles).application)` over a migrated PostgreSQL fixture. Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, the same store the sign-in callback writes to. `profiles` is the existing `InMemoryApprovedProfileAdapter` (the profile adapter the runtime takes), holding distinct synthetic profiles for the target, the staff member and the expiry person: each has its own career objective marker.
