@@ -20,7 +20,7 @@ The suite was built by the box (#929). This note and the mutation harness were a
 5. **Add preview** (`REFDATA_ACCEPT_ADD_PREVIEW_STORES_NOTHING`):
    - The Tags list page has the add form.
    - The review page says "Add this entry to Tags.", shows the name and the code in capitals, and carries only the signed `intent`.
-   - Nothing is stored.
+   - The `tag` rows matching the entry's name are the same before and after the review (the only state this step checks).
 6. **Add confirm** (`REFDATA_ACCEPT_ADD_CONFIRM_ONCE`):
    - Confirming answers 303 to the list. Exactly one `tag` row is written:
      - the code in capitals and the name's lowercase sort key;
@@ -28,8 +28,8 @@ The suite was built by the box (#929). This note and the mutation harness were a
      - written by the admin: created and updated by the hash of the admin's id.
    - The entry's page shows its name, code, "Active" and the change and removal forms.
    - The name appears exactly once across the list's pages.
-   - Confirming the same review again answers 303 and writes nothing.
-   - Adding the same name in capitals is refused with 409 "Tags already has an entry with that name." and writes nothing.
+   - Confirming the same review again answers 303, and the stored row (selected by its id) is unchanged.
+   - Adding the same name in capitals is refused with 409 "Tags already has an entry with that name.", and no `tag` row with the capitalised name exists afterwards.
 7. **Change and remove by operator staff** (`REFDATA_ACCEPT_CHANGE_REMOVE`):
    - Staff use the entry page's change form. The review shows the old and new name.
    - The confirm answers 303 to the entry. The row has the new name and code, a later update time and staff as the last writer, and keeps its creator.
@@ -41,11 +41,11 @@ The suite was built by the box (#929). This note and the mutation harness were a
    - A company's admin and a person with no grant get 404 on the list, the preview and the confirm.
    - Another operator staff member, and the same admin in another session, confirming the admin's review get 400 "This review has expired or was not made by you here."
    - A signed-out caller gets 401 on all three.
-   - None of these write anything. The admin's own confirm then writes exactly one row.
+   - After each of these, the `tag` rows with the entry's name are as they were. The admin's own confirm then writes exactly one row with that name.
 9. **Stale** (`REFDATA_ACCEPT_STALE`):
-   - A change reviewed before another change was confirmed answers 409 "The entry changed while you were reviewing." A removal reviewed before a change answers the same. Neither writes anything.
+   - A change reviewed before another change was confirmed answers 409 "The entry changed while you were reviewing." A removal reviewed before a change answers the same. After each, the entry's row (selected by its original id) is unchanged.
    - Two changes confirmed at once give one 303 and one 409. The row holds the winner's name.
-10. **Origin** (`REFDATA_ACCEPT_ORIGIN`): a preview or confirm from another origin, or marked `sec-fetch-site: cross-site`, answers 403 "Reference data must be changed from StudentHub itself." and writes nothing.
+10. **Origin** (`REFDATA_ACCEPT_ORIGIN`): a preview or confirm from another origin, or marked `sec-fetch-site: cross-site`, answers 403 "Reference data must be changed from StudentHub itself.", and the `tag` rows with the entry's name are as they were.
 
 ## Output and run
 
