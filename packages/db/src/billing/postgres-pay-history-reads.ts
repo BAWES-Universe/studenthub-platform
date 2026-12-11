@@ -31,6 +31,23 @@ export interface PayHistoryDetail extends PayHistoryEntry {
 }
 export interface PayHistoryPage { readonly page: number; readonly pageCount: number; readonly total: number; readonly entries: readonly PayHistoryEntry[] }
 
+/**
+ * A pay line received in the previous system, from the M-5 legacy pay history read model (migration 0664). It is a
+ * receipt of legacy, never native pay: it carries no line id, no company side and no calculation, and it is read
+ * apart from pay_transfers, never added to native totals.
+ */
+export interface LegacyPayHistoryEntry {
+  readonly companyName: string;
+  readonly storeName: string;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly currencyCode: string;
+  readonly total: string;
+  readonly status: "paid";
+  readonly source: "legacy";
+}
+export interface LegacyPayHistoryPage { readonly page: number; readonly pageCount: number; readonly total: number; readonly entries: readonly LegacyPayHistoryEntry[] }
+
 const DECIMAL = /^[0-9]{1,9}(\.[0-9]{1,3})?$/;
 const SELECT = `l.id AS "lineId", COALESCE(NULLIF(btrim(p.name_en), ''), o.name) AS "companyName", s.name AS "storeName",
   t.period_start::text AS "periodStart", t.period_end::text AS "periodEnd", l.currency_code AS "currencyCode", l.candidate_total::text AS total`;
@@ -38,6 +55,19 @@ const FROM = `FROM pay_transfer_lines l JOIN pay_transfers t ON t.id = l.transfe
   JOIN organizations o ON o.id = t.company_id LEFT JOIN organization_profiles p ON p.org_id = t.company_id
   WHERE l.person_id = $1 AND l.paid AND NOT t.deleted AND t.status IN ('distributing', 'complete')`;
 const ORDER = `ORDER BY t.period_end DESC, t.period_start DESC, l.id DESC`;
+
+// Legacy's own salary page (AccountController::actionSalary) listed a person's lines marked paid whose transfer, the one
+// the line names, was being distributed or complete. Legacy keeps every line on the parent transfer, so the parent's
+// status governs here; a split transfer's children (one per sub-company, each with its own status) don't change what
+// legacy showed. The company is the line's own (a split transfer covers several); only the candidate's side is read.
+const LEGACY_SELECT = `COALESCE(NULLIF(btrim(p.name_en), ''), o.name) AS "companyName", s.name AS "storeName",
+  tr.period_start::text AS "periodStart", tr.period_end::text AS "periodEnd", lp.currency_code AS "currencyCode", lp.candidate_total::text AS total`;
+const LEGACY_FROM = `FROM legacy_pay_history_lines lp JOIN legacy_pay_history_transfers tr ON tr.legacy_ref = lp.transfer_ref
+  JOIN organization_stores s ON s.id = lp.store_id JOIN organizations o ON o.id = lp.org_id LEFT JOIN organization_profiles p ON p.org_id = lp.org_id
+  WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status IN ('distributing', 'complete')`;
+/** The same ten to a page as native pay, counted apart. */
+const LEGACY_PAGE_SIZE: number = PAY_HISTORY_PAGE_SIZE;
+const LEGACY_ORDER = `ORDER BY tr.period_end DESC, tr.period_start DESC, length(lp.legacy_line_id) DESC, lp.legacy_line_id DESC`;
 
 /** The candidate's side of an F2 calculation, or null when the line carries anything else. */
 export function candidateWorked(calculation: unknown): PayHistoryDetail["worked"] {
@@ -69,6 +99,17 @@ export class PostgresPayHistoryReads {
     ]);
     const total = Number(count.rows[0]?.n ?? 0);
     return { page, pageCount: Math.max(1, Math.ceil(total / PAY_HISTORY_PAGE_SIZE)), total, entries: rows.rows.map(row => ({ ...row, status: "paid" as const })) };
+  }
+
+  /** One page (from 1) of the person's paid lines from the previous system, newest first; a page past the end is empty. */
+  async legacyList(personId: string, page: number): Promise<LegacyPayHistoryPage> {
+    if (!Number.isSafeInteger(page) || page < 1) throw new RangeError("invalid_page");
+    const [count, rows] = await Promise.all([
+      this.#pool.query<{ n: string }>(`SELECT count(*)::text AS n ${LEGACY_FROM}`, [personId]),
+      this.#pool.query<Omit<LegacyPayHistoryEntry, "status" | "source">>(`SELECT ${LEGACY_SELECT} ${LEGACY_FROM} ${LEGACY_ORDER} OFFSET $2 LIMIT ${LEGACY_PAGE_SIZE}`, [personId, (page - 1) * LEGACY_PAGE_SIZE]),
+    ]);
+    const total = Number(count.rows[0]?.n ?? 0);
+    return { page, pageCount: Math.max(1, Math.ceil(total / LEGACY_PAGE_SIZE)), total, entries: rows.rows.map(row => ({ ...row, status: "paid" as const, source: "legacy" as const })) };
   }
 
   /** One of the person's paid lines, or null. */

@@ -253,6 +253,26 @@ export interface RecruitImportChecklistTick {
   readonly stepDigest: string;
 }
 export type RecruitImportChecklistTickRefusal = "no_request" | "request_not_accepted" | "no_step" | "step_not_accepted" | "invalid";
+/**
+ * A legacy story as the importer planned it (`tools/legacy-import/src/recruit-stories.ts`, S1): legacy's work record on the
+ * imported card `cardUuid`, whose request is `requestUuid`. Status and is_old are legacy's raw values, never mapped.
+ */
+export interface RecruitImportStory {
+  readonly legacyUuid: string;
+  readonly digest: string;
+  readonly cardUuid: string;
+  readonly cardDigest: string;
+  readonly requestUuid: string;
+  readonly requestDigest: string;
+  readonly legacyStatus: number;
+  readonly legacyIsOld: 0 | 1 | null;
+  readonly timeSpent: number | null;
+  readonly numberOfEmployees: number | null;
+  readonly recruiterPrincipalId: string | null;
+  readonly createdAt: string | null;
+  readonly updatedAt: string | null;
+}
+export type RecruitImportStoryRefusal = "no_card" | "card_not_accepted" | "request_mismatch" | "request_not_accepted" | "invalid";
 export interface RecruitImportRowsResult<Code extends string> {
   readonly inserted: number;
   readonly unchanged: number;
@@ -1100,6 +1120,49 @@ export class PostgresRecruitImportStore {
     return this.#reconcile(planned, reported, rows, sameChecklistTick);
   }
 
+  /**
+   * Stories (S1). Each is checked against the imported card held under its suggestion uuid with the digest this run
+   * planned, and against that card's own request with its planned digest, and becomes a read-only story (0711). Its raw
+   * status never moves the card's stage or the request's status: no card, request, pipeline event, outbox row or notice
+   * is written.
+   */
+  async importStories(rows: readonly RecruitImportStory[]): Promise<RecruitImportRowsResult<RecruitImportStoryRefusal>> {
+    const whole = (v: number | null) => v === null || (Number.isSafeInteger(v) && v >= 0 && v <= 2_147_483_647);
+    const instant = (v: string | null) => v === null || (typeof v === "string" && !Number.isNaN(Date.parse(v)));
+    return this.#importBatch<RecruitImportStory, RecruitImportStoryRefusal>("recruit_legacy_stories", "legacy_story_uuid", rows,
+      (r) => LEGACY_UUID.test(r.cardUuid) && DIGEST.test(r.cardDigest) && LEGACY_UUID.test(r.requestUuid) && DIGEST.test(r.requestDigest)
+        && Number.isInteger(r.legacyStatus) && r.legacyStatus >= 0 && r.legacyStatus <= 7 && (r.legacyIsOld === null || r.legacyIsOld === 0 || r.legacyIsOld === 1)
+        && whole(r.timeSpent) && whole(r.numberOfEmployees) && (r.recruiterPrincipalId === null || typeof r.recruiterPrincipalId === "string")
+        && instant(r.createdAt) && instant(r.updatedAt),
+      async (client, row) => {
+        const card = (await client.query<{ id: string; legacy_digest: string; request_id: string }>(
+          "SELECT id, legacy_digest, request_id FROM recruit_pipeline_cards WHERE legacy_suggestion_uuid = $1 FOR SHARE", [row.cardUuid])).rows[0];
+        if (!card) return "no_card";
+        if (card.legacy_digest !== row.cardDigest) return "card_not_accepted";
+        const request = (await client.query<{ legacy_request_uuid: string | null; legacy_digest: string | null }>(
+          "SELECT legacy_request_uuid, legacy_digest FROM recruit_requests WHERE id = $1 FOR SHARE", [card.request_id])).rows[0];
+        if (!request || request.legacy_request_uuid !== row.requestUuid) return "request_mismatch";
+        if (request.legacy_digest !== row.requestDigest) return "request_not_accepted";
+        await client.query(`INSERT INTO recruit_legacy_stories(id, card_id, request_id, legacy_story_uuid, legacy_digest, legacy_status, legacy_is_old, legacy_time_spent,
+          legacy_number_of_employees, legacy_recruiter_principal_id, legacy_created_at, legacy_updated_at)
+          VALUES($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz, $12::timestamptz)`,
+          [randomUUID(), card.id, card.request_id, row.legacyUuid, row.digest, row.legacyStatus, row.legacyIsOld, row.timeSpent, row.numberOfEmployees,
+            row.recruiterPrincipalId, row.createdAt, row.updatedAt]);
+        return "insert";
+      }, () => undefined);
+  }
+
+  /** Imported stories against what the run covered: card and request with their digests, every raw value, recruiter and times. */
+  async reconcileStories(planned: readonly RecruitImportStory[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
+    this.#checkPlanned(planned, reported);
+    const at = (c: string) => `to_char(s.${c} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS ${c}`;
+    const { rows } = await this.#pool.query<StoredStory>(`SELECT s.legacy_story_uuid AS u, s.legacy_digest AS digest, c.legacy_suggestion_uuid AS card_uuid, c.legacy_digest AS card_digest,
+      r.legacy_request_uuid AS request_uuid, r.legacy_digest AS request_digest, c.request_id = s.request_id AS same_request,
+      s.legacy_status, s.legacy_is_old, s.legacy_time_spent, s.legacy_number_of_employees, s.legacy_recruiter_principal_id, ${at("legacy_created_at")}, ${at("legacy_updated_at")}
+      FROM recruit_legacy_stories s JOIN recruit_pipeline_cards c ON c.id = s.card_id JOIN recruit_requests r ON r.id = s.request_id ORDER BY 1`);
+    return this.#reconcile(planned, reported, rows, sameStory);
+  }
+
   /** Imported job interests against what the run covered: job and its digest, person, status, legacy status and times, and no note or decider. */
   async reconcileJobInterests(planned: readonly RecruitImportJobInterest[], reported: readonly string[] = []): Promise<RecruitImportReconciliation> {
     this.#checkPlanned(planned, reported);
@@ -1147,6 +1210,21 @@ interface StoredChecklistTick {
 }
 function sameChecklistTick(row: RecruitImportChecklistTick, s: StoredChecklistTick): boolean {
   return JSON.stringify([s.request_uuid, s.request_digest, s.step_uuid, s.step_digest]) === JSON.stringify([row.requestUuid, row.requestDigest, row.stepUuid, row.stepDigest]);
+}
+
+interface StoredStory {
+  readonly u: string; readonly digest: string; readonly card_uuid: string | null; readonly card_digest: string | null; readonly request_uuid: string | null; readonly request_digest: string | null;
+  readonly same_request: boolean; readonly legacy_status: number; readonly legacy_is_old: number | null; readonly legacy_time_spent: number | null;
+  readonly legacy_number_of_employees: number | null; readonly legacy_recruiter_principal_id: string | null; readonly legacy_created_at: string | null; readonly legacy_updated_at: string | null;
+}
+/** The persisted story against the planned one, field by field, with the card and its own request bound by digest. */
+function sameStory(row: RecruitImportStory, s: StoredStory): boolean {
+  const iso = (t: string | null) => t === null ? null : new Date(t).toISOString();
+  const live = [s.card_uuid, s.card_digest, s.request_uuid, s.request_digest, s.same_request, s.legacy_status, s.legacy_is_old, s.legacy_time_spent, s.legacy_number_of_employees,
+    s.legacy_recruiter_principal_id, s.legacy_created_at, s.legacy_updated_at];
+  const plan = [row.cardUuid, row.cardDigest, row.requestUuid, row.requestDigest, true, row.legacyStatus, row.legacyIsOld, row.timeSpent, row.numberOfEmployees,
+    row.recruiterPrincipalId, iso(row.createdAt), iso(row.updatedAt)];
+  return JSON.stringify(live) === JSON.stringify(plan);
 }
 
 interface StoredJobInterest {
