@@ -189,7 +189,7 @@ test("M-3 dry run: after import, links and promotion, the link report names ever
 
     // Nothing private leaves the run: receipts carry no legacy id, principal or value; reports no principal or value.
     const civilIds = [0, 1, 2, 3, 4, 5, 6].map((n) => `2${String(c + n).slice(-11)}`);
-    const values = ["Test Person", "@example.invalid", "+9655", `m1-${r}`, `m3-${r}`, ...civilIds];
+    const values = ["Test Person", "@example.invalid", "+9655", `m1-${r}`, `m3-${r}`, "2000-01-15", ...civilIds];
     for (const f of h.files()) {
       for (const v of values) assert.ok(!f.text.includes(v), `${f.name} carries no legacy value or principal`);
       if (f.name.endsWith(".receipt.json")) assert.ok([0, 1, 2, 3, 4, 5, 6].every((n) => !f.text.includes(id(n))) && !f.text.includes(r), `${f.name} carries no legacy id`);
