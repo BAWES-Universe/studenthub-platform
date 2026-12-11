@@ -8,11 +8,12 @@ import pg from "pg";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
-// M-7 restart safety for the operator CLI's M-5 writes, on synthetic rows only. Each journey
-// interrupts the first run in the middle of its write, then re-runs the same command plainly:
+// M-7 synthetic partial-commit recovery for the operator CLI's M-5 writes, on synthetic rows only. It is not a
+// host or process restart and not a real import: each journey interrupts the first run in the middle of its write,
+// inside this test process, then runs the same command again plainly:
 //   - the interrupted run exits 1 with a `failed` receipt naming the steps it could not confirm,
 //     the database holds only whole units (a transfer with its child and lines; a placement; a
-//     decision with the session link it sets), and the writer lock is released;
+//     decision with the session link it sets), and no session in the fixture database holds the writer lock;
 //   - the plain re-run completes, and the whole database then matches a twin database that ran
 //     the same command once without interruption, row for row in every table;
 //   - a third run writes nothing: every row of every table is byte-identical before and after.
@@ -23,8 +24,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // Each run, interrupted or twin, uses a database of its own (helpers/isolated-import-database):
 // created, migrated, proven fresh, used by every CLI connection and dropped afterwards. Both
 // databases are seeded with the same fixed ids, so the comparison needs no id mapping.
-// Test-only: no store or CLI code is changed; the interruption is a wrapped target or a
-// terminated session. Named postgres-* so test:db runs it in the serial lane.
+// Test-only: no store or CLI code is changed; the interruption is a wrapped target or the
+// termination of the one session that holds the writer lock. Named postgres-* so test:db runs it in the serial lane.
 
 const URL = process.env.DATABASE_URL ?? "";
 const NOW = "2026-12-11T06:00:00.000Z";
@@ -38,7 +39,9 @@ const FIX = {
 } as const;
 type Row = Record<string, unknown>;
 type Db = IsolatedImportDatabase;
-const WRITER_HOLDERS_SQL = `SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1
+/** Holders of the CLI's writer lock in the fixture database only (advisory locks are per database; pg_locks lists the whole server). */
+const THIS_DATABASE = "(SELECT oid FROM pg_database WHERE datname = current_database())";
+const WRITER_HOLDERS_SQL = `SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND database = ${THIS_DATABASE}
   AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('legacy-import:m4-writer', 0)`;
 
 const transfer = (id: number, extra: Row = {}): Row => ({
@@ -195,15 +198,28 @@ async function convergedAndStill(db: Db, twin: Record<string, string[]>, third: 
   assert.deepEqual(await exact(db.pool), before, "a third run changes no row in any table, clock columns included");
 }
 
-/** The pid of the session holding the writer lock, once it waits on a row lock; then terminates it. */
-async function terminateWriterWhenBlocked(pool: pg.Pool, pattern: RegExp): Promise<string> {
+/**
+ * The intended writer: the one session in the fixture database that holds the CLI's writer lock, once it waits on a
+ * row lock while running a statement that matches `pattern`. `beforeKill` runs at that moment; then the session is
+ * terminated, and the result says whether termination succeeded and the session is gone.
+ */
+async function terminateWriterWhenBlocked(pool: pg.Pool, pattern: RegExp, beforeKill: () => Promise<void> = async () => undefined) {
   for (let i = 0; i < 400; i++) {
-    const { rows: [w] } = await pool.query<{ pid: number; query: string }>(`SELECT a.pid, a.query FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
-      WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' AND a.state = 'active' AND l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+    const { rows } = await pool.query<{ pid: number; query: string; waiting: boolean }>(`SELECT a.pid, a.query, a.wait_event_type = 'Lock' AND a.state = 'active' AS waiting
+      FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+      WHERE a.datname = current_database() AND l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.database = ${THIS_DATABASE}
         AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended('legacy-import:m4-writer', 0)`);
-    if (w && pattern.test(w.query)) {
-      await pool.query("SELECT pg_terminate_backend($1)", [w.pid]);
-      return w.query.trim().slice(0, 40);
+    assert.ok(rows.length <= 1, "at most one session holds the writer lock");
+    const w = rows[0];
+    if (w?.waiting && pattern.test(w.query)) {
+      await beforeKill();
+      const { rows: [done] } = await pool.query<{ ok: boolean }>("SELECT pg_terminate_backend($1) AS ok", [w.pid]);
+      let gone = false;
+      for (let j = 0; j < 200 && !gone; j++) {
+        gone = (await pool.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [w.pid])).rowCount === 0;
+        if (!gone) await new Promise((r) => setTimeout(r, 10));
+      }
+      return { query: w.query.trim().slice(0, 40), terminated: done!.ok, gone };
     }
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -241,14 +257,14 @@ async function payConverges(db: Db, c: ReturnType<typeof cli>, twin: Record<stri
   assert.deepEqual(second.receipt.payHistory!.write, rerunWrite);
   assert.equal(second.receipt.payHistory!.reconciliation.storeMatchesPlan, true);
   assert.equal(second.receipt.payHistory!.complete, true);
-  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock");
+  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock in the fixture database");
   await convergedAndStill(db, twin, async () => {
     const third = await c.run();
     assert.deepEqual([third.exit, third.receipt.status, third.receipt.payHistory!.write], [0, "ok", { inserted: 0, unchanged: 2, conflicts: 0, refused: {} }]);
   });
 }
 
-test("M-7 restart safety, payhistory: a writer session terminated mid-transaction leaves no part of any transfer, releases the writer lock, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
+test("M-7 synthetic partial-commit recovery, payhistory: a writer session terminated mid-transaction leaves no part of any transfer, releases the writer lock in the fixture database, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
   const twin = await payTwin(t);
   const db = await seeded(t, "m7paykill");
   const c = cli(t, db, "payhistory", payLegacy);
@@ -266,41 +282,30 @@ test("M-7 restart safety, payhistory: a writer session terminated mid-transactio
   await blocker.connect();
   await blocker.query("BEGIN");
   await blocker.query("SELECT 1 FROM organization_stores WHERE id = $1 FOR UPDATE", [FIX.store20]);
-  let killedAt: { query: string; inserted: string[] } | undefined;
-  const kill = async () => {
-    for (let i = 0; i < 400; i++) {
-      const { rows: [w] } = await db.pool.query<{ pid: number; query: string }>(`SELECT pid, query FROM pg_stat_activity
-        WHERE datname = current_database() AND wait_event_type = 'Lock' AND state = 'active' AND query LIKE 'INSERT INTO legacy_pay_history_lines%'`);
-      if (w) {
-        // Inside that transaction transfer 100 and 300's row are already written; from outside nothing is visible yet.
-        const { rows: seen } = await db.pool.query<{ ref: string }>("SELECT legacy_ref AS ref FROM legacy_pay_history_transfers");
-        killedAt = { query: w.query.slice(0, 40), inserted: seen.map((s) => s.ref) };
-        await db.pool.query("SELECT pg_terminate_backend($1)", [w.pid]);
-        await blocker.query("ROLLBACK");
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    await blocker.query("ROLLBACK");
-    throw new Error("the import never reached the blocked line insert");
-  };
-  let killer: Promise<void> | undefined;
+  let inserted: string[] = [];
+  const kill = () => terminateWriterWhenBlocked(db.pool, /^\s*INSERT INTO legacy_pay_history_lines/, async () => {
+    // Inside that transaction transfer 100 and 300's row are already written; from outside nothing is visible yet.
+    inserted = (await db.pool.query<{ ref: string }>("SELECT legacy_ref AS ref FROM legacy_pay_history_transfers")).rows.map((x) => x.ref);
+  }).finally(() => blocker.query("ROLLBACK"));
+  let killer: ReturnType<typeof kill> | undefined;
   const first = await c.run((target) => ({ ...target, payHistory: () => {
     const store = target.payHistory();
     return { stored: () => store.stored(), importTransfers: (ts) => { killer = kill(); return store.importTransfers(ts); } };
   } }));
-  try { await killer; } finally { await blocker.end(); }
-  assert.deepEqual(killedAt, { query: "INSERT INTO legacy_pay_history_lines (le", inserted: [] }, "terminated while 300's lines waited, nothing committed yet");
+  let killedAt;
+  try { killedAt = await killer; } finally { await blocker.end(); }
+  assert.deepEqual({ ...killedAt, inserted }, { query: "INSERT INTO legacy_pay_history_lines (le", terminated: true, gone: true, inserted: [] },
+    "the writer-lock holder was terminated while 300's lines waited, and its session is gone; nothing was committed yet");
   assert.deepEqual([first.exit, first.receipt.status, first.receipt.code, first.receipt.unconfirmed], [1, "failed", "m4.writerLost", ["legacy_pay_history"]]);
   assert.equal(first.receipt.payHistory, undefined, "a failed run reports no counts");
   assert.deepEqual(await payUnits(db.pool), { units: [], orphans: 0 }, "the whole transaction died with the session: no transfer, child or line");
   assert.deepEqual(await exact(db.pool), before, "no table changed");
-  assert.equal(await writerHolders(db.pool), 0, "the writer lock went with the session");
+  assert.equal(await writerHolders(db.pool), 0, "no session in the fixture database holds the writer lock");
 
   await payConverges(db, c, twin, { inserted: 2, unchanged: 0, conflicts: 0, refused: {} });
 });
 
-test("M-7 restart safety, payhistory: a store call that fails after committing its first transfer leaves that transfer whole, releases the writer lock, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
+test("M-7 synthetic partial-commit recovery, payhistory: a store call that fails after committing its first transfer leaves that transfer whole, releases the writer lock in the fixture database, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
   const twin = await payTwin(t);
   const db = await seeded(t, "m7paypart");
   const c = cli(t, db, "payhistory", payLegacy);
@@ -325,7 +330,7 @@ test("M-7 restart safety, payhistory: a store call that fails after committing i
   const after = await exact(db.pool);
   assert.deepEqual(Object.keys(after).filter((n) => JSON.stringify(after[n]) !== JSON.stringify(before[n])).sort(),
     PAY_MODEL.filter((n) => committed[0] === "lht:300" || n !== "public.legacy_pay_history_children"), "only the read model changed");
-  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock");
+  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock in the fixture database");
 
   await payConverges(db, c, twin, { inserted: 1, unchanged: 1, conflicts: 0, refused: {} });
 });
@@ -366,7 +371,7 @@ async function candConverges(db: Db, c: ReturnType<typeof cli>, twin: Record<str
   assert.deepEqual([second.exit, second.receipt.status, second.receipt.code], [0, "ok", undefined], "the plain re-run completes");
   assert.deepEqual(candWrite(second.receipt), rerun);
   assert.deepEqual([second.receipt.candidateWork!.complete, second.receipt.candidateWork!.days.clean], [true, true]);
-  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock");
+  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock in the fixture database");
   assert.deepEqual(await candUnits(db.pool), CAND_DONE);
   await convergedAndStill(db, twin, async () => {
     const third = await c.run();
@@ -375,7 +380,7 @@ async function candConverges(db: Db, c: ReturnType<typeof cli>, twin: Record<str
   });
 }
 
-test("M-7 restart safety, candidatework: a writer session terminated inside the sessions transaction keeps the committed placement, leaves no session or decision, releases the writer lock, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
+test("M-7 synthetic partial-commit recovery, candidatework: a writer session terminated inside the sessions transaction keeps the committed placement, leaves no session or decision, releases the writer lock in the fixture database, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
   const twin = await candTwin(t);
   const db = await seeded(t, "m7candkill", "candidatework");
   const c = cli(t, db, "candidatework", candLegacy);
@@ -390,8 +395,8 @@ test("M-7 restart safety, candidatework: a writer session terminated inside the 
   blocker.on("error", () => undefined);
   t.after(() => blocker.end().catch(() => undefined));
   await blocker.connect();
-  let killer: Promise<string> | undefined;
-  let killedAt: string | undefined;
+  let killer: ReturnType<typeof terminateWriterWhenBlocked> | undefined;
+  let killedAt: Awaited<ReturnType<typeof terminateWriterWhenBlocked>> | undefined;
   try {
     const first = await c.run((target) => ({ ...target, workImport: () => {
       const store = target.workImport();
@@ -406,7 +411,8 @@ test("M-7 restart safety, candidatework: a writer session terminated inside the 
         importDecisions: (r) => store.importDecisions(r) };
     } }));
     killedAt = await killer;
-    assert.match(killedAt!, /^INSERT INTO work_sessions/);
+    assert.match(killedAt!.query, /^INSERT INTO work_sessions/);
+    assert.deepEqual([killedAt!.terminated, killedAt!.gone], [true, true], "the writer-lock holder was terminated and its session is gone");
     assert.deepEqual([first.exit, first.receipt.status, first.receipt.code], [1, "failed", "m4.writerLost"]);
     assert.deepEqual(first.receipt.unconfirmed, ["work_assignments", "work_sessions", "work_decisions"], "every work table listed as unconfirmed");
     assert.equal(first.receipt.candidateWork, undefined, "a failed run reports no counts");
@@ -414,7 +420,7 @@ test("M-7 restart safety, candidatework: a writer session terminated inside the 
   assert.deepEqual(await candUnits(db.pool), { placements: [PLACE], sessions: [], decisions: [] }, "the committed placement whole; no session or decision");
   const after = await exact(db.pool);
   assert.deepEqual(Object.keys(after).filter((n) => JSON.stringify(after[n]) !== JSON.stringify(before[n])), ["public.work_assignments"], "only the placement table changed");
-  assert.equal(await writerHolders(db.pool), 0, "the writer lock went with the session");
+  assert.equal(await writerHolders(db.pool), 0, "no session in the fixture database holds the writer lock");
 
   await candConverges(db, c, twin, { work_assignments: [0, 1], work_sessions: [2, 0], work_decisions: [2, 0] });
   assert.deepEqual(leftOut, [["created_at", "updated_at"], [], ["created_at", "status_changed_at", "updated_at"]], "named for the evidence");
@@ -423,7 +429,7 @@ test("M-7 restart safety, candidatework: a writer session terminated inside the 
   assert.ok(decided.every((d) => d.at.startsWith("2026-11-0")), "decided_at is the legacy time, so it is compared");
 });
 
-test("M-7 restart safety, candidatework: a decisions call that fails after committing its first decision leaves that decision and its session link whole, releases the writer lock, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
+test("M-7 synthetic partial-commit recovery, candidatework: a decisions call that fails after committing its first decision leaves that decision and its session link whole, releases the writer lock in the fixture database, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
   const twin = await candTwin(t);
   const db = await seeded(t, "m7candpart", "candidatework");
   const c = cli(t, db, "candidatework", candLegacy);
@@ -451,7 +457,7 @@ test("M-7 restart safety, candidatework: a decisions call that fails after commi
     "the committed decision whole, its session linked to it, the other session undecided");
   const after = await exact(db.pool);
   assert.deepEqual(Object.keys(after).filter((n) => JSON.stringify(after[n]) !== JSON.stringify(before[n])), WORK, "only the work tables changed");
-  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock");
+  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock in the fixture database");
 
   await candConverges(db, c, twin, { work_assignments: [0, 1], work_sessions: [0, 2], work_decisions: [1, 1] });
 });
