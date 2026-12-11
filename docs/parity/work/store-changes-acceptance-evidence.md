@@ -102,4 +102,4 @@ It has the same shape as the O-11, M-03, C-10 to C-13 and A-12/A-13 acceptance e
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-work-store-changes-acceptance.test.js`: 3/3
   - `DATABASE_URL=… node packages/db/test/work-store-changes-acceptance-mutations.mjs`: 13/13 killed, control not counted, no leftover database
-- **Scope:** no product source, routes, wiring, packages or matrix row changed. No production data, credentials or hosts are used.
+- **Scope:** one product authorization result changes: `requestsFor` in `packages/work/src/placement.ts` now answers undefined for a manager outside the requested store, so the page gives the ordinary 403 denial view. No routes, wiring or matrix row changed. No production data, credentials or hosts are used, and this is no live access proof.
