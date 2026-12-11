@@ -92,6 +92,9 @@ jobs:
     # ran out on 9 Dec: main passed in 59m53s (npm test 20m07s, test:db 37m51s) and
     # #934's run, its sibling that hour, was cancelled at 60m15s. 90 keeps a hang
     # bounded with room for the growing acceptance suites and runner variance.
+    # On 11 Dec the serial db mutation harnesses alone took ~56 min and a train
+    # was cancelled at 90 with every test and mutant passing, so the harnesses
+    # moved to the sharded db-mutation-checks job below.
     timeout-minutes: 90
     # The db suite (packages/db) runs against a real Postgres on every PR:
     # migrations apply to a scratch database and the store's integrity +
@@ -127,7 +130,7 @@ jobs:
       # postgres service above, so it runs as its own explicit step (test:db).
       # Both are required for the PR to be green.
       - run: npm test
-      - run: npm run test:db
+      - run: npm run test:db:tests
       - run: npm run build
       - name: Validate Coolify Compose package
         env:
@@ -145,9 +148,45 @@ jobs:
           OIDC_JWKS_URL: https://auth.example.test/application/o/studenthub/jwks/
           LOGIN_ALLOWED_RETURN_URLS: https://studenthub.example.test/
         run: docker compose -f deploy/coolify/compose.yaml config --quiet
+  db-mutation-checks:
+    runs-on: ubuntu-latest
+    # The db mutation harnesses (tools/test-runner baseline dbMutationTests),
+    # split across shards so each finishes well inside its bound. Each shard
+    # runs every harness whose index modulo the shard count matches it.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only-placeholder
+          POSTGRES_DB: studenthub_authz
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:ci-only-placeholder@localhost:55432/studenthub_authz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run test:db:mutations -- --shard=${{ matrix.shard }}/3
   fast-checks:
-    # Keep the branch-protection check stable while the two suites run independently.
-    needs: [application-checks, coordinator-tests]
+    # Keep the branch-protection check stable while the split suites run independently.
+    needs: [application-checks, db-mutation-checks, coordinator-tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -155,11 +194,12 @@ jobs:
       - name: Require every split suite to succeed
         env:
           APPLICATION_RESULT: ${{ needs.application-checks.result }}
+          DB_MUTATION_RESULT: ${{ needs.db-mutation-checks.result }}
           COORDINATOR_RESULT: ${{ needs.coordinator-tests.result }}
         shell: bash
         run: |
-          if [ "$APPLICATION_RESULT" != "success" ] || [ "$COORDINATOR_RESULT" != "success" ]; then
-            echo "Required suites did not succeed: application=$APPLICATION_RESULT coordinator=$COORDINATOR_RESULT"
+          if [ "$APPLICATION_RESULT" != "success" ] || [ "$DB_MUTATION_RESULT" != "success" ] || [ "$COORDINATOR_RESULT" != "success" ]; then
+            echo "Required suites did not succeed: application=$APPLICATION_RESULT db-mutation=$DB_MUTATION_RESULT coordinator=$COORDINATOR_RESULT"
             exit 1
           fi
   coordinator-tests:
