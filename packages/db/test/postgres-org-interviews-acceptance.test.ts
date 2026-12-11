@@ -155,8 +155,8 @@ async function onPipeline(call: Call, requestId: string, person: Persona): Promi
   return (await pool.query<{ id: string }>("SELECT id FROM recruit_pipeline_cards WHERE request_id = $1 AND person_principal_id = $2", [requestId, person.id])).rows[0]!.id;
 }
 /** `days` from now at `hhmm` Kuwait time: the schedule form's value, the page's text, and the instant. */
-function at(days: number, hhmm: string) {
-  const date = new Date(Date.now() + days * 86_400_000 + 3 * 3_600_000).toISOString().slice(0, 10);
+function at(days: number, hhmm: string, now = Date.now()) {
+  const date = new Date(now + days * 86_400_000 + 3 * 3_600_000).toISOString().slice(0, 10);
   return { form: `${date}T${hhmm}`, shown: `${date} ${hhmm} (Kuwait)`, date };
 }
 const MODE = { in_person: "In person", phone: "Phone", video: "Video" } as const;
@@ -182,7 +182,9 @@ test("ORGINT_ACCEPT_NORMAL the owner, a recruiter of the company and the lead se
   const noor = await candidate("noor", `Noor <N> ${TAG}`), badr = await candidate("badr", `Badr ${TAG}`), sara = await candidate("sara", `Sara ${TAG}`);
   const cashier = `Weekend cashier ${TAG}`, barista = `Morning barista ${TAG}`, packer = `Evening packer ${TAG}`;
   const r1 = await ask(a, cashier), r2 = await ask(a, barista), rb = await ask(rival, packer);
-  const day9 = at(9, "10:30"), day8 = at(8, "10:30"), day7 = at(7, "12:00"), day6 = at(6, "09:15");
+  // One clock read for every date, so a Kuwait midnight between reads can't shift one day.
+  const now = Date.now();
+  const day9 = at(9, "10:30", now), day8 = at(8, "10:30", now), day7 = at(7, "12:00", now), day6 = at(6, "09:15", now);
   // Noor: evaluated on the cashier request (latest), cancelled on the barista request (earliest); Badr scheduled between.
   const evaluated = await schedule(call, r1, await onPipeline(call, r1, noor), day9, "in_person");
   await schedule(call, r2, await onPipeline(call, r2, badr), day8, "video");
@@ -231,7 +233,8 @@ test("ORGINT_ACCEPT_PAGES the page shows 100 interviews at a time, links earlier
   const huda = await candidate("huda", `Huda ${TAG}`), yusuf = await candidate("yusuf", `Yusuf ${TAG}`);
   const position = `Stock clerk ${TAG}`;
   const requestId = await ask(p, position);
-  const earliest = at(7, "09:00"), latest = at(10, "09:00"), bulk = at(8, "08:00");
+  const now = Date.now();
+  const earliest = at(7, "09:00", now), latest = at(10, "09:00", now), bulk = at(8, "08:00", now);
   const hudaCard = await onPipeline(call, requestId, huda);
   await schedule(call, requestId, hudaCard, earliest, "in_person");
   await schedule(call, requestId, await onPipeline(call, requestId, yusuf), latest, "in_person");
