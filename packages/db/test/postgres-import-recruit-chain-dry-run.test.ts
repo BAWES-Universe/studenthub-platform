@@ -45,7 +45,7 @@ interface World {
   readonly org: string;
   readonly area: string;
   readonly people: ReadonlyMap<string, string>;
-  /** Legacy staff id to principal, as the M-5 staff rule resolves it: the recruiter a story names. */
+  /** Legacy staff id to principal, seeded here in place of the M-5 staff resolver (not exercised): the recruiter a story names. */
   readonly staff: ReadonlyMap<string, string>;
   readonly nativeRequest: string;
   readonly nativeCard: string;
@@ -110,7 +110,7 @@ function legacy(w: World) {
       { suggestion_uuid: S2, request_uuid: R1, candidate_id: null, fulltimer_uuid: F1, suggestion_status: 3, suggestion_datetime: "2024-03-02 11:00:00" },
       { suggestion_uuid: S3, request_uuid: R2, candidate_id: 42, fulltimer_uuid: null, suggestion_status: 2, suggestion_datetime: "2024-03-02 12:00:00" },
     ] as Row[],
-    // One story on each card: a recruiter who resolves through the staff rule, none, and raw values kept opaque.
+    // One story on each card: a recruiter in the seeded staff map, none, and raw values kept opaque.
     stories: [
       { story_uuid: u("st"), request_uuid: R1, suggestion_uuid: S1, staff_id: 9, story_status: 2, story_time_spent: 30, number_of_employees: 2, is_old: 0,
         story_created_at: "2024-03-02 10:30:00", story_last_updated_at: "2024-03-03 09:00:00" },
@@ -304,7 +304,7 @@ test("RECRUIT_CHAIN_DRY_RUN: the whole recruit chain imports and reconciles clea
     accounting: { sourceRows: 3, planned: 3, heldRows: 0, unaccounted: 0, balanced: true, sourceComplete: true },
     store: { present: 3, missing: 0, changed: 0, extra: 0, held: 0, edited: 0 }, complete: true, clean: true,
   }, "the story receipt is complete and clean");
-  assert.deepEqual(first.plans.stories.stories.map((r) => r.recruiterPrincipalId).sort(), [null, w.staff.get("9"), w.staff.get("9")].sort(), "a story's recruiter resolves through the staff rule");
+  assert.deepEqual(first.plans.stories.stories.map((r) => r.recruiterPrincipalId).sort(), [null, w.staff.get("9"), w.staff.get("9")].sort(), "a story's recruiter comes from the seeded staff map");
 
   // Only the recruit import tables changed, each by exactly the rows the run planned; nothing sent, announced or logged.
   const after = await snapshot(w);
