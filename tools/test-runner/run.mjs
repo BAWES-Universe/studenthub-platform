@@ -6,18 +6,39 @@ import { fileURLToPath } from "node:url";
 import { assertBaseline, assertRunnableDiscovery, discover, formatRun, loadBaseline } from "./discover.mjs";
 
 // Planning is pure: callers can verify every filtered lane without invoking Node.
-export function buildRunPlan(discovered, { db = false } = {}) {
+// The db lane splits into its suites (dbPart "tests") and its mutation
+// harnesses (dbPart "mutations", optionally one shard of them) so CI can run
+// them as parallel jobs; dbPart "all" is the full serial lane.
+export function parseShard(value) {
+  const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value ?? "");
+  const index = Number(match?.[1]), total = Number(match?.[2]);
+  if (!match || !Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index > total) {
+    throw new Error(`invalid shard: ${value}`);
+  }
+  return { index, total };
+}
+
+export function buildRunPlan(discovered, { db = false, dbPart = "all", shard } = {}) {
   const plan = [];
   const add = (command, args) => plan.push({ command, args });
   const nodeTests = (files, flags = []) => {
     if (files.length === 0) return;
     add(process.execPath, ["--test", ...flags, ...files]);
   };
+  if (shard && !(db && dbPart === "mutations")) throw new Error("a shard applies only to the db mutation harnesses");
   if (db) {
-    nodeTests(discovered.dbTests, ["--test-concurrency=1"]);
-    nodeTests(discovered.dbNodeTests);
-    for (const file of discovered.dbMutationTests) add(process.execPath, [file]);
-    nodeTests(discovered.dbDocumentTests);
+    if (!["all", "tests", "mutations"].includes(dbPart)) throw new Error(`invalid db part: ${dbPart}`);
+    const suites = dbPart !== "mutations";
+    const mutations = dbPart !== "tests";
+    if (suites) {
+      nodeTests(discovered.dbTests, ["--test-concurrency=1"]);
+      nodeTests(discovered.dbNodeTests);
+    }
+    if (mutations) {
+      const inShard = (_, i) => !shard || i % shard.total === shard.index - 1;
+      for (const file of discovered.dbMutationTests.filter(inShard)) add(process.execPath, [file]);
+    }
+    if (suites) nodeTests(discovered.dbDocumentTests);
   } else {
     nodeTests(discovered.runnerTests);
     for (const file of discovered.runnerMutationTests) add(process.execPath, [file]);
@@ -59,12 +80,12 @@ export function buildRunPlan(discovered, { db = false } = {}) {
 }
 
 export async function runDiscovered(discovered, baseline, {
-  root = process.cwd(), db = false, spawnImpl = spawn, log = console.log,
+  root = process.cwd(), db = false, dbPart = "all", shard, spawnImpl = spawn, log = console.log,
 } = {}) {
   // Always enforce invariants before an empty optional lane can be skipped.
   assertRunnableDiscovery(discovered);
   assertBaseline(discovered, baseline);
-  for (const { command, args } of buildRunPlan(discovered, { db })) {
+  for (const { command, args } of buildRunPlan(discovered, { db, dbPart, shard })) {
     log(formatRun(command, args));
     const code = await new Promise((resolve, reject) => {
       const child = spawnImpl(command, args, { cwd: root, stdio: "inherit" });
@@ -82,5 +103,12 @@ export async function runTests({ root = process.cwd(), ...options } = {}) {
 
 // Importing the runner for tests never starts a subprocess.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await runTests({ db: process.argv.includes("--db") });
+  const args = process.argv.slice(2);
+  const shardArg = args.find((arg) => arg.startsWith("--shard="));
+  const dbPart = args.includes("--db-tests") ? "tests" : args.includes("--db-mutations") ? "mutations" : "all";
+  await runTests({
+    db: args.includes("--db") || dbPart !== "all",
+    dbPart,
+    shard: shardArg ? parseShard(shardArg.slice("--shard=".length)) : undefined,
+  });
 }
