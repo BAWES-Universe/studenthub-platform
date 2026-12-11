@@ -23,7 +23,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // proven new and empty before any write, migrated, used by every fixture write, the login store and the gateway, and
 // dropped afterwards even if setup or a close fails. The stand-up questions and another staff member's leave and expense
 // are made by the work lane's own services; every action under test is the page's own same-origin form post, read back
-// from the database, and every refused post is shown to change nothing.
+// from the database, and every refused post is shown to leave the eight watched tables unchanged.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 const ORIGIN = "https://studenthub.test.invalid";
@@ -57,7 +57,7 @@ const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT (now() 
 /**
  * The gateway stamps a staff day with its own Kuwait date and reads "today" on its own clock, which a test can't set. The day
  * flow takes seconds, so it starts at least two minutes clear of Kuwait midnight (waiting past it when closer) and checks the
- * date did not move by the end.
+ * date did not move by the end. This avoids midnight; it does not test a day that crosses it.
  */
 async function clearOfMidnight(): Promise<string> {
   const { rows: [row] } = await pool.query<{ s: number }>(
@@ -166,7 +166,7 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   assert.ok(before.includes(`<h2 id="standup-heading">${SU.heading}</h2><p>${SU.startDay}</p></section>`), "the stand-up waits for the day");
   assert.ok(before.includes(recent([earlierLine()])), "Sara's imported day only");
   assert.ok(before.includes(`<a href="/me/work/leave">${R.leaveLink}</a> · <a href="/me/work/expenses">${R.expensesLink}</a></nav>`), "the leave and expenses links");
-  // The stand-up can't be answered before the day starts, and that stores nothing.
+  // The stand-up can't be answered before the day starts, and the eight watched tables stay unchanged.
   let held = await snapshot();
   assert.ok((await page("sara", "/me/work/standup", 409, { question: question.first, answer: "too early" })).includes(refused(SU.refused.not_working!(4000))), "start the day first");
   assert.deepEqual(await snapshot(), held, "no answer before the day");
@@ -183,11 +183,11 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   assert.ok(open.includes(`<input type="hidden" name="question" value="${question.first}">\n<label for="standup-answer">${esc("What did you finish yesterday?")}</label>`), "the first question is asked");
   assert.ok(open.includes(recent([ST.dayLine(EN.longDate(today), null, false), earlierLine()])), "today, not ended, above the imported day");
 
-  // The stand-up: out of order and blank are refused and store nothing; the first answer is saved, then can't be given twice.
+  // The stand-up: out of order and blank are refused and leave the eight watched tables unchanged; the first answer is saved, then can't be given twice.
   held = await snapshot();
   assert.ok((await page("sara", "/me/work/standup", 409, { question: question.second, answer: "skipping ahead" })).includes(refused(SU.refused.out_of_order!(4000))), "one at a time, in order");
   assert.ok((await page("sara", "/me/work/standup", 400, { question: question.first, answer: "   " })).includes(refused(SU.refused.invalid_input!(4000))), "an answer needs text");
-  assert.deepEqual(await snapshot(), held, "nothing stored by a refused answer");
+  assert.deepEqual(await snapshot(), held, "a refused answer left the eight watched tables unchanged");
   await posted("sara", "/me/work/standup", { question: question.first, answer: "Shipped the invoices page" }, "/me/work?done=answered");
   const answered = await page("sara", "/me/work?done=answered");
   assert.ok(answered.includes(notice(ST.done.answered!)), "the answer notice");
@@ -195,7 +195,7 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   assert.ok(answered.includes(`<h3>${SU.yourAnswers}</h3><ul><li><p><strong>What did you finish yesterday?</strong></p><p>Shipped the invoices page</p></li></ul>`), "the answer given");
   held = await snapshot();
   assert.ok((await page("sara", "/me/work/standup", 409, { question: question.first, answer: "again" })).includes(refused(SU.refused.already_answered!(4000))), "answered once a day");
-  assert.deepEqual(await snapshot(), held, "the second answer stored nothing");
+  assert.deepEqual(await snapshot(), held, "the repeated first answer left the eight watched tables unchanged");
   await posted("sara", "/me/work/standup", { question: question.second, answer: "Nothing today" }, "/me/work?done=answered");
   assert.deepEqual((await pool.query("SELECT question_id::text AS q, question, answer, work_date::text AS d, source FROM work_standup_answers WHERE staff_principal_id = 'sara' ORDER BY created_at, id")).rows, [
     { q: question.first, question: "What did you finish yesterday?", answer: "Shipped the invoices page", d: today, source: "app" },
@@ -215,7 +215,7 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   assert.ok(ended.includes(recent([ST.dayLine(EN.longDate(today), ST.minutes(day.minutes), false), earlierLine()])), "today with its minutes");
   held = await snapshot();
   assert.ok((await page("sara", "/me/work/end", 409, {})).includes(refused(ST.noSession)), "no session in progress");
-  assert.deepEqual(await snapshot(), held, "the second end stored nothing");
+  assert.deepEqual(await snapshot(), held, "the second end left the eight watched tables unchanged");
   assert.equal(await kuwaitToday(), today, "the day flow stayed on one Kuwait date");
 
   // Leave: an empty list; a last day before the first is refused with the form kept; the request stored; then withdrawn.
@@ -224,7 +224,7 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   const backwards = await page("sara", "/me/work/leave", 400, { kind: "casual", fromDate: "2027-01-06", toDate: "2027-01-04", note: "wrong way" });
   assert.ok(backwards.includes(refused(R.refused.invalid_input)), "the last day before the first");
   assert.ok(backwards.includes(`<option value="casual" selected>`) && backwards.includes(`name="fromDate" value="2027-01-06"`) && backwards.includes(">wrong way</textarea>"), "the typed form kept");
-  assert.deepEqual(await snapshot(), held, "nothing stored");
+  assert.deepEqual(await snapshot(), held, "the refused form left the eight watched tables unchanged");
   await posted("sara", "/me/work/leave", { kind: "vacation", fromDate: "2027-01-04", toDate: "2027-01-06", note: "Family trip" }, "/me/work/leave?done=leave");
   const leaveRows = async () => (await pool.query("SELECT id::text AS id, kind, from_date::text AS f, to_date::text AS t, note, status, filed_by, decided_by, source FROM work_staff_leave WHERE staff_principal_id = 'sara'")).rows;
   const [filed] = await leaveRows();
@@ -238,7 +238,7 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   assert.ok(withdrawn.includes(notice(R.done.withdrawn!)) && withdrawn.includes(`<td>Family trip</td><td>${R.leaveStatus.withdrawn}</td></tr>`), "withdrawn, with no form");
   held = await snapshot();
   assert.ok((await page("sara", `/me/work/leave/${filed.id}/withdraw`, 409, {})).includes(refused(R.refused.not_pending)), "already decided");
-  assert.deepEqual(await snapshot(), held, "the second withdrawal stored nothing");
+  assert.deepEqual(await snapshot(), held, "the second withdrawal left the eight watched tables unchanged");
 
   // Expenses: an empty list; a zero amount is refused with the form kept; the claim stored and listed.
   assert.ok((await page("sara", "/me/work/expenses")).includes(`<section class="p-card"><p>${esc(R.noExpenses)}</p></section>`), "no expenses yet");
@@ -246,7 +246,7 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   held = await snapshot();
   const zero = await page("sara", "/me/work/expenses", 400, { ...claim, amount: "0" });
   assert.ok(zero.includes(refused(R.refused.invalid_input)) && zero.includes(`name="supplier" value="Gulf Books"`) && zero.includes(`name="amount" inputmode="decimal" value="0"`), "refused, the typed form kept");
-  assert.deepEqual(await snapshot(), held, "nothing stored");
+  assert.deepEqual(await snapshot(), held, "the refused form left the eight watched tables unchanged");
   await posted("sara", "/me/work/expenses", claim, "/me/work/expenses?done=expense");
   const expenseRow = async () => (await pool.query("SELECT id::text AS id, supplier, category, purchase_date::text AS d, amount::text AS amount, currency_code AS cur, vat::text AS vat, reimbursable, description, status, revision, filed_by, decided_by FROM work_staff_expenses WHERE staff_principal_id = 'sara'")).rows;
   const [claimed] = await expenseRow();
@@ -268,14 +268,14 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   const [edited] = await expenseRow();
   assert.deepEqual([edited.amount, edited.description, edited.status, edited.revision], ["15.000", "Course books and a binder", "pending", 2], "the edit stored at revision 2");
   assert.ok((await page("sara", `${at}?done=saved`)).includes(notice(R.done.saved!)), "the saved notice");
-  // A second edit still at revision 1 is stale: refused, the expense shown as it is now, the typed changes beside it, nothing stored.
+  // A second edit still at revision 1 is stale: refused, the expense shown as it is now, the typed changes beside it, the eight watched tables unchanged.
   held = await snapshot();
   const stale = await page("sara", at, 409, { revision: "1", ...claim, amount: "99" });
   assert.ok(stale.includes(refused(R.refused.stale)), "it changed since");
   assert.ok(stale.includes(`<dt>${R.amount}</dt><dd>KWD 15.000</dd>`), "the expense as it is now");
   assert.ok(stale.includes(`<h2 id="attempt-heading">${R.attemptTitle}</h2>`) && stale.includes(`<dt>${R.amount}</dt><dd>99</dd>`), "the typed change, not saved");
   assert.ok(stale.includes(`<h2 id="edit-heading">${R.edit}</h2><input type="hidden" name="revision" value="2">`), "the form at revision 2");
-  assert.deepEqual(await snapshot(), held, "the stale edit stored nothing");
+  assert.deepEqual(await snapshot(), held, "the stale edit left the eight watched tables unchanged");
 
   // Cancel at revision 2: cancelled by Sara, and no form is offered after.
   await posted("sara", `${at}/withdraw`, { revision: "2" }, `${at}?done=cancelled`);
@@ -285,7 +285,7 @@ test("MY_WORK_ACCEPT_NORMAL a staff member starts their day, answers the stand-u
   assert.ok(closed.includes(notice(R.done.cancelled!)) && closed.includes(`<p>${esc(R.pendingOnly)}</p>`) && !closed.includes(`<form method="post" action="${at}`), "cancelled, nothing left to change");
   held = await snapshot();
   assert.ok((await page("sara", `${at}/withdraw`, 409, { revision: "2" })).includes(refused(R.refused.not_pending)), "already decided");
-  assert.deepEqual(await snapshot(), held, "the second cancel stored nothing");
+  assert.deepEqual(await snapshot(), held, "the second cancel left the eight watched tables unchanged");
 
   // An operator admin's My work is their own too: not started, and no one else's days.
   const admin = await page("adel", "/me/work");
@@ -345,7 +345,7 @@ test("MY_WORK_ACCEPT_DENIED people who aren't StudentHub staff, other staff memb
     assert.ok((await page("hana", path, 405, undefined, ORIGIN, method)).includes(plainPage(...R.badForm)), `${method} ${path}`);
   }
   assert.equal((await send("hana", "/me/work/elsewhere")).status, 404, "an unknown My work path is not a page");
-  assert.deepEqual(await snapshot(), held, "nothing stored by any refused request");
+  assert.deepEqual(await snapshot(), held, "no refused request changed the eight watched tables");
 });
 
 test("MY_WORK_ACCEPT_OFF with the work lane switched off My work answers unavailable, even to StudentHub staff", async (t) => {
@@ -359,5 +359,5 @@ test("MY_WORK_ACCEPT_OFF with the work lane switched off My work answers unavail
   }
   assert.ok((await page("sara", "/me/work/start", 503, {})).includes(dayOff), "start: switched off");
   assert.ok((await page("sara", "/me/work/leave", 503, { kind: "vacation", fromDate: "2027-01-04", toDate: "2027-01-04", note: "" })).includes(requestsOff), "leave request: switched off");
-  assert.deepEqual(await snapshot(), held, "nothing stored with the lane off");
+  assert.deepEqual(await snapshot(), held, "the eight watched tables are unchanged with the lane off");
 });
