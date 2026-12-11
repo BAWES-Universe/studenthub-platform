@@ -84,9 +84,11 @@ async function isolated(t: TestContext) {
 }
 
 /** A staging-marked target (or, with `otherTarget`, a run naming another target), a refresh report with mirror provenance, the CLI's deps, and the files it wrote. */
-async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false) {
+async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false) {
   const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m5staff-dry-run-"));
+  // Its removal is registered as soon as it exists, before the marker is read or any file is written.
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const generation = randomUUID(), lock = path.join(dir, "lock");
   const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
   writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-10T01:00:00.000Z", finishedAt: "2026-12-10T01:05:00.000Z", totalRows: 1,
@@ -142,7 +144,7 @@ test("M-5 staff time dry run: staffwork resolves staff by the verified address o
   const db = await isolated(t), { pool, people } = db;
   const emails = Object.fromEntries(Object.entries(people).map(([k, p]) => [k, p.email])) as Record<keyof typeof people, string>;
   let sources = legacy(emails);
-  const h = await harness(db, () => sources);
+  const h = await harness(t, db, () => sources);
   const { named, digests, rows } = await tables(pool);
   for (const r of [...WORK, "public.legacy_import_target", "public.principals", "public.grants"]) assert.ok(named.includes(r), r);
   const work = async () => Object.fromEntries(await Promise.all(WORK.map(async (n) => [n, await rows(n)] as const)));
@@ -224,7 +226,7 @@ test("M-5 staff time dry run refusals: a run naming another target, and a source
     const db = await isolated(t), { pool, people } = db;
     const sources = legacy(Object.fromEntries(Object.entries(people).map(([k, p]) => [k, p.email])) as Record<keyof typeof people, string>);
     const { digests } = await tables(pool);
-    const h = await harness(db, () => sources, kind === "otherTarget");
+    const h = await harness(t, db, () => sources, kind === "otherTarget");
     try {
       const before = await digests();
       if (kind === "torn") h.shrinkNext("staff_work_session");

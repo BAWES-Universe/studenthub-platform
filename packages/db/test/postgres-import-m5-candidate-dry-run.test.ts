@@ -77,9 +77,11 @@ async function isolated(t: TestContext) {
 }
 
 /** A staging-marked target (or, with `otherTarget`, a run naming another target), a refresh report with mirror provenance, the CLI's deps, and the files it wrote. */
-async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false) {
+async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false) {
   const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m5cand-dry-run-"));
+  // Its removal is registered as soon as it exists, before the marker is read or any file is written.
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const generation = randomUUID(), lock = path.join(dir, "lock");
   const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
   writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-10T01:00:00.000Z", finishedAt: "2026-12-10T01:05:00.000Z", totalRows: 1,
@@ -134,7 +136,7 @@ async function tables(pool: IsolatedImportDatabase["pool"]) {
 test("M-5 candidate hours dry run: candidatework resolves people by their link and stores by the M-4 map, writes the planned placements, sessions and decisions, checks legacy day totals, changes no other table, and a replay or a changed session overwrites nothing", async (t) => {
   const db = await isolated(t), { pool } = db;
   let sources = legacy();
-  const h = await harness(db, () => sources);
+  const h = await harness(t, db, () => sources);
   const { named, digests, rows } = await tables(pool);
   for (const r of [...WORK, "public.legacy_import_target", "public.legacy_account_links", "public.legacy_id_maps"]) assert.ok(named.includes(r), r);
   const work = async () => Object.fromEntries(await Promise.all(WORK.map(async (n) => [n, await rows(n)] as const)));
@@ -207,7 +209,7 @@ test("M-5 candidate hours dry run refusals: a run naming another target, and a s
   for (const kind of ["otherTarget", "torn"] as const) {
     const db = await isolated(t);
     const { digests } = await tables(db.pool);
-    const h = await harness(db, () => legacy(), kind === "otherTarget");
+    const h = await harness(t, db, () => legacy(), kind === "otherTarget");
     try {
       const before = await digests();
       if (kind === "torn") h.shrinkNext("candidate_working_hour");
