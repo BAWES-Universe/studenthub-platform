@@ -93,6 +93,11 @@ Lease extension, 2026-12-07 (orchestrator, recruit import C2: which legacy check
 - `packages/db/test/postgres-recruit-import-checklist-ticks.test.ts` (new)
 - C3 (read model, same lease): `requestNotes` in `packages/db/src/recruit/postgres-recruit-checklist-store.ts` returns `legacySteps` on an imported request only, and `apps/gateway/src/recruit/checklist-http.ts` shows them on the imported notes page; `apps/gateway/test/recruit-checklist-ticks-mutations.mjs` (new)
 
+Lease extension, 2026-12-11 (orchestrator, recruit import S1: legacy stories as read-only history on the imported card, GPT design agreement on #393 7608575872), additive. The cutover lane owns this slice:
+- migration 0711: `recruit_legacy_stories` (new), one read-only row per legacy story: the imported card, that card's imported request, legacy's raw status (0 to 7) and `is_old` (0 or 1), time spent, number of employees, both times, the recruiter as history (ON DELETE SET NULL), and a digest; it names an imported card and that card's own imported request only, no writer changes or removes it except that a deleted recruiter is forgotten, and no raw value moves a card's stage or a request's status
+- `importStories` / `reconcileStories` in `packages/db/src/recruit/import-store.ts`, with the `RecruitImportStory` exports; no card, request, pipeline event, note, outbox row or notice is written
+- `packages/db/test/postgres-recruit-import-stories.test.ts` (new), and its line in `packages/db/test/helpers/pay-aware-fixture-reset.ts`
+
 Read only: `packages/search/**` (Typesense adapter), `packages/notifications/**` and `packages/db/src/notifications/**` (outbox), `packages/organizations/**`, `packages/pay-contracts/**`, `tools/legacy-import/**`.
 
 Excludes: workflows, `.github/coordinator/**`, `apps/gateway/src/index.ts`, `web-ui.ts`, any payroll path (GPT pay lease), any other lane's package.
