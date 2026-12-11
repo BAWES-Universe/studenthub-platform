@@ -23,7 +23,8 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
      - the denied callers listed below.
      - Each journey creates its own people and campaigns with fresh UTM values, so it passes alone.
      - Campaigns are written only through the page's own forms: the create form, and the edit and retire forms in a campaign's row, parsed from the HTML.
-     - Fixture SQL: four `marketing_campaign_clicks` rows for one campaign. They are today in Kuwait, 29 days ago, 30 days ago and tomorrow, with 3, 2, 5 and 7 clicks.
+     - Fixture SQL: four `marketing_campaign_clicks` rows for one campaign. They are on the Kuwait day the page itself reports ("as of …"), 29 days ago, 30 days ago and tomorrow, with 3, 2, 5 and 7 clicks.
+     - **Kuwait midnight:** the service takes its Kuwait day when each request is served. So the clicks are seeded on the day the page reports, and the page and the JSON are read afterwards and must report that same day. If either reports another day, a fresh disposable campaign is created, seeded on the new day and read again. This happens once at most, since the date cannot change twice in one attempt. The checks run only on a page and JSON read on the day their clicks were seeded for. The reseed path was exercised locally by forcing the first attempt to count as crossed.
 5. **Create** (`CAMPAIGN_ACCEPT_CREATE`):
    - **The page:** it shows the title, the new-campaign form, and "Signups: Not available" and "Revenue: Not available" with what each waits on.
    - **Creating:** staff create a campaign whose content holds markup and quotes. The answer is 303 back to the page.

@@ -163,6 +163,8 @@ async function create(call: Call, who: Persona, values: Values) {
 }
 /** A JSON answer, or its raw text when it is not JSON (a redirect's empty body), so a wrong answer fails as an assertion. */
 const parsed = (text: string): unknown => { try { return JSON.parse(text) as unknown; } catch { return text; } };
+/** The Kuwait day the page says it shows ("as of YYYY-MM-DD (Kuwait time)"). */
+const asOf = (page: string): string => { const day = /as of (\d{4}-\d{2}-\d{2}) \(Kuwait time\)/.exec(page)?.[1]; assert.ok(day, "the page states its Kuwait day"); return day; };
 const alert = (page: string) => /<p role="alert">(.*?)<\/p>/.exec(page)?.[1] ?? null;
 /** The leading cells of a campaign's row: five UTM values, the investment and the two click counts. */
 const cells = (v: { utmSource: string; utmMedium: string; utmCampaign: string; utmContent: string | null; utmTerm: string | null }, investment: string, recent: number, total: number) =>
@@ -182,17 +184,33 @@ test("CAMPAIGN_ACCEPT_CREATE operator staff create campaigns through the page's 
   const [row] = await stored(values.utmCampaign);
   assert.deepEqual({ ...row, id: "-", created_at: "-" }, { id: "-", utm_source: values.utmSource, utm_medium: values.utmMedium, utm_campaign: values.utmCampaign, utm_content: values.utmContent,
     utm_term: values.utmTerm, investment: "12.500", created_by_principal_id: operator.id, created_at: "-", untouched: true, retired: false, retired_last: true }, "create: the stored campaign");
-  const id = row!.id as string;
   // Fixture clicks: today and 29 days ago are recent; 30 days ago counts in all time only; tomorrow counts in neither.
-  await pool.query(`INSERT INTO marketing_campaign_clicks (campaign_id, day, clicks) SELECT $1::uuid, (now() AT TIME ZONE 'Asia/Kuwait')::date + d, c
-    FROM (VALUES (0, 3), (-29, 2), (-30, 5), (1, 7)) AS v(d, c)`, [id]);
-  const page = await pageFor(call, operator);
-  assert.ok(rowOf(page, values.utmCampaign).startsWith(`<tr>${cells(values, "12.500", 5, 10)}<td><details><summary>Edit</summary>`), "page: the row's values (escaped), investment and clicks, with an edit form");
-  assert.deepEqual(Object.fromEntries(form(page, "update", values.utmCampaign)), { action: "update", id, ...values, investment: "12.500" }, "page: the edit form carries the stored values");
-  const json = await call(operator, { accept: "application/json" });
-  assert.equal(json.status, 200, "json: status");
-  const body = JSON.parse(json.text) as { status: string; clickDays: number; missing: unknown; campaigns: { id: string }[] };
-  assert.deepEqual(body.campaigns.find((c) => c.id === id), { id, ...values, investment: "12.500", retired: false, clicks: { recent: 5, total: 10 } }, "json: the campaign");
+  // The service takes its Kuwait day when each request is served, so the clicks are seeded relative to the day the page
+  // itself reports, and that page and the JSON are read afterwards. If either reports another day (Kuwait midnight
+  // passed in between), a fresh disposable campaign is created and seeded on the new day and read again, once more at
+  // most: the date cannot change twice within one attempt.
+  type Seeded = { v: Values; id: string; page: string; body: { status: string; day: string; clickDays: number; missing: unknown; campaigns: { id: string }[] } };
+  async function seed(v: Values, id: string): Promise<Seeded | undefined> {
+    const day = asOf(await pageFor(call, operator));
+    await pool.query(`INSERT INTO marketing_campaign_clicks (campaign_id, day, clicks) SELECT $1::uuid, $2::date + d, c
+      FROM (VALUES (0, 3), (-29, 2), (-30, 5), (1, 7)) AS v(d, c)`, [id, day]);
+    const page = await pageFor(call, operator);
+    const json = await call(operator, { accept: "application/json" });
+    assert.equal(json.status, 200, "json: status");
+    const body = JSON.parse(json.text) as Seeded["body"];
+    return asOf(page) === day && body.day === day ? { v, id, page, body } : undefined;
+  }
+  let seeded = await seed(values, row!.id as string);
+  if (!seeded) {
+    const retry = { ...fresh("create-retry"), utmContent: values.utmContent };
+    assert.equal((await create(call, operator, retry)).status, 303, "fixture: a fresh campaign for the new Kuwait day");
+    seeded = await seed(retry, (await stored(retry.utmCampaign))[0]!.id as string);
+  }
+  assert.ok(seeded, "the clicks were read on the Kuwait day they were seeded for");
+  const { v, id, page, body } = seeded;
+  assert.ok(rowOf(page, v.utmCampaign).startsWith(`<tr>${cells(v, "12.500", 5, 10)}<td><details><summary>Edit</summary>`), "page: the row's values (escaped), investment and clicks, with an edit form");
+  assert.deepEqual(Object.fromEntries(form(page, "update", v.utmCampaign)), { action: "update", id, ...v, investment: "12.500" }, "page: the edit form carries the stored values");
+  assert.deepEqual(body.campaigns.find((c) => c.id === id), { id, ...v, investment: "12.500", retired: false, clicks: { recent: 5, total: 10 } }, "json: the campaign");
   assert.deepEqual([body.status, body.clickDays, body.missing], ["ok", 30, [{ label: "Signups", waitsOn: "attribution at signup, which the access lane holds" }, { label: "Revenue", waitsOn: "transfers from the pay lane" }]], "json: the click window and what is not available");
 
   // Values are trimmed, an empty optional field is stored as nothing, and an empty investment as 0.
