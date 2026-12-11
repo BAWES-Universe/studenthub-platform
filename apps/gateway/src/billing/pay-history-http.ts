@@ -15,7 +15,11 @@ import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
  * its own pager (`?legacy=n`), when the reads offer it. It is never merged into the native list, counts or pager, it has
  * no detail page, and the JSON list carries it only when asked for with `?legacy=n`. It is optional: when its read
  * fails, native pay still shows, with the earlier pay marked temporarily unavailable (never as no history), and JSON
- * that asked for it carries `legacy: { error: "legacy_pay_history_unavailable" }` beside the native page.
+ * that asked for it carries `legacy: { error: "legacy_pay_history_unavailable" }` beside the native page. A slow read
+ * counts as unavailable too: the response waits up to `LEGACY_READ_WAIT_MS` (two seconds) for it, then shows native pay
+ * with the earlier pay marked unavailable. That bounds the response only: the abandoned legacy query is not cancelled and
+ * keeps its connection from the reader pool that native pay shares, so the database side must be bounded too before
+ * the earlier pay is switched on.
  */
 export interface PayHistoryReads {
   list(personId: string, page: number): Promise<PayHistoryPage>;
@@ -40,6 +44,15 @@ export function createPayHistoryHttp(ports: { sessions: Pick<SessionStore, "get"
 }
 
 export const PAY_HISTORY_PATH = "/pay";
+/** The longest the list waits for the earlier pay before showing it as temporarily unavailable. */
+export const LEGACY_READ_WAIT_MS = 2000;
+
+/** The earlier pay read, or "unavailable" when it fails or takes longer than `waitMs`. */
+function legacyWithin(read: Promise<LegacyPayHistoryPage>, waitMs: number): Promise<LegacyPayHistoryPage | "unavailable"> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"unavailable">(resolve => { timer = setTimeout(() => resolve("unavailable"), waitMs); });
+  return Promise.race([read.catch((): "unavailable" => "unavailable"), late]).finally(() => clearTimeout(timer));
+}
 const LIST = /^\/pay\/?$/, DETAIL = /^\/pay\/([^/]+)$/;
 const LINE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const PAGE = /^[1-9][0-9]{0,5}$/;
@@ -107,7 +120,7 @@ function detailHtml(d: PayHistoryDetail): string {
 }
 
 /** Handles the pay history paths; false for any other path. */
-export async function handlePayHistory(req: IncomingMessage, res: ServerResponse, service: PayHistoryHttp | undefined): Promise<boolean> {
+export async function handlePayHistory(req: IncomingMessage, res: ServerResponse, service: PayHistoryHttp | undefined, options: { legacyWaitMs?: number } = {}): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://gateway.invalid");
   const list = LIST.test(url.pathname), detail = DETAIL.exec(url.pathname);
   if (!list && !detail) return false;
@@ -135,9 +148,9 @@ export async function handlePayHistory(req: IncomingMessage, res: ServerResponse
     const [page, legacy] = await Promise.all([
       service.list(viewer, raw === null ? 1 : Number(raw)),
       // The page shows the earlier pay whenever it is wired; JSON carries it only when asked for, so its shape is unchanged.
-      // The earlier pay is optional: a failed read never takes native pay down with it.
+      // The earlier pay is optional: a failed read never takes native pay down, and a slow one delays it by two seconds at most.
       service.legacyList && (html || rawLegacy !== null)
-        ? service.legacyList(viewer, legacyPage).catch((): "unavailable" => "unavailable") : Promise.resolve<LegacyState>(null),
+        ? legacyWithin(service.legacyList(viewer, legacyPage), options.legacyWaitMs ?? LEGACY_READ_WAIT_MS) : Promise.resolve<LegacyState>(null),
     ]);
     if (!html) return json(res, 200, legacy === "unavailable" ? { ...page, legacy: { error: "legacy_pay_history_unavailable" } } : legacy ? { ...page, legacy } : page);
     writeHtml(res, 200, pageDocument("My pay", listHtml(page, legacy, legacyPage)), { "cache-control": "no-store" });

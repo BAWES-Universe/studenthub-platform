@@ -57,6 +57,21 @@ const mutations = [
       "if (false)\n                return \"request_not_accepted\";\n            const step ="]]],
   ["a suggestion receipt names its refs", "a receipt carries a ref, a name or a text", HELD, planner("suggestions"),
     [["issues[i.code] = (issues[i.code] ?? 0) + 1;", "issues[i.legacyRef] = (issues[i.legacyRef] ?? 0) + 1;"]]],
+  // Stories (S1): on the accepted card and its own request only, opaque, never sent.
+  ["an imported story is sent", "nothing sent, announced or logged: public.recruit_outbox", DRY, store,
+    [["await client.query(`INSERT INTO recruit_legacy_stories(",
+      "await client.query(\"INSERT INTO recruit_outbox(kind, recipient_principal_id, request_id, subject_id, dedupe_key) VALUES('invitation.sent', (SELECT id FROM principals ORDER BY id LIMIT 1), $1, gen_random_uuid(), $2)\", [card.request_id, `mut:${row.legacyUuid}`]);\n            await client.query(`INSERT INTO recruit_legacy_stories("]]],
+  ["the story planner plans past an unaccepted card", "every R1 child is held by its planner, down the chain", HELD, planner("stories"),
+    [["const card = cards.get(cardUuid);\n        if (!card)\n            return report(legacyRef, \"unresolved_card\");",
+      "const card = cards.get(cardUuid) ?? { digest: \"0\".repeat(64), requestUuid: String(row.request_uuid), requestDigest: requests.get(String(row.request_uuid)) };\n        if (!card)\n            return report(legacyRef, \"unresolved_card\");"]]],
+  ["a changed story is taken as unchanged", "R2's changed story is held as a conflict", HELD, planner("stories"),
+    [["digestOf({ revision: RECRUIT_STORY_REVISION, ...base })", "digestOf({ revision: RECRUIT_STORY_REVISION, ...base, legacyStatus: 0 })"]]],
+  ["story reconciliation forgets reported stories", "reported first-run children are kept and held: stories", HELD, store,
+    [["return this.#reconcile(planned, reported, rows, sameStory);", "return this.#reconcile(planned, [], rows, sameStory);"]]],
+  ["the store takes a story on an unaccepted card", PARENT_HELD, HELD, store,
+    [["if (card.legacy_digest !== row.cardDigest)\n                return \"card_not_accepted\";", "if (false)\n                return \"card_not_accepted\";"]]],
+  ["a story receipt names its refs", "a receipt carries a ref, a name or a text", HELD, planner("stories"),
+    [["issues[i.code] = (issues[i.code] ?? 0) + 1;", "issues[i.legacyRef] = (issues[i.legacyRef] ?? 0) + 1;"]]],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite], { encoding: "utf8", timeout: 300_000 });

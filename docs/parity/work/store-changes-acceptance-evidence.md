@@ -50,13 +50,12 @@ It has the same shape as the O-11, M-03, C-10 to C-13 and A-12/A-13 acceptance e
 7. **Denied paths** (`WORK_STORE_CHANGES_ACCEPT_DENIED`):
    - **Reading the page:**
      - Other Co's owner and Amal get the 403 "Not yours to review" page.
+     - Ali, Avenues' manager in the same company, gets exactly the same 403 page as Other Co's owner, byte for byte. It names no store, so "Marina" never appears, and none of Marina's requests do either: no Badr, no note, no answer. `PlacementService.requestsFor` answers "no reach" for a store in their company that they don't manage, as it does for any outsider.
      - Signed out and an unknown session get the 401 sign-in page.
      - A store that doesn't exist gets 404.
      - A post to `/assignment-changes/decide` gets 404 "Page not found".
-   - **Observed, not judged here:** Ali, Avenues' manager in the same company, gets Marina's page with 200 and "No requests for this store yet.". `PlacementService.requestsFor` answers an empty list for a store in their company that they don't manage. None of Marina's requests appear: no Badr, no note, no answer.
    - **Asking:**
-     - Other Co's owner and Amal get the 403 review page.
-     - Ali gets 403 with "You can't ask for people at this store."
+     - Other Co's owner, Amal and Ali get the 403 review page.
      - A person who doesn't exist gets 400 "We couldn't find that person."
      - A blank ID gets 400 "Check the person's StudentHub ID and the note."
    - **Cancelling:**
@@ -66,13 +65,12 @@ It has the same shape as the O-11, M-03, C-10 to C-13 and A-12/A-13 acceptance e
      - Other Co's owner gets the 403 review page.
    - **Cross-site:** a cross-site post gets 403 "Request refused".
    - **Nothing changed:** the fixture's two requests are as they were. The hashes of the seven watched tables (`work_assignment_requests`, `work_assignments`, `work_events`, `notifications`, `principals`, `grants`, `login_sessions`) are unchanged across every denied call.
-   - **Whole-page checks:** every page in this file is read through the suite's `page` helper, except the cross-site refusal. The helper checks the whole response: status, `no-store`, and no trace of Avenues' request (Kim, its note) or of Other Co's shop. Ali's pages are also checked for no trace of Badr's request. The cross-site refusal is checked for its 403 status and heading only.
+   - **Whole-page checks:** every page in this file is read through the suite's `page` helper, except the cross-site refusal. The helper checks the whole response: status, `no-store`, and no trace of Avenues' request (Kim, its note) or of Other Co's shop. Ali's pages are also checked for no trace of Badr's request or of Marina's name. The cross-site refusal is checked for its 403 status and heading only.
 8. **Switched off** (`WORK_STORE_CHANGES_ACCEPT_OFF`): with `WORK_LANE_ENABLED` unset, Mona gets 503 "Work is unavailable" and nothing of the requests.
 9. **Existing paths, run unchanged:** `apps/gateway/test/work-review-pages.test.ts`.
 10. **Still needed:**
     - legacy parity against legacy's store assignment request screens on real rows;
     - a paused person, a removed store, and an Arabic reader;
-    - a decision on whether a sibling store's manager should get Marina's page at all (observed above);
     - the imported data shape, a real browser check, and the operator's sign-off for the release row.
 
 ## Output and run
@@ -93,6 +91,7 @@ It has the same shape as the O-11, M-03, C-10 to C-13 and A-12/A-13 acceptance e
     - record the company's owner as the requester;
     - take a second waiting request for the same person;
     - show a sibling store's requests to its manager;
+    - give a sibling store's manager an empty page;
     - let any company ask for people at any store;
     - let a store manager cancel any store's request;
     - cancel an answered request;
@@ -102,5 +101,5 @@ It has the same shape as the O-11, M-03, C-10 to C-13 and A-12/A-13 acceptance e
 - **Commands,** with a disposable local PostgreSQL 17:
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-work-store-changes-acceptance.test.js`: 3/3
-  - `DATABASE_URL=… node packages/db/test/work-store-changes-acceptance-mutations.mjs`: 12/12 killed, control not counted, no leftover database
-- **Scope:** no product source, routes, wiring, packages or matrix row changed. No production data, credentials or hosts are used.
+  - `DATABASE_URL=… node packages/db/test/work-store-changes-acceptance-mutations.mjs`: 13/13 killed, control not counted, no leftover database
+- **Scope:** one product authorization result changes: `requestsFor` in `packages/work/src/placement.ts` now answers undefined for a manager outside the requested store, so the page gives the ordinary 403 denial view. No routes, wiring or matrix row changed. No production data, credentials or hosts are used, and this is no live access proof.

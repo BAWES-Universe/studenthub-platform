@@ -489,7 +489,8 @@ export class PlacementService {
       const managed = [...new Set((await this.#managed(actorId)).filter((m) => m.orgId === orgId).map((m) => m.storeId.toLowerCase()))];
       if (managed.length === 0) return undefined;
       storeIds = storeId === undefined ? managed : managed.filter((s) => s === storeId);
-      if (storeIds.length === 0) return [];
+      // A manager of another store in the company has no reach here: the same answer as any outsider.
+      if (storeIds.length === 0) return undefined;
     }
     return this.#store.listRequests({ orgIds: [orgId], includeSubtree: reach === "subtree", ...(storeIds ? { storeIds } : {}), ...(options.status ? { status: options.status } : {}) });
   }

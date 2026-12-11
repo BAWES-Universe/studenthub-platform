@@ -1,0 +1,86 @@
+# A-07 reference data, the tag catalogue: synthetic acceptance evidence
+
+This is synthetic acceptance evidence for one built journey, run against fixtures. It is **not release verification**. Row A-07 stays "built" in the release matrix until the separate release check signs it off.
+
+The suite was built by the box (#929). This note and the mutation harness were added afterwards. Neither changes the suite.
+
+## Template
+
+1. **Journey and row:** the operator's reference data pages, `/reference-data/:catalogue` with `/:id`, `/preview` and `/confirm`. Operator staff or an admin add an entry, change it or remove it. They review the change and confirm it with the signed intent the review page carries.
+   - **Rows covered:** A-07, for the `tag` catalogue only. The tests are `REFDATA_ACCEPT_ADD_PREVIEW_STORES_NOTHING`, `REFDATA_ACCEPT_ADD_CONFIRM_ONCE`, `REFDATA_ACCEPT_CHANGE_REMOVE`, `REFDATA_ACCEPT_DENIED`, `REFDATA_ACCEPT_STALE` and `REFDATA_ACCEPT_ORIGIN`. No other catalogue is exercised: countries, currencies, banks, brands, malls, universities, majors, degrees, degree groups and areas are not covered.
+2. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
+3. **Named reviewer:** GPT Dot (#393).
+4. **Real entry point:** `createGatewayServer(...)` with `createRuntimeLoginFromEnv(env).application` (`SAFE_WRITE_SIGNING_KEY` set) and `createRuntimeCatalogueFromEnv(env).service`, over a migrated PostgreSQL database.
+   - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`.
+   - The admin is the database's root admin (StudentHub `admin`, scope `subtree`). If the database has no root admin, one is made. If its root admin has another scope, setup stops.
+   - Each test uses entries with fresh random names and codes. The hidden intent is read from the review page's HTML.
+
+## What the journeys assert
+
+5. **Add preview** (`REFDATA_ACCEPT_ADD_PREVIEW_STORES_NOTHING`):
+   - The Tags list page has the add form.
+   - The review page says "Add this entry to Tags.", shows the name and the code in capitals, and carries only the signed `intent`.
+   - Nothing is stored.
+6. **Add confirm** (`REFDATA_ACCEPT_ADD_CONFIRM_ONCE`):
+   - Confirming answers 303 to the list. Exactly one `tag` row is written:
+     - the code in capitals and the name's lowercase sort key;
+     - active, with no removal time;
+     - written by the admin: created and updated by the hash of the admin's id.
+   - The entry's page shows its name, code, "Active" and the change and removal forms.
+   - The name appears exactly once across the list's pages.
+   - Confirming the same review again answers 303 and writes nothing.
+   - Adding the same name in capitals is refused with 409 "Tags already has an entry with that name." and writes nothing.
+7. **Change and remove by operator staff** (`REFDATA_ACCEPT_CHANGE_REMOVE`):
+   - Staff use the entry page's change form. The review shows the old and new name.
+   - The confirm answers 303 to the entry. The row has the new name and code, a later update time and staff as the last writer, and keeps its creator.
+   - The removal review names the entry and its code. Confirming it answers 303 to the list.
+   - The row is kept: it is marked deleted and given a removal time.
+   - The entry's page shows "Removed" with no forms. A change preview for it answers 404.
+   - The same name can then be added again, as a new row.
+8. **Denied** (`REFDATA_ACCEPT_DENIED`):
+   - A company's admin and a person with no grant get 404 on the list, the preview and the confirm.
+   - Another operator staff member, and the same admin in another session, confirming the admin's review get 400 "This review has expired or was not made by you here."
+   - A signed-out caller gets 401 on all three.
+   - None of these write anything. The admin's own confirm then writes exactly one row.
+9. **Stale** (`REFDATA_ACCEPT_STALE`):
+   - A change reviewed before another change was confirmed answers 409 "The entry changed while you were reviewing." A removal reviewed before a change answers the same. Neither writes anything.
+   - Two changes confirmed at once give one 303 and one 409. The row holds the winner's name.
+10. **Origin** (`REFDATA_ACCEPT_ORIGIN`): a preview or confirm from another origin, or marked `sec-fetch-site: cross-site`, answers 403 "Reference data must be changed from StudentHub itself." and writes nothing.
+
+## Output and run
+
+- Test: `packages/db/test/postgres-reference-data-acceptance.test.ts` (tokens `REFDATA_ACCEPT_*`), in the existing `npm run test:db` group. This note doesn't change it.
+- Mutations: `packages/db/test/reference-data-acceptance-mutations.mjs` (discovered as a DB mutation script). Its classifier, alone gate and control run are the same as the A-06 harness (`access/company-admin-status-acceptance-evidence.md`):
+  - #934 classification;
+  - each kill pinned to part of the assertion's own error text and to the built suite line it must be raised on, read from the failure's stack;
+  - every child run on a new database of its own, dropped afterwards.
+  - Each SQL mutant keeps every bind parameter in use, so the statement still runs and the kill comes from the changed meaning, not from a broken query.
+  - Nineteen mutants, all killed (run by the author, locally):
+    - the review shows no code;
+    - the name is stored without its lowercase sort key;
+    - the writer is recorded by session, not person;
+    - a confirmed add review confirmed again is refused;
+    - staff may not write reference data (the catalogue refuses, so the confirm answers 503);
+    - a change returns to the list;
+    - a change keeps the last writer;
+    - a change keeps the version;
+    - the removal review names no code;
+    - a removal records no removal time (the table's check refuses the row, so the confirm answers 503);
+    - a removed entry reads as active;
+    - a removed entry keeps its forms;
+    - a stale change is written;
+    - a stale removal is written;
+    - a review is taken from another session;
+    - a company's admin opens reference data;
+    - a signed-out request reads as not found;
+    - another origin is taken;
+    - a cross-site fetch is taken.
+- Baseline: one `dbMutationTests` entry in `tools/test-runner/baseline.json`. The suite already had its `dbTests` entry.
+
+## Still needed
+
+- every catalogue other than `tag`: countries, currencies (with their details), banks (with payment details), brands, malls, universities, majors, degrees, degree groups and areas;
+- the reference data index page and the 503 page;
+- legacy parity: legacy reference rows compared with the catalogue;
+- a real browser check;
+- the operator's sign-off for the release row.
