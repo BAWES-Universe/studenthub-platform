@@ -12,42 +12,47 @@ import { interviewCounts, interviewParents, planInterviews } from "../../../tool
 import { jobAreaKey, jobCounts, jobInterestParents, planJobInterests, planJobs } from "../../../tools/legacy-import/src/recruit-jobs.js";
 import { checklistCounts, checklistParents, planChecklist } from "../../../tools/legacy-import/src/recruit-checklist.js";
 import { checklistTickCounts, planChecklistTicks } from "../../../tools/legacy-import/src/recruit-checklist-ticks.js";
+import { planStories, storyCounts, storyHeldUuids, storyParents } from "../../../tools/legacy-import/src/recruit-stories.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Restart safety for the recruit import chain (the recruit twin of M-7), on synthetic rows only. It is not a host or
 // process restart: each journey stops the first chain run part way, inside this test process, then runs the whole
 // chain again from the start:
-//   - stopped between slices (after suggestions), or inside a batch (one interview's insert throws an error the store
-//     does not map, so that whole batch rolls back), the database holds only the slices that finished, each whole;
+//   - stopped between slices (after suggestions), or inside a batch (one story's or one interview's insert throws an
+//     error the store does not map, so that whole batch rolls back), the database holds only the slices that finished,
+//     each whole;
 //   - the re-run writes the rest, finds every earlier row unchanged, and meets no conflict and no refusal;
-//   - the tables of the original ten slices (not S1 stories) then match a twin database that ran the chain once
+//   - the tables of all eleven slices (S1 stories included) then match a twin database that ran the chain once
 //     without stopping, row for row;
 //   - after the re-run converges, the rows of every other public table (as pg_tables lists them) are what they were
 //     before the first run, and a third run changes no row of any public table. Rows only: no schema, sequence or
 //     catalog state is compared.
 // The twin comparison writes each import row's id, which the store draws at random, as that row's legacy uuid wherever
 // it appears, and leaves out only the one column the database fills from its own clock on an imported row (a tick's
-// imported_at; the name is asserted). Every other column of the import tables is compared as text.
+// imported_at and a story's imported_at; the names are asserted). Every other column of the import tables is compared as text.
 // Each run, stopped or twin, uses a database of its own (helpers/isolated-import-database): created, migrated, proven
 // fresh, used for every connection and dropped afterwards. Both are seeded with the same fixed ids. Test-only: no
 // planner, store or migration is changed; the stop is the test ending the run, or a wrapped pool connection that
-// fails one statement. Named postgres-* so test:db runs it in the serial lane. Story rows (S1) are not in this chain.
+// fails one statement. Named postgres-* so test:db runs it in the serial lane. Stories (S1) hang off the accepted cards,
+// with recruiters from a seeded staff map (no M-5 resolver is exercised).
 
 const URL = process.env.DATABASE_URL ?? "";
 const TODAY = "2026-12-11";
 const OPS = "restart-ops", ORG = "restart-org", AREA = "4f1d6a52-0c1e-4f7a-9d3b-2a8e5c7b9d01";
 const PEOPLE = new Map([["41", "restart-person-41"], ["42", "restart-person-42"], ["43", "restart-person-43"]]);
+/** Legacy staff id to principal, seeded here in place of the M-5 staff resolver: the recruiter a story names. */
+const STAFF = new Map([["9", "restart-staff-9"]]);
 type Row = Record<string, unknown>;
 
 /** The tables the recruit import store writes, each with the column that holds its legacy uuid. */
 const IMPORT_TABLES: Record<string, string> = {
   "public.recruit_checklist_items": "legacy_uuid", "public.recruit_fulltimers": "legacy_fulltimer_uuid", "public.recruit_interviews": "legacy_interview_uuid",
   "public.recruit_invitations": "legacy_invitation_uuid", "public.recruit_job_applications": "legacy_job_interest_uuid", "public.recruit_jobs": "legacy_job_uuid",
-  "public.recruit_legacy_checklist_ticks": "legacy_note_uuid", "public.recruit_pipeline_cards": "legacy_suggestion_uuid",
+  "public.recruit_legacy_checklist_ticks": "legacy_note_uuid", "public.recruit_legacy_stories": "legacy_story_uuid", "public.recruit_pipeline_cards": "legacy_suggestion_uuid",
   "public.recruit_request_applications": "legacy_application_uuid", "public.recruit_requests": "legacy_request_uuid",
 };
 /** On an imported row, the only column the database fills from its own clock: every other time comes from legacy. */
-const CLOCK_ONLY: Record<string, string[]> = { "public.recruit_legacy_checklist_ticks": ["imported_at"] };
+const CLOCK_ONLY: Record<string, string[]> = { "public.recruit_legacy_checklist_ticks": ["imported_at"], "public.recruit_legacy_stories": ["imported_at"] };
 
 /** The same synthetic legacy rows on every call: two requests, each with children in every slice. */
 function legacy() {
@@ -70,6 +75,15 @@ function legacy() {
       { suggestion_uuid: "sg-restart-1", request_uuid: R1, candidate_id: 41, fulltimer_uuid: null, suggestion_status: 1, suggestion_datetime: "2024-03-02 10:00:00" },
       { suggestion_uuid: "sg-restart-2", request_uuid: R1, candidate_id: null, fulltimer_uuid: F1, suggestion_status: 3, suggestion_datetime: "2024-03-02 11:00:00" },
       { suggestion_uuid: "sg-restart-3", request_uuid: R2, candidate_id: 42, fulltimer_uuid: null, suggestion_status: 2, suggestion_datetime: "2024-03-02 12:00:00" },
+    ] as Row[],
+    // One story on each card: a recruiter in the seeded staff map (as a number and as digits), and none.
+    stories: [
+      { story_uuid: "st-restart-1", request_uuid: R1, suggestion_uuid: "sg-restart-1", staff_id: 9, story_status: 2, story_time_spent: 30, number_of_employees: 2, is_old: 0,
+        story_created_at: "2024-03-02 10:30:00", story_last_updated_at: "2024-03-03 09:00:00" },
+      { story_uuid: "st-restart-2", request_uuid: R1, suggestion_uuid: "sg-restart-2", staff_id: null, story_status: 0, story_time_spent: null, number_of_employees: null, is_old: 1,
+        story_created_at: "2024-03-02 11:30:00", story_last_updated_at: null },
+      { story_uuid: "st-restart-3", request_uuid: R2, suggestion_uuid: "sg-restart-3", staff_id: "9", story_status: "5", story_time_spent: "45", number_of_employees: "1", is_old: null,
+        story_created_at: "2024-03-02 12:30:00", story_last_updated_at: "2024-03-04 08:00:00" },
     ] as Row[],
     invitations: [R1, R2].map((r, i) => ({
       invitation_uuid: `iv-restart-${i + 1}`, request_uuid: r, candidate_id: i ? 41 : 42, invitation_status: 1, invitation_seen_in: null, invitation_app_seen_at: null,
@@ -106,7 +120,7 @@ function legacy() {
 }
 type Sources = ReturnType<typeof legacy>;
 /** Strings that must never appear in a receipt. */
-const SECRETS = ["restart-", ORG, OPS, ...PEOPLE.values(), "Import Test", "Front till", "KWD an hour", "never copied", "secret", "+96550000042", "cv/test.pdf"];
+const SECRETS = ["restart-", ORG, OPS, ...PEOPLE.values(), ...STAFF.values(), "Import Test", "Front till", "KWD an hour", "never copied", "secret", "+96550000042", "cv/test.pdf"];
 
 /** A fresh database of this test's own, seeded with the same fixed ids every time: the operator, one company, three people and one area. */
 async function seeded(t: TestContext, label: string): Promise<IsolatedImportDatabase> {
@@ -119,6 +133,10 @@ async function seeded(t: TestContext, label: string): Promise<IsolatedImportData
   for (const id of PEOPLE.values()) {
     await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` }));
     await authz.grantMany(id, [{ orgId: OPS, role: "candidate", scope: "self" }]);
+  }
+  for (const id of STAFF.values()) {
+    await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` }));
+    await authz.grantMany(id, [{ orgId: OPS, role: "staff", scope: "subtree" }]);
   }
   await db.pool.query(`INSERT INTO catalogue_items(id, catalogue_type, name, normalized_name, code, status, created_by_ref, updated_by_ref, created_at, updated_at)
     VALUES($1, 'area', 'Import Test Area Restart', 'Import Test Area Restart', NULL, 'active', $2, $2, now(), now())`, [AREA, "c".repeat(64)]);
@@ -140,7 +158,7 @@ const recCounts = (r: RecruitImportReconciliation) => ({
   missing: r.missing.length, changed: r.changed.length, extra: r.extra.length, held: r.held.length, edited: r.edited.length,
   receiptMatchesPlan: r.receiptMatchesPlan, liveMatchesPlan: r.liveMatchesPlan,
 });
-const SLICES = ["requests", "fulltimers", "suggestions", "invitations", "applications", "interviews", "jobs", "interests", "steps", "ticks"] as const;
+const SLICES = ["requests", "fulltimers", "suggestions", "stories", "invitations", "applications", "interviews", "jobs", "interests", "steps", "ticks"] as const;
 type Slice = typeof SLICES[number];
 class Stopped extends Error {}
 
@@ -156,6 +174,8 @@ async function chain(store: PostgresRecruitImportStore, s: Sources, stopAfter?: 
   done("fulltimers", await store.importFulltimers(fulltimers.fulltimers));
   const suggestions = planSuggestions(s.suggestions, PEOPLE, suggestionParents(okRequests, accepted(fulltimers.fulltimers, writes.fulltimers!)));
   done("suggestions", await store.importSuggestions(suggestions.suggestions));
+  const stories = planStories(s.stories, storyParents(accepted(suggestions.suggestions, writes.suggestions!)), requestMap, { principals: STAFF });
+  done("stories", await store.importStories(stories.stories));
   const invitations = planInvitations(s.invitations, PEOPLE, invitationParents(okRequests));
   done("invitations", await store.importInvitations(invitations.invitations));
   const applications = planApplications(s.applications, PEOPLE, applicationParents(okRequests));
@@ -171,11 +191,12 @@ async function chain(store: PostgresRecruitImportStore, s: Sources, stopAfter?: 
   const ticks = planChecklistTicks(s.notes, requestMap, checklistParents(accepted(steps.steps, writes.steps!)));
   done("ticks", await store.importChecklistTicks(ticks.ticks));
 
-  const plans = { requests, fulltimers, suggestions, invitations, applications, interviews, jobs, interests, steps, ticks };
+  const plans = { requests, fulltimers, suggestions, stories, invitations, applications, interviews, jobs, interests, steps, ticks };
   const recs = {
     requests: await store.reconcileRequests(requests.requests, reported(requests.issues)),
     fulltimers: await store.reconcileFulltimers(fulltimers.fulltimers, reported(fulltimers.issues)),
     suggestions: await store.reconcileSuggestions(suggestions.suggestions, reported(suggestions.issues)),
+    stories: await store.reconcileStories(stories.stories, storyHeldUuids(stories)),
     invitations: await store.reconcileInvitations(invitations.invitations, reported(invitations.issues)),
     applications: await store.reconcileApplications(applications.applications, reported(applications.issues)),
     interviews: await store.reconcileInterviews(interviews.interviews, reported(interviews.issues)),
@@ -186,14 +207,14 @@ async function chain(store: PostgresRecruitImportStore, s: Sources, stopAfter?: 
   };
   const issues = Object.fromEntries(SLICES.map((k) => [k, (plans[k] as { issues: readonly { code: string }[] }).issues.map((i) => i.code)]));
   const receipt = {
-    plan: { requests: requestCounts(requests), fulltimers: fulltimerCounts(fulltimers), suggestions: suggestionCounts(suggestions), invitations: invitationCounts(invitations),
+    plan: { requests: requestCounts(requests), fulltimers: fulltimerCounts(fulltimers), suggestions: suggestionCounts(suggestions), stories: storyCounts(stories), invitations: invitationCounts(invitations),
       applications: applicationCounts(applications), interviews: interviewCounts(interviews), jobs: jobCounts(jobs, interests), steps: checklistCounts(steps), ticks: checklistTickCounts(ticks) },
     write: Object.fromEntries(SLICES.map((k) => [k, tally(writes[k]!)])),
     reconciliation: Object.fromEntries(SLICES.map((k) => [k, recCounts(recs[k])])),
   };
   return { issues, receipt };
 }
-const SIZES: Record<Slice, number> = { requests: 2, fulltimers: 1, suggestions: 3, invitations: 2, applications: 2, interviews: 2, jobs: 2, interests: 2, steps: 2, ticks: 2 };
+const SIZES: Record<Slice, number> = { requests: 2, fulltimers: 1, suggestions: 3, stories: 3, invitations: 2, applications: 2, interviews: 2, jobs: 2, interests: 2, steps: 2, ticks: 2 };
 const CLEAN = { missing: 0, changed: 0, extra: 0, held: 0, edited: 0, receiptMatchesPlan: true, liveMatchesPlan: true };
 
 /** Every public table's rows as text, every column, sorted. */
@@ -223,6 +244,7 @@ async function twin(t: TestContext, label: string) {
   const { rows } = await db.pool.query<{ t: string; c: string }>(`SELECT format('%I.%I', table_schema, table_name) AS t, column_name::text AS c FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = ANY($1::text[]) AND column_default ~* 'clock_timestamp|now\\(' ORDER BY 1, 2`, [Object.keys(IMPORT_TABLES).map((x) => x.slice(7))]);
   assert.ok(rows.some((r) => r.t === "public.recruit_legacy_checklist_ticks" && r.c === "imported_at"), "a tick's import time is clock-filled");
+  assert.ok(rows.some((r) => r.t === "public.recruit_legacy_stories" && r.c === "imported_at"), "a story's import time is clock-filled");
   return comparable(db.pool);
 }
 
@@ -253,7 +275,8 @@ function countsOnly(receipt: unknown) {
     if (typeof v === "boolean") return;
     if (typeof v === "string") return assert.match(v, /^[a-z_]+$/, at);
     assert.ok(v && typeof v === "object" && !Array.isArray(v), at);
-    for (const [k, x] of Object.entries(v as Record<string, unknown>)) { assert.match(k, /^[A-Za-z_]+$/, at); walk(x, `${at}.${k}`); }
+    // A raw legacy story status (0 to 7) is the one key that is not a word: only under byLegacyStatus.
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) { assert.match(k, at.endsWith(".byLegacyStatus") ? /^[0-7]$/ : /^[A-Za-z_]+$/, at); walk(x, `${at}.${k}`); }
   };
   walk(receipt, "receipt");
 }
@@ -288,7 +311,8 @@ test("RECRUIT_RESTART_BETWEEN_SLICES: a run stopped after suggestions leaves the
   await assert.rejects(chain(store, legacy(), "suggestions"), (e) => e instanceof Stopped && e.message === "stopped after suggestions");
   assert.deepEqual(await counts(db.pool), {
     "public.recruit_checklist_items": 0, "public.recruit_fulltimers": 1, "public.recruit_interviews": 0, "public.recruit_invitations": 0, "public.recruit_job_applications": 0,
-    "public.recruit_jobs": 0, "public.recruit_legacy_checklist_ticks": 0, "public.recruit_pipeline_cards": 3, "public.recruit_request_applications": 0, "public.recruit_requests": 2,
+    "public.recruit_jobs": 0, "public.recruit_legacy_checklist_ticks": 0, "public.recruit_legacy_stories": 0, "public.recruit_pipeline_cards": 3, "public.recruit_request_applications": 0,
+    "public.recruit_requests": 2,
   }, "the stopped run holds exactly the finished slices");
   const mine = await comparable(db.pool);
   for (const n of ["public.recruit_requests", "public.recruit_fulltimers", "public.recruit_pipeline_cards"]) {
@@ -310,7 +334,29 @@ test("RECRUIT_RESTART_INSIDE_BATCH: an interview insert that fails part way roll
   assert.deepEqual([firstInsert, attempts], [["in-restart-1", "in-restart-2"], 1], "the first interview was inserted before the second one failed");
   assert.deepEqual(await counts(db.pool), {
     "public.recruit_checklist_items": 0, "public.recruit_fulltimers": 1, "public.recruit_interviews": 0, "public.recruit_invitations": 2, "public.recruit_job_applications": 0,
-    "public.recruit_jobs": 0, "public.recruit_legacy_checklist_ticks": 0, "public.recruit_pipeline_cards": 3, "public.recruit_request_applications": 2, "public.recruit_requests": 2,
+    "public.recruit_jobs": 0, "public.recruit_legacy_checklist_ticks": 0, "public.recruit_legacy_stories": 3, "public.recruit_pipeline_cards": 3, "public.recruit_request_applications": 2,
+    "public.recruit_requests": 2,
   }, "the failed batch left no interview, and every slice before it is whole");
-  await restartConverges(db, new PostgresRecruitImportStore({ pool: db.pool }), ["requests", "fulltimers", "suggestions", "invitations", "applications"], seed, expected);
+  await restartConverges(db, new PostgresRecruitImportStore({ pool: db.pool }), ["requests", "fulltimers", "suggestions", "stories", "invitations", "applications"], seed, expected);
+});
+
+test("RECRUIT_RESTART_INSIDE_STORIES: a story insert that fails part way rolls back the whole story batch, keeps the cards and every earlier slice whole, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
+  const expected = await twin(t, "rrtwinc");
+  const db = await seeded(t, "rrstories");
+  const seed = without(await exact(db.pool), Object.keys(IMPORT_TABLES));
+  // The second story's insert fails, after the first story's insert has run in the same transaction.
+  const inserts: string[] = [];
+  const failing = failingOn(db.pool, (sql, params) => {
+    if (!sql.includes("INSERT INTO recruit_legacy_stories")) return false;
+    inserts.push(String(params.find((p) => String(p).startsWith("st-restart-"))));
+    return params.includes("st-restart-2");
+  });
+  await assert.rejects(chain(new PostgresRecruitImportStore({ pool: failing }), legacy()), (e) => (e as Error).message === "interrupted inside the batch");
+  assert.deepEqual(inserts, ["st-restart-1", "st-restart-2"], "the first story was inserted before the second one failed");
+  assert.deepEqual(await counts(db.pool), {
+    "public.recruit_checklist_items": 0, "public.recruit_fulltimers": 1, "public.recruit_interviews": 0, "public.recruit_invitations": 0, "public.recruit_job_applications": 0,
+    "public.recruit_jobs": 0, "public.recruit_legacy_checklist_ticks": 0, "public.recruit_legacy_stories": 0, "public.recruit_pipeline_cards": 3, "public.recruit_request_applications": 0,
+    "public.recruit_requests": 2,
+  }, "the failed story batch left no story, and every slice before it is whole");
+  await restartConverges(db, new PostgresRecruitImportStore({ pool: db.pool }), ["requests", "fulltimers", "suggestions"], seed, expected);
 });

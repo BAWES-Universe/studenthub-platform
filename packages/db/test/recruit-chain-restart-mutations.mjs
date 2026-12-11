@@ -13,7 +13,7 @@ const planner = (slice) => built(`tools/legacy-import/src/recruit-${slice}.js`);
 const store = new URL("../dist/recruit/import-store.js", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-recruit-chain-restart.test.js");
 const suite = fileURLToPath(suiteUrl);
-const BETWEEN = "RECRUIT_RESTART_BETWEEN_SLICES", INSIDE = "RECRUIT_RESTART_INSIDE_BATCH";
+const BETWEEN = "RECRUIT_RESTART_BETWEEN_SLICES", INSIDE = "RECRUIT_RESTART_INSIDE_BATCH", STORIES = "RECRUIT_RESTART_INSIDE_STORIES";
 const RERUN = "the re-run finds the finished slices unchanged, writes the rest, and meets no conflict or refusal";
 const unchangedIn = (table, key) => `"SELECT legacy_digest FROM ${table} WHERE ${key} = $1", [row.legacyUuid]);\n                if (held[0]) {\n                    if (held[0].legacy_digest === row.digest)`;
 const INTERVIEW_VALUES = "VALUES($1::uuid, $2::uuid, $3::timestamptz, $4, $5, $6, $7::smallint, $8::timestamptz, $9::timestamptz)";
@@ -23,7 +23,9 @@ const mutations = [
     [[unchangedIn("recruit_requests", "legacy_request_uuid"), unchangedIn("recruit_requests", "legacy_request_uuid").replace("if (held[0].legacy_digest === row.digest)", "if (false)")]]],
   ["a re-run takes a finished application as a conflict", "the re-run plans every slice whole", INSIDE, store,
     [[unchangedIn("recruit_request_applications", "legacy_application_uuid"), unchangedIn("recruit_request_applications", "legacy_application_uuid").replace("if (held[0].legacy_digest === row.digest)", "if (false)")]]],
-  ["a suggestion's digest changes from run to run", RERUN, INSIDE, planner("suggestions"),
+  // With stories in the chain, a suggestion conflict leaves its stories without an accepted card, so the re-run's plan is
+  // the first assertion this mutant breaks.
+  ["a suggestion's digest changes from run to run", "the re-run plans every slice whole", INSIDE, planner("suggestions"),
     [["planned.push({ ...body, digest: digestOf(body) });", "planned.push({ ...body, digest: digestOf({ ...body, at: process.hrtime.bigint().toString() }) });"]]],
   ["an imported request takes its creation time from the clock", "public.recruit_requests already matches the twin after the stop", BETWEEN, store,
     [["coalesce($18::timestamptz, clock_timestamp()), coalesce($19::timestamptz, $18::timestamptz, clock_timestamp()))", "clock_timestamp(), coalesce($19::timestamptz, $18::timestamptz, clock_timestamp()))"]]],
@@ -41,6 +43,19 @@ const mutations = [
       "const { rows: held } = await client.query(`SELECT legacy_digest FROM ${table} WHERE ${key} = $1`, [row.legacyUuid]);\n                if (held[0]) {\n                    if (held[0].legacy_digest === row.digest)\n                        inserted++;"]]],
   ["a checklist receipt names a step", "a receipt carries a ref, a name or a text", INSIDE, planner("checklist"),
     [["const counts = { planned: plan.steps.length, unaccounted: plan.unaccounted };", "const counts = { planned: plan.steps.length, unaccounted: plan.unaccounted, first: plan.steps[0]?.legacyUuid };"]]],
+  // Stories (S1).
+  ["a failed story batch keeps the rows before the failure", "the failed story batch left no story, and every slice before it is whole", STORIES, store,
+    [(text) => {
+      const at = text.indexOf("async #importBatch(");
+      const from = 'await client.query("ROLLBACK").catch(() => undefined);';
+      const end = text.indexOf(from, at);
+      assert.ok(at >= 0 && end > at, "mutation binds: the shared batch writer's rollback");
+      return `${text.slice(0, end)}await client.query("COMMIT").catch(() => undefined);${text.slice(end + from.length)}`;
+    }]],
+  ["a story's digest changes from run to run", RERUN, INSIDE, planner("stories"),
+    [["digestOf({ revision: RECRUIT_STORY_REVISION, ...base })", "digestOf({ revision: RECRUIT_STORY_REVISION, ...base, at: process.hrtime.bigint().toString() })"]]],
+  ["a story receipt names a story", "a receipt carries a ref, a name or a text", INSIDE, planner("stories"),
+    [["byLegacyStatus[String(s.legacyStatus)] = (byLegacyStatus[String(s.legacyStatus)] ?? 0) + 1;", "byLegacyStatus[s.legacyUuid] = (byLegacyStatus[s.legacyUuid] ?? 0) + 1;"]]],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite], { encoding: "utf8", timeout: 300_000 });
@@ -94,7 +109,7 @@ async function mutate(file, edits, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 2$/m);
+assert.match(baseline.stdout, /^# pass 3$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name). Otherwise a journey
 // that depends on another test's leftovers would fail by itself and every mutant scored against it would count as a
 // kill for the wrong reason.
@@ -123,5 +138,5 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 2$/m, "the restored suite runs both journeys");
+assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs all three journeys");
 process.stdout.write(`${mutations.length}/${mutations.length} recruit chain restart mutations killed\n`);
