@@ -182,6 +182,7 @@
     "dist/packages/db/test/postgres-import-m5-pay-dry-run.test.js",
     "dist/packages/db/test/postgres-import-m5-staff-dry-run.test.js",
     "dist/packages/db/test/postgres-import-recruit-chain-dry-run.test.js",
+    "dist/packages/db/test/postgres-import-write-restart-safety.test.js",
     "dist/packages/db/test/postgres-org-edit-acceptance.test.js",
     "dist/packages/db/test/postgres-org-interviews-acceptance.test.js",
     "dist/packages/db/test/postgres-org-notes-acceptance.test.js",
