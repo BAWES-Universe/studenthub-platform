@@ -15,8 +15,10 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // The real gateway (createGatewayServer over createRuntimeLoginFromEnv, cookie sessions in login_sessions, grants in
 // PostgreSQL) runs over a synthetic fixture in a database of its own. A person sees exactly their own live contexts,
 // selects each one and sees it as the active workspace; a revoked grant or a deleted organization drops out on the very
-// next request. Every refusal (no session, a malformed selection, someone else's or a forged context, another method, a
-// database that cannot be reached) is checked to answer exactly and to change nothing stored.
+// next request. Each refusal tested here (no session, a malformed selection, someone else's or a forged context, another
+// method, a database that cannot be reached) is checked for its status and the response fields named in the test, and
+// for leaving five tables unchanged: grants, authorization_mutation_audit, organization_deletions, login_sessions and
+// organizations. Nothing else is compared.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 /** This run's own database (helpers/isolated-import-database), set in before(); every connection uses only it. */
@@ -71,7 +73,7 @@ after(async () => {
 
 /**
  * The gateway over this run's own database; with `unreachable`, over a URL for the same database name on a port where no
- * PostgreSQL listens (127.0.0.1:1), so every query fails and nothing anywhere can be read or written.
+ * PostgreSQL listens (127.0.0.1:1), so its queries fail.
  */
 async function gateway(t: TestContext, unreachable = false) {
   const own = db!.own(URL), dead = new globalThis.URL(own);
@@ -84,9 +86,18 @@ async function gateway(t: TestContext, unreachable = false) {
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
     LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
   };
+  // Each resource's cleanup is registered as soon as it is acquired, so a later setup failure cannot leak it. The steps
+  // run in reverse order of acquisition; every step runs, and the first failure is rethrown.
+  const cleanups: Array<() => unknown> = [];
+  t.after(async () => {
+    let failure: unknown;
+    for (const step of cleanups.reverse()) { try { await step(); } catch (error) { failure ??= error; } }
+    if (failure !== undefined) throw failure;
+  });
   const runtime = createRuntimeLoginFromEnv(env)!;
+  cleanups.push(() => runtime.close());
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
-  t.after(async () => { server.closeAllConnections(); server.close(); await runtime.close(); });
+  cleanups.push(() => { server.closeAllConnections(); server.close(); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
@@ -129,7 +140,7 @@ function isPage(page: Answer, status: number, title: string, label: string) {
   assert.ok(page.text.includes(`<title>${title} · StudentHub</title>`), `${label}: ${title}`);
   assert.equal(page.headers.get("set-cookie"), null, `${label} sets no cookie`);
 }
-/** Everything a context request could change: every grant row, every audit row, deletions and sessions, whole and unfiltered. */
+/** The five compared tables, every row whole and unfiltered: grants, authorization audit, deletions, sessions and organizations. */
 async function stored() {
   const rows = async (sql: string) => (await pool.query<{ r: string }>(sql)).rows.map((row) => row.r);
   return {
@@ -206,7 +217,7 @@ test("CONTEXT_ACCEPT_NORMAL a person sees exactly their own live organizations a
   assert.deepEqual(await json(call, "lina", sel("late", "staff")), { status: 403, body: { error: "context_forbidden" } });
 });
 
-test("CONTEXT_ACCEPT_DENIED no session, a malformed selection, someone else's or a forged context, another method and an unreachable database each answer exactly and change nothing", async (t) => {
+test("CONTEXT_ACCEPT_DENIED no session, a malformed selection, someone else's or a forged context, another method and an unreachable database each answer as checked and leave the five compared tables unchanged", async (t) => {
   const call = await gateway(t);
   const before = await stored();
 
@@ -264,6 +275,7 @@ test("CONTEXT_ACCEPT_DENIED no session, a malformed selection, someone else's or
   isPage(down, 503, "Account access", "the database is down");
   assert.ok(down.text.includes("<h1>We couldn’t load that just now.</h1>") && !down.text.includes(WORD), "a private failure page with no organization");
 
-  // Nothing above wrote anything: every grant, audit, deletion, session and organization row is unchanged.
-  assert.deepEqual(await stored(), before, "no refusal changed anything stored");
+  // None of the refusals above changed a row of the five compared tables (grants, audits, deletions, sessions,
+  // organizations). No other table or side effect is compared.
+  assert.deepEqual(await stored(), before, "the five compared tables are unchanged by the refusals");
 });

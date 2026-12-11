@@ -19,6 +19,7 @@ The plan was proposed on #393 (comment 7609320075), in the same shape as the C-0
      - Every fixture write, the login store and the gateway use only that database's exact URL.
      - Teardown closes the login store and drops the database in a `finally`, so the database is dropped even if setup or the close fails.
      - Nothing in the shared database is read or written.
+   - **Cleanup:** each gateway registers its cleanup the moment a resource is acquired: the login runtime's close right after it is created, before the gateway is built, then the server's close. The steps run in reverse order, every step runs, and the first failure is rethrown.
    - **Organizations:**
      - Alpha, whose name carries markup, an ampersand and quotes;
      - Child, under Alpha;
@@ -71,7 +72,7 @@ The plan was proposed on #393 (comment 7609320075), in the same shape as the C-0
      - Lina selecting Beta.
    - **Other methods:** POST, PUT, DELETE, PATCH and HEAD on `/workspace`, and GET on `/workspace/`, each get 404 with the same bytes and content type as the gateway's wildcard for that method.
    - **Unreachable database:** the list and a selection get 503 `{"error":"context_unavailable"}` as JSON. As a page it is the private "We couldn’t load that just now." page, with no organization.
-   - **What is compared:** every row of `grants`, `authorization_mutation_audit`, `organization_deletions`, `login_sessions` and `organizations`, whole and unfiltered (`row::text`), is the same before and after the denied checks.
+   - **What is compared:** every row of `grants`, `authorization_mutation_audit`, `organization_deletions`, `login_sessions` and `organizations`, whole and unfiltered (`row::text`), is the same before and after the denied checks. No other table or side effect is compared. Each answer is checked only for the status and the response fields named above (body, content type, cache and vary headers where listed).
 
 ## Output and run
 
