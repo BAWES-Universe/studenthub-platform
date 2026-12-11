@@ -12,12 +12,12 @@ compiles them into `dist` (see the [compiler inputs](../../tsconfig.json)).
 
 | Export | Contract |
 | --- | --- |
-| `PersonReminderKind` | `birthday`, `civil_id_expired`, or `civil_id_expiring`. |
+| `PersonReminderKind` | `birthday`, `civil_id_expired`, `civil_id_expiring`, or `bank_details_missing`. |
 | `PersonRemindersPort` | `sendDay(kind, day, at): Promise<number \| null>`; persistence is supplied by the caller. |
 | `PERSON_REMINDER_MINUTE` | 810 minutes after midnight, or 13:30 Kuwait time. |
 | `CIVIL_ID_EXPIRING_DAYS_OF_MONTH` | The 15th and 28th. |
 | `kuwaitMinute(at)` | Minutes since midnight using `Asia/Kuwait`. |
-| `dueReminderKinds(now)` | Returns the Kuwait day and ordered due kinds: none before 13:30; birthday and expired from then onward; expiring additionally on the 15th/28th. |
+| `dueReminderKinds(now)` | Returns the Kuwait day and ordered due kinds: none before 13:30; `birthday` and `civil_id_expired` from then onward; additionally `civil_id_expiring`, then `bank_details_missing`, on the 15th/28th. |
 | `queuePersonRemindersThenDeliver(port, deliver, now?)` | Tries each due kind, then calls delivery; returns the delivery count, not the queued count. |
 
 The wrapper captures one clock value for all kinds. A queue failure does not stop
@@ -36,9 +36,27 @@ an end date on/after the reminder day (the query does not test assignment start)
 Expired means expiry equals that day. Expiring means expiry **strictly before
 day + 25 days**, including already expired IDs; there is no lower bound.
 
+In that same store, `bankReminderEligible` requires a verified-address predicate,
+an assignment whose start is on/before the reminder day and whose end is absent
+or on/after it, and no active account pause. The bank reminder additionally
+selects only people that `PostgresBankDetailsStore.principalsWithoutDetails`
+reports as having no bank details, in the queue transaction. **Currently
+`BANK_REMINDER_ACTIVE` is `false`: `verifiedEmail` returns SQL `false`, so the
+bank reminder queues no recipients.** The eligibility rule is present behind
+that activation gate; the schedule alone does not enable delivery.
+
 The [email outbox claim](../db/src/postgres-email-outbox-store.ts) rechecks the
 birthday, civil ID, assignment, and pause predicates against the day in the
-idempotency key. It reloads the current address but does not recheck the nonblank
+idempotency key for the birthday and civil ID reminders. For
+`person.bank_details_missing`, it instead rechecks the gated verified-address,
+placement, and pause predicates against the **delivery attempt's Kuwait day**.
+It also asks `principalsWithoutDetails` again in the claim transaction. A failed
+eligibility check or newly added bank details sets the claimed row's
+`preferenceEnabled` to false. Within the attempt limit, the
+[delivery service](../notifications/src/email-outbox.ts) records that optional
+reminder as `suppressed` without sending it.
+
+The claim reloads the current address but does not recheck the nonblank
 email selection rule. For an otherwise eligible reminder within the attempt
 limit whose email preference is enabled (the reminder templates are
 [optional](../notifications/src/email-templates.ts), so a disabled preference is
@@ -47,6 +65,12 @@ recorded as `suppressed` first), a configured production
 records a now-missing (null or empty) address as `failed` with
 `address_unavailable`, with no retry. These are recipient and
 delivery rules, not a staff grant check in the scheduling module.
+
+All four reminder templates in
+[email-templates.ts](../notifications/src/email-templates.ts) are optional
+(`required: false`). `person.bank_details_missing` takes a `name`, uses the
+subject "Bank information is missing", and asks the recipient to add bank
+details from their profile.
 
 ## Recruit dispatch
 
@@ -151,9 +175,12 @@ Run from the repository root with Node 22 or newer. Root commands are defined in
 | Command/check | Result for this documentation change |
 | --- | --- |
 | `npm ci` | Passed. |
+| `npm run build` | Passed. |
 | `npm run typecheck` | Passed. |
-| `npm test` (includes build) | Passed, including all 10 comms mutation checks. |
-| Relative links and source/export inventory | Passed: all 29 links resolve at the PR base; all 24 exports are documented. |
+| `node --test dist/packages/comms/test/*.test.js` | Passed: all 9 comms tests. |
+| `node packages/comms/test/staff-messages-mutations.mjs` | Could not run checks: exits 1 at `mkdtemp` because its URL-derived path starts with `/C:/` on Windows. |
+| `npm test` | Not run for this documentation-only follow-up; build, typecheck and focused comms tests were run instead. |
+| Relative links and changed source claims | Checked against the pinned PR base. |
 | `npm run test:db` | Not run locally: no disposable PostgreSQL 17 database configured for this documentation task; database execution is left to CI. |
 
 This documents source behavior, not live delivery or production acceptance.
