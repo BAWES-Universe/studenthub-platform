@@ -13,13 +13,16 @@ const reads = new URL("../dist/billing/postgres-pay-history-reads.js", import.me
 const page = built("apps/gateway/src/billing/pay-history-http.js");
 const storeSuite = fileURLToPath(built("packages/db/test/postgres-billing-legacy-pay-history-reads.test.js"));
 const pageSuite = fileURLToPath(built("apps/gateway/test/billing-pay-history-http.test.js"));
-const S = "LEGACY_PAY_HISTORY_READS_OWN", H = "PAY_HISTORY_HTTP_LEGACY", F = "PAY_HISTORY_HTTP_LEGACY_DOWN", W = "PAY_HISTORY_HTTP_LEGACY_SLOW";
+const S = "LEGACY_PAY_HISTORY_READS_OWN", B = "LEGACY_PAY_HISTORY_READS_BOUNDED", H = "PAY_HISTORY_HTTP_LEGACY", F = "PAY_HISTORY_HTTP_LEGACY_DOWN", W = "PAY_HISTORY_HTTP_LEGACY_SLOW";
 const mutations = [
   ["read everyone's earlier pay", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE $1::text IS NOT NULL AND lp.paid AND tr.legacy_status", "fourteen received lines, two pages"],
   ["show an unpaid earlier line", S, storeSuite, reads, "WHERE lp.person_id = $1 AND lp.paid AND tr.legacy_status", "WHERE lp.person_id = $1 AND tr.legacy_status", "fourteen received lines, two pages"],
   ["show lines of a transfer not yet distributed", S, storeSuite, reads, "tr.legacy_status IN ('distributing', 'complete')", "tr.legacy_status IN ('payment_sent', 'distributing', 'complete')", "fourteen received lines, two pages"],
   ["name the transfer's company instead of the line's", S, storeSuite, reads, "JOIN organizations o ON o.id = lp.org_id LEFT JOIN organization_profiles p ON p.org_id = lp.org_id", "JOIN organizations o ON o.id = tr.org_id LEFT JOIN organization_profiles p ON p.org_id = tr.org_id", "the line's own company"],
   ["order legacy line ids as text", S, storeSuite, reads, "length(lp.legacy_line_id) DESC, ", "", "within a period, the newest legacy line first"],
+  ["run the earlier pay with no statement timeout", B, storeSuite, reads, "await client.query(`SET LOCAL statement_timeout = ${this.#legacyTimeoutMs}`);", "", "cancelled by its statement timeout"],
+  ["ignore the configured statement timeout", B, storeSuite, reads, "options.legacyStatementTimeoutMs ?? LEGACY_STATEMENT_TIMEOUT_MS", "LEGACY_STATEMENT_TIMEOUT_MS", "cancelled near its own bound"],
+  ["raise the default statement timeout past the page's wait", B, storeSuite, reads, "LEGACY_STATEMENT_TIMEOUT_MS = 2000;", "LEGACY_STATEMENT_TIMEOUT_MS = 20000;", "the default bound matches"],
   ["put earlier pay in every JSON answer", H, pageSuite, page, "(html || rawLegacy !== null)", "true", "no legacy key by default"],
   ["ignore the earlier pay's page", H, pageSuite, page, "rawLegacy === null ? 1 : Number(rawLegacy)", "1", "native older keeps the earlier page"],
   ["show the section to someone with no earlier pay", H, pageSuite, page, "if (legacy.total === 0)", "if (false)", "previous system"],
@@ -63,7 +66,7 @@ async function mutate(file, from, to, work) {
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
 
-for (const [suite, n] of [[storeSuite, 1], [pageSuite, 9]]) {
+for (const [suite, n] of [[storeSuite, 2], [pageSuite, 9]]) {
   const baseline = run(suite);
   assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
   assert.match(baseline.stdout, new RegExp(`^# pass ${n}$`, "m"));
@@ -82,7 +85,7 @@ for (const [name, pattern, suite, file, from, to, expected] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
 }
-for (const [suite, n] of [[storeSuite, 1], [pageSuite, 9]]) {
+for (const [suite, n] of [[storeSuite, 2], [pageSuite, 9]]) {
   const restored = run(suite);
   assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
   assert.match(restored.stdout, new RegExp(`^# pass ${n}$`, "m"), "the restored suite runs every test");

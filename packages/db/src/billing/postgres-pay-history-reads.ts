@@ -68,6 +68,11 @@ const LEGACY_FROM = `FROM legacy_pay_history_lines lp JOIN legacy_pay_history_tr
 /** The same ten to a page as native pay, counted apart. */
 const LEGACY_PAGE_SIZE: number = PAY_HISTORY_PAGE_SIZE;
 const LEGACY_ORDER = `ORDER BY tr.period_end DESC, tr.period_start DESC, length(lp.legacy_line_id) DESC, lp.legacy_line_id DESC`;
+/**
+ * The longest each earlier-pay statement may run before PostgreSQL cancels it. The earlier pay is optional and shares
+ * this reader pool with native pay, so a slow read must give its connection back rather than hold it.
+ */
+export const LEGACY_STATEMENT_TIMEOUT_MS = 2000;
 
 /** The candidate's side of an F2 calculation, or null when the line carries anything else. */
 export function candidateWorked(calculation: unknown): PayHistoryDetail["worked"] {
@@ -84,8 +89,12 @@ export function candidateWorked(calculation: unknown): PayHistoryDetail["worked"
 export class PostgresPayHistoryReads {
   readonly #pool: pg.Pool;
   readonly #owns: boolean;
-  constructor(options: { connectionString?: string; pool?: pg.Pool } = {}) {
+  readonly #legacyTimeoutMs: number;
+  constructor(options: { connectionString?: string; pool?: pg.Pool; legacyStatementTimeoutMs?: number } = {}) {
     this.#owns = !options.pool;
+    const timeout = options.legacyStatementTimeoutMs ?? LEGACY_STATEMENT_TIMEOUT_MS;
+    if (!Number.isSafeInteger(timeout) || timeout < 1) throw new RangeError("invalid_legacy_statement_timeout");
+    this.#legacyTimeoutMs = timeout;
     this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl() });
   }
   async close(): Promise<void> { if (this.#owns) await this.#pool.end(); }
@@ -101,15 +110,30 @@ export class PostgresPayHistoryReads {
     return { page, pageCount: Math.max(1, Math.ceil(total / PAY_HISTORY_PAGE_SIZE)), total, entries: rows.rows.map(row => ({ ...row, status: "paid" as const })) };
   }
 
-  /** One page (from 1) of the person's paid lines from the previous system, newest first; a page past the end is empty. */
+  /**
+   * One page (from 1) of the person's paid lines from the previous system, newest first; a page past the end is empty.
+   * Both statements run on one connection under a local statement timeout, so a slow read is cancelled by PostgreSQL
+   * (SQLSTATE 57014) and its connection returns to the pool instead of being held.
+   */
   async legacyList(personId: string, page: number): Promise<LegacyPayHistoryPage> {
     if (!Number.isSafeInteger(page) || page < 1) throw new RangeError("invalid_page");
-    const [count, rows] = await Promise.all([
-      this.#pool.query<{ n: string }>(`SELECT count(*)::text AS n ${LEGACY_FROM}`, [personId]),
-      this.#pool.query<Omit<LegacyPayHistoryEntry, "status" | "source">>(`SELECT ${LEGACY_SELECT} ${LEGACY_FROM} ${LEGACY_ORDER} OFFSET $2 LIMIT ${LEGACY_PAGE_SIZE}`, [personId, (page - 1) * LEGACY_PAGE_SIZE]),
-    ]);
-    const total = Number(count.rows[0]?.n ?? 0);
-    return { page, pageCount: Math.max(1, Math.ceil(total / LEGACY_PAGE_SIZE)), total, entries: rows.rows.map(row => ({ ...row, status: "paid" as const, source: "legacy" as const })) };
+    const client = await this.#pool.connect();
+    let failure: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL statement_timeout = ${this.#legacyTimeoutMs}`);
+      const count = await client.query<{ n: string }>(`SELECT count(*)::text AS n ${LEGACY_FROM}`, [personId]);
+      const rows = await client.query<Omit<LegacyPayHistoryEntry, "status" | "source">>(`SELECT ${LEGACY_SELECT} ${LEGACY_FROM} ${LEGACY_ORDER} OFFSET $2 LIMIT ${LEGACY_PAGE_SIZE}`, [personId, (page - 1) * LEGACY_PAGE_SIZE]);
+      await client.query("COMMIT");
+      const total = Number(count.rows[0]?.n ?? 0);
+      return { page, pageCount: Math.max(1, Math.ceil(total / LEGACY_PAGE_SIZE)), total, entries: rows.rows.map(row => ({ ...row, status: "paid" as const, source: "legacy" as const })) };
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+      throw error;
+    } finally {
+      // A failed read's connection is discarded rather than reused mid-transaction.
+      client.release(failure);
+    }
   }
 
   /** One of the person's paid lines, or null. */

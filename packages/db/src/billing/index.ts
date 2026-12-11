@@ -9,7 +9,7 @@ export { PostgresTransferInvoiceReads, type CompanyTransferDetail, type CompanyT
   type TransferStatementMember, type TransferStatementTotals } from "./postgres-transfer-invoice-reads.js";
 export { CREDIT_REASON_MAX, PostgresTransferInvoiceVoids, creditReason, type TransferInvoiceCredit, type TransferInvoiceCreditResult }
   from "./postgres-transfer-invoice-voids.js";
-export { PAY_HISTORY_CALCULATION_VERSION, PAY_HISTORY_PAGE_SIZE, PostgresPayHistoryReads, candidateWorked, type PayHistoryDetail, type PayHistoryEntry,
+export { LEGACY_STATEMENT_TIMEOUT_MS, PAY_HISTORY_CALCULATION_VERSION, PAY_HISTORY_PAGE_SIZE, PostgresPayHistoryReads, candidateWorked, type PayHistoryDetail, type PayHistoryEntry,
   type PayHistoryPage, type LegacyPayHistoryEntry, type LegacyPayHistoryPage } from "./postgres-pay-history-reads.js";
 export { PostgresBankResultStore, bankResultLifecyclePolicy, operatorFinanceGate, type BankResultApply, type BankResultCompletePort, type BankResultFileDetail, type BankResultFileEntry, type BankResultFileGate, type BankResultHeldRow, type BankResultLineRow, type BankResultRecordedRow, type BankResultTransferLine, type BankResultTransferStatus, type BankResultSubmit } from "./postgres-bank-result-store.js";
 export { FINANCE_TRANSFER_STATUSES, PostgresFinanceTransferReads, type FinanceTransferDecision, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage } from "./postgres-finance-transfer-reads.js";
