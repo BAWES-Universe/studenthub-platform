@@ -8,6 +8,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 2. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `createGatewayServer(createRuntimeLoginFromEnv(env).application)` over a migrated PostgreSQL fixture, with a synthetic 32-byte `SAFE_WRITE_SIGNING_KEY` (the bank details service is wired only when that key is set). The fixture is a database of the suite's own (`helpers/isolated-import-database`, prefix `people_acceptance_`): created on the `DATABASE_URL` server, proven new and empty (no grant, no bank details, no catalogue item), migrated, and used by every fixture write, the login store and the gateway. Teardown closes the login store's pool and then drops only that database, even if closing fails. Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`. Every write the suite causes lands in that database, including the `root` organization it creates and the login store's expired-session sweep when a session is written. This scopes the suite's own connections; it is not a claim about anything else on that server.
+   - **Compared tables:** "both tables hash the same" below means the row count and an order-independent md5 of `candidate_bank_details` and `authorization_mutation_audit` are unchanged. No other table is compared.
    - **Fixtures:** the operator organization `root`; two active banks added through `ReferenceCatalogue.create` as an admin; three candidates (`candidate`, self, on `root`); a fresh signed-in caller with no grant. The IBANs are synthetic Kuwaiti IBANs with valid check digits, built in the test.
 5. **Add** (`C15_ACCEPT_ADD`):
    - A candidate with no bank details sees "You haven’t added bank details yet.", the add form, and both catalogue banks.
@@ -17,8 +18,8 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
    - A hand-typed `?saved=` value shows no notice. Another candidate opening the same receipt link sees no notice and none of the details. Both tables hash the same across these reads.
 6. **Change** (`C15_ACCEPT_CHANGE`):
    - With details saved, a change review shows "Now" and "After the change", both masked.
-   - A second review replaces the first: confirming the first answers 409 ("This review has expired, or your bank details changed while you were reviewing.") and writes nothing.
-   - Confirming the newest review answers 303 and replaces the stored details; confirming it again answers 409 and writes nothing.
+   - A second review replaces the first: confirming the first answers 409 ("This review has expired, or your bank details changed while you were reviewing.") and both tables hash the same.
+   - Confirming the newest review answers 303 and replaces the stored details; confirming it again answers 409 and both tables hash the same.
 7. **Invalid values** (`C15_ACCEPT_INVALID`):
    - A blank form answers 400 and names each missing part ("Choose your bank.", "Enter your IBAN.", "Enter the account holder's name.").
    - An IBAN with wrong check digits answers 400 with "Enter a valid IBAN…".

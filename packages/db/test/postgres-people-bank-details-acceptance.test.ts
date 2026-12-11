@@ -17,9 +17,10 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // write signing key) runs over a migrated PostgreSQL fixture with two catalogue banks. A candidate with no bank details
 // adds them through the page's form: the review page shows the bank and a masked IBAN, confirming saves them, and the
 // page then shows them masked with a "saved" notice that a hand-typed link cannot fake. A change reviewed before
-// another change was confirmed is refused as stale. Missing and invalid values are named and write nothing.
+// another change was confirmed is refused as stale. Missing and invalid values are named and leave
+// candidate_bank_details and authorization_mutation_audit unchanged.
 // Signed-out and unknown sessions, cross-site posts, people without the candidate role and another candidate
-// confirming someone else's review are refused, and refused requests write nothing. The full IBAN never appears on a
+// confirming someone else's review are refused, and those two tables hash the same afterwards. The full IBAN never appears on a
 // page.
 //
 // The suite runs in a database of its own (helpers/isolated-import-database): created on the DATABASE_URL server,
@@ -181,7 +182,7 @@ test("C15_ACCEPT_ADD a candidate adds bank details through a review, sees them m
   assert.equal(borrowed.status, 200, "another candidate with the receipt link: status");
   const borrowedPage = await borrowed.text();
   assert.ok(!borrowedPage.includes("Your bank details were saved.") && !borrowedPage.includes(masked(IBAN_FIRST)), "another candidate with the receipt link: no notice and none of the details");
-  assert.deepEqual(await snapshot(), before, "reading the page writes nothing");
+  assert.deepEqual(await snapshot(), before, "reading the page: candidate_bank_details and authorization_mutation_audit unchanged");
 });
 
 test("C15_ACCEPT_CHANGE a confirmed change replaces the details; a review replaced by a newer one is refused", async (t) => {
@@ -196,17 +197,17 @@ test("C15_ACCEPT_CHANGE a confirmed change replaces the details; a review replac
   const replaced = await call(CONFIRM, "changer", { review: first.ref });
   assert.equal(replaced.status, 409, "replaced review: status");
   assert.ok((await replaced.text()).includes("This review has expired, or your bank details changed while you were reviewing."), "replaced review: the person is told");
-  assert.deepEqual(await snapshot(), before, "replaced review: nothing is written");
+  assert.deepEqual(await snapshot(), before, "replaced review: candidate_bank_details and authorization_mutation_audit unchanged");
 
   assert.equal((await call(CONFIRM, "changer", { review: second.ref })).status, 303, "change: the newest review is confirmed");
   assert.deepEqual(await stored(who.changer), [{ bank_id: banks.b, iban: IBAN_THIRD, beneficiary_name: "Huda Al Ali" }], "change: the new details replace the old");
   const after = await snapshot();
   const again = await call(CONFIRM, "changer", { review: second.ref });
   assert.equal(again.status, 409, "confirming the same review again: status");
-  assert.deepEqual(await snapshot(), after, "confirming the same review again writes nothing");
+  assert.deepEqual(await snapshot(), after, "confirming the same review again: candidate_bank_details and authorization_mutation_audit unchanged");
 });
 
-test("C15_ACCEPT_INVALID missing and invalid values are named and write nothing", async (t) => {
+test("C15_ACCEPT_INVALID missing and invalid values are named and leave the bank details and audit tables unchanged", async (t) => {
   const call = await gateway(t);
   const before = await snapshot();
   const blank = await call(REVIEW, "other", { bankId: "", beneficiaryName: " ", iban: "" });
@@ -219,11 +220,11 @@ test("C15_ACCEPT_INVALID missing and invalid values are named and write nothing"
   const unknownBank = await call(REVIEW, "other", { bankId: randomUUID(), beneficiaryName: "Mariam Al Ali", iban: IBAN_FIRST });
   assert.equal(unknownBank.status, 400, "a bank not in the list: status");
   assert.ok((await unknownBank.text()).includes("Choose your bank from the list."), "a bank not in the list: the reason");
-  assert.deepEqual(await snapshot(), before, "invalid values write nothing");
+  assert.deepEqual(await snapshot(), before, "invalid values: candidate_bank_details and authorization_mutation_audit unchanged");
   assert.deepEqual(await stored(who.other), [], "invalid values: no bank details");
 });
 
-test("C15_ACCEPT_DENIED signed-out, unknown, cross-site, role-less and cross-person requests are refused and write nothing", async (t) => {
+test("C15_ACCEPT_DENIED signed-out, unknown, cross-site, role-less and cross-person requests are refused and leave the bank details and audit tables unchanged", async (t) => {
   const call = await gateway(t);
   // A fresh signed-in caller with no grant, separate from every target.
   assert.equal(await held(who.caller), 0, "starting state: the caller holds no role");
@@ -246,6 +247,6 @@ test("C15_ACCEPT_DENIED signed-out, unknown, cross-site, role-less and cross-per
   assert.equal((await call(REVIEW, "caller", form)).status, 404, "no candidate role: review status");
   const stolen = await call(CONFIRM, "owner", { review: pending.ref });
   assert.equal(stolen.status, 409, "another candidate's review: status");
-  assert.deepEqual(await snapshot(), before, "refused requests write nothing");
+  assert.deepEqual(await snapshot(), before, "refused requests: candidate_bank_details and authorization_mutation_audit unchanged");
   assert.deepEqual(await stored(who.other), [], "the reviewing candidate has no saved details");
 });
