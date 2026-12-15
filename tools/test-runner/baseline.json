@@ -185,6 +185,7 @@
     "dist/packages/db/test/postgres-import-recruit-chain-dry-run.test.js",
     "dist/packages/db/test/postgres-import-recruit-chain-restart.test.js",
     "dist/packages/db/test/postgres-import-restart-safety.test.js",
+    "dist/packages/db/test/postgres-import-write-restart-safety.test.js",
     "dist/packages/db/test/postgres-org-contracts-acceptance.test.js",
     "dist/packages/db/test/postgres-org-edit-acceptance.test.js",
     "dist/packages/db/test/postgres-org-interviews-acceptance.test.js",
