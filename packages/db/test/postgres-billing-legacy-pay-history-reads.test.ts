@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import type pg from "pg";
-import { PostgresPayHistoryReads } from "@studenthub/db/billing";
+import { LEGACY_STATEMENT_TIMEOUT_MS, PostgresPayHistoryReads } from "@studenthub/db/billing";
 import { PostgresLegacyPayHistoryStore, type LegacyPayHistoryTransferRow } from "@studenthub/db/import";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
@@ -81,4 +81,33 @@ test("LEGACY_PAY_HISTORY_READS_OWN a person sees only their own received lines f
   assert.deepEqual(await reads.legacyList("nobody", 1), { page: 1, pageCount: 1, total: 0, entries: [] }, "no history, no rows");
   assert.equal((await reads.list("me", 1)).total, 0, "legacy lines are never native pay");
   await assert.rejects(reads.legacyList("me", 0), RangeError);
+});
+
+test("LEGACY_PAY_HISTORY_READS_BOUNDED a slow earlier-pay read is cancelled by PostgreSQL and gives its connection back; native pay is unaffected", async () => {
+  assert.equal(LEGACY_STATEMENT_TIMEOUT_MS, 2000, "the default bound matches the page's two-second wait");
+  const bounded = new PostgresPayHistoryReads({ pool, legacyStatementTimeoutMs: 200 });
+  // Another session holds the legacy lines table, so the earlier-pay read blocks until PostgreSQL cancels it.
+  const holder = await pool.connect();
+  let released = false;
+  const release = async () => { if (!released) { released = true; await holder.query("ROLLBACK"); holder.release(); } };
+  try {
+    await holder.query("BEGIN");
+    await holder.query("LOCK TABLE legacy_pay_history_lines IN ACCESS EXCLUSIVE MODE");
+    const started = Date.now();
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      bounded.legacyList("me", 1).then(() => "answered", (error: { code?: string }) => `refused ${error.code}`),
+      new Promise<string>((resolve) => { timer = setTimeout(() => resolve("still waiting"), 3000); }),
+    ]).finally(() => clearTimeout(timer));
+    assert.equal(outcome, "refused 57014", "the blocked earlier-pay read is cancelled by its statement timeout");
+    assert.ok(Date.now() - started < 1500, "cancelled near its own bound, well inside the page's two-second wait");
+    // Native pay reads its own tables and still answers while the earlier pay is blocked.
+    assert.equal((await reads.list("me", 1)).total, 0, "native pay answers while the earlier pay is blocked");
+    assert.equal(pool.waitingCount, 0, "nobody waits for a connection");
+    const { rows: [held] } = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND state <> 'idle' AND query LIKE '%legacy_pay_history_lines lp%' AND pid <> pg_backend_pid()");
+    assert.equal(held!.n, 0, "no earlier-pay statement is left running");
+  } finally { await release(); }
+  // Once the table is free, the same bounded reader answers in full.
+  assert.equal((await bounded.legacyList("me", 1)).total, 14, "the bounded reader answers once the table is free");
 });
