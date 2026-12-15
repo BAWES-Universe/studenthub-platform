@@ -67,14 +67,17 @@ const { isolatedImportDatabase } = await import(built("packages/db/test/helpers/
  * would trip that limit part way through the harness and fail for the wrong reason (429).
  */
 async function run(pattern) {
-  const log = console.log;
-  console.log = () => {}; // the migration runner names every file it applies
-  let db;
-  try { db = await isolatedImportDatabase(process.env.DATABASE_URL, "run", () => {}, "refdata_mutation_"); } finally { console.log = log; }
+  // The helper hands over its drop the moment the database exists, before it migrates; it is kept and called from the
+  // outer finally, so a migration or setup failure leaves no database behind either.
+  let drop;
   try {
+    const log = console.log;
+    console.log = () => {}; // the migration runner names every file it applies
+    let db;
+    try { db = await isolatedImportDatabase(process.env.DATABASE_URL, "run", (d) => { drop = d; }, "refdata_mutation_"); } finally { console.log = log; }
     return spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
       ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000, env: { ...process.env, DATABASE_URL: db.url } });
-  } finally { await db.drop(); }
+  } finally { if (drop) await drop(); }
 }
 
 /**
