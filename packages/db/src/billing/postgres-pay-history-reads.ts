@@ -73,6 +73,8 @@ const LEGACY_ORDER = `ORDER BY tr.period_end DESC, tr.period_start DESC, length(
  * this reader pool with native pay, so a slow read must give its connection back rather than hold it.
  */
 export const LEGACY_STATEMENT_TIMEOUT_MS = 2000;
+/** PostgreSQL's own ceiling for statement_timeout (INT_MAX milliseconds); a larger value would only fail at the first read. */
+const MAX_STATEMENT_TIMEOUT_MS = 2_147_483_647;
 
 /** The candidate's side of an F2 calculation, or null when the line carries anything else. */
 export function candidateWorked(calculation: unknown): PayHistoryDetail["worked"] {
@@ -93,7 +95,7 @@ export class PostgresPayHistoryReads {
   constructor(options: { connectionString?: string; pool?: pg.Pool; legacyStatementTimeoutMs?: number } = {}) {
     this.#owns = !options.pool;
     const timeout = options.legacyStatementTimeoutMs ?? LEGACY_STATEMENT_TIMEOUT_MS;
-    if (!Number.isSafeInteger(timeout) || timeout < 1) throw new RangeError("invalid_legacy_statement_timeout");
+    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > MAX_STATEMENT_TIMEOUT_MS) throw new RangeError("invalid_legacy_statement_timeout");
     this.#legacyTimeoutMs = timeout;
     this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl() });
   }
