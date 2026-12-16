@@ -47,7 +47,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 - Commands, with a disposable local PostgreSQL 16 (the `pg_c_utf8` collation shim in `template1`):
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-access-abuse-acceptance.test.js`: 4/4
-  - `DATABASE_URL=… node packages/db/test/access-abuse-acceptance-mutations.mjs`: 10/10 killed
+  - `DATABASE_URL=… node packages/db/test/access-abuse-acceptance-mutations.mjs`: 9/9 killed
 - No product source, routes, wiring, packages or matrix rows changed. No production data, credentials or hosts are used.
 
 ## Upload limit (30 per hour)
