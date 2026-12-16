@@ -25,8 +25,9 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //     enumerated public table (pg_tables);
 //   - a third run writes nothing: every row of every table is byte-identical before and after;
 //   - receipts carry counts and codes only: no legacy id, value, person or address.
-// The twin comparison leaves out only the columns the database fills from its own clock or a sequence (their names are
-// asserted), and writes each platform id the import draws at random as the legacy row it stands for, wherever it
+// The twin comparison leaves out only the columns the database fills from its own clock or a sequence on an imported
+// row (their names are asserted); a clock-default column the import writes itself (a legacy time, or the run's fixed
+// clock where legacy has none) stays in the comparison, and writes each platform id the import draws at random as the legacy row it stands for, wherever it
 // appears, because two databases can never agree on those. Every other column of every table is compared as text.
 // Each database, interrupted or twin, is its own (helpers/isolated-import-database): created, migrated, proven fresh,
 // used by every CLI connection and dropped afterwards. Both are seeded with the same fixed ids.
@@ -54,13 +55,32 @@ async function exact(pool: pg.Pool): Promise<Record<string, string[]>> {
 }
 const changedTables = (a: Record<string, string[]>, b: Record<string, string[]>) => Object.keys(b).filter((n) => JSON.stringify(a[n]) !== JSON.stringify(b[n])).sort();
 
-/** The columns the database fills from its own clock or a sequence, per public table. */
-async function generatedColumns(pool: pg.Pool): Promise<Record<string, string[]>> {
+/**
+ * Clock-default columns the import writes itself on every imported row, so they stay in the twin comparison: legacy
+ * times, or the run's fixed clock (`now`) where legacy has none (contact-import.ts, store-import.ts), and the stand-up
+ * question and answer times (postgres-work-import.ts importStandupQuestions, importStandupAnswers).
+ */
+const IMPORT_WRITTEN: Record<string, readonly string[]> = {
+  "public.company_contacts": ["created_at", "updated_at"],
+  "public.organization_stores": ["created_at", "updated_at"],
+  "public.work_standup_answers": ["created_at"],
+  "public.work_standup_questions": ["created_at", "updated_at"],
+};
+/** Every clock- or sequence-default column per public table, as the database reports them. */
+async function defaultedColumns(pool: pg.Pool): Promise<Record<string, string[]>> {
   const { rows } = await pool.query<{ t: string; cols: string[] }>(`SELECT format('%I.%I', table_schema, table_name) AS t, array_agg(column_name::text ORDER BY column_name) AS cols
     FROM information_schema.columns WHERE table_schema = 'public'
       AND (is_identity = 'YES' OR column_default ~* '(now\\(\\)|clock_timestamp\\(\\)|current_timestamp|transaction_timestamp|statement_timestamp|localtimestamp|nextval\\()')
     GROUP BY 1`);
-  return Object.fromEntries(rows.map((r) => [r.t, [...r.cols, ...(RANDOMIZED[r.t] ?? [])].sort()]));
+  return Object.fromEntries(rows.map((r) => [r.t, r.cols]));
+}
+/** The columns left out of the twin comparison: clock- or sequence-filled on an imported row, or sealed with a fresh nonce. */
+async function generatedColumns(pool: pg.Pool): Promise<Record<string, string[]>> {
+  const defaulted = await defaultedColumns(pool);
+  // Every column the import is said to write itself really has a clock default: otherwise the list is stale.
+  for (const [t, cols] of Object.entries(IMPORT_WRITTEN)) for (const c of cols) assert.ok(defaulted[t]?.includes(c), `${t}.${c} is a clock-default column`);
+  const tables = new Set([...Object.keys(defaulted), ...Object.keys(RANDOMIZED)]);
+  return Object.fromEntries([...tables].map((t) => [t, [...(defaulted[t] ?? []).filter((c) => !(IMPORT_WRITTEN[t] ?? []).includes(c)), ...(RANDOMIZED[t] ?? [])].sort()]));
 }
 /**
  * Columns sealed with a fresh nonce, or stamped from the clock by an UPDATE rather than a default, so two databases never
@@ -386,10 +406,10 @@ test("WRITE_RESTART_KILLED m4 write: a writer session terminated while its store
   const touched = changedTables(beforeAll, await exact(db.pool));
   assert.deepEqual(Object.fromEntries(touched.map((n) => [n, skip[n] ?? []])), {
     "public.catalogue_currency_details": [], "public.catalogue_items": [], "public.company_contact_channels": [],
-    "public.company_contacts": ["created_at", "updated_at"], "public.legacy_candidate_contacts": ["civil_number_ciphertext", "imported_at"],
+    "public.company_contacts": [], "public.legacy_candidate_contacts": ["civil_number_ciphertext", "imported_at"],
     "public.legacy_candidate_snapshots": ["imported_at"], "public.legacy_company_snapshots": ["imported_at"], "public.legacy_id_maps": ["imported_at"],
     "public.legacy_import_target": ["civil_key_check", "civil_key_check_set_at", "set_at"], "public.organization_brands": ["linked_at"],
-    "public.organization_stores": ["created_at", "updated_at"], "public.organizations": [],
+    "public.organization_stores": [], "public.organizations": [],
   });
 });
 
@@ -606,8 +626,8 @@ test("STAFF_RESTART_KILLED m4 staffwork: a writer session terminated while its a
   const skip = await generatedColumns(db.pool);
   assert.deepEqual(STAFF_WORK.map((n) => skip[n] ?? []), STAFF_LEFT_OUT);
 });
-/** Clock- or sequence-filled columns of the four staff tables (hours, sessions, answers, questions), as the database reports them. */
-const STAFF_LEFT_OUT: string[][] = [["created_at", "updated_at"], ["created_at"], ["created_at"], ["created_at", "updated_at"]];
+/** Clock- or sequence-filled columns of the four staff tables (hours, sessions, answers, questions) that the import leaves to the database. */
+const STAFF_LEFT_OUT: string[][] = [["created_at", "updated_at"], ["created_at"], [], []];
 
 test("STAFF_RESTART_STALE m4 staffwork: a stuck writer holding the writer lock makes the next run refuse writerBusy and change nothing; the crashed run's invocation name is refused invocationUsed; a fresh name converges on an uninterrupted twin", { timeout: 240_000 }, async (t) => {
   const twin = await staffTwin(t);

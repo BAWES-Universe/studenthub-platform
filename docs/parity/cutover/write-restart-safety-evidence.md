@@ -18,7 +18,8 @@ This is synthetic evidence that the M-4 write (`m4 write`, after `plan` and `key
 6. **Twin comparison:**
    - Every enumerated public table (`pg_tables`, schema `public`) is compared row for row as text.
    - Platform ids the import draws at random are written as the legacy row they stand for. That covers every `legacy_id_maps.platform_id` that is a UUID, and the id of every row with its own `legacy_ref`.
-   - Clock- or sequence-filled columns are left out. Their names are asserted (see journeys 6 and 9).
+   - Columns the database fills from its clock or a sequence on an imported row are left out. Their names are asserted (see journeys 6 and 9).
+   - A clock-default column that the import writes itself stays in the comparison: `company_contacts` and `organization_stores` `created_at`/`updated_at` (a legacy time, or the run's fixed clock where legacy has none), and `work_standup_questions` `created_at`/`updated_at` and `work_standup_answers.created_at` (legacy times). The test asserts each of these really has a clock default, so the list cannot go stale silently. Checked by hand: an answer time taken from the database clock instead of legacy fails `STAFF_RESTART_PARTIAL` on `work_standup_answers`.
    - Three more columns are left out by name because they are sealed with a fresh nonce or stamped from the clock by an UPDATE: `legacy_candidate_contacts.civil_number_ciphertext` (the keyed `civil_number_hash` of the same number stays in), and `legacy_import_target.civil_key_check` and `civil_key_check_set_at`, which `keycheck` sets once per database before any write.
    - Every other column is compared.
 
