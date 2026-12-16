@@ -105,8 +105,8 @@ const CASES = [
   },
   {
     name: "M16 claim an install without the exclusive flag",
-    from: "...(code ? { code, approval } : {}), claimed_at: io.now().toISOString() })}\\n`, { flag: \"wx\", mode: 0o600 });",
-    to: "...(code ? { code, approval } : {}), claimed_at: io.now().toISOString() })}\\n`, { flag: \"w\", mode: 0o600 }); // SHU322-M16",
+    from: "...(code ? { code, approval } : {}), pid: process.pid, claimed_at: io.now().toISOString() })}\\n`, { flag: \"wx\", mode: 0o600 });",
+    to: "...(code ? { code, approval } : {}), pid: process.pid, claimed_at: io.now().toISOString() })}\\n`, { flag: \"w\", mode: 0o600 }); // SHU322-M16",
     pattern: "SHU-322 B10:",
   },
   {
@@ -379,6 +379,24 @@ const CASES = [
     from: "  const refused = queued.find((entry) => !carried.includes(entry?.id) && (",
     to: "  const refused = queued.find((entry) => (",
     pattern: "Velocity A3: an install main has ready",
+  },
+  {
+    name: "M61 skip a claim already at N without reusing or reading it",
+    from: "    if (io.fs.existsSync(to)) {\n      if (",
+    to: "    if (io.fs.existsSync(to)) { continue; // Velocity-M61\n      if (",
+    pattern: "Velocity A3: an install interrupted in its carry",
+  },
+  {
+    name: "M62 reuse any claim already at N",
+    from: "      if (!isDeepStrictEqual(parse(String(io.fs.readFileSync(to, \"utf8\"))), copy)) {",
+    to: "      if (false) { // Velocity-M62",
+    pattern: "Velocity A3: an install interrupted in its carry",
+  },
+  {
+    name: "M63 write the carried claim in place",
+    from: "      io.fs.writeFileSync(next, `${JSON.stringify(copy)}\\n`, { flag: \"wx\", mode: 0o600 });\n      io.fs.renameSync(next, to);",
+    to: "      io.fs.writeFileSync(to, `${JSON.stringify(copy)}\\n`, { flag: \"wx\", mode: 0o600 }); // Velocity-M63",
+    pattern: "Velocity A3: an install interrupted in its carry",
   },
 ];
 

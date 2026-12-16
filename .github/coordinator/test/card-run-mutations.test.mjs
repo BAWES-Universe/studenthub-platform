@@ -1673,7 +1673,7 @@ const CASES = [
   },
   {
     name: "M241 run a worker the config turns off",
-    from: "  if (workerOf(paths) > workers) return skip(",
+    from: "  if (!deadInstallRunLock && workerOf(paths) > workers) return skip(",
     to: "  if (false) return skip( // SHU86-M241\n",
     pattern: "M15 W5: auto --worker N runs as card worker N",
   },
