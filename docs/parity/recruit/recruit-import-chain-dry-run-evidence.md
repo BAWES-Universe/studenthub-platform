@@ -62,5 +62,5 @@ This is synthetic dry-run evidence for the recruit import, run end to end on fix
 
 ## Still needed
 
-- the operator CLI wiring for the recruit slices, and a run through it;
+- the operator CLI wiring for the recruit slices, and a run through it: `m4 recruit`, with its own synthetic dry run (`recruit-import-cli-dry-run-evidence.md`);
 - the importer lane's rehearsal on a staging copy, and its activation gates.

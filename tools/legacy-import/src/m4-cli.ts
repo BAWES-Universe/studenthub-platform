@@ -15,6 +15,7 @@
  *   tools/legacy-import/m4 staffwork  (M-5: legacy staff time, stand-up and hours per day, see `staffWorkRun`)
  *   tools/legacy-import/m4 candidatework  (M-5: legacy candidates' placements, hours and decisions, see `candidateWorkRun`)
  *   tools/legacy-import/m4 payhistory  (M-5: legacy pay transfers into the legacy pay history read model, see `payHistoryRun`)
+ *   tools/legacy-import/m4 recruit  (M-5: the recruit import chain, requests to checklist ticks, see `recruitRun`; dormant until its activation gates)
  * (a shell entry that clears the environment and starts Node on tools/legacy-import/m4-launch.mjs).
  * This module is not an entry point: run directly, it evaluates its imports but never calls `main`.
  *
@@ -120,6 +121,11 @@ import { M5_STAFF_REVISION, M5_STAFF_TABLES, M5InputError, planStaffWork, readM5
 import { CANDIDATE_LINK_SQL, M5_CANDIDATE_REVISION, M5_CANDIDATE_TABLES, M5CandidateInputError, STORE_MAP_SQL, candidateLookupIds, checkCandidateDays, planCandidateWork, readM5CandidateSources,
   runCandidateWork, type CandidateDayCounts, type CandidateLinkLookup, type CandidateWorkOutcome, type MappedStore, type StoreLookup } from "./m5-candidate.js";
 import { PostgresWorkImportStore } from "@studenthub/db/work";
+import { PostgresRecruitImportStore } from "@studenthub/db/recruit";
+import { readRecruitSources, recruitLookupIds, RecruitRunInputError, RECRUIT_RUN_REVISIONS, RECRUIT_SLICES, runRecruitChain, type RecruitOutcome, type RecruitStore } from "./recruit-run.js";
+import { catalogueKey, CATALOGUE_MAP_SQL, type FulltimerCatalogueTable } from "./recruit-fulltimers.js";
+import { REQUEST_COMPANY_MAP_SQL } from "./recruit-requests.js";
+import { APPLICATION_PERSON_MAP_SQL } from "./recruit-applications.js";
 import { COMPANY_MAP_SQL, M5_PAY_REVISION, M5PayInputError, payHistoryCounts, payLookupIds, planPayHistory, readM5PaySources, reconcilePayHistory,
   type HistoryReconciliation, type PayCompanyMap } from "./m5-pay.js";
 import { DocumentPromotionError, LegacyDocumentPromotion, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
@@ -193,7 +199,7 @@ export function receipt(report: M4Report): string[] {
 export interface M4Receipt {
   readonly schemaVersion: 2;
   readonly invocation: string;
-  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory";
+  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
   readonly at: string;
   /** Set once the run got as far as computing them. */
@@ -249,6 +255,29 @@ export interface M4Receipt {
   readonly candidateWork?: CandidateWorkCounts;
   /** For `payhistory` (M-5): lookup, plan, write and reconciliation counts per code only. */
   readonly payHistory?: PayHistoryCounts;
+  /** For `recruit` (M-5): lookup counts, and per slice plan, write and reconciliation counts per code only. */
+  readonly recruit?: RecruitCounts;
+}
+
+/**
+ * What `recruit` publishes: counts and codes only, never a legacy ref, uuid, principal, organization,
+ * name or time. Refs per slice and code are in the private report.
+ */
+export interface RecruitCounts {
+  readonly lookups: {
+    readonly companies: { readonly looked: number; readonly mapped: number };
+    readonly people: { readonly looked: number; readonly mapped: number };
+    readonly catalogue: { readonly looked: number; readonly mapped: number };
+    /** Every legacy staff row is resolved by the M-5 rule; `referenced` counts the ids requests and stories name. */
+    readonly staff: { readonly rows: number; readonly resolved: number; readonly unresolved: Readonly<Partial<Record<StaffUnresolved, number>>>;
+      readonly referenced: number; readonly referencedResolved: number };
+  };
+  readonly slices: RecruitOutcome["slices"];
+  readonly unaccounted: RecruitOutcome["unaccounted"];
+  readonly evaluationsHeld: number;
+  readonly stories: RecruitOutcome["stories"];
+  readonly complete: boolean;
+  readonly clean: boolean;
 }
 
 /**
@@ -542,6 +571,12 @@ export interface WriteTarget {
   companyMap(): (ids: readonly string[]) => Promise<PayCompanyMap>;
   /** The legacy pay history read model on the lock-holding session; only after claimWriter. */
   payHistory(): Pick<PostgresLegacyPayHistoryStore, "importTransfers" | "stored">;
+  /** Whether the recruit tables, their import keys, ticks, stories, id maps and the address key are migrated (RECRUIT_READY_SQL). */
+  recruitReady(): Promise<boolean>;
+  /** The organization (M-4), person (M-1) and catalogue (M-4) id maps. */
+  recruitMaps(): RecruitMaps;
+  /** The recruit import store on the lock-holding session; only after claimWriter. */
+  recruitImport(): RecruitStore;
   /** Whether the lock session was lost or broken at any point. Once true, stays true. */
   lost(): boolean;
   /** Releases the writer lock and the connections. */
@@ -596,6 +631,25 @@ export const PAY_HISTORY_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrat
   AND to_regclass('public.legacy_pay_history_transfers') IS NOT NULL AND to_regclass('public.legacy_pay_history_lines') IS NOT NULL
   AND to_regclass('public.legacy_pay_history_children') IS NOT NULL AND to_regclass('public.legacy_id_maps') IS NOT NULL
   AND to_regclass('public.legacy_account_links') IS NOT NULL AS ready`;
+/**
+ * The migrations `recruit` needs: the recruit tables and their import keys (0450 to 0468), checklist
+ * ticks (0710) and stories (0711), the id maps (0650) and the address key the staff rule uses (0658).
+ */
+export const RECRUIT_REQUIRED_MIGRATIONS = ["0450_recruit_requests", "0451_recruit_pipeline", "0452_recruit_checklist_notes", "0453_recruit_invitations",
+  "0454_recruit_employer_document_views", "0455_recruit_interviews", "0456_recruit_jobs", "0457_recruit_fulltimers", "0458_recruit_request_applications",
+  "0459_recruit_import_fulltimers", "0460_recruit_import_keys", "0461_recruit_import_requests", "0462_recruit_imported_history", "0463_recruit_import_suggestions",
+  "0464_recruit_import_invitations", "0465_recruit_import_applications", "0466_recruit_import_interviews", "0467_recruit_import_jobs", "0468_recruit_import_checklist",
+  "0650_legacy_id_maps", "0658_principal_email_ascii_key", "0710_recruit_import_checklist_ticks", "0711_recruit_import_stories"] as const;
+export const RECRUIT_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${RECRUIT_REQUIRED_MIGRATIONS.length}
+  AND to_regclass('public.legacy_id_maps') IS NOT NULL AND to_regclass('public.recruit_legacy_stories') IS NOT NULL
+  AND to_regclass('public.recruit_legacy_checklist_ticks') IS NOT NULL AND to_regprocedure('principal_email_key(text)') IS NOT NULL AS ready`;
+/** The lookups `recruit` makes, each through one id map; ids in, ids out. */
+export interface RecruitMaps {
+  companies(ids: readonly string[]): Promise<ReadonlyMap<string, string>>;
+  people(ids: readonly string[]): Promise<ReadonlyMap<string, string>>;
+  /** Keyed `<table>:<legacy id>` (catalogueKey); only the pairs asked for come back. */
+  catalogue(items: readonly { readonly table: FulltimerCatalogueTable; readonly legacyId: string }[]): Promise<ReadonlyMap<string, string>>;
+}
 export const DOC_PROMOTION_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_DOCPROMOTE_REQUIRED_MIGRATION}')
   AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0661_candidate_document_partitions')
   AND to_regclass('public.legacy_document_promotions') IS NOT NULL
@@ -843,6 +897,29 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       if (!writer) throw new Error("m4.writerNotClaimed");
       return new PostgresLegacyPayHistoryStore(writer);
     },
+    recruitReady: async () => {
+      try { return (await pool.query<{ ready: boolean }>(RECRUIT_READY_SQL, [RECRUIT_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
+    },
+    recruitMaps: () => ({
+      companies: async (ids) => {
+        const { rows } = await pool.query<{ legacy_id: string; org_id: string }>(REQUEST_COMPANY_MAP_SQL, [[...ids]]);
+        return new Map(rows.map((r) => [r.legacy_id, r.org_id]));
+      },
+      people: async (ids) => {
+        const { rows } = await pool.query<{ legacy_id: string; principal_id: string }>(APPLICATION_PERSON_MAP_SQL, [[...ids]]);
+        return new Map(rows.map((r) => [r.legacy_id, r.principal_id]));
+      },
+      catalogue: async (items) => {
+        const wanted = new Set(items.map((i) => catalogueKey(i.table, i.legacyId)));
+        const { rows } = await pool.query<{ legacy_table: FulltimerCatalogueTable; legacy_id: string; platform_id: string }>(CATALOGUE_MAP_SQL,
+          [[...new Set(items.map((i) => i.table))], [...new Set(items.map((i) => i.legacyId))]]);
+        return new Map(rows.map((r) => [catalogueKey(r.legacy_table, r.legacy_id), r.platform_id] as const).filter(([key]) => wanted.has(key)));
+      },
+    }),
+    recruitImport: () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      return new PostgresRecruitImportStore({ pool: writer });
+    },
     lost: () => wasLost || (writer?.lost ?? false),
     close: async () => {
       if (writer) { wasLost ||= writer.lost; writer.close(); writer = undefined; }
@@ -929,7 +1006,7 @@ class Refusal extends Error {}
 export async function main(argv: readonly string[], deps: CliDeps): Promise<number> {
   const { env } = deps;
   const mode = argv[0];
-  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory") { deps.error("m4: refused.usage"); return 2; }
+  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit") { deps.error("m4: refused.usage"); return 2; }
   const invocation = env.M4_INVOCATION ?? "";
   // Without a fresh, unclaimed name there is nowhere this run's outcome could be published.
   if (!UUID.test(invocation)) { deps.error("m4: refused.invocation"); return 2; }
@@ -949,11 +1026,12 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let staffWork: M4Receipt["staffWork"];
   let candidateWork: M4Receipt["candidateWork"];
   let payHistory: M4Receipt["payHistory"];
+  let recruit: M4Receipt["recruit"];
   const publish = (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => {
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -983,6 +1061,9 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     }
     if (mode === "payhistory") {
       return await payHistoryRun(deps, revision, targetId, publish, reportPath, (b, c) => { bound = b; payHistory = c; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
+    }
+    if (mode === "recruit") {
+      return await recruitRun(deps, revision, targetId, publish, reportPath, (b, c) => { bound = b; recruit = c; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
     }
     if (mode === "promote") return await promote(deps, revision, targetId, publish, (b) => { bound = b; }, (t) => { target = t; });
     const operator = env.M4_OPERATOR_ORG_ID ?? "";
@@ -1839,6 +1920,126 @@ async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
   deps.log(`payhistory write inserted=${written.inserted} unchanged=${written.unchanged} conflicts=${written.conflicts.length} refused=${written.refused.length}`);
   deps.log(`m4 payhistory ${complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} storeMatchesPlan=${reconciled.storeMatchesPlan} sourceComplete=${reconciled.sourceComplete} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
   return complete ? 0 : 3;
+}
+
+/**
+ * `recruit` (M-5 recruit history): the whole recruit import chain in one run, through the recruit
+ * planners and `PostgresRecruitImportStore` (recruit-run.ts): requests, full-timers, suggestions,
+ * stories, invitations, applications, interviews, jobs, job interests, checklist steps and ticks.
+ * Dormant: no run on real data until the recruit activation gates (immutable source or snapshot
+ * proof, reconciliation and its own authorization) are met.
+ *
+ * It has the gates of `staffwork`, with migrations 0450 to 0468, 0650, 0658, 0710 and 0711
+ * (`schema`), and reads every recruit source table whole, then legacy `staff`
+ * (`inputIncomplete` when a table changes during its read). Organizations, people and catalogue
+ * items resolve only through the M-4 and M-1 id maps, and legacy staff only by the M-5 staff rule;
+ * nothing is created to make a row fit. Each slice after the first is planned against only the
+ * parents this run accepted. The writes are insert only and digest-keyed, so a re-run writes nothing
+ * new and a changed row is a conflict, never overwritten; no stage, status, outbox row or notice is
+ * made. Every slice is then reconciled from its persisted rows while the run still holds the writer.
+ * A failed write lists every slice, in write order, as unconfirmed. The private report (mode 600, on
+ * the staging host only) holds legacy refs per slice and code and the unresolved staff ids; the
+ * receipt holds counts and codes. Exit 0 when every slice reconciles to its plan and the store
+ * refused nothing and met no conflict (held source rows are reported for disposition, not hidden),
+ * 3 when not, 2 refused, 1 failed.
+ */
+async function recruitRun(deps: CliDeps, revision: string, targetId: string,
+  publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
+  bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, counts?: RecruitCounts) => void,
+  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void, trackOrder: (order: readonly string[]) => void): Promise<number> {
+  const { env } = deps;
+  const refuse = (code: string): number => {
+    deps.error(`m4: refused.${code}`);
+    try { publish("refused", code); } catch { return 1; }
+    return 2;
+  };
+  const fail = (code: string): number => {
+    deps.error(`m4: ${code}`);
+    try { publish("failed", code); } catch { /* the exit code still says failed */ }
+    return 1;
+  };
+  const operator = env.M4_OPERATOR_ORG_ID ?? "";
+  if (!UUID.test(targetId) || !ORG_ID.test(operator) || !env.M4_DATABASE_URL) return refuse("destination");
+  const artifact = env.M4_ARTIFACT_DIGEST ?? "";
+  const built = deps.provenance();
+  if (!HEX64.test(artifact) || built.head !== revision || !built.clean || built.artifact !== artifact) return refuse("provenance");
+  const base = { revision, artifact, target: targetId, operator };
+  bind(base);
+  const target = deps.target(env);
+  trackTarget(target);
+  const marker = await target.marker();
+  if (marker?.environment !== "staging" || marker.targetId !== targetId) return refuse("target");
+  if (!await target.hasOperator(operator)) return refuse("operator");
+  if (!await target.recruitReady()) return refuse("schema");
+  if (!await target.claimWriter()) return refuse("writerBusy");
+
+  const lock = await deps.lock(lockPathFrom(env));
+  trackLock(lock);
+  if (!lock.held) return refuse("locked");
+  let last: unknown;
+  try { last = JSON.parse(readFileSync(env.LEGACY_REFRESH_REPORT || REFRESH_REPORT_PATH, "utf8")); } catch { last = undefined; }
+  const refresh = refreshIdentity(last);
+  if (!refresh) return refuse("refreshNotOk");
+  const provenance = refreshProvenance(last);
+  if (!provenance) return refuse("refreshProvenance");
+  const reader = deps.reader(env);
+  const bad = await mirrorBinding(env, reader, provenance);
+  if (bad) return "refuse" in bad ? refuse(bad.refuse) : fail(bad.fail);
+  const today = kuwaitDay(deps.now().toISOString());
+  const bound = { ...base, refresh, mirror: { generation: provenance.generation }, today };
+  bind(bound);
+  let sources;
+  try { sources = await readRecruitSources(reader); } catch (error) {
+    if (error instanceof RecruitRunInputError && error.code === "recruit.inputIncomplete") return refuse("inputIncomplete");
+    return fail(error instanceof RecruitRunInputError ? error.code : "recruit.read");
+  }
+
+  publish("started");
+  const ids = recruitLookupIds(sources);
+  const { candidates: staffRows, badIds } = staffCandidates(sources.staff);
+  let companies: ReadonlyMap<string, string>, people: ReadonlyMap<string, string>, catalogue: ReadonlyMap<string, string>, staff;
+  try {
+    const maps = target.recruitMaps();
+    companies = await maps.companies(ids.companies);
+    people = await maps.people(ids.candidates);
+    catalogue = await maps.catalogue(ids.catalogue);
+    staff = await resolveStaff(staffRows, target.staffMatcher(), operator);
+  } catch { return fail("recruit.resolve"); }
+  // Recorded before the first write: a failure from here lists every slice as unconfirmed.
+  trackOrder(RECRUIT_SLICES);
+  let outcome: RecruitOutcome;
+  try { outcome = await runRecruitChain(target.recruitImport(), sources, { companies, people, catalogue, staff }, today); }
+  catch { return fail(await target.stillHeld() ? "recruit.write" : "m4.writerLost"); }
+  // The reconciliation is part of this invocation's evidence: it counts only while this run still holds the writer.
+  if (!await target.stillHeld()) return fail("m4.writerLost");
+
+  const unresolved: Partial<Record<StaffUnresolved, number>> = badIds ? { badId: badIds } : {};
+  const byReason: Partial<Record<StaffUnresolved, string[]>> = {};
+  for (const [id, why] of [...staff.unresolved].sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
+    unresolved[why] = (unresolved[why] ?? 0) + 1;
+    (byReason[why] ??= []).push(id);
+  }
+  const counts: RecruitCounts = {
+    lookups: {
+      companies: { looked: ids.companies.length, mapped: companies.size },
+      people: { looked: ids.candidates.length, mapped: people.size },
+      catalogue: { looked: ids.catalogue.length, mapped: catalogue.size },
+      staff: { rows: sources.staff.length, resolved: staff.principals.size, unresolved,
+        referenced: ids.staff.length, referencedResolved: ids.staff.filter((id) => staff.principals.has(id)).length },
+    },
+    slices: outcome.slices, unaccounted: outcome.unaccounted, evaluationsHeld: outcome.evaluationsHeld, stories: outcome.stories,
+    complete: outcome.complete, clean: outcome.clean,
+  };
+  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "recruit", at: deps.now().toISOString(), ...bound,
+    revisions: RECRUIT_RUN_REVISIONS, staff: { unresolved: byReason }, slices: outcome.refs });
+  bind(bound, counts);
+  publish(outcome.complete ? "ok" : "incomplete");
+  for (const k of RECRUIT_SLICES) {
+    const c = outcome.slices[k];
+    deps.log(`recruit ${k} planned=${c.planned} issues=${Object.values(c.issues).reduce((a, b) => a + b, 0)} inserted=${c.inserted} unchanged=${c.unchanged} conflicts=${c.conflicts} refused=${Object.values(c.refused).reduce((a, b) => a + b, 0)} missing=${c.missing} changed=${c.changed} extra=${c.extra} held=${c.held} edited=${c.edited} matches=${c.receiptMatchesPlan && c.liveMatchesPlan}`);
+  }
+  deps.log(`m4 recruit ${outcome.complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} clean=${outcome.clean} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
+  return outcome.complete ? 0 : 3;
 }
 
 /**

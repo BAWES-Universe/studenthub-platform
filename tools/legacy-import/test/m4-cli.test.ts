@@ -311,6 +311,10 @@ function harness(opts: HarnessOptions = {}): Harness {
       }
     },
     payHistoryReady: async () => db.payHistoryReady,
+    // The recruit mode is driven end to end against a real database (postgres-import-recruit-cli-dry-run); here only its gates.
+    recruitReady: async () => false,
+    recruitMaps: () => { throw new Error("recruit maps are not faked"); },
+    recruitImport: () => { throw new Error("the recruit store is not faked"); },
     companyMap: () => async (ids) => new Map(ids.filter((i) => db.companyMap.has(i)).map((i) => [i, db.companyMap.get(i)!])),
     payHistory: () => {
       assert.equal(db.writer, me, "the read model is used only by the lock holder");
