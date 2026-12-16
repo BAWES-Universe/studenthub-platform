@@ -148,6 +148,22 @@ test("UPLOAD_ACCEPT_LIMIT a person at 30 uploads this hour is refused each sampl
   assert.deepEqual(await counted(uploader.id), { upload: 2 * UPLOAD.max + 8 }, "the eight refused uploads are counted as uploads, none as writes");
 });
 
+test("UPLOAD_ACCEPT_LAST a person at 29 uploads this hour may make the 30th, and the next one is refused", async (t) => {
+  const call = await gateway(t);
+  // Both uploads must land in one window: if the hour is about to turn, wait for the next one to begin.
+  const left = UPLOAD.windowSeconds - (Math.floor(Date.now() / 1000) % UPLOAD.windowSeconds);
+  if (left < 15) await new Promise((resolve) => setTimeout(resolve, (left + 1) * 1000));
+  const start = windowOf(Math.floor(Date.now() / 1000), UPLOAD);
+  const last = await person("last-allowed");
+  await seed(last.id, "upload", UPLOAD.max - 1, [0]);
+  const [browser] = last.sessions as [string];
+  const send = { cookie: browser, type: MULTIPART, body: MULTIPART_BODY };
+  await assertNotLimited(call, "/profile/documents/cv/upload", send, "the 30th upload this hour");
+  await assertLimited(await call("POST", "/profile/documents/cv/upload", send), "the 31st upload this hour");
+  assert.equal(windowOf(Math.floor(Date.now() / 1000), UPLOAD), start, "both uploads were made in the seeded hour");
+  assert.deepEqual(await counted(last.id), { upload: UPLOAD.max + 1 }, "the allowed and the refused upload are both counted, as uploads");
+});
+
 test("UPLOAD_ACCEPT_SEPARATE the upload and write limits are counted apart; last hour's uploads and other people do not count", async (t) => {
   const call = await gateway(t);
   const uploader = await person("separate-uploader", 2);

@@ -12,10 +12,12 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const gate = built("apps/gateway/src/access/abuse-gate.js");
 const rules = built("packages/access/src/abuse.js");
 const suite = fileURLToPath(built("packages/db/test/postgres-access-upload-limit-acceptance.test.js"));
-const JOURNEYS = ["UPLOAD_ACCEPT_LIMIT", "UPLOAD_ACCEPT_SEPARATE", "UPLOAD_ACCEPT_BEARER"];
+const JOURNEYS = ["UPLOAD_ACCEPT_LIMIT", "UPLOAD_ACCEPT_LAST", "UPLOAD_ACCEPT_SEPARATE", "UPLOAD_ACCEPT_BEARER"];
 const mutations = [
   ["the upload limit is 31", "this browser, a multipart form: status", "UPLOAD_ACCEPT_LIMIT", rules,
     "upload: Object.freeze({ max: 30, windowSeconds: 3600 }),", "upload: Object.freeze({ max: 31, windowSeconds: 3600 }),"],
+  ["the upload limit is 29", "the 30th upload this hour: not limited", "UPLOAD_ACCEPT_LAST", rules,
+    "upload: Object.freeze({ max: 30, windowSeconds: 3600 }),", "upload: Object.freeze({ max: 29, windowSeconds: 3600 }),"],
   ["a multipart form is not an upload", "this browser, a multipart form: status", "UPLOAD_ACCEPT_LIMIT", rules,
     '"multipart/form-data", ', ""],
   ["an image is not an upload", "this browser, an image: status", "UPLOAD_ACCEPT_LIMIT", rules,
@@ -79,7 +81,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 3$/m);
+assert.match(baseline.stdout, /^# pass 4$/m);
 // Each journey passes on its own, unmutated, so no mutant is counted as killed for state an earlier journey left behind.
 for (const journey of JOURNEYS) {
   const alone = run(journey);
