@@ -18,7 +18,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //
 // Database scope: the suite runs in a database of its own (helpers/isolated-import-database), created on the
 // DATABASE_URL server, proven new, migrated, and dropped afterwards. Every write the suite causes lands in that database
-// (the fixture people, companies, grants and currency catalogue rows, login_sessions, person_request_counts, the company admin tables and
+// (the fixture people, companies, grants and currency catalogue rows, a sub-organization, a pay contract and a store,
+// login_sessions, person_request_counts, the company admin tables and
 // authorization_mutation_audit); this is not a claim about anything else on the server.
 
 const URL = process.env.DATABASE_URL ?? "";
@@ -125,6 +126,11 @@ async function review(http: Http, who: string, path: string, field: string, valu
   const page = await res.text();
   return { status: res.status, page, fields: hidden(page) };
 }
+/** The value of the one text box with this field's id, or undefined when the page has none or more than one. */
+function inputValue(page: string, field: string): string | undefined {
+  const boxes = [...page.matchAll(new RegExp(`<input id="admin-${field}" name="value" type="text" maxlength="[0-9]+" value="([^"]*)"`, "g"))];
+  return boxes.length === 1 ? boxes[0]![1] : undefined;
+}
 function shows(page: string, label: string, from: string, to: string, which: string): void {
   assert.ok(page.includes(`<dt>Field</dt><dd class="field-label">${label}</dd>`), `${which}: the review names the field`);
   assert.ok(page.includes(`<dt>Current value</dt><dd class="current-value">${from}</dd>`), `${which}: the review shows the current value`);
@@ -178,7 +184,7 @@ test("COTERMS_ACCEPT_TERMS the root admin sets, shows and clears the hourly rate
   assert.equal(set.audit.length, 3, "set: one audit row per term");
   const page = await (await f.http.get(rootAdmin, f.path)).text();
   for (const [field, value] of [["hourly_rate", "12.5"], ["bonus_commission", "7"], ["currency_code", "KWD"]])
-    assert.ok(page.includes(`id="admin-${field}" name="value" type="text"`) && page.includes(`value="${value}"`), `set: the page shows ${field}`);
+    assert.deepEqual(inputValue(page, field), value, `set: the page shows ${field}`);
 
   const clear = await review(f.http, rootAdmin, f.path, "hourly_rate", "");
   shows(clear.page, "Hourly rate", "12.5", "Not set", "clear");
@@ -263,4 +269,41 @@ test("COTERMS_ACCEPT_DENIED staff can't preview or confirm the terms or deletion
   assert.deepEqual(await stored(f.organization.id), before, "denied: nothing stored");
   const own = await f.http.post(rootAdmin, `${f.path}/confirm`, token);
   assert.equal(own.status, 303, "the admin's own token still confirms");
+});
+
+test("COTERMS_ACCEPT_BLOCKERS sub-organizations, live pay contracts and active stores each block a deletion and are named; once each is gone the deletion is offered", async (t) => {
+  const f = await fixture(t, "blockers", true);
+  const blocked = async (expected: readonly string[], which: string) => {
+    const before = await stored(f.organization.id);
+    const r = await review(f.http, rootAdmin, f.path, "deletion", "deleted");
+    assert.equal(r.status, 409, `${which}: status`);
+    const reasons = [...r.page.matchAll(/<li>([^<]*)<\/li>/g)].map((m) => m[1]);
+    assert.deepEqual(reasons, expected, `${which}: the reasons shown`);
+    assert.deepEqual(await stored(f.organization.id), before, `${which}: nothing stored`);
+  };
+  const SUB = "It still has sub-organizations.", PAY = "It still has live pay contracts.", STORES = "It still has stores.";
+  // One of each, then each removed in turn. A deleted sub-organization, a deleted pay contract and a deleted store no
+  // longer count; an inactive pay contract still does.
+  const sub = `${f.organization.id}-branch`;
+  await authz.upsertOrganization(createOrganization({ id: sub, name: "Synthetic branch", parentOrgId: f.organization.id }));
+  const currency = (await pool.query<{ id: string }>("SELECT id FROM catalogue_items WHERE catalogue_type = 'currency' AND code = 'KWD'")).rows[0]!.id;
+  const contract = randomUUID();
+  await pool.query(`INSERT INTO pay_contracts (id, candidate_principal_id, company_org_id, store_id, pay_model, start_date, currency_id, transfer_cost, auto_generate, status,
+      candidate_hourly_rate, company_hourly_rate, created_at, updated_at)
+    VALUES ($1, $2, $3, 'synthetic-store', 'hourly', '2026-01-01', $4, 0, false, 'active', 1, 2, clock_timestamp(), clock_timestamp())`, [contract, f.staff, f.organization.id, currency]);
+  const store = randomUUID();
+  await pool.query("INSERT INTO organization_stores (id, org_id, name, created_by_ref, updated_by_ref) VALUES ($1, $2, 'Synthetic store', $3, $3)", [store, f.organization.id, "0".repeat(64)]);
+  await blocked([SUB, PAY, STORES], "all three");
+
+  await pool.query("INSERT INTO organization_deletions (org_id, receipt_ref) VALUES ($1, $2)", [sub, `synthetic-${randomUUID()}`]);
+  await blocked([PAY, STORES], "sub-organization deleted");
+  await pool.query("UPDATE pay_contracts SET status = 'inactive' WHERE id = $1", [contract]);
+  await blocked([PAY, STORES], "pay contract inactive");
+  await pool.query("UPDATE pay_contracts SET status = 'deleted', deleted_at = clock_timestamp() WHERE id = $1", [contract]);
+  await blocked([STORES], "pay contract deleted");
+  await pool.query("UPDATE organization_stores SET status = 'deleted', deleted_at = clock_timestamp() WHERE id = $1", [store]);
+
+  const r = await review(f.http, rootAdmin, f.path, "deletion", "deleted");
+  assert.equal(r.status, 200, "nothing left: the deletion is offered");
+  shows(r.page, "Delete company", "Not deleted", "Deleted", "nothing left");
 });
