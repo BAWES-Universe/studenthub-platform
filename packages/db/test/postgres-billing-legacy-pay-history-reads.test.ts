@@ -111,3 +111,11 @@ test("LEGACY_PAY_HISTORY_READS_BOUNDED a slow earlier-pay read is cancelled by P
   // Once the table is free, the same bounded reader answers in full.
   assert.equal((await bounded.legacyList("me", 1)).total, 14, "the bounded reader answers once the table is free");
 });
+
+test("LEGACY_PAY_HISTORY_READS_TIMEOUT_CHECKED a statement timeout PostgreSQL can't take is refused when the reader is built, not at its first read", async () => {
+  for (const bad of [0, -1, 1.5, Number.NaN, 2_147_483_648, Number.MAX_SAFE_INTEGER])
+    assert.throws(() => new PostgresPayHistoryReads({ pool, legacyStatementTimeoutMs: bad }), { name: "RangeError", message: "invalid_legacy_statement_timeout" }, `${bad} is refused`);
+  // PostgreSQL's own ceiling is accepted, and a read under it answers.
+  const widest = new PostgresPayHistoryReads({ pool, legacyStatementTimeoutMs: 2_147_483_647 });
+  assert.equal((await widest.legacyList("me", 1)).total, 14, "the ceiling itself is a working timeout");
+});

@@ -8,7 +8,7 @@ This is synthetic acceptance evidence for built journeys, against fixtures. It i
    - G-01: the grant catalogue (`GET /admin/access/catalogue`, `GET /admin/access/catalogue/:role`).
    - A-15: the people search (`GET /admin/access?q=`).
    - G-03: a person's grant audit (`GET /admin/access/people/:id/audit`).
-   - G-02: the store manager review step (`POST /admin/access/store-preview`). The confirm step is not part of this suite.
+   - G-02: the store manager review step (`POST /admin/access/store-preview`). The confirm step is not part of this suite. It is asserted through the gateway in `postgres-access-store-confirm-acceptance.test.ts` (`access/store-confirm-acceptance-evidence.md`), and the store manager suite, A4, covers store manager access from the company's side.
    - U-03: the account page (`GET /account`).
 
    The grants suite (A1, `postgres-access-grants-acceptance`) checks these pages only as open or refused. This suite asserts what they show.
@@ -81,7 +81,6 @@ This is synthetic acceptance evidence for built journeys, against fixtures. It i
 10. **How tables are compared:** each snapshot holds the row count and an order-independent md5 of every table `pg_tables` lists in schema `public` at that moment; a table counts as changed when its count or hash differs, over the union of both snapshots' table names, so a table that appears or disappears also counts.
 11. **Read-only pages:** the catalogue and audit tests leave every public table's row count and hash unchanged. The search test changes only `principals` and `authorization_mutation_audit`, from the 26 people it adds.
 12. **Still needed:**
-    - the G-02 confirm step from this page (the store manager suite, A4, covers store manager access from the company's side);
     - a real browser check;
     - the operator's sign-off for the release rows.
 
