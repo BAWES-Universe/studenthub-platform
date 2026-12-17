@@ -45,6 +45,9 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   try { await admin.query(`CREATE DATABASE "${name}"`); } finally { await admin.end(); }
 
   const pool = new pg.Pool({ connectionString: url });
+  // `drop` terminates the database's backends; a pooled connection still closing then errors, and
+  // pg-pool re-emits that on the pool, which is uncaught without a listener.
+  pool.on("error", () => undefined);
   let dropped = false;
   const drop = async () => {
     if (dropped) return;
