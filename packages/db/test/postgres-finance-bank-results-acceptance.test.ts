@@ -26,12 +26,15 @@ const BASE_URL = process.env.DATABASE_URL ?? "";
 const ORIGIN = "https://studenthub.test.invalid";
 const PATH = "/finance/bank-results";
 // What the pages read and what an upload or an apply writes: the files and their recorded rows and confirmations, the
-// transfers, their lines and lifecycle history, the invoices a completion touches, companies, people, grants and sessions.
+// transfers, their lines and lifecycle history, the invoices a completion touches, companies, people, grants, sessions and
+// the payees' bank details.
 const WATCHED = ["bank_result_files", "bank_result_rows", "bank_result_confirmations", "pay_transfers", "pay_transfer_lines", "pay_transfer_lifecycle_history",
-  "transfer_invoice", "organizations", "principals", "grants", "login_sessions"] as const;
+  "transfer_invoice", "organizations", "principals", "grants", "login_sessions", "candidate_bank_details"] as const;
 type Table = typeof WATCHED[number];
-/** Never on a page: the lines' note and the payees' bank details, which these pages have no reason to read. */
-const NEVER = ["synthetic-note", "KW81CBKU", "Synthetic Payee"];
+/** Never on a page: the lines' note and the payees' bank details (seeded below for Amal and Badr), which these pages have no reason to read. */
+const IBAN_1 = "KW81CBKU0000000000001234560101", IBAN_2 = "GB82WEST12345698765432";
+const NEVER = ["synthetic-note", IBAN_1, IBAN_2, "Synthetic Payee One", "Synthetic Payee Two"];
+const BANK = "00000000-0000-4000-8000-0000000000a1";
 
 type Persona = "finance" | "financeSelf" | "admin" | "companyFinance" | "person" | "unknown";
 let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined;
@@ -75,6 +78,16 @@ before(async () => {
   for (const id of [...Object.values(people), "amal", "badr", "omar"]) await pool.query("INSERT INTO principals(id) VALUES($1)", [id]);
   await pool.query(`INSERT INTO grants(principal_id,org_id,role,scope) VALUES ('fin','root','finance','subtree'),('fself','root','finance','self'),
     ('adm','root','admin','subtree'),('pfin','P','finance','subtree')`);
+  // The payees' own bank details (synthetic, published test IBANs). The pages must never show them.
+  await pool.query(`INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,status,created_by_ref,updated_by_ref,created_at,updated_at)
+    VALUES($1,'bank','Synthetic Bank','synthetic bank','active',$2,$2,now(),now())`, [BANK, "a".repeat(64)]);
+  await pool.query(`INSERT INTO catalogue_bank_payment_details(bank_id,swift_code,iban_bank_code,abk_code,transfer_type,created_by_ref,updated_by_ref,created_at,updated_at)
+    VALUES($1,'SYNTKWKW','CBKU','7','local',$2,$2,now(),now())`, [BANK, "a".repeat(64)]);
+  for (const [person, iban, name] of [["amal", IBAN_1, "Synthetic Payee One"], ["badr", IBAN_2, "Synthetic Payee Two"]])
+    await pool.query("INSERT INTO candidate_bank_details(principal_id,bank_id,iban,beneficiary_name) VALUES($1,$2,$3,$4)", [person, BANK, iban, name]);
+  assert.deepEqual((await pool.query("SELECT principal_id, iban, beneficiary_name FROM candidate_bank_details ORDER BY principal_id")).rows,
+    [{ principal_id: "amal", iban: IBAN_1, beneficiary_name: "Synthetic Payee One" }, { principal_id: "badr", iban: IBAN_2, beneficiary_name: "Synthetic Payee Two" }],
+    "every NEVER bank detail is in the fixture, so its absence from the pages means something");
   for (const [persona, id] of Object.entries(people)) { sessions[persona as Persona] = token(); await logins.sessions.put({ id: sessions[persona as Persona], personId: id }); }
   sessions.unknown = token();
   for (const [key, company, store, month, lines] of [["october", "P", avenues, "2026-10", [[LINE.amal, "amal", "12.500"], [LINE.badr, "badr", "20.000"]]],
@@ -208,7 +221,7 @@ test("BANK_RESULTS_ACCEPT_PREVIEW with Apply off, StudentHub Finance uploads an 
   // Apply, even with the reviewed outcome, is refused while Apply is off.
   const apply = await x.call("finance", `${PATH}/${fileId}/apply`, { method: "POST", type: "application/json", body: JSON.stringify({ review: json.preview!.reviewId }) });
   assert.deepEqual([apply.status, apply.headers.get("cache-control"), await apply.text()], [409, "no-store", '{"error":"apply_disabled"}'], "Apply is refused while it is off");
-  assert.deepEqual(await snapshot(), uploaded, "previews, pages and the refused apply wrote nothing to the eleven watched tables");
+  assert.deepEqual(await snapshot(), uploaded, "previews, pages and the refused apply wrote nothing to the twelve watched tables");
   assert.deepEqual(await lines(), [{ id: LINE.amal, paid: false }, { id: LINE.badr, paid: false }, { id: LINE.omar, paid: false }], "no line is paid");
 });
 
@@ -229,7 +242,7 @@ test("BANK_RESULTS_ACCEPT_APPLY with Apply on, Finance applies exactly the revie
   const stale = await apply(a, "0".repeat(64), false);
   assert.equal(stale.status, 409, "an apply of another outcome is refused");
   assert.deepEqual(await stale.json(), { error: "review_changed", review: { ...reviewA, kind: "changed" } }, "and answers the fresh review");
-  assert.deepEqual(await snapshot(), before, "a refused apply wrote nothing to the eleven watched tables");
+  assert.deepEqual(await snapshot(), before, "a refused apply wrote nothing to the twelve watched tables");
   // The reviewed apply: back to the file, Amal paid, the row recorded, the transfer not yet complete (Badr is unpaid).
   const applied = await apply(a, reviewA.reviewId);
   assert.deepEqual([applied.status, applied.headers.get("location")], [303, `${PATH}/${a}`], "the apply goes back to the file");
@@ -244,15 +257,19 @@ test("BANK_RESULTS_ACCEPT_APPLY with Apply on, Finance applies exactly the revie
   assert.ok(appliedPage.includes(`<tr><td>3</td><td>Marks the line paid</td><td><a href="${PATH}/transfers/${ids.october}#line-${LINE.amal}">${LINE.amal}</a></td><td></td></tr>`),
     "the recorded row links the line to its transfer");
   assert.equal(appliedPage.includes("/apply"), false, "no apply form once applied");
+  const beforeTwice = await snapshot();
   const twice = await apply(a, reviewA.reviewId, false);
   assert.deepEqual([twice.status, await twice.text()], [409, '{"error":"already_applied"}'], "a file is applied once");
+  assert.deepEqual(await snapshot(), beforeTwice, "a repeated apply wrote nothing to the twelve watched tables, applied_at included");
 
   // File B reuses REF-A for Badr: held, nothing paid.
   const b = await submitted(x, await aub(["REF-A", LINE.badr]));
   const reviewB = await review(b);
   assert.deepEqual(reviewB.decisions, [{ kind: "hold", rowNumber: 3, reason: "reference_conflict", lineIds: [LINE.amal, LINE.badr] }],
     "a reference already used is held, naming the line it paid and the line this row asks for");
+  const beforeB = await snapshot();
   assert.equal((await apply(b, reviewB.reviewId)).status, 303);
+  assert.deepEqual(changed(beforeB, await snapshot()), ["bank_result_files", "bank_result_rows"], "a held-only apply writes the file's status and its row, nothing else");
   assert.deepEqual(await lines(), [{ id: LINE.amal, paid: true }, { id: LINE.badr, paid: false }, { id: LINE.omar, paid: false }], "a held row pays nothing");
   // Finance finds the held rows from the ordinary pages: newest first, each naming its line and whether it is paid now.
   const held = await shownJson<{ held: Array<{ fileId: string; rowNumber: number; reason: string; reference: string | null; lines: unknown[] }>; page: number; more: boolean }>(x, `${PATH}/held`);
@@ -295,7 +312,7 @@ test("BANK_RESULTS_ACCEPT_APPLY with Apply on, Finance applies exactly the revie
   const beforeO = await snapshot();
   const refused = await apply(o, "1".repeat(64), false);
   assert.deepEqual([refused.status, await refused.text()], [403, '{"error":"forbidden"}'], "applying it is forbidden");
-  assert.deepEqual(await snapshot(), beforeO, "a forbidden apply wrote nothing to the eleven watched tables");
+  assert.deepEqual(await snapshot(), beforeO, "a forbidden apply wrote nothing to the twelve watched tables");
 });
 
 test("BANK_RESULTS_ACCEPT_DENIED only StudentHub Finance over every operator organization reaches the pages; others get the same not found, signed out and unknown sessions sign in, posts from elsewhere are forbidden, and a bad upload is refused with nothing written", async (t) => {
@@ -356,5 +373,5 @@ test("BANK_RESULTS_ACCEPT_DENIED only StudentHub Finance over every operator org
     assert.deepEqual([res.status, res.headers.get("allow")], [405, allow], `${method} ${path}`);
     await res.arrayBuffer();
   }
-  assert.deepEqual(await snapshot(), stored, "no denied or refused call wrote anything to the eleven watched tables");
+  assert.deepEqual(await snapshot(), stored, "no denied or refused call wrote anything to the twelve watched tables");
 });
