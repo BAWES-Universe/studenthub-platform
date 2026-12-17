@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -57,31 +58,29 @@ async function run(pattern) {
     console.log = () => {}; // the migration runner names every file it applies
     let db;
     try { db = await isolatedImportDatabase(process.env.DATABASE_URL, "run", (d) => { drop = d; }, "feed_writers_mutation_"); } finally { console.log = log; }
-    const before = await suiteDatabases();
+    // A fresh run name for this child: the suite names its own database after it, so only that database is this
+    // child's, whatever else runs against the same server.
+    const runName = `r${randomBytes(5).toString("hex")}`;
     const result = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
-      ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000, env: { ...process.env, DATABASE_URL: db.url } });
-    await dropNewSuiteDatabases(before);
+      ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000, env: { ...process.env, DATABASE_URL: db.url, FEED_WRITERS_RUN: runName } });
+    await dropRunDatabases(runName);
     return result;
   } finally { if (drop) await drop(); }
 }
 /**
- * The suite drops its own database in its after hook, which a child killed by the timeout never runs. The test runner
- * runs the suite in a process of its own, so the pid in the database's name is not the child's. Runs are one at a
- * time, so the suite databases that exist after a run and did not before are that run's, and are dropped here.
+ * The suite drops its own database in its after hook, which a child killed by the timeout never runs. Its database is
+ * named `feed_writers_acceptance_<run name>_<pid>_<random>`, and the run name is this child's alone, so whatever is
+ * left under it is that child's and is dropped here. Another runner's databases carry other run names and are never
+ * touched.
  */
-const SUITE_DATABASES = "feed\\_writers\\_acceptance\\_%";
-async function admin(work) {
-  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+async function dropRunDatabases(runName, url = process.env.DATABASE_URL) {
+  if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
+  const client = new pg.Client({ connectionString: url });
   await client.connect();
-  try { return await work(client); } finally { await client.end(); }
-}
-const suiteDatabases = () => admin(async (c) => new Set((await c.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [SUITE_DATABASES])).rows.map((r) => r.datname)));
-async function dropNewSuiteDatabases(before) {
-  await admin(async (c) => {
-    for (const { datname } of (await c.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [SUITE_DATABASES])).rows) {
-      if (!before.has(datname)) await c.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
-    }
-  });
+  try {
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`feed\\_writers\\_acceptance\\_${runName}\\_%`]);
+    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+  } finally { await client.end(); }
 }
 
 /**

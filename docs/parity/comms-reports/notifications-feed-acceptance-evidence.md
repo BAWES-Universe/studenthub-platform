@@ -150,7 +150,7 @@ The journeys above write feed rows straight into `notifications`. This second su
   - the bell counts another person's placement;
   - the bell counts another person's transfer line.
 - **Left out:** a placement dispatcher that never records what it sent. Its drain never ends, so the run times out, and a timeout is never a kill.
-- **Timeout cleanup:** a child killed by the timeout skips the suite's `after` hook, so its `feed_writers_acceptance_` database would stay behind. The test runner runs the suite in a process of its own, so the pid in the database's name is not the child's. The harness therefore lists the suite's databases before each run and drops any new ones afterwards. This was checked by hand: a run cut off at 1.2 seconds left one database, and the harness's step dropped it.
+- **Timeout cleanup:** a child that the timeout kills skips the suite's `after` hook, so its database would be left behind. Before each child, the harness gives it a fresh run name, `FEED_WRITERS_RUN` (`r` plus 10 hex digits). The suite names its database after that run name: `feed_writers_acceptance_<run name>_<pid>_<random>`. Run by itself, the suite uses `writers`. After the child ends, the harness drops only databases under that run name. Another runner on the same server uses other run names, so its databases are never touched (GPT review 6391511439). This was checked by hand with two overlapping runs. Run A ran the full suite. Run B was cut off at 1.2 seconds and left one database. B's cleanup dropped only that one, while A's database stayed, and A went on to pass 3/3.
 - **Commands,** with a disposable local PostgreSQL 17, on main `83895cf1`:
   - the suite passes 3/3, and each test passes alone;
   - the harness kills 9 of 9, and the control is not counted;

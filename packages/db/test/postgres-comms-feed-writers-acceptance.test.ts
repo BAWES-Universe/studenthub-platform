@@ -41,7 +41,11 @@ const token = () => (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 4
 before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   // The drop is registered the moment the database exists, before anything else can fail.
-  db = await isolatedImportDatabase(URL, "writers", (drop) => { cleanups.push(drop); }, "feed_writers_acceptance_");
+  // FEED_WRITERS_RUN names this run's database (the mutation harness sets a fresh one per child, so it can find and drop
+  // exactly that child's database after a timeout); by itself the suite uses "writers".
+  const label = process.env.FEED_WRITERS_RUN ?? "writers";
+  if (!/^[a-z0-9]{1,12}$/.test(label)) throw Error("FEED_WRITERS_RUN must be 1 to 12 lower-case letters or digits");
+  db = await isolatedImportDatabase(URL, label, (drop) => { cleanups.push(drop); }, "feed_writers_acceptance_");
   pool = db.pool;
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
