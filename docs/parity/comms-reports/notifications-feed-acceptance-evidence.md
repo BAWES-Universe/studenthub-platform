@@ -118,3 +118,41 @@ It also catches a fault that note lists as invisible to its journey: a feed that
   - `DATABASE_URL=… node packages/db/test/comms-notifications-feed-acceptance-mutations.mjs`: 15/15 killed, control not counted;
   - 0 leftover `notifications_acceptance_%` or `feed_mutation_%` databases.
 - **Scope:** no product source, routes, wiring, packages, migrations or the matrix row changed. No production data, credentials or hosts are used.
+
+## From the writers: placements and received transfers (SHU-971)
+
+The journeys above write feed rows straight into `notifications`. This second suite drives two lanes' real writers instead, and reads the result on the person's page through the gateway. It is still synthetic evidence, not release verification.
+
+- **Suite:** `packages/db/test/postgres-comms-feed-writers-acceptance.test.ts`, tokens `FEEDW_ACCEPT_*`, in a database of its own (prefix `feed_writers_acceptance_`). The suite asserts that database starts with no person, notification, placement or transfer. Each journey drains both dispatchers before it starts and makes its own people, companies and stores, so each passes alone.
+- **Writers:**
+  - a staff placement through `PlacementService` over `PostgresWorkPlacementStore`, against an active hourly contract, then `PostgresPlacementFeedStore.dispatch`;
+  - a transfer locked and then marked payment received the way the pay lane's adapter records it (the lifecycle history row and the status change, in one transaction), then `PostgresTransferInitiatedFeedStore.dispatch`.
+- **Placement** (`FEEDW_ACCEPT_PLACEMENT`):
+  - Nothing shows before the placement, or before the dispatcher runs.
+  - The dispatcher writes one row, and nothing on a second run.
+  - The placed person's page shows "You were placed at Avenues, Sultan Co, starting 2026-11-20." linked to `/work`, and the bell shows 1 unread.
+  - The staff member and a bystander see nothing.
+  - After the store is renamed, the line reads the new name, and reading the page writes nothing.
+- **Transfer** (`FEEDW_ACCEPT_TRANSFER`):
+  - Locking writes nothing.
+  - Payment received writes one row for each of the three lines, and nothing on a second run.
+  - The first person sees both of their lines, "KWD 12.500" and "KWD 1,250.000", each linked to `/pay`, and the bell shows 2 unread. The second person sees their one line.
+  - The person on a transfer that is only locked, and the staff member, see nothing and no count.
+- **Foreign rows** (`FEEDW_ACCEPT_FOREIGN`): feed rows left in a reader's feed that point at another person's placement and transfer line are neither shown nor counted. The owner sees both lines, with a count of 2.
+- **Mutations:** `packages/db/test/comms-feed-writers-acceptance-mutations.mjs` kills 9 of 9, with the same rules as above: an alone gate, a setup-throw control, and the pinned assertion text and built line. The mutants:
+  - the placement dispatcher skips the events it claims;
+  - a placement links to the assignment page;
+  - the transfer dispatcher fires on a lock;
+  - an amount loses its thousands separator;
+  - a transfer line links somewhere other than pay history;
+  - a placement line reads anyone's placement;
+  - a transfer line reads anyone's line;
+  - the bell counts another person's placement;
+  - the bell counts another person's transfer line.
+- **Left out:** a placement dispatcher that never records what it sent. Its drain never ends, so the run times out, and a timeout is never a kill.
+- **Timeout cleanup:** a child killed by the timeout skips the suite's `after` hook, so its `feed_writers_acceptance_` database would stay behind. The test runner runs the suite in a process of its own, so the pid in the database's name is not the child's. The harness therefore lists the suite's databases before each run and drops any new ones afterwards. This was checked by hand: a run cut off at 1.2 seconds left one database, and the harness's step dropped it.
+- **Commands,** with a disposable local PostgreSQL 17, on main `83895cf1`:
+  - the suite passes 3/3, and each test passes alone;
+  - the harness kills 9 of 9, and the control is not counted;
+  - 0 leftover `feed_writers_%` databases afterwards.
+- **Still needed:** the recruit and transfer-paid kinds from their writers, and all of the first section's "Still needed" list.
