@@ -86,7 +86,6 @@ The suite was built by the box (#932). This note and the mutation harness were a
 
 ## Still needed
 
-- the deletion blockers other than people with access (sub-organizations, live pay contracts, stores), on this page;
 - the "Some changes are unavailable right now" state and the 503 page;
 - legacy parity: legacy company status values compared with the override and the history;
 - a real browser check;
@@ -96,29 +95,38 @@ The suite was built by the box (#932). This note and the mutation harness were a
 
 A separate suite, `packages/db/test/postgres-company-admin-terms-acceptance.test.ts` (tokens `COTERMS_ACCEPT_*`), on the same page (`/workspace/companies/:orgId/admin`) and the real gateway. Each change goes from the rendered review page to its confirm form.
 
-- **Database scope:** the suite runs in a database of its own (prefix `access_acceptance_`), which teardown drops after closing the login store and each gateway runtime. Every write the suite causes lands in that database. That covers the fixture people, companies and grants, three currency catalogue rows, `login_sessions`, `person_request_counts`, `organization_approved_to_hire`, `organization_commercial_terms`, `organization_deletions` and `authorization_mutation_audit`. This is not a claim about anything else on the server. Each check below compares that company's rows in the three company admin tables, and its audit rows for their three operations.
+- **Database scope:** the suite runs in a database of its own (prefix `access_acceptance_`), which teardown drops after closing the login store and each gateway runtime. Every write the suite causes lands in that database. That covers the fixture people, companies and grants, three currency catalogue rows, a sub-organization, a pay contract and a store, `login_sessions`, `person_request_counts`, `organization_approved_to_hire`, `organization_commercial_terms`, `organization_deletions` and `authorization_mutation_audit`. This is not a claim about anything else on the server. Each check below compares that company's rows in the three company admin tables, and its audit rows for their three operations.
 - **Approved to hire** (`COTERMS_ACCEPT_APPROVED`):
   - The company's staff member reviews "Not set" → "Yes", and the preview stores nothing.
   - Confirming answers 303 back to the page. It writes one `organization_approved_to_hire` row (approved) and one audit row for the field, and the page shows Yes.
   - Replaying the same confirm answers 409 with the conflict page and stores nothing.
   - The root admin then reviews "Yes" → "No" and confirms; the row says not approved.
 - **Commercial terms** (`COTERMS_ACCEPT_TERMS`):
-  - The root admin reviews and confirms the hourly rate (12.5), the bonus commission (7, shown as 7%) and the currency (KWD). That writes one row and one audit row per term, and the page shows each value.
+  - The root admin reviews and confirms the hourly rate (12.5), the bonus commission (7, shown as 7%) and the currency (KWD). That writes one row and one audit row per term. The page then has exactly one text box per term, with that term's id, and its value is the stored value (the id and the value are read from the same box).
   - An empty hourly rate box reviews as "Not set" and clears the stored value to NULL.
   - A non-number rate, a two-letter currency and a currency deleted from the catalogue (EUR) each answer 400 with the refusal page and store nothing.
 - **Deletion** (`COTERMS_ACCEPT_DELETE`):
   - A company with a staff member and an owner can't be reviewed for deletion. The answer is 409 "This company can’t be deleted yet" with "People still have access to it.", and nothing is stored.
   - A company that was reviewed while it had no members, and then gained a staff member before the confirm, is refused the same way at the confirm, and nothing is stored.
   - A company with no members reviews with the warning that names it. The confirm answers 303 to `/workspace` and writes one `organization_deletions` row and one audit row whose request ref is the deletion's receipt. Its admin page is then 404, and replaying the confirm is refused and stores nothing.
+- **Deletion blockers** (`COTERMS_ACCEPT_BLOCKERS`):
+  - A company with no members is given a sub-organization, an active pay contract and an active store (fixture rows). The deletion review answers 409 and names all three reasons in order: "It still has sub-organizations.", "It still has live pay contracts.", "It still has stores." Nothing is stored.
+  - After the sub-organization is deleted (an `organization_deletions` row), only the pay contract and the store are named. The pay contract made inactive still blocks. Once it is deleted only the store is named.
+  - Once the store is deleted too, the deletion is offered (200, the review page).
 - **Denied** (`COTERMS_ACCEPT_DENIED`):
   - The admin reviews a currency change and a deletion while the company has no members. Its staff member and owner are given access afterwards.
   - The staff member gets the unknown-page 404 when they preview the hourly rate, bonus commission, currency or deletion, and when they confirm the admin's currency or deletion review. The owner gets the 404 on the page itself.
   - A foreign-origin or cross-site confirm by the admin answers 403. Nothing is stored by any of these.
   - The admin's own confirm then answers 303.
-- **Mutations:** `packages/db/test/company-admin-terms-acceptance-mutations.mjs`, using the #934 classifier, a failing-setup control and a check that each journey passes alone and unmutated (`# pass 1`) first. Eight mutants, all killed (author-run, locally):
+- **Mutations:** `packages/db/test/company-admin-terms-acceptance-mutations.mjs`, using the #934 classifier, a failing-setup control and a check that each journey passes alone and unmutated (`# pass 1`) first. Thirteen mutants, all killed (author-run, locally):
   - approved to hire is admin only;
   - an empty box is not a clear;
   - any currency code is known;
+  - the page loses a stored term (the text box renders empty);
+  - a deleted sub-organization still blocks;
+  - an inactive pay contract no longer blocks;
+  - a deleted store still blocks;
+  - the stores reason is not named;
   - a blocked deletion reads as a plain conflict;
   - the confirm skips the blockers;
   - a deleted company returns to its admin page;
@@ -126,5 +134,5 @@ A separate suite, `packages/db/test/postgres-company-admin-terms-acceptance.test
   - a cross-site change is accepted.
 - **Layered refusals, not pinned by one mutant:** the staff previews of the hourly rate and of deletion are refused both by the page (admin-only fields) and by the service's own permission check. Removing either one alone still leaves a 404, so no single mutant can show it and none is claimed.
 - **Commands:**
-  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-company-admin-terms-acceptance.test.js`: 4/4
-  - `DATABASE_URL=… node packages/db/test/company-admin-terms-acceptance-mutations.mjs`: 8/8 killed
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-company-admin-terms-acceptance.test.js`: 5/5
+  - `DATABASE_URL=… node packages/db/test/company-admin-terms-acceptance-mutations.mjs`: 13/13 killed

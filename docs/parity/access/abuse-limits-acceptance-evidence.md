@@ -27,7 +27,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
    - `ip_blocks` hashes the same before and after, and the network is still served.
 9. **Still needed:**
    - the real proxy in front of the gateway and its forwarding header;
-   - the upload limit (30 per hour), which uses the same counter and decision with another kind;
+   - the upload routes themselves under the limit (the upload suite below samples requests the gate refuses before any route runs);
    - a real browser check;
    - the operator's sign-off for the release row.
 
@@ -49,3 +49,33 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-access-abuse-acceptance.test.js`: 4/4
   - `DATABASE_URL=… node packages/db/test/access-abuse-acceptance-mutations.mjs`: 9/9 killed
 - No product source, routes, wiring, packages or matrix rows changed. No production data, credentials or hosts are used.
+
+## Upload limit (30 per hour)
+
+A separate suite, `packages/db/test/postgres-access-upload-limit-acceptance.test.ts` (tokens `UPLOAD_ACCEPT_*`), on the same real entry point. It runs in a database of its own (prefix `access_acceptance_`).
+
+- **Database scope:** every write the suite causes lands in that database (the fixture people, `login_sessions`, `person_request_counts` and `authorization_mutation_audit`), which teardown drops after closing the login store and each gateway runtime. This is not a claim about anything else on the server.
+- **Sampled uploads:** a multipart form (`POST /profile/documents/cv/upload`), an image (`image/png`), a PDF (`application/pdf`) and the JSON document upload (`POST /organization-documents/upload`). The gate answers before any route runs, so these show the limit only, not the upload routes.
+- **Limit** (`UPLOAD_ACCEPT_LIMIT`): a person whose upload counter is pre-seeded at 30 (this hour's window and the next; the suite makes no 30 uploads) gets 429 on each sampled upload, from two browsers of theirs, with `Retry-After` between 1 and 3600 seconds and `cache-control: no-store`. HTML requests get the "Please slow down." page and the JSON request gets `{"error":"rate_limited"}`. The eight refused uploads are still counted, as uploads; nothing is added to their write counter.
+- **Last allowed upload** (`UPLOAD_ACCEPT_LAST`): a person pre-seeded at 29 uploads in this hour's window is not limited on a multipart upload, and the next multipart upload gets 429. The suite asserts both requests fell in the seeded window (it waits for the next hour when fewer than 15 seconds remain) and that both are counted as uploads (31 in total).
+- **Counted apart** (`UPLOAD_ACCEPT_SEPARATE`):
+  - The upload-limited person's form write (`POST /account/sign-out-everywhere`) is not limited (the route answers 400 for the bad reason), reading `/account` answers 200, and `POST /logout` answers 303.
+  - A person pre-seeded at the write allowance (120) gets 429 on that form write, but their multipart upload is not limited.
+  - A person whose 30 uploads are in last hour's window is not limited.
+  - Another person is not limited on any sampled upload, and each is counted once as an upload.
+- **Bearer sessions** (`UPLOAD_ACCEPT_BEARER`): the JSON upload with the limited person's session as a bearer token gets 429, alone and beside another person's cookie. An unknown bearer token beside that cookie is not limited. The cookie's person is charged for both requests that named them.
+- **Mutations:** `packages/db/test/access-upload-limit-acceptance-mutations.mjs`, with the same #934 classifier, a failing-setup control, and a check that each journey passes alone and unmutated (`# pass 1`) before any mutant is scored. Ten mutants, all killed (author-run, locally):
+  - the upload limit is 31;
+  - the upload limit is 29 (the 30th upload is refused);
+  - a multipart form is not an upload;
+  - an image is not an upload;
+  - a PDF is not an upload;
+  - the JSON document upload is not an upload;
+  - uploads are charged to the write counter;
+  - every write counts as an upload;
+  - the bearer session is not charged;
+  - only the cookie's person is charged.
+- **Not killed by a mutant, observed only:** a one-hour window rather than another length. The suite pre-seeds the hour's window, so a shorter window would only show when it does not start with the hour; no mutant is claimed for it.
+- **Commands:**
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-access-upload-limit-acceptance.test.js`: 4/4
+  - `DATABASE_URL=… node packages/db/test/access-upload-limit-acceptance-mutations.mjs`: 10/10 killed

@@ -12,8 +12,10 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const page = built("apps/gateway/src/organizations/admin-page.js");
 const deletion = built("apps/gateway/src/organization-deletion.js");
 const terms = built("apps/gateway/src/organization-commercial-terms.js");
+// The deletion store as @studenthub/db resolves it (the package's own dist), not dist/packages/db/src.
+const store = new URL("../dist/postgres-organization-deletion-store.js", import.meta.url);
 const suite = fileURLToPath(built("packages/db/test/postgres-company-admin-terms-acceptance.test.js"));
-const JOURNEYS = ["COTERMS_ACCEPT_APPROVED", "COTERMS_ACCEPT_TERMS", "COTERMS_ACCEPT_DELETE", "COTERMS_ACCEPT_DENIED"];
+const JOURNEYS = ["COTERMS_ACCEPT_APPROVED", "COTERMS_ACCEPT_TERMS", "COTERMS_ACCEPT_DELETE", "COTERMS_ACCEPT_DENIED", "COTERMS_ACCEPT_BLOCKERS"];
 const mutations = [
   ["approved to hire is admin only", "yes: preview status", "COTERMS_ACCEPT_APPROVED", page,
     "approvedToHire.label, adminOnly: false }", "approvedToHire.label, adminOnly: true }"],
@@ -21,6 +23,16 @@ const mutations = [
     '? "none" : value;', "? value : value;"],
   ["any currency code is known", "bad currency_code EUR: status", "COTERMS_ACCEPT_TERMS", terms,
     "currencyKnown: (code) => ports.store.currencyKnown(code),", "currencyKnown: async () => true,"],
+  ["the page loses a stored term", "set: the page shows hourly_rate", "COTERMS_ACCEPT_TERMS", page,
+    'value="${escapeHtml(text)}"${off}>', 'value=""${off}>'],
+  ["a deleted sub-organization still blocks", "sub-organization deleted: the reasons shown", "COTERMS_ACCEPT_BLOCKERS", store,
+    "AND NOT EXISTS(SELECT 1 FROM organization_deletions d WHERE d.org_id=o.id)", ""],
+  ["an inactive pay contract no longer blocks", "pay contract inactive: the reasons shown", "COTERMS_ACCEPT_BLOCKERS", store,
+    "p.status<>'deleted'", "p.status='active'"],
+  ["a deleted store still blocks", "nothing left: the deletion is offered", "COTERMS_ACCEPT_BLOCKERS", store,
+    "s.status='active'", "s.status IN ('active','deleted')"],
+  ["the stores reason is not named", "all three: the reasons shown", "COTERMS_ACCEPT_BLOCKERS", page,
+    'live_stores: "It still has stores.",', ""],
   ["a blocked deletion reads as a plain conflict", "used: the refusal page", "COTERMS_ACCEPT_DELETE", page,
     'if (status === 409 && body?.error === "deletion_blocked" && Array.isArray(body.blockers)) {', "if (false) {"],
   ["the confirm skips the blockers", "late: confirm status", "COTERMS_ACCEPT_DELETE", deletion,
@@ -78,7 +90,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 5$/m);
 // Each journey passes on its own, unmutated, so no mutant is counted as killed for state an earlier journey left behind.
 for (const journey of JOURNEYS) {
   const alone = run(journey);
