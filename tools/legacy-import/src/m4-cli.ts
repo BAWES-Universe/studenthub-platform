@@ -740,6 +740,11 @@ export class WriterSessionPool extends pg.Pool {
 /** `sessionLimits` exists for tests that need a shorter wait; production uses the default. */
 export function postgresTarget(url: string, actorRef: string, operatorOrgId: string, keys: ContactKeys | null, sessionLimits = WRITER_SESSION_LIMITS_SQL): WriteTarget {
   const pool = new pg.Pool({ connectionString: url, max: 3 });
+  // An idle connection the server ends (a restart, or a terminated backend while the pool closes)
+  // is removed by pg-pool, which then emits `error` on the pool; with no listener that is an
+  // uncaught exception. The next query opens a fresh connection, and the writer session keeps its
+  // own listener, which marks the run lost.
+  pool.on("error", () => undefined);
   let writer: WriterSessionPool | undefined;
   let wasLost = false;
   let closed = false;

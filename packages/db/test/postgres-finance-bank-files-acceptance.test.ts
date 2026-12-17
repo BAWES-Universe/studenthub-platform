@@ -36,7 +36,30 @@ const WATCHED = ["pay_transfers", "pay_transfer_lines", "organizations", "organi
   "pay_bank_file_batches", "pay_bank_file_batch_lines", "pay_bank_file_payee_freezes", "candidate_bank_details"] as const;
 /** Payee and line details (October's own line amounts 1.250 and 0.750 among them): a bank files answer carries none of them. */
 const IBAN_1 = "KW81CBKU0000000000001234560101", IBAN_2 = "GB82WEST12345698765432";
-const NEVER = [IBAN_1, IBAN_2, "Synthetic Payee One", "Synthetic Payee Two", "Amal Synthetic", "Badr Synthetic", "Outside Co", "SYNTKWKW", "1.250", "0.750", "L-"];
+const NEVER = [IBAN_1, IBAN_2, "Synthetic Payee One", "Synthetic Payee Two", "Amal Synthetic", "Badr Synthetic", "Outside Co", "SYNTKWKW", "L-"];
+/**
+ * October's line amounts, matched as whole amounts, never inside a longer number or a timestamp: an ISO instant such
+ * as "…:21.250Z" holds "1.250" as text, so a bare substring check would fail on such a timestamp about once in ten
+ * thousand. Text (HTML or raw JSON) is matched with no digit or point before the amount and no digit after, so a JSON
+ * string, a compact JSON number and a table cell all count. A JSON answer is also parsed and every value checked: a
+ * number equal to the amount (however it is written, 1.25 or 1.250) or a string holding it as a whole amount.
+ */
+const NEVER_AMOUNTS = ["1.250", "0.750"];
+const amountIn = (text: string, amount: string) => new RegExp(`(?<![0-9.])${amount.replace(".", "\\.")}(?![0-9])`).test(text);
+const amountInJson = (value: unknown, amount: string): boolean =>
+  typeof value === "number" ? Math.abs(value - Number(amount)) < 1e-9
+  : typeof value === "string" ? amountIn(value, amount)
+  : Array.isArray(value) ? value.some((item) => amountInJson(item, amount))
+  : value !== null && typeof value === "object" ? Object.entries(value).some(([key, item]) => amountIn(key, amount) || amountInJson(item, amount))
+  : false;
+// The matchers' own checks. Found: a JSON string, a compact JSON number (raw and parsed, written 1.250 or 1.25), table cells.
+for (const text of ['{"companyTotal":"1.250"}', '{"amount":1.250}', '{"amount": 1.250}', "<td>1.250 KWD</td>", "<td>KWD 1.250</td>"])
+  assert.ok(amountIn(text, "1.250"), `the text matcher finds 1.250 in ${text}`);
+for (const text of ['{"companyTotal":"1.250"}', '{"amount":1.250}', '{"amount":1.25}', '{"lines":[{"total":1.25}]}'])
+  assert.ok(amountInJson(JSON.parse(text), "1.250"), `the JSON matcher finds 1.250 in ${text}`);
+// Not found: a timestamp, a longer number, another amount.
+for (const text of ['{"preparedAt":"2026-12-17T03:53:21.250Z"}', '{"n":11.250}', '{"n":"1.2505"}', '{"n":1.2501}', '{"n":"21.250"}'])
+  assert.ok(!amountIn(text, "1.250") && !amountInJson(JSON.parse(text), "1.250"), `neither matcher finds 1.250 in ${text}`);
 const BANK = "00000000-0000-4000-8000-0000000000a1";
 /** Earlier manifests of October, each prepared and then voided in error, so its prepared files run to a second page (20 a page). */
 const EARLIER = 21;
@@ -185,6 +208,11 @@ async function shown(call: Call, path: string, accept = "text/html"): Promise<st
   assert.equal(res.headers.get("cache-control"), "no-store", `${path}: never cached`);
   const body = await res.text();
   for (const word of NEVER) assert.equal(body.includes(word), false, `${path} ${accept}: ${word} never appears`);
+  for (const amount of NEVER_AMOUNTS) assert.equal(amountIn(body, amount), false, `${path} ${accept}: ${amount} never appears`);
+  if (accept === "application/json") {
+    const parsed: unknown = JSON.parse(body);
+    for (const amount of NEVER_AMOUNTS) assert.equal(amountInJson(parsed, amount), false, `${path} ${accept}: ${amount} is no JSON value`);
+  }
   return body;
 }
 const KUWAIT_TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kuwait", dateStyle: "long", timeStyle: "short" });
