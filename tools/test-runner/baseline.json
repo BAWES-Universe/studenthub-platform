@@ -181,6 +181,7 @@
     "dist/packages/db/test/postgres-finance-contracts-acceptance.test.js",
     "dist/packages/db/test/postgres-finance-settled-acceptance.test.js",
     "dist/packages/db/test/postgres-finance-transfers-acceptance.test.js",
+    "dist/packages/db/test/postgres-import-idle-connection-loss.test.js",
     "dist/packages/db/test/postgres-import-m1-dry-run.test.js",
     "dist/packages/db/test/postgres-import-m2-dry-run.test.js",
     "dist/packages/db/test/postgres-import-m3-dry-run.test.js",
