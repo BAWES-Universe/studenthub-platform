@@ -36,7 +36,15 @@ const WATCHED = ["pay_transfers", "pay_transfer_lines", "organizations", "organi
   "pay_bank_file_batches", "pay_bank_file_batch_lines", "pay_bank_file_payee_freezes", "candidate_bank_details"] as const;
 /** Payee and line details (October's own line amounts 1.250 and 0.750 among them): a bank files answer carries none of them. */
 const IBAN_1 = "KW81CBKU0000000000001234560101", IBAN_2 = "GB82WEST12345698765432";
-const NEVER = [IBAN_1, IBAN_2, "Synthetic Payee One", "Synthetic Payee Two", "Amal Synthetic", "Badr Synthetic", "Outside Co", "SYNTKWKW", "1.250", "0.750", "L-"];
+const NEVER = [IBAN_1, IBAN_2, "Synthetic Payee One", "Synthetic Payee Two", "Amal Synthetic", "Badr Synthetic", "Outside Co", "SYNTKWKW", "L-"];
+/**
+ * October's line amounts, matched as whole amounts: not inside a longer number or a timestamp. An ISO instant such as
+ * "…:21.250Z" holds "1.250" as text, so a bare substring check would fail on such a timestamp about once in ten thousand.
+ */
+const NEVER_AMOUNTS = ["1.250", "0.750"];
+const amountIn = (body: string, amount: string) => new RegExp(`(?<![0-9.:])${amount.replace(".", "\\.")}(?![0-9])`).test(body);
+assert.ok(amountIn('{"companyTotal":"1.250"}', "1.250") && amountIn("<td>1.250 KWD</td>", "1.250"), "an amount is found as a JSON value and in a cell");
+assert.ok(!amountIn('"preparedAt":"2026-12-17T03:53:21.250Z"', "1.250") && !amountIn("11.250 or 1.2505", "1.250"), "a timestamp or a longer number is not the amount");
 const BANK = "00000000-0000-4000-8000-0000000000a1";
 /** Earlier manifests of October, each prepared and then voided in error, so its prepared files run to a second page (20 a page). */
 const EARLIER = 21;
@@ -185,6 +193,7 @@ async function shown(call: Call, path: string, accept = "text/html"): Promise<st
   assert.equal(res.headers.get("cache-control"), "no-store", `${path}: never cached`);
   const body = await res.text();
   for (const word of NEVER) assert.equal(body.includes(word), false, `${path} ${accept}: ${word} never appears`);
+  for (const amount of NEVER_AMOUNTS) assert.equal(amountIn(body, amount), false, `${path} ${accept}: ${amount} never appears`);
   return body;
 }
 const KUWAIT_TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kuwait", dateStyle: "long", timeStyle: "short" });

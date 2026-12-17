@@ -29,7 +29,7 @@ It has the same shape as the A-18 Finance transfers evidence (`transfers-accepta
    - **Readers:** StudentHub Finance (root, subtree); StudentHub admin and staff without finance (root, subtree); finance on root scoped to itself only; Sultan Co's own finance user; a person with no grant.
    - **Authorization under test** is only the real wiring: the central gate `operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE)` and the per-company rule `transferInvoiceVoidDecision`, inside `PostgresFinanceTransferReads` and `PostgresBankFileBatchStore.summaries`.
 6. **Normal path** (`BANK_FILES_ACCEPT_NORMAL`):
-   - Every 200 answer goes through one helper. It asserts `no-store` and checks the whole body for a NEVER list: both IBANs, both beneficiary names, both people's names, the bank's SWIFT code, October's own line amounts (1.250, 0.750), the line id prefix and Outside Co.
+   - Every 200 answer goes through one helper. It asserts `no-store` and checks the whole body for a NEVER list: both IBANs, both beneficiary names, both people's names, the bank's SWIFT code, October's own line amounts (1.250, 0.750), the line id prefix and Outside Co. The two amounts are matched as whole amounts, not inside a longer number or a timestamp (an instant such as `…:21.250Z` holds `1.250` as text); the suite checks its own matcher against both cases.
    - **Stages, in JSON:**
      - waiting is November (Sultan Kids) then October (Sultan Co), and is the default;
      - sent is September;
