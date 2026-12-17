@@ -86,7 +86,6 @@ The suite was built by the box (#932). This note and the mutation harness were a
 
 ## Still needed
 
-- the "Some changes are unavailable right now" state and the 503 page;
 - legacy parity: legacy company status values compared with the override and the history;
 - a real browser check;
 - the operator's sign-off for the release row.
@@ -136,3 +135,29 @@ A separate suite, `packages/db/test/postgres-company-admin-terms-acceptance.test
 - **Commands:**
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-company-admin-terms-acceptance.test.js`: 5/5
   - `DATABASE_URL=… node packages/db/test/company-admin-terms-acceptance-mutations.mjs`: 13/13 killed
+
+## Unavailable states
+
+A separate suite, `packages/db/test/postgres-company-admin-unavailable-acceptance.test.ts` (tokens `COUNAVAIL_ACCEPT_*`), on the same page and the real gateway, in a database of its own (prefix `access_acceptance_`).
+
+- **Database scope:** every write the suite causes lands in that database, which teardown drops. That covers the fixture people, companies, grants and currency rows, `login_sessions`, `person_request_counts`, the company admin tables, `organization_status_events` and `authorization_mutation_audit`. It also covers two table renames that make reads fail; each is put back before its journey ends. This is not a claim about anything else on the server.
+- **No signing key** (`COUNAVAIL_ACCEPT_NO_KEY`):
+  - A gateway started with `SAFE_WRITE_SIGNING_KEY` shows no notice, and all six change forms are on.
+  - A gateway started without the key still opens the page (200) and shows the stored status. It shows "Some changes are unavailable right now.", and every change form's button is disabled; the staff member sees the notice and their two forms, off.
+  - Previews of the status, approved to hire, hourly rate and deletion each answer the 503 "Company admin unavailable" page. So does a confirm carrying a review that a keyed gateway rendered.
+  - Nothing is stored in the company admin tables, the status overrides or their audit rows.
+- **Unreadable status history** (`COUNAVAIL_ACCEPT_HISTORY`): after a status change, `organization_status_events` is renamed away. The page still opens, shows the status, and says "Status history couldn’t be loaded." without listing a change. Once the table is back, the change is listed.
+- **Failing operator check** (`COUNAVAIL_ACCEPT_READS_FAIL`): with `grants` renamed away, the page, a preview and a confirm of an earlier review each answer the 503 page, and nothing is stored. Once `grants` is back, the same review confirms and is stored once.
+- **Mutations:** `packages/db/test/company-admin-unavailable-acceptance-mutations.mjs`, with the #934 classifier, a failing-setup control and each journey run alone first. Eight mutants, all killed (author-run, locally):
+  - the notice is never shown;
+  - a form without its service stays on;
+  - a preview without its service is a bad request;
+  - a confirm without its service is a bad request;
+  - an unreadable history is not mentioned;
+  - an unreadable history breaks the page;
+  - a failing operator check reads as not found;
+  - the page's 503 reads as not found.
+- **What this does not show:** a gateway without a web origin (the other cause of the notice), and a single service missing while the others work; the gateway wiring offers no way to start it like that without changing product code.
+- **Commands:**
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-company-admin-unavailable-acceptance.test.js`: 3/3
+  - `DATABASE_URL=… node packages/db/test/company-admin-unavailable-acceptance-mutations.mjs`: 8/8 killed
