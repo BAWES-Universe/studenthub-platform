@@ -127,7 +127,7 @@ const FACTS = "batch_id, command_id, format_id, format_version, serial, effectiv
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
 interface FreezeRow { batch_id: string; command_id: string; payee_count: number; payees_sha256: string; frozen_by: string; frozen_at: Date }
 /** The banks of a manifest's payees, as the freeze reads them (`$1` is the batch). */
-const PAYEE_BANKS = "SELECT d.bank_id FROM pay_bank_file_batch_lines l JOIN candidate_bank_details d ON d.principal_id = l.person_id WHERE l.batch_id = $1";
+const PAYEE_BANKS = "SELECT bank_id FROM pay_bank_file_payee_source($1) WHERE bank_id IS NOT NULL";
 const PAYEE = `position, bank_id::text AS "bankId", bank_name AS "bankName", swift_code AS "swiftCode", iban_bank_code AS "ibanBankCode",
   abk_code AS "abkCode", transfer_type AS "transferType", iban, beneficiary_name AS "beneficiaryName"`;
 
