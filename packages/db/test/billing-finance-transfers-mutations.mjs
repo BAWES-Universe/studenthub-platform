@@ -20,6 +20,15 @@ const mutations = [
   ["count unpaid lines in the paid count", "FINANCE_TRANSFERS_PG_DETAIL", "count(*) FILTER (WHERE paid)", "count(*)"],
   ["count lines as people", "FINANCE_TRANSFERS_PG", "count(DISTINCT l.person_id)", "count(l.person_id)", shared],
   ["list the oldest period first", "FINANCE_TRANSFERS_PG", "ORDER BY t.period_end DESC, t.period_start DESC", "ORDER BY t.period_end ASC, t.period_start ASC"],
+  // Transfers with wrong hourly.
+  ["compare with an inactive contract's rate", "FINANCE_WRONG_HOURLY_PG", "AND c.pay_model = 'hourly' AND c.status = 'active'", "AND c.pay_model = 'hourly'"],
+  ["compare with a contract at another store", "FINANCE_WRONG_HOURLY_PG", "AND lower(c.store_id) = l.store_id::text AND", "AND"],
+  ["take a monthly contract as the current hourly one", "FINANCE_WRONG_HOURLY_PG", "AND c.pay_model = 'hourly' AND c.status = 'active'", "AND c.status = 'active'"],
+  ["list lines at their current rate too", "FINANCE_WRONG_HOURLY_PG", "${RECORDED_RATE} <> cur.rate", "${RECORDED_RATE} IS NOT NULL AND cur.rate IS NOT NULL"],
+  ["ignore the status filter on the wrong hourly list", "FINANCE_WRONG_HOURLY_PG", "(t.status = $2 OR $2::text IS NULL)", "(true OR $2::text IS NULL)"],
+  ["hide that an older wrong hourly page exists", "FINANCE_WRONG_HOURLY_PG", "const older = rows.length > limit;", "const older = false;"],
+  ["show every listed transfer's lines under each", "FINANCE_WRONG_HOURLY_PG", "lines.filter((l) => l.transferId === t.transferId)", "lines.filter(() => true)"],
+  ["list wrong hourly transfers oldest first", "FINANCE_WRONG_HOURLY_PG", '"periodEnd" DESC, "periodStart" DESC', '"periodEnd" ASC, "periodStart" ASC'],
 ];
 const originals = new Map([[store.href, await readFile(store, "utf8")], [shared.href, await readFile(shared, "utf8")]]);
 const restore = async () => { for (const [href, text] of originals) await writeFile(new URL(href), text); };

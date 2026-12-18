@@ -26,6 +26,35 @@ export interface FinanceTransferDetail extends CompanyTransferEntry {
   readonly candidateTotal: string; readonly paidTotal: string; readonly paidCount: number; readonly lines: readonly FinanceTransferLine[];
 }
 
+/** A line whose recorded hourly rate is not the person's current rate at that store (legacy "wrong hourly"). */
+export interface WrongHourlyLine {
+  readonly lineId: string; readonly personName: string; readonly storeName: string;
+  /** The candidate hourly rate the line was calculated with. */
+  readonly recordedRate: string;
+  /** The candidate hourly rate of the person's active hourly contract at that store now. */
+  readonly currentRate: string;
+}
+export interface WrongHourlyTransfer extends CompanyTransferEntry { readonly wrongLines: readonly WrongHourlyLine[] }
+export interface WrongHourlyPage { readonly transfers: readonly WrongHourlyTransfer[]; readonly page: number; readonly more: boolean }
+
+/**
+ * The lines of the transfers `transfers` selects (an SQL condition on `l.transfer_id`) whose recorded candidate hourly rate differs from the
+ * person's current one at the line's store. Legacy admin `TransferController::actionSuspiciousList` compares a line's
+ * `candidate_hourly_rate` with the candidate's current rate at the same store; here the recorded rate is the hourly
+ * rate in the line's calculation and the current one is the person's newest active hourly contract for that store.
+ * A line with no recorded hourly rate, or a person with no active hourly contract there, is never listed.
+ */
+/** The line's recorded candidate hourly rate, or null when its calculation has no well-formed one (never a cast error). */
+const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'hourly'
+  AND l.calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$'
+  THEN (l.calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END`;
+const wrongHourly = (transfers: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded, cur.rate AS current
+  FROM pay_transfer_lines l
+  CROSS JOIN LATERAL (SELECT c.candidate_hourly_rate AS rate FROM pay_contracts c
+    WHERE c.candidate_principal_id = l.person_id AND lower(c.store_id) = l.store_id::text AND c.pay_model = 'hourly' AND c.status = 'active'
+    ORDER BY c.start_date DESC, c.id LIMIT 1) cur
+  WHERE l.transfer_id ${transfers} AND ${RECORDED_RATE} <> cur.rate`;
+
 /**
  * The companies listed by `candidates` (a query of one text column) that the reader may see as central finance,
  * or null when the reader does not pass the central gate. Each company is decided with its own ancestor chain,
@@ -91,6 +120,34 @@ export class PostgresFinanceTransferReads {
            count(*) FILTER (WHERE paid)::int AS "paidCount"
          FROM pay_transfer_lines WHERE transfer_id = $1`, [t.transferId])).rows[0]!;
       return { ...t, candidateTotal: totals.candidateTotal, paidTotal: totals.paidTotal, paidCount: totals.paidCount, lines };
+    });
+  }
+
+  /**
+   * Transfers with wrong hourly (legacy admin "Transfers with wrong hourly"): one page of the reader's transfers that
+   * have at least one line whose recorded hourly rate differs from the person's current rate at that store, newest
+   * period first, optionally of one status, each with those lines. Read only; it changes and decides nothing.
+   */
+  async wrongHourly(principalId: string, filter: { status?: CompanyTransferStatus; page?: number } = {}, size = 50): Promise<WrongHourlyPage | null> {
+    const page = filter.page ?? 1;
+    if (!principalId?.trim() || !Number.isSafeInteger(page) || page < 1) return null;
+    if (filter.status !== undefined && !FINANCE_TRANSFER_STATUSES.includes(filter.status)) return null;
+    const limit = Math.min(Math.max(1, size), 200);
+    return this.#snapshot(async (client) => {
+      const companies = await this.#companies(client, principalId);
+      if (!companies) return null;
+      const rows = (await client.query<CompanyTransferEntry>(`SELECT ${TRANSFER} ${TRANSFERS} AND (t.status = $2 OR $2::text IS NULL)
+        AND EXISTS (${wrongHourly("= t.id")})
+        ORDER BY "periodEnd" DESC, "periodStart" DESC, "transferId" DESC LIMIT $3 OFFSET $4`, [companies, filter.status ?? null, limit + 1, (page - 1) * limit])).rows;
+      const older = rows.length > limit; rows.length = Math.min(rows.length, limit);
+      const lines = rows.length ? (await client.query<WrongHourlyLine & { transferId: string }>(
+        `SELECT w.transfer_id AS "transferId", w.id AS "lineId",
+           COALESCE(NULLIF(btrim(pp.display_name), ''), NULLIF(btrim(pr.display_name), ''), w.person_id) AS "personName",
+           s.name AS "storeName", w.recorded::text AS "recordedRate", w.current::text AS "currentRate"
+         FROM (${wrongHourly("= ANY($1::text[])")}) w JOIN principals pr ON pr.id = w.person_id LEFT JOIN person_profiles pp ON pp.principal_id = w.person_id
+           JOIN organization_stores s ON s.id = w.store_id
+         ORDER BY "personName", w.id`, [rows.map((r) => r.transferId)])).rows : [];
+      return { transfers: rows.map((t) => ({ ...t, wrongLines: lines.filter((l) => l.transferId === t.transferId).map(({ transferId: _, ...l }) => l) })), page, more: older };
     });
   }
 
