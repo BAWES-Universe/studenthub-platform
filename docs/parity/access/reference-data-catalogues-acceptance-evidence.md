@@ -72,4 +72,4 @@ This is synthetic acceptance evidence for one built journey, run against fixture
 
 - Bank payment details and currency details (their own writes and roles) are not exercised through these pages.
 - University and major submissions by candidates, and their moderation.
-- Paging past 50 entries.
+- Paging past 50 entries is shown on one catalogue (areas) by the index suite; see reference-data-acceptance-evidence.md.

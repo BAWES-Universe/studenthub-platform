@@ -80,7 +80,40 @@ The suite was built by the box (#929). This note and the mutation harness were a
 ## Still needed
 
 - every catalogue other than `tag`: countries, currencies (with their details), banks (with payment details), brands, malls, universities, majors, degrees, degree groups and areas;
-- the reference data index page and the 503 page;
 - legacy parity: legacy reference rows compared with the catalogue;
 - a real browser check;
 - the operator's sign-off for the release row.
+
+## Index page, paging and the 503 page
+
+A separate suite, `packages/db/test/postgres-reference-data-index-acceptance.test.ts` (tokens `REFIDX_ACCEPT_*`), on the real gateway with the PostgreSQL catalogue, in a database of its own (prefix `refdata_acceptance_`). Every write the suite causes lands in that database. That includes two table renames that make reads fail, each put back before its journey ends. This is not a claim about anything else on the server.
+
+- **Index** (`REFIDX_ACCEPT_INDEX`):
+  - Operator staff open `/reference-data` and see one link per catalogue, all eleven, in order and with their names.
+  - A query answers 400, and a signed-out caller gets 401. A company admin and a signed-in person with no role get the unknown-path 404, byte for byte.
+  - No table in the suite's database changes.
+- **Paging** (`REFIDX_ACCEPT_PAGING`):
+  - With 51 area entries (fixture rows), the list shows the first 50 by name and a "Next page" link.
+  - The linked page shows the 51st entry only, with no link.
+  - A forged cursor answers 400.
+- **No signing key** (`REFIDX_ACCEPT_NO_KEY`):
+  - A gateway started without `SAFE_WRITE_SIGNING_KEY` still opens the list and the entry page. It renders no add, change or remove form.
+  - A posted preview answers the 503 page "Reference data is unavailable right now.", and only the request counter changes.
+- **Unavailable** (`REFIDX_ACCEPT_UNAVAILABLE`):
+  - With `catalogue_items` renamed away, the list and the entry page answer the 503 page, and the index still opens.
+  - With `grants` renamed away, the index answers the 503 page.
+  - Once both are back, the list opens with its entry.
+- **Mutations:** `packages/db/test/reference-data-index-acceptance-mutations.mjs`, with the #934 classifier, a failing-setup control and each journey run alone first. Ten mutants, all killed (author-run, locally):
+  - the index leaves out the first catalogue;
+  - the index takes any query;
+  - a company admin is an operator;
+  - a page holds 51 entries;
+  - the next page link is never shown;
+  - the add form is shown without the key;
+  - the entry forms are shown without the key;
+  - an unreadable catalogue reads as not found;
+  - an unreadable entry reads as not found;
+  - a failing operator check reads as not found.
+- **Commands:**
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-reference-data-index-acceptance.test.js`: 4/4
+  - `DATABASE_URL=… node packages/db/test/reference-data-index-acceptance-mutations.mjs`: 10/10 killed

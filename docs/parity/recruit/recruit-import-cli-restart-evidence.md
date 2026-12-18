@@ -52,6 +52,8 @@ Every journey runs a twin first: the same command once, without interruption, on
 
 `packages/db/test/recruit-cli-restart-mutations.mjs` rewrites one built module at a time (the CLI, or the recruit import store as the CLI loads it from `packages/db/dist`). It uses the #934 classifier with the expected message pinned. Before scoring it checks that each journey passes alone, unmutated, as exactly one passing test, and that a failing setup is never counted as a kill.
 
+Each child run gets a name of its own (`RECRUIT_RESTART_RUN`), and the suite names every database it makes `rcrs_<run name>_...`. The child is the suite file itself, not a `--test` runner, so killing it at the 300 s timeout (SIGKILL) leaves no grandchild that could still create a database. After every child, the harness drops whatever is left under that run name, and nothing else. Checked by hand with the timeout cut to 6 s: the killed run left no database, and a database under another name was untouched.
+
 | Mutant | Journey | Assertion that kills it |
 | --- | --- | --- |
 | a lost writer is reported as a plain write failure | KILLED | run 1 ends failed with writerLost |

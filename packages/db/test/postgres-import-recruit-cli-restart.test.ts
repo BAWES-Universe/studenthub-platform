@@ -37,6 +37,14 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // termination of the one session that holds the writer lock. Named postgres-* so test:db runs it in the serial lane.
 
 const URL = process.env.DATABASE_URL ?? "";
+/**
+ * The mutation harness gives each child run a name of its own (RECRUIT_RESTART_RUN, `r` and ten hex digits), and every
+ * database of that child is named under it, so the harness can drop what a child killed by its timeout left behind
+ * without touching anything else. Run directly, the suite uses the helper's usual prefix.
+ */
+const RUN = process.env.RECRUIT_RESTART_RUN;
+if (RUN !== undefined && !/^r[0-9a-f]{10}$/.test(RUN)) throw new Error("RECRUIT_RESTART_RUN is not a harness run name");
+const RUN_PREFIX = RUN ? `rcrs_${RUN}_` : undefined;
 type Row = Record<string, unknown>;
 type Db = IsolatedImportDatabase;
 type Wrap = (target: WriteTarget) => WriteTarget;
@@ -274,7 +282,7 @@ const SECRETS = [...new Set(Object.values(legacyRows()).flat().flatMap((r) => Ob
 
 /** A fresh database of its own: operator, company 7, area 77, people 41-43 (id maps as M-4 and M-1 leave them), recruiter for legacy staff 9, the staging marker. */
 async function seeded(t: TestContext, label: string): Promise<Db> {
-  const db = await isolatedImportDatabase(URL, label, (drop) => t.after(drop));
+  const db = await isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
   const { pool } = db;
   await pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [OPERATOR]);
   await pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Company', $2)", [ORG, OPERATOR]);

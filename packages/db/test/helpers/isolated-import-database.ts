@@ -56,6 +56,15 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
     const a = new pg.Client({ connectionString: at("postgres") });
     await a.connect();
     try {
+      // pg-pool's end() resolves once its clients are told to end, not once their sessions are gone, so a pool the
+      // suite just closed (a login store, a gateway runtime) can still hold a session here. Give those up to two
+      // seconds to leave on their own: a session terminated while its client is still ending raises 57P01 on a pool
+      // the suite cannot reach, which fails the run as an uncaught exception. Only sessions still left are terminated.
+      for (const deadline = Date.now() + 2_000; Date.now() < deadline;) {
+        const { rows: [left] } = await a.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", [name]);
+        if (!left?.n) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
       await a.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", [name]);
       await a.query(`DROP DATABASE IF EXISTS "${name}"`);
     } finally { await a.end(); }
