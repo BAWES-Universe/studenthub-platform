@@ -112,54 +112,92 @@ async function mutate(file, from, to, work) {
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Harness check of the sweep on a disposable fixture: a child is killed while its CREATE DATABASE is still in flight on
  * the server, and the sweep must leave no database under that child's pid. The CREATE is held in flight by a session on
  * its template (PostgreSQL waits up to 5 s for a template's other sessions to leave). Once the child is dead, the hold is
- * released, so the CREATE would commit unless the sweep ends it. The template has its own name, outside the swept pattern,
- * and is dropped afterwards.
+ * released, so the CREATE would commit unless the sweep ends it. The template has its own name, outside the swept pattern.
+ *
+ * Every exit path, including a failed setup or observation, kills and reaps the child (bounded), releases the hold, runs
+ * the scoped sweep for the child's pid and drops the template. `seen` gets the child's pid and the template's name, so a
+ * caller can check that nothing is left. With `observe: false` the poll looks for a statement that never runs, so the
+ * control fails at observation while the child's CREATE is in flight: that is the failure-path check below.
  */
-async function inFlightControl() {
+async function inFlightControl({ observe = true } = {}, seen = {}) {
   const url = process.env.DATABASE_URL;
-  const template = `refidx_inflight_template_${randomBytes(5).toString("hex")}`;
+  const template = seen.template = `refidx_inflight_template_${randomBytes(5).toString("hex")}`;
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
-  const target = new URL(url);
-  let holder;
+  let holder, child, exited;
   try {
     await admin.query(`CREATE DATABASE "${template}"`);
+    const target = new URL(url);
     target.pathname = `/${template}`;
     holder = new pg.Client({ connectionString: target.toString() });
     holder.on("error", () => {});
     await holder.connect();
-    const script = 'const pg = require("pg"); const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); '
-      + 'c.connect().then(() => c.query(`CREATE DATABASE "refdata_acceptance_refidx_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setInterval(() => {}, 1000);';
-    const child = spawn(process.execPath, ["-e", script], { env: { ...process.env, TEMPLATE: template }, stdio: "ignore" });
-    const exited = new Promise((resolve) => child.once("exit", resolve));
+    // The child gives up on its own after 60 s, so even a child nothing kills does not run on.
+    const script = 'const pg = require("pg"); const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); '
+      + 'c.connect().then(() => c.query(`CREATE DATABASE "refdata_acceptance_refidx_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setTimeout(() => process.exit(0), 60_000);';
+    child = spawn(process.execPath, ["-e", script], { env: { ...process.env, TEMPLATE: template }, stdio: "ignore" });
+    exited = new Promise((resolve) => { child.once("exit", resolve); child.once("error", resolve); });
+    seen.pid = child.pid;
     const name = `refdata_acceptance_refidx_${child.pid}_inflight`;
+    const watched = observe ? name : `${name}_never`;
     let waiting = 0;
     for (let i = 0; i < 200 && waiting === 0; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      ({ rowCount: waiting } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "${name}"%`]));
+      await sleep(10);
+      ({ rowCount: waiting } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "${watched}"%`]));
     }
     assert.equal(waiting, 1, "control: the child's CREATE DATABASE is in flight");
     child.kill("SIGKILL");
     await exited;
     await holder.end(); holder = undefined; // nothing holds the CREATE back any more
     await dropRunDatabases(child.pid);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await sleep(500);
     const { rowCount: left } = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [name]);
     assert.equal(left, 0, "control: no database is left under the killed child's pid");
     const { rowCount: running } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()", [`CREATE DATABASE "${name}"%`]);
     assert.equal(running, 0, "control: no CREATE DATABASE for the killed child is still running");
   } finally {
-    if (holder) await holder.end().catch(() => {});
-    await admin.query(`DROP DATABASE IF EXISTS "${template}" WITH (FORCE)`);
-    await admin.end();
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (exited) await Promise.race([exited, sleep(5_000)]);
+    } finally {
+      try { if (holder) await holder.end().catch(() => {}); } finally {
+        try { if (child?.pid) await dropRunDatabases(child.pid); } finally {
+          try { await admin.query(`DROP DATABASE IF EXISTS "${template}" WITH (FORCE)`); } finally { await admin.end(); }
+        }
+      }
+    }
   }
 }
-await inFlightControl();
+/** Nothing of a control run is left: its child is gone, and no database, template or CREATE under its names remains. */
+async function assertNothingLeft(seen, label) {
+  assert.ok(Number.isInteger(seen.pid) && seen.pid > 0, `${label}: the child started`);
+  assert.throws(() => process.kill(seen.pid, 0), { code: "ESRCH" }, `${label}: the child is gone`);
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  try {
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname = $2",
+      [`refdata\\_acceptance\\_refidx\\_${seen.pid}\\_%`, seen.template]);
+    assert.deepEqual(rows, [], `${label}: no database or template is left`);
+    const { rowCount } = await client.query("SELECT 1 FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()",
+      [`CREATE DATABASE "refdata\\_acceptance\\_refidx\\_${seen.pid}\\_%`]);
+    assert.equal(rowCount, 0, `${label}: no CREATE DATABASE is still running`);
+  } finally { await client.end(); }
+}
+const passed = {};
+await inFlightControl({}, passed);
+await assertNothingLeft(passed, "control");
 process.stdout.write("CONTROL a child killed during its CREATE DATABASE leaves no database\n");
+// The failure path: the control fails at observation while the child's CREATE is in flight. It must still end the child,
+// sweep its pid and drop its template.
+const failed = {};
+await assert.rejects(inFlightControl({ observe: false }, failed), /control: the child's CREATE DATABASE is in flight/, "failed control: it fails at observation");
+await assertNothingLeft(failed, "failed control");
+process.stdout.write("CONTROL a control that fails at observation leaves no child, database or template\n");
 
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
