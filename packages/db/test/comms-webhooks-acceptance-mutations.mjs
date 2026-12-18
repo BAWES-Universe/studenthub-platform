@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -48,6 +49,21 @@ const mutations = [
   ["a removed webhook keeps its signing key", { error: "json: a removed webhook has no signing key", at: 'assert.equal((await jsonFor(call)).signingKeys[id], undefined, "json: a removed webhook has no signing key");' }, "WEBHOOKS_ACCEPT_TEST_CALL", service,
     [["webhooks.filter(w => !w.removed).map(w => [w.id, webhookKey(master, w.id)", "webhooks.map(w => [w.id, webhookKey(master, w.id)"]]],
 ];
+/**
+ * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind: the handler puts the
+ * mutated module back (synchronously, first), runs every cleanup still registered (the run's own database, the child's
+ * databases, the cleanup control's lock and database), then exits. A signal that arrives while spawnSync blocks is handled
+ * as soon as the child has ended (it is killed at its timeout at the latest).
+ */
+const pending = { restore: undefined, cleanups: new Set() };
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, async () => {
+    try { pending.restore?.(); } finally {
+      await Promise.allSettled([...pending.cleanups].map((cleanup) => cleanup()));
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    }
+  });
+}
 const { isolatedImportDatabase } = await import(built("packages/db/test/helpers/isolated-import-database.js").href);
 /**
  * Every run gets a new, migrated database of its own, dropped afterwards. The suite itself already makes its own database
@@ -57,7 +73,9 @@ const { isolatedImportDatabase } = await import(built("packages/db/test/helpers/
 async function run(pattern) {
   // The helper hands over its drop the moment the database exists, before it migrates; it is kept and called from the
   // outer finally, so a migration or setup failure leaves no database behind either.
-  let drop;
+  let drop, runName;
+  const cleanup = async () => { if (runName) await dropRunDatabases(runName); if (drop) await drop(); };
+  pending.cleanups.add(cleanup);
   try {
     const log = console.log;
     console.log = () => {}; // the migration runner names every file it applies
@@ -65,15 +83,16 @@ async function run(pattern) {
     try { db = await isolatedImportDatabase(process.env.DATABASE_URL, "run", (d) => { drop = d; }, "webhooks_mut_"); } finally { console.log = log; }
     // A fresh run name for this child: the suite names its own database after it, so only that database is this
     // child's, whatever else runs against the same server.
-    const runName = `r${randomBytes(5).toString("hex")}`;
+    runName = `r${randomBytes(5).toString("hex")}`;
     // The suite file is the child itself, not a `node --test` runner over it: a runner killed by the timeout can leave
     // the file running in a grandchild that goes on writing (and creating databases) after the cleanup below. The
     // child is killed with SIGKILL, so nothing of it outlives spawnSync, and only then are its databases dropped.
     const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
       { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, DATABASE_URL: db.url, WEBHOOKS_ACCEPT_RUN: runName } });
     await dropRunDatabases(runName);
+    runName = undefined;
     return result;
-  } finally { if (drop) await drop(); }
+  } finally { pending.cleanups.delete(cleanup); if (drop) await drop(); }
 }
 /**
  * The suite drops its own database in its after hook, which a child killed by the timeout never runs. Its database is
@@ -160,7 +179,8 @@ async function mutate(file, edits, work) {
     assert.equal(changed.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
     changed = changed.replace(from, () => to);
   }
-  try { await writeFile(file, changed); return await work(); } finally { await writeFile(file, original); }
+  pending.restore = () => writeFileSync(file, original);
+  try { await writeFile(file, changed); return await work(); } finally { await writeFile(file, original); pending.restore = undefined; }
 }
 
 const baseline = await run();
@@ -191,6 +211,13 @@ process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(contro
   const connect = async () => { const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); await c.connect(); return c; };
   const holder = await connect(), creator = await connect();
   let creating = Promise.resolve("not started");
+  const release = async () => {
+    await holder.query("ROLLBACK").catch(() => undefined);
+    await creating;
+    await holder.end().catch(() => undefined); await creator.end().catch(() => undefined);
+    await dropRunDatabases(controlRun).catch(() => undefined);
+  };
+  pending.cleanups.add(release);
   try {
     await holder.query("BEGIN");
     await holder.query("LOCK pg_database IN SHARE MODE");
@@ -198,6 +225,9 @@ process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(contro
     let seen = 0;
     for (let i = 0; i < 50 && !seen; i++) {
       await new Promise((r) => setTimeout(r, 100));
+      // The holder is inside its BEGIN, and pg_stat_activity is a snapshot taken at its first read in a transaction:
+      // clear it before each count, or a CREATE that starts after the first poll is never seen.
+      await holder.query("SELECT pg_stat_clear_snapshot()");
       seen = (await holder.query("SELECT count(*)::int n FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "webhooks\\_acceptance\\_${controlRun}\\_%`])).rows[0].n;
     }
     assert.equal(seen, 1, "the control run's CREATE DATABASE is waiting");
@@ -210,10 +240,8 @@ process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(contro
     assert.deepEqual(rows, [], "then the normal cleanup drops it");
   } finally {
     // Whatever failed above, release the lock, let the control create finish and drop it, so the check leaves nothing.
-    await holder.query("ROLLBACK").catch(() => undefined);
-    await creating;
-    await holder.end(); await creator.end().catch(() => undefined);
-    await dropRunDatabases(controlRun).catch(() => undefined);
+    pending.cleanups.delete(release);
+    await release();
   }
   process.stdout.write("CONTROL a CREATE DATABASE that outlives termination fails the cleanup\n");
 }
