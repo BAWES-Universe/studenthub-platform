@@ -46,6 +46,16 @@ const THIS_DATABASE = "(SELECT oid FROM pg_database WHERE datname = current_data
 const WRITER_HELD = `l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.database = ${THIS_DATABASE}
   AND ((l.classid::bigint << 32) | l.objid::bigint) = ${WRITER_LOCK_KEY}`;
 const writerHolders = async (pool: pg.Pool) => (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM pg_locks l WHERE ${WRITER_HELD}`)).rows[0]!.n;
+/**
+ * The writer lock holders once a session has ended: a CLI run that returned, or a crashed writer. The server can list a
+ * just-destroyed session's lock for a moment after the client is gone, so this polls for up to 2 seconds (as
+ * postgres-import-recruit-cli-restart does) before it reports what is still held.
+ */
+async function writerHoldersAfterExit(pool: pg.Pool): Promise<number> {
+  let n = await writerHolders(pool);
+  for (let i = 0; i < 40 && n !== 0; i++) { await new Promise((r) => setTimeout(r, 50)); n = await writerHolders(pool); }
+  return n;
+}
 
 /** Every public table's rows as text, whole. */
 async function exact(pool: pg.Pool): Promise<Record<string, string[]>> {
@@ -322,7 +332,7 @@ async function m4Converges(db: Db, cli: Awaited<ReturnType<typeof m4Cli>>, twin:
   assert.deepEqual([second.exit, second.receipt().status, second.receipt().code], [0, "ok", undefined], "the plain re-run with a fresh invocation completes");
   assert.deepEqual(writes(second.report()), rerun(second.report()));
   assert.deepEqual([...cli.reads].sort(), Object.keys(m4Legacy()).sort(), "the re-run reads each legacy table exactly once");
-  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "run 2 released the writer lock in the fixture database");
   await noDuplicateMaps(db.pool);
   await convergedAndStill(db, twin, async () => {
     const third = await cli.write();
@@ -360,7 +370,7 @@ test("WRITE_RESTART_PARTIAL m4 write: a store call that commits its first store 
   const { rows: people } = await db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_id_maps WHERE legacy_table IN ('company_contact', 'candidate')");
   assert.deepEqual(people, [{ n: 0 }], "no later step wrote");
   assert.ok(changedTables(before, await exact(db.pool)).includes("public.legacy_id_maps"));
-  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "the failed run released the writer lock in the fixture database");
 
   await m4Converges(db, cli, twin, (report) => Object.fromEntries(report.steps.map((s) => [s.step,
     STEPS.indexOf(s.step) < 10 ? [0, s.mapped] : s.step === "store" ? [s.mapped - 1, 1] : [s.mapped, 0]])));
@@ -398,7 +408,7 @@ test("WRITE_RESTART_KILLED m4 write: a writer session terminated while its store
   const { rows } = await db.pool.query<{ maps: number; stores: number }>(`SELECT (SELECT count(*)::int FROM legacy_id_maps WHERE legacy_table = 'store') AS maps,
     (SELECT count(*)::int FROM organization_stores) AS stores`);
   assert.deepEqual(rows, [{ maps: 0, stores: 0 }], "the whole stores transaction died with the session: no store and no store map row");
-  assert.equal(await writerHolders(db.pool), 0, "no session in the fixture database holds the writer lock");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "no session in the fixture database holds the writer lock");
 
   await m4Converges(db, cli, twin, (report) => Object.fromEntries(report.steps.map((s) => [s.step, STEPS.indexOf(s.step) < 10 ? [0, s.mapped] : [s.mapped, 0]])));
   // The columns left out of the twin comparison in every table the write changed, named for the evidence.
@@ -426,7 +436,7 @@ test("WRITE_RESTART_STALE m4 write: a stuck writer holding the writer lock makes
 
   // The stuck writer's process ends (its session closes, which releases the advisory lock); the operator first retries with the old name.
   await stuck.crash();
-  assert.equal(await writerHolders(db.pool), 0, "an ended session holds no writer lock");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "an ended session holds no writer lock");
   const reused = await cli.write({ invocation: busy.invocation });
   assert.equal(reused.exit, 2, "a reused invocation name is refused");
   assert.equal(reused.receiptText, busy.receiptText, "and the earlier run's receipt is left exactly as it was");
@@ -546,7 +556,7 @@ async function staffConverges(db: Db, cli: ReturnType<typeof staffCli>, twin: Re
   assert.deepEqual([second.exit, second.receipt().status, second.receipt().code], [0, "ok", undefined], "the plain re-run with a fresh invocation completes");
   assert.deepEqual(staffWrite(second.receipt()), rerun);
   assert.equal(second.receipt().staffWork!.complete, true);
-  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "run 2 released the writer lock in the fixture database");
   await convergedAndStill(db, twin, async () => {
     const third = await cli.run();
     assert.deepEqual([third.exit, third.receipt().status], [0, "ok"]);
@@ -583,7 +593,7 @@ test("STAFF_RESTART_PARTIAL m4 staffwork: a sessions call that commits its first
   assert.deepEqual(await staffRefs(db.pool), { work_standup_questions: [Q1, Q2], work_staff_sessions: committed, work_standup_answers: [], work_staff_hours_per_day: [] },
     "the questions and the one committed session; no answer or hours");
   assert.deepEqual(changedTables(before, await exact(db.pool)), ["public.work_staff_sessions", "public.work_standup_questions"], "only those two work tables changed");
-  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "the failed run released the writer lock in the fixture database");
 
   await staffConverges(db, cli, twin, { work_standup_questions: [0, 2], work_staff_sessions: [2, 1], work_standup_answers: [3, 0], work_staff_hours_per_day: [2, 0] });
 });
@@ -619,7 +629,7 @@ test("STAFF_RESTART_KILLED m4 staffwork: a writer session terminated while its a
   assert.deepEqual(await staffRefs(db.pool), { work_standup_questions: [Q1, Q2], work_staff_sessions: [S1, S2, S3], work_standup_answers: [], work_staff_hours_per_day: [] },
     "questions and sessions committed; the answers transaction died with the session");
   assert.deepEqual(changedTables(before, await exact(db.pool)), ["public.work_staff_sessions", "public.work_standup_questions"]);
-  assert.equal(await writerHolders(db.pool), 0, "no session in the fixture database holds the writer lock");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "no session in the fixture database holds the writer lock");
 
   await staffConverges(db, cli, twin, { work_standup_questions: [0, 2], work_staff_sessions: [0, 3], work_standup_answers: [3, 0], work_staff_hours_per_day: [2, 0] });
   // The columns left out of the twin comparison in the staff tables, named for the evidence.
@@ -641,7 +651,7 @@ test("STAFF_RESTART_STALE m4 staffwork: a stuck writer holding the writer lock m
   assert.deepEqual(await exact(db.pool), before, "a refused run changes no row in any table");
 
   await stuck.crash();
-  assert.equal(await writerHolders(db.pool), 0, "an ended session holds no writer lock");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "an ended session holds no writer lock");
   const reused = await cli.run({ invocation: busy.invocation });
   assert.equal(reused.exit, 2, "a reused invocation name is refused");
   assert.equal(reused.receiptText, busy.receiptText, "and the earlier run's receipt is left exactly as it was");
