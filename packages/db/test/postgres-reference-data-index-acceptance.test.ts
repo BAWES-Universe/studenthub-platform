@@ -71,7 +71,10 @@ async function stored(name: string): Promise<Stored[]> {
 before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   // The drop is registered the moment the database exists, before anything else can fail.
-  db = await isolatedImportDatabase(URL, "refidx", (drop) => { cleanups.push(drop); }, "refdata_acceptance_");
+  // A mutation harness names each child run (REFIDX_RUN), so its cleanup finds this run's database and no other.
+  const run = process.env.REFIDX_RUN;
+  if (run !== undefined && !/^r[0-9a-f]{10}$/.test(run)) throw Error("REFIDX_RUN is not a harness run token");
+  db = await isolatedImportDatabase(URL, run ?? "refidx", (drop) => { cleanups.push(drop); }, "refdata_acceptance_");
   pool = db.pool;
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
