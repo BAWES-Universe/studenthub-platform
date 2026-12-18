@@ -76,7 +76,7 @@ async function run(pattern) {
  * left under it is that child's and is dropped here. Another runner's databases carry other run names and are never
  * touched.
  */
-async function dropRunDatabases(runName, url = process.env.DATABASE_URL) {
+async function dropRunDatabases(runName, url = process.env.DATABASE_URL, { waitSteps = 100, settleSteps = 50, terminate = (client, pid) => client.query("SELECT pg_terminate_backend($1)", [pid]) } = {}) {
   if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
   const client = new pg.Client({ connectionString: url });
   await client.connect();
@@ -87,9 +87,12 @@ async function dropRunDatabases(runName, url = process.env.DATABASE_URL) {
     // database under this run's own name are waited for or terminated.
     const creating = `CREATE DATABASE "feed\\_writers\\_acceptance\\_${runName}\\_%`;
     const busy = async () => (await client.query("SELECT pid FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1 AND pid <> pg_backend_pid()", [creating])).rows;
-    for (let i = 0; i < 100 && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
-    for (const { pid } of await busy()) await client.query("SELECT pg_terminate_backend($1)", [pid]);
-    for (let i = 0; i < 50 && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < waitSteps && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
+    for (const { pid } of await busy()) await terminate(client, pid);
+    for (let i = 0; i < settleSteps && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
+    // A creator still running here could commit after the sweep, so cleanup fails loudly rather than looking done.
+    const left = await busy();
+    if (left.length) throw new Error(`cleanup: run ${runName} still has ${left.length} CREATE DATABASE backend(s) after termination; its databases were not swept`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`feed\\_writers\\_acceptance\\_${runName}\\_%`]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
   } finally { await client.end(); }
@@ -176,6 +179,39 @@ assert.notEqual(control.status, 0, "the broken fixture fails the run");
 assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken fixture is reported as a hook failure");
 assert.notEqual(verdict(control, "FEEDW_ACCEPT_PLACEMENT", { error: "" }), "killed", "a setup failure is never counted as a kill");
 process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(control, "FEEDW_ACCEPT_PLACEMENT", { error: "" }).split("\n")[0]}\n`);
+// Cleanup check: a run's CREATE DATABASE that termination does not stop must fail the cleanup, never pass for a sweep.
+// A SHARE lock on pg_database holds the control run's CREATE DATABASE open, and termination is replaced by a no-op.
+{
+  const controlRun = `r${randomBytes(5).toString("hex")}`;
+  const connect = async () => { const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); await c.connect(); return c; };
+  const holder = await connect(), creator = await connect();
+  let creating = Promise.resolve("not started");
+  try {
+    await holder.query("BEGIN");
+    await holder.query("LOCK pg_database IN SHARE MODE");
+    creating = creator.query(`CREATE DATABASE "feed_writers_acceptance_${controlRun}_control"`).then(() => "committed", (e) => `stopped: ${e.message}`);
+    let seen = 0;
+    for (let i = 0; i < 50 && !seen; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      seen = (await holder.query("SELECT count(*)::int n FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "feed\\_writers\\_acceptance\\_${controlRun}\\_%`])).rows[0].n;
+    }
+    assert.equal(seen, 1, "the control run's CREATE DATABASE is waiting");
+    await assert.rejects(dropRunDatabases(controlRun, process.env.DATABASE_URL, { waitSteps: 3, settleSteps: 3, terminate: async () => {} }),
+      new RegExp(`^Error: cleanup: run ${controlRun} still has 1 CREATE DATABASE backend\\(s\\) after termination`), "a creator that outlives termination fails the cleanup");
+    await holder.query("COMMIT");
+    assert.equal(await creating, "committed", "released, the control run's CREATE DATABASE commits");
+    await dropRunDatabases(controlRun);
+    const { rows } = await holder.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`feed\\_writers\\_acceptance\\_${controlRun}\\_%`]);
+    assert.deepEqual(rows, [], "then the normal cleanup drops it");
+  } finally {
+    // Whatever failed above, release the lock, let the control create finish and drop it, so the check leaves nothing.
+    await holder.query("ROLLBACK").catch(() => undefined);
+    await creating;
+    await holder.end(); await creator.end().catch(() => undefined);
+    await dropRunDatabases(controlRun).catch(() => undefined);
+  }
+  process.stdout.write("CONTROL a CREATE DATABASE that outlives termination fails the cleanup\n");
+}
 
 for (const [name, expected, pattern, file, edits] of mutations) {
   const result = await mutate(file, edits, () => run(pattern));
