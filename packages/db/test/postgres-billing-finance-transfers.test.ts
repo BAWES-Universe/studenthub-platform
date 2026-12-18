@@ -95,6 +95,10 @@ test("FINANCE_WRONG_HOURLY_PG Finance lists the transfers with a line whose reco
   await contract("w2", store, "2026-06-01", "active", "2.000");
   await contract("w3", store, "2026-06-01", "inactive", "9.000");
   await contract("w4", other, "2026-06-01", "active", "4.000");
+  // Not in effect today: an active w1 contract that starts in the future, and an active w2 one, newer than its current one, whose term ended.
+  await contract("w1", store, "2099-01-01", "active", "9.999");
+  await pool.query(`INSERT INTO pay_contracts(id,candidate_principal_id,company_org_id,store_id,pay_model,start_date,end_date,currency_id,transfer_cost,auto_generate,status,
+      candidate_hourly_rate,company_hourly_rate,created_at,updated_at) VALUES($1,'w2','P',$2,'hourly','2026-08-01','2026-08-31',$3,0,false,'active','7.000','8.000',now(),now())`, [randomUUID(), store, currency]);
   // A newer monthly contract of w2 at the same store has no hourly rate: w2's current hourly rate is still the hourly contract's.
   await pool.query(`INSERT INTO pay_contracts(id,candidate_principal_id,company_org_id,store_id,pay_model,start_date,currency_id,transfer_cost,auto_generate,status,
       candidate_total,company_total,salary_day,created_at,updated_at) VALUES($1,'w2','P',$2,'monthly_salary','2026-09-01',$3,0,false,'active','300.000','350.000',25,now(),now())`, [randomUUID(), store, currency]);
@@ -123,9 +127,11 @@ test("FINANCE_WRONG_HOURLY_PG Finance lists the transfers with a line whose reco
   await empty("T-gone", "P", "2026-08-01"); await line("L-g", "T-gone", "w1", hourly("1.000")); await move("T-gone", "lock", "delete");
   const page = await reads().wrongHourly("fin");
   assert.deepEqual(page && [page.page, page.more, page.transfers.map((t) => [t.transferId, t.companyName, t.lineCount, t.wrongLines])], [1, false, [
-    ["T-oct", "Sultan Co", 2, [{ lineId: "L-o1", personName: "Amal Synthetic", storeName: "Avenues", recordedRate: "1.000", currentRate: "1.250" }]],
-    ["T-sep", "Sultan Kids", 1, [{ lineId: "L-s1", personName: "w2", storeName: "Avenues", recordedRate: "1.500", currentRate: "2.000" }]],
-  ]], "newest period first; each transfer with only its lines whose recorded rate is not the current one");
+    ["T-oct", "Sultan Co", 2, [{ lineId: "L-o1", storeName: "Avenues", recordedRate: "1.000", currentRate: "1.250" }]],
+    ["T-sep", "Sultan Kids", 1, [{ lineId: "L-s1", storeName: "Avenues", recordedRate: "1.500", currentRate: "2.000" }]],
+  ]], "newest period first; each transfer with only its lines whose recorded rate is not the one in effect today");
+  const body = JSON.stringify(page);
+  for (const never of ["Amal Synthetic", "\"w1\"", "\"w2\"", "9.999", "7.000"]) assert.equal(body.includes(never), false, `${never} never appears`);
   assert.deepEqual((await reads().wrongHourly("fin", { status: "locked" }))?.transfers.map((t) => t.transferId), ["T-oct"], "a status filter");
   const small = new PostgresFinanceTransferReads(pool, operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE), decision);
   const first = await small.wrongHourly("fin", { page: 1 }, 1), second = await small.wrongHourly("fin", { page: 2 }, 1);
@@ -178,7 +184,8 @@ test("FINANCE_WRONG_HOURLY_HTTP_PG wired as production: Finance opens the wrong 
   assert.equal(list.status, 200);
   const html = await list.text();
   assert.match(html, /<td>Avenues<\/td><td>KWD 1\.000<\/td><td>KWD 1\.250<\/td><\/tr>/);
-  const link = /<a href="(\/finance\/transfers\/T-oct\/lines\/L-1)">w1<\/a>/.exec(html);
+  const link = /<a href="(\/finance\/transfers\/T-oct\/lines\/L-1)">L-1<\/a>/.exec(html);
+  assert.equal(html.includes("w1"), false, "the list names no person");
   assert.ok(link, "the list links the line");
   const line = await get(link[1]!, FIN);
   assert.equal(line.status, 200);

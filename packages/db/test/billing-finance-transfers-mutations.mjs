@@ -23,6 +23,8 @@ const mutations = [
   // Transfers with wrong hourly.
   ["compare with an inactive contract's rate", "FINANCE_WRONG_HOURLY_PG", "AND c.pay_model = 'hourly' AND c.status = 'active'", "AND c.pay_model = 'hourly'"],
   ["compare with a contract at another store", "FINANCE_WRONG_HOURLY_PG", "AND lower(c.store_id) = l.store_id::text AND", "AND"],
+  ["take a contract that starts in the future as current", "FINANCE_WRONG_HOURLY_PG", "AND c.start_date <= (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date", ""],
+  ["take a contract whose term ended as current", "FINANCE_WRONG_HOURLY_PG", "AND (c.end_date IS NULL OR c.end_date >= (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)", ""],
   ["take a monthly contract as the current hourly one", "FINANCE_WRONG_HOURLY_PG", "AND c.pay_model = 'hourly' AND c.status = 'active'", "AND c.status = 'active'"],
   ["list lines at their current rate too", "FINANCE_WRONG_HOURLY_PG", "${RECORDED_RATE} <> cur.rate", "${RECORDED_RATE} IS NOT NULL AND cur.rate IS NOT NULL"],
   ["ignore the status filter on the wrong hourly list", "FINANCE_WRONG_HOURLY_PG", "(t.status = $2 OR $2::text IS NULL)", "(true OR $2::text IS NULL)"],
