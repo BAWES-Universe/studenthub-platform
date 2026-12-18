@@ -193,6 +193,9 @@ process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(contro
     let seen = 0;
     for (let i = 0; i < 50 && !seen; i++) {
       await new Promise((r) => setTimeout(r, 100));
+      // The holder is inside its BEGIN, and pg_stat_activity is a snapshot taken at its first read in a transaction:
+      // clear it before each count, or a CREATE that starts after the first poll is never seen.
+      await holder.query("SELECT pg_stat_clear_snapshot()");
       seen = (await holder.query("SELECT count(*)::int n FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "feed\\_writers\\_acceptance\\_${controlRun}\\_%`])).rows[0].n;
     }
     assert.equal(seen, 1, "the control run's CREATE DATABASE is waiting");
