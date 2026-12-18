@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { InMemoryAuthzStore } from "@studenthub/contracts";
 import { createSyntheticLoginRig } from "@studenthub/login-contract";
@@ -132,4 +132,23 @@ test("REFD_REFUSED staff, other catalogues, bad values and changed tokens write 
   assert.equal((await f.post("/reference-data/currency/preview", "admin", bankForm(f.currency.id))).status, 400, "REFD_REFUSED bank fields on a currency");
   assert.equal((await f.post("/reference-data/bank/preview", "admin", bankForm(f.removed.id))).status, 404, "REFD_REFUSED a removed bank");
   await assert.rejects(f.catalogue.bankPaymentDetails(admin(), f.bank.id), /bank_payment_details_not_found/, "REFD_REFUSED nothing was written");
+});
+
+test("REFD_PURPOSE a details review is signed for details only, and no confirm reads an unknown action as a removal", async (t) => {
+  const f = await fixture(t);
+  const listed = async () => (await f.catalogue.list("bank")).items.some((item) => item.id === f.bank.id);
+  const oldMac = (payload: string) => createHmac("sha256", KEY).update(`reference-data-confirm-v1\0${payload}`).digest("base64url");
+  const reviewed = await (await f.post("/reference-data/bank/preview", "admin", bankForm(f.bank.id))).text();
+  const [payload, signature] = confirmForm(reviewed).intent!.split(".");
+  assert.notEqual(signature, oldMac(payload!), "REFD_PURPOSE a details review does not hold as an add, change or removal signature");
+  const asCatalogue = await f.post("/reference-data/bank/confirm", "admin", { intent: `${payload}.${oldMac(payload!)}` });
+  assert.equal(asCatalogue.status, 400, "REFD_PURPOSE details signed as a catalogue review are refused");
+  const { details: _values, seenDetails: _seen, ...rest } = intentOf(reviewed);
+  const unknown = Buffer.from(JSON.stringify({ ...rest, action: "purge" })).toString("base64url");
+  const purge = await f.post("/reference-data/bank/confirm", "admin", { intent: `${unknown}.${oldMac(unknown)}` });
+  assert.equal(purge.status, 400, "REFD_PURPOSE an unknown action is refused");
+  assert.match(await purge.text(), /<h1>Nothing was changed<\/h1><p>The form was not as expected\./, "REFD_PURPOSE says the form was not as expected");
+  assert.ok(await listed(), "REFD_PURPOSE the bank was not removed");
+  await assert.rejects(f.catalogue.bankPaymentDetails(admin(), f.bank.id), /bank_payment_details_not_found/, "REFD_PURPOSE nothing was written");
+  assert.ok((await (await f.get(`/reference-data/currency/${f.currency.id}`, "admin")).text()).includes('<label>Symbol <input name="symbol" required></label>'), "REFD_PURPOSE the symbol length is left to the server's own rule");
 });
