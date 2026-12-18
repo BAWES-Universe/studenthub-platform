@@ -46,7 +46,15 @@ const mutations = [
  * Nothing under any other token or name is touched, even from a run on another host whose child had the same pid.
  */
 const newRun = () => `r${randomBytes(5).toString("hex")}`;
-const runEnv = (token, env = {}) => ({ ...process.env, ...env, REFIDX_RUN: token, PGAPPNAME: `refidx_${token}` });
+/**
+ * The child's environment for a run. The application name goes into the child's DATABASE_URL itself (an
+ * application_name already in the URL would win over PGAPPNAME), with every other parameter kept; PGAPPNAME is set too.
+ */
+function runEnv(token, env = {}) {
+  const url = new URL(process.env.DATABASE_URL);
+  url.searchParams.set("application_name", `refidx_${token}`);
+  return { ...process.env, ...env, DATABASE_URL: url.toString(), REFIDX_RUN: token, PGAPPNAME: `refidx_${token}` };
+}
 async function run(pattern) {
   const token = newRun();
   const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
@@ -124,6 +132,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * it throws, and nothing that relies on the child being gone may run after it.
  */
 async function reap(child, exited) {
+  if (child.pid === undefined) return; // the spawn failed, so no process ever ran
+  // A refused kill (for example EPERM) emits 'error', not 'exit'; only an 'exit' confirms the child is gone.
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   const gone = await Promise.race([exited.then(() => true), sleep(5_000).then(() => false)]);
   if (!gone) throw new Error(`control: child ${child.pid} did not exit within 5 s`);
@@ -162,7 +172,9 @@ async function inFlightControl({ failAfterObserve = false } = {}, seen = {}) {
         + 'const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); '
         + 'c.connect().then(() => c.query(`CREATE DATABASE "refdata_acceptance_${process.env.REFIDX_RUN}_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setTimeout(() => process.exit(0), 60_000);';
       child = spawn(process.execPath, ["-e", script], { env: runEnv(token, { TEMPLATE: template }), stdio: "ignore" });
-      exited = new Promise((resolve) => { child.once("exit", resolve); child.once("error", resolve); });
+      // Only 'exit' confirms the child is gone; an 'error' (a failed spawn or a refused kill) is recorded, never taken as an exit.
+      exited = new Promise((resolve) => { child.once("exit", resolve); });
+      child.on("error", (error) => { seen.childError = error; });
       seen.pid = child.pid;
       const name = `refdata_acceptance_${token}_${child.pid}_inflight`;
       let waiting = 0;
