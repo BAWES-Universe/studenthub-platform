@@ -1,6 +1,6 @@
 # A-23 webhooks: synthetic acceptance evidence
 
-This is synthetic acceptance evidence for one built journey, against fixtures. It is **not release verification**. The release row A-23 stays open in the release matrix until the separate release check signs it off.
+This is synthetic acceptance evidence for one built journey, against fixtures: assertions on the page's HTML and JSON answers and on stored rows. It is **not release verification**, not a browser check and not proof of webhook delivery. The release row A-23 stays open in the release matrix until the separate release check signs it off.
 
 ## Template
 
@@ -76,9 +76,14 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 - **Test:** `packages/db/test/postgres-comms-webhooks-acceptance.test.ts` (tokens `WEBHOOKS_ACCEPT_*`), in the existing `npm run test:db` group. Each test stands alone.
 - **Mutations:** `packages/db/test/comms-webhooks-acceptance-mutations.mjs` (discovered as a DB mutation script).
   - **Each run:** a fresh migrated database for each child, and a fresh run name (`WEBHOOKS_ACCEPT_RUN`). The child is the suite file itself (not a `node --test` runner), killed with SIGKILL at 300 s. After it ends, the harness waits for this run's `CREATE DATABASE` statements, terminates any left, fails loudly if one still runs, and drops the run's databases.
-  - **Interrupted runs:** on SIGINT or SIGTERM the harness puts the mutated built module back first, then drops the run's databases (and releases the cleanup control's lock and database), and exits. Checked locally: a SIGTERM during a mutant left every built file byte-identical to the build and no database behind.
+  - **Interrupted runs (SIGINT or SIGTERM):**
+    - A mutant is armed and written in one turn of the event loop: its restore is registered before the bytes change and the write is synchronous. The signal handler runs only between turns, so it sees either the original module or the mutant with its restore armed, never a write in flight.
+    - The handler sets `stopping` and puts the mutated module back first. Every step checks `stopping` before it starts anything new (a mutant, a run's database, a suite child), so nothing starts after the signal.
+    - It then waits for the work already under way (every run, mutant and control is tracked); each stops at its next check and drops its own databases in its finally. Then it exits 130 or 143.
+    - **Interruption controls:** a copy of the harness sends itself SIGTERM during its first mutant at three points: just before the mutant is written, just before a run's database is created, and just before a suite child starts. Each must exit 143, print the handler's line, start no suite child after a signal at the write or the create, leave every built module byte-identical to its sha256 before the run, and leave no database of the harness's own. A negative check (the handler not waiting for work under way) left the run's database behind and fails this control.
   - **Classifier:** the exact failure classifier from #934, with the error text and the built suite line pinned. A mutant counts as killed only when the child exits normally with status 1, exactly one test fails, that failure is the named test's own `testCodeFailure` with `ERR_ASSERTION`, and its error is the targeted assertion, raised on its line.
   - **Gates and controls:** the unmutated suite passes 4/4; each journey runs alone, unmutated, as exactly one passing test; a failing setup is reported as a hook failure and not counted as a kill; a `CREATE DATABASE` that outlives termination fails the cleanup (its poll clears the holder transaction's `pg_stat_activity` snapshot before each count, so a create that starts after the first poll is still seen).
+  - **With #1082's helper:** the suite (4/4) and the whole harness (12/12, every control, the three interruption points included) also pass locally with #1082's `helpers/isolated-import-database.ts` at 464325a0 (the drop handed over before CREATE DATABASE) applied over this head, which covers the early database-creation window.
   - **Results:** twelve mutants, all killed (author-run, locally):
     - the service lets operator staff manage webhooks;
     - a write from another origin is taken;

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -50,49 +50,69 @@ const mutations = [
     [["webhooks.filter(w => !w.removed).map(w => [w.id, webhookKey(master, w.id)", "webhooks.map(w => [w.id, webhookKey(master, w.id)"]]],
 ];
 /**
- * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind: the handler puts the
- * mutated module back (synchronously, first), runs every cleanup still registered (the run's own database, the child's
- * databases, the cleanup control's lock and database), then exits. A signal that arrives while spawnSync blocks is handled
- * as soon as the child has ended (it is killed at its timeout at the latest).
+ * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind.
+ * - The handler runs only between turns of the event loop. A mutant is armed and written in one turn: its restore is
+ *   registered before the bytes change and the write is synchronous, so the handler sees either the original module or
+ *   the mutant with its restore armed, never a write still in flight.
+ * - The handler first sets `stopping` and puts the mutated module back (synchronously). Every step of the harness checks
+ *   `stopping` before it starts anything new (a mutant, a run's database, a child), so nothing starts after the signal.
+ * - It then waits for the work already under way (every run, mutant and control is tracked): each stops at its next
+ *   check and drops its own databases in its finally. Then it exits 130 (SIGINT) or 143 (SIGTERM).
+ * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the latest).
+ * WEBHOOKS_MUT_INTERRUPT (set only by the interruption controls below, for a child copy of this harness) makes the run
+ * send itself SIGTERM at one point: `write` (just before the mutant is written), `create` (just before a run's database
+ * is created) or `child` (just before a suite child starts).
  */
-const pending = { restore: undefined, cleanups: new Set() };
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, async () => {
-    try { pending.restore?.(); } finally {
-      await Promise.allSettled([...pending.cleanups].map((cleanup) => cleanup()));
-      process.exit(signal === "SIGINT" ? 130 : 143);
-    }
-  });
+const INTERRUPT = process.env.WEBHOOKS_MUT_INTERRUPT;
+const pending = { stopping: false, restore: undefined, active: new Set() };
+class Stopped extends Error {}
+const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
+const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
+const track = (promise) => { pending.active.add(promise); const done = () => pending.active.delete(promise); promise.then(done, done); return promise; };
+async function stop(signal) {
+  if (pending.stopping) return;
+  pending.stopping = true;
+  try { pending.restore?.(); } finally {
+    while (pending.active.size) await Promise.allSettled([...pending.active]);
+    process.stdout.write(`STOPPED on ${signal}: built modules restored, run databases dropped\n`);
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  }
 }
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop(signal); });
 const { isolatedImportDatabase } = await import(built("packages/db/test/helpers/isolated-import-database.js").href);
 /**
  * Every run gets a new, migrated database of its own, dropped afterwards. The suite itself already makes its own database
  * from the one it is given; giving each child a fresh base as well keeps every run, and so every verdict, independent of
  * earlier runs.
  */
-async function run(pattern) {
-  // The helper hands over its drop the moment the database exists, before it migrates; it is kept and called from the
-  // outer finally, so a migration or setup failure leaves no database behind either.
+function run(pattern) { return track(runOnce(pattern)); }
+async function runOnce(pattern) {
+  checkpoint();
+  // The helper hands over its drop as soon as it can; it is kept and called from the finally, so a migration or setup
+  // failure, or an interruption, leaves no database behind either.
   let drop, runName;
-  const cleanup = async () => { if (runName) await dropRunDatabases(runName); if (drop) await drop(); };
-  pending.cleanups.add(cleanup);
   try {
     const log = console.log;
     console.log = () => {}; // the migration runner names every file it applies
     let db;
+    interruptAt("create");
     try { db = await isolatedImportDatabase(process.env.DATABASE_URL, "run", (d) => { drop = d; }, "webhooks_mut_"); } finally { console.log = log; }
+    checkpoint();
     // A fresh run name for this child: the suite names its own database after it, so only that database is this
     // child's, whatever else runs against the same server.
     runName = `r${randomBytes(5).toString("hex")}`;
+    interruptAt("child");
+    if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file is the child itself, not a `node --test` runner over it: a runner killed by the timeout can leave
     // the file running in a grandchild that goes on writing (and creating databases) after the cleanup below. The
     // child is killed with SIGKILL, so nothing of it outlives spawnSync, and only then are its databases dropped.
     const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
       { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, DATABASE_URL: db.url, WEBHOOKS_ACCEPT_RUN: runName } });
-    await dropRunDatabases(runName);
-    runName = undefined;
+    checkpoint();
     return result;
-  } finally { pending.cleanups.delete(cleanup); if (drop) await drop(); }
+  } finally {
+    try { if (runName) await dropRunDatabases(runName); } finally { if (drop) await drop(); }
+  }
 }
 /**
  * The suite drops its own database in its after hook, which a child killed by the timeout never runs. Its database is
@@ -172,17 +192,58 @@ function lineOf(pattern, text) {
   assert.ok(at >= start, `${pattern} has a line with ${text}`);
   return at + 1;
 }
-async function mutate(file, edits, work) {
-  const original = await readFile(file, "utf8");
+function mutate(file, edits, work) { return track(mutateOnce(file, edits, work)); }
+async function mutateOnce(file, edits, work) {
+  checkpoint();
+  const original = readFileSync(file, "utf8");
   let changed = original;
   for (const [from, to] of edits) {
     assert.equal(changed.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
     changed = changed.replace(from, () => to);
   }
+  // Armed and written in one turn (see the handler): the restore first, then the synchronous write.
   pending.restore = () => writeFileSync(file, original);
-  try { await writeFile(file, changed); return await work(); } finally { await writeFile(file, original); pending.restore = undefined; }
+  try {
+    interruptAt("write");
+    writeFileSync(file, changed);
+    // Give a signal that came during the write its turn before any work starts; the check then refuses to start it.
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    checkpoint();
+    return await work();
+  } finally { writeFileSync(file, original); pending.restore = undefined; }
+}
+const sha = (url) => createHash("sha256").update(readFileSync(url)).digest("hex");
+/** This harness's databases on the server: its runs' own and their suites'. */
+async function harnessDatabases() {
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  try {
+    return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'webhooks\\_mut\\_%' OR datname LIKE 'webhooks\\_acceptance\\_%' ORDER BY 1")).rows.map((r) => r.datname);
+  } finally { await client.end(); }
+}
+/**
+ * Interruption control: a copy of this harness, told to send itself SIGTERM at `point` during its first mutant, must exit
+ * 143 having put every built module back byte for byte and left no database of its own.
+ */
+async function interruptionControl(point) {
+  const files = [http, service, store, suiteUrl], before = files.map(sha), databases = await harnessDatabases();
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)],
+    { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, WEBHOOKS_MUT_INTERRUPT: point } });
+  assert.deepEqual([child.error, child.signal, child.status], [undefined, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^STOPPED on SIGTERM: /m, `interrupted at ${point}: the handler ran`);
+  assert.equal(/^CHILD /m.test(child.stdout), point === "child", `interrupted at ${point}: ${point === "child" ? "the suite child had started" : "no suite child started after the signal"}`);
+  assert.deepEqual(files.map(sha), before, `interrupted at ${point}: every built module is byte-identical to before`);
+  assert.deepEqual(await harnessDatabases(), databases, `interrupted at ${point}: no database is left`);
+  process.stdout.write(`CONTROL interrupted at ${point}: exit 143, built modules unchanged, no database left\n`);
 }
 
+async function main() {
+if (INTERRUPT) {
+  assert.ok(["write", "create", "child"].includes(INTERRUPT), `WEBHOOKS_MUT_INTERRUPT must be write, create or child, not ${INTERRUPT}`);
+  const [, , pattern, file, edits] = mutations[0];
+  await mutate(file, edits, () => run(pattern));
+  throw new Error(`the run was not interrupted at ${INTERRUPT}`);
+}
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 4$/m);
@@ -206,18 +267,12 @@ assert.notEqual(verdict(control, "WEBHOOKS_ACCEPT_CREATE", { error: "" }), "kill
 process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(control, "WEBHOOKS_ACCEPT_CREATE", { error: "" }).split("\n")[0]}\n`);
 // Cleanup check: a run's CREATE DATABASE that termination does not stop must fail the cleanup, never pass for a sweep.
 // A SHARE lock on pg_database holds the control run's CREATE DATABASE open, and termination is replaced by a no-op.
-{
+await track((async () => {
+  checkpoint();
   const controlRun = `r${randomBytes(5).toString("hex")}`;
   const connect = async () => { const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); await c.connect(); return c; };
   const holder = await connect(), creator = await connect();
   let creating = Promise.resolve("not started");
-  const release = async () => {
-    await holder.query("ROLLBACK").catch(() => undefined);
-    await creating;
-    await holder.end().catch(() => undefined); await creator.end().catch(() => undefined);
-    await dropRunDatabases(controlRun).catch(() => undefined);
-  };
-  pending.cleanups.add(release);
   try {
     await holder.query("BEGIN");
     await holder.query("LOCK pg_database IN SHARE MODE");
@@ -239,12 +294,17 @@ process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(contro
     const { rows } = await holder.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`webhooks\\_acceptance\\_${controlRun}\\_%`]);
     assert.deepEqual(rows, [], "then the normal cleanup drops it");
   } finally {
-    // Whatever failed above, release the lock, let the control create finish and drop it, so the check leaves nothing.
-    pending.cleanups.delete(release);
-    await release();
+    // Whatever failed above (an interruption included), release the lock, let the control create finish and drop it, so
+    // the check leaves nothing.
+    await holder.query("ROLLBACK").catch(() => undefined);
+    await creating;
+    await holder.end().catch(() => undefined); await creator.end().catch(() => undefined);
+    await dropRunDatabases(controlRun).catch(() => undefined);
   }
   process.stdout.write("CONTROL a CREATE DATABASE that outlives termination fails the cleanup\n");
-}
+})());
+// Interruption controls: a signal while the mutant is written, while a run's database is created, and while a suite child runs.
+for (const point of ["write", "create", "child"]) await interruptionControl(point);
 
 for (const [name, expected, pattern, file, edits] of mutations) {
   const result = await mutate(file, edits, () => run(pattern));
@@ -256,3 +316,10 @@ const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs all four tests");
 process.stdout.write(`${mutations.length}/${mutations.length} A-23 webhooks acceptance mutations killed\n`);
+}
+main().catch((error) => {
+  // Once stopping, the handler owns the exit; any other failure is the harness's own.
+  if (pending.stopping) return;
+  console.error(error);
+  process.exit(1);
+});
