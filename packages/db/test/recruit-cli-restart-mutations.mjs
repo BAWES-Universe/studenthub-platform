@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
 
 // Recruit import restart safety through the operator CLI (`m4 recruit`, postgres-import-recruit-cli-restart). Each
 // mutation rewrites one built module in place (the CLI or the recruit import store), the named journey must fail by its
@@ -37,8 +39,29 @@ const mutations = [
   ["the receipt names the legacy invitations", "carries no legacy uuid, person, text or legacy time", STALE, cli,
     [["unaccounted: outcome.unaccounted, evaluationsHeld", "unaccounted: { ...outcome.unaccounted, ...Object.fromEntries(sources.invitations.map((r) => [String(r.invitation_uuid), 0])) }, evaluationsHeld"]]],
 ];
-const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
-  ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite], { encoding: "utf8", timeout: 300_000 });
+/**
+ * One child run of the suite under a fresh run name. The suite names every database it makes `rcrs_<run name>_...` and
+ * drops each in its after hook, which a child killed by the timeout never runs; so whatever is left under this child's
+ * run name afterwards is its own and is dropped here. Databases with any other name are never touched.
+ */
+async function run(pattern) {
+  const runName = `r${randomBytes(5).toString("hex")}`;
+  try {
+    // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
+    // killed runner and could still make a database after the drop below). Its tests run one at a time, in order.
+    return spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
+      { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, RECRUIT_RESTART_RUN: runName } });
+  } finally { await dropRunDatabases(runName); }
+}
+async function dropRunDatabases(runName) {
+  if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  try {
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`rcrs\\_${runName}\\_%`]);
+    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+  } finally { await client.end(); }
+}
 
 /**
  * The #934 classifier, with the expected message pinned. A mutant counts as killed only when the child ran and exited
@@ -85,12 +108,12 @@ async function mutate(file, edits, work) {
   try { await writeFile(file, changed); return await work(); } finally { await writeFile(file, original); }
 }
 
-const baseline = run();
+const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 3$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
-  const alone = run(pattern);
+  const alone = await run(pattern);
   assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${pattern} passes alone, unmutated\n${alone.stdout}${alone.stderr}`);
   assert.match(alone.stdout, /^# pass 1$/m, `${pattern} runs alone as exactly one passing test`);
   assert.match(alone.stdout, /^# fail 0$/m, `${pattern} has no failure alone`);
@@ -112,7 +135,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}: ${expected}\n`);
 }
-const restored = run();
+const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} recruit CLI restart mutations killed\n`);
