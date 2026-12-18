@@ -258,8 +258,10 @@ export class PostgresBankFileBatchStore {
       if (!this.#current(batch, transfer)) return { kind: "refused", code: "transfer_changed" };
       // Each person's bank details stay as read until commit, so the database's check sees the same values.
       await client.query("SELECT pay_bank_file_lock_payees($1)", [batchId]);
-      // So do their banks' catalogue names and payment details, which operator admins can edit: an edit waits for the
-      // freeze to commit, or the freeze waits for the edit and copies what it wrote, never a mix the database refuses.
+      // So do their banks' catalogue names and existing payment details, which operator admins can edit: an edit to those
+      // rows waits for the freeze to commit, or the freeze waits for the edit and copies what it wrote. A bank's first
+      // payment details have no row to lock yet; one inserted meanwhile makes 0703's guard refuse the freeze, which rolls
+      // back whole and can be retried.
       await client.query(`SELECT 1 FROM catalogue_items WHERE id IN (${PAYEE_BANKS}) ORDER BY id FOR SHARE`, [batchId]);
       await client.query(`SELECT 1 FROM catalogue_bank_payment_details WHERE bank_id IN (${PAYEE_BANKS}) ORDER BY bank_id FOR SHARE`, [batchId]);
       const source = (await client.query<Omit<BankFileRenderPayee, "iban"> & { iban: string | null }>(`SELECT ${PAYEE} FROM pay_bank_file_payee_source($1)`, [batchId])).rows;
