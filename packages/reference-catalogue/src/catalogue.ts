@@ -239,6 +239,13 @@ export class ReferenceCatalogue {
     return createPage(rows, limit, cursorType);
   }
 
+  /** One submission, for an operator reviewing it; undefined when there is none with that id. */
+  async submission(actor: CatalogueActor, id: string): Promise<CatalogueSubmission | undefined> {
+    requireWriter(actor);
+    requireId(id);
+    return this.store.readSubmission(id);
+  }
+
   async moderate(actor: CatalogueActor, id: string, decision: unknown): Promise<CatalogueSubmission> {
     requireWriter(actor);
     requireId(id);

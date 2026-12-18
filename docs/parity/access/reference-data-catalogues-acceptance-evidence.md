@@ -71,5 +71,5 @@ This is synthetic acceptance evidence for one built journey, run against fixture
 ## Still needed
 
 - Bank payment details and currency details now have their own page writes and suite; see reference-data-acceptance-evidence.md, "Bank payment details and currency details".
-- University and major submissions by candidates, and their moderation.
+- University suggestions by candidates and their moderation now have their own page and suite; see reference-data-acceptance-evidence.md, "Suggested entries". Majors are not suggested from the profile (legacy let candidates create universities only).
 - Paging past 50 entries is shown on one catalogue (areas) by the index suite; see reference-data-acceptance-evidence.md.

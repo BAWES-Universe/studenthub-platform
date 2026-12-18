@@ -73,6 +73,7 @@ export interface CatalogueStore {
   readCurrencyDetails(currencyId: string): Promise<CurrencyDetails | undefined>;
   writeCurrencyDetails(currencyId: string, details: Omit<CurrencyDetails, "currencyId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }, options?: DetailsWriteOptions): Promise<CurrencyDetails | undefined>;
   createSubmission(input: CatalogueSubmission & { readonly actorRef: string; readonly orgId: string }): Promise<CatalogueSubmission>;
+  readSubmission(id: string): Promise<CatalogueSubmission | undefined>;
   listSubmissions(status: CatalogueSubmission["status"], type: SubmittableCatalogueType | undefined, after: CatalogueSortKey | undefined, limit: number): Promise<readonly CatalogueSubmission[]>;
   moderateSubmission(id: string, decision: "approved" | "rejected", actorRef: string, now: string, itemId: string): Promise<CatalogueSubmission | undefined>;
 }

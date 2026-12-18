@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import type { SessionStore } from "@studenthub/login-contract";
 import {
   BANK_TRANSFER_TYPES, CatalogueError, CATALOGUE_TYPES, normalizeBankPaymentDetails, normalizeCatalogueInput, normalizeCurrencyDetails,
-  type BankPaymentDetails, type CatalogueActor, type CatalogueItem, type CatalogueItemInput, type CatalogueType, type CurrencyDetails,
+  type BankPaymentDetails, type CatalogueActor, type CatalogueItem, type CatalogueItemInput, type CatalogueSubmission, type CatalogueType, type CurrencyDetails,
 } from "@studenthub/reference-catalogue";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
 import type { GatewayRouteContext } from "./routes/context.js";
@@ -96,16 +96,23 @@ function sign(secret: Buffer, intent: Intent): string {
   return `${payload}.${mac(secret, payload, purposeOf(intent.action))}`;
 }
 
-/** The signed intent, only when the signature holds and it was issued to this caller for this catalogue and has not expired. */
-function verify(writes: Signing, token: string, who: CatalogueActor, session: string, type: CatalogueType): Intent | undefined {
+/** The token's payload, parsed, only when its signature under `sign` (for the payload it claims) holds. */
+function signedPayload<T>(token: string, sign: (payload: string, claimed: T) => string): T | undefined {
   const [payload, signature, ...rest] = token.split(".");
   if (!payload || !signature || rest.length) return undefined;
-  let intent: Intent;
-  try { intent = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Intent; } catch { return undefined; }
-  if (typeof intent !== "object" || intent === null) return undefined;
-  // The signature must hold for the purpose the claimed action belongs to.
-  const expected = Buffer.from(mac(writes.secret, payload, purposeOf(intent.action))), given = Buffer.from(signature);
+  let claimed: T;
+  try { claimed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as T; } catch { return undefined; }
+  if (typeof claimed !== "object" || claimed === null) return undefined;
+  const expected = Buffer.from(sign(payload, claimed)), given = Buffer.from(signature);
   if (expected.length !== given.length || !timingSafeEqual(expected, given)) return undefined;
+  return claimed;
+}
+
+/** The signed intent, only when the signature holds and it was issued to this caller for this catalogue and has not expired. */
+function verify(writes: Signing, token: string, who: CatalogueActor, session: string, type: CatalogueType): Intent | undefined {
+  // The signature must hold for the purpose the claimed action belongs to.
+  const intent = signedPayload<Intent>(token, (payload, claimed) => mac(writes.secret, payload, purposeOf(claimed.action)));
+  if (!intent) return undefined;
   const now = (writes.now?.() ?? new Date()).getTime();
   return intent.v === 1 && intent.actor === who.principalRef && intent.role === who.role && intent.orgId === who.orgId
     && intent.session === sha256(session) && intent.type === type && typeof intent.exp === "number" && intent.exp > now ? intent : undefined;
@@ -211,6 +218,99 @@ function detailsSection(type: DetailsType, item: CatalogueItem, details: BankPay
     ? `<label>SWIFT code <input name="swift_code" maxlength="11" required${value(bank?.swiftCode)}></label><label>IBAN bank code <input name="iban_bank_code" maxlength="4" required${value(bank?.ibanBankCode)}></label><label>ABK code <input name="abk_code" maxlength="3" inputmode="numeric" required${value(bank?.abkCode)}></label><label>Transfer type <select name="transfer_type" required>${bank ? "" : '<option value="" selected>Choose</option>'}${BANK_TRANSFER_TYPES.map((kind) => `<option value="${kind}"${bank?.transferType === kind ? " selected" : ""}>${TRANSFER_LABELS[kind]}</option>`).join("")}</select></label>`
     : `<label>Symbol <input name="symbol" required${value(currency?.symbol)}></label><label>Decimal places <input name="decimal_places" maxlength="1" inputmode="numeric" required${value(currency === undefined ? undefined : String(currency.decimalPlaces))}></label>`;
   return `<section aria-labelledby="details-title"><h2 id="details-title">${detailsTitle(type)}</h2>${shown}<form method="post" action="/reference-data/${type}/preview">${hidden("action", "details")}${hidden("id", item.id)}${fields}<button class="button" type="submit">Review ${detailsTitle(type).toLowerCase()}</button></form></section>`;
+}
+
+/**
+ * Candidate suggestions (universities, as in legacy onboarding; majors are accepted by the catalogue too): operator staff
+ * and admins list the pending ones and approve or reject each through review and confirm. Approving adds the entry to
+ * the catalogue; a decision is made once, by whoever confirms first.
+ */
+const SUBMISSION_LABELS: Readonly<Record<CatalogueSubmission["type"], string>> = { university: "University", major: "Major" };
+type Decision = "approved" | "rejected";
+type ModerationIntent = {
+  readonly v: 1; readonly kind: "moderate"; readonly actor: string; readonly role: Operator["role"]; readonly orgId: string; readonly session: string;
+  readonly id: string; readonly decision: Decision; readonly exp: number;
+};
+const moderationMac = (secret: Buffer, payload: string) => createHmac("sha256", secret).update(`reference-data-moderate-v1\0${payload}`).digest("base64url");
+const submissionsCrumbs = '<nav aria-label="Breadcrumb"><a href="/reference-data">Reference data</a> › <a href="/reference-data/submissions">Suggested entries</a></nav>';
+
+function verifyModeration(writes: Signing, token: string, who: CatalogueActor, session: string): ModerationIntent | undefined {
+  const intent = signedPayload<ModerationIntent>(token, (payload) => moderationMac(writes.secret, payload));
+  if (!intent) return undefined;
+  const now = (writes.now?.() ?? new Date()).getTime();
+  // The same binding as a catalogue review: this person, role, organization and session.
+  return intent.v === 1 && intent.kind === "moderate" && who.principalRef === intent.actor && who.role === intent.role && who.orgId === intent.orgId
+    && sha256(session) === intent.session && UUID.test(intent.id) && (intent.decision === "approved" || intent.decision === "rejected")
+    && typeof intent.exp === "number" && now < intent.exp ? intent : undefined;
+}
+
+/** /reference-data/submissions, its preview and its confirm, for an operator the page already let in. */
+async function handleSubmissions(ctx: GatewayRouteContext, url: URL, step: "preview" | "confirm" | undefined, writes: Signing | undefined, session: string, operator: Operator): Promise<boolean> {
+  if (step) {
+    if (url.search !== "") { ctx.request.resume(); return plain(ctx, 400); }
+    if (!ctx.catalogue || !writes) { ctx.request.resume(); return unavailable(ctx); }
+    try {
+      const params = await form(ctx);
+      const invalid = () => page(ctx, 400, "Suggested entries", `${submissionsCrumbs}<h1>Nothing was changed</h1><p>The form was not as expected. Start again from the list.</p>`);
+      const who = await actor(writes, session, operator);
+      if (step === "preview") {
+        const keys = params ? [...params.keys()] : [];
+        const decision = params?.get("decision"), id = params?.get("id") ?? "";
+        if (keys.length !== 2 || !keys.includes("decision") || !keys.includes("id") || (decision !== "approved" && decision !== "rejected") || !UUID.test(id)) return invalid();
+        if (!who) return plain(ctx, 401);
+        const submission = await ctx.catalogue.submission(who, id);
+        if (!submission) return plain(ctx, 404);
+        if (submission.status !== "pending") return decided(ctx);
+        const intent: ModerationIntent = { v: 1, kind: "moderate", actor: who.principalRef, role: operator.role, orgId: operator.orgId, session: sha256(session), id, decision, exp: (writes.now?.() ?? new Date()).getTime() + INTENT_TTL_MS };
+        const payload = Buffer.from(JSON.stringify(intent)).toString("base64url");
+        const what = SUBMISSION_LABELS[submission.type].toLowerCase();
+        const summary = decision === "approved"
+          ? `<p>Approve <strong>${escapeHtml(submission.name)}</strong>. It is added to ${LABELS[submission.type]} and offered from then on.</p>`
+          : `<p>Reject <strong>${escapeHtml(submission.name)}</strong>. No ${what} is added.</p>`;
+        return page(ctx, 200, "Review: Suggested entries", `${submissionsCrumbs}<h1>Review the decision</h1>${summary}<form method="post" action="/reference-data/submissions/confirm">${hidden("intent", `${payload}.${moderationMac(writes.secret, payload)}`)}<button class="button primary" type="submit">Confirm</button></form><a class="text-link" href="/reference-data/submissions">Cancel</a>`);
+      }
+      const token = params ? confirmToken(params) : undefined;
+      if (!token) return invalid();
+      if (!who) return plain(ctx, 401);
+      const intent = verifyModeration(writes, token, who, session);
+      if (!intent) return page(ctx, 400, "Suggested entries", `${submissionsCrumbs}<h1>Nothing was changed</h1><p>This review has expired or was not made by you here. Review the decision again.</p>`);
+      try { await ctx.catalogue.moderate(who, intent.id, intent.decision); }
+      catch (error) {
+        if (!(error instanceof CatalogueError)) throw error;
+        if (error.code === "catalogue_submission_not_pending") return decided(ctx);
+        if (error.status === 409) return page(ctx, 409, "Suggested entries", `${submissionsCrumbs}<h1>Nothing was changed</h1><p>The catalogue already has an entry with that name. Reject the suggestion instead.</p>`);
+        throw error;
+      }
+      ctx.response.writeHead(303, { location: "/reference-data/submissions", "cache-control": "no-store" });
+      ctx.response.end();
+      return true;
+    } catch {
+      if (!ctx.response.headersSent) return unavailable(ctx);
+      ctx.response.destroy();
+      return true;
+    }
+  }
+  // The queue takes one query key, a non-empty cursor, as the catalogue lists do.
+  const queryKeys = [...url.searchParams.keys()], [cursor] = url.searchParams.getAll("cursor");
+  if (queryKeys.length > 1 || queryKeys.some((key) => key !== "cursor") || (queryKeys.length === 1 && !cursor)) return plain(ctx, 400);
+  if (!ctx.catalogue) return unavailable(ctx);
+  try {
+    // Listing is open to every operator the page lets in; the reader's reference is not recorded.
+    const reader: CatalogueActor = { principalRef: sha256(session), orgId: operator.orgId, role: operator.role };
+    const list = await ctx.catalogue.submissions(reader, { status: "pending", cursor, pageSize: 50 });
+    const decide = (item: CatalogueSubmission, decision: Decision, label: string) => `<form method="post" action="/reference-data/submissions/preview">${hidden("decision", decision)}${hidden("id", item.id)}<button class="button" type="submit">${label}</button></form>`;
+    const rows = list.items.map((item) => `<tr><th scope="row">${escapeHtml(item.name)}</th><td>${SUBMISSION_LABELS[item.type]}</td><td>${escapeHtml(item.submittedAt)}</td>${writes ? `<td>${decide(item, "approved", "Review approval")}${decide(item, "rejected", "Review rejection")}</td>` : ""}</tr>`).join("");
+    const listing = rows ? `<table><thead><tr><th>Name</th><th>Catalogue</th><th>Suggested</th>${writes ? "<th>Decision</th>" : ""}</tr></thead><tbody>${rows}</tbody></table>` : "<p>No suggestions are waiting.</p>";
+    const next = list.nextCursor ? `<p><a href="/reference-data/submissions?cursor=${encodeURIComponent(list.nextCursor)}">Next page</a></p>` : "";
+    return page(ctx, 200, "Suggested entries", `<nav aria-label="Breadcrumb"><a href="/reference-data">Reference data</a></nav><h1>Suggested entries</h1><p>Candidates suggest universities that aren't listed. Approve one to add it to the list.</p>${listing}${next}`);
+  } catch (error) {
+    if (error instanceof CatalogueError && error.code === "invalid_cursor") return plain(ctx, 400);
+    return unavailable(ctx);
+  }
+}
+
+function decided(ctx: GatewayRouteContext): boolean {
+  return page(ctx, 409, "Suggested entries", `${submissionsCrumbs}<h1>Nothing was changed</h1><p>This suggestion was already decided.</p>`);
 }
 
 /** A confirm's form is the signed intent alone. */
@@ -321,13 +421,17 @@ export async function handleReferenceDataPage(ctx: GatewayRouteContext): Promise
 
   const rawType = match[1];
   const id = match[2];
+  if (rawType === "submissions") {
+    if (id !== undefined && !step) return refuse(() => plain(ctx, 404));
+    return handleSubmissions(ctx, url, step, writes, session!, operator);
+  }
   const type = CATALOGUE_TYPES.find((candidate) => candidate === rawType);
   if (rawType !== undefined && !type) return refuse(() => plain(ctx, 404));
   if (type === undefined) {
     if (url.searchParams.size !== 0) return plain(ctx, 400);
     if (!ctx.catalogue) return unavailable(ctx);
     const links = CATALOGUE_TYPES.map((catalogue) => `<li><a href="/reference-data/${catalogue}">${LABELS[catalogue]}</a></li>`).join("");
-    ctx.writeHtml(ctx.response, 200, ctx.pageDocument("Reference data", `<main id="main" class="profile-main"><h1>Reference data</h1><ul>${links}</ul></main>`));
+    ctx.writeHtml(ctx.response, 200, ctx.pageDocument("Reference data", `<main id="main" class="profile-main"><h1>Reference data</h1><ul>${links}</ul><p><a href="/reference-data/submissions">Suggested entries</a></p></main>`));
     return true;
   }
 

@@ -160,3 +160,41 @@ The suite is `packages/db/test/postgres-reference-data-details-acceptance.test.t
   - an unknown action removes;
   - the details write does not hold the bank (the bank statement only; the currency statement has the same lock, not exercised by a race here).
 - **Not shown:** concurrent confirms of one version racing each other (the version check is in the write statement, not exercised under concurrency here); the currency's stale path over stored details (the bank's is shown); and the details in a generated bank file.
+
+## Suggested entries
+
+In legacy onboarding, a candidate could create a university that wasn't listed (`POST /universities`, parity rows OR-26 and O8: "candidate submissions become moderated suggestions"). Legacy did not let candidates create majors. Here the education form already accepts "A school that isn't listed" (`custom_university` with the typed name). Saving one now suggests that name as a university. Operator staff and admins see the suggestions at `/reference-data/submissions`, linked from the index as "Suggested entries", and approve or reject each one through review and confirm. Approving adds the university to the catalogue, so the education form offers it from then on. A suggestion is decided once, by whoever confirms first.
+
+How the suggestion is made:
+- The education is saved first, then the name is suggested, as the candidate (`suggestUniversity` in the profile records runtime).
+- Only a person holding a candidate grant suggests. The same name already waiting is not suggested twice.
+- A suggestion that fails leaves the education saved, with the typed name. It is not retried.
+- The candidate's education keeps the typed name after an approval. It is not relinked to the new entry, as no legacy rule says to.
+
+The suite is `packages/db/test/postgres-reference-data-submissions-acceptance.test.ts` (tokens `REFSUB_ACCEPT_*`). It runs on the real gateway with the PostgreSQL catalogue and the profile records runtime, in a database of its own (prefix `refdata_acceptance_`). Every write the suite causes lands in that database. This is not a claim about anything else on the server.
+
+- **Suggest** (`REFSUB_ACCEPT_SUGGEST`):
+  - A candidate saves an education at an unlisted school. That makes one pending university suggestion with the candidate's hashed reference. The tables that change are the candidate's record and its audit row, `catalogue_submissions` and the request counter.
+  - Saving the same school again does not repeat the waiting suggestion.
+  - A school abroad (`studying_abroad`) is not suggested, and neither is a school saved by a staff member.
+- **Approve** (`REFSUB_ACCEPT_APPROVE`):
+  - Staff see the suggestion in the queue. The review says it will be added, and the review writes only the request counter.
+  - The confirm returns to the queue. It writes the entry, the decision and the request counter: one active university, linked from the approved suggestion.
+  - The queue no longer lists it. Confirming the same review again, or reviewing the decided suggestion, answers 409 "This suggestion was already decided."
+  - A candidate's education form offers the new university.
+- **Reject** (`REFSUB_ACCEPT_REJECT`): the review says nothing will be added. The confirm writes the decision and the request counter only, and no university is added.
+- **Refusals** (`REFSUB_ACCEPT_REFUSED`):
+  - A company admin and a candidate get the unknown-path 404 for the queue and the preview.
+  - A bad decision answers 400, and an unknown suggestion answers 404.
+  - A review whose decision was changed answers 400.
+  - Approving a name that is now listed answers 409 "The catalogue already has an entry with that name."
+  - Only the request counter changes, and the suggestion still waits.
+  - Without the signing key the queue still lists the suggestions with no decision forms, and a preview answers 503.
+- **Mutations:** `packages/db/test/reference-data-submissions-acceptance-mutations.mjs`, with the #934 classifier, a failing-setup control and each journey run alone first. Six mutants, all killed (author-run, locally):
+  - anyone with a grant suggests;
+  - a school abroad is suggested;
+  - the approve button rejects;
+  - a second confirm reads as a listed name;
+  - a decided suggestion can be reviewed;
+  - decision forms without the key.
+- **Not shown:** two staff confirming the same suggestion at the same moment (the store's row lock covers it, with its own db test, `postgres-reference-catalogue`); a failed suggestion after a saved education; and paging past 50 suggestions.
