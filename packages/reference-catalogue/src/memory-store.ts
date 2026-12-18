@@ -96,6 +96,8 @@ export class InMemoryCatalogueStore implements CatalogueStore {
     return submission;
   }
 
+  async readSubmission(id: string): Promise<CatalogueSubmission | undefined> { return this.#submissions.get(id); }
+
   async listSubmissions(status: CatalogueSubmission["status"], type: SubmittableCatalogueType | undefined, after: CatalogueSortKey | undefined, limit: number): Promise<readonly CatalogueSubmission[]> {
     return [...this.#submissions.values()].filter((item) => item.status === status && (type === undefined || item.type === type) && afterKey(item, after))
       .sort((a, b) => compare(a.submittedAt, b.submittedAt) || compare(a.id, b.id)).slice(0, limit);

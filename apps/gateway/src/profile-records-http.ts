@@ -18,6 +18,12 @@ export interface ProfileRecordsRuntime {
   readonly origin: string;
   /** Approved catalogue entries for the education form. */
   readonly options: (type: ReferenceType) => Promise<readonly ReferenceOption[]>;
+  /**
+   * Passes a school a candidate typed because it isn't listed to the operators' suggested entries (legacy onboarding
+   * let a candidate create the university; here it waits for an operator to approve it). The education is saved first;
+   * a suggestion that fails leaves it saved, with the typed name.
+   */
+  readonly suggestUniversity?: (personId: string, name: string) => Promise<void>;
 }
 
 function sessionCredential(request: IncomingMessage): string | undefined {
@@ -210,10 +216,15 @@ export async function handleProfileRecords(
     if (request.method === "POST" && parts.length === 1 && isProfileRecordKind(parts[0])) {
       const kind = parts[0];
       const parsed = await formBody(request, FORM_FIELDS[kind]);
-      try { await runtime.service.create(ownerId, kind, parsed.fields); }
+      let created;
+      try { created = await runtime.service.create(ownerId, kind, parsed.fields); }
       catch (error) {
         if (recoverable(error, kind)) recovery = { kind, draft: parsed.draft };
         throw error;
+      }
+      const education = created.kind === "education" ? created.fields as { readonly educationType?: string; readonly institutionName?: string } : undefined;
+      if (education?.educationType === "custom_university" && education.institutionName && runtime.suggestUniversity) {
+        try { await runtime.suggestUniversity(ownerId, education.institutionName); } catch { /* the education is saved; see suggestUniversity */ }
       }
       redirect(response, `?saved=${kind}#${kind}`);
       return true;

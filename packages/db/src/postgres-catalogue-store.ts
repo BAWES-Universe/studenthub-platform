@@ -147,6 +147,13 @@ export class PostgresCatalogueStore implements CatalogueStore {
     return submissionFromRow(rows[0]!);
   }
 
+  async readSubmission(id: string): Promise<CatalogueSubmission | undefined> {
+    const { rows } = await this.#pool.query<SubmissionRow>(
+      `SELECT id,catalogue_type,name,code,status,submitted_at,moderated_at,created_item_id
+       FROM catalogue_submissions WHERE id=$1`, [id]);
+    return rows[0] && submissionFromRow(rows[0]);
+  }
+
   async listSubmissions(status: CatalogueSubmission["status"], type: SubmittableCatalogueType | undefined, after: CatalogueSortKey | undefined, limit: number): Promise<readonly CatalogueSubmission[]> {
     const { rows } = await this.#pool.query<SubmissionRow>(
       `SELECT id,catalogue_type,name,code,status,submitted_at,moderated_at,created_item_id
