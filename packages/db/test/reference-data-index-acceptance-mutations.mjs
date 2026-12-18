@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -53,6 +54,18 @@ async function dropRunDatabases(pid) {
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
   try {
+    // A SIGKILL can land while the child's CREATE DATABASE is still running on the server, and that statement would
+    // commit after the sweep below read pg_database. So first end every backend still creating a database under this
+    // child's pid, and wait until none is left (the child is gone, so no new one can start). If one will not end, fail.
+    const creating = `CREATE DATABASE "refdata\\_acceptance\\_refidx\\_${pid}\\_%`;
+    let left = 1;
+    for (let i = 0; i < 200 && left > 0; i++) {
+      // A backend whose CREATE already finished (an idle backend still lists its last statement) is ended too, which is
+      // harmless: its database is already in pg_database and the sweep drops it.
+      ({ rowCount: left } = await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()", [creating]));
+      if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (left > 0) throw new Error(`a CREATE DATABASE for child ${pid} did not end`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`refdata\\_acceptance\\_refidx\\_${pid}\\_%`]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
   } finally { await client.end(); }
@@ -98,6 +111,55 @@ async function mutate(file, from, to, work) {
   assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
+
+/**
+ * Harness check of the sweep on a disposable fixture: a child is killed while its CREATE DATABASE is still in flight on
+ * the server, and the sweep must leave no database under that child's pid. The CREATE is held in flight by a session on
+ * its template (PostgreSQL waits up to 5 s for a template's other sessions to leave). Once the child is dead, the hold is
+ * released, so the CREATE would commit unless the sweep ends it. The template has its own name, outside the swept pattern,
+ * and is dropped afterwards.
+ */
+async function inFlightControl() {
+  const url = process.env.DATABASE_URL;
+  const template = `refidx_inflight_template_${randomBytes(5).toString("hex")}`;
+  const admin = new pg.Client({ connectionString: url });
+  await admin.connect();
+  const target = new URL(url);
+  let holder;
+  try {
+    await admin.query(`CREATE DATABASE "${template}"`);
+    target.pathname = `/${template}`;
+    holder = new pg.Client({ connectionString: target.toString() });
+    holder.on("error", () => {});
+    await holder.connect();
+    const script = 'const pg = require("pg"); const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); '
+      + 'c.connect().then(() => c.query(`CREATE DATABASE "refdata_acceptance_refidx_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setInterval(() => {}, 1000);';
+    const child = spawn(process.execPath, ["-e", script], { env: { ...process.env, TEMPLATE: template }, stdio: "ignore" });
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    const name = `refdata_acceptance_refidx_${child.pid}_inflight`;
+    let waiting = 0;
+    for (let i = 0; i < 200 && waiting === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      ({ rowCount: waiting } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "${name}"%`]));
+    }
+    assert.equal(waiting, 1, "control: the child's CREATE DATABASE is in flight");
+    child.kill("SIGKILL");
+    await exited;
+    await holder.end(); holder = undefined; // nothing holds the CREATE back any more
+    await dropRunDatabases(child.pid);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const { rowCount: left } = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [name]);
+    assert.equal(left, 0, "control: no database is left under the killed child's pid");
+    const { rowCount: running } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()", [`CREATE DATABASE "${name}"%`]);
+    assert.equal(running, 0, "control: no CREATE DATABASE for the killed child is still running");
+  } finally {
+    if (holder) await holder.end().catch(() => {});
+    await admin.query(`DROP DATABASE IF EXISTS "${template}" WITH (FORCE)`);
+    await admin.end();
+  }
+}
+await inFlightControl();
+process.stdout.write("CONTROL a child killed during its CREATE DATABASE leaves no database\n");
 
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
