@@ -83,25 +83,35 @@ const DETAIL_ERRORS: Readonly<Record<string, string>> = {
 };
 const isDetailsType = (type: CatalogueType): type is DetailsType => type === "bank" || type === "currency";
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
-const mac = (secret: Buffer, payload: string) => createHmac("sha256", secret).update(`reference-data-confirm-v1\0${payload}`).digest("base64url");
+/**
+ * What a signature is for. Details reviews are signed for their own purpose, so a gateway that knows only
+ * add, change and remove (and reads any other action as a removal) never accepts one.
+ */
+const CATALOGUE_PURPOSE = "reference-data-confirm-v1", DETAILS_PURPOSE = "reference-data-details-v1";
+const purposeOf = (action: unknown) => action === "details" ? DETAILS_PURPOSE : CATALOGUE_PURPOSE;
+const mac = (secret: Buffer, payload: string, purpose: string) => createHmac("sha256", secret).update(`${purpose}\0${payload}`).digest("base64url");
 
 function sign(secret: Buffer, intent: Intent): string {
   const payload = Buffer.from(JSON.stringify(intent)).toString("base64url");
-  return `${payload}.${mac(secret, payload)}`;
+  return `${payload}.${mac(secret, payload, purposeOf(intent.action))}`;
 }
 
-/** The token's payload, parsed, only when its signature under `sign` holds. */
-function signedPayload<T>(token: string, sign: (payload: string) => string): T | undefined {
+/** The token's payload, parsed, only when its signature under `sign` (for the payload it claims) holds. */
+function signedPayload<T>(token: string, sign: (payload: string, claimed: T) => string): T | undefined {
   const [payload, signature, ...rest] = token.split(".");
   if (!payload || !signature || rest.length) return undefined;
-  const expected = Buffer.from(sign(payload)), given = Buffer.from(signature);
+  let claimed: T;
+  try { claimed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as T; } catch { return undefined; }
+  if (typeof claimed !== "object" || claimed === null) return undefined;
+  const expected = Buffer.from(sign(payload, claimed)), given = Buffer.from(signature);
   if (expected.length !== given.length || !timingSafeEqual(expected, given)) return undefined;
-  try { return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as T; } catch { return undefined; }
+  return claimed;
 }
 
 /** The signed intent, only when the signature holds and it was issued to this caller for this catalogue and has not expired. */
 function verify(writes: Signing, token: string, who: CatalogueActor, session: string, type: CatalogueType): Intent | undefined {
-  const intent = signedPayload<Intent>(token, (payload) => mac(writes.secret, payload));
+  // The signature must hold for the purpose the claimed action belongs to.
+  const intent = signedPayload<Intent>(token, (payload, claimed) => mac(writes.secret, payload, purposeOf(claimed.action)));
   if (!intent) return undefined;
   const now = (writes.now?.() ?? new Date()).getTime();
   return intent.v === 1 && intent.actor === who.principalRef && intent.role === who.role && intent.orgId === who.orgId
@@ -206,7 +216,7 @@ function detailsSection(type: DetailsType, item: CatalogueItem, details: BankPay
   const bank = details && "bankId" in details ? details : undefined, currency = details && "currencyId" in details ? details : undefined;
   const fields = type === "bank"
     ? `<label>SWIFT code <input name="swift_code" maxlength="11" required${value(bank?.swiftCode)}></label><label>IBAN bank code <input name="iban_bank_code" maxlength="4" required${value(bank?.ibanBankCode)}></label><label>ABK code <input name="abk_code" maxlength="3" inputmode="numeric" required${value(bank?.abkCode)}></label><label>Transfer type <select name="transfer_type" required>${bank ? "" : '<option value="" selected>Choose</option>'}${BANK_TRANSFER_TYPES.map((kind) => `<option value="${kind}"${bank?.transferType === kind ? " selected" : ""}>${TRANSFER_LABELS[kind]}</option>`).join("")}</select></label>`
-    : `<label>Symbol <input name="symbol" maxlength="8" required${value(currency?.symbol)}></label><label>Decimal places <input name="decimal_places" maxlength="1" inputmode="numeric" required${value(currency === undefined ? undefined : String(currency.decimalPlaces))}></label>`;
+    : `<label>Symbol <input name="symbol" required${value(currency?.symbol)}></label><label>Decimal places <input name="decimal_places" maxlength="1" inputmode="numeric" required${value(currency === undefined ? undefined : String(currency.decimalPlaces))}></label>`;
   return `<section aria-labelledby="details-title"><h2 id="details-title">${detailsTitle(type)}</h2>${shown}<form method="post" action="/reference-data/${type}/preview">${hidden("action", "details")}${hidden("id", item.id)}${fields}<button class="button" type="submit">Review ${detailsTitle(type).toLowerCase()}</button></form></section>`;
 }
 
@@ -357,7 +367,9 @@ async function commit(ctx: GatewayRouteContext, type: CatalogueType, intent: Int
       else await ctx.catalogue!.setCurrencyDetails(who, intent.id!, intent.details, options);
     } else if (intent.action === "add") await ctx.catalogue!.create(who, type, input, { id: intent.addId! });
     else if (intent.action === "change") await ctx.catalogue!.update(who, type, intent.id!, input, { expectedUpdatedAt: intent.seen! });
-    else await ctx.catalogue!.remove(who, type, intent.id!, { expectedUpdatedAt: intent.seen! });
+    else if (intent.action === "remove") await ctx.catalogue!.remove(who, type, intent.id!, { expectedUpdatedAt: intent.seen! });
+    // Never read an action this page does not know as a removal.
+    else return page(ctx, 400, LABELS[type], `${crumbs(type)}<h1>Nothing was changed</h1><p>The form was not as expected. Start again from the list.</p>`);
   } catch (error) {
     if (!(error instanceof CatalogueError)) throw error;
     if (error.code === "catalogue_item_changed" || error.status === 404) return changed();

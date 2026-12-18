@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
-import type pg from "pg";
+import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { PostgresAuthzStore, PostgresLoginStore } from "@studenthub/db";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
@@ -256,6 +256,13 @@ test("REFDET_ACCEPT_REFUSED staff see the details without a form and can't previ
   const swift = await call("/reference-data/bank/preview", "admin", bankValues(id, { swift_code: "NBOK" }));
   assert.deepEqual([swift.status, swift.html.includes("A SWIFT code is 8 or 11 letters and digits")], [400, true], "a bad SWIFT code: refused and named");
   assert.equal((await call("/reference-data/bank/preview", "admin", bankValues(id, { abk_code: "101" }))).status, 400, "an ABK code over 100: refused");
+  // A partial set can't be reviewed: the bank-file payee freeze needs all four codes or none.
+  const partial = bankValues(id);
+  partial.delete("transfer_type");
+  const missing = await call("/reference-data/bank/preview", "admin", partial);
+  assert.deepEqual([missing.status, missing.html.includes("The form was not as expected."), forms(missing.html, "/reference-data/bank/confirm").length], [400, true, 0], "a missing transfer type: refused, nothing signed");
+  const empty = await call("/reference-data/bank/preview", "admin", bankValues(id, { iban_bank_code: "" }));
+  assert.deepEqual([empty.status, empty.html.includes("An IBAN bank code is 4 letters or digits."), forms(empty.html, "/reference-data/bank/confirm").length], [400, true, 0], "an empty IBAN bank code: refused, nothing signed");
   assert.equal((await call("/reference-data/bank/preview", "admin", bankValues(removed))).status, 404, "a removed bank: refused");
   assert.equal((await call(`/reference-data/bank/${id}`, "coadmin")).status, 404, "a company admin: the unknown-path 404");
   assert.equal((await call("/reference-data/bank/preview", "coadmin", bankValues(id))).status, 404, "a company admin's preview: the unknown-path 404");
@@ -265,4 +272,46 @@ test("REFDET_ACCEPT_REFUSED staff see the details without a form and can't previ
   assert.deepEqual(forms((await noKey(`/reference-data/bank/${id}`, "admin")).html, "/reference-data/bank/preview"), [], "no key: no form");
   assert.equal((await noKey("/reference-data/bank/preview", "admin", bankValues(id))).status, 503, "no key: preview answers 503");
   assert.deepEqual(await bankRow(id), [], "no key: no details stored");
+});
+
+/** A signature under the add, change and removal purpose: what a gateway that predates details reviews checks. */
+const catalogueMac = (payload: string) => createHmac("sha256", Buffer.from(KEY, "base64")).update(`reference-data-confirm-v1\0${payload}`).digest("base64url");
+const active = async (id: string) => (await pool.query<{ status: string }>("SELECT status FROM catalogue_items WHERE id = $1", [id])).rows[0]?.status;
+
+test("REFDET_ACCEPT_PURPOSE a details review is signed for details only, an unknown action never removes, and a removal that commits during a details write leaves no details", async (t) => {
+  const call = await gateway(t);
+  const id = await seed("bank", `Purpose bank ${TAG} ${randomUUID().slice(0, 8)}`);
+  const review = await call("/reference-data/bank/preview", "admin", bankValues(id));
+  const [payload, signature] = confirmForm(review.html, "bank").get("intent")!.split(".");
+  assert.notEqual(signature, catalogueMac(payload!), "purpose: a details review does not hold as an add, change or removal signature");
+  const before = await snapshot();
+  const asCatalogue = await call("/reference-data/bank/confirm", "admin", new URLSearchParams({ intent: `${payload}.${catalogueMac(payload!)}` }));
+  assert.equal(asCatalogue.status, 400, "purpose: details signed as a catalogue review are refused");
+  const { details: _values, seenDetails: _seen, ...rest } = intentOf(confirmForm(review.html, "bank"));
+  const unknown = Buffer.from(JSON.stringify({ ...rest, action: "purge" })).toString("base64url");
+  const purge = await call("/reference-data/bank/confirm", "admin", new URLSearchParams({ intent: `${unknown}.${catalogueMac(unknown)}` }));
+  assert.deepEqual([purge.status, purge.html.includes("<h1>Nothing was changed</h1><p>The form was not as expected.")], [400, true], "purpose: an unknown action is refused");
+  assert.equal(await active(id), "active", "purpose: the bank was not removed");
+  assert.deepEqual(changed(before, await snapshot()), [COUNTER], "purpose: only the request counter changes");
+  // A removal holds the bank's row while a reviewed details confirm runs; when the removal commits, the write finds
+  // the bank gone and writes nothing.
+  const raced = await call("/reference-data/bank/preview", "admin", bankValues(id, { swift_code: "RACEKWKW" }));
+  const remover = new pg.Client({ connectionString: db!.own(db!.url) });
+  remover.on("error", () => {});
+  await remover.connect();
+  t.after(() => remover.end());
+  await remover.query("BEGIN");
+  await remover.query("UPDATE catalogue_items SET status = 'deleted', deleted_at = clock_timestamp(), updated_at = clock_timestamp() WHERE id = $1", [id]);
+  const confirming = call("/reference-data/bank/confirm", "admin", confirmForm(raced.html, "bank"));
+  let waiting = 0;
+  for (let tries = 0; tries < 200 && waiting === 0; tries++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    waiting = (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+      AND query LIKE 'INSERT INTO catalogue_bank_payment_details%'`)).rows[0]!.n;
+  }
+  await remover.query("COMMIT");
+  const result = await confirming;
+  assert.equal(waiting, 1, "race: the details write waited for the removal");
+  assert.equal(result.status, 409, "race: the details confirm writes nothing once the bank is removed");
+  assert.deepEqual(await bankRow(id), [], "race: no details stored for the removed bank");
 });

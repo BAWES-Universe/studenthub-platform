@@ -138,18 +138,27 @@ The suite is `packages/db/test/postgres-reference-data-details-acceptance.test.t
 - **Refusals** (`REFDET_ACCEPT_REFUSED`):
   - Operator staff see the details but get no details form, and their preview answers 403 "Only an operator admin can change these details."
   - A bad SWIFT code (named on the page) and an ABK code over 100 answer 400. A removed bank answers 404.
+  - A partial set can't be reviewed. A missing transfer type answers 400 "The form was not as expected.", and an empty IBAN bank code answers 400 with its rule's message. Neither signs a review. The bank-file payee freeze (0703) needs all four codes or none, and the table's columns are all NOT NULL. This refusal is layered: the form's exact key set and then the catalogue's value rules each refuse it, so no single mutant can show it, and none is claimed.
   - A company admin gets 404 for the page and the preview.
   - Only the request counter changes, and no details row exists.
   - A gateway without the signing key shows no form, and its preview answers 503.
-- **Gateway tests:** `apps/gateway/test/reference-data-details.test.ts` (in-memory catalogue). It covers the forms, the signed review (values plus the version seen), a repeated confirm, changed tokens, every value rule, catalogues without details and a removed bank.
-- **Mutations:** `packages/db/test/reference-data-details-acceptance-mutations.mjs`, with the #934 classifier, a failing-setup control and each journey run alone first. Seven mutants, all killed (author-run, locally):
+- **Signing purpose, unknown actions and a removal race** (`REFDET_ACCEPT_PURPOSE`):
+  - A details review is signed for its own purpose (`reference-data-details-v1`). Its signature does not match the add, change and removal purpose (`reference-data-confirm-v1`). So a gateway that predates details reviews, which reads any action other than add or change as a removal, refuses the token. The suite checks the signature mismatch; it does not run an older gateway.
+  - The same details payload signed for the add, change and removal purpose answers 400.
+  - A review with an unknown action, signed for that purpose, answers 400 "The form was not as expected." The bank stays active, and only the request counter changes.
+  - A removal holds the bank's row in an open transaction while a reviewed details confirm runs. The details write waits for it (one session waiting on a lock, read from `pg_stat_activity`). Once the removal commits, the confirm answers 409 and no details row exists. The write reads the bank `FOR SHARE`. Without that, it would not wait.
+- **Gateway tests:** `apps/gateway/test/reference-data-details.test.ts` (in-memory catalogue). It covers the forms, the signed review (values plus the version seen), a repeated confirm, changed tokens, every value rule, catalogues without details, a removed bank, the signing purpose and an unknown action (`REFD_PURPOSE`), and a currency symbol input with no length cap (the catalogue's own rule decides the length).
+- **Mutations:** `packages/db/test/reference-data-details-acceptance-mutations.mjs`, with the #934 classifier, a failing-setup control and each journey run alone first. Ten mutants, all killed (author-run, locally):
   - staff get the details form;
   - staff may preview details;
   - the confirm writes whatever is there;
   - the store ignores the reviewed version;
   - the review signs no version;
   - a details confirm returns to the list;
-  - decimal places stay text.
+  - decimal places stay text;
+  - details are signed for the add, change and removal purpose;
+  - an unknown action removes;
+  - the details write does not hold the bank (the bank statement only; the currency statement has the same lock, not exercised by a race here).
 - **Not shown:** concurrent confirms of one version racing each other (the version check is in the write statement, not exercised under concurrency here); the currency's stale path over stored details (the bank's is shown); and the details in a generated bank file.
 
 ## Suggested entries

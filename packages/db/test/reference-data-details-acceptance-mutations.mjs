@@ -14,7 +14,7 @@ const page = built("apps/gateway/src/reference-data-page.js");
 // @studenthub/db resolves to the package's own build.
 const store = new URL("../dist/postgres-catalogue-store.js", import.meta.url);
 const suite = fileURLToPath(built("packages/db/test/postgres-reference-data-details-acceptance.test.js"));
-const JOURNEYS = ["REFDET_ACCEPT_BANK", "REFDET_ACCEPT_CURRENCY", "REFDET_ACCEPT_STALE", "REFDET_ACCEPT_REFUSED"];
+const JOURNEYS = ["REFDET_ACCEPT_BANK", "REFDET_ACCEPT_CURRENCY", "REFDET_ACCEPT_STALE", "REFDET_ACCEPT_REFUSED", "REFDET_ACCEPT_PURPOSE"];
 const mutations = [
   ["staff get the details form", "staff: no details form", "REFDET_ACCEPT_REFUSED", page,
     "!removed && !!writes && operator.role === \"admin\")", "!removed && !!writes)"],
@@ -30,6 +30,12 @@ const mutations = [
     "change.action === \"change\" || change.action === \"details\" ?", "change.action === \"change\" ?"],
   ["decimal places stay text", "currency: the review opens", "REFDET_ACCEPT_CURRENCY", page,
     "Number(params.get(\"decimal_places\").trim())", "params.get(\"decimal_places\").trim()"],
+  ["details are signed for the add, change and removal purpose", "purpose: a details review does not hold as an add, change or removal signature", "REFDET_ACCEPT_PURPOSE", page,
+    'DETAILS_PURPOSE = "reference-data-details-v1"', 'DETAILS_PURPOSE = "reference-data-confirm-v1"'],
+  ["an unknown action removes", "purpose: an unknown action is refused", "REFDET_ACCEPT_PURPOSE", page,
+    'else if (intent.action === "remove")', "else if (true)"],
+  ["the details write does not hold the bank", "race: the details write waited for the removal", "REFDET_ACCEPT_PURPOSE", store,
+    "WHERE bank_id=$1))\n       FOR SHARE OF catalogue_items", "WHERE bank_id=$1))"],
 ];
 /**
  * One child run of the suite. The suite file runs as the child itself, not under `--test`: a `--test` runner runs it in a
@@ -97,7 +103,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 5$/m);
 // Each journey passes on its own, unmutated, so no mutant is counted as killed for state an earlier journey left behind.
 for (const journey of JOURNEYS) {
   const alone = await run(journey);

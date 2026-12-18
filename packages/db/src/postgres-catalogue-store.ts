@@ -103,6 +103,7 @@ export class PostgresCatalogueStore implements CatalogueStore {
        SELECT id,$2::text,$3::text,$4::text,$5::text,$6::char(64),$6::char(64),$7::timestamptz,$7::timestamptz FROM catalogue_items
        WHERE id=$1 AND catalogue_type='bank' AND status='active'
          AND ($8::text <> 'at' OR EXISTS (SELECT 1 FROM catalogue_bank_payment_details WHERE bank_id=$1))
+       FOR SHARE OF catalogue_items
        ON CONFLICT (bank_id) DO UPDATE SET swift_code=EXCLUDED.swift_code,
          iban_bank_code=EXCLUDED.iban_bank_code,abk_code=EXCLUDED.abk_code,
          transfer_type=EXCLUDED.transfer_type,updated_by_ref=EXCLUDED.updated_by_ref,
@@ -128,6 +129,7 @@ export class PostgresCatalogueStore implements CatalogueStore {
        SELECT id,$2::text,$3::smallint,$4::char(64),$4::char(64),$5::timestamptz,$5::timestamptz FROM catalogue_items
        WHERE id=$1 AND catalogue_type='currency' AND status='active'
          AND ($6::text <> 'at' OR EXISTS (SELECT 1 FROM catalogue_currency_details WHERE currency_id=$1))
+       FOR SHARE OF catalogue_items
        ON CONFLICT (currency_id) DO UPDATE SET symbol=EXCLUDED.symbol,decimal_places=EXCLUDED.decimal_places,
          updated_by_ref=EXCLUDED.updated_by_ref,
          updated_at=GREATEST(EXCLUDED.updated_at, date_trunc('milliseconds', catalogue_currency_details.updated_at) + interval '1 millisecond')
