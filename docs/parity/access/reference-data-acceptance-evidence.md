@@ -79,7 +79,7 @@ The suite was built by the box (#929). This note and the mutation harness were a
 
 ## Still needed
 
-- every catalogue other than `tag`: countries, currencies (with their details), banks (with payment details), brands, malls, universities, majors, degrees, degree groups and areas;
+- every catalogue other than `tag`: countries, currencies, banks, brands, malls, universities, majors, degrees, degree groups and areas;
 - legacy parity: legacy reference rows compared with the catalogue;
 - a real browser check;
 - the operator's sign-off for the release row.
@@ -117,3 +117,46 @@ A separate suite, `packages/db/test/postgres-reference-data-index-acceptance.tes
 - **Commands:**
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-reference-data-index-acceptance.test.js`: 4/4
   - `DATABASE_URL=… node packages/db/test/reference-data-index-acceptance-mutations.mjs`: 10/10 killed
+
+## Bank payment details and currency details
+
+Until this change, a bank's payment details (SWIFT code, IBAN bank code, ABK code, transfer type) and a currency's details (symbol, decimal places) could be written only through the JSON `/catalogue/...` routes. Those routes need a signed actor assertion, and the production gateway starts with the deny-all assertion middleware. So no one could set these details in production. The entry pages `/reference-data/bank/:id` and `/reference-data/currency/:id` now show them, and an operator admin changes them through the same review and confirm as the other reference data writes. The JSON routes are unchanged. The bank-file payee view (migration 0703) reads the same `catalogue_bank_payment_details` table.
+
+A confirm writes only while the details are still at the version the review showed: none, or the `updatedAt` it showed. The check runs in the same statement as the write (`writeBankPaymentDetails` / `writeCurrencyDetails` with a reviewed version). If the version moved, the confirm answers 409 "Nothing was changed" and writes nothing.
+
+The suite is `packages/db/test/postgres-reference-data-details-acceptance.test.ts` (tokens `REFDET_ACCEPT_*`). It runs on the real gateway with the PostgreSQL catalogue, in a database of its own (prefix `refdata_acceptance_`). Every write the suite causes lands in that database. This is not a claim about anything else on the server.
+
+- **Bank** (`REFDET_ACCEPT_BANK`):
+  - The operator admin opens a bank with no details. The page shows "Not set" for all four and one details form.
+  - The review shows now and after, with the values normalized (upper case). Only the request counter changes on review.
+  - The confirm returns to the entry. It changes only `catalogue_bank_payment_details` and the request counter: one row, as reviewed, with the admin's hashed reference as creator and updater.
+  - The page shows the stored values. A second review shows them as "now", signs the version it showed, and once confirmed is stored with a later version.
+- **Currency** (`REFDET_ACCEPT_CURRENCY`): the same for a currency. The symbol is trimmed (`د.ك`), decimal places is 3, and the confirm changes only `catalogue_currency_details` and the request counter.
+- **Stale review** (`REFDET_ACCEPT_STALE`):
+  - Two reviews of a bank with no details: the first is confirmed, and the second answers 409 "Nothing was changed". The stored row is unchanged and only the request counter changes.
+  - The same over stored details: two reviews of one version, the first is confirmed, and the second answers 409 with the first write standing.
+- **Refusals** (`REFDET_ACCEPT_REFUSED`):
+  - Operator staff see the details but get no details form, and their preview answers 403 "Only an operator admin can change these details."
+  - A bad SWIFT code (named on the page) and an ABK code over 100 answer 400. A removed bank answers 404.
+  - A partial set can't be reviewed. A missing transfer type answers 400 "The form was not as expected.", and an empty IBAN bank code answers 400 with its rule's message. Neither signs a review. The bank-file payee freeze (0703) needs all four codes or none, and the table's columns are all NOT NULL. This refusal is layered: the form's exact key set and then the catalogue's value rules each refuse it, so no single mutant can show it, and none is claimed.
+  - A company admin gets 404 for the page and the preview.
+  - Only the request counter changes, and no details row exists.
+  - A gateway without the signing key shows no form, and its preview answers 503.
+- **Signing purpose, unknown actions and a removal race** (`REFDET_ACCEPT_PURPOSE`):
+  - A details review is signed for its own purpose (`reference-data-details-v1`). Its signature does not match the add, change and removal purpose (`reference-data-confirm-v1`). So a gateway that predates details reviews, which reads any action other than add or change as a removal, refuses the token. The suite checks the signature mismatch; it does not run an older gateway.
+  - The same details payload signed for the add, change and removal purpose answers 400.
+  - A review with an unknown action, signed for that purpose, answers 400 "The form was not as expected." The bank stays active, and only the request counter changes.
+  - A removal holds the bank's row in an open transaction while a reviewed details confirm runs. The details write waits for it (one session waiting on a lock, read from `pg_stat_activity`). Once the removal commits, the confirm answers 409 and no details row exists. The write reads the bank `FOR SHARE`. Without that, it would not wait.
+- **Gateway tests:** `apps/gateway/test/reference-data-details.test.ts` (in-memory catalogue). It covers the forms, the signed review (values plus the version seen), a repeated confirm, changed tokens, every value rule, catalogues without details, a removed bank, the signing purpose and an unknown action (`REFD_PURPOSE`), and a currency symbol input with no length cap (the catalogue's own rule decides the length).
+- **Mutations:** `packages/db/test/reference-data-details-acceptance-mutations.mjs`, with the #934 classifier, a failing-setup control and each journey run alone first. Ten mutants, all killed (author-run, locally):
+  - staff get the details form;
+  - staff may preview details;
+  - the confirm writes whatever is there;
+  - the store ignores the reviewed version;
+  - the review signs no version;
+  - a details confirm returns to the list;
+  - decimal places stay text;
+  - details are signed for the add, change and removal purpose;
+  - an unknown action removes;
+  - the details write does not hold the bank (the bank statement only; the currency statement has the same lock, not exercised by a race here).
+- **Not shown:** concurrent confirms of one version racing each other (the version check is in the write statement, not exercised under concurrency here); the currency's stale path over stored details (the bank's is shown); and the details in a generated bank file.
