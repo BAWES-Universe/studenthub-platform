@@ -81,6 +81,15 @@ async function dropRunDatabases(runName, url = process.env.DATABASE_URL) {
   const client = new pg.Client({ connectionString: url });
   await client.connect();
   try {
+    // A child killed during its CREATE DATABASE leaves that statement running on the server, and it can still commit
+    // after the sweep below has read pg_database. So first let this run's CREATE DATABASE backends finish (up to 10
+    // seconds), then terminate any still running (which rolls the creation back). Only statements that create a
+    // database under this run's own name are waited for or terminated.
+    const creating = `CREATE DATABASE "feed\\_writers\\_acceptance\\_${runName}\\_%`;
+    const busy = async () => (await client.query("SELECT pid FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1 AND pid <> pg_backend_pid()", [creating])).rows;
+    for (let i = 0; i < 100 && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
+    for (const { pid } of await busy()) await client.query("SELECT pg_terminate_backend($1)", [pid]);
+    for (let i = 0; i < 50 && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`feed\\_writers\\_acceptance\\_${runName}\\_%`]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
   } finally { await client.end(); }
