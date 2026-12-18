@@ -155,4 +155,43 @@ The journeys above write feed rows straight into `notifications`. This second su
   - the suite passes 3/3, and each test passes alone;
   - the harness kills 9 of 9, and the control is not counted;
   - 0 leftover `feed_writers_%` databases afterwards.
-- **Still needed:** the recruit and transfer-paid kinds from their writers, and all of the first section's "Still needed" list.
+- **Still needed:** the recruit and transfer-paid kinds from their writers (covered in the next section, SHU-974), and all of the first section's "Still needed" list.
+
+## From the writers: paid transfers and recruit invitations (SHU-974)
+
+This third suite drives the two remaining feed writers that a person's page shows, and reads the result through the gateway. It is still synthetic evidence, not release verification.
+
+- **Suite:** `packages/db/test/postgres-comms-feed-paid-recruit-acceptance.test.ts`, tokens `FEEDPR_ACCEPT_*`, in a database of its own (prefix `feed_paid_recruit_`). The suite asserts that database starts with no person, notification, recruit event or bank confirmation. Each journey drains both dispatchers before it starts and makes its own people, companies and requests, so each passes alone. The operator allows one root admin grant, so the suite makes one recruitment lead in its setup.
+- **Writers:**
+  - a transfer locked and marked payment received through `TransferLifecycleService`, then a bank result file that finance submits, previews and applies through `PostgresBankResultStore` (which completes the transfer), then `PostgresTransferPaidFeedStore.dispatch`;
+  - an invitation sent through the gateway's staff invitations form and accepted through the person's own invitations page (both over `PostgresRecruitInvitationsStore`, which writes `recruit_outbox`), then `PostgresRecruitDispatchStore.dispatch`.
+- **Paid transfer** (`FEEDPR_ACCEPT_PAID`):
+  - The file has one SUCCESS row and one FAIL row.
+  - A preview writes nothing to dispatch. Nothing shows after the apply until the dispatcher runs.
+  - The dispatcher writes one row, for the paid line only, and nothing on a second run.
+  - After the company is renamed, the paid person's page shows "KWD 1,234.500 for Avenues, Sultan Group has been transferred to your bank account." linked to `/pay`, and the bell shows 1 unread.
+  - The failed row's person, the finance user and a bystander see nothing and no count. Reading the page writes nothing.
+- **Recruit** (`FEEDPR_ACCEPT_RECRUIT`):
+  - The lead's invitation writes one row once the dispatcher runs, and nothing on a second run.
+  - After the company is renamed, the invited person's page shows "You're invited to apply for Weekend cashier at Gulf Group." linked to `/recruit/invitations` (the page escapes the apostrophe), and the bell shows 1 unread. The lead, the company owner and a bystander see nothing.
+  - When the person accepts, the dispatcher writes one row, and the lead's page shows "An invitation to Weekend cashier at Gulf Group was accepted." linked to that request's invitations, with 1 unread. The person's own page is unchanged, and the owner and the bystander still see nothing.
+- **Foreign rows** (`FEEDPR_ACCEPT_FOREIGN`): feed rows left in a reader's feed that point at another person's bank confirmation and recruit event are neither shown nor counted. The owner sees both lines, with a count of 2.
+- **Mutations:** `packages/db/test/comms-feed-paid-recruit-acceptance-mutations.mjs` kills 10 of 10, with the same rules as above: an alone gate, a setup-throw control, the pinned assertion text and built line, and a fresh run name per child (`FEED_PAID_RECRUIT_RUN`) so a timed-out child's database is dropped without touching anyone else's. The mutants:
+  - the paid dispatcher skips the confirmations it claims;
+  - a paid line says something else;
+  - a paid amount loses its thousands separator;
+  - an invitation links somewhere other than the person's invitations;
+  - the recruit dispatcher files every event as a sent invitation;
+  - an acceptance links to the request list, not the request;
+  - a paid line reads anyone's payment;
+  - a recruit line reads anyone's event;
+  - the bell counts another person's payment;
+  - the bell counts another person's recruit event.
+- **Left out:**
+  - a recruit dispatcher that never marks a row dispatched. Its drain never ends, so the run times out, and a timeout is never a kill;
+  - a paid dispatcher that writes an item without the bank's evidence. Through the real writers every confirmation has that evidence (a FAIL row records no confirmation at all), so the mutant changes nothing here. `COMMS_TRANSFER_PAID_FEED_EVIDENCE` in `postgres-comms-transfer-paid-feed.test.ts` covers that check.
+- **Commands,** with a disposable local PostgreSQL 17, on main `340356aa`:
+  - the suite passes 3/3, and each test passes alone;
+  - the harness kills 10 of 10, and the control is not counted;
+  - 0 leftover `feed_paid_recruit_%` databases afterwards.
+- **Still needed:** all of the first section's "Still needed" list.
