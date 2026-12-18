@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
 
 // Access lane A-07 synthetic acceptance: the reference data index page, paging past 50 entries, a gateway without the
 // signing key, and the 503 page, on the real gateway over PostgreSQL. Each mutation rewrites one built module in place,
@@ -34,8 +35,28 @@ const mutations = [
   ["a failing operator check reads as not found", "grants unreadable: index: status", "REFIDX_ACCEPT_UNAVAILABLE", page,
     "navigation.status === 503 ? unavailable(ctx) : plain(ctx, 404)", "plain(ctx, 404)"],
 ];
-const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
-  ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 180_000 });
+/**
+ * One child run of the suite. The suite file runs as the child itself, not under `--test`: a `--test` runner runs it in a
+ * grandchild, which outlives a runner killed by the timeout and could still make a database after the drop below. Its
+ * tests run one at a time, in order. The suite names its database `refdata_acceptance_refidx_<its pid>_<random>` and drops
+ * it in its after hook, which a child killed by the timeout never runs; so whatever is left under this child's pid
+ * afterwards is its own and is dropped here. Databases with any other name are never touched.
+ */
+async function run(pattern) {
+  const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+    { encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL" });
+  await dropRunDatabases(result.pid);
+  return result;
+}
+async function dropRunDatabases(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return; // the child never started, so it made no database
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  try {
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`refdata\\_acceptance\\_refidx\\_${pid}\\_%`]);
+    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+  } finally { await client.end(); }
+}
 
 /**
  * The #934 classifier, with the expected message pinned. A mutant counts as killed only when the child ran and exited
@@ -78,12 +99,12 @@ async function mutate(file, from, to, work) {
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
 
-const baseline = run();
+const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 4$/m);
 // Each journey passes on its own, unmutated, so no mutant is counted as killed for state an earlier journey left behind.
 for (const journey of JOURNEYS) {
-  const alone = run(journey);
+  const alone = await run(journey);
   assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${journey} passes alone\n${alone.stdout}${alone.stderr}`);
   assert.match(alone.stdout, /^# pass 1$/m, `${journey} runs exactly one test alone`);
   process.stdout.write(`ALONE ${journey} passes on its own\n`);
@@ -102,6 +123,6 @@ for (const [name, expected, pattern, file, from, to] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}: ${expected}\n`);
 }
-const restored = run();
+const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 process.stdout.write(`${mutations.length}/${mutations.length} reference data index acceptance mutations killed\n`);

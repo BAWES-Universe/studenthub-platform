@@ -114,6 +114,7 @@ A separate suite, `packages/db/test/postgres-reference-data-index-acceptance.tes
   - an unreadable catalogue reads as not found;
   - an unreadable entry reads as not found;
   - a failing operator check reads as not found.
+- **Timeout cleanup:** each child is the suite file itself, run with SIGKILL as its timeout signal. A killed child never reaches its after hook, so the harness then drops what is left under that child's pid (`refdata_acceptance_refidx_<pid>_…`). No other database is touched. In a check with a 1.5 s timeout, the old harness left one `refdata_acceptance_refidx_…` database behind and this one left none.
 - **Commands:**
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-reference-data-index-acceptance.test.js`: 4/4
   - `DATABASE_URL=… node packages/db/test/reference-data-index-acceptance-mutations.mjs`: 10/10 killed
