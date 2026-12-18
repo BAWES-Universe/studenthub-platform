@@ -77,8 +77,25 @@ This is synthetic acceptance evidence for one built journey, run against fixture
 
 ## Still needed
 
-- a confirm while the person's access is paused (the service test covers the pause being read again inside the confirm);
-- an expired review (15 minutes) through the page;
-- a store removed, or its company deleted, between the review and the confirm, through the page;
 - a real browser check;
 - the operator's sign-off for the release row.
+
+## When something changes between the review and the confirm
+
+A separate suite, `packages/db/test/postgres-access-store-changed-acceptance.test.ts` (tokens `STORE_CHANGED_ACCEPT_*`), on the same pages and the real gateway, in a database of its own (prefix `access_acceptance_`). Each confirm is posted from the form read off the rendered review page. Every write the suite causes lands in that database; this is not a claim about anything else on the server.
+
+- **Paused** (`STORE_CHANGED_ACCEPT_PAUSED`): an admin reviews giving a person store manager access, and the person's access is then paused (an `account_pauses` fixture row). The confirm answers 409 "This person’s access is paused. Resume it before giving store manager access." Only the request counter changes, and the person has no access row or event. After the pause is resumed, a fresh review is offered and applies.
+- **Expired** (`STORE_CHANGED_ACCEPT_EXPIRED`): the gateway runs in the test process, so its clock (`Date`) is moved on for the confirm only, then put back. A review confirmed 15 minutes and 5 seconds later answers 409 "This review expired after 15 minutes. Start again from the person’s page." and writes nothing but the request counter. A fresh review confirmed 14 minutes later applies.
+- **Store removed** (`STORE_CHANGED_ACCEPT_STORE_REMOVED`): a review of the journey's own store, which is then marked deleted, answers 404 "This store was removed, or its company was deleted." and writes nothing but the request counter.
+- **Company deleted** (`STORE_CHANGED_ACCEPT_COMPANY_DELETED`): the same, with the store's company deleted (an `organization_deletions` fixture row) instead.
+- **Mutations:** `packages/db/test/access-store-changed-acceptance-mutations.mjs`, with the #934 classifier, a failing-setup control and each journey run alone first. Six mutants, all killed (author-run, locally):
+  - a paused person is given store access;
+  - a resumed pause still counts;
+  - a review lasts 10 minutes;
+  - a removed store is still offered;
+  - a deleted company's store is still offered;
+  - the removed store's reason is not shown.
+- **Layered, not pinned by one mutant:** the 15-minute expiry is checked by the token check and again by the store once it holds its locks. Removing either one alone still refuses the expired review, so no mutant is claimed for it.
+- **Commands:**
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-access-store-changed-acceptance.test.js`: 4/4
+  - `DATABASE_URL=… node packages/db/test/access-store-changed-acceptance-mutations.mjs`: 6/6 killed

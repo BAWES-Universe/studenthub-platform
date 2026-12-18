@@ -1,0 +1,79 @@
+# m4 recruit: synthetic restart-safety evidence
+
+This is synthetic evidence that the recruit import through the operator CLI (`m4 recruit`) can be run again after it stops part way. It is **not a host or process restart, not a rehearsal on staging and not release verification**. No legacy copy is read, and the mode stays dormant until the recruit activation gates are met. The chain restart suite (`postgres-import-recruit-chain-restart.test.ts`) stops the chain at the store; this suite stops the CLI run, as `postgres-import-write-restart-safety.test.ts` does for `m4 write` and `staffwork`.
+
+## What runs
+
+1. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
+2. **Named reviewer:** GPT Dot (#393).
+3. **Real code paths:** each run is `main` from `tools/legacy-import/src/m4-cli.ts` with injected deps: a synthetic legacy reader that answers only the CLI's own statements, and `postgresTarget(db.own(url), ...)`. The interruption is either a wrapped recruit store method or the termination of the one session that holds the writer lock. The test changes no CLI code, no store and no migration.
+4. **What PLAN says** (`docs/lanes/cutover/PLAN.md`), and what the suite holds the CLI to:
+   - With no `ok` receipt, the operator runs again with a fresh `M4_INVOCATION`, and the slices are idempotent.
+   - A reused invocation name is refused (exit 2).
+   - A second writer is refused (`writerBusy`, exit 2).
+   - A run whose writer session is lost ends `failed` with `m4.writerLost`; any other write failure ends `failed` with `recruit.write`.
+   - A failed run lists every slice as unconfirmed, in write order, and reports no counts.
+   PLAN covers every case the suite exercises, so no new behaviour was chosen here.
+5. **Database scope:** every database, interrupted or twin, is its own (`helpers/isolated-import-database`, prefix `import_dry_run_`). It is created on the `DATABASE_URL` server, migrated, and proven fresh. The CLI connects only through `own(url)`, which refuses any other database. The drop is registered the moment the database exists. Both databases in a journey are seeded with the same fixed ids (operator, company 7, area 77, people 41 to 43 with their id maps, the recruiter legacy staff 9 resolves to, the staging marker), and the legacy rows are fixed too. The world has no native recruit row; the dry run (`postgres-import-recruit-cli-dry-run.test.ts`) proves native rows are left alone.
+6. **Twin comparison:**
+   - Every enumerated public table (`pg_tables`, schema `public`) is compared row for row as text.
+   - Each recruit row's own id, which the store draws at random, is written as the legacy uuid it stands for (the table's `legacy_*_uuid` column), wherever it appears. The test asserts that every row of the eleven recruit tables carries its legacy uuid.
+   - Columns the database fills from its clock or a sequence are left out on every row of every public table. Their names are asserted for the eleven recruit tables: only `imported_at` of `recruit_legacy_stories` and `recruit_legacy_checklist_ticks`. In other tables, such as `legacy_import_target.created_at`, they are left out without a name check; the run does not write those tables.
+   - A clock-default column that the import writes itself from a legacy time stays in the comparison: `created_at` and `updated_at` of requests, full-timers, pipeline cards, invitations, jobs and checklist items, and `created_at` of request applications, interviews and job applications. The test asserts each of these really has a clock default, so the list cannot go stale silently.
+   - Every other column is compared.
+7. **Writer lock after a run:** the CLI ends its writer session by destroying it, and pg-pool does not wait for the socket to close, so for a moment after `main` returns the server may still list the ending backend as the lock holder. The suite therefore checks that no session holds the writer lock within two seconds of the run's end.
+
+## Journeys
+
+Every journey runs a twin first: the same command once, without interruption, on a database of its own. The interrupted database must then match that twin after the plain re-run. Every journey then holds all of the following:
+- the re-run uses a fresh invocation, exits 0, and every slice is planned whole with nothing conflicting, refused, missing, changed, extra, held or edited; the run is complete and clean;
+- no session in the fixture database holds the writer lock after any run;
+- a third run finds every row unchanged and changes no byte of any row, clock columns included;
+- every receipt carries counts and codes only, with no legacy uuid, person, organization, address, name, text or legacy month.
+
+1. **`RECRUIT_RESTART_PARTIAL`:**
+   - Requests, full-timers, suggestions and stories commit. The invitations store commits its first invitation as its own call, then throws an error the CLI does not map.
+   - Run 1 exits 1 with `failed` and code `recruit.write`. All eleven slices are unconfirmed, in write order, and the run reports no counts.
+   - The database holds the slices before invitations and the one invitation. Only those five recruit tables changed.
+   - The re-run finds the earlier slices and that invitation unchanged, inserts the other invitation and every later slice, and converges.
+2. **`RECRUIT_RESTART_KILLED`:**
+   - Everything up to request applications commits. A second session holds the first application's row (`FOR UPDATE`). The interviews write share-locks each interview's application before inserting it, so it waits inside its transaction, and the writer session is terminated there.
+   - Run 1 exits 1 with `failed` and `m4.writerLost`, with every slice unconfirmed.
+   - No interview exists: the whole interviews transaction died with the session. Only the six recruit tables before it changed.
+   - The re-run converges.
+   - The left-out clock columns of the eleven recruit tables are asserted by name.
+3. **`RECRUIT_RESTART_STALE`:**
+   - Another session of the fixture database holds the writer lock, as a stuck writer would.
+   - The next run is refused `writerBusy` (exit 2), and no row changes in any table.
+   - That session then ends, which releases the advisory lock. Retrying with the refused run's invocation name is refused (exit 2). The earlier receipt is left byte for byte, and nothing is written.
+   - A fresh name converges.
+
+## Mutation check
+
+`packages/db/test/recruit-cli-restart-mutations.mjs` rewrites one built module at a time (the CLI, or the recruit import store as the CLI loads it from `packages/db/dist`). It uses the #934 classifier with the expected message pinned. Before scoring it checks that each journey passes alone, unmutated, as exactly one passing test, and that a failing setup is never counted as a kill.
+
+| Mutant | Journey | Assertion that kills it |
+| --- | --- | --- |
+| a lost writer is reported as a plain write failure | KILLED | run 1 ends failed with writerLost |
+| a failed run lists no unconfirmed slice | PARTIAL | every slice listed as unconfirmed, in write order |
+| recruit goes on when the writer lock is held elsewhere | STALE | a held writer lock refuses before any write |
+| a used invocation name runs again | STALE | a reused invocation name is refused |
+| a committed invitation is a conflict on the re-run | PARTIAL | the plain re-run with a fresh invocation completes |
+| the receipt names the legacy invitations | STALE | carries no legacy uuid, person, text or legacy time |
+
+Checked by hand and left out of the table: an invitation that takes the database clock instead of its legacy time fails the twin itself (the store's reconciliation finds the time changed and the run is incomplete) before the comparison is reached.
+
+## Output and run
+
+- Test: `packages/db/test/postgres-import-recruit-cli-restart.test.ts` (tokens `RECRUIT_RESTART_*`).
+  - It is named `postgres-*`, so `npm run test:db` runs it in the serial lane.
+  - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
+- Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
+  - The whole file passed three times in a row: 3 of 3.
+  - The mutation harness killed 6 of 6.
+  - No `import_dry_run_` database was left on the server afterwards.
+- Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
+
+## Still needed
+
+- Nothing for this mode's synthetic restart safety. Activation on real data still needs the recruit activation gates.

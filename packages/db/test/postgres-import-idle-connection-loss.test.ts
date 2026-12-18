@@ -19,7 +19,7 @@ async function terminate(database: string): Promise<number> {
   await admin.connect();
   try {
     const { rows } = await admin.query<{ n: number }>(
-      "SELECT count(*)::int AS n FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()) t", [database]);
+      "SELECT count(*) FILTER (WHERE ended)::int AS n FROM (SELECT pg_terminate_backend(pid) AS ended FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()) t", [database]);
     return rows[0]!.n;
   } finally { await admin.end(); }
 }
@@ -28,7 +28,8 @@ const settle = () => new Promise((r) => setTimeout(r, 300));
 
 test("IDLE_CONNECTION_LOSS: a terminated idle connection is not an uncaught exception, and the target reconnects", async (t) => {
   let dropDb: (() => Promise<void>) | undefined;
-  const db = await isolatedImportDatabase(URL, "idleloss", (d) => { dropDb = d; });
+  // The drop is registered before migrating, so a failed migration still drops the database; it is idempotent.
+  const db = await isolatedImportDatabase(URL, "idleloss", (d) => { dropDb = d; t.after(() => d()); });
   const uncaught: unknown[] = [];
   const onUncaught = (e: unknown) => { uncaught.push(e); };
   process.on("uncaughtException", onUncaught);
@@ -37,7 +38,7 @@ test("IDLE_CONNECTION_LOSS: a terminated idle connection is not an uncaught exce
   try {
     assert.equal(await target.marker(), null, "the target reads its own fresh database (no marker yet)");
     assert.equal((await db.pool.query("SELECT 1 AS one")).rows[0].one, 1);
-    assert.ok(await terminate(db.name) >= 2, "both pools held an idle connection that the server ended");
+    assert.ok(await terminate(db.name) >= 2, "the server ended an idle connection in each pool");
     await settle();
     assert.deepEqual(uncaught, [], "no uncaught exception from either pool");
     assert.equal(await target.marker(), null, "the target answers again on a fresh connection");
