@@ -57,26 +57,54 @@ const mutations = [
  * - The handler first sets `stopping` and puts the mutated module back (synchronously). Every step of the harness checks
  *   `stopping` before it starts anything new (a mutant, a run's database, a child), so nothing starts after the signal.
  * - It then waits for the work already under way (every run, mutant and control is tracked): each stops at its next
- *   check and drops its own databases in its finally. Then it exits 130 (SIGINT) or 143 (SIGTERM).
+ *   check and drops its own databases in its finally. A cleanup that fails is recorded, never swallowed.
+ * - Acknowledging the signal is not the same as a clean stop. Before it reports clean, the handler verifies the cleanup:
+ *   no cleanup failed, the armed module holds its original bytes again, and the server has no database left of this
+ *   process's runs or their suites. Then it exits 130 (SIGINT) or 143 (SIGTERM). Otherwise it prints what failed and
+ *   exits 1.
  * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the latest).
  * WEBHOOKS_MUT_INTERRUPT (set only by the interruption controls below, for a child copy of this harness) makes the run
  * send itself SIGTERM at one point: `write` (just before the mutant is written), `create` (just before a run's database
- * is created) or `child` (just before a suite child starts).
+ * is created) or `child` (just before a suite child starts). WEBHOOKS_MUT_FAIL_DROP (the cleanup-failure control only)
+ * makes a run's database drop fail, so the control can show that such a stop is reported as failed.
  */
 const INTERRUPT = process.env.WEBHOOKS_MUT_INTERRUPT;
-const pending = { stopping: false, restore: undefined, active: new Set() };
+const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set() };
 class Stopped extends Error {}
+/** One or more cleanup steps that failed, each named. */
+class CleanupError extends Error { constructor(failures) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; } }
 const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
-const track = (promise) => { pending.active.add(promise); const done = () => pending.active.delete(promise); promise.then(done, done); return promise; };
+const recorded = new WeakSet();
+/** Tracks work so the handler can wait for it; any failure but the stop itself is recorded for the handler's verdict. */
+const track = (promise) => {
+  pending.active.add(promise);
+  promise.then(() => pending.active.delete(promise), (error) => {
+    // An error passes up through every tracked caller (a run inside a mutant); it is recorded once.
+    if (!(error instanceof Stopped) && !recorded.has(error)) recorded.add(error), pending.failures.push(...(error instanceof CleanupError ? error.failures : [`${error?.message ?? error}`]));
+    pending.active.delete(promise);
+  });
+  return promise;
+};
 async function stop(signal) {
   if (pending.stopping) return;
   pending.stopping = true;
-  try { pending.restore?.(); } finally {
-    while (pending.active.size) await Promise.allSettled([...pending.active]);
-    process.stdout.write(`STOPPED on ${signal}: built modules restored, run databases dropped\n`);
-    process.exit(signal === "SIGINT" ? 130 : 143);
+  process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
+  const armed = pending.armed;
+  try { pending.restore?.(); } catch (error) { pending.failures.push(`restore of ${armed?.file.pathname}: ${error.message}`); }
+  while (pending.active.size) await Promise.allSettled([...pending.active]);
+  // Verify, not assume: the module holds its original bytes, and nothing of this process's runs is left on the server.
+  try {
+    if (armed && readFileSync(armed.file, "utf8") !== armed.original) pending.failures.push(`${armed.file.pathname} is still mutated`);
+    const left = (await harnessDatabases()).filter((name) => name.startsWith(`webhooks_mut_run_${process.pid}_`) || [...pending.runNames].some((run) => name.startsWith(`webhooks_acceptance_${run}_`)));
+    if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
+  } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
+  if (pending.failures.length) {
+    process.stdout.write(`CLEANUP FAILED after ${signal}: ${pending.failures.join("; ")}\n`);
+    process.exit(1);
   }
+  process.stdout.write(`CLEANUP verified after ${signal}: built modules restored, run databases dropped\n`);
+  process.exit(signal === "SIGINT" ? 130 : 143);
 }
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop(signal); });
 const { isolatedImportDatabase } = await import(built("packages/db/test/helpers/isolated-import-database.js").href);
@@ -101,6 +129,7 @@ async function runOnce(pattern) {
     // A fresh run name for this child: the suite names its own database after it, so only that database is this
     // child's, whatever else runs against the same server.
     runName = `r${randomBytes(5).toString("hex")}`;
+    pending.runNames.add(runName);
     interruptAt("child");
     if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file is the child itself, not a `node --test` runner over it: a runner killed by the timeout can leave
@@ -111,7 +140,16 @@ async function runOnce(pattern) {
     checkpoint();
     return result;
   } finally {
-    try { if (runName) await dropRunDatabases(runName); } finally { if (drop) await drop(); }
+    // Both steps always run; each failure is named and raised (and recorded by track), never swallowed.
+    const failures = [];
+    if (runName) try { await dropRunDatabases(runName); } catch (error) { failures.push(`sweep of run ${runName}: ${error.message}`); }
+    if (drop) {
+      try {
+        if (process.env.WEBHOOKS_MUT_FAIL_DROP) throw new Error("control: the drop fails");
+        await drop();
+      } catch (error) { failures.push(`drop of the run database: ${error.message}`); }
+    }
+    if (failures.length) throw new CleanupError(failures);
   }
 }
 /**
@@ -202,6 +240,7 @@ async function mutateOnce(file, edits, work) {
     changed = changed.replace(from, () => to);
   }
   // Armed and written in one turn (see the handler): the restore first, then the synchronous write.
+  pending.armed = { file, original };
   pending.restore = () => writeFileSync(file, original);
   try {
     interruptAt("write");
@@ -210,7 +249,7 @@ async function mutateOnce(file, edits, work) {
     for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
     checkpoint();
     return await work();
-  } finally { writeFileSync(file, original); pending.restore = undefined; }
+  } finally { writeFileSync(file, original); pending.restore = undefined; pending.armed = undefined; }
 }
 const sha = (url) => createHash("sha256").update(readFileSync(url)).digest("hex");
 /** This harness's databases on the server: its runs' own and their suites'. */
@@ -230,7 +269,8 @@ async function interruptionControl(point) {
   const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)],
     { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, WEBHOOKS_MUT_INTERRUPT: point } });
   assert.deepEqual([child.error, child.signal, child.status], [undefined, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
-  assert.match(child.stdout, /^STOPPED on SIGTERM: /m, `interrupted at ${point}: the handler ran`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
+  assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
   assert.equal(/^CHILD /m.test(child.stdout), point === "child", `interrupted at ${point}: ${point === "child" ? "the suite child had started" : "no suite child started after the signal"}`);
   assert.deepEqual(files.map(sha), before, `interrupted at ${point}: every built module is byte-identical to before`);
   assert.deepEqual(await harnessDatabases(), databases, `interrupted at ${point}: no database is left`);
@@ -299,12 +339,38 @@ await track((async () => {
     await holder.query("ROLLBACK").catch(() => undefined);
     await creating;
     await holder.end().catch(() => undefined); await creator.end().catch(() => undefined);
-    await dropRunDatabases(controlRun).catch(() => undefined);
+    // A failed sweep is raised (and recorded), never swallowed.
+    try { await dropRunDatabases(controlRun); } catch (error) { throw new CleanupError([`sweep of the cleanup control ${controlRun}: ${error.message}`]); }
   }
   process.stdout.write("CONTROL a CREATE DATABASE that outlives termination fails the cleanup\n");
 })());
 // Interruption controls: a signal while the mutant is written, while a run's database is created, and while a suite child runs.
 for (const point of ["write", "create", "child"]) await interruptionControl(point);
+// Cleanup-failure control: the run's database drop fails during an interruption. The stop must be reported as failed
+// (exit 1, a line naming the failed drop and the database left), never as a clean interruption.
+{
+  const files = [http, service, store, suiteUrl], before = files.map(sha);
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)],
+    { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, WEBHOOKS_MUT_INTERRUPT: "child", WEBHOOKS_MUT_FAIL_DROP: "1" } });
+  const prefix = `webhooks_mut_run_${child.pid}_`;
+  try {
+    assert.deepEqual([child.error, child.signal, child.status], [undefined, null, 1], `a failed drop: exits 1, not 143\n${child.stdout}${child.stderr}`);
+    assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, "a failed drop: the signal is acknowledged");
+    assert.doesNotMatch(child.stdout, /^CLEANUP verified/m, "a failed drop: the cleanup is not reported as verified");
+    assert.match(child.stdout, new RegExp(`^CLEANUP FAILED after SIGTERM: drop of the run database: control: the drop fails; databases left: ${prefix}[0-9a-f]+$`, "m"),
+      "a failed drop: the line names the failed drop and the database it left");
+    assert.deepEqual(files.map(sha), before, "a failed drop: the built modules are still restored");
+  } finally {
+    // The control's own leftover, dropped here by the child's pid prefix.
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      for (const { datname } of (await client.query("SELECT datname FROM pg_database WHERE starts_with(datname, $1)", [prefix])).rows) await client.query(`DROP DATABASE "${datname}" WITH (FORCE)`);
+    } finally { await client.end(); }
+  }
+  assert.deepEqual((await harnessDatabases()).filter((name) => name.startsWith(prefix)), [], "the failed-drop control leaves nothing once swept");
+  process.stdout.write("CONTROL a drop that fails during an interruption is reported as failed (exit 1), not as clean\n");
+}
 
 for (const [name, expected, pattern, file, edits] of mutations) {
   const result = await mutate(file, edits, () => run(pattern));
