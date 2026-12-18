@@ -6,7 +6,7 @@ import {
   isCatalogueType, isSubmittableCatalogueType,
   type CatalogueActor, type CatalogueItem, type CatalogueItemInput,
   type CataloguePage, type CatalogueSortKey, type CatalogueStore,
-  type CatalogueSubmission, type CatalogueType, type SubmittableCatalogueType,
+  type CatalogueSubmission, type CatalogueType, type DetailsWriteOptions, type SubmittableCatalogueType,
 } from "./types.js";
 
 const MAX_PAGE_SIZE = 100;
@@ -173,14 +173,18 @@ export class ReferenceCatalogue {
     return details;
   }
 
-  async setBankPaymentDetails(actor: CatalogueActor, id: string, raw: unknown): Promise<BankPaymentDetails> {
+  /**
+   * With options.expectedUpdatedAt (the version a review showed, null for none), writes only while the details are still
+   * at it, and otherwise refuses with catalogue_item_changed (409) and writes nothing.
+   */
+  async setBankPaymentDetails(actor: CatalogueActor, id: string, raw: unknown, options: DetailsWriteOptions = {}): Promise<BankPaymentDetails> {
     if (!canWriteBankPaymentDetails(actor.role)) throw new CatalogueError("catalogue_write_forbidden", 403);
     requireId(id);
     const details = normalizeBankPaymentDetails(raw);
     const bank = await this.store.resolveById("bank", id);
     if (bank?.status !== "active") throw new CatalogueError("catalogue_item_not_found", 404);
-    const written = await this.store.writeBankPaymentDetails(id, { ...details, actorRef: actor.principalRef, now: this.now().toISOString() });
-    if (!written) throw new CatalogueError("catalogue_item_not_found", 404);
+    const written = await this.store.writeBankPaymentDetails(id, { ...details, actorRef: actor.principalRef, now: this.now().toISOString() }, options);
+    if (!written) return this.detailsMissed("bank", id, options);
     return written;
   }
 
@@ -193,15 +197,22 @@ export class ReferenceCatalogue {
     return details;
   }
 
-  async setCurrencyDetails(actor: CatalogueActor, id: string, raw: unknown): Promise<CurrencyDetails> {
+  /** The same reviewed-version rule as setBankPaymentDetails. */
+  async setCurrencyDetails(actor: CatalogueActor, id: string, raw: unknown, options: DetailsWriteOptions = {}): Promise<CurrencyDetails> {
     if (!canWriteCurrencyDetails(actor.role)) throw new CatalogueError("catalogue_write_forbidden", 403);
     requireId(id);
     const details = normalizeCurrencyDetails(raw);
     const currency = await this.store.resolveById("currency", id);
     if (currency?.status !== "active" || currency.type !== "currency") throw new CatalogueError("catalogue_item_not_found", 404);
-    const written = await this.store.writeCurrencyDetails(id, { ...details, actorRef: actor.principalRef, now: this.now().toISOString() });
-    if (!written) throw new CatalogueError("catalogue_item_not_found", 404);
+    const written = await this.store.writeCurrencyDetails(id, { ...details, actorRef: actor.principalRef, now: this.now().toISOString() }, options);
+    if (!written) return this.detailsMissed("currency", id, options);
     return written;
+  }
+
+  /** Why a details write found nothing: a reviewed version that no longer holds on a still-active entry is the 409. */
+  private async detailsMissed(type: "bank" | "currency", id: string, options: DetailsWriteOptions): Promise<never> {
+    const changed = options.expectedUpdatedAt !== undefined && (await this.store.resolveById(type, id))?.status === "active";
+    throw changed ? new CatalogueError("catalogue_item_changed", 409) : new CatalogueError("catalogue_item_not_found", 404);
   }
 
   async submit(actor: CatalogueActor, typeValue: unknown, raw: unknown): Promise<CatalogueSubmission> {

@@ -54,6 +54,12 @@ export interface CatalogueSortKey {
   readonly id: string;
 }
 
+/**
+ * The version a details write was reviewed at: null when the review saw no details, else the details' updatedAt.
+ * Left out, the write goes ahead whatever is there (the JSON catalogue routes).
+ */
+export interface DetailsWriteOptions { readonly expectedUpdatedAt?: string | null }
+
 export interface CatalogueStore {
   listActive(type: CatalogueType, after: CatalogueSortKey | undefined, limit: number): Promise<readonly CatalogueItem[]>;
   resolveById(type: CatalogueType, id: string): Promise<CatalogueItem | undefined>;
@@ -62,9 +68,10 @@ export interface CatalogueStore {
   updateItem(type: CatalogueType, id: string, input: CatalogueItemInput & { readonly actorRef: string; readonly now: string; readonly expectedUpdatedAt?: string }): Promise<CatalogueItem | undefined>;
   softDeleteItem(type: CatalogueType, id: string, actorRef: string, now: string, expectedUpdatedAt?: string): Promise<CatalogueItem | undefined>;
   readBankPaymentDetails(bankId: string): Promise<BankPaymentDetails | undefined>;
-  writeBankPaymentDetails(bankId: string, details: Omit<BankPaymentDetails, "bankId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }): Promise<BankPaymentDetails | undefined>;
+  /** With a reviewed version (DetailsWriteOptions), writes only while the details are still at it, in the same statement. */
+  writeBankPaymentDetails(bankId: string, details: Omit<BankPaymentDetails, "bankId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }, options?: DetailsWriteOptions): Promise<BankPaymentDetails | undefined>;
   readCurrencyDetails(currencyId: string): Promise<CurrencyDetails | undefined>;
-  writeCurrencyDetails(currencyId: string, details: Omit<CurrencyDetails, "currencyId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }): Promise<CurrencyDetails | undefined>;
+  writeCurrencyDetails(currencyId: string, details: Omit<CurrencyDetails, "currencyId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }, options?: DetailsWriteOptions): Promise<CurrencyDetails | undefined>;
   createSubmission(input: CatalogueSubmission & { readonly actorRef: string; readonly orgId: string }): Promise<CatalogueSubmission>;
   listSubmissions(status: CatalogueSubmission["status"], type: SubmittableCatalogueType | undefined, after: CatalogueSortKey | undefined, limit: number): Promise<readonly CatalogueSubmission[]>;
   moderateSubmission(id: string, decision: "approved" | "rejected", actorRef: string, now: string, itemId: string): Promise<CatalogueSubmission | undefined>;

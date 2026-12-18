@@ -3,7 +3,7 @@ import type { BankPaymentDetails } from "./bank-payment-details.js";
 import type { CurrencyDetails } from "./currency-details.js";
 import type {
   CatalogueItem, CatalogueItemInput, CatalogueSortKey, CatalogueStore,
-  CatalogueSubmission, CatalogueType, SubmittableCatalogueType,
+  CatalogueSubmission, CatalogueType, DetailsWriteOptions, SubmittableCatalogueType,
 } from "./types.js";
 
 function afterKey(row: { readonly name?: string; readonly submittedAt?: string; readonly id: string }, after?: CatalogueSortKey): boolean {
@@ -69,18 +69,22 @@ export class InMemoryCatalogueStore implements CatalogueStore {
     return this.#bankPaymentDetails.get(bankId);
   }
 
-  async writeBankPaymentDetails(bankId: string, details: Omit<BankPaymentDetails, "bankId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }): Promise<BankPaymentDetails | undefined> {
+  async writeBankPaymentDetails(bankId: string, details: Omit<BankPaymentDetails, "bankId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }, options: DetailsWriteOptions = {}): Promise<BankPaymentDetails | undefined> {
     const { actorRef: _actorRef, now, ...values } = details;
-    const result = Object.freeze({ bankId, ...values, updatedAt: now });
+    const current = this.#bankPaymentDetails.get(bankId);
+    if (options.expectedUpdatedAt !== undefined && (current?.updatedAt ?? null) !== options.expectedUpdatedAt) return undefined;
+    const result = Object.freeze({ bankId, ...values, updatedAt: current ? laterVersion(now, current.updatedAt) : now });
     this.#bankPaymentDetails.set(bankId, result);
     return result;
   }
 
   async readCurrencyDetails(currencyId: string): Promise<CurrencyDetails | undefined> { return this.#currencyDetails.get(currencyId); }
 
-  async writeCurrencyDetails(currencyId: string, details: Omit<CurrencyDetails, "currencyId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }): Promise<CurrencyDetails | undefined> {
+  async writeCurrencyDetails(currencyId: string, details: Omit<CurrencyDetails, "currencyId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }, options: DetailsWriteOptions = {}): Promise<CurrencyDetails | undefined> {
     const { actorRef: _actorRef, now, ...values } = details;
-    const result = Object.freeze({ currencyId, ...values, updatedAt: now });
+    const current = this.#currencyDetails.get(currencyId);
+    if (options.expectedUpdatedAt !== undefined && (current?.updatedAt ?? null) !== options.expectedUpdatedAt) return undefined;
+    const result = Object.freeze({ currencyId, ...values, updatedAt: current ? laterVersion(now, current.updatedAt) : now });
     this.#currencyDetails.set(currencyId, result);
     return result;
   }

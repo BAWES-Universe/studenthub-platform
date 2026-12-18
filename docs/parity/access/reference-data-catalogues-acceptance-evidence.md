@@ -70,6 +70,6 @@ This is synthetic acceptance evidence for one built journey, run against fixture
 
 ## Still needed
 
-- Bank payment details and currency details (their own writes and roles) are not exercised through these pages.
+- Bank payment details and currency details now have their own page writes and suite; see reference-data-acceptance-evidence.md, "Bank payment details and currency details".
 - University and major submissions by candidates, and their moderation.
 - Paging past 50 entries is shown on one catalogue (areas) by the index suite; see reference-data-acceptance-evidence.md.
