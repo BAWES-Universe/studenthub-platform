@@ -1,0 +1,81 @@
+# m4 promote: synthetic restart-safety evidence
+
+This is synthetic evidence that M-1 contact promotion through the operator CLI (`m4 promote`) can be run again after it stops part way. It is **not a host or process restart, not a rehearsal on staging and not release verification**. No legacy copy is read and nothing is promoted on real data. The other restart suites cover `payhistory` and `candidatework` (`postgres-import-restart-safety.test.ts`), `write` and `staffwork` (`postgres-import-write-restart-safety.test.ts`) and `recruit` (`postgres-import-recruit-cli-restart.test.ts`); this suite covers `promote`, the one operator write they left out.
+
+## What runs
+
+1. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
+2. **Named reviewer:** GPT Dot (#393).
+3. **Real code paths:** each run is `main` from `tools/legacy-import/src/m4-cli.ts` with injected deps: a synthetic legacy reader for the plan, keycheck and write that come first, and `postgresTarget(db.own(url), ...)`. The interruption is either a wrapped `promoter()` on the target or the termination of the one session that holds the writer lock. The test changes no CLI code, no store and no migration.
+4. **What PLAN says** (`docs/lanes/cutover/PLAN.md`, "Promote run" and operator step 7), and what the suite holds the CLI to:
+   - Each principal commits on its own, so a re-run promotes only the rest.
+   - A run that fails part way exits 1 with a `failed` receipt that carries the counts so far and a fixed code; a lost writer session is `m4.writerLost` (as for every write mode).
+   - It takes the one-writer lock (`writerBusy`, exit 2, before any promotion).
+   - A `failed` receipt is retried with a fresh `M4_INVOCATION`; a reused invocation name is refused (exit 2).
+   - The receipt holds counts per outcome only, never a principal or legacy id.
+   PLAN covers every case the suite exercises, so no new behaviour was chosen here.
+5. **Database scope:** every database, interrupted or twin, is its own (`helpers/isolated-import-database`, prefix `import_dry_run_`). It is created on the `DATABASE_URL` server, migrated, and proven fresh. The CLI connects only through `own(url)`, which refuses any other database. The drop is registered the moment the database exists. Both databases in a journey are seeded the same way: the operator org, the staging marker with a fixed target id, four synthetic candidates (each with a phone, handle, civil ID and verified address) and their lookups, then plan, keycheck and write through the CLI, then four fixed principals linked in `legacy_account_links`. The keys are fixed too.
+6. **Twin comparison:**
+   - Every enumerated public table (`pg_tables`, schema `public`) is compared row for row as text.
+   - Each platform id the import draws at random (every UUID `platform_id` in `legacy_id_maps`) is written as the legacy row it stands for, wherever it appears.
+   - Columns the database fills from its clock or a sequence are left out on every row of every public table.
+   - Also left out, because two databases never agree on them although no default fills them: the values sealed with a fresh nonce (`legacy_candidate_contacts.civil_number_ciphertext`, `person_civil_ids.number_ciphertext`, `legacy_import_target.civil_key_check`), the keycheck's clock stamp (`legacy_import_target.civil_key_check_set_at`), and the profile write times the promotion stamps from the clock (`person_profiles.phone_written_at`, `person_profiles.profile_handle_written_at`).
+   - The left-out names in the four tables a promotion writes are asserted: `legacy_contact_promotions.promoted_at`; `person_civil_ids.number_ciphertext`, `updated_at`, `written_at`; `person_profiles.phone_written_at`, `profile_handle_written_at`; `principal_email_verifications.recorded_at`.
+   - Every other column is compared, including each promotion record's per-value outcomes and the promoted phone, handle, civil country and address.
+7. **Writer lock after a run:** the CLI ends its writer session by destroying it, and pg-pool does not wait for the socket to close, so the suite checks that no session holds the writer lock within two seconds of the run's end.
+
+## Journeys
+
+Every journey runs a twin first: the same plan, keycheck, write, links and one uninterrupted `promote` on a database of its own, which promotes all four people. The interrupted database must then match that twin after the plain re-run. Every journey then holds all of the following:
+- the re-run uses a fresh invocation, exits 0 with `ok`, promotes only the people still pending and skips nobody;
+- every linked person has exactly one promotion record;
+- no session in the fixture database holds the writer lock after any run;
+- a third `promote` finds nobody pending and changes no byte of any row, clock columns included;
+- every receipt carries counts and codes only, with no legacy id, name, phone, handle, civil number, address, birth date or principal id.
+
+1. **`PROMOTE_RESTART_PARTIAL`:**
+   - Two people are promoted, each in their own transaction. The third call to the promoter throws an error the CLI does not map.
+   - Run 1 exits 1 with `failed` and code `m4.failed`, and its receipt counts the two people promoted.
+   - Exactly those two people are promoted. Only the four promotion tables changed.
+   - The re-run promotes the other two and converges.
+2. **`PROMOTE_RESTART_KILLED`:**
+   - Two people are promoted. A second session holds the third person's account row (`principals FOR UPDATE`); that person's promotion writes rows that reference the account, so it waits inside its transaction, and the writer session is terminated there.
+   - Run 1 exits 1 with `failed` and `m4.writerLost`, and its receipt counts the two people promoted.
+   - The third person has no promotion: their whole transaction died with the session. Only the four promotion tables changed.
+   - The re-run promotes the other two and converges.
+   - The left-out columns of the four promotion tables are asserted by name.
+3. **`PROMOTE_RESTART_STALE`:**
+   - Another session of the fixture database holds the writer lock, as a stuck writer would.
+   - The next `promote` is refused `writerBusy` (exit 2), and no row changes in any table.
+   - That session then ends, which releases the advisory lock. Retrying with the refused run's invocation name is refused (exit 2). The earlier receipt is left byte for byte, and nothing is written.
+   - A fresh name promotes all four people and converges.
+
+## Mutation check
+
+`packages/db/test/promote-restart-mutations.mjs` rewrites one built module at a time (the CLI, or the contact promotion store as the CLI loads it from `packages/db/dist`). It uses the #934 classifier with the expected message pinned. Before scoring it checks that each journey passes alone, unmutated, as exactly one passing test, and that a failing setup is never counted as a kill.
+
+Each child run gets a name of its own (`PROMOTE_RESTART_RUN`), and the suite names every database it makes `prrs_<run name>_...`. The child is the suite file itself, not a `--test` runner, and is killed with SIGKILL at its 300 s timeout. After every child, the harness first ends any backend still running a `CREATE DATABASE` under that run name and waits until none is left, then drops whatever is left under that run name, and nothing else (the same cleanup as `recruit-cli-restart-mutations.mjs`).
+
+| Mutant | Journey | Assertion that kills it |
+| --- | --- | --- |
+| a lost writer is reported as a plain promotion failure | KILLED | run 1 ends failed with writerLost |
+| a failed run counts nobody | PARTIAL | the failed receipt counts the two people promoted before it |
+| promote goes on when the writer lock is held elsewhere | STALE | a held writer lock refuses before any promotion |
+| a used invocation name runs again | STALE | a reused invocation name is refused |
+| pending lists people already promoted | PARTIAL | the re-run takes up no person a promotion already holds |
+| the receipt names the legacy candidates | STALE | carries no legacy id, person, value or address |
+
+## Output and run
+
+- Test: `packages/db/test/postgres-import-promote-restart.test.ts` (tokens `PROMOTE_RESTART_*`).
+  - It is named `postgres-*`, so `npm run test:db` runs it in the serial lane.
+  - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
+- Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
+  - The whole file passed: 3 of 3.
+  - The mutation harness killed 6 of 6.
+  - No `import_dry_run_` or `prrs_` database was left on the server afterwards.
+- Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
+
+## Still needed
+
+- Nothing for this mode's synthetic restart safety. A real promotion still needs the staging rehearsal and its own authorization.
