@@ -68,8 +68,11 @@ async function run(pattern) {
     // A fresh run name for this child: the suite names its own database after it, so only that database is this
     // child's, whatever else runs against the same server.
     const runName = `r${randomBytes(5).toString("hex")}`;
-    const result = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
-      ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000, env: { ...process.env, DATABASE_URL: db.url, FEED_PAID_RECRUIT_RUN: runName } });
+    // The suite file is the child itself, not a `node --test` runner over it: a runner killed by the timeout can leave
+    // the file running in a grandchild that goes on writing (and creating databases) after the cleanup below. The
+    // child is killed with SIGKILL, so nothing of it outlives spawnSync, and only then are its databases dropped.
+    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+      { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, DATABASE_URL: db.url, FEED_PAID_RECRUIT_RUN: runName } });
     await dropRunDatabases(runName);
     return result;
   } finally { if (drop) await drop(); }
