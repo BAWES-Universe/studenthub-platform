@@ -58,6 +58,19 @@ async function dropRunDatabases(runName) {
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
   try {
+    // A SIGKILL can land while the child's CREATE DATABASE is running on the server; that statement would still commit
+    // after the sweep below. So first end every backend still creating a database under this run's name, and wait
+    // until none is left (the child is gone, so no new one can start), then sweep.
+    const creating = `CREATE DATABASE "rcrs\\_${runName}\\_%`;
+    let left = 1;
+    for (let i = 0; i < 200 && left > 0; i++) {
+      // Each such backend is ended; one whose CREATE already finished (an idle backend still lists its last statement)
+      // is ended too, which is harmless: its database is in pg_database and the sweep drops it.
+      const { rowCount } = await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()", [creating]);
+      left = rowCount;
+      if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (left > 0) throw new Error(`a CREATE DATABASE for run ${runName} did not end`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`rcrs\\_${runName}\\_%`]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
   } finally { await client.end(); }

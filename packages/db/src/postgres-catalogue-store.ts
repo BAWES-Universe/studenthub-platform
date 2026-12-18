@@ -2,7 +2,7 @@ import pg from "pg";
 import type { Pool as PgPool, PoolClient, PoolConfig } from "pg";
 import type {
   BankPaymentDetails, BankTransferType, CatalogueItem, CatalogueItemInput, CatalogueSortKey, CatalogueStore, CurrencyDetails,
-  CatalogueSubmission, CatalogueType, SubmittableCatalogueType,
+  CatalogueSubmission, CatalogueType, DetailsWriteOptions, SubmittableCatalogueType,
 } from "@studenthub/reference-catalogue";
 import { catalogueSortKey } from "@studenthub/reference-catalogue";
 
@@ -93,18 +93,24 @@ export class PostgresCatalogueStore implements CatalogueStore {
     return rows[0] && bankPaymentDetailsFromRow(rows[0]);
   }
 
-  async writeBankPaymentDetails(bankId: string, details: Omit<BankPaymentDetails, "bankId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }): Promise<BankPaymentDetails | undefined> {
+  async writeBankPaymentDetails(bankId: string, details: Omit<BankPaymentDetails, "bankId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }, options: DetailsWriteOptions = {}): Promise<BankPaymentDetails | undefined> {
+    // With a reviewed version: null writes only when the bank has no details yet, a time only over details still at that
+    // version; a write that finds anything else writes nothing. Each write moves the version forward by at least 1 ms.
+    const [mode, at] = detailsVersion(options);
     const { rows } = await this.#pool.query<BankPaymentDetailsRow>(
       `INSERT INTO catalogue_bank_payment_details
        (bank_id,swift_code,iban_bank_code,abk_code,transfer_type,created_by_ref,updated_by_ref,created_at,updated_at)
        SELECT id,$2::text,$3::text,$4::text,$5::text,$6::char(64),$6::char(64),$7::timestamptz,$7::timestamptz FROM catalogue_items
        WHERE id=$1 AND catalogue_type='bank' AND status='active'
+         AND ($8::text <> 'at' OR EXISTS (SELECT 1 FROM catalogue_bank_payment_details WHERE bank_id=$1))
+       FOR SHARE OF catalogue_items
        ON CONFLICT (bank_id) DO UPDATE SET swift_code=EXCLUDED.swift_code,
          iban_bank_code=EXCLUDED.iban_bank_code,abk_code=EXCLUDED.abk_code,
          transfer_type=EXCLUDED.transfer_type,updated_by_ref=EXCLUDED.updated_by_ref,
-         updated_at=EXCLUDED.updated_at
+         updated_at=GREATEST(EXCLUDED.updated_at, date_trunc('milliseconds', catalogue_bank_payment_details.updated_at) + interval '1 millisecond')
+       WHERE $8::text = 'any' OR ($8::text = 'at' AND date_trunc('milliseconds', catalogue_bank_payment_details.updated_at) = $9::timestamptz)
        RETURNING bank_id,swift_code,iban_bank_code,abk_code,transfer_type,updated_at`,
-      [bankId, details.swiftCode, details.ibanBankCode, details.abkCode, details.transferType, details.actorRef, details.now]);
+      [bankId, details.swiftCode, details.ibanBankCode, details.abkCode, details.transferType, details.actorRef, details.now, mode, at]);
     return rows[0] && bankPaymentDetailsFromRow(rows[0]);
   }
 
@@ -114,16 +120,22 @@ export class PostgresCatalogueStore implements CatalogueStore {
     return rows[0] && currencyDetailsFromRow(rows[0]);
   }
 
-  async writeCurrencyDetails(currencyId: string, details: Omit<CurrencyDetails, "currencyId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }): Promise<CurrencyDetails | undefined> {
+  async writeCurrencyDetails(currencyId: string, details: Omit<CurrencyDetails, "currencyId" | "updatedAt"> & { readonly actorRef: string; readonly now: string }, options: DetailsWriteOptions = {}): Promise<CurrencyDetails | undefined> {
+    // The same reviewed-version rule as the bank payment details.
+    const [mode, at] = detailsVersion(options);
     const { rows } = await this.#pool.query<CurrencyDetailsRow>(
       `INSERT INTO catalogue_currency_details
        (currency_id,symbol,decimal_places,created_by_ref,updated_by_ref,created_at,updated_at)
        SELECT id,$2::text,$3::smallint,$4::char(64),$4::char(64),$5::timestamptz,$5::timestamptz FROM catalogue_items
        WHERE id=$1 AND catalogue_type='currency' AND status='active'
+         AND ($6::text <> 'at' OR EXISTS (SELECT 1 FROM catalogue_currency_details WHERE currency_id=$1))
+       FOR SHARE OF catalogue_items
        ON CONFLICT (currency_id) DO UPDATE SET symbol=EXCLUDED.symbol,decimal_places=EXCLUDED.decimal_places,
-         updated_by_ref=EXCLUDED.updated_by_ref,updated_at=EXCLUDED.updated_at
+         updated_by_ref=EXCLUDED.updated_by_ref,
+         updated_at=GREATEST(EXCLUDED.updated_at, date_trunc('milliseconds', catalogue_currency_details.updated_at) + interval '1 millisecond')
+       WHERE $6::text = 'any' OR ($6::text = 'at' AND date_trunc('milliseconds', catalogue_currency_details.updated_at) = $7::timestamptz)
        RETURNING currency_id,symbol,decimal_places,updated_at`,
-      [currencyId, details.symbol, details.decimalPlaces, details.actorRef, details.now]);
+      [currencyId, details.symbol, details.decimalPlaces, details.actorRef, details.now, mode, at]);
     return rows[0] && currencyDetailsFromRow(rows[0]);
   }
 
@@ -135,6 +147,13 @@ export class PostgresCatalogueStore implements CatalogueStore {
        RETURNING id,catalogue_type,name,code,status,submitted_at,moderated_at,created_item_id`,
       [input.id, input.type, input.name, catalogueSortKey(input.name), input.code ?? null, input.actorRef, input.orgId, input.submittedAt]);
     return submissionFromRow(rows[0]!);
+  }
+
+  async readSubmission(id: string): Promise<CatalogueSubmission | undefined> {
+    const { rows } = await this.#pool.query<SubmissionRow>(
+      `SELECT id,catalogue_type,name,code,status,submitted_at,moderated_at,created_item_id
+       FROM catalogue_submissions WHERE id=$1`, [id]);
+    return rows[0] && submissionFromRow(rows[0]);
   }
 
   async listSubmissions(status: CatalogueSubmission["status"], type: SubmittableCatalogueType | undefined, after: CatalogueSortKey | undefined, limit: number): Promise<readonly CatalogueSubmission[]> {
@@ -193,6 +212,11 @@ function submissionFromRow(row: SubmissionRow): CatalogueSubmission {
     status: row.status, submittedAt: row.submitted_at.toISOString(),
     ...(row.moderated_at === null ? {} : { moderatedAt: row.moderated_at.toISOString() }),
     ...(row.created_item_id === null ? {} : { createdItemId: row.created_item_id }) };
+}
+/** 'any' writes as before; 'none' only when no details exist; 'at' only over details at that version. */
+function detailsVersion(options: DetailsWriteOptions): readonly ["any" | "none" | "at", string | null] {
+  if (!("expectedUpdatedAt" in options) || options.expectedUpdatedAt === undefined) return ["any", null];
+  return options.expectedUpdatedAt === null ? ["none", null] : ["at", options.expectedUpdatedAt];
 }
 function bankPaymentDetailsFromRow(row: BankPaymentDetailsRow): BankPaymentDetails {
   return { bankId: row.bank_id, swiftCode: row.swift_code, ibanBankCode: row.iban_bank_code,
