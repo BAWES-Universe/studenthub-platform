@@ -80,7 +80,7 @@ The suite was built by the box (#929). This note and the mutation harness were a
 ## Still needed
 
 - every catalogue other than `tag`: countries, currencies, banks, brands, malls, universities, majors, degrees, degree groups and areas;
-- legacy parity: legacy reference rows compared with the catalogue;
+- legacy parity on a real legacy copy: the synthetic import is shown below ("Legacy catalogue rows on the pages"); the staging rehearsal is still to come;
 - a real browser check;
 - the operator's sign-off for the release row.
 
@@ -199,3 +199,47 @@ The suite is `packages/db/test/postgres-reference-data-submissions-acceptance.te
   - a decided suggestion can be reviewed;
   - decision forms without the key.
 - **Not shown:** two staff confirming the same suggestion at the same moment (the store's row lock covers it, with its own db test, `postgres-reference-catalogue`); a failed suggestion after a saved education; and paging past 50 suggestions.
+
+## Legacy catalogue rows on the pages
+
+Synthetic legacy rows, shaped like the eight legacy catalogue tables M-4 reads (country, currency, bank, tag, brand, mall, university, area), are imported through the M-4 operator CLI. The CLI runs plan, then keycheck, then write with the reviewed plan. The real gateway's reference data pages then show the result. No legacy copy is read, and this is not the staging rehearsal.
+
+The suite is `packages/db/test/postgres-reference-data-legacy-acceptance.test.ts` (tokens `REFLEG_ACCEPT_*`). The CLI and the gateway (with the PostgreSQL catalogue) run in a database of the suite's own (prefix `refdata_acceptance_`). Every write the suite causes lands in that database. This is not a claim about anything else on the server. The import runs once, before the journeys. The journeys only read, so each passes alone.
+
+The fixture holds:
+- an active row of each kind;
+- a deleted bank, currency and university;
+- a bank with incomplete codes, and a currency with 9 decimal places (M-4 imports both without their details);
+- a blank-name country (set aside);
+- a second university with the same name in lower case (merged).
+
+- **Lists** (`REFLEG_ACCEPT_LISTS`): operator staff open each of the eight catalogue pages. Each lists exactly the imported active entries, by their legacy names, with the legacy currency codes, KWD and ODD (None for the rest). Deleted rows, the set-aside country and the merged duplicate are not listed. Reading the pages changes no table, by row count and hash.
+- **Details** (`REFLEG_ACCEPT_DETAILS`):
+  - The bank's entry page shows its legacy SWIFT code, IBAN bank code and ABK code, upper-cased, and `LCL` as "Local transfer".
+  - The currency shows KWD, symbol KD and 3 decimal places.
+  - The bank with incomplete codes and the currency with out-of-range decimal places show "Not set".
+  - The deleted bank, currency and university show State "Removed".
+- **Id map** (`REFLEG_ACCEPT_MAP`):
+  - For each kind, the listed entry is the item `legacy_id_maps` names for its legacy row.
+  - The merged duplicate maps (outcome `merged`) to the same item as the first row (outcome `imported`).
+  - The blank-name country has no id map row.
+- **Mutations:** `packages/db/test/reference-data-legacy-acceptance-mutations.mjs`. The harness:
+  - uses the #934 classifier, a failing-setup control and alone runs;
+  - gives every child run a token of its own (database name and application name) and sweeps under that token only;
+  - runs the in-flight `CREATE DATABASE` controls, as in the index harness.
+
+  It mutates the build only: the page, the catalogue store or the M-4 catalogue mapping. Seven mutants, all killed (author-run, locally):
+  - the list shows removed entries;
+  - M-4 drops the currency code;
+  - M-4 imports a deleted bank as active;
+  - the entry page never shows details;
+  - LCL is shown as another transfer type;
+  - M-4 keeps legacy codes as typed;
+  - a removed entry shows as active.
+
+  No mutant is claimed for the id map journey. It reads `legacy_id_maps` directly. A mutant that stopped the merge would make the import itself fail in setup, which the classifier never counts as a kill.
+- **Not shown:**
+  - majors, degrees and degree groups (M-4 reads no legacy table for them);
+  - legacy timestamps on the entry pages;
+  - a replay of the import;
+  - a real browser check.
