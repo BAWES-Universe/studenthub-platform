@@ -31,7 +31,7 @@ export interface IsolatedImportDatabase {
 /**
  * Creates the database. Other suites that need a database of their own (for example the access acceptance journeys)
  * pass their own `prefix`, so the name says which suite made it. `cleanup` registers the drop with the caller's test (for example
- * `(fn) => t.after(fn)`) as soon as the database exists, before anything else can fail.
+ * `(fn) => t.after(fn)`) before the database is created, so nothing after the CREATE can leave it behind.
  */
 export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX): Promise<IsolatedImportDatabase> {
   if (!base) throw new Error("DATABASE_URL is required to run the db suite");
@@ -40,18 +40,20 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   const at = (database: string) => { const u = new URL(base); u.pathname = `/${database}`; return u.toString(); };
   const url = at(name);
-  const admin = new pg.Client({ connectionString: at("postgres") });
-  await admin.connect();
-  try { await admin.query(`CREATE DATABASE "${name}"`); } finally { await admin.end(); }
-
+  // The pool opens no connection until its first query, so it and the drop exist before the database does.
   const pool = new pg.Pool({ connectionString: url });
   // `drop` terminates the database's backends; a pooled connection still closing then errors, and
   // pg-pool re-emits that on the pool, which is uncaught without a listener.
   pool.on("error", () => undefined);
   let dropped = false;
+  // Settles once the CREATE below has committed or failed; a drop called earlier waits for it, so it cannot run
+  // DROP DATABASE IF EXISTS before a CREATE that then commits.
+  let created!: () => void;
+  const creating = new Promise<void>((resolve) => { created = resolve; });
   const drop = async () => {
     if (dropped) return;
     dropped = true;
+    await creating;
     await pool.end().catch(() => undefined);
     const a = new pg.Client({ connectionString: at("postgres") });
     await a.connect();
@@ -69,7 +71,15 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
       await a.query(`DROP DATABASE IF EXISTS "${name}"`);
     } finally { await a.end(); }
   };
+  // The drop is handed over before the CREATE is sent: a signal that ends the run after the CREATE commits but before
+  // this function returns still leaves the caller a drop for it. Dropping by name with IF EXISTS is a no-op when the
+  // CREATE never committed.
   cleanup(drop);
+  const admin = new pg.Client({ connectionString: at("postgres") });
+  try {
+    await admin.connect();
+    try { await admin.query(`CREATE DATABASE "${name}"`); } finally { await admin.end(); }
+  } finally { created(); }
 
   // Before migrating: the pool reaches the database just created, and it holds no table yet.
   const { rows: [target] } = await pool.query<{ db: string; tables: number }>(
