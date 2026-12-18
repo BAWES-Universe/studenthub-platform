@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+
+// A-23 webhooks admin page (postgres-comms-webhooks-acceptance), through the real gateway over PostgreSQL. Each mutation
+// rewrites one built module in place, the named acceptance test must fail by its own assertion with the pinned message
+// (the assertion this mutant targets, not any other), and the module is restored before the next. The pin is a
+// distinctive part of the assertion's own error text and the suite line it was raised on.
+if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the A-23 webhooks acceptance mutations");
+const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
+const http = built("apps/gateway/src/comms/webhooks-http.js");
+const service = built("packages/comms/src/webhooks.js");
+// What @studenthub/db/comms resolves to.
+const store = new URL("../dist/comms/postgres-webhooks-store.js", import.meta.url);
+const suiteUrl = built("packages/db/test/postgres-comms-webhooks-acceptance.test.js");
+const suite = fileURLToPath(suiteUrl);
+const SUITE_FILE = "postgres-comms-webhooks-acceptance.test.js";
+// [name, expected: { error, at }, journey, file, [[from, to], ...]]. `error` is part of the assertion's own error text;
+// `at` is the text of the suite line it must be raised on: the first built line, from the journey's own test( on, that
+// holds it. Every SQL mutant keeps each bind parameter in use.
+const CREATE_CASE = "assert.deepEqual([res.status, alert(res.text)], [400, esc(message)], `create with ${label}: refused with its message`);";
+const mutations = [
+  ["the service lets operator staff manage webhooks", { error: "operator staff read: the same not found", at: "assert.deepEqual([res.status, res.text], [404, expected.text], `${label} ${what}: the same not found`);" }, "WEBHOOKS_ACCEPT_DENIED", service,
+    [["async mayManage(viewer) { return this.#authority.isAdmin(viewer); }", "async mayManage(viewer) { return Boolean(viewer); }"]]],
+  ["a write from another origin is taken", { error: "admin, another origin, create: forbidden", at: "assert.deepEqual([res.status, parsed(res.text)], [403, { status: \"forbidden\" }], `admin, ${label}, ${what}: forbidden`);" }, "WEBHOOKS_ACCEPT_DENIED", http,
+    [["if (!req.headers.origin || !origin || req.headers.origin !== origin || ", "if (!req.headers.origin || !origin || "]]],
+  ["a private address is taken as an endpoint", { error: "create with an endpoint on a private address: refused with its message", at: CREATE_CASE }, "WEBHOOKS_ACCEPT_CREATE", service,
+    [['if (isIP(host.replace(/^\\[|\\]$/g, "")) !== 0 && !isPublicAddress(host))', 'if (isIP(host.replace(/^\\[|\\]$/g, "")) !== 0 && !isPublicAddress(host) && false)']]],
+  ["the method is not normalized", { error: "create: back to the page", at: 'assert.deepEqual([made.status, made.location], [303, PATH], "create: back to the page");' }, "WEBHOOKS_ACCEPT_CREATE", service,
+    [["input.method.trim().toUpperCase()", "input.method.trim()"]]],
+  ["an edit ignores the version its form was made from", { error: "old edit form: a conflict with the stale message", at: "assert.deepEqual([stale.status, alert(stale.text)], [409, esc(MESSAGE.stale)]" }, "WEBHOOKS_ACCEPT_EDIT_REMOVE", store,
+    [["WHERE id = $1 AND version = $2 AND removed_at IS NULL`, [id, version, values.event", "WHERE id = $1 AND $2::int IS NOT NULL AND removed_at IS NULL`, [id, version, values.event"]]],
+  ["a stale form is answered 400, not 409", { error: "old edit form: a conflict with the stale message", at: "assert.deepEqual([stale.status, alert(stale.text)], [409, esc(MESSAGE.stale)]" }, "WEBHOOKS_ACCEPT_EDIT_REMOVE", http,
+    [['const status = result.refused === "stale" ? 409 : 400;', "const status = 400;"]]],
+  ["a removal does not record who removed it", { error: "remove: kept, never deleted", at: "assert.deepEqual(await stored(moved), [{ ...editedRow, version: 3, removed_by_principal_id: admin.id" }, "WEBHOOKS_ACCEPT_EDIT_REMOVE", store,
+    [["removed_at = $3, removed_by_principal_id = $4, updated_by_principal_id = $4", "removed_at = $3, updated_by_principal_id = $4"]]],
+  ["a test call is queued with no signing key", { error: "no key: a test call is refused", at: "assert.deepEqual([refused.status, alert(refused.text)], [400, esc(MESSAGE.not_sending)]" }, "WEBHOOKS_ACCEPT_TEST_CALL", service,
+    [['if (!this.#master)\n            return { refused: "not_sending" };', 'if (!this.#master && false)\n            return { refused: "not_sending" };']]],
+  ["a removed webhook can be test-called", { error: "test of a removed webhook: refused with its message", at: "assert.deepEqual([res.status, alert(res.text)], [400, esc(message)], `test of ${label}: refused with its message`);" }, "WEBHOOKS_ACCEPT_TEST_CALL", store,
+    [["FROM hook WHERE removed_at IS NULL RETURNING id", "FROM hook RETURNING id"]]],
+  ["a test call is answered 200, not 201", { error: "test as JSON: created", at: 'assert.deepEqual([viaJson.status, answer.status, /^[0-9a-f-]{36}$/.test(answer.delivery)], [201, "ok", true]' }, "WEBHOOKS_ACCEPT_TEST_CALL", http,
+    [['form.action === "create" || form.action === "test" ? 201 : 200', 'form.action === "create" ? 201 : 200']]],
+  ["the call log loses the test mark", { error: "json: both calls in the log", at: "assert.deepEqual(log.map((d) => [d.event, d.status, d.attempts, d.lastResult, d.test, d.webhookId])" }, "WEBHOOKS_ACCEPT_TEST_CALL", store,
+    [["(d.queued_by_principal_id IS NOT NULL OR d.event_key LIKE 'test:%') AS test,", "false AS test,"]]],
+  ["a removed webhook keeps its signing key", { error: "json: a removed webhook has no signing key", at: 'assert.equal((await jsonFor(call)).signingKeys[id], undefined, "json: a removed webhook has no signing key");' }, "WEBHOOKS_ACCEPT_TEST_CALL", service,
+    [["webhooks.filter(w => !w.removed).map(w => [w.id, webhookKey(master, w.id)", "webhooks.map(w => [w.id, webhookKey(master, w.id)"]]],
+];
+const { isolatedImportDatabase } = await import(built("packages/db/test/helpers/isolated-import-database.js").href);
+/**
+ * Every run gets a new, migrated database of its own, dropped afterwards. The suite itself already makes its own database
+ * from the one it is given; giving each child a fresh base as well keeps every run, and so every verdict, independent of
+ * earlier runs.
+ */
+async function run(pattern) {
+  // The helper hands over its drop the moment the database exists, before it migrates; it is kept and called from the
+  // outer finally, so a migration or setup failure leaves no database behind either.
+  let drop;
+  try {
+    const log = console.log;
+    console.log = () => {}; // the migration runner names every file it applies
+    let db;
+    try { db = await isolatedImportDatabase(process.env.DATABASE_URL, "run", (d) => { drop = d; }, "webhooks_mut_"); } finally { console.log = log; }
+    // A fresh run name for this child: the suite names its own database after it, so only that database is this
+    // child's, whatever else runs against the same server.
+    const runName = `r${randomBytes(5).toString("hex")}`;
+    // The suite file is the child itself, not a `node --test` runner over it: a runner killed by the timeout can leave
+    // the file running in a grandchild that goes on writing (and creating databases) after the cleanup below. The
+    // child is killed with SIGKILL, so nothing of it outlives spawnSync, and only then are its databases dropped.
+    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+      { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, DATABASE_URL: db.url, WEBHOOKS_ACCEPT_RUN: runName } });
+    await dropRunDatabases(runName);
+    return result;
+  } finally { if (drop) await drop(); }
+}
+/**
+ * The suite drops its own database in its after hook, which a child killed by the timeout never runs. Its database is
+ * named `webhooks_acceptance_<run name>_<pid>_<random>`, and the run name is this child's alone, so whatever is
+ * left under it is that child's and is dropped here. Another runner's databases carry other run names and are never
+ * touched.
+ */
+async function dropRunDatabases(runName, url = process.env.DATABASE_URL, { waitSteps = 100, settleSteps = 50, terminate = (client, pid) => client.query("SELECT pg_terminate_backend($1)", [pid]) } = {}) {
+  if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    // A child killed during its CREATE DATABASE leaves that statement running on the server, and it can still commit
+    // after the sweep below has read pg_database. So first let this run's CREATE DATABASE backends finish (up to 10
+    // seconds), then terminate any still running (which rolls the creation back). Only statements that create a
+    // database under this run's own name are waited for or terminated.
+    const creating = `CREATE DATABASE "webhooks\\_acceptance\\_${runName}\\_%`;
+    const busy = async () => (await client.query("SELECT pid FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1 AND pid <> pg_backend_pid()", [creating])).rows;
+    for (let i = 0; i < waitSteps && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
+    for (const { pid } of await busy()) await terminate(client, pid);
+    for (let i = 0; i < settleSteps && (await busy()).length; i++) await new Promise((r) => setTimeout(r, 100));
+    // A creator still running here could commit after the sweep, so cleanup fails loudly rather than looking done.
+    const left = await busy();
+    if (left.length) throw new Error(`cleanup: run ${runName} still has ${left.length} CREATE DATABASE backend(s) after termination; its databases were not swept`);
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`webhooks\\_acceptance\\_${runName}\\_%`]);
+    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+  } finally { await client.end(); }
+}
+
+/**
+ * The #934 classifier, with the expected message pinned. A mutant counts as killed only when the child ran and exited
+ * normally with status 1, exactly one test failed, that failure is the named test's own assertion (its TAP record says
+ * `failureType: 'testCodeFailure'`, `code: 'ERR_ASSERTION'`, `name: 'AssertionError'`), and its error line is the
+ * assertion this mutant targets. A setup or hook failure, a timeout, a signal, a spawn error, another test's failure or
+ * another assertion is not a kill.
+ */
+function verdict(result, pattern, expected) {
+  if (result.error) return `spawn error: ${result.error.message}`;
+  if (result.signal !== null) return `killed by signal ${result.signal}`;
+  if (result.status !== 1) return `exit status ${result.status}, not 1`;
+  const lines = result.stdout.split("\n");
+  const failed = lines.filter((line) => /^not ok \d+ - /.test(line));
+  if (failed.length !== 1) return `${failed.length} failed tests, not exactly one`;
+  if (!new RegExp(`^not ok \\d+ - ${pattern} `).test(failed[0])) return `the failure is not ${pattern}: ${failed[0]}`;
+  if (!/^# fail 1$/m.test(result.stdout)) return "the run does not report exactly one failure";
+  const start = lines.indexOf(failed[0]);
+  const end = lines.indexOf("  ...", start);
+  if (end < 0) return "no diagnostic block for the failure";
+  const block = lines.slice(start + 1, end).join("\n");
+  if (!/^  failureType: 'testCodeFailure'$/m.test(block)) return `failure type is not testCodeFailure:\n${block}`;
+  if (!/^  code: 'ERR_ASSERTION'$/m.test(block) || !/^  name: 'AssertionError'$/m.test(block)) return `the failure is not an assertion:\n${block}`;
+  // The error value is one quoted line, or a YAML block scalar (`error: |-`) whose lines are indented further.
+  const at = lines.findIndex((line, index) => index > start && index < end && line.startsWith("  error: "));
+  if (at < 0) return "no error line for the failure";
+  const head = lines[at].slice("  error: ".length);
+  let error = head;
+  if (/^[|>]-?$/.test(head)) {
+    const body = [];
+    for (let index = at + 1; index < end && lines[index].startsWith("    "); index++) body.push(lines[index].trim());
+    error = body.join(" ");
+  }
+  if (!error.includes(expected.error)) return `the failing assertion is not "${expected.error}": ${error}`;
+  // The assertion's own line: the stack (not the test's location) must pass through it.
+  const stack = block.slice(block.indexOf("\n  stack: "));
+  const frames = [...stack.matchAll(new RegExp(`${SUITE_FILE}:(\\d+):\\d+`, "g"))].map((m) => Number(m[1]));
+  const line = lineOf(pattern, expected.at);
+  if (!frames.includes(line)) return `the failing assertion is not at suite line ${line} (${expected.at}): frames ${frames.join(", ") || "none"}`;
+  return "killed";
+}
+const builtSuite = (await readFile(suiteUrl, "utf8")).split("\n");
+/** The 1-based built suite line that holds `text`: the first from the journey's own test( line on (the built suite keeps
+ * several statements on that line). */
+function lineOf(pattern, text) {
+  const start = builtSuite.findIndex((l) => l.startsWith(`test("${pattern} `));
+  assert.ok(start >= 0, `the built suite has ${pattern}`);
+  const at = builtSuite.findIndex((l, i) => i >= start && l.includes(text));
+  assert.ok(at >= start, `${pattern} has a line with ${text}`);
+  return at + 1;
+}
+async function mutate(file, edits, work) {
+  const original = await readFile(file, "utf8");
+  let changed = original;
+  for (const [from, to] of edits) {
+    assert.equal(changed.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
+    changed = changed.replace(from, () => to);
+  }
+  try { await writeFile(file, changed); return await work(); } finally { await writeFile(file, original); }
+}
+
+const baseline = await run();
+assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
+assert.match(baseline.stdout, /^# pass 4$/m);
+// Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name). Otherwise a journey
+// that depends on another test's leftovers would fail by itself and every mutant scored against it would count as a
+// kill for the wrong reason.
+for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
+  const alone = await run(pattern);
+  assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${pattern} passes alone, unmutated\n${alone.stdout}${alone.stderr}`);
+  assert.match(alone.stdout, /^# pass 1$/m, `${pattern} runs alone as exactly one passing test`);
+  assert.match(alone.stdout, /^# fail 0$/m, `${pattern} has no failure alone`);
+  assert.match(alone.stdout, new RegExp(`^ok \\d+ - ${pattern} `, "m"), `the passing test is ${pattern}`);
+  process.stdout.write(`ALONE ${pattern} passes unmutated\n`);
+}
+// Harness check: a setup that fails (before() throws) fails the named test as a hook failure. That must not count as a kill.
+const control = await mutate(suiteUrl, [['await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));', 'throw new Error("control: setup fails");']],
+  () => run("WEBHOOKS_ACCEPT_CREATE"));
+assert.notEqual(control.status, 0, "the broken fixture fails the run");
+assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken fixture is reported as a hook failure");
+assert.notEqual(verdict(control, "WEBHOOKS_ACCEPT_CREATE", { error: "" }), "killed", "a setup failure is never counted as a kill");
+process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(control, "WEBHOOKS_ACCEPT_CREATE", { error: "" }).split("\n")[0]}\n`);
+// Cleanup check: a run's CREATE DATABASE that termination does not stop must fail the cleanup, never pass for a sweep.
+// A SHARE lock on pg_database holds the control run's CREATE DATABASE open, and termination is replaced by a no-op.
+{
+  const controlRun = `r${randomBytes(5).toString("hex")}`;
+  const connect = async () => { const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); await c.connect(); return c; };
+  const holder = await connect(), creator = await connect();
+  let creating = Promise.resolve("not started");
+  try {
+    await holder.query("BEGIN");
+    await holder.query("LOCK pg_database IN SHARE MODE");
+    creating = creator.query(`CREATE DATABASE "webhooks_acceptance_${controlRun}_control"`).then(() => "committed", (e) => `stopped: ${e.message}`);
+    let seen = 0;
+    for (let i = 0; i < 50 && !seen; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      seen = (await holder.query("SELECT count(*)::int n FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "webhooks\\_acceptance\\_${controlRun}\\_%`])).rows[0].n;
+    }
+    assert.equal(seen, 1, "the control run's CREATE DATABASE is waiting");
+    await assert.rejects(dropRunDatabases(controlRun, process.env.DATABASE_URL, { waitSteps: 3, settleSteps: 3, terminate: async () => {} }),
+      new RegExp(`^Error: cleanup: run ${controlRun} still has 1 CREATE DATABASE backend\\(s\\) after termination`), "a creator that outlives termination fails the cleanup");
+    await holder.query("COMMIT");
+    assert.equal(await creating, "committed", "released, the control run's CREATE DATABASE commits");
+    await dropRunDatabases(controlRun);
+    const { rows } = await holder.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`webhooks\\_acceptance\\_${controlRun}\\_%`]);
+    assert.deepEqual(rows, [], "then the normal cleanup drops it");
+  } finally {
+    // Whatever failed above, release the lock, let the control create finish and drop it, so the check leaves nothing.
+    await holder.query("ROLLBACK").catch(() => undefined);
+    await creating;
+    await holder.end(); await creator.end().catch(() => undefined);
+    await dropRunDatabases(controlRun).catch(() => undefined);
+  }
+  process.stdout.write("CONTROL a CREATE DATABASE that outlives termination fails the cleanup\n");
+}
+
+for (const [name, expected, pattern, file, edits] of mutations) {
+  const result = await mutate(file, edits, () => run(pattern));
+  const outcome = verdict(result, pattern, expected);
+  assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
+  process.stdout.write(`KILLED ${name} -> ${pattern}: ${expected.error} (at ${expected.at})\n`);
+}
+const restored = await run();
+assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
+assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs all four tests");
+process.stdout.write(`${mutations.length}/${mutations.length} A-23 webhooks acceptance mutations killed\n`);
