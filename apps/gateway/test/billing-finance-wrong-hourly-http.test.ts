@@ -19,7 +19,7 @@ async function rig(t: TestContext, wrongHourly?: FinanceTransferReads["wrongHour
     async transfer() { throw new Error("not read here"); },
     ...(wrongHourly === null ? {} : { wrongHourly: wrongHourly ?? (async (who, filter) => {
       calls.push(`wrong:${who}:${filter.status ?? "*"}:${filter.page}`);
-      return who === "fin" ? { transfers: filter.page === 1 ? [NOV] : [], page: filter.page ?? 1, more: filter.page === 1 } : null;
+      return who === "fin" ? { transfers: filter.page === 1 ? [NOV] : [], page: filter.page ?? 1, more: filter.page === 1, asOf: "2026-12-19" } : null;
     }) }),
   };
   const service = createFinanceTransfersHttp({ sessions: { get: async (id: string) => ({ [FIN]: { personId: "fin" }, [OTHER]: { personId: "company-fin" } } as Record<string, { personId: string }>)[id] as never }, reads });
@@ -36,7 +36,7 @@ test("FINANCE_WRONG_HOURLY_LIST Finance sees each transfer with a line at a diff
   const x = await rig(t);
   const answer = await x.call("/finance/wrong-hourly", FIN);
   assert.equal(answer.status, 200); assert.equal(answer.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await answer.json(), { transfers: [NOV], page: 1, more: true });
+  assert.deepEqual(await answer.json(), { transfers: [NOV], page: 1, more: true, asOf: "2026-12-19" });
   const page = await x.call("/finance/wrong-hourly", FIN, "text/html");
   assert.equal(page.status, 200); assert.equal(page.headers.get("cache-control"), "no-store");
   const html = await page.text();
@@ -46,7 +46,7 @@ test("FINANCE_WRONG_HOURLY_LIST Finance sees each transfer with a line at a diff
     '<tr><td><a href="/finance/transfers/t%3Anov.1/lines/L%3A%3C1%3E">L:&lt;1&gt;</a></td><td>Avenues &amp; Co</td><td>KWD 1.000</td><td>KWD 1.250</td></tr>',
     "<th>Line</th><th>Store</th><th>Hourly rate on the line</th><th>Hourly rate in effect today</th>",
     '<a href="/finance/wrong-hourly" aria-current="page">All</a>', '<a href="/finance/wrong-hourly?status=locked">',
-    '<a href="/finance/wrong-hourly?page=2">Older</a>', "check it on the transfer", '<a href="/finance/transfers">All transfers</a>']) assert.ok(html.includes(text), text);
+    '<a href="/finance/wrong-hourly?page=2">Older</a>', "check it on the transfer", "Rates in effect on 19 December 2026, Kuwait time.", '<a href="/finance/transfers">All transfers</a>']) assert.ok(html.includes(text), text);
   assert.doesNotMatch(html, /<Co>|<1>|Person|Newer|30\.000|method="post"/);
   const locked = await (await x.call("/finance/wrong-hourly?status=locked&page=2", FIN, "text/html")).text();
   assert.ok(locked.includes('<a href="/finance/wrong-hourly?status=locked">Newer</a>'), locked);

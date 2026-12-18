@@ -125,7 +125,11 @@ test("FINANCE_WRONG_HOURLY_PG Finance lists the transfers with a line whose reco
   await line("L-q6", "T-quiet", "w4", hourly("1.000"));
   await empty("T-x", "X", "2026-10-01"); await line("L-x", "T-x", "w1", hourly("1.000"));
   await empty("T-gone", "P", "2026-08-01"); await line("L-g", "T-gone", "w1", hourly("1.000")); await move("T-gone", "lock", "delete");
+  const kuwaitDay = async () => (await pool.query<{ d: string }>("SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)::text AS d")).rows[0]!.d;
+  const dayBefore = await kuwaitDay();
   const page = await reads().wrongHourly("fin");
+  const dayAfter = await kuwaitDay();
+  assert.ok(page && [dayBefore, dayAfter].includes(page.asOf), `the list and its lines take one Kuwait date: ${page?.asOf}`);
   assert.deepEqual(page && [page.page, page.more, page.transfers.map((t) => [t.transferId, t.companyName, t.lineCount, t.wrongLines])], [1, false, [
     ["T-oct", "Sultan Co", 2, [{ lineId: "L-o1", storeName: "Avenues", recordedRate: "1.000", currentRate: "1.250" }]],
     ["T-sep", "Sultan Kids", 1, [{ lineId: "L-s1", storeName: "Avenues", recordedRate: "1.500", currentRate: "2.000" }]],

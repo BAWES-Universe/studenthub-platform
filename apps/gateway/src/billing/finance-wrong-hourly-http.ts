@@ -46,7 +46,7 @@ function listHtml(result: WrongHourlyPage, status: CompanyTransferStatus | undef
   const nav = [result.page > 1 ? `<a href="${esc(listHref({ ...(status ? { status } : {}), page: result.page - 1 }))}">Newer</a>` : "",
     result.more ? `<a href="${esc(listHref({ ...(status ? { status } : {}), page: result.page + 1 }))}">Older</a>` : ""].filter(Boolean).join(" ");
   return `<main><h1>Transfers with wrong hourly</h1><p>Transfers with a line paid at a different hourly rate from the person's contract rate at that store in effect today, newest period first. `
-    + `A difference may be a mistake or a change of rate since; check it on the transfer.</p><p>${filters}</p>`
+    + `A difference may be a mistake or a change of rate since; check it on the transfer. Rates in effect on ${esc(longDate(result.asOf))}, Kuwait time.</p><p>${filters}</p>`
     + (result.transfers.length ? result.transfers.map(transferHtml).join("") : "<p>No transfers here.</p>")
     + `${nav ? `<p>${nav}</p>` : ""}<p><a href="${FINANCE_TRANSFERS_PATH}">All transfers</a></p></main>`;
 }

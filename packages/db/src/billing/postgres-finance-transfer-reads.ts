@@ -35,10 +35,11 @@ export interface WrongHourlyLine {
   readonly currentRate: string;
 }
 export interface WrongHourlyTransfer extends CompanyTransferEntry { readonly wrongLines: readonly WrongHourlyLine[] }
-export interface WrongHourlyPage { readonly transfers: readonly WrongHourlyTransfer[]; readonly page: number; readonly more: boolean }
+/** `asOf` is the one Kuwait date both the list and its lines took "in effect today" on (YYYY-MM-DD). */
+export interface WrongHourlyPage { readonly transfers: readonly WrongHourlyTransfer[]; readonly page: number; readonly more: boolean; readonly asOf: string }
 
 /**
- * The lines of the transfers `transfers` selects (an SQL condition on `l.transfer_id`) whose recorded candidate hourly rate differs from the
+ * The lines of the transfers `transfers` selects (an SQL condition on `l.transfer_id`), as of the Kuwait date in parameter `asOf`, whose recorded candidate hourly rate differs from the
  * person's current one at the line's store. Legacy admin `TransferController::actionSuspiciousList` compares a line's
  * `candidate_hourly_rate` with the candidate's current rate at the same store; here the recorded rate is the hourly
  * rate in the line's calculation and the current one is that of the person's active hourly contract for that store in
@@ -49,12 +50,12 @@ export interface WrongHourlyPage { readonly transfers: readonly WrongHourlyTrans
 const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'hourly'
   AND l.calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$'
   THEN (l.calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END`;
-const wrongHourly = (transfers: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded, cur.rate AS current
+const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded, cur.rate AS current
   FROM pay_transfer_lines l
   CROSS JOIN LATERAL (SELECT c.candidate_hourly_rate AS rate FROM pay_contracts c
     WHERE c.candidate_principal_id = l.person_id AND lower(c.store_id) = l.store_id::text AND c.pay_model = 'hourly' AND c.status = 'active'
-      AND c.start_date <= (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date
-      AND (c.end_date IS NULL OR c.end_date >= (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)
+      AND c.start_date <= ${asOf}::date
+      AND (c.end_date IS NULL OR c.end_date >= ${asOf}::date)
     ORDER BY c.start_date DESC, c.id LIMIT 1) cur
   WHERE l.transfer_id ${transfers} AND ${RECORDED_RATE} <> cur.rate`;
 
@@ -139,15 +140,17 @@ export class PostgresFinanceTransferReads {
     return this.#snapshot(async (client) => {
       const companies = await this.#companies(client, principalId);
       if (!companies) return null;
+      // One Kuwait date for the list and its lines, read once, so a request across Kuwait midnight cannot mix two.
+      const asOf = (await client.query<{ d: string }>("SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)::text AS d")).rows[0]!.d;
       const rows = (await client.query<CompanyTransferEntry>(`SELECT ${TRANSFER} ${TRANSFERS} AND (t.status = $2 OR $2::text IS NULL)
-        AND EXISTS (${wrongHourly("= t.id")})
-        ORDER BY "periodEnd" DESC, "periodStart" DESC, "transferId" DESC LIMIT $3 OFFSET $4`, [companies, filter.status ?? null, limit + 1, (page - 1) * limit])).rows;
+        AND EXISTS (${wrongHourly("= t.id", "$5")})
+        ORDER BY "periodEnd" DESC, "periodStart" DESC, "transferId" DESC LIMIT $3 OFFSET $4`, [companies, filter.status ?? null, limit + 1, (page - 1) * limit, asOf])).rows;
       const older = rows.length > limit; rows.length = Math.min(rows.length, limit);
       const lines = rows.length ? (await client.query<WrongHourlyLine & { transferId: string }>(
         `SELECT w.transfer_id AS "transferId", w.id AS "lineId", s.name AS "storeName", w.recorded::text AS "recordedRate", w.current::text AS "currentRate"
-         FROM (${wrongHourly("= ANY($1::text[])")}) w JOIN organization_stores s ON s.id = w.store_id
-         ORDER BY w.id`, [rows.map((r) => r.transferId)])).rows : [];
-      return { transfers: rows.map((t) => ({ ...t, wrongLines: lines.filter((l) => l.transferId === t.transferId).map(({ transferId: _, ...l }) => l) })), page, more: older };
+         FROM (${wrongHourly("= ANY($1::text[])", "$2")}) w JOIN organization_stores s ON s.id = w.store_id
+         ORDER BY w.id`, [rows.map((r) => r.transferId), asOf])).rows : [];
+      return { transfers: rows.map((t) => ({ ...t, wrongLines: lines.filter((l) => l.transferId === t.transferId).map(({ transferId: _, ...l }) => l) })), page, more: older, asOf };
     });
   }
 
