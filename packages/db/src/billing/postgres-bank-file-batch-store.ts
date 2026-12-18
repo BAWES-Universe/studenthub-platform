@@ -126,6 +126,8 @@ interface FactsRow { batch_id: string; command_id: string; format_id: string; fo
 const FACTS = "batch_id, command_id, format_id, format_version, serial, effective_date::text AS effective_date, frozen_by, frozen_at";
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
 interface FreezeRow { batch_id: string; command_id: string; payee_count: number; payees_sha256: string; frozen_by: string; frozen_at: Date }
+/** The banks of a manifest's payees, as the freeze reads them (`$1` is the batch). */
+const PAYEE_BANKS = "SELECT bank_id FROM pay_bank_file_payee_source($1) WHERE bank_id IS NOT NULL";
 const PAYEE = `position, bank_id::text AS "bankId", bank_name AS "bankName", swift_code AS "swiftCode", iban_bank_code AS "ibanBankCode",
   abk_code AS "abkCode", transfer_type AS "transferType", iban, beneficiary_name AS "beneficiaryName"`;
 
@@ -256,6 +258,10 @@ export class PostgresBankFileBatchStore {
       if (!this.#current(batch, transfer)) return { kind: "refused", code: "transfer_changed" };
       // Each person's bank details stay as read until commit, so the database's check sees the same values.
       await client.query("SELECT pay_bank_file_lock_payees($1)", [batchId]);
+      // So do their banks' catalogue names and payment details, which operator admins can edit: an edit waits for the
+      // freeze to commit, or the freeze waits for the edit and copies what it wrote, never a mix the database refuses.
+      await client.query(`SELECT 1 FROM catalogue_items WHERE id IN (${PAYEE_BANKS}) ORDER BY id FOR SHARE`, [batchId]);
+      await client.query(`SELECT 1 FROM catalogue_bank_payment_details WHERE bank_id IN (${PAYEE_BANKS}) ORDER BY bank_id FOR SHARE`, [batchId]);
       const source = (await client.query<Omit<BankFileRenderPayee, "iban"> & { iban: string | null }>(`SELECT ${PAYEE} FROM pay_bank_file_payee_source($1)`, [batchId])).rows;
       const missing = source.filter((p) => p.iban === null).map((p) => p.position);
       if (missing.length) return { kind: "held", code: "payee_missing", positions: missing };
