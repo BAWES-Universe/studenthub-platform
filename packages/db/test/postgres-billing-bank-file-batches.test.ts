@@ -286,6 +286,37 @@ test("BANK_FILE_PAYEES_FREEZE every line's payee is frozen once, all or none, fr
 });
 const C4 = () => randomUUID();
 
+test("BANK_FILE_PAYEES_RACE an admin's edit to a payee's bank name or payment details, open when the freeze starts, is waited for and frozen as written", async () => {
+  await banks();
+  await details("w1", BANK_A, IBAN_1, "Synthetic One");
+  // An edit a bank's reference-data page writes, still open when the freeze starts. It commits only once the freeze is
+  // seen waiting for a lock, or after two seconds, so a failing run never leaves a transaction open.
+  const frozenDuring = async (batchId: string, command: string, sql: string) => {
+    const edit = await pool.connect();
+    try {
+      await edit.query("BEGIN");
+      await edit.query(sql, [BANK_A]);
+      const freeze = batches().freezePayees("fin", batchId, command);
+      freeze.catch(() => undefined);
+      let waited = false;
+      for (let i = 0; i < 100 && !waited; i++) {
+        waited = (await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0].n > 0;
+        if (!waited) await new Promise((r) => setTimeout(r, 20));
+      }
+      await edit.query("COMMIT");
+      assert.equal(waited, true, `the freeze waits for the open edit: ${sql}`);
+      const frozen = await freeze;
+      return frozen.kind === "frozen" ? frozen.payees.payees : assert.fail(JSON.stringify(frozen));
+    } finally { await edit.query("ROLLBACK").catch(() => undefined); edit.release(); }
+  };
+  const nov = await prepared("T-nov", [["L-a", "w1", "10.000"]], C1);
+  assert.deepEqual(await frozenDuring(nov.batchId, C2, "UPDATE catalogue_items SET name='Synthetic Bank A2', normalized_name='synthetic bank a2' WHERE id=$1"),
+    [{ position: 1, ...payeeA1, bankName: "Synthetic Bank A2" }], "the freeze copies the bank's name as the edit committed it");
+  const dec = await prepared("T-dec", [["L-z", "w1", "1.000"]], C3);
+  assert.deepEqual(await frozenDuring(dec.batchId, C5, "UPDATE catalogue_bank_payment_details SET swift_code='SYNTKWK2', abk_code='8' WHERE bank_id=$1"),
+    [{ position: 1, ...payeeA1, bankName: "Synthetic Bank A2", swiftCode: "SYNTKWK2", abkCode: "8" }], "the freeze copies the payment details as the edit committed them");
+});
+
 test("BANK_FILE_PAYEES_REFUSE only a live manifest of a transfer still locked at its version is frozen or rendered", async () => {
   await banks();
   await details("w1", BANK_A, IBAN_1, "Synthetic One");
