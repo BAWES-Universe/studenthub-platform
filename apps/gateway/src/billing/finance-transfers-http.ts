@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
-import { FINANCE_TRANSFER_STATUSES, type BankFileManifestSummaryPage, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage } from "@studenthub/db/billing";
+import { FINANCE_TRANSFER_STATUSES, type BankFileManifestSummaryPage, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage, type WrongHourlyPage } from "@studenthub/db/billing";
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { sessionCookie } from "../recruit/http-common.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
@@ -23,6 +23,8 @@ export const FINANCE_TRANSFERS_PATH = "/finance/transfers";
 export interface FinanceTransferReads {
   list(principalId: string, filter: { status?: CompanyTransferStatus; page?: number }): Promise<FinanceTransferPage | null>;
   transfer(principalId: string, transferId: string): Promise<FinanceTransferDetail | null>;
+  /** Transfers with wrong hourly; optional so a read port without it leaves that page unavailable. */
+  wrongHourly?(principalId: string, filter: { status?: CompanyTransferStatus; page?: number }): Promise<WrongHourlyPage | null>;
 }
 export interface FinanceTransfersHttp {
   viewer(sessionId: string | undefined): Promise<string | undefined>;
@@ -30,6 +32,8 @@ export interface FinanceTransfersHttp {
   transfer(viewer: string, transferId: string): Promise<FinanceTransferDetail | null>;
   /** A-19: one page of a transfer's prepared bank file manifests as Finance's page shows them; null when not the viewer's, or when not wired. */
   manifests(viewer: string, transferId: string, after: string | undefined): Promise<BankFileManifestSummaryPage | null>;
+  /** Transfers with wrong hourly as Finance's page shows them; null when not the viewer's; undefined when not wired. */
+  wrongHourly(viewer: string, filter: { status?: CompanyTransferStatus; page: number }): Promise<WrongHourlyPage | null | undefined>;
 }
 /** The A-19 store's read the bank files page uses; the store itself decides access again. */
 export interface BankFileManifestReads { summaries(principalId: string, transferId: string, after?: string): Promise<BankFileManifestSummaryPage | null> }
@@ -40,6 +44,7 @@ export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore,
     list: (viewer, filter) => ports.reads.list(viewer, filter),
     transfer: (viewer, id) => ports.reads.transfer(viewer, id),
     manifests: async (viewer, id, after) => ports.bankFiles ? ports.bankFiles.summaries(viewer, id, after) : null,
+    wrongHourly: async (viewer, filter) => ports.reads.wrongHourly ? ports.reads.wrongHourly(viewer, filter) : undefined,
   };
 }
 
