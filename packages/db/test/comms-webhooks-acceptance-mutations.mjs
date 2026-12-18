@@ -65,7 +65,8 @@ const mutations = [
  * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the latest).
  * WEBHOOKS_MUT_INTERRUPT (set only by the interruption controls below, for a child copy of this harness) makes the run
  * send itself SIGTERM at one point: `write` (just before the mutant is written), `create` (just before a run's database
- * is created) or `child` (just before a suite child starts). WEBHOOKS_MUT_FAIL_DROP (the cleanup-failure control only)
+ * is created), `child` (just before a suite child starts) or `snapshot` (in a nested control, while the parent takes
+ * its database snapshot before it would start the nested copy). WEBHOOKS_MUT_FAIL_DROP (the cleanup-failure control only)
  * makes a run's database drop fail, so the control can show that such a stop is reported as failed.
  */
 const INTERRUPT = process.env.WEBHOOKS_MUT_INTERRUPT;
@@ -277,11 +278,17 @@ async function harnessDatabases() {
 function nestedHarness(env, check) { return track(nestedOnce(env, check)); }
 async function nestedOnce(env, check) {
   checkpoint();
-  const files = [http, service, store, suiteUrl], originals = files.map((file) => readFileSync(file)), databases = await harnessDatabases();
+  const files = [http, service, store, suiteUrl], originals = files.map((file) => readFileSync(file));
+  interruptAt("snapshot");
+  const databases = await harnessDatabases();
+  // The snapshot awaited the server: a signal may have come meanwhile. Check again right before the copy is started,
+  // so nothing starts once stopping.
+  checkpoint();
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], { env: { ...process.env, ...env }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stderr = "", timedOut = false;
   child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
   child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  if (INTERRUPT) process.stdout.write(`NESTED ${child.pid} starts\n`);
   const killGroup = () => { try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; } };
   const timer = setTimeout(() => { timedOut = true; killGroup(); }, 300_000);
   try {
@@ -316,6 +323,7 @@ function interruptionControl(point) {
     assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
     assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
     assert.equal(/^CHILD /m.test(child.stdout), point === "child", `interrupted at ${point}: ${point === "child" ? "the suite child had started" : "no suite child started after the signal"}`);
+    assert.doesNotMatch(child.stdout, /^NESTED /m, `interrupted at ${point}: no nested harness copy started`);
     assert.deepEqual(child.unchanged, [true, true, true, true], `interrupted at ${point}: every built module is byte-identical to before`);
     assert.deepEqual(await harnessDatabases(), databases, `interrupted at ${point}: no database is left`);
     process.stdout.write(`CONTROL interrupted at ${point}: exit 143, built modules unchanged, no database left\n`);
@@ -324,7 +332,9 @@ function interruptionControl(point) {
 
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "create", "child"].includes(INTERRUPT), `WEBHOOKS_MUT_INTERRUPT must be write, create or child, not ${INTERRUPT}`);
+  assert.ok(["write", "create", "child", "snapshot"].includes(INTERRUPT), `WEBHOOKS_MUT_INTERRUPT must be write, create, child or snapshot, not ${INTERRUPT}`);
+  // `snapshot`: this copy runs one nested control itself and is interrupted while taking its pre-spawn snapshot.
+  if (INTERRUPT === "snapshot") { await interruptionControl("write"); throw new Error("the nested control was not interrupted at its snapshot"); }
   const [, , pattern, file, edits] = mutations[0];
   await mutate(file, edits, () => run(pattern));
   throw new Error(`the run was not interrupted at ${INTERRUPT}`);
@@ -390,7 +400,9 @@ await track((async () => {
   process.stdout.write("CONTROL a CREATE DATABASE that outlives termination fails the cleanup\n");
 })());
 // Interruption controls: a signal while the mutant is written, while a run's database is created, and while a suite child runs.
-for (const point of ["write", "create", "child"]) await interruptionControl(point);
+// `snapshot`: a copy interrupted while its own nested control takes the pre-spawn database snapshot must start no nested
+// copy (no NESTED line) and still stop clean.
+for (const point of ["write", "create", "child", "snapshot"]) await interruptionControl(point);
 // Cleanup-failure control: the run's database drop fails during an interruption. The stop must be reported as failed
 // (exit 1, a line naming the failed drop and the database left), never as a clean interruption. The database it leaves
 // is swept by the nested harness's own cleanup (by the copy's pid).
