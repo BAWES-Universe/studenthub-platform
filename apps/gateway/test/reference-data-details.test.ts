@@ -121,6 +121,13 @@ test("REFD_REFUSED staff, other catalogues, bad values and changed tokens write 
   assert.match(await (await f.post("/reference-data/bank/preview", "admin", bankForm(f.bank.id, { transfer_type: "wire" }))).text(), /Choose a transfer type/, "REFD_REFUSED unknown transfer type");
   assert.match(await (await f.post("/reference-data/currency/preview", "admin", { action: "details", id: f.currency.id, symbol: "KD", decimal_places: "5" })).text(), /Decimal places is a whole number from 0 to 4/, "REFD_REFUSED decimal places range");
   assert.equal((await f.post("/reference-data/bank/preview", "admin", { ...bankForm(f.bank.id), extra: "1" })).status, 400, "REFD_REFUSED an extra field");
+  const { transfer_type: _dropped, ...partial } = bankForm(f.bank.id);
+  const missing = await f.post("/reference-data/bank/preview", "admin", partial);
+  assert.equal(missing.status, 400, "REFD_REFUSED a missing transfer type");
+  assert.doesNotMatch(await missing.text(), /name="intent"/, "REFD_REFUSED a partial set is not signed");
+  const empty = await f.post("/reference-data/bank/preview", "admin", bankForm(f.bank.id, { iban_bank_code: "" }));
+  assert.equal(empty.status, 400, "REFD_REFUSED an empty IBAN bank code");
+  assert.match(await empty.text(), /An IBAN bank code is 4 letters or digits\./, "REFD_REFUSED the empty code is named");
   assert.equal((await f.post("/reference-data/tag/preview", "admin", { action: "details", id: f.tag.id, symbol: "KD", decimal_places: "3" })).status, 400, "REFD_REFUSED details on a catalogue without them");
   assert.equal((await f.post("/reference-data/currency/preview", "admin", bankForm(f.currency.id))).status, 400, "REFD_REFUSED bank fields on a currency");
   assert.equal((await f.post("/reference-data/bank/preview", "admin", bankForm(f.removed.id))).status, 404, "REFD_REFUSED a removed bank");

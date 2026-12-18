@@ -256,6 +256,13 @@ test("REFDET_ACCEPT_REFUSED staff see the details without a form and can't previ
   const swift = await call("/reference-data/bank/preview", "admin", bankValues(id, { swift_code: "NBOK" }));
   assert.deepEqual([swift.status, swift.html.includes("A SWIFT code is 8 or 11 letters and digits")], [400, true], "a bad SWIFT code: refused and named");
   assert.equal((await call("/reference-data/bank/preview", "admin", bankValues(id, { abk_code: "101" }))).status, 400, "an ABK code over 100: refused");
+  // A partial set can't be reviewed: the bank-file payee freeze needs all four codes or none.
+  const partial = bankValues(id);
+  partial.delete("transfer_type");
+  const missing = await call("/reference-data/bank/preview", "admin", partial);
+  assert.deepEqual([missing.status, missing.html.includes("The form was not as expected."), forms(missing.html, "/reference-data/bank/confirm").length], [400, true, 0], "a missing transfer type: refused, nothing signed");
+  const empty = await call("/reference-data/bank/preview", "admin", bankValues(id, { iban_bank_code: "" }));
+  assert.deepEqual([empty.status, empty.html.includes("An IBAN bank code is 4 letters or digits."), forms(empty.html, "/reference-data/bank/confirm").length], [400, true, 0], "an empty IBAN bank code: refused, nothing signed");
   assert.equal((await call("/reference-data/bank/preview", "admin", bankValues(removed))).status, 404, "a removed bank: refused");
   assert.equal((await call(`/reference-data/bank/${id}`, "coadmin")).status, 404, "a company admin: the unknown-path 404");
   assert.equal((await call("/reference-data/bank/preview", "coadmin", bankValues(id))).status, 404, "a company admin's preview: the unknown-path 404");

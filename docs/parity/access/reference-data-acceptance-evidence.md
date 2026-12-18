@@ -138,6 +138,7 @@ The suite is `packages/db/test/postgres-reference-data-details-acceptance.test.t
 - **Refusals** (`REFDET_ACCEPT_REFUSED`):
   - Operator staff see the details but get no details form, and their preview answers 403 "Only an operator admin can change these details."
   - A bad SWIFT code (named on the page) and an ABK code over 100 answer 400. A removed bank answers 404.
+  - A partial set can't be reviewed. A missing transfer type answers 400 "The form was not as expected.", and an empty IBAN bank code answers 400 with its rule's message. Neither signs a review. The bank-file payee freeze (0703) needs all four codes or none, and the table's columns are all NOT NULL. This refusal is layered: the form's exact key set and then the catalogue's value rules each refuse it, so no single mutant can show it, and none is claimed.
   - A company admin gets 404 for the page and the preview.
   - Only the request counter changes, and no details row exists.
   - A gateway without the signing key shows no form, and its preview answers 503.
