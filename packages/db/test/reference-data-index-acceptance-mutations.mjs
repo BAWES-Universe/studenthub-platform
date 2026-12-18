@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
 
 // Access lane A-07 synthetic acceptance: the reference data index page, paging past 50 entries, a gateway without the
 // signing key, and the 503 page, on the real gateway over PostgreSQL. Each mutation rewrites one built module in place,
@@ -34,8 +36,54 @@ const mutations = [
   ["a failing operator check reads as not found", "grants unreadable: index: status", "REFIDX_ACCEPT_UNAVAILABLE", page,
     "navigation.status === 503 ? unavailable(ctx) : plain(ctx, 404)", "plain(ctx, 404)"],
 ];
-const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
-  ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 180_000 });
+/**
+ * One child run of the suite. The suite file runs as the child itself, not under `--test`: a `--test` runner runs it in a
+ * grandchild, which outlives a runner killed by the timeout and could still make a database after the drop below. Its
+ * tests run one at a time, in order. Each child gets a run token of its own (`REFIDX_RUN`, `r` and 10 random hex digits):
+ * the suite names its database `refdata_acceptance_<token>_<pid>_<random>`, and every connection the child opens carries
+ * the application name `refidx_<token>` (PGAPPNAME). The suite drops its database in its after hook, which a child killed
+ * by the timeout never runs; so whatever is left under this child's token afterwards is its own and is dropped here.
+ * Nothing under any other token or name is touched, even from a run on another host whose child had the same pid.
+ */
+const newRun = () => `r${randomBytes(5).toString("hex")}`;
+/**
+ * The child's environment for a run. The application name goes into the child's DATABASE_URL itself (an
+ * application_name already in the URL would win over PGAPPNAME), with every other parameter kept; PGAPPNAME is set too.
+ */
+function runEnv(token, env = {}) {
+  const url = new URL(process.env.DATABASE_URL);
+  url.searchParams.set("application_name", `refidx_${token}`);
+  return { ...process.env, ...env, DATABASE_URL: url.toString(), REFIDX_RUN: token, PGAPPNAME: `refidx_${token}` };
+}
+async function run(pattern) {
+  const token = newRun();
+  const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+    { encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", env: runEnv(token) });
+  await dropRunDatabases(token);
+  return result;
+}
+async function dropRunDatabases(token) {
+  if (!/^r[0-9a-f]{10}$/.test(token)) throw new Error(`not a harness run token: ${token}`);
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL, application_name: "refidx_sweep" });
+  await client.connect();
+  try {
+    // The child is dead, so no new connection of its can start, but its backends may live on: one may be running a
+    // CREATE DATABASE, or hold one the client sent just before it was killed, and either would commit after the sweep
+    // below read pg_database. So first end every backend that carries this run's application name, idle or not, and
+    // every backend running a CREATE DATABASE under this run's token, and wait until none is left. If one will not end,
+    // fail.
+    const creating = `CREATE DATABASE "refdata\\_acceptance\\_${token}\\_%`;
+    let left = 1;
+    for (let i = 0; i < 200 && left > 0; i++) {
+      ({ rowCount: left } = await client.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE (application_name = $1 OR query LIKE $2) AND pid <> pg_backend_pid()`, [`refidx_${token}`, creating]));
+      if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (left > 0) throw new Error(`a backend of run ${token} did not end`);
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`refdata\\_acceptance\\_${token}\\_%`]);
+    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+  } finally { await client.end(); }
+}
 
 /**
  * The #934 classifier, with the expected message pinned. A mutant counts as killed only when the child ran and exited
@@ -78,12 +126,124 @@ async function mutate(file, from, to, work) {
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
 
-const baseline = run();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Kills the child if it still runs and waits at most 5 s for its exit. Returns only once the exit is confirmed; otherwise
+ * it throws, and nothing that relies on the child being gone may run after it.
+ */
+async function reap(child, exited) {
+  if (child.pid === undefined) return; // the spawn failed, so no process ever ran
+  // A refused kill (for example EPERM) emits 'error', not 'exit'; only an 'exit' confirms the child is gone.
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  const gone = await Promise.race([exited.then(() => true), sleep(5_000).then(() => false)]);
+  if (!gone) throw new Error(`control: child ${child.pid} did not exit within 5 s`);
+}
+/**
+ * Harness check of the sweep on a disposable fixture: a child is killed while its CREATE DATABASE is still in flight on
+ * the server, and the sweep must leave nothing of the child's run. The CREATE is held in flight by a session on its
+ * template (PostgreSQL waits up to 5 s for a template's other sessions to leave). Once the child's exit is confirmed, the
+ * hold is released, so the CREATE would commit unless the sweep ends it. The template has its own name, outside the
+ * swept pattern.
+ *
+ * Every exit path, including a failed setup or observation, reaps the child first (bounded, confirmed). Only after a
+ * confirmed exit is the hold released and the run swept; the template is then dropped. If the exit is not confirmed,
+ * the control fails with that error and does not release, sweep or claim a clean teardown. `seen` gets the run's token,
+ * the child's pid, the template's name, and `observed` once the real CREATE was seen in flight. With
+ * `failAfterObserve`, the control fails on purpose right after that observation: that is the failure-path check below.
+ */
+async function inFlightControl({ failAfterObserve = false } = {}, seen = {}) {
+  const url = process.env.DATABASE_URL;
+  const template = seen.template = `refidx_inflight_template_${randomBytes(5).toString("hex")}`;
+  const token = seen.token = newRun();
+  const admin = new pg.Client({ connectionString: url });
+  await admin.connect();
+  let holder, child, exited;
+  try {
+    try {
+      await admin.query(`CREATE DATABASE "${template}"`);
+      const target = new URL(url);
+      target.pathname = `/${template}`;
+      holder = new pg.Client({ connectionString: target.toString() });
+      holder.on("error", () => {});
+      await holder.connect();
+      // The child opens one connection that stays idle and one whose CREATE DATABASE the template hold keeps waiting.
+      // It gives up on its own after 60 s, so even a child nothing kills does not run on.
+      const script = 'const pg = require("pg"); const idle = new pg.Client({ connectionString: process.env.DATABASE_URL }); idle.on("error", () => {}); idle.connect().catch(() => {}); '
+        + 'const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); '
+        + 'c.connect().then(() => c.query(`CREATE DATABASE "refdata_acceptance_${process.env.REFIDX_RUN}_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setTimeout(() => process.exit(0), 60_000);';
+      child = spawn(process.execPath, ["-e", script], { env: runEnv(token, { TEMPLATE: template }), stdio: "ignore" });
+      // Only 'exit' confirms the child is gone; an 'error' (a failed spawn or a refused kill) is recorded, never taken as an exit.
+      exited = new Promise((resolve) => { child.once("exit", resolve); });
+      child.on("error", (error) => { seen.childError = error; });
+      seen.pid = child.pid;
+      const name = `refdata_acceptance_${token}_${child.pid}_inflight`;
+      let waiting = 0;
+      for (let i = 0; i < 200 && waiting === 0; i++) {
+        await sleep(10);
+        ({ rowCount: waiting } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "${name}"%`]));
+      }
+      assert.equal(waiting, 1, "control: the child's CREATE DATABASE is in flight");
+      let open = 0;
+      for (let i = 0; i < 200 && open < 2; i++) {
+        ({ rowCount: open } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE application_name = $1", [`refidx_${token}`]));
+        if (open < 2) await sleep(10);
+      }
+      assert.equal(open, 2, "control: the child's idle connection and its CREATE are both open");
+      seen.observed = true;
+      if (failAfterObserve) throw new Error("control: injected failure after the CREATE was seen in flight");
+      await reap(child, exited);
+      await holder.end(); holder = undefined; // nothing holds the CREATE back any more
+      await dropRunDatabases(token);
+      await sleep(500);
+      const { rowCount: left } = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [name]);
+      assert.equal(left, 0, "control: no database is left under the killed child's run");
+      const { rowCount: running } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()", [`CREATE DATABASE "${name}"%`]);
+      assert.equal(running, 0, "control: no CREATE DATABASE for the killed child is still running");
+    } finally {
+      // Cleanup on every path. reap throws if the child's exit is not confirmed; then nothing below runs except
+      // closing the admin connection, and the control fails with that error.
+      if (child) await reap(child, exited);
+      try { if (holder) await holder.end().catch(() => {}); } finally {
+        try { await dropRunDatabases(token); } finally {
+          await admin.query(`DROP DATABASE IF EXISTS "${template}" WITH (FORCE)`);
+        }
+      }
+    }
+  } finally { await admin.end(); }
+}
+/** Nothing of a control run is left: its child is gone, and no database, template, connection or CREATE under its token remains. */
+async function assertNothingLeft(seen, label) {
+  assert.ok(Number.isInteger(seen.pid) && seen.pid > 0, `${label}: the child started`);
+  assert.throws(() => process.kill(seen.pid, 0), { code: "ESRCH" }, `${label}: the child is gone`);
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  try {
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname = $2",
+      [`refdata\\_acceptance\\_${seen.token}\\_%`, seen.template]);
+    assert.deepEqual(rows, [], `${label}: no database or template is left`);
+    const { rowCount } = await client.query("SELECT 1 FROM pg_stat_activity WHERE (application_name = $1 OR query LIKE $2) AND pid <> pg_backend_pid()",
+      [`refidx_${seen.token}`, `CREATE DATABASE "refdata\\_acceptance\\_${seen.token}\\_%`]);
+    assert.equal(rowCount, 0, `${label}: no connection or CREATE DATABASE of the run is left`);
+  } finally { await client.end(); }
+}
+const passed = {};
+await inFlightControl({}, passed);
+await assertNothingLeft(passed, "control");
+process.stdout.write("CONTROL a child killed during its CREATE DATABASE leaves no database\n");
+// The failure path: the control first sees the real CREATE in flight, then fails on purpose. It must still confirm the
+// child's exit, sweep its run and drop its template.
+const failed = {};
+await assert.rejects(inFlightControl({ failAfterObserve: true }, failed), /control: injected failure after the CREATE was seen in flight/, "failed control: it fails where injected");
+assert.equal(failed.observed, true, "failed control: the real CREATE was in flight before the failure");
+await assertNothingLeft(failed, "failed control");
+process.stdout.write("CONTROL a control that fails after seeing the CREATE in flight leaves no child, database, connection or template\n");
+
+const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 4$/m);
 // Each journey passes on its own, unmutated, so no mutant is counted as killed for state an earlier journey left behind.
 for (const journey of JOURNEYS) {
-  const alone = run(journey);
+  const alone = await run(journey);
   assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${journey} passes alone\n${alone.stdout}${alone.stderr}`);
   assert.match(alone.stdout, /^# pass 1$/m, `${journey} runs exactly one test alone`);
   process.stdout.write(`ALONE ${journey} passes on its own\n`);
@@ -102,6 +262,6 @@ for (const [name, expected, pattern, file, from, to] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}: ${expected}\n`);
 }
-const restored = run();
+const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 process.stdout.write(`${mutations.length}/${mutations.length} reference data index acceptance mutations killed\n`);
