@@ -136,6 +136,11 @@ export interface LegacyHoursReport {
   readonly unexplained: readonly StoredHoursTotals["key"][];
   readonly unreadable: readonly StoredHoursTotals["key"][];
   readonly unusable: number;
+  /**
+   * Every key matches once gaps and adjustments are named, nothing stored was unreadable, and every legacy row had a
+   * readable key. This compares grouped totals per key: two rows with equal seconds could stand in for each other, so it
+   * does not replace the importer's per-reference reconciliation.
+   */
   readonly clean: boolean;
 }
 
@@ -188,6 +193,7 @@ export function compareLegacyHours(legacy: LegacyHoursReading, stored: readonly 
     keys,
     gaps: Object.fromEntries([...gaps].sort(([a], [b]) => a.localeCompare(b)).map(([code, [sessions, seconds]]) => [code, { sessions, seconds }])),
     unexplained, unreadable, unusable: legacy.unusable,
-    clean: unexplained.length === 0 && unreadable.length === 0,
+    // A row whose key cannot be read can never be reconciled, so it keeps the comparison from being clean.
+    clean: unexplained.length === 0 && unreadable.length === 0 && legacy.unusable === 0,
   };
 }

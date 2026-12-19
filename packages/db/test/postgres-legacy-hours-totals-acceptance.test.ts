@@ -45,6 +45,8 @@ const HOURS = [
   hour("h13", null, 20, "2026-10-12 08:00:00", "2026-10-12 09:00:00", 3600, 1), // no candidate at all
   hour("h14", 2, 20, "2026-10-13 10:00:00", "2026-10-13 09:50:00", 600, 1),    // ends before it starts
 ];
+/** The rows with a readable key: what is left once the row without a candidate is disposed of. */
+const USABLE = HOURS.filter((h) => h.candidate_working_hour_uuid !== "h13");
 const SOURCES = {
   candidate: [{ candidate_id: 1, store_id: 10, deleted: 0 }, { candidate_id: 2, store_id: 20, deleted: 0 }],
   candidate_working_hour: HOURS, candidate_work_log_feedback: [], candidate_working_date: [],
@@ -111,7 +113,10 @@ test("HOURS_MATCH legacy's hours and the imported sessions agree per candidate, 
   const r = await report();
   assert.deepEqual(r.unexplained, [], "no unexplained difference");
   assert.deepEqual(r.unreadable, [], "every stored total reads");
-  assert.equal(r.clean, true, "the comparison is clean");
+  assert.equal(r.unusable, 1, "the row without a candidate is counted");
+  // That row can never be reconciled, so only with it set aside (as an operator disposition would) is the comparison clean.
+  const disposed = compareLegacyHours(readLegacyHours(USABLE, LINKS, STORES), await reads.totals(), held);
+  assert.equal(disposed.clean, true, "the comparison is clean");
   assert.deepEqual(row(r, key("1", "10", "2026-10", "approved")), { key: key("1", "10", "2026-10", "approved"), legacy: t(3, 10800), gaps: t(0, 0),
     totalTimeAdjustment: -3600, expected: t(3, 14400), stored: t(3, 14400), matches: true }, "candidate 1's approved October: legacy's sum, the null total named, the store's times");
   assert.deepEqual(row(r, key("1", "10", "2026-10", "rejected")), { key: key("1", "10", "2026-10", "rejected"), legacy: t(1, 3000), gaps: t(0, 0),
@@ -134,6 +139,9 @@ test("HOURS_GAPS_NAMED every row the work store does not hold is a named gap by 
   const bare = await report([]);
   assert.equal(bare.clean, false, "without the importer's reasons the comparison is not clean");
   assert.deepEqual(bare.unexplained, [key("2", "10", "2026-10", "approved"), key("2", "20", "2026-10", "approved")], "the importer's holds surface as unexplained keys");
+  // The fixture's row with no candidate is counted, and keeps a comparison that otherwise agrees from being clean.
+  const alone = compareLegacyHours(readLegacyHours([HOURS.find((h) => h.candidate_working_hour_uuid === "h13")!], LINKS, STORES), [], []);
+  assert.deepEqual([alone.unexplained, alone.unusable, alone.clean], [[], 1, false], "a row without a readable key is never clean");
 });
 
 test("HOURS_DRIFT stored seconds that differ, or a store mapped from two legacy stores, are unexplained", async () => {
@@ -142,7 +150,7 @@ test("HOURS_DRIFT stored seconds that differ, or a store mapped from two legacy 
   assert.deepEqual(shifted.unexplained, [key("1", "10", "2026-11", "approved")], "a minute missing from the stored seconds alone is unexplained");
   // A second legacy store mapped to store 10: its sessions can no longer be read back to one legacy store.
   await pool.query("INSERT INTO legacy_id_maps(legacy_table,legacy_id,entity,platform_id,outcome,digest) VALUES ('store','11','store',$1,'merged',$2)", [store10, "b".repeat(64)]);
-  const ambiguous = await report();
+  const ambiguous = compareLegacyHours(readLegacyHours(USABLE, LINKS, STORES), await reads.totals(), held);
   assert.equal(ambiguous.clean, false, "an ambiguous store map is never clean");
   assert.deepEqual(ambiguous.unexplained.filter((k) => k.legacyStoreId === null).map((k) => `${k.month} ${k.status}`),
     ["2026-10 approved", "2026-10 pending", "2026-10 rejected", "2026-11 approved"], "a store mapped from two legacy stores reads as no store, and never matches by chance");

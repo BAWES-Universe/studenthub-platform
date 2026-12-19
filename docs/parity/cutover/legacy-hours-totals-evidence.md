@@ -16,7 +16,7 @@ The importer plans legacy `candidate_working_hour` rows into the work store usin
   - with the oracle's own code when legacy's row shows it: `no_person`, `no_store`, `open_session`, `bad_row` or `duplicate_ref`;
   - otherwise with the importer's code, as `held:<code>`.
 
-  For rows the store does hold, where legacy's `total_time` differs from the time between start and end, the difference is a named adjustment, `total_time_differs`. Any key still unequal after that is unexplained, and the comparison is not clean.
+  For rows the store does hold, where legacy's `total_time` differs from the time between start and end, the difference is a named adjustment, `total_time_differs`. Any key still unequal after that is unexplained, and the comparison is not clean. A legacy row whose key cannot be read also keeps the comparison from being clean. Clean means the grouped totals agree per key. Two rows with equal seconds could stand in for each other, so this check adds to the importer's per-reference reconciliation and does not replace it.
 
 ## Fixture
 
@@ -39,17 +39,18 @@ The fixture has candidates 1 and 2 linked and candidate 3 never linked. Stores 1
   - the importer writes exactly the seven sessions it can;
   - the stored totals, read alone, are the expected literals, with the native hour left out;
   - legacy's rows follow the month, null and unusable rules;
-  - the comparison is clean, and two keys show legacy, the adjustment, expected and stored exactly.
+  - with no unexplained key, the row without a candidate still keeps the comparison from being clean; set aside, as an operator disposition would, the comparison is clean, and two keys show legacy, the adjustment, expected and stored exactly.
 - **`HOURS_GAPS_NAMED`** checks the gaps:
   - the gaps by reason are `bad_row`, `duplicate_ref`, `held:two_stores_one_day`, `no_person`, `no_store`, `open_session` and `total_time_differs`, each with its rows and seconds;
-  - without the importer's held list, the two keys the importer alone can explain are unexplained.
+  - without the importer's held list, the two keys the importer alone can explain are unexplained;
+  - a row without a readable key keeps an otherwise agreeing comparison from being clean.
 - **`HOURS_DRIFT`** checks that two kinds of drift are reported:
   - a minute missing from the stored seconds alone is unexplained;
   - a store mapped from two legacy stores reads as no store and is never clean.
 
 ## Mutations
 
-The harness is `packages/db/test/legacy-hours-totals-acceptance-mutations.mjs`, in the owned-run shape. A mutant counts as killed only when the named test fails by its pinned assertion. On local PostgreSQL 17, 11 of 11 mutants are killed:
+The harness is `packages/db/test/legacy-hours-totals-acceptance-mutations.mjs`, in the owned-run shape. A mutant counts as killed only when the named test fails by its pinned assertion. On local PostgreSQL 17, 12 of 12 mutants are killed:
 
 - **Oracle:**
   - reading a null `total_time` as the session's time;
@@ -57,7 +58,8 @@ The harness is `packages/db/test/legacy-hours-totals-acceptance-mutations.mjs`, 
   - ignoring the importer's held list;
   - dropping the `total_time` adjustment;
   - failing to name an open session, an unlinked candidate, an unmapped store, or a shared id;
-  - comparing session counts only.
+  - comparing session counts only;
+  - reporting clean with a row whose key cannot be read.
 - **Reader:**
   - counting hours logged in StudentHub as legacy's;
   - reading a store mapped from two legacy stores as one.

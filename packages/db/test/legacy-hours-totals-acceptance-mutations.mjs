@@ -24,6 +24,7 @@ const mutations = [
   ["fail to see an unlinked candidate", G, oracle, "!links.has(candidate) ? \"no_person\"", "false ? \"no_person\"", GAPS],
   ["fail to see an unmapped store", G, oracle, "!stores.has(store) ? \"no_store\"", "false ? \"no_store\"", GAPS],
   ["fail to see an id two rows share", G, oracle, "(seen.get(uuid) ?? 0) > 1 ? \"duplicate_ref\"", "false ? \"duplicate_ref\"", GAPS],
+  ["report clean with a row whose key cannot be read", G, oracle, " && legacy.unusable === 0", "", "a row without a readable key is never clean"],
   ["compare session counts only", D, oracle, " && expected.seconds === s.stored[1]", "", "a minute missing from the stored seconds alone is unexplained"],
   ["count hours logged in StudentHub as legacy's", M, reader, "s.source = 'import' AND ", "", "the stored hours: start to end"],
   ["read a store mapped from two legacy stores as one", D, reader, "CASE WHEN count(*) = 1 THEN min(legacy_id) END AS legacy_id FROM legacy_id_maps",
