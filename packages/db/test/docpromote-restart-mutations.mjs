@@ -19,7 +19,7 @@ const cli = built("tools/legacy-import/src/m4-cli.js");
 const store = built("packages/private-documents/src/legacy-promotion.js");
 const suiteUrl = built("packages/db/test/postgres-import-docpromote-restart.test.js");
 const suite = fileURLToPath(suiteUrl);
-const PARTIAL = "DOCPROMOTE_RESTART_PARTIAL", KILLED = "DOCPROMOTE_RESTART_KILLED", STALE = "DOCPROMOTE_RESTART_STALE";
+const PARTIAL = "DOCPROMOTE_RESTART_PARTIAL", KILLED = "DOCPROMOTE_RESTART_KILLED", READLOST = "DOCPROMOTE_RESTART_READLOST", STALE = "DOCPROMOTE_RESTART_STALE";
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
   // A failed run names its cause and counts the pairs handled before it.
@@ -27,6 +27,9 @@ const mutations = [
     [['const lost = target.lost() || (error instanceof Error && error.message === "m4.writerLost");', "const lost = false;"]]],
   ["the walk goes on promoting after the writer is lost", "no pair is handed to the promotion after the writer is lost", KILLED, cli,
     [['                if (!await target.stillHeld())\n                    throw new Error("m4.writerLost");\n                handled++;', "                handled++;"]]],
+  ["a pair whose staged read outlived the writer still goes to the promotion", "the pair whose read outlived the writer is never handed to the promotion", READLOST, cli,
+    [['                if (!await target.stillHeld())\n                    throw new Error("m4.writerLost");\n                const outcome = await promoter.promote(',
+      "                const outcome = await promoter.promote("]]],
   ["a failed run counts nothing", "the failed receipt counts the pairs handled before it", PARTIAL, cli,
     [["    catch (error) {\n        bind(base, counts());", "    catch (error) {\n        bind(base, { ...counts(), handled: 0 });"]]],
   // Only one writer, and one receipt per invocation name.
@@ -570,7 +573,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 3$/m);
+assert.match(baseline.stdout, /^# pass 4$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -625,7 +628,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} docpromote restart mutations killed\n`);
 }
 main().catch((error) => {

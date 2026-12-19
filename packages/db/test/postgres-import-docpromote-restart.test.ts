@@ -22,11 +22,12 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // docpromote inside this test process and runs it again with a fresh M4_INVOCATION against the same accepted copy, as
 // docs/lanes/cutover/PLAN.md tells the operator to:
 //   - a docpromote that fails part way (a person's promotion throws an error the CLI does not map, or the one writer
-//     session is terminated between two pairs) exits 1 with a `failed` receipt whose counts are the pairs handled
+//     session is terminated between two pairs or while a pair's staged read is awaited) exits 1 with a `failed` receipt whose counts are the pairs handled
 //     before it, holds exactly those pairs' promotions (each person commits on their own), and leaves no session in
 //     the fixture database holding the writer lock. A lost writer stops the walk at the next pair with
 //     `m4.writerLost`: the promotion commits on the document store's own sessions, so without that check it would go
-//     on promoting with no writer lock;
+//     on promoting with no writer lock. The check runs again after each staged read, so a writer lost while a read
+//     is awaited never hands that pair to the promotion either;
 //   - a stuck writer that still holds the one-writer lock makes the next docpromote refuse with `writerBusy` (exit 2)
 //     and change nothing; reusing that run's invocation name is refused and leaves its receipt as it was;
 //   - the re-run promotes only the pairs still pending, and the whole database, the live bucket and the staging bucket
@@ -246,7 +247,7 @@ function cliOn(t: TestContext, db: Db) {
   const legacyBucket: LegacyObjectReader = {
     read: async (key, max) => { const o = world.objects.get(key); return !o ? { kind: "missing" } : o.length > max ? { kind: "tooLarge" } : { kind: "found", bytes: Buffer.from(o) }; },
   };
-  const run = async (mode: string, opts: { extra?: Record<string, string>; wrap?: PromoterWrap; invocation?: string } = {}) => {
+  const run = async (mode: string, opts: { extra?: Record<string, string>; wrap?: PromoterWrap; invocation?: string; onStagingRead?: () => Promise<void> } = {}) => {
     const invocation = opts.invocation ?? randomUUID();
     const d: CliDeps = {
       env: { M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: REVISION, M4_ARTIFACT_DIGEST: ARTIFACT, M4_TARGET_ID: TARGET_ID,
@@ -264,7 +265,8 @@ function cliOn(t: TestContext, db: Db) {
       // Every CLI connection is to this database, or the run fails.
       target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), "unused-operator", { digest: Buffer.alloc(32, 1), civilId: Buffer.alloc(32, 2) }),
       bucket: () => legacyBucket,
-      staging: () => staging.staging,
+      // A hook awaited inside each staged object read, for the journey that loses the writer while a read is awaited.
+      staging: () => (opts.onStagingRead ? { ...staging.staging, read: async (k, m, signal) => { await opts.onStagingRead!(); return staging.staging.read(k, m, signal); } } : staging.staging),
       promoter: (e) => {
         const partitions = new PostgresDocumentPartitions(db.own(e.M4_DATABASE_URL));
         const promotion = new LegacyDocumentPromotion({ partitions, objects: live.live, orgId: LIVE.org, now: () => Date.parse(NOW) });
@@ -401,6 +403,29 @@ const LEFT_OUT: Record<string, string[]> = {
   "public.civil_id_ocr_jobs": ["created_at", "id", "not_before", "updated_at"],
   "public.legacy_document_promotions": ["invocation", "promoted_at"],
 };
+
+test("DOCPROMOTE_RESTART_READLOST: m4 docpromote, a writer session terminated while the fourth pair's staged read is awaited ends failed with writerLost, never hands that pair to the promotion, and a plain re-run converges on an uninterrupted twin", { timeout: 240_000 }, async (t) => {
+  const theTwin = await twin(t);
+  const { db, cli, accepted } = await staged(t, "dprsread");
+  const before = await exact(db.pool);
+
+  // Run 1: three pairs are promoted. The fourth pair passes the writer check, then its staged read is held while the
+  // session holding the writer lock is terminated; the read then returns the right bytes.
+  let reads = 0, calls = 0;
+  let killedAt: Awaited<ReturnType<typeof terminateWriter>> | undefined;
+  const first = await cli.run("docpromote", { extra: accepted,
+    onStagingRead: async () => { if (++reads === 4) killedAt = await terminateWriter(db.pool); },
+    wrap: (p) => ({ ...p, promote: async (...a) => { calls++; return p.promote(...a); } }) });
+  assert.deepEqual([killedAt?.terminated, killedAt?.gone], [true, true], "the writer-lock holder was terminated during the fourth read and its session is gone");
+  const r1 = first.receipt();
+  assert.deepEqual([first.exit, r1.status, r1.code], [1, "failed", "m4.writerLost"], "run 1 ends failed with writerLost");
+  assert.deepEqual([reads, calls, r1.docPromotion!.handled, r1.docPromotion!.rules.promoted], [4, 3, 4, 3], "the pair whose read outlived the writer is never handed to the promotion");
+  assert.deepEqual(await promotedPairs(db.pool), WALK.slice(0, 3), "exactly the three pairs promoted before the loss are held");
+  assert.deepEqual(changedTables(before, await exact(db.pool)), PROMOTION_TABLES);
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "no session in the fixture database holds the writer lock");
+
+  await converges(db, cli, accepted, theTwin, PAIRS - 3);
+});
 
 test("DOCPROMOTE_RESTART_STALE: m4 docpromote, a stuck writer holding the writer lock makes the next docpromote refuse writerBusy and change nothing; that run's invocation name is refused; a fresh name converges on an uninterrupted twin", { timeout: 240_000 }, async (t) => {
   const theTwin = await twin(t);

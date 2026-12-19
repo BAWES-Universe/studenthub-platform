@@ -6,16 +6,18 @@ This is synthetic evidence that M-2 document promotion through the operator CLI 
 
 The promotion step (`packages/private-documents/src/legacy-promotion.ts`) commits on the document store's own sessions (`PostgresDocumentPartitions`), not on the CLI's writer session. Unlike `promote`, where a lost writer session kills the promotion in flight, a `docpromote` whose writer session was terminated went on promoting every remaining pair of its batch, with no writer lock held, and then failed with the generic `m2.promote`. Another writer could have claimed the lock in that time. Each person's promotion still rechecks its ledger row under the person's lock, so nothing was promoted twice, but the one-writer rule did not hold.
 
-`tools/legacy-import/src/m4-cli.ts` now checks the writer lock (`target.stillHeld()`) before each pair. Once it is lost, no further pair is handed to the promotion, and the run fails `m4.writerLost` whatever error the walk then meets (the same code as every other write mode). A promotion already in flight when the session dies can still commit; it is one person's own transaction and is recorded, so the re-run skips it. The mutant that removes the check is the code on `main` before this change, and the `KILLED` journey kills it. No store, migration or other mode changed.
+`tools/legacy-import/src/m4-cli.ts` now checks the writer lock (`target.stillHeld()`) before each pair and again after that pair's staged read (which can take up to 60 s), just before the pair goes to the promotion (the second check after GPT review 6422622080). Once it is lost, no further pair is handed to the promotion, and the run fails `m4.writerLost` whatever error the walk then meets (the same code as every other write mode).
+
+**Remaining window.** The lock is not fenced inside the promotion's own transaction (it runs on the document store's sessions). A lock lost between the last check and that transaction's commit lets that one pair commit. It is one person's own transaction, rechecked under the person's lock against the ledger (`legacy_document_promotions`) and recorded, so it is never promoted twice, and the re-run skips it. Fencing inside the transaction would need the promotion to hold or check the advisory lock on its own session, which it cannot: the lock belongs to the writer session. The mutant that removes the check is the code on `main` before this change, and the `KILLED` journey kills it. No store, migration or other mode changed.
 
 ## What runs
 
 1. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
 2. **Named reviewer:** GPT Dot (#393).
-3. **Real code paths:** each run is `main` from `tools/legacy-import/src/m4-cli.ts` with injected deps: a synthetic legacy reader and in-memory legacy, staging and live buckets for the doccheck and doccopy that come first, `postgresTarget(db.own(url), ...)`, and the real `LegacyDocumentPromotion` over `PostgresDocumentPartitions(db.own(url))`. The interruption is a wrapped promoter that throws, or the termination of the one session that holds the writer lock.
+3. **Real code paths:** each run is `main` from `tools/legacy-import/src/m4-cli.ts` with injected deps: a synthetic legacy reader and in-memory legacy, staging and live buckets for the doccheck and doccopy that come first, `postgresTarget(db.own(url), ...)`, and the real `LegacyDocumentPromotion` over `PostgresDocumentPartitions(db.own(url))`. The interruption is a wrapped promoter that throws, or the termination of the one session that holds the writer lock (after a promotion, or inside an awaited staged read).
 4. **What PLAN says** (`docs/lanes/cutover/PLAN.md`, "Run (`m4 docpromote`)" and operator step 11), and what the suite holds the CLI to:
    - Each person commits on their own, so a re-run takes only the rest. While it exits 3, or after it fails, it is run again with a fresh `M4_INVOCATION` and the same accepted copy.
-   - It takes the one-writer lock (`writerBusy`, exit 2, before any promotion), and (new) stops at the next pair with `m4.writerLost` once that lock is lost.
+   - It takes the one-writer lock (`writerBusy`, exit 2, before any promotion), and (new) stops with `m4.writerLost` once that lock is lost, before the next pair and before a pair whose staged read outlived the lock.
    - A reused invocation name is refused (exit 2).
    - The receipt holds counts per outcome only, never a principal or legacy id.
 5. **Database scope:** every database, interrupted or twin, is its own (`helpers/isolated-import-database`, prefix `import_dry_run_`). It is created on the `DATABASE_URL` server, migrated, and proven fresh. The CLI and the promotion's document store connect only through `own(url)`, which refuses any other database. The drop is registered the moment the database exists. Both databases in a journey are seeded the same way: the staging marker with a fixed target id and both document destinations, four synthetic candidates with nine admitted documents (0: photo, CV and civil ID front; 1 to 3: photo and CV), doccheck and doccopy through the CLI with fixed invocation names and a fixed mirror generation, then four fixed principals linked in `legacy_account_links`.
@@ -48,7 +50,12 @@ Every journey runs a twin first: the same doccheck, doccopy, links and one unint
    - Exactly those three pairs are promoted. Only the seven promotion tables changed.
    - The re-run promotes the other six and converges.
    - The left-out columns of the seven promotion tables are asserted by name.
-3. **`DOCPROMOTE_RESTART_STALE`:**
+3. **`DOCPROMOTE_RESTART_READLOST`:**
+   - Three pairs are promoted. The fourth pair passes the writer check; then, while its staged read is awaited, the session holding the writer lock is terminated (and is gone before the read returns the right bytes).
+   - Run 1 exits 1 with `failed` and `m4.writerLost`. Four reads, three promotion calls: the receipt counts four handled and three promoted. The pair whose read outlived the writer is never handed to the promotion.
+   - Exactly the three earlier pairs are promoted. Only the seven promotion tables changed.
+   - The re-run promotes the other six and converges.
+4. **`DOCPROMOTE_RESTART_STALE`:**
    - Another session of the fixture database holds the writer lock, as a stuck writer would.
    - The next `docpromote` is refused `writerBusy` (exit 2), and no row and no live object changes.
    - That session then ends, which releases the advisory lock. Retrying with the refused run's invocation name is refused (exit 2). The earlier receipt is left byte for byte, and nothing is written.
@@ -91,6 +98,7 @@ An interrupted harness (SIGINT or SIGTERM) leaves no built module mutated and no
 | --- | --- | --- |
 | a lost writer is reported as a plain promotion failure | KILLED | run 1 ends failed with writerLost |
 | the walk goes on promoting after the writer is lost (the code before this change) | KILLED | no pair is handed to the promotion after the writer is lost |
+| a pair whose staged read outlived the writer still goes to the promotion (no recheck after the read) | READLOST | the pair whose read outlived the writer is never handed to the promotion |
 | a failed run counts nothing | PARTIAL | the failed receipt counts the pairs handled before it |
 | docpromote goes on when the writer lock is held elsewhere | STALE | a held writer lock refuses before any promotion |
 | a used invocation name runs again | STALE | a reused invocation name is refused |
@@ -103,8 +111,8 @@ An interrupted harness (SIGINT or SIGTERM) leaves no built module mutated and no
   - It is named `postgres-*`, so `npm run test:db` runs it in the serial lane.
   - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
 - Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
-  - The whole file passed: 3 of 3.
-  - The mutation harness killed 7 of 7, with every control passing.
+  - The whole file passed: 4 of 4.
+  - The mutation harness killed 8 of 8, with every control passing.
   - No `import_dry_run_` or `dprs_` database was left on the server afterwards.
 - The M-2 dry run (`postgres-import-m2-dry-run.test.ts`) still passes with the changed CLI.
 - Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
