@@ -17,7 +17,7 @@ const M = "HOURS_MATCH", G = "HOURS_GAPS_NAMED", D = "HOURS_DRIFT";
 const GAPS = "each gap by reason, with its rows and seconds";
 const mutations = [
   ["read a null total_time as the session's time", M, oracle, "legacySeconds: total ?? 0", "legacySeconds: total ?? timeSeconds ?? 0", "a null total_time adds nothing to legacy's sum"],
-  ["read legacy's Kuwait times as UTC", M, oracle, "h - 3, mi, s", "h, mi, s", "a session is in its start's Kuwait month"],
+  ["read legacy's Kuwait times as UTC", M, oracle, "((h - 3) * 3600", "(h * 3600", "a session is in its start's Kuwait month"],
   ["ignore the importer's held list", M, oracle, "(held.has(r.legacyRef) ?", "(false ?", "no unexplained difference"],
   ["drop the total_time adjustment", M, oracle, "s.adjust += r.legacySeconds - r.timeSeconds;", "", "no unexplained difference"],
   ["fail to name an open session", G, oracle, ": openEnd ? \"open_session\"", ": false ? \"open_session\"", GAPS],
@@ -25,6 +25,11 @@ const mutations = [
   ["fail to see an unmapped store", G, oracle, "!stores.has(store) ? \"no_store\"", "false ? \"no_store\"", GAPS],
   ["fail to see an id two rows share", G, oracle, "(seen.get(uuid) ?? 0) > 1 ? \"duplicate_ref\"", "false ? \"duplicate_ref\"", GAPS],
   ["report clean with a row whose key cannot be read", G, oracle, " && legacy.unusable === 0", "", "a row without a readable key is never clean"],
+  ["accept year 0000", D, oracle, "if (y === 0 || mo < 1", "if (mo < 1", "a start in year 0000 is unusable"],
+  ["read year 0050 as 1950", D, oracle, "day.setUTCFullYear(y, mo - 1, d);", "day.setTime(Date.UTC(y, mo - 1, d));",
+    "year 0050 is read as written, and a total_time past the 32-bit column is a bad row"],
+  ["accept any safe total_time", D, oracle, " && n >= -2_147_483_648 && n <= 2_147_483_647 ? n", " ? n",
+    "year 0050 is read as written, and a total_time past the 32-bit column is a bad row"],
   ["compare session counts only", D, oracle, " && expected.seconds === s.stored[1]", "", "a minute missing from the stored seconds alone is unexplained"],
   ["count hours logged in StudentHub as legacy's", M, reader, "s.source = 'import' AND ", "", "the stored hours: start to end"],
   ["read a store mapped from two legacy stores as one", D, reader, "CASE WHEN count(*) = 1 THEN min(legacy_id) END AS legacy_id FROM legacy_id_maps",

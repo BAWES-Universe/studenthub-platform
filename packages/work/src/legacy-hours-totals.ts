@@ -65,21 +65,28 @@ function kuwaitMillis(v: unknown): number | undefined {
   const m = typeof v === "string" ? /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(v.trim()) : null;
   if (!m) return undefined;
   const [y, mo, d, h, mi, s] = m.slice(1).map(Number) as [number, number, number, number, number, number];
-  if (mo < 1 || mo > 12 || h > 23 || mi > 59 || s > 59) return undefined;
-  const ms = Date.UTC(y, mo - 1, d, h - 3, mi, s);
-  // Reject a day the month does not have (Date.UTC would roll it over).
-  return new Date(Date.UTC(y, mo - 1, d)).getUTCDate() === d ? ms : undefined;
+  // Year 0000 is no date (the work mapper refuses it too).
+  if (y === 0 || mo < 1 || mo > 12 || h > 23 || mi > 59 || s > 59) return undefined;
+  // setUTCFullYear keeps the year as written (Date.UTC would read 0050 as 1950).
+  const day = new Date(0);
+  day.setUTCFullYear(y, mo - 1, d);
+  // Reject a day the month does not have (it would roll over).
+  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) return undefined;
+  return day.getTime() + ((h - 3) * 3600 + mi * 60 + s) * 1000;
 }
 const monthOf = (ms: number) => new Date(ms + 3 * 3_600_000).toISOString().slice(0, 7);
 function statusOf(v: unknown): LegacyHourStatus | undefined {
   const n = typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v) : v;
   return typeof n === "number" && Number.isInteger(n) ? STATUSES[n] : undefined;
 }
-/** `total_time` as SQL's SUM reads it: a whole number of seconds, or null (adds nothing); anything else is unreadable. */
+/**
+ * `total_time` as SQL's SUM reads it: a whole number of seconds within legacy's signed 32-bit column, or null (adds
+ * nothing); anything else is unreadable, so the adjustment arithmetic always stays exact.
+ */
 function totalTimeOf(v: unknown): number | null | undefined {
   if (v === null || v === undefined) return null;
   const n = typeof v === "number" ? v : typeof v === "string" && /^-?\d+$/.test(v.trim()) ? Number(v) : NaN;
-  return Number.isSafeInteger(n) ? n : undefined;
+  return Number.isSafeInteger(n) && n >= -2_147_483_648 && n <= 2_147_483_647 ? n : undefined;
 }
 
 /** Legacy's working hours per row, straight from the raw rows, with the account links and store map the importer uses. */
