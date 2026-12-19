@@ -64,7 +64,7 @@ const mutations = [
  * write is synchronous on Linux) before that run's suite child can make any database; its owner sweeps exactly those names.
  * DOCCOPY_MUT_INTERRUPT (set only by the interruption controls below, for a child copy of this harness) makes the run
  * send itself SIGTERM at one point: `write` (just before the mutant is written) or `child` (just before a suite child
- * starts); `none` runs the first mutant with no signal (the timeout control), `full` the same against the whole suite. DOCCOPY_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show
+ * starts); `none` runs the first mutant with no signal (the timeout control); `hold` runs it against its journey and then stays alive with the mutant still written until its owner kills it (the stalled-probe control). DOCCOPY_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show
  * that such a stop is reported as failed.
  */
 const INTERRUPT = process.env.DOCCOPY_MUT_INTERRUPT;
@@ -201,7 +201,8 @@ async function dropRunDatabases(runName) {
     }
     if (left > 0) throw new Error(`a CREATE DATABASE for run ${runName} did not end`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`dcrs\\_${runName}${tail}%`]);
-    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+    // Quoted as an identifier: the prefix filter bounds which names are swept, not what characters they hold.
+    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname.replaceAll('"', '""')}" WITH (FORCE)`);
   });
 }
 
@@ -311,8 +312,8 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  *   database under those names is swept (never a prefix another run could share).
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what the sweep dropped.
  */
-function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls)); }
-async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls) {
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, probeDeadlineMs } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, probeDeadlineMs)); }
+async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, probeDeadlineMs) {
   checkpoint();
   const originals = harnessFiles.map((f) => readFileSync(f));
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
@@ -393,6 +394,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
         if (probeFails) throw new Error("control: the observation fails");
         // The stalled-probe control: a probe that never answers (as a stalled server would).
         probes++;
+        // The stalled-probe control's own deadline starts here, inside the probe, apart from the startup bound.
+        if (probeStalls && probeDeadlineMs !== undefined) { clearTimeout(deadline); deadline = setTimeout(kill, probeDeadlineMs); }
         const probe = probeStalls ? new Promise(() => {}) : harnessDatabases();
         const names = await Promise.race([probe, released.then(() => [])]);
         if (names.some(ours)) { kill(); continue; }
@@ -475,7 +478,9 @@ async function observationControl() {
  */
 async function stalledProbeControl() {
   const before = harnessFiles.map(sha);
-  const child = await ownedHarness({ DOCCOPY_MUT_INTERRUPT: "full" }, { killMidSuite: true, probeStalls: true, timeoutMs: 8_000 });
+  // A generous bound for startup; the 8 s deadline is armed only once the owner is inside the stalled probe, and the copy
+  // holds until it is killed, so the kill is always the deadline's (CodeRabbit 4988437518).
+  const child = await ownedHarness({ DOCCOPY_MUT_INTERRUPT: "hold" }, { killMidSuite: true, probeStalls: true, timeoutMs: 120_000, probeDeadlineMs: 8_000 });
   // The failure point was reached: the copy's suite child had started and the owner was inside a probe that never answered.
   assert.match(child.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "a stalled probe: the copy's suite child had started");
   assert.equal(child.probes, 1, "a stalled probe: the owner entered exactly one probe, which never answered");
@@ -511,7 +516,7 @@ async function exactNameControlOnce() {
   try {
     await withClient("the exact-name control's teardown", async (client) => {
       for (const d of [own, other]) {
-        try { await client.query(`DROP DATABASE IF EXISTS "${d}" WITH (FORCE)`); } catch (error) { teardown.push(`drop of ${d}: ${error.message}`); }
+        try { await client.query(`DROP DATABASE IF EXISTS "${d.replaceAll('"', '""')}" WITH (FORCE)`); } catch (error) { teardown.push(`drop of ${d}: ${error.message}`); }
       }
     });
   } catch (error) { teardown.push(error.message); }
@@ -561,11 +566,16 @@ async function boundControls() {
 
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "child", "none", "full"].includes(INTERRUPT), `DOCCOPY_MUT_INTERRUPT must be write, child, none or full, not ${INTERRUPT}`);
+  assert.ok(["write", "child", "none", "hold"].includes(INTERRUPT), `DOCCOPY_MUT_INTERRUPT must be write, child, none or hold, not ${INTERRUPT}`);
   const [, , pattern, file, edits] = mutations[0];
-  // `full` runs the first mutant against the whole suite twice (this suite is short: one run ends in about 8 s), so the
-  // copy is still mid-suite at the stalled-probe control's 8 s deadline.
-  await mutate(file, edits, async () => (INTERRUPT === "full" ? (await run(undefined), run(undefined)) : run(pattern)));
+  // `hold` runs the first mutant against its journey, then stays alive with the mutant written until its owner kills it,
+  // so the stalled-probe control's deadline always finds it running, however quickly the suite ends.
+  await mutate(file, edits, async () => {
+    const result = await run(pattern);
+    // A pending promise alone does not keep Node alive: the interval does, until the owner kills the group.
+    if (INTERRUPT === "hold") await new Promise(() => { setInterval(() => undefined, 60_000); });
+    return result;
+  });
   throw new Error(`the run was not interrupted at ${INTERRUPT}`);
 }
 const baseline = await run();
