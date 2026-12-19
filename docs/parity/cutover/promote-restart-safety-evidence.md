@@ -56,6 +56,21 @@ Every journey runs a twin first: the same plan, keycheck, write, links and one u
 
 Each child run gets a name of its own (`PROMOTE_RESTART_RUN`), and the suite names every database it makes `prrs_<run name>_...`. The child is the suite file itself, not a `--test` runner, and is killed with SIGKILL at its 300 s timeout. After every child, the harness first ends any backend still running a `CREATE DATABASE` under that run name and waits until none is left, then drops whatever is left under that run name, and nothing else (the same cleanup as `recruit-cli-restart-mutations.mjs`).
 
+An interrupted harness (SIGINT or SIGTERM) leaves no built module mutated and no database behind, using the pattern of `comms-webhooks-acceptance-mutations.mjs`:
+- Each mutant's restore is armed before its bytes are written, and the write is synchronous.
+- The handler sets a `stopping` flag that every step checks before starting anything new. It then puts the module back, waits for the run under way to sweep its databases, and verifies the cleanup: no cleanup step failed, the module holds its original bytes, and no database is left under any of the harness's run names.
+- It then exits 130 (SIGINT) or 143 (SIGTERM). If any cleanup step failed, it prints what failed and exits 1.
+- Interruption controls run a copy of the harness that signals itself just before a mutant is written, and again just before a suite child starts. Each copy must exit 143 with every built module byte-identical and no database left.
+- A cleanup-failure control (a sweep that fails during an interruption) must exit 1 with a line naming the failed sweep, never 143.
+- Every copy those controls run is owned whole by the outer harness (`ownedHarness`, after GPT review 6419217111 on #1090), because a copy killed at its timeout cannot clean up after itself:
+  - The copy is started detached as the leader of its own process group, and its suite child stays in that group. At the timeout, or when the outer harness is stopping, the whole group gets SIGKILL and must be gone before cleanup.
+  - The outer harness reads the built modules' original bytes before starting the copy, and puts back any that differ afterwards.
+  - The copy's run names all start with a scope of its own (`PROMOTE_MUT_SCOPE`), and everything under that scope is swept afterwards.
+- That ownership runs on every exit after the spawn (GPT review 6419848553): whatever the owner's own watch of the copy does, an error included, is caught first, then the kill, reap, restore and sweep run, and only then does the owner return or throw. Its error names the failed observation and adds any cleanup failure, never replacing it.
+- An observation-failure control makes the owner's watch throw once the copy's suite child is active (first mutant written). The error must name only that observation; the copy's group must be gone, its mutant put back and its scope empty.
+- A timeout-path control kills such a copy's whole group as soon as its suite child (first mutant written, no signal) has a database of its own. Afterwards the group must be gone, the mutated module must have been put back by the owner, and the databases the killed suite left must have been dropped.
+- Checked by hand: SIGINT during the baseline run exited 130, with the modules unchanged and no database left.
+
 | Mutant | Journey | Assertion that kills it |
 | --- | --- | --- |
 | a lost writer is reported as a plain promotion failure | KILLED | run 1 ends failed with writerLost |
