@@ -285,7 +285,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   const originals = harnessFiles.map((f) => readFileSync(f));
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
     { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env, PROMOTE_MUT_REPORT_RUNS: "1" } });
-  let stdout = "", stderr = "", timedOut = false, closed = false, deadline, releaseWatch;
+  let stdout = "", stderr = "", timedOut = false, closed = false, deadline, releaseWatch, probes = 0;
   /** The exact run names the copy has reported so far; each is also known to the stop handler's check. */
   const runs = () => {
     const names = [...stdout.matchAll(/^RUN (r[0-9a-f]{10})$/gm)].map((m) => m[1]);
@@ -349,6 +349,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
         // The observation-failure control: the probe throws once the copy's suite child is active.
         if (probeFails) throw new Error("control: the observation fails");
         // The stalled-probe control: a probe that never answers (as a stalled server would).
+        probes++;
         const probe = probeStalls ? new Promise(() => {}) : harnessDatabases();
         const names = await Promise.race([probe, released.then(() => [])]);
         if (names.some(ours)) { kill(); continue; }
@@ -360,13 +361,13 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   const cleaned = await ownedCleanup();
   // A cleanup failure is added to the observation's own error, never put in its place.
   if (failure || cleaned.failures.length) {
-    const error = new CleanupError([...(failure ? [`${failure.message}`] : []), ...cleaned.failures], { cleaned, failure, runs: runs(), pid: child.pid });
+    const error = new CleanupError([...(failure ? [`${failure.message}`] : []), ...cleaned.failures], { cleaned, failure, runs: runs(), pid: child.pid, stdout, probes });
     // Only the observation-failure control's own expected error, with a clean cleanup, is left for the control to check;
     // any real cleanup failure stays visible to track and the stop handler.
     if (probeFails && failure?.message === "control: the observation fails" && cleaned.failures.length === 0) recorded.add(error);
     throw error;
   }
-  return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd };
+  return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd };
 }
 /**
  * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point` during its first mutant,
@@ -413,6 +414,8 @@ async function observationControl() {
   const before = harnessFiles.map(sha);
   const error = await ownedHarness({ PROMOTE_MUT_INTERRUPT: "none" }, { killMidSuite: true, probeFails: true }).then(() => undefined, (e) => e);
   assert.ok(error instanceof CleanupError, `the observation fails: the owner reports an error (${error})`);
+  // The failure point was reached: the copy's suite child was active when the observation threw.
+  assert.match(error.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "the observation fails: the copy's suite child had started");
   assert.deepEqual(error.failures, ["control: the observation fails"], "the observation fails: the error names it, and the cleanup itself had no failure");
   assert.equal(groupAlive(error.pid), false, "the observation fails: the copy's whole process group is gone");
   assert.deepEqual(error.cleaned.mutatedAtEnd, [fileURLToPath(mutations[0][3])], "the observation fails: the copy's written mutant was put back by its owner");
@@ -428,6 +431,9 @@ async function observationControl() {
 async function stalledProbeControl() {
   const before = harnessFiles.map(sha);
   const child = await ownedHarness({ PROMOTE_MUT_INTERRUPT: "full" }, { killMidSuite: true, probeStalls: true, timeoutMs: 8_000 });
+  // The failure point was reached: the copy's suite child had started and the owner was inside a probe that never answered.
+  assert.match(child.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "a stalled probe: the copy's suite child had started");
+  assert.equal(child.probes, 1, "a stalled probe: the owner entered exactly one probe, which never answered");
   assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `a stalled probe: the deadline killed the copy\n${child.stdout}${child.stderr}`);
   assert.equal(groupAlive(child.pid), false, "a stalled probe: the copy's whole process group is gone");
   assert.deepEqual(harnessFiles.map(sha), before, "a stalled probe: every built module is byte-identical to before");
@@ -448,6 +454,8 @@ async function exactNameControlOnce() {
   try {
     await withClient("the exact-name control", async (client) => {
       for (const d of [own, other]) await client.query(`CREATE DATABASE "${d}"`);
+      const made = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, other]])).rows.map((r) => r.datname);
+      assert.deepEqual(made, [own, other].sort(), "both fixtures exist before the sweep");
       await dropRunDatabases(runName);
       const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, other]])).rows.map((r) => r.datname);
       assert.deepEqual(left, [other], "the sweep dropped its own run's database and left the one that only shares a prefix");
@@ -482,6 +490,13 @@ async function boundControls() {
   assert.equal(destroyed, true, "and its socket is destroyed");
   const url = new URL(process.env.DATABASE_URL);
   url.searchParams.set("query_timeout", "1");
+  // The failure point is real: a plain client given the same URL and the same 30 s cap does cut the query.
+  const plain = new pg.Client({ connectionString: url.toString(), query_timeout: 30_000 });
+  plain.on("error", () => undefined);
+  await plain.connect();
+  try {
+    await assert.rejects(plain.query("SELECT pg_sleep(0.2)"), /Query read timeout/, "without the strip, the URL's query_timeout overrides the cap");
+  } finally { await closeBounded(plain, "the plain URL client"); }
   const client = boundedClient(url.toString());
   await client.connect();
   try {
