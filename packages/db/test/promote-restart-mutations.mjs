@@ -70,12 +70,43 @@ const REPORT_RUNS = process.env.PROMOTE_MUT_REPORT_RUNS === "1";
  * Every database check and sweep of the harness is bounded (pg has no connection or query timeout by default), so a
  * stalled server makes a cleanup or a verification report failure instead of waiting for ever.
  */
-const boundedClient = () => {
-  const client = new pg.Client({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+const boundedClient = (base = process.env.DATABASE_URL) => {
+  // A timeout in DATABASE_URL's query string would override these caps (pg reads it over the config), so it is removed.
+  const url = new URL(base);
+  for (const key of ["query_timeout", "statement_timeout", "connect_timeout", "connectionTimeoutMillis"]) url.searchParams.delete(key);
+  const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
   client.on("error", () => undefined);
   return client;
 };
-const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set() };
+/** Ends a client within 5 s; past that its socket is destroyed and a named teardown error is thrown. */
+async function closeBounded(client, label) {
+  let timer;
+  const ended = await Promise.race([
+    client.end().then(() => true, () => true),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
+  ]);
+  clearTimeout(timer);
+  if (!ended) {
+    client.connection?.stream?.destroy();
+    throw new Error(`teardown of ${label}: client.end() did not finish within 5 s; its socket was destroyed`);
+  }
+}
+/**
+ * Runs `work` on a bounded client and always closes it within its bound. A close failure after a failed `work` is added
+ * to that error (as a CleanupError naming both), never put in its place.
+ */
+async function withClient(label, work) {
+  const client = boundedClient();
+  let result, failure;
+  try { await client.connect(); result = await work(client); } catch (error) { failure = error; }
+  let closeFailure;
+  try { await closeBounded(client, label); } catch (error) { closeFailure = error; }
+  if (failure && closeFailure) throw new CleanupError([`${failure.message}`, closeFailure.message], { failure });
+  if (failure) throw failure;
+  if (closeFailure) throw closeFailure;
+  return result;
+}
+const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set(), fixtures: new Set() };
 class Stopped extends Error {}
 /** One or more cleanup steps that failed, each named. */
 class CleanupError extends Error { constructor(failures, detail = {}) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; Object.assign(this, detail); } }
@@ -107,7 +138,7 @@ async function stop(signal) {
     if (armed && readFileSync(armed.file, "utf8") !== armed.original) pending.failures.push(`${armed.file.pathname} is still mutated`);
     // Every built module, including those a harness copy changed and its owner put back.
     harnessFiles.forEach((f, i) => { if (!readFileSync(f).equals(startBytes[i])) pending.failures.push(`${fileURLToPath(f)} differs from its bytes at start`); });
-    const left = (await harnessDatabases()).filter((name) => [...pending.runNames].some((run) => name.startsWith(`prrs_${run}`)));
+    const left = (await harnessDatabases()).filter((name) => [...pending.runNames].some((run) => name.startsWith(`prrs_${run}_`)) || pending.fixtures.has(name));
     if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
   } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
   if (pending.failures.length) {
@@ -152,9 +183,7 @@ async function runOnce(pattern) {
 async function dropRunDatabases(runName) {
   if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
   const tail = "\\_";
-  const client = boundedClient();
-  await client.connect();
-  try {
+  await withClient(`the sweep of run ${runName}`, async (client) => {
     // A SIGKILL can land while the child's CREATE DATABASE is running on the server; that statement would still commit
     // after the sweep below. So first end every backend still creating a database under this run's name, and wait
     // until none is left (the child is gone, so no new one can start), then sweep.
@@ -170,7 +199,7 @@ async function dropRunDatabases(runName) {
     if (left > 0) throw new Error(`a CREATE DATABASE for run ${runName} did not end`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`prrs\\_${runName}${tail}%`]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
-  } finally { await client.end(); }
+  });
 }
 
 /**
@@ -232,11 +261,8 @@ async function mutateOnce(file, edits, work) {
 const sha = (url) => createHash("sha256").update(readFileSync(url)).digest("hex");
 /** Databases on the server under any harness run name. */
 async function harnessDatabases() {
-  const client = boundedClient();
-  await client.connect();
-  try {
-    return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'prrs\\_%' ORDER BY 1")).rows.map((r) => r.datname);
-  } finally { await client.end(); }
+  return withClient("the database inventory", async (client) =>
+    (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'prrs\\_%' ORDER BY 1")).rows.map((r) => r.datname));
 }
 const harnessFiles = [cli, store, suiteUrl];
 /** The built modules as this process found them, for the stop handler's check of every module (not only its own mutant). */
@@ -294,14 +320,15 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     const ourDatabases = async () => (await harnessDatabases()).filter(ours);
     let leftAtEnd = [];
     if (groupGone) {
+      // Each step is attempted whatever the one before it did: a failed inventory still lets every known run be swept.
+      try { leftAtEnd = await ourDatabases(); } catch (error) { failures.push(`inventory of the copy's databases before the sweep: ${error.message}`); }
+      for (const r of runs()) {
+        try { await dropRunDatabases(r); } catch (error) { failures.push(`sweep of run ${r}: ${error.message}`); }
+      }
       try {
-        leftAtEnd = await ourDatabases();
-        for (const r of runs()) {
-          try { await dropRunDatabases(r); } catch (error) { failures.push(`sweep of run ${r}: ${error.message}`); }
-        }
         const after = await ourDatabases();
         if (after.length) failures.push(`databases left under the copy's runs: ${after.join(", ")}`);
-      } catch (error) { failures.push(`check of the copy's databases: ${error.message}`); }
+      } catch (error) { failures.push(`check of the copy's databases after the sweep: ${error.message}`); }
     }
     return { failures, mutatedAtEnd, leftAtEnd };
   };
@@ -407,22 +434,60 @@ async function stalledProbeControl() {
   assert.deepEqual((await harnessDatabases()).filter((n) => child.runs.some((r) => n.startsWith(`prrs_${r}_`))), [], "a stalled probe: nothing is left under the copy's runs");
   process.stdout.write("CONTROL a probe that never answers: the deadline still reached the cleanup (group gone, modules unchanged, runs swept)\n");
 }
-/** Exact-name control: a sweep drops only `prrs_<run name>_...`, never a database whose name merely starts with the run name. */
-async function exactNameControl() {
+/**
+ * Exact-name control: a sweep drops only `prrs_<run name>_...`, never a database whose name merely starts with the run
+ * name. It is tracked through its teardown, and both fixture names are known to the stop handler's check, so an
+ * interruption waits for the teardown and then verifies that neither fixture is left.
+ */
+function exactNameControl() { return track(exactNameControlOnce()); }
+async function exactNameControlOnce() {
   checkpoint();
   const runName = `r${randomBytes(5).toString("hex")}`, own = `prrs_${runName}_own`, other = `prrs_${runName}0_other`;
-  const client = boundedClient();
+  for (const d of [own, other]) pending.fixtures.add(d);
+  let failure;
+  try {
+    await withClient("the exact-name control", async (client) => {
+      for (const d of [own, other]) await client.query(`CREATE DATABASE "${d}"`);
+      await dropRunDatabases(runName);
+      const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, other]])).rows.map((r) => r.datname);
+      assert.deepEqual(left, [other], "the sweep dropped its own run's database and left the one that only shares a prefix");
+    });
+  } catch (error) { failure = error; }
+  // Teardown: both drops and the close are attempted, each failure named.
+  const teardown = [];
+  try {
+    await withClient("the exact-name control's teardown", async (client) => {
+      for (const d of [own, other]) {
+        try { await client.query(`DROP DATABASE IF EXISTS "${d}" WITH (FORCE)`); } catch (error) { teardown.push(`drop of ${d}: ${error.message}`); }
+      }
+    });
+  } catch (error) { teardown.push(error.message); }
+  if (!teardown.length) for (const d of [own, other]) pending.fixtures.delete(d);
+  // The control's own failure stays first; a teardown failure is added to it, never put in its place.
+  if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown], { failure });
+  if (failure) throw failure;
+  process.stdout.write("CONTROL a sweep drops only its exact run's databases\n");
+}
+
+/**
+ * Bound controls: a client whose end() never settles is torn down within its bound (socket destroyed, named error), and
+ * a `query_timeout` in the database URL cannot lower or lift the harness's own cap.
+ */
+async function boundControls() {
+  checkpoint();
+  let destroyed = false;
+  const stuck = { end: () => new Promise(() => {}), connection: { stream: { destroy: () => { destroyed = true; } } } };
+  await assert.rejects(closeBounded(stuck, "a stuck client"), /^Error: teardown of a stuck client: client\.end\(\) did not finish within 5 s; its socket was destroyed$/,
+    "a client whose end() never settles fails its teardown by name");
+  assert.equal(destroyed, true, "and its socket is destroyed");
+  const url = new URL(process.env.DATABASE_URL);
+  url.searchParams.set("query_timeout", "1");
+  const client = boundedClient(url.toString());
   await client.connect();
   try {
-    for (const d of [own, other]) await client.query(`CREATE DATABASE "${d}"`);
-    await dropRunDatabases(runName);
-    const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, other]])).rows.map((r) => r.datname);
-    assert.deepEqual(left, [other], "the sweep dropped its own run's database and left the one that only shares a prefix");
-  } finally {
-    for (const d of [own, other]) await client.query(`DROP DATABASE IF EXISTS "${d}" WITH (FORCE)`).catch(() => undefined);
-    await client.end();
-  }
-  process.stdout.write("CONTROL a sweep drops only its exact run's databases\n");
+    await client.query("SELECT pg_sleep(0.2)");
+  } finally { await closeBounded(client, "the URL-override control"); }
+  process.stdout.write("CONTROL a stuck end() is torn down by name, and a URL query_timeout does not override the harness cap\n");
 }
 
 async function main() {
@@ -464,6 +529,8 @@ await observationControl();
 await stalledProbeControl();
 // Exact-name control: a run's sweep never touches a database that only shares its prefix.
 await exactNameControl();
+// Bound controls: a stuck close and a URL timeout override.
+await boundControls();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
 {
