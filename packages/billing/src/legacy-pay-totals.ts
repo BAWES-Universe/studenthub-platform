@@ -156,8 +156,9 @@ export function readLegacyPayTotals(rows: { readonly transfer: readonly Row[]; r
     const deleted = flagOf(r.deleted);
     const named = idOf(r.transfer_id);
     if (named && deletedIds.has(named)) continue; // counted with its deleted transfer
-    if (!id) { unusable.lines++; continue; }
+    // A confirmed deletion comes first: a deleted line is not history whatever its id, so it is never counted unusable.
     if (deleted === true) { excluded.lines++; continue; }
+    if (!id) { unusable.lines++; continue; }
     const viaChild = named === undefined ? undefined : children.get(named)?.parent;
     const owner = named === undefined ? undefined : parents.has(named) ? named : viaChild !== undefined && parents.has(viaChild) ? viaChild : undefined;
     if (!owner) { orphanLines++; continue; }
