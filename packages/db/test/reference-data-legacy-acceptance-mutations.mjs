@@ -72,10 +72,30 @@ if (SCOPE !== undefined && !/^s[0-9a-f]{8}$/.test(SCOPE)) throw new Error("REFLE
  * timeout by default, so a stalled server makes a check or a cleanup report failure instead of waiting for ever.
  */
 const boundedClient = (connectionString = process.env.DATABASE_URL, extra = {}) => {
-  const client = new pg.Client({ connectionString, connectionTimeoutMillis: 10_000, query_timeout: 30_000, ...extra });
+  // pg lets timeout parameters in the URL override the options below, so the URL loses any it carries.
+  const url = new URL(connectionString);
+  for (const key of ["query_timeout", "connect_timeout", "connectionTimeoutMillis"]) url.searchParams.delete(key);
+  const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000, ...extra });
   client.on("error", () => undefined);
   return client;
 };
+/**
+ * Closes a harness connection within 5 s. The connect and query deadlines do not cover `end()`, so a server that stalls
+ * at teardown would hang a sweep, a check or the stop handler. If the close does not finish in time, the socket is
+ * destroyed and a named teardown error is thrown.
+ */
+async function closeClient(client, label = "a harness connection") {
+  let timer;
+  const closed = await Promise.race([
+    client.end().then(() => true, () => true),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
+  ]);
+  clearTimeout(timer);
+  if (!closed) {
+    try { client.connection?.stream?.destroy(); } catch { /* already gone */ }
+    throw new Error(`teardown: ${label} did not close within 5 s; its socket was destroyed`);
+  }
+}
 const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), templates: new Set(), groups: new Set(), releases: new Set() };
 class Stopped extends Error {}
 /** One or more cleanup steps that failed, each named. */
@@ -187,7 +207,7 @@ async function dropRunDatabases(token) {
     if (left > 0) throw new Error(`a backend of run ${token} did not end`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2", [`refdata\\_acceptance\\_${token}${tail}%`, templates]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
-  } finally { await client.end(); }
+  } finally { await closeClient(client, "the sweep connection"); }
 }
 
 /**
@@ -318,7 +338,7 @@ async function inFlightControlOnce({ failAfterObserve = false } = {}, seen = {})
       seen.observed = true;
       if (failAfterObserve) throw new Error("control: injected failure after the CREATE was seen in flight");
       await reap(child, exited);
-      await holder.end(); holder = undefined; // nothing holds the CREATE back any more
+      await closeClient(holder, "the template hold"); holder = undefined; // nothing holds the CREATE back any more
       await dropRunDatabases(token);
       await sleep(500);
       const { rowCount: left } = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [name]);
@@ -329,13 +349,13 @@ async function inFlightControlOnce({ failAfterObserve = false } = {}, seen = {})
       // Cleanup on every path. reap throws if the child's exit is not confirmed; then nothing below runs except
       // closing the admin connection, and the control fails with that error.
       if (child) await reap(child, exited);
-      try { if (holder) await holder.end().catch(() => {}); } finally {
+      try { if (holder) await closeClient(holder, "the template hold"); } finally {
         try { await dropRunDatabases(token); } finally {
           await admin.query(`DROP DATABASE IF EXISTS "${template}" WITH (FORCE)`);
         }
       }
     }
-  } finally { await admin.end(); }
+  } finally { await closeClient(admin, "the control's admin connection"); }
 }
 /** Nothing of a control run is left: its child is gone, and no database, template, connection or CREATE under its token remains. */
 async function assertNothingLeft(seen, label) {
@@ -350,7 +370,7 @@ async function assertNothingLeft(seen, label) {
     const { rowCount } = await client.query("SELECT 1 FROM pg_stat_activity WHERE (application_name = $1 OR query LIKE $2) AND pid <> pg_backend_pid()",
       [`refleg_${seen.token}`, `CREATE DATABASE "refdata\\_acceptance\\_${seen.token}\\_%`]);
     assert.equal(rowCount, 0, `${label}: no connection or CREATE DATABASE of the run is left`);
-  } finally { await client.end(); }
+  } finally { await closeClient(client); }
 }
 const sha = (url) => createHash("sha256").update(readFileSync(url)).digest("hex");
 /** Databases on the server that any copy of this harness could have made: suite databases and control templates. */
@@ -359,7 +379,7 @@ async function harnessDatabases() {
   await client.connect();
   try {
     return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'refdata\\_acceptance\\_%' OR datname LIKE 'refleg\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
-  } finally { await client.end(); }
+  } finally { await closeClient(client); }
 }
 const harnessFiles = [page, store, mapping, suiteUrl];
 const groupAlive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
@@ -529,7 +549,7 @@ async function unrelatedControlOnce() {
     assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "unrelated names: nothing is left under the copy's own scope");
     process.stdout.write(`CONTROL another worker's ${made.length} databases and templates, made while a copy ran, are left by its owner's cleanup\n`);
   } finally {
-    try { for (const name of foreign) await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); } finally { await admin.end(); }
+    try { for (const name of foreign) await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); } finally { await closeClient(admin, "the control's admin connection"); }
   }
 }
 /**
@@ -561,6 +581,26 @@ async function stalledProbeControl() {
   assert.deepEqual(harnessFiles.map(sha), before, "a stalled probe: every built module is byte-identical to before");
   assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(child.scope)), [], "a stalled probe: nothing is left under the copy's scope");
   process.stdout.write("CONTROL a probe that never answers: the deadline still reached the cleanup (group gone, modules unchanged, scope swept)\n");
+}
+
+/**
+ * Stalled-close control: a harness connection whose `end()` never finishes, as at a server that stalls during teardown.
+ * closeClient must give up within its 5 s bound, destroy the socket and throw a named teardown error.
+ */
+async function stalledCloseControl() {
+  checkpoint();
+  const client = boundedClient();
+  await client.connect();
+  const realEnd = client.end.bind(client);
+  client.end = () => new Promise(() => {});
+  const started = Date.now();
+  try {
+    await assert.rejects(closeClient(client, "the control's connection"), /^Error: teardown: the control's connection did not close within 5 s; its socket was destroyed$/,
+      "a stalled close: a named teardown error");
+    assert.ok(Date.now() - started < 8_000, "a stalled close: it gave up within its bound");
+    assert.equal(client.connection.stream.destroyed, true, "a stalled close: the socket was destroyed");
+  } finally { await Promise.race([realEnd().catch(() => {}), sleep(1_000)]); }
+  process.stdout.write("CONTROL a connection whose close stalls is given up after 5 s, its socket destroyed, with a named teardown error\n");
 }
 
 async function main() {
@@ -614,6 +654,7 @@ await timeoutControl();
 await unrelatedControl();
 await observeFailureControl();
 await stalledProbeControl();
+await stalledCloseControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
 {
