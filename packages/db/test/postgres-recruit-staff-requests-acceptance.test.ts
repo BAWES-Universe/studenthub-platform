@@ -62,7 +62,8 @@ const assignment = async (requestId: string) => (await pool.query<{ recruiter: s
 
 before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
-  db = await isolatedImportDatabase(URL, "a08", (drop) => { dropDb = drop; }, "recruit_acceptance_");
+  // A mutation harness names the database before it spawns this run (ACCEPTANCE_RUN_DATABASE), so it can drop it if this run never ends.
+  db = await isolatedImportDatabase(URL, "a08", (drop) => { dropDb = drop; }, "recruit_acceptance_", process.env.ACCEPTANCE_RUN_DATABASE);
   pool = db.pool;
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });

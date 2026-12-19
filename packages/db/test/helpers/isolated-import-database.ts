@@ -33,11 +33,15 @@ export interface IsolatedImportDatabase {
  * pass their own `prefix`, so the name says which suite made it. `cleanup` registers the drop with the caller's test (for example
  * `(fn) => t.after(fn)`) before the database is created, so nothing after the CREATE can leave it behind.
  */
-export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX): Promise<IsolatedImportDatabase> {
+export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX, given?: string): Promise<IsolatedImportDatabase> {
   if (!base) throw new Error("DATABASE_URL is required to run the db suite");
   if (!/^[a-z0-9]{1,12}$/.test(label)) throw new Error("isolation: bad label");
   if (!/^[a-z][a-z0-9_]{0,23}_$/.test(prefix)) throw new Error("isolation: bad prefix");
-  const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  // `given`: a name a mutation harness picked before it spawned this run (helpers/owned-run-database.mjs), so the harness
+  // can drop exactly it even when this process never reaches its after hook. It must be this prefix and label's own
+  // name; a CREATE of a name that already exists fails, so an existing database is never reused.
+  if (given !== undefined && (!given.startsWith(`${prefix}${label}_`) || !/^[a-z0-9_]{1,63}$/.test(given))) throw new Error("isolation: bad given name");
+  const name = given ?? `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   const at = (database: string) => { const u = new URL(base); u.pathname = `/${database}`; return u.toString(); };
   const url = at(name);
   // The pool opens no connection until its first query, so it and the drop exist before the database does.
