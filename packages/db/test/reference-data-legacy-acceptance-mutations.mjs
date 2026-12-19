@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -16,7 +16,8 @@ const page = built("apps/gateway/src/reference-data-page.js");
 // @studenthub/db resolves to the package's own build.
 const store = new URL("../dist/postgres-catalogue-store.js", import.meta.url);
 const mapping = built("tools/legacy-import/src/m4-catalogue.js");
-const suite = fileURLToPath(built("packages/db/test/postgres-reference-data-legacy-acceptance.test.js"));
+const suiteUrl = built("packages/db/test/postgres-reference-data-legacy-acceptance.test.js");
+const suite = fileURLToPath(suiteUrl);
 const JOURNEYS = ["REFLEG_ACCEPT_LISTS", "REFLEG_ACCEPT_DETAILS", "REFLEG_ACCEPT_MAP"];
 const mutations = [
   ["the list shows removed entries", "currency: the imported entries, as legacy named them", "REFLEG_ACCEPT_LISTS", store,
@@ -35,6 +36,76 @@ const mutations = [
     'removed ? "Removed" : "Active"', '"Active"'],
 ];
 /**
+ * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern GPT asked
+ * of comms-webhooks-acceptance-mutations.mjs and promote-restart-mutations.mjs).
+ * - The handler runs only between turns of the event loop. A mutant is armed and written in one turn: its restore is
+ *   registered before the bytes change and the write is synchronous, so the handler sees either the original module or
+ *   the mutant with its restore armed, never a write still in flight.
+ * - The handler first sets `stopping` and puts the mutated module back (synchronously). Every step checks `stopping`
+ *   before it starts anything new (a mutant, a suite child, a CREATE DATABASE, a control's child), including right after
+ *   each await that precedes one, so nothing starts after the signal.
+ * - It then waits for the work already under way (every run, mutant and control is tracked): each stops at its next check
+ *   and sweeps in its finally. A cleanup that fails is recorded, never swallowed.
+ * - Acknowledging the signal is not a clean stop. Before it reports clean, the handler verifies the cleanup: no cleanup
+ *   failed, the armed module holds its original bytes again, and the server has no database left under any of this
+ *   process's run tokens and no control template it made. Then it exits 130 (SIGINT) or 143 (SIGTERM); otherwise it
+ *   prints what failed and exits 1.
+ * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the
+ *   latest).
+ * A copy of this harness that the outer controls start is owned whole (see `ownedHarness`): its process group, the built
+ * modules' original bytes and its run scope.
+ * REFLEG_MUT_SCOPE (set only by `ownedHarness`) is `r` and four hex digits: every run token of that copy starts with it.
+ * REFLEG_MUT_INTERRUPT (set only by the controls below, for a copy) makes the copy send itself SIGTERM at one point:
+ * `write` (just before the first mutant is written), `create` (just before the in-flight control's CREATE DATABASE) or
+ * `child` (just before a suite child starts); `none` runs the first mutant with no signal (the timeout control).
+ * REFLEG_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show that such a
+ * stop is reported as failed.
+ */
+const INTERRUPT = process.env.REFLEG_MUT_INTERRUPT;
+const SCOPE = process.env.REFLEG_MUT_SCOPE;
+if (SCOPE !== undefined && !/^r[0-9a-f]{4}$/.test(SCOPE)) throw new Error("REFLEG_MUT_SCOPE is not a harness scope");
+const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), templates: new Set(), groups: new Set() };
+class Stopped extends Error {}
+/** One or more cleanup steps that failed, each named. */
+class CleanupError extends Error { constructor(failures) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; } }
+const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
+const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
+const recorded = new WeakSet();
+/** Tracks work so the handler can wait for it; any failure but the stop itself is recorded for the handler's verdict. */
+const track = (promise) => {
+  pending.active.add(promise);
+  promise.then(() => pending.active.delete(promise), (error) => {
+    // An error passes up through every tracked caller (a run inside a mutant); it is recorded once.
+    if (!(error instanceof Stopped) && !recorded.has(error)) recorded.add(error), pending.failures.push(...(error instanceof CleanupError ? error.failures : [`${error?.message ?? error}`]));
+    pending.active.delete(promise);
+  });
+  return promise;
+};
+async function stop(signal) {
+  if (pending.stopping) return;
+  pending.stopping = true;
+  process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
+  const armed = pending.armed;
+  try { pending.restore?.(); } catch (error) { pending.failures.push(`restore of ${armed?.file.pathname}: ${error.message}`); }
+  for (const group of pending.groups) killGroup(group);
+  while (pending.active.size) await Promise.allSettled([...pending.active]);
+  // Verify, not assume: the module holds its original bytes, and nothing of this process's runs is left on the server.
+  try {
+    if (armed && readFileSync(armed.file, "utf8") !== armed.original) pending.failures.push(`${armed.file.pathname} is still mutated`);
+    const names = await harnessDatabases();
+    const left = names.filter((name) => [...pending.runNames].some((run) => name.startsWith(`refdata_acceptance_${run}`)) || pending.templates.has(name));
+    if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
+  } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
+  if (pending.failures.length) {
+    process.stdout.write(`CLEANUP FAILED after ${signal}: ${pending.failures.join("; ")}\n`);
+    process.exit(1);
+  }
+  process.stdout.write(`CLEANUP verified after ${signal}: built modules restored, run databases dropped\n`);
+  process.exit(signal === "SIGINT" ? 130 : 143);
+}
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop(signal); });
+
+/**
  * One child run of the suite. The suite file runs as the child itself, not under `--test`: a `--test` runner runs it in a
  * grandchild, which outlives a runner killed by the timeout and could still make a database after the drop below. Its
  * tests run one at a time, in order. Each child gets a run token of its own (`REFLEG_RUN`, `r` and 10 random hex digits):
@@ -43,7 +114,7 @@ const mutations = [
  * by the timeout never runs; so whatever is left under this child's token afterwards is its own and is dropped here.
  * Nothing under any other token or name is touched, even from a run on another host whose child had the same pid.
  */
-const newRun = () => `r${randomBytes(5).toString("hex")}`;
+const newRun = () => SCOPE ? `${SCOPE}${randomBytes(3).toString("hex")}` : `r${randomBytes(5).toString("hex")}`;
 /**
  * The child's environment for a run. The application name goes into the child's DATABASE_URL itself (an
  * application_name already in the URL would win over PGAPPNAME), with every other parameter kept; PGAPPNAME is set too.
@@ -53,15 +124,32 @@ function runEnv(token, env = {}) {
   url.searchParams.set("application_name", `refleg_${token}`);
   return { ...process.env, ...env, DATABASE_URL: url.toString(), REFLEG_RUN: token, PGAPPNAME: `refleg_${token}` };
 }
-async function run(pattern) {
+function run(pattern) { return track(runOnce(pattern)); }
+async function runOnce(pattern) {
+  checkpoint();
   const token = newRun();
-  const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
-    { encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", env: runEnv(token) });
-  await dropRunDatabases(token);
-  return result;
+  pending.runNames.add(token);
+  try {
+    interruptAt("child");
+    if (INTERRUPT) process.stdout.write(`CHILD ${token} starts\n`);
+    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+      { encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", env: runEnv(token) });
+    checkpoint();
+    return result;
+  } finally {
+    // The sweep always runs; its failure is named and raised (and recorded by track), never swallowed.
+    try {
+      await dropRunDatabases(token);
+      // The control's failure comes after the sweep's own awaits, as a real failure would, so a pending signal has had its turn.
+      if (process.env.REFLEG_MUT_FAIL_SWEEP) throw new Error("control: the sweep fails");
+    } catch (error) { throw new CleanupError([`sweep of run ${token}: ${error.message}`]); }
+  }
 }
+/** Ends the backends of, and drops every database under, a run token (`r` and ten hex digits) or a harness scope (`r` and four), and nothing else. */
 async function dropRunDatabases(token) {
-  if (!/^r[0-9a-f]{10}$/.test(token)) throw new Error(`not a harness run token: ${token}`);
+  if (!/^r(?:[0-9a-f]{4}|[0-9a-f]{10})$/.test(token)) throw new Error(`not a harness run token or scope: ${token}`);
+  const tail = token.length === 11 ? "\\_" : "";
+  const app = token.length === 11 ? `refleg\\_${token}` : `refleg\\_${token}%`;
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL, application_name: "refleg_sweep" });
   await client.connect();
   try {
@@ -70,15 +158,15 @@ async function dropRunDatabases(token) {
     // below read pg_database. So first end every backend that carries this run's application name, idle or not, and
     // every backend running a CREATE DATABASE under this run's token, and wait until none is left. If one will not end,
     // fail.
-    const creating = `CREATE DATABASE "refdata\\_acceptance\\_${token}\\_%`;
+    const creating = `CREATE DATABASE "refdata\\_acceptance\\_${token}${tail}%`;
     let left = 1;
     for (let i = 0; i < 200 && left > 0; i++) {
       ({ rowCount: left } = await client.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-        WHERE (application_name = $1 OR query LIKE $2) AND pid <> pg_backend_pid()`, [`refleg_${token}`, creating]));
+        WHERE (application_name LIKE $1 OR query LIKE $2) AND pid <> pg_backend_pid()`, [app, creating]));
       if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
     }
     if (left > 0) throw new Error(`a backend of run ${token} did not end`);
-    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`refdata\\_acceptance\\_${token}\\_%`]);
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`refdata\\_acceptance\\_${token}${tail}%`]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
   } finally { await client.end(); }
 }
@@ -118,10 +206,23 @@ function verdict(result, pattern, expected) {
   if (!error.includes(expected)) return `the failing assertion is not "${expected}": ${error}`;
   return "killed";
 }
-async function mutate(file, from, to, work) {
-  const original = await readFile(file, "utf8");
+function mutate(file, from, to, work) { return track(mutateOnce(file, from, to, work)); }
+async function mutateOnce(file, from, to, work) {
+  checkpoint();
+  const original = readFileSync(file, "utf8");
   assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
-  try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
+  const changed = original.replace(from, () => to);
+  // Armed and written in one turn (see the handler): the restore first, then the synchronous write.
+  pending.armed = { file, original };
+  pending.restore = () => writeFileSync(file, original);
+  try {
+    interruptAt("write");
+    writeFileSync(file, changed);
+    // Give a signal that came during the write its turn before any work starts; the check then refuses to start it.
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    checkpoint();
+    return await work();
+  } finally { writeFileSync(file, original); pending.restore = undefined; pending.armed = undefined; }
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -149,21 +250,29 @@ async function reap(child, exited) {
  * the child's pid, the template's name, and `observed` once the real CREATE was seen in flight. With
  * `failAfterObserve`, the control fails on purpose right after that observation: that is the failure-path check below.
  */
-async function inFlightControl({ failAfterObserve = false } = {}, seen = {}) {
+function inFlightControl(options = {}, seen = {}) { return track(inFlightControlOnce(options, seen)); }
+async function inFlightControlOnce({ failAfterObserve = false } = {}, seen = {}) {
+  checkpoint();
   const url = process.env.DATABASE_URL;
   const template = seen.template = `refleg_inflight_template_${randomBytes(5).toString("hex")}`;
   const token = seen.token = newRun();
+  pending.runNames.add(token);
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
   let holder, child, exited;
   try {
     try {
+      checkpoint();
+      interruptAt("create");
+      pending.templates.add(template);
       await admin.query(`CREATE DATABASE "${template}"`);
+      checkpoint();
       const target = new URL(url);
       target.pathname = `/${template}`;
       holder = new pg.Client({ connectionString: target.toString() });
       holder.on("error", () => {});
       await holder.connect();
+      checkpoint();
       // The child opens one connection that stays idle and one whose CREATE DATABASE the template hold keeps waiting.
       // It gives up on its own after 60 s, so even a child nothing kills does not run on.
       const script = 'const pg = require("pg"); const idle = new pg.Client({ connectionString: process.env.DATABASE_URL }); idle.on("error", () => {}); idle.connect().catch(() => {}); '
@@ -224,6 +333,122 @@ async function assertNothingLeft(seen, label) {
     assert.equal(rowCount, 0, `${label}: no connection or CREATE DATABASE of the run is left`);
   } finally { await client.end(); }
 }
+const sha = (url) => createHash("sha256").update(readFileSync(url)).digest("hex");
+/** Databases on the server that any copy of this harness could have made: suite databases and control templates. */
+async function harnessDatabases() {
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  try {
+    return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'refdata\\_acceptance\\_%' OR datname LIKE 'refleg\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
+  } finally { await client.end(); }
+}
+const harnessFiles = [page, store, mapping, suiteUrl];
+const groupAlive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+/**
+ * Runs a copy of this harness that this process owns whole:
+ * - its process group: the copy is started detached, as the leader of a group of its own, and the suite child it starts
+ *   with spawnSync stays in that group; at the timeout (or, with `killMidSuite`, as soon as the copy's suite child has a
+ *   database of its own, or when this harness is stopping) the whole group gets SIGKILL, and afterwards it must be gone;
+ * - the built modules' original bytes, read before it starts: any module that differs afterwards is put back and named;
+ * - its run scope: every run token of the copy starts with a scope of its own, and afterwards everything under that
+ *   scope is swept.
+ * Returns the copy's exit, its output, the modules it left mutated (already restored) and what was left under its scope.
+ */
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite)); }
+async function ownedHarnessOnce(env, timeoutMs, killMidSuite) {
+  checkpoint();
+  const scope = `r${randomBytes(2).toString("hex")}`;
+  pending.runNames.add(scope);
+  const originals = harnessFiles.map((f) => readFileSync(f));
+  const before = new Set(await harnessDatabases());
+  checkpoint();
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
+    { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env, REFLEG_MUT_SCOPE: scope } });
+  pending.groups.add(child.pid);
+  let stdout = "", stderr = "", timedOut = false, closed = false;
+  const kill = () => { timedOut = true; killGroup(child.pid); };
+  const deadline = setTimeout(kill, timeoutMs);
+  child.stdout.on("data", (d) => { stdout += d; });
+  child.stderr.on("data", (d) => { stderr += d; });
+  const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
+  // Mid-suite: the copy has started its suite child and that child has made a database under the copy's scope.
+  while (killMidSuite && !closed && !timedOut) {
+    if (/^CHILD /m.test(stdout) && (await harnessDatabases()).some((n) => n.startsWith(`refdata_acceptance_${scope}`))) kill();
+    else await new Promise((r) => setTimeout(r, 50));
+  }
+  const exit = await closing;
+  clearTimeout(deadline);
+  const failures = [];
+  // The copy is gone; anything still in its group (its suite child) is ended too, and must be gone before cleanup.
+  killGroup(child.pid);
+  for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
+  const groupGone = !groupAlive(child.pid);
+  if (!groupGone) failures.push(`process group ${child.pid} outlived SIGKILL`);
+  pending.groups.delete(child.pid);
+  const mutatedAtEnd = [];
+  harnessFiles.forEach((f, i) => {
+    if (!readFileSync(f).equals(originals[i])) { mutatedAtEnd.push(fileURLToPath(f)); writeFileSync(f, originals[i]); }
+  });
+  // What the copy left: suite databases under its scope, and control templates that were not there before it started.
+  const leftover = async () => (await harnessDatabases()).filter((n) => n.startsWith(`refdata_acceptance_${scope}`) || (n.startsWith("refleg_inflight_template_") && !before.has(n)));
+  const leftAtEnd = groupGone ? await leftover() : [];
+  if (groupGone) {
+    try { await dropRunDatabases(scope); } catch (error) { failures.push(`sweep of scope ${scope}: ${error.message}`); }
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      for (const name of leftAtEnd.filter((n) => n.startsWith("refleg_inflight_template_"))) await client.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+    } catch (error) { failures.push(`template drop: ${error.message}`); } finally { await client.end(); }
+    const after = await leftover();
+    if (after.length) failures.push(`databases left under scope ${scope}: ${after.join(", ")}`);
+  }
+  if (failures.length) throw new CleanupError(failures);
+  return { ...exit, timedOut, stdout, stderr, scope, mutatedAtEnd, leftAtEnd };
+}
+/**
+ * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point`, must exit 143 having put
+ * every built module back byte for byte and left no database or template of its own (checked before its owner's own
+ * restore and sweep).
+ */
+async function interruptionControl(point) {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ REFLEG_MUT_INTERRUPT: point });
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
+  assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
+  assert.equal(/^CHILD /m.test(child.stdout), point === "child", `interrupted at ${point}: ${point === "child" ? "the suite child had started" : "no suite child started after the signal"}`);
+  assert.deepEqual([child.mutatedAtEnd, child.leftAtEnd], [[], []], `interrupted at ${point}: the copy itself restored every module and dropped its databases`);
+  assert.deepEqual(harnessFiles.map(sha), before, `interrupted at ${point}: every built module is byte-identical to before`);
+  process.stdout.write(`CONTROL interrupted at ${point}: exit 143, built modules unchanged, no database left\n`);
+}
+/**
+ * Timeout-path control: an owned copy runs its first mutant with no signal, and its owner kills the whole process group
+ * as soon as the copy's suite child has a database of its own. The copy cannot clean up; its owner must.
+ */
+async function timeoutControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { killMidSuite: true });
+  assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `the timeout path: the copy was killed by its owner\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "the timeout path: the suite child had started");
+  assert.doesNotMatch(child.stdout, /^CLEANUP /m, "the timeout path: the copy never ran its own cleanup");
+  assert.deepEqual(child.mutatedAtEnd, [fileURLToPath(mutations[0][3])], "the timeout path: the copy left its mutant written, and the owner put it back");
+  assert.ok(child.leftAtEnd.length > 0, "the timeout path: the killed suite left databases, and the owner swept them");
+  assert.deepEqual(harnessFiles.map(sha), before, "the timeout path: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.startsWith(`refdata_acceptance_${child.scope}`)), [], "the timeout path: nothing is left under the copy's scope");
+  process.stdout.write(`CONTROL a copy killed mid-suite: process group gone, ${child.mutatedAtEnd.length} module restored, ${child.leftAtEnd.length} database(s) swept by its owner\n`);
+}
+
+async function main() {
+if (INTERRUPT) {
+  assert.ok(["write", "create", "child", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child or none, not ${INTERRUPT}`);
+  if (INTERRUPT === "create") await inFlightControl({}, {});
+  else {
+    const [, , pattern, file, from, to] = mutations[0];
+    await mutate(file, from, to, () => run(pattern));
+  }
+  throw new Error(`the run was not interrupted at ${INTERRUPT}`);
+}
 const passed = {};
 await inFlightControl({}, passed);
 await assertNothingLeft(passed, "control");
@@ -254,6 +479,27 @@ assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken setup is r
 assert.notEqual(verdict(control, "REFLEG_ACCEPT_LISTS", "country: the list opens"), "killed", "a setup failure is never counted as a kill");
 process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control, "REFLEG_ACCEPT_LISTS", "country: the list opens").split("\n")[0]}\n`);
 
+// Interruption controls: a signal just before the mutant is written, just before the in-flight control's CREATE DATABASE,
+// and just before a suite child starts.
+for (const point of ["write", "create", "child"]) await interruptionControl(point);
+// Timeout-path control: a copy killed with its suite mid-journey is cleaned up by its owner.
+await timeoutControl();
+// Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
+// line naming the failed sweep), never as a clean interruption.
+{
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ REFLEG_MUT_INTERRUPT: "child", REFLEG_MUT_FAIL_SWEEP: "1" });
+  const started = /^CHILD (r[0-9a-f]{10}) starts$/m.exec(child.stdout)?.[1];
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 1], `a failed sweep: exits 1, not 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, "a failed sweep: the signal is acknowledged");
+  assert.doesNotMatch(child.stdout, /^CLEANUP verified/m, "a failed sweep: the cleanup is not reported as verified");
+  assert.match(child.stdout, new RegExp(`^CLEANUP FAILED after SIGTERM: sweep of run ${started}: control: the sweep fails$`, "m"),
+    "a failed sweep: the line names the run whose sweep failed");
+  assert.deepEqual(child.mutatedAtEnd, [], "a failed sweep: the copy itself restored the built modules");
+  assert.deepEqual(harnessFiles.map(sha), before, "a failed sweep: the built modules are byte-identical to before");
+  process.stdout.write("CONTROL a sweep that fails during an interruption is reported as failed (exit 1), not as clean\n");
+}
+
 for (const [name, expected, pattern, file, from, to] of mutations) {
   const result = await mutate(file, from, to, () => run(pattern));
   const outcome = verdict(result, pattern, expected);
@@ -263,3 +509,10 @@ for (const [name, expected, pattern, file, from, to] of mutations) {
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 process.stdout.write(`${mutations.length}/${mutations.length} reference data legacy acceptance mutations killed\n`);
+}
+main().catch((error) => {
+  // Once stopping, the handler owns the exit; any other failure is the harness's own.
+  if (pending.stopping) return;
+  console.error(error);
+  process.exit(1);
+});

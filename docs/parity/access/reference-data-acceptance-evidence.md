@@ -226,7 +226,10 @@ The fixture holds:
 - **Mutations:** `packages/db/test/reference-data-legacy-acceptance-mutations.mjs`. The harness:
   - uses the #934 classifier, a failing-setup control and alone runs;
   - gives every child run a token of its own (database name and application name) and sweeps under that token only;
-  - runs the in-flight `CREATE DATABASE` controls, as in the index harness.
+  - runs the in-flight `CREATE DATABASE` controls, as in the index harness;
+  - is safe to stop with SIGINT or SIGTERM. Each mutant is armed for restore and written in one event-loop turn. A `stopping` flag is checked before any new work, including right after each await before a spawn or `CREATE`. The handler waits for work in flight, then checks that every built module has its original bytes and that no database or template of the harness's runs is left. It exits 130 or 143 when that holds, and 1 when cleanup failed.
+
+  Interruption controls run a detached copy of the harness in its own process group and send it SIGTERM at three points: after a mutant is written, while the in-flight control's `CREATE DATABASE` is about to run, and while a suite child runs. Each time the copy must exit 143 and report the restore and the empty sweep, and the parent then checks the modules' hashes and that nothing under the copy's scope is left. A timeout control kills a copy's child mid-suite and checks that the copy restores the module and sweeps its database. A failed-sweep control makes the sweep fail during an interruption: the copy must exit 1 and say the cleanup failed, never report it as clean. All pass in the author's local run, and no `refdata_acceptance_` or `refleg_inflight_template_` database was left after it.
 
   It mutates the build only: the page, the catalogue store or the M-4 catalogue mapping. Seven mutants, all killed (author-run, locally):
   - the list shows removed entries;
