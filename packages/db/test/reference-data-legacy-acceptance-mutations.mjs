@@ -472,7 +472,7 @@ async function endLineage(scope, root = "/proc", signal = (pid) => process.kill(
     for (const pid of toSignal) { try { signal(pid); } catch { /* gone meanwhile; confirmed on the next scan */ } }
     await sleep(25);
   }
-  return { gone: false, scopes: [...scopes], left: [...tracked.keys()], unknown };
+  return { gone: false, scopes: [...scopes], left: [...tracked.keys()], leftIdentities: [...tracked], unknown };
 }
 /**
  * Signals a relayed process group only while its leader is the reported process: `signalled`, or `gone` (the leader
@@ -515,24 +515,32 @@ function report(line) {
   }
 }
 /**
- * Whether any process of the group is still running. A zombie (state Z in /proc/<pid>/stat) has ended and only waits
- * to be reaped (a container's init may never do so), so it does not count; otherwise a dead group could skip the sweep
- * for ever. Without /proc, a signal 0 to the group is the check.
+ * Whether the group still has a running process: `alive`, `gone`, or `unknown` when that cannot be told. A zombie
+ * (state Z in /proc/<pid>/stat) has ended and only waits to be reaped (a container's init may never do so), so it does
+ * not count; otherwise a dead group could skip the sweep for ever. Only a proven absence is `gone`: a process whose stat
+ * cannot be read for any reason but its having ended (ENOENT, ESRCH) makes the answer `unknown`. Without a /proc
+ * listing, a signal 0 to the group is the check, and only ESRCH proves the group gone (EPERM means it exists).
  */
-function groupAlive(pgid) {
+function groupState(pgid) {
   let pids;
   try { pids = readdirSync("/proc").filter((name) => /^\d+$/.test(name)); } catch {
-    try { process.kill(-pgid, 0); return true; } catch { return false; }
+    try { process.kill(-pgid, 0); return "alive"; } catch (error) { return error?.code === "ESRCH" ? "gone" : "unknown"; }
   }
+  let unreadable = false;
   for (const pid of pids) {
     let stat;
-    try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { continue; } // the process ended meanwhile
+    try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ESRCH") unreadable = true; // ended meanwhile, or unreadable
+      continue;
+    }
     // Fields after the command name (which is in parentheses and may hold spaces): state, ppid, pgrp, ...
     const [state, , pgrp] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    if (Number(pgrp) === pgid && state !== "Z") return true;
+    if (Number(pgrp) === pgid && state !== "Z") return "alive";
   }
-  return false;
+  return unreadable ? "unknown" : "gone";
 }
+/** True unless the group is proven gone: a group whose liveness is unknown is waited on and held, never dropped. */
+function groupAlive(pgid) { return groupState(pgid) !== "gone"; }
 function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
 /**
  * Runs a copy of this harness that this process owns whole:
@@ -740,15 +748,19 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // of its own, and the modules and databases are left for an operator.
   // At the decision, every saved survivor is checked again: only exits still unconfirmed now hold the cleanup back. (The
   // lineage set was already taken after its last wait; a group is looked at once more here.)
-  if (!groupGone && !groupAlive(group)) { groupGone = true; retire(); }
+  const ownState = groupGone ? "gone" : groupState(group);
+  if (!groupGone && ownState === "gone") { groupGone = true; retire(); }
   // Each kept group is judged once more here, from its liveness and its leader's identity read now. Only a group with no
   // live process left, or whose leader is now another process, is dropped. A live group whose identity cannot be read
   // may be a writer, and so may a live group whose leader has gone (its other members live on): both hold the cleanup.
   const stillOwned = [];
   const unknownAlive = [];
   const leaderless = [];
+  const livenessUnknown = [];
   for (const pgid of watched) {
-    if (!groupAlive(pgid)) continue;
+    const state = groupState(pgid);
+    if (state === "gone") continue;
+    if (state === "unknown") { livenessUnknown.push(pgid); continue; }
     const { start } = descendants.get(pgid);
     const now = processIdentity(pgid, root);
     if (start === undefined || start === "?" || now.error) { ownershipUnknown.add(pgid); unknownAlive.push(pgid); }
@@ -756,13 +768,22 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
     else if (now.start !== start) { descendants.delete(pgid); pending.groups.delete(pgid); }
     else stillOwned.push(pgid);
   }
-  const survivors = [...unknownAlive.map((g) => `process group ${g} of unknown ownership`), ...(groupGone ? [] : [`process group ${group}`]), ...stillOwned.map((g) => `owned process group ${g}`), ...leaderless.map((g) => `owned process group ${g} (its leader is gone, live members remain)`), ...ended.left.map((p) => `process ${p}`)];
+  // The lineage survivors were found before the waits above; each is judged again now, by its saved identity. A process
+  // that has ended, is a zombie, or whose pid another process now holds is dropped; one still the same, or whose
+  // identity cannot be read, holds the cleanup.
+  const lineageLeft = [];
+  for (const [pid, start] of ended.leftIdentities ?? []) {
+    const now = processIdentity(pid, root);
+    if (now.gone || now.zombie || (now.start !== undefined && now.start !== start)) continue;
+    lineageLeft.push(now.error ? `process ${pid} (its identity cannot be checked)` : `process ${pid}`);
+  }
+  const survivors = [...unknownAlive.map((g) => `process group ${g} of unknown ownership`), ...(groupGone ? [] : [ownState === "unknown" ? `process group ${group} (its liveness cannot be checked)` : `process group ${group}`]), ...stillOwned.map((g) => `owned process group ${g}`), ...leaderless.map((g) => `owned process group ${g} (its leader is gone, live members remain)`), ...livenessUnknown.map((g) => `owned process group ${g} (its liveness cannot be checked)`), ...lineageLeft];
   if (relayError) failures.push(`a report to this copy's owner failed after the spawn: ${relayError.code ?? relayError.message}`);
   if (ownershipUnknown.size) failures.push(`ownership of owned process groups ${[...ownershipUnknown].join(", ")} cannot be checked; no signal is sent to them while it cannot be`);
   if (ended.unknown.length) failures.push(`descendant discovery under scope ${scope} is unavailable: ${ended.unknown.join(", ")}`);
   if (survivors.length) failures.push(`known live processes under scope ${scope} after SIGKILL: ${survivors.join(", ")}; restore and sweeps held back`);
   const quiet = survivors.length === 0;
-  const held = new Set([...stillOwned, ...unknownAlive, ...leaderless]);
+  const held = new Set([...stillOwned, ...unknownAlive, ...leaderless, ...livenessUnknown]);
   for (const pgid of descendants.keys()) if (!held.has(pgid)) pending.groups.delete(pgid);
   const descendantsGone = quiet ? [...new Set([...reserved, ...[...descendants.values()].map((d) => d.scope), ...ended.scopes])].filter((s) => s !== scope) : [];
   const mutatedAtEnd = [];
@@ -1268,7 +1289,7 @@ async function forgedOwnershipControl() {
 }
 
 /**
- * Live-group controls on a real process: a detached `sleep` (its own group G, signalled only by this control's own
+ * Live-group controls on a real process: a detached Node timer (its own group G, signalled only by this control's own
  * cleanup) is relayed by a copy as an OWNED group that never retires. The owner reads a fake process table and signals
  * through a recorder, so the kernel never sees a harness signal for G. Where G's leader identity turns unreadable after
  * the first signal, and where G's leader is gone from the table while G still has a live member, the owner keeps G as a
@@ -1282,18 +1303,22 @@ async function liveGroupControlOnce() {
   const own = readFileSync("/proc/self/stat", "utf8");
   const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
   const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
-  const sleeper = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  // The sleeper is this Node binary with a timer (no external `sleep` needed); its pid is used only once it has started.
+  const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { detached: true, stdio: "ignore" });
+  const started = await new Promise((resolve) => { sleeper.once("spawn", () => resolve(true)); sleeper.once("error", () => resolve(false)); });
   const g = sleeper.pid;
   const start = String(ownStart + 1n);
   const roots = [];
-  const scopes = [];
+  // Both copies' seen objects outlive the try: the finally collects every scope a copy acquired, even when its
+  // assertion failed.
+  const unknownSeen = {};
+  const goneSeen = {};
   const discovery = /^descendant discovery under scope s[0-9a-f]{8} is unavailable: process \d+(: its identity)? cannot be checked \(EISDIR\)(, process \d+(: its identity)? cannot be checked \(EISDIR\))*$/;
   try {
-    assert.ok(Number.isInteger(g) && groupAlive(g), "live group: the sleeper's group is running");
+    assert.ok(started && Number.isInteger(g) && groupState(g) === "alive", "live group: the sleeper started and its group is running");
     const forge = { REFLEG_MUT_INTERRUPT: "forgeowned", REFLEG_MUT_FORGE: `OWNED ${g} s0000000d ${start}` };
     // Unreadable after the first signal: the recorder replaces the leader's stat with a directory (EISDIR).
     const unknownSignals = [];
-    const unknownSeen = {};
     await assert.rejects(ownedHarness(forge, {
       procRoot: () => {
         const root = mkdtempSync(`${tmpdir()}/refleg-proc-`);
@@ -1319,12 +1344,10 @@ async function liveGroupControlOnce() {
       ], "live group, unreadable: the live group is kept as a survivor of unknown ownership, with the hold");
       return true;
     });
-    if (unknownSeen.scope) scopes.push(unknownSeen.scope);
     assert.deepEqual(unknownSignals, [g], "live group, unreadable: signalled once while its identity matched, never after");
-    assert.ok(groupAlive(g), "live group, unreadable: the sleeper was never really signalled");
+    assert.equal(groupState(g), "alive", "live group, unreadable: the sleeper was never really signalled");
     // Leader gone, member live: the fake table has no entry for G, while the real G still runs.
     const goneSignals = [];
-    const goneSeen = {};
     await assert.rejects(ownedHarness(forge, {
       procRoot: () => {
         const root = mkdtempSync(`${tmpdir()}/refleg-proc-`);
@@ -1342,18 +1365,20 @@ async function liveGroupControlOnce() {
       ], "live group, leader gone: the group with live members is kept as a survivor, with the hold, and nothing else fails");
       return true;
     });
-    if (goneSeen.scope) scopes.push(goneSeen.scope);
     assert.deepEqual(goneSignals, [], "live group, leader gone: the group is never signalled");
-    assert.ok(groupAlive(g), "live group, leader gone: the sleeper was never really signalled");
+    assert.equal(groupState(g), "alive", "live group, leader gone: the sleeper was never really signalled");
     process.stdout.write("CONTROL a relayed group still live: an unreadable identity or a gone leader keeps it a survivor, and restore and sweeps are held back\n");
   } finally {
     // The control's own cleanup: end the sleeper (its own group, by the pid this control spawned), confirm each copy's
     // lineage is gone on the real process table, and only then put modules back and sweep the copies' scopes.
-    try { process.kill(-g, "SIGKILL"); } catch { /* already gone */ }
-    for (let i = 0; i < 200 && groupAlive(g); i++) await sleep(25);
+    const scopes = [unknownSeen.scope, goneSeen.scope].filter(Boolean);
+    if (started && Number.isInteger(g)) {
+      try { process.kill(-g, "SIGKILL"); } catch { /* already gone */ }
+      for (let i = 0; i < 200 && groupAlive(g); i++) await sleep(25);
+    }
     for (const root of roots) rmSync(root, { recursive: true, force: true });
     const left = [];
-    if (groupAlive(g)) left.push(`process group ${g}`);
+    if (started && Number.isInteger(g) && groupAlive(g)) left.push(`process group ${g} (${groupState(g)})`);
     for (const scope of scopes) {
       const real = await endLineage(scope);
       if (!real.gone) left.push(...real.left.map((p) => `process ${p}`), ...real.unknown);
