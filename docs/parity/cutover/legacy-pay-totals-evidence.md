@@ -27,6 +27,10 @@ can be set side by side per legacy company, period and legacy status.
   - Any other gap is named with the importer's own code, as `held:<code>`.
   - Per key, what the read model should hold is legacy's total minus the gaps. Any key where the stored totals differ
     from that is unexplained, and then the comparison is not clean.
+  - The comparison is also not clean when a stored row cannot be read, or when a legacy transfer or line has no
+    usable id.
+  - Clean means the grouped totals agree per key. Two transfers with equal totals could stand in for each other, so
+    this check adds to the importer's per-reference reconciliation and does not replace it.
 
 ## Fixture
 
@@ -62,6 +66,11 @@ also include:
     `totals_differ`, each with its transfers, lines and amounts;
   - without the importer's held list, the two keys only the importer can explain are unexplained, never hidden.
 - `PAY_TOTALS_DRIFT`:
+  - an impossible date ("2026-00-01") is a bad row, not a crash;
+  - a status named like an object property ("constructor") is unknown;
+  - a transfer without a usable id keeps the comparison from being clean;
+  - a key whose only stored row is unreadable never matches;
+  - a stored total of 10^15 or more still reads;
   - a stored settled sum that alone differs is unexplained;
   - a transfer written past the importer makes its key unexplained;
   - an organization mapped to two legacy companies reads as no company.
@@ -73,7 +82,7 @@ the harness names the run's database before it spawns. The runner gets its own p
 is dropped in finally.
 
 A mutant counts as killed only when the run exits 1 with exactly the named test failing, by `testCodeFailure` and
-`ERR_ASSERTION` carrying the pinned text. 14 of 14 are killed, on local PostgreSQL 17:
+`ERR_ASSERTION` carrying the pinned text. 19 of 19 are killed, on local PostgreSQL 17:
 
 - **Oracle** (`packages/billing/dist`):
   - counting a deleted line;
@@ -83,7 +92,12 @@ A mutant counts as killed only when the run exits 1 with exactly the named test 
   - losing a line that names a child;
   - ignoring the importer's held list;
   - failing to name a draft, a cancelled transfer, another currency, or totals that are not the sum of the lines;
-  - comparing without the settled sum.
+  - comparing without the settled sum;
+  - crashing on an impossible date;
+  - reading a status named like an object property;
+  - reporting clean with rows that have no usable id;
+  - letting an unreadable stored row match;
+  - capping a stored total at 15 digits.
 - **Reader** (`packages/db/dist`):
   - settling every stored line;
   - putting the company side in the stored settled sum;

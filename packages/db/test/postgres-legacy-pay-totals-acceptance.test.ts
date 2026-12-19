@@ -162,6 +162,24 @@ test("PAY_TOTALS_GAPS_NAMED every transfer the read model does not hold is a nam
 });
 
 test("PAY_TOTALS_DRIFT a stored row legacy does not show, or an organization that maps to several companies, is unexplained", async () => {
+  // Rows the comparison cannot read: an impossible date is a bad row, never a crash; a status named like an object
+  // property is unknown; a transfer without a usable id keeps the comparison from being clean.
+  const odd = {
+    transfer: [transfer(130, 9, 4, "1.000", "1.000", { start_date: "2026-00-01" }), transfer(132, 9, "constructor" as unknown as number, "1.000", "1.000"),
+      { ...transfer(131, 9, 4, "1.000", "1.000"), transfer_id: "not-an-id" }],
+    transfer_candidate: [line(230, 130, 9, "1.000", "1.000"), line(232, 132, 9, "1.000", "1.000")],
+  };
+  let oddReading: ReturnType<typeof readLegacyPayTotals> | undefined;
+  assert.doesNotThrow(() => { oddReading = readLegacyPayTotals(odd); }, "an impossible date is an unreadable row, never a crash");
+  assert.deepEqual(oddReading!.transfers.map((t) => `${t.legacyTransferId} ${String(t.key.status)} ${t.gap}`), ["130 complete bad_row", "132 unknown unknown_status"],
+    "an impossible date is a bad row and a status named like an object property is unknown");
+  assert.equal(compareLegacyPayTotals(oddReading!, [], []).clean, false, "a transfer without a usable id is never clean");
+  // A key whose only stored row cannot be read never matches; a stored total of 10^15 or more still reads.
+  const nothing = readLegacyPayTotals({ transfer: [], transfer_candidate: [] });
+  const unreadable = compareLegacyPayTotals(nothing, [{ key: key("9", NOV, "complete"), totals: totals(0, 0, "x", "0.000", "0.000") }], []);
+  assert.deepEqual(unreadable.keys.map((k) => k.matches), [false], "a key whose only stored row is unreadable never matches");
+  const huge = compareLegacyPayTotals(nothing, [{ key: key("9", NOV, "complete"), totals: totals(1, 1, "1000000000000000.000", "1000000000000000.000", "0.000") }], []);
+  assert.deepEqual([huge.unreadable, huge.unexplained.length], [[], 1], "a stored total of 10^15 or more still reads");
   // A stored settled sum that alone differs from legacy's is unexplained too.
   const settledOnly = compareLegacyPayTotals(readLegacyPayTotals(SOURCES), (await reads.totals()).map((s) =>
     JSON.stringify(s.key) === JSON.stringify(key("9", OCT, "complete")) ? { ...s, totals: { ...s.totals, settledCandidate: "0.000" } } : s), plan.held.transfers);

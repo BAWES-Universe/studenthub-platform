@@ -19,9 +19,9 @@ const TOTALS_SQL = `
   WITH per_transfer AS (
     SELECT t.legacy_ref, t.org_id, t.period_start, t.period_end, t.legacy_status,
       count(l.legacy_ref)::int AS lines,
-      COALESCE(sum(l.candidate_total), 0) AS candidate,
-      COALESCE(sum(l.company_total), 0) AS company,
-      COALESCE(sum(l.candidate_total) FILTER (WHERE l.settled), 0) AS settled_candidate
+      COALESCE(sum(l.candidate_total), 0.000) AS candidate,
+      COALESCE(sum(l.company_total), 0.000) AS company,
+      COALESCE(sum(l.candidate_total) FILTER (WHERE l.settled), 0.000) AS settled_candidate
     FROM legacy_pay_history_transfers t
     LEFT JOIN legacy_pay_history_lines l ON l.transfer_ref = t.legacy_ref
     GROUP BY t.legacy_ref
@@ -31,8 +31,8 @@ const TOTALS_SQL = `
   )
   SELECT c.legacy_company_id AS "legacyCompanyId", p.period_start::text AS "periodStart", p.period_end::text AS "periodEnd",
     p.legacy_status AS status, count(*)::int AS transfers, sum(p.lines)::int AS lines,
-    sum(p.candidate)::numeric(15, 3)::text AS candidate, sum(p.company)::numeric(15, 3)::text AS company,
-    sum(p.settled_candidate)::numeric(15, 3)::text AS "settledCandidate"
+    -- Unbounded numeric: every input has three places, so the sums keep them, at any size.
+    sum(p.candidate)::text AS candidate, sum(p.company)::text AS company, sum(p.settled_candidate)::text AS "settledCandidate"
   FROM per_transfer p LEFT JOIN company c ON c.org_id = p.org_id
   GROUP BY 1, 2, 3, 4
   ORDER BY 1 NULLS FIRST, 2, 3, 4`;

@@ -74,7 +74,7 @@ const isNoParent = (v: unknown) => v === null || v === undefined || v === "" || 
 const flagOf = (v: unknown): boolean | undefined => (v === 1 || v === "1" || v === true ? true : v === 0 || v === "0" || v === false ? false : undefined);
 const statusOf = (v: unknown): LegacyPayStatusName => {
   const s = typeof v === "number" && Number.isSafeInteger(v) ? String(v) : typeof v === "string" ? v.trim() : "";
-  return STATUS_NAMES[s] ?? "unknown";
+  return Object.hasOwn(STATUS_NAMES, s) ? STATUS_NAMES[s]! : "unknown";
 };
 const DECIMAL = /^([0-9]{1,15})(?:\.([0-9]{1,3}))?$/;
 /** A non-negative decimal of at most three places, as exact thousandths; anything else is unreadable. */
@@ -86,15 +86,24 @@ export function thousandths(v: unknown): bigint | undefined {
 export const kwd = (n: bigint): string => `${n < 0n ? "-" : ""}${(n < 0n ? -n : n) / 1000n}.${String((n < 0n ? -n : n) % 1000n).padStart(3, "0")}`;
 const dayOf = (v: unknown): string => {
   const m = typeof v === "string" ? /^(\d{4}-\d{2}-\d{2})(?:[ T].*)?$/.exec(v.trim()) : null;
-  return m && new Date(`${m[1]}T00:00:00Z`).toISOString().slice(0, 10) === m[1] ? m[1]! : "?";
+  if (!m) return "?";
+  // A month or day that is out of range ("2026-00-01") parses to no time at all: an unreadable date, never a crash.
+  const t = Date.parse(`${m[1]}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === m[1] ? m[1]! : "?";
 };
 const currencyOf = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 
 interface Sum { transfers: number; lines: number; candidate: bigint; company: bigint; settledCandidate: bigint }
 const zero = (): Sum => ({ transfers: 0, lines: 0, candidate: 0n, company: 0n, settledCandidate: 0n });
 const show = (s: Sum): LegacyPayTotals => ({ transfers: s.transfers, lines: s.lines, candidate: kwd(s.candidate), company: kwd(s.company), settledCandidate: kwd(s.settledCandidate) });
+const TOTAL = /^([0-9]+)(?:\.([0-9]{1,3}))?$/;
+/** A total's exact thousandths, with no limit on its size (a sum can be far larger than any one row's amount). */
+const totalOf = (v: unknown): bigint | undefined => {
+  const m = typeof v === "string" ? TOTAL.exec(v.trim()) : null;
+  return m ? BigInt(m[1]!) * 1000n + BigInt((m[2] ?? "").padEnd(3, "0")) : undefined;
+};
 const readSum = (t: LegacyPayTotals): Sum | undefined => {
-  const c = thousandths(t.candidate), co = thousandths(t.company), sc = thousandths(t.settledCandidate);
+  const c = totalOf(t.candidate), co = totalOf(t.company), sc = totalOf(t.settledCandidate);
   return c === undefined || co === undefined || sc === undefined || !Number.isSafeInteger(t.transfers) || !Number.isSafeInteger(t.lines)
     ? undefined : { transfers: t.transfers, lines: t.lines, candidate: c, company: co, settledCandidate: sc };
 };
@@ -216,7 +225,11 @@ export interface LegacyPayTotalsReport {
   readonly excluded: LegacyPayTotalsReading["excluded"];
   readonly orphanLines: number;
   readonly unusable: LegacyPayTotalsReading["unusable"];
-  /** Every key matches once the named gaps are taken out, and nothing stored was unreadable. */
+  /**
+   * Every key matches once the named gaps are taken out, nothing stored was unreadable, and every legacy row had a
+   * usable id. This compares grouped totals per key: two transfers with equal totals could stand in for each other, so
+   * it does not replace the importer's per-reference reconciliation, which checks each transfer and line by its ref.
+   */
   readonly clean: boolean;
 }
 
@@ -230,11 +243,11 @@ export function compareLegacyPayTotals(legacy: LegacyPayTotalsReading, stored: r
   importerHeld: readonly { readonly legacyRef: string; readonly code: string }[]): LegacyPayTotalsReport {
   const held = new Map<string, string>();
   for (const h of importerHeld) if (!held.has(h.legacyRef)) held.set(h.legacyRef, h.code);
-  const byKey = new Map<string, { key: StoredPayTotals["key"]; legacy: Sum; gaps: Sum; stored: Sum; storedRows: number }>();
+  const byKey = new Map<string, { key: StoredPayTotals["key"]; legacy: Sum; gaps: Sum; stored: Sum; storedRows: number; unreadable: boolean }>();
   const slot = (key: StoredPayTotals["key"]) => {
     const k = keyText(key);
     let s = byKey.get(k);
-    if (!s) { s = { key, legacy: zero(), gaps: zero(), stored: zero(), storedRows: 0 }; byKey.set(k, s); }
+    if (!s) { s = { key, legacy: zero(), gaps: zero(), stored: zero(), storedRows: 0, unreadable: false }; byKey.set(k, s); }
     return s;
   };
   const gaps = new Map<string, Sum>();
@@ -253,7 +266,7 @@ export function compareLegacyPayTotals(legacy: LegacyPayTotalsReading, stored: r
     const s = slot(r.key);
     s.storedRows++;
     const sum = readSum(r.totals);
-    if (!sum) { unreadable.push(r.key); continue; }
+    if (!sum) { s.unreadable = true; unreadable.push(r.key); continue; }
     s.stored = add(s.stored, sum);
   }
   const keys: LegacyPayTotalsKeyReport[] = [];
@@ -261,7 +274,8 @@ export function compareLegacyPayTotals(legacy: LegacyPayTotalsReading, stored: r
   for (const [, s] of [...byKey].sort(([a], [b]) => a.localeCompare(b))) {
     const expected: Sum = { transfers: s.legacy.transfers - s.gaps.transfers, lines: s.legacy.lines - s.gaps.lines, candidate: s.legacy.candidate - s.gaps.candidate,
       company: s.legacy.company - s.gaps.company, settledCandidate: s.legacy.settledCandidate - s.gaps.settledCandidate };
-    const matches = s.storedRows <= 1 && expected.transfers === s.stored.transfers && expected.lines === s.stored.lines && expected.candidate === s.stored.candidate
+    // A key whose stored row cannot be read never matches, even when what it should hold is nothing.
+    const matches = !s.unreadable && s.storedRows <= 1 && expected.transfers === s.stored.transfers && expected.lines === s.stored.lines && expected.candidate === s.stored.candidate
       && expected.company === s.stored.company && expected.settledCandidate === s.stored.settledCandidate;
     if (!matches) unexplained.push(s.key);
     keys.push({ key: s.key, legacy: show(s.legacy), gaps: show(s.gaps), expected: show(expected), stored: show(s.stored), matches });
@@ -270,6 +284,8 @@ export function compareLegacyPayTotals(legacy: LegacyPayTotalsReading, stored: r
     keys,
     gaps: Object.fromEntries([...gaps].sort(([a], [b]) => a.localeCompare(b)).map(([code, sum]) => [code, show(sum)])),
     unexplained, unreadable, excluded: legacy.excluded, orphanLines: legacy.orphanLines, unusable: legacy.unusable,
-    clean: unexplained.length === 0 && unreadable.length === 0,
+    // Rows without a usable id can never be reconciled, so they keep the comparison from being clean. Lines that name no
+    // transfer are listed (orphanLines) but are not history, as legacy's readers never show them.
+    clean: unexplained.length === 0 && unreadable.length === 0 && legacy.unusable.transfers === 0 && legacy.unusable.lines === 0,
   };
 }

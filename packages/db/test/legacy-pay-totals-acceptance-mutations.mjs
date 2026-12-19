@@ -16,7 +16,8 @@ const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-leg
 const M = "PAY_TOTALS_MATCH", G = "PAY_TOTALS_GAPS_NAMED", D = "PAY_TOTALS_DRIFT";
 const mutations = [
   ["count a deleted line", M, oracle, "excluded.lines++;\n            continue;", "excluded.lines++;", "a deleted line is out and a complete sub-company's line is settled"],
-  ["read 10.25 as 10.025", M, oracle, "padEnd(3, \"0\")", "padStart(3, \"0\")", "a deleted line is out and a complete sub-company's line is settled"],
+  ["read 10.25 as 10.025", M, oracle, "DECIMAL.exec(s);\n    return m ? BigInt(m[1]) * 1000n + BigInt((m[2] ?? \"\").padEnd(3, \"0\"))",
+    "DECIMAL.exec(s);\n    return m ? BigInt(m[1]) * 1000n + BigInt((m[2] ?? \"\").padStart(3, \"0\"))", "a deleted line is out and a complete sub-company's line is settled"],
   ["settle a sub-company's line whatever its child's status", M, oracle, "governs.get(`${owner}:${companyId}`) === true", "true",
     "a sub-company's line is not settled while its child transfer is still distributing"],
   ["settle a line on a transfer that is not complete", M, oracle, "paid && p.status === \"complete\" &&", "paid &&", "nothing on a distributing transfer is settled"],
@@ -30,6 +31,12 @@ const mutations = [
   ["fail to see totals that are not the sum of the lines", G, oracle, "p.total !== sum.candidate || p.companyTotal !== sum.company ? \"totals_differ\"",
     "false ? \"totals_differ\"", "each gap by reason, with its transfers, lines and amounts"],
   ["compare without the settled sum", D, oracle, " && expected.settledCandidate === s.stored.settledCandidate", "", "a stored settled sum that alone differs is unexplained"],
+  ["crash on an impossible date", D, oracle, "Number.isFinite(t) && ", "", "an impossible date is an unreadable row, never a crash"],
+  ["read a status named like an object property", D, oracle, "Object.hasOwn(STATUS_NAMES, s) ? STATUS_NAMES[s] : \"unknown\"", "STATUS_NAMES[s] ?? \"unknown\"",
+    "a status named like an object property is unknown"],
+  ["report clean with rows that have no usable id", D, oracle, " && legacy.unusable.transfers === 0 && legacy.unusable.lines === 0", "", "a transfer without a usable id is never clean"],
+  ["let an unreadable stored row match", D, oracle, "!s.unreadable && ", "", "a key whose only stored row is unreadable never matches"],
+  ["cap a stored total at 15 digits", D, oracle, "const TOTAL = /^([0-9]+)", "const TOTAL = /^([0-9]{1,15})", "a stored total of 10^15 or more still reads"],
   ["settle every stored line", M, reader, " FILTER (WHERE l.settled)", "", "the read model's totals: a sub-company's line on its parent"],
   ["put the company side in the stored settled sum", M, reader, "COALESCE(sum(l.candidate_total) FILTER", "COALESCE(sum(l.company_total) FILTER",
     "the read model's totals: a sub-company's line on its parent"],
