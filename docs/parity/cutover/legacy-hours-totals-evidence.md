@@ -45,12 +45,13 @@ The fixture has candidates 1 and 2 linked and candidate 3 never linked. Stores 1
   - without the importer's held list, the two keys the importer alone can explain are unexplained;
   - a row without a readable key keeps an otherwise agreeing comparison from being clean.
 - **`HOURS_DRIFT`** checks that two kinds of drift are reported:
+  - a start in year 0000 is unusable, year 0050 is read as written (never 1950), and a `total_time` outside legacy's 32-bit column is a bad row;
   - a minute missing from the stored seconds alone is unexplained;
   - a store mapped from two legacy stores reads as no store and is never clean.
 
 ## Mutations
 
-The harness is `packages/db/test/legacy-hours-totals-acceptance-mutations.mjs`, in the owned-run shape. A mutant counts as killed only when the named test fails by its pinned assertion. On local PostgreSQL 17, 12 of 12 mutants are killed:
+The harness is `packages/db/test/legacy-hours-totals-acceptance-mutations.mjs`, in the owned-run shape. A mutant counts as killed only when the named test fails by its pinned assertion. On local PostgreSQL 17, 15 of 15 mutants are killed:
 
 - **Oracle:**
   - reading a null `total_time` as the session's time;
@@ -58,13 +59,14 @@ The harness is `packages/db/test/legacy-hours-totals-acceptance-mutations.mjs`, 
   - ignoring the importer's held list;
   - dropping the `total_time` adjustment;
   - failing to name an open session, an unlinked candidate, an unmapped store, or a shared id;
+  - accepting year 0000, reading year 0050 as 1950, and accepting any safe `total_time`;
   - comparing session counts only;
   - reporting clean with a row whose key cannot be read.
 - **Reader:**
   - counting hours logged in StudentHub as legacy's;
   - reading a store mapped from two legacy stores as one.
 
-The hookFailed, hang and neighbour controls pass. Afterwards, no `hour_totals_acceptance_%` database is left.
+The hookFailed, hang and neighbour controls pass. The harness rewrites build output that the suite also loads, so it needs the workspace to itself: don't run the suite alongside it. Afterwards, no `hour_totals_acceptance_%` database is left.
 
 ## Not in this change
 

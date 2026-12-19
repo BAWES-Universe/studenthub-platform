@@ -145,6 +145,16 @@ test("HOURS_GAPS_NAMED every row the work store does not hold is a named gap by 
 });
 
 test("HOURS_DRIFT stored seconds that differ, or a store mapped from two legacy stores, are unexplained", async () => {
+  // Dates and totals legacy's columns cannot hold: year 0000 is unusable, year 0050 stays 0050 (never 1950), and a
+  // total_time outside the 32-bit column is a bad row.
+  const odd = readLegacyHours([
+    hour("o1", 1, 10, "0000-01-01 09:00:00", "0000-01-01 10:00:00", 3600, 1),
+    hour("o2", 1, 10, "0050-01-01 09:00:00", "0050-01-01 10:00:00", 3600, 1),
+    hour("o3", 1, 10, "2026-12-01 09:00:00", "2026-12-01 10:00:00", 2147483648, 1),
+  ], LINKS, STORES);
+  assert.deepEqual(odd.rows.filter((r) => r.legacyRef !== "cwh:o1").map((r) => `${r.legacyRef} ${r.key.month} ${r.gap ?? "-"}`), ["cwh:o2 0050-01 -", "cwh:o3 2026-12 bad_row"],
+    "year 0050 is read as written, and a total_time past the 32-bit column is a bad row");
+  assert.equal(odd.unusable, 1, "a start in year 0000 is unusable");
   const shifted = compareLegacyHours(readLegacyHours(HOURS, LINKS, STORES), (await reads.totals()).map((s) =>
     JSON.stringify(s.key) === JSON.stringify(key("1", "10", "2026-11", "approved")) ? { ...s, totals: { ...s.totals, seconds: s.totals.seconds - 60 } } : s), held);
   assert.deepEqual(shifted.unexplained, [key("1", "10", "2026-11", "approved")], "a minute missing from the stored seconds alone is unexplained");
