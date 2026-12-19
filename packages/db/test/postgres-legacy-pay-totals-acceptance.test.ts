@@ -174,6 +174,11 @@ test("PAY_TOTALS_DRIFT a stored row legacy does not show, or an organization tha
   assert.deepEqual(oddReading!.transfers.map((t) => `${t.legacyTransferId} ${String(t.key.status)} ${t.gap}`), ["130 complete bad_row", "132 unknown unknown_status"],
     "an impossible date is a bad row and a status named like an object property is unknown");
   assert.equal(compareLegacyPayTotals(oddReading!, [], []).clean, false, "a transfer without a usable id is never clean");
+  // A confirmed-deleted line is out of history whatever its id: it is excluded, never counted unusable.
+  const deletedNoId = readLegacyPayTotals({ transfer: [transfer(140, 9, 4, "1.000", "1.000")],
+    transfer_candidate: [line(240, 140, 9, "1.000", "1.000"), { ...line(241, 140, 9, "5.000", "5.000", { deleted: 1 }), tc_id: null }] });
+  assert.deepEqual([deletedNoId.unusable, deletedNoId.excluded], [{ transfers: 0, lines: 0 }, { transfers: 0, lines: 1 }],
+    "a deleted line without a usable id is excluded, not unusable");
   // A key whose only stored row cannot be read never matches; a stored total of 10^15 or more still reads.
   const nothing = readLegacyPayTotals({ transfer: [], transfer_candidate: [] });
   const unreadable = compareLegacyPayTotals(nothing, [{ key: key("9", NOV, "complete"), totals: totals(0, 0, "x", "0.000", "0.000") }], []);

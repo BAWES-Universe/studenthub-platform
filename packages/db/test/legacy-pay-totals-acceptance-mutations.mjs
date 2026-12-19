@@ -34,6 +34,8 @@ const mutations = [
   ["crash on an impossible date", D, oracle, "Number.isFinite(t) && ", "", "an impossible date is an unreadable row, never a crash"],
   ["read a status named like an object property", D, oracle, "Object.hasOwn(STATUS_NAMES, s) ? STATUS_NAMES[s] : \"unknown\"", "STATUS_NAMES[s] ?? \"unknown\"",
     "a status named like an object property is unknown"],
+  ["count a deleted line without an id as unusable", D, oracle, "if (deleted === true) {\n            excluded.lines++;", "if (deleted === true && id) {\n            excluded.lines++;",
+    "a deleted line without a usable id is excluded, not unusable"],
   ["report clean with rows that have no usable id", D, oracle, " && legacy.unusable.transfers === 0 && legacy.unusable.lines === 0", "", "a transfer without a usable id is never clean"],
   ["let an unreadable stored row match", D, oracle, "!s.unreadable && ", "", "a key whose only stored row is unreadable never matches"],
   ["cap a stored total at 15 digits", D, oracle, "const TOTAL = /^([0-9]+)", "const TOTAL = /^([0-9]{1,15})", "a stored total of 10^15 or more still reads"],
