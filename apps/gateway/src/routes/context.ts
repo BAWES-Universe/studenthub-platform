@@ -87,6 +87,7 @@ export type GatewayRouteLogin = BrowserLoginApplication & {
   readonly storeDocumentViews?: import("../../../../packages/private-documents/src/store-delivery.js").StoreDocumentAuditPort;
   readonly referenceData?: import("../reference-data-page.js").ReferenceDataWrites;
   readonly platformIntegrations?: import("../platform/integrations-page.js").PlatformIntegrations;
+  readonly platformEvents?: import("../platform/events-page.js").PlatformEvents;
 };
 
 export interface GatewayRouteContext {

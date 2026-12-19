@@ -1646,10 +1646,22 @@
     "A-29": {
       "lane": "platform",
       "subject": "`/platform/events`",
+      "served": [
+        {
+          "route": "/platform/events",
+          "test": "packages/db/test/postgres-platform-events-acceptance.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/platform/events",
+          "test": "apps/gateway/test/platform-events.test.ts",
+          "via": "handler"
+        }
+      ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "not started (re-audit 2026-12-02): comms lane, gated on decisions D-OP1 and D5"
+          "note": "dormant consent-aware event bus and /platform/events built with every sink off (comms lane, 2026-12-19); enabling stays gated on decisions D-OP1 and D5; built closes when the review cites this PR at its head"
         },
         "verified": {
           "state": "open"
