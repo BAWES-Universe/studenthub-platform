@@ -1,0 +1,73 @@
+# U-04 staff messages and the notifications feed: synthetic browser acceptance evidence
+
+This is synthetic evidence that the staff send page and a person's notifications feed work in a real browser. Real Chromium drives the pages' own forms against the real gateway and PostgreSQL. It is **not release verification**. Row U-04 stays where the release matrix has it until the separate release check signs it off. The page-level acceptance for the same journey is in `staff-messages-acceptance-evidence.md`; this note covers only what a browser adds.
+
+## Template
+
+1. **Journey and row:** U-04.
+   - StudentHub staff use `/workspace/people/<person>/message` to send a profile photo request, a civil ID request or a free-text message.
+   - The person sees each one in `/notifications`, marks one read, or marks all read.
+2. **Revision:** `main` at the time of writing. CI runs it at the PR head.
+3. **Named reviewer:** GPT Dot (#393).
+4. **Real entry point:** `createGatewayServer(createRuntimeLoginFromEnv(env).application)`, served over HTTPS on `localhost` with the disposable certificate from `tools/browser-acceptance/prepare-tls.mjs`.
+   - The CA is trusted only in a throwaway browser `HOME`. TLS verification stays on.
+   - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, and the browser carries them as the `__Host-studenthub_session` cookie.
+   - **Database scope:** a database of the run's own (`helpers/isolated-import-database`, prefix `comms_feed_browser_`). It is created on a loopback PostgreSQL server only, proven fresh, migrated, used by the gateway and the fixture, and dropped at the end. The drop is registered before the database is created.
+   - **People:** operator staff (`staff`, subtree, on `root`), and a person of its own for each case (`candidate`, self), so each case stands alone.
+   - **Browser:** Chromium from the Playwright pin (1.64.1). The runner refuses any other build, unless `COMMS_BROWSER_EXECUTABLE` names one for a local run, which the evidence records as `pinnedChromium: false`.
+5. **Cases** (`tools/browser-acceptance/comms-feed.mjs`):
+   - `staff-send-three-kinds`:
+     - Staff open the form three times and send each kind: they pick the radio button, type the message for "Send a message", and click Send.
+     - Each answer is the 201 "Sent" page with a "Send another" link back to the form.
+     - The three are stored in order, the message exactly as typed (`Tea & <cake> …`). There are three unread feed rows.
+   - `staff-send-same-form-twice`: two tabs hold the same form (the same send key), as a double submit or a resent form would. The first submit is sent (201). The second is the 200 "Already sent" page. One message and one feed row are stored.
+   - `staff-send-refusals`: an empty message, and a civil ID request with a message, each give the 400 "Not sent" page with the rule ("A message needs 1 to 1000 characters; a request has no message."). Nothing is stored and nothing reaches the feed.
+   - `staff-send-keyboard`: keyboard only. Space picks the first choice, the arrow keys move to "Send a message", Tab reaches the message and then Send, and Enter sends (201).
+   - `feed-lines-newest-first`:
+     - After three sends, the person's bell reads "Notifications 3".
+     - The feed lists the message, the civil ID request and the photo request, newest first, each linking to where to act (`/notifications`, `/profile/civil-id`, `/profile/documents`), each with Mark read.
+     - The message's `<b>…</b>` and `&` show as text, not markup.
+   - `feed-mark-one-read`: Mark read on the civil ID line lands back on `/notifications`. The bell drops to 1, that line has no button, and the other line is still unread.
+   - `feed-mark-all-read`: Mark all read lands back on the feed. The bell has no count, no Mark read is left, both lines are still listed, and nothing is unread.
+   - `feed-other-person-apart`: a second person sees only their own line and their own count. The first person's line is untouched.
+   - `send-layout-390`, `send-layout-1280`, `feed-layout-390`, `feed-layout-1280`:
+     - Neither page overflows sideways at 390 or 1280 pixels wide.
+     - On the send page, the three choices are visible and the message box fits the width.
+     - On the feed, no button and not the bell wraps onto a second line (measured on the text's line boxes, so the count badge does not count).
+     - A screenshot is kept for each.
+   - `non-staff-not-found`: a person who is not staff gets the 404 "Not found" page with no form for the send page, and nothing is sent. Signed out, the feed answers 401.
+6. **Finding (not a failure):** the send page and its answer pages are bare.
+   - They have no header, navigation or page margin, and the text starts at the window's edge.
+   - At 390 pixels the three choices run on as one paragraph ("Ask for their civil / ID" breaks across lines). The message label also runs into the box and the Send button.
+   - It works and does not overflow, so this check does not fail on it.
+   - It is a candidate for a small layout follow-up on `apps/gateway/src/comms/staff-messages-http.ts`, for example the staff page shell, one choice per line, and the label above the box.
+7. **Output:** `evidence.json` and `evidence.md`, plus one PNG for each case that takes one.
+   - The evidence records each case's status, screenshot and first error line, the candidate SHA, the Playwright and Chromium versions, and whether Chromium was the pinned build.
+   - No cookies, session values, HTML, traces or HAR are recorded.
+   - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked or a cleanup step fails.
+8. **Still needed:**
+   - an Arabic reading of the feed;
+   - legacy parity on real rows and the imported data shape (as in the acceptance note);
+   - the operator's sign-off for the release row.
+
+## Output and run
+
+- **Runner:** `tools/browser-acceptance/comms-feed.mjs`. Its setup has the same shape as `comms-admin.mjs`. It does not change the other runners.
+- **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`.
+  - The step runs after the admin checks, and also when they fail, as long as the TLS step passed.
+  - Its evidence goes to `comms-browser-acceptance-artifacts/feed/` in the same upload.
+  - The workflow also runs on changes to `apps/gateway/src/notifications-http.ts`, `packages/notifications/**` and the notifications store.
+- **Local run (author):** 13/13 passed against PostgreSQL 17, with the preinstalled Chromium 158.0.8127.88 via `COMMS_BROWSER_EXECUTABLE`. That is not the pinned 156.0.8078.4, which the proxy here cannot download, so the evidence says `pinnedChromium: false`. CI runs the pinned build. No `comms_feed_browser_` database was left.
+- **Negative checks (author, not committed):** each was run against a changed build, then the build was restored.
+  - With mark all read made a no-op in the built notifications store, `feed-mark-all-read` failed ("the bell has no count").
+  - With the feed line's text no longer escaped in the built page, `feed-lines-newest-first` failed ("the three lines, newest first, the message shown as typed").
+  - In each run every other case passed.
+- **Commands:**
+  - `npm run build`
+  - `prepare-tls.mjs` prints JSON with `HOME`, `BROWSER_ACCEPTANCE_TLS_CERT`, `BROWSER_ACCEPTANCE_TLS_KEY` and the test CA paths. It does not set them, so capture and export them in the same shell before the runner:
+
+    ```sh
+    eval "$(node tools/browser-acceptance/prepare-tls.mjs "$(mktemp -d)" | node -e 'const v=JSON.parse(require("fs").readFileSync(0,"utf8"));for(const[k,x]of Object.entries(v))console.log(`export ${k}=${JSON.stringify(x)}`)')"
+    COMMS_BROWSER_DATABASE_URL=postgres://…@localhost:5432/… node tools/browser-acceptance/comms-feed.mjs
+    ```
+- No product source, routes, migrations or matrix rows changed. No production data, credentials or hosts are used.
