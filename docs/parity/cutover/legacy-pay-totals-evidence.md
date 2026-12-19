@@ -21,10 +21,12 @@ can be set side by side per legacy company, period and legacy status.
   snapshot. Each key maps back to the legacy company through the M-4 organization map. An organization mapped to no
   legacy company, or to several, reads as no company, so it can never match a legacy key by chance.
 - **The comparison.** `compareLegacyPayTotals` takes legacy's totals, the stored totals and the importer's held list.
-  - Every transfer the read model does not hold is a named gap. When the gap is visible in legacy's own rows, it is
-    named with the oracle's code: `draft`, `cancelled`, `unknown_status`, `currency_not_kwd`, `totals_differ`,
-    `bad_amount` or `bad_row`.
-  - Any other gap is named with the importer's own code, as `held:<code>`.
+  - A transfer the read model does not hold is a named gap only when there is a reason for it. When the reason is
+    visible in legacy's own rows, it is named with the oracle's code: `draft`, `cancelled`, `unknown_status`,
+    `currency_not_kwd`, `totals_differ`, `bad_amount` or `bad_row`.
+  - Otherwise it is named with the importer's own code, as `held:<code>`, when the importer's held list names it.
+  - A missing transfer with neither reason is not a gap. Its key is unexplained, as `PAY_TOTALS_GAPS_NAMED` shows by
+    comparing without the held list.
   - Per key, what the read model should hold is legacy's total minus the gaps. Any key where the stored totals differ
     from that is unexplained, and then the comparison is not clean.
   - The comparison is also not clean when a stored row cannot be read, or when a legacy transfer or line has no
@@ -69,6 +71,7 @@ also include:
   - an impossible date ("2026-00-01") is a bad row, not a crash;
   - a status named like an object property ("constructor") is unknown;
   - a transfer without a usable id keeps the comparison from being clean;
+  - a deleted line without a usable id is excluded, not counted unusable;
   - a key whose only stored row is unreadable never matches;
   - a stored total of 10^15 or more still reads;
   - a stored settled sum that alone differs is unexplained;
@@ -82,7 +85,7 @@ the harness names the run's database before it spawns. The runner gets its own p
 is dropped in finally.
 
 A mutant counts as killed only when the run exits 1 with exactly the named test failing, by `testCodeFailure` and
-`ERR_ASSERTION` carrying the pinned text. 19 of 19 are killed, on local PostgreSQL 17:
+`ERR_ASSERTION` carrying the pinned text. 20 of 20 are killed, on local PostgreSQL 17:
 
 - **Oracle** (`packages/billing/dist`):
   - counting a deleted line;
@@ -95,6 +98,7 @@ A mutant counts as killed only when the run exits 1 with exactly the named test 
   - comparing without the settled sum;
   - crashing on an impossible date;
   - reading a status named like an object property;
+  - counting a deleted line without an id as unusable;
   - reporting clean with rows that have no usable id;
   - letting an unreadable stored row match;
   - capping a stored total at 15 digits.
