@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { databaseExists, dropRunDatabase, runDatabaseName, ownedRun, runGroup } from "./helpers/owned-run-database.mjs";
@@ -14,6 +15,12 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const page = built("apps/gateway/src/platform/events-page.js");
 const bus = built("packages/comms/src/event-bus.js");
 const suite = fileURLToPath(built("packages/db/test/postgres-platform-events-acceptance.test.js"));
+const unitSuite = fileURLToPath(built("packages/comms/test/event-bus.test.js"));
+// Bus rules no request to the page can reach run against the bus's own unit test (no database), one test at a time.
+const unitMutations = [
+  ["format a time that names no instant", "EVENT_BUS_TIME", bus, "!Number.isFinite(parsed) || ", "", "is a bad time"],
+];
+const unitRun = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${pattern} `, unitSuite], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
 const N = "EVENTS_ACCEPT_NORMAL", P = "EVENTS_ACCEPT_PREVIEW", D = "EVENTS_ACCEPT_DENIED";
 const OPERATOR_ADMIN = 'g.role === "admin" && DEFAULT_OPERATOR_ORG_IDS.includes(g.orgId)';
 const mutations = [
@@ -120,7 +127,17 @@ for (const [name, pattern, file, from, to, expected] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
 }
+for (const [name, pattern, file, from, to, expected] of unitMutations) {
+  const alone = unitRun(pattern);
+  assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${pattern} passes alone\n${alone.stdout}${alone.stderr}`);
+  assert.match(alone.stdout, /^# pass 1$/m, `${pattern} runs alone`);
+  const result = await mutate(file, from, to, async () => unitRun(pattern));
+  const outcome = verdict(result, pattern, expected);
+  assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
+  process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
+}
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs all three tests");
-process.stdout.write(`${mutations.length}/${mutations.length} platform events acceptance mutations killed\n`);
+const total = mutations.length + unitMutations.length;
+process.stdout.write(`${total}/${total} platform events acceptance mutations killed\n`);

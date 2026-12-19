@@ -82,6 +82,15 @@ test("EVENT_BUS_VALUES each allowed field is checked: a legacy event name, a UTC
   assert.ok(Object.isFrozen(analyticsPayload(event)));
 });
 
+test("EVENT_BUS_TIME a time that matches the pattern but names no instant is refused as a bad time, and publishing it touches no consent and no sink", async () => {
+  for (const bad of ["2026-13-01T00:00:00.000Z", "2026-00-10T00:00:00.000Z", "2026-12-19T25:00:00.000Z", "2026-12-19T10:61:00.000Z", "2026-12-19T24:00:00.000Z"]) {
+    const { calls, adapter } = recorder(), asked: string[] = [];
+    const result = await publishAnalyticsEvent({ ...event, occurredAt: bad }, { sinks: on, adapter, consent: consent(true, asked) }).catch((error: unknown) => ({ threw: String(error) }));
+    assert.deepEqual(result, { status: "refused", reason: "bad_time", field: "occurredAt" }, `${bad} is a bad time`);
+    assert.deepEqual([calls, asked], [[], []], `${bad}: no consent lookup and no delivery`);
+  }
+});
+
 test("EVENT_BUS_NO_SDK no source file imports an analytics SDK and no package depends on one", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
   const sdk = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](?:@segment\/[^"']+|analytics-node|mixpanel(?:-browser)?|@mixpanel\/[^"']+)["']/;

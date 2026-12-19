@@ -88,7 +88,10 @@ export function analyticsPayload(input: Readonly<Record<string, unknown>>): Anal
   for (const field of ANALYTICS_FIELDS) if (input[field] === undefined) return { status: "refused", reason: "missing_field", field };
   const { event, occurredAt, subjectId } = input;
   if (typeof event !== "string" || !(ANALYTICS_EVENTS as readonly string[]).includes(event)) return { status: "refused", reason: "unknown_event", field: "event" };
-  if (typeof occurredAt !== "string" || !ISO_UTC.test(occurredAt) || new Date(occurredAt).toISOString() !== occurredAt) return { status: "refused", reason: "bad_time", field: "occurredAt" };
+  // A string can match the pattern and still name no instant (month 13, hour 25): Date.parse gives NaN, and formatting
+  // NaN would throw. It is refused as a bad time like any other.
+  const parsed = typeof occurredAt === "string" && ISO_UTC.test(occurredAt) ? Date.parse(occurredAt) : Number.NaN;
+  if (typeof occurredAt !== "string" || !Number.isFinite(parsed) || new Date(parsed).toISOString() !== occurredAt) return { status: "refused", reason: "bad_time", field: "occurredAt" };
   if (typeof subjectId !== "string" || !SUBJECT_ID.test(subjectId)) return { status: "refused", reason: "bad_subject", field: "subjectId" };
   return Object.freeze({ event: event as AnalyticsEvent, occurredAt, subjectId });
 }
