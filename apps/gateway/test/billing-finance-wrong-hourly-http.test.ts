@@ -10,7 +10,7 @@ import { handleFinanceWrongHourly } from "../src/billing/finance-wrong-hourly-ht
 const FIN = "f".repeat(43), OTHER = "o".repeat(43);
 const NOV: WrongHourlyTransfer = { transferId: "t:nov.1", orgId: "P", companyName: "Sultan <Co>", periodStart: "2026-11-01", periodEnd: "2026-11-30",
   currencyCode: "KWD", status: "locked", lineCount: 3, personCount: 2, companyTotal: "30.000", paymentReceivedOn: null,
-  wrongLines: [{ lineId: "L:<1>", storeName: "Avenues & Co", recordedRate: "1.000", currentRate: "1.250" }] };
+  wrongLines: [{ lineId: "L:<1>", storeName: "Avenues & Co", recordedRate: "1.000", currentRate: "1.250", currentCurrency: "U<SD>" }] };
 
 async function rig(t: TestContext, wrongHourly?: FinanceTransferReads["wrongHourly"] | null) {
   const calls: string[] = [];
@@ -19,7 +19,7 @@ async function rig(t: TestContext, wrongHourly?: FinanceTransferReads["wrongHour
     async transfer() { throw new Error("not read here"); },
     ...(wrongHourly === null ? {} : { wrongHourly: wrongHourly ?? (async (who, filter) => {
       calls.push(`wrong:${who}:${filter.status ?? "*"}:${filter.page}`);
-      return who === "fin" ? { transfers: filter.page === 1 ? [NOV] : [], page: filter.page ?? 1, more: filter.page === 1 } : null;
+      return who === "fin" ? { transfers: filter.page === 1 ? [NOV] : [], page: filter.page ?? 1, more: filter.page === 1, asOf: "2026-12-19" } : null;
     }) }),
   };
   const service = createFinanceTransfersHttp({ sessions: { get: async (id: string) => ({ [FIN]: { personId: "fin" }, [OTHER]: { personId: "company-fin" } } as Record<string, { personId: string }>)[id] as never }, reads });
@@ -36,18 +36,18 @@ test("FINANCE_WRONG_HOURLY_LIST Finance sees each transfer with a line at a diff
   const x = await rig(t);
   const answer = await x.call("/finance/wrong-hourly", FIN);
   assert.equal(answer.status, 200); assert.equal(answer.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await answer.json(), { transfers: [NOV], page: 1, more: true });
+  assert.deepEqual(await answer.json(), { transfers: [NOV], page: 1, more: true, asOf: "2026-12-19" });
   const page = await x.call("/finance/wrong-hourly", FIN, "text/html");
   assert.equal(page.status, 200); assert.equal(page.headers.get("cache-control"), "no-store");
   const html = await page.text();
   for (const text of ["<h1>Transfers with wrong hourly</h1>",
     '<h2><a href="/finance/transfers/t%3Anov.1">Sultan &lt;Co&gt;, 1 November 2026 to 30 November 2026</a></h2>',
     "1 of 3 lines with a different hourly rate.",
-    '<tr><td><a href="/finance/transfers/t%3Anov.1/lines/L%3A%3C1%3E">L:&lt;1&gt;</a></td><td>Avenues &amp; Co</td><td>KWD 1.000</td><td>KWD 1.250</td></tr>',
+    '<tr><td><a href="/finance/transfers/t%3Anov.1/lines/L%3A%3C1%3E">L:&lt;1&gt;</a></td><td>Avenues &amp; Co</td><td>KWD 1.000</td><td>U&lt;SD&gt; 1.250</td></tr>',
     "<th>Line</th><th>Store</th><th>Hourly rate on the line</th><th>Hourly rate in effect today</th>",
     '<a href="/finance/wrong-hourly" aria-current="page">All</a>', '<a href="/finance/wrong-hourly?status=locked">',
-    '<a href="/finance/wrong-hourly?page=2">Older</a>', "check it on the transfer", '<a href="/finance/transfers">All transfers</a>']) assert.ok(html.includes(text), text);
-  assert.doesNotMatch(html, /<Co>|<1>|Person|Newer|30\.000|method="post"/);
+    '<a href="/finance/wrong-hourly?page=2">Older</a>', "check it on the transfer", "Rates in effect on 19 December 2026, Kuwait time.", '<a href="/finance/transfers">All transfers</a>']) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(html, /<Co>|<1>|<SD>|Person|Newer|30\.000|method="post"/);
   const locked = await (await x.call("/finance/wrong-hourly?status=locked&page=2", FIN, "text/html")).text();
   assert.ok(locked.includes('<a href="/finance/wrong-hourly?status=locked">Newer</a>'), locked);
   assert.ok(locked.includes('aria-current="page">'), locked);

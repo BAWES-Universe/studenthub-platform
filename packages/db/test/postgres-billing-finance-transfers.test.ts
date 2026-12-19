@@ -95,6 +95,12 @@ test("FINANCE_WRONG_HOURLY_PG Finance lists the transfers with a line whose reco
   await contract("w2", store, "2026-06-01", "active", "2.000");
   await contract("w3", store, "2026-06-01", "inactive", "9.000");
   await contract("w4", other, "2026-06-01", "active", "4.000");
+  // w5's hourly contract at Avenues is in US dollars at 3.000: a KWD line at 3.000 differs by currency alone.
+  const dollar = randomUUID();
+  await pool.query("INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,code,status,created_by_ref,updated_by_ref,created_at,updated_at) VALUES($1,'currency','US dollar','us dollar','USD','active',$2,$2,now(),now())", [dollar, "a".repeat(64)]);
+  await pool.query("INSERT INTO principals(id) VALUES('w5')");
+  await pool.query(`INSERT INTO pay_contracts(id,candidate_principal_id,company_org_id,store_id,pay_model,start_date,currency_id,transfer_cost,auto_generate,status,
+      candidate_hourly_rate,company_hourly_rate,created_at,updated_at) VALUES($1,'w5','P',$2,'hourly','2026-06-01',$3,0,false,'active','3.000','4.000',now(),now())`, [randomUUID(), store, dollar]);
   // Not in effect today: an active w1 contract that starts in the future, and an active w2 one, newer than its current one, whose term ended.
   await contract("w1", store, "2099-01-01", "active", "9.999");
   await pool.query(`INSERT INTO pay_contracts(id,candidate_principal_id,company_org_id,store_id,pay_model,start_date,end_date,currency_id,transfer_cost,auto_generate,status,
@@ -123,19 +129,25 @@ test("FINANCE_WRONG_HOURLY_PG Finance lists the transfers with a line whose reco
   await line("L-q4", "T-quiet", "w2", "{}");
   await line("L-q5", "T-quiet", "w3", hourly("1.000"));
   await line("L-q6", "T-quiet", "w4", hourly("1.000"));
+  await empty("T-usd", "P", "2026-07-01"); await line("L-u1", "T-usd", "w5", hourly("3.000"));
   await empty("T-x", "X", "2026-10-01"); await line("L-x", "T-x", "w1", hourly("1.000"));
   await empty("T-gone", "P", "2026-08-01"); await line("L-g", "T-gone", "w1", hourly("1.000")); await move("T-gone", "lock", "delete");
+  const kuwaitDay = async () => (await pool.query<{ d: string }>("SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)::text AS d")).rows[0]!.d;
+  const dayBefore = await kuwaitDay();
   const page = await reads().wrongHourly("fin");
+  const dayAfter = await kuwaitDay();
+  assert.ok(page && [dayBefore, dayAfter].includes(page.asOf), `the list and its lines take one Kuwait date: ${page?.asOf}`);
   assert.deepEqual(page && [page.page, page.more, page.transfers.map((t) => [t.transferId, t.companyName, t.lineCount, t.wrongLines])], [1, false, [
-    ["T-oct", "Sultan Co", 2, [{ lineId: "L-o1", storeName: "Avenues", recordedRate: "1.000", currentRate: "1.250" }]],
-    ["T-sep", "Sultan Kids", 1, [{ lineId: "L-s1", storeName: "Avenues", recordedRate: "1.500", currentRate: "2.000" }]],
+    ["T-oct", "Sultan Co", 2, [{ lineId: "L-o1", storeName: "Avenues", recordedRate: "1.000", currentRate: "1.250", currentCurrency: "KWD" }]],
+    ["T-sep", "Sultan Kids", 1, [{ lineId: "L-s1", storeName: "Avenues", recordedRate: "1.500", currentRate: "2.000", currentCurrency: "KWD" }]],
+    ["T-usd", "Sultan Co", 1, [{ lineId: "L-u1", storeName: "Avenues", recordedRate: "3.000", currentRate: "3.000", currentCurrency: "USD" }]],
   ]], "newest period first; each transfer with only its lines whose recorded rate is not the one in effect today");
   const body = JSON.stringify(page);
   for (const never of ["Amal Synthetic", "\"w1\"", "\"w2\"", "9.999", "7.000"]) assert.equal(body.includes(never), false, `${never} never appears`);
   assert.deepEqual((await reads().wrongHourly("fin", { status: "locked" }))?.transfers.map((t) => t.transferId), ["T-oct"], "a status filter");
   const small = new PostgresFinanceTransferReads(pool, operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE), decision);
   const first = await small.wrongHourly("fin", { page: 1 }, 1), second = await small.wrongHourly("fin", { page: 2 }, 1);
-  assert.deepEqual([first?.transfers.map((t) => t.transferId), first?.more, second?.transfers.map((t) => t.transferId), second?.more], [["T-oct"], true, ["T-sep"], false], "pages");
+  assert.deepEqual([first?.transfers.map((t) => t.transferId), first?.more, second?.transfers.map((t) => t.transferId), second?.more], [["T-oct"], true, ["T-sep"], true], "pages");
   for (const who of ["cfin", "staff", "w1", "nobody"]) assert.equal(await reads().wrongHourly(who), null, `${who} is refused`);
   assert.equal(await reads().wrongHourly("fin", { page: 0 }), null);
   assert.equal(await reads().wrongHourly("fin", { status: "nope" as never }), null);
