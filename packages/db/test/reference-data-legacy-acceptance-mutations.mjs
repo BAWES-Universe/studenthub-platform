@@ -619,21 +619,31 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // any database swept; its scopes are swept below with the reported ones.
   learnDescendants();
   for (const pgid of descendants.keys()) killGroup(pgid);
-  const ended = await endLineage(scope, procRoot);
-  if (!ended.gone) failures.push(`processes under scope ${scope} not shown gone: ${[...ended.left.map((p) => `process ${p} outlived SIGKILL`), ...ended.unknown].join(", ")}`);
+  const ended = await endLineage(scope, typeof procRoot === "function" ? procRoot(scope) : procRoot);
+  // Two different outcomes. Discovery that could not look everywhere (`unknown`) is a named failure, but no live writer
+  // was seen, so the restore and the own-scope sweep still run. A process seen alive after the bounded SIGKILL rounds
+  // (`left`), or a direct group that outlived SIGKILL, is a known survivor: it may still be writing the shared built
+  // modules or the scope's databases, so nothing that could race it runs: no restore, no sweep. That is a named failure
+  // of its own, and the modules and databases are left for an operator.
+  const survivors = [...(groupGone ? [] : [`process group ${group}`]), ...ended.left.map((p) => `process ${p}`)];
+  if (ended.unknown.length) failures.push(`descendant discovery under scope ${scope} is unavailable: ${ended.unknown.join(", ")}`);
+  if (survivors.length) failures.push(`known live processes under scope ${scope} after SIGKILL: ${survivors.join(", ")}; restore and sweeps held back`);
+  const quiet = survivors.length === 0;
   for (const pgid of descendants.keys()) pending.groups.delete(pgid);
-  const descendantsGone = ended.gone ? [...new Set([...reserved, ...descendants.values(), ...ended.scopes])].filter((s) => s !== scope) : [];
+  const descendantsGone = quiet ? [...new Set([...reserved, ...descendants.values(), ...ended.scopes])].filter((s) => s !== scope) : [];
   const mutatedAtEnd = [];
-  harnessFiles.forEach((f, i) => {
-    try {
-      if (!readFileSync(f).equals(originals[i])) { mutatedAtEnd.push(fileURLToPath(f)); writeFileSync(f, originals[i]); }
-    } catch (error) { failures.push(`restore of ${fileURLToPath(f)}: ${error.message}`); }
-  });
+  if (quiet) {
+    harnessFiles.forEach((f, i) => {
+      try {
+        if (!readFileSync(f).equals(originals[i])) { mutatedAtEnd.push(fileURLToPath(f)); writeFileSync(f, originals[i]); }
+      } catch (error) { failures.push(`restore of ${fileURLToPath(f)}: ${error.message}`); }
+    });
+  }
   // What the copy left: suite databases and control templates under its scope, and nothing else (another worker's
   // databases and templates never carry this scope).
   const leftover = async () => (await harnessDatabases()).filter((n) => n.startsWith(`refdata_acceptance_${scope}`) || n.startsWith(`refleg_inflight_template_${scope}`));
   let leftAtEnd = [];
-  if (groupGone) {
+  if (quiet) {
     // The child is gone and the scope is known, so the inventory, the sweep and the verification each run on their own:
     // a failed (or timed-out) inventory never skips the sweep, and a failed sweep never skips the verification. Each
     // failure is named.
@@ -941,12 +951,60 @@ async function discoveryFailsClosedControl() {
   await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "write" }, { procRoot: "/nonexistent-proc-root" }, seen), (error) => {
     expectedRejection(error);
     assert.ok(error instanceof CleanupError, `discovery: a cleanup failure is raised, not ${error}`);
-    assert.match(error.failures.join("\n"), /^processes under scope s[0-9a-f]{8} not shown gone: \/nonexistent-proc-root cannot be listed/m, "discovery: the owner names the unavailable discovery");
+    assert.match(error.failures.join("\n"), /^descendant discovery under scope s[0-9a-f]{8} is unavailable: \/nonexistent-proc-root cannot be listed/m, "discovery: the owner names the unavailable discovery");
     return true;
   });
   assert.deepEqual(harnessFiles.map(sha), before, "discovery: every built module is byte-identical to before");
   assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "discovery: the owner still swept its own scope");
   process.stdout.write("CONTROL descendant discovery fails closed: no process table, or an unreadable environ, is never a clean shutdown\n");
+}
+
+/**
+ * Known-survivor control: a copy is killed mid-suite with its mutant still written and its suite database alive, and the
+ * owner's discovery then sees a process under the copy's scope that outlives every SIGKILL round. (It is a fake process
+ * table with one same-user, later-started process whose lineage names the scope; its pid does not exist, so no kill
+ * ends it.) The owner must name the survivor and hold back the restore and every sweep: the module stays mutated and
+ * the database stays. The control itself then puts the module back and sweeps the scope.
+ */
+async function knownSurvivorControl() {
+  checkpoint();
+  const originals = harnessFiles.map((f) => readFileSync(f));
+  const before = harnessFiles.map(sha);
+  const roots = [];
+  const fakeTable = (scope) => {
+    const root = mkdtempSync(`${tmpdir()}/refleg-proc-`);
+    roots.push(root);
+    const own = readFileSync("/proc/self/stat", "utf8");
+    const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+    const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+    const uid = process.getuid?.() ?? 0;
+    mkdirSync(`${root}/self`);
+    writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+    mkdirSync(`${root}/4194300`);
+    writeFileSync(`${root}/4194300/stat`, statOf(4194300, ownStart + 1n));
+    writeFileSync(`${root}/4194300/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    writeFileSync(`${root}/4194300/environ`, `REFLEG_MUT_LINEAGE=${scope}\0REFLEG_MUT_SCOPE=${scope}\0`);
+    return root;
+  };
+  const seen = {};
+  try {
+    await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { killMidSuite: true, procRoot: fakeTable }, seen), (error) => {
+      expectedRejection(error);
+      assert.ok(error instanceof CleanupError, `known survivor: a cleanup failure is raised, not ${error}`);
+      assert.deepEqual(error.failures, [`known live processes under scope ${seen.scope} after SIGKILL: process 4194300; restore and sweeps held back`],
+        "known survivor: the survivor is the only failure, named, with the hold");
+      return true;
+    });
+    assert.notDeepEqual(harnessFiles.map(sha), before, "known survivor: the copy's mutant was not restored while the survivor was live");
+    assert.ok((await harnessDatabases()).some((n) => n.startsWith(`refdata_acceptance_${seen.scope}`)), "known survivor: the copy's scope was not swept while the survivor was live");
+    process.stdout.write("CONTROL a known live process under a copy's scope: the restore and sweeps were held back, and the survivor is named\n");
+  } finally {
+    // The control's own cleanup, every step on its own: the modules back, the scope swept, the fake tables removed.
+    harnessFiles.forEach((f, i) => { if (!readFileSync(f).equals(originals[i])) writeFileSync(f, originals[i]); });
+    if (seen.scope) await dropRunDatabases(seen.scope);
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  }
+  assert.deepEqual(harnessFiles.map(sha), before, "known survivor: the control put every built module back");
 }
 
 async function main() {
@@ -1033,6 +1091,7 @@ await nestedCopyControl();
 await spawnWindowControl();
 await reservationDeliveredControl();
 await discoveryFailsClosedControl();
+await knownSurvivorControl();
 await failedInventoryControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
