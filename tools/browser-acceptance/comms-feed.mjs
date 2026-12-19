@@ -303,8 +303,20 @@ try {
       assert.equal(status, 200, "the page loads");
       await noOverflow(page);
       for (const label of Object.values(choices)) assert.ok(await page.getByRole("radio", { name: label, exact: true }).isVisible(), `"${label}" is visible`);
+      // Each choice is a line of its own, kept whole: the choices do not run together or break across lines.
+      const lines = await page.locator("fieldset label").evaluateAll((labels) => labels.map((label) => {
+        const range = document.createRange(); range.selectNodeContents(label);
+        const rects = [...range.getClientRects()].filter((r) => r.width && r.height).sort((a, b) => a.top - b.top);
+        return { text: label.textContent.trim(), top: rects[0].top, bottom: rects[0].bottom, wraps: rects.some((r) => r.top >= rects[0].bottom - 1) };
+      }));
+      assert.deepEqual(lines.map((l) => l.text), Object.values(choices), "the three choices, in order");
+      assert.deepEqual(lines.filter((l) => l.wraps).map((l) => l.text), [], "no choice breaks across lines");
+      assert.ok(lines.every((l, i) => i === 0 || l.top >= lines[i - 1].bottom - 1), "each choice starts below the one before");
       const box = await page.locator('textarea[name="body"]').boundingBox();
+      const label = await page.locator('label[for="staff-message-body"]').boundingBox();
       assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, "the message box fits the width");
+      assert.ok(label && label.y + label.height <= box.y + 1, "the message label sits above its box");
+      assert.ok(await page.evaluate(() => { const main = document.querySelector("main"); return main && main.getBoundingClientRect().left + parseFloat(getComputedStyle(main).paddingLeft) >= 16; }), "the page has a margin, so text does not start at the window's edge");
       return { screenshot: await shot(page, `send-layout-${width}`) };
     });
     await run(`feed-layout-${width}`, async () => {
