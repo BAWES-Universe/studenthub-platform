@@ -66,6 +66,8 @@ An interrupted harness (SIGINT or SIGTERM) leaves no built module mutated and no
   - The copy is started detached as the leader of its own process group, and its suite child stays in that group. At the timeout, or when the outer harness is stopping, the whole group gets SIGKILL and must be gone before cleanup.
   - The outer harness reads the built modules' original bytes before starting the copy, and puts back any that differ afterwards.
   - The copy's run names all start with a scope of its own (`PROMOTE_MUT_SCOPE`), and everything under that scope is swept afterwards.
+- That ownership runs on every exit after the spawn (GPT review 6419848553): whatever the owner's own watch of the copy does, an error included, is caught first, then the kill, reap, restore and sweep run, and only then does the owner return or throw. Its error names the failed observation and adds any cleanup failure, never replacing it.
+- An observation-failure control makes the owner's watch throw once the copy's suite child is active (first mutant written). The error must name only that observation; the copy's group must be gone, its mutant put back and its scope empty.
 - A timeout-path control kills such a copy's whole group as soon as its suite child (first mutant written, no signal) has a database of its own. Afterwards the group must be gone, the mutated module must have been put back by the owner, and the databases the killed suite left must have been dropped.
 - Checked by hand: SIGINT during the baseline run exited 130, with the modules unchanged and no database left.
 

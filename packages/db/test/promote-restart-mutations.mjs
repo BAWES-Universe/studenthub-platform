@@ -69,7 +69,7 @@ if (SCOPE !== undefined && !/^r[0-9a-f]{4}$/.test(SCOPE)) throw new Error("PROMO
 const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set() };
 class Stopped extends Error {}
 /** One or more cleanup steps that failed, each named. */
-class CleanupError extends Error { constructor(failures) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; } }
+class CleanupError extends Error { constructor(failures, detail = {}) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; Object.assign(this, detail); } }
 const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
 const recorded = new WeakSet();
@@ -238,48 +238,77 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  *   scope is swept.
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what the sweep dropped.
  */
-function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite)); }
-async function ownedHarnessOnce(env, timeoutMs, killMidSuite) {
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails)); }
+async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails) {
   checkpoint();
   const scope = `r${randomBytes(2).toString("hex")}`;
   pending.runNames.add(scope);
   const originals = harnessFiles.map((f) => readFileSync(f));
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
     { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env, PROMOTE_MUT_SCOPE: scope } });
-  pending.groups.add(child.pid);
-  let stdout = "", stderr = "", timedOut = false, closed = false;
-  const kill = () => { timedOut = true; killGroup(child.pid); };
-  const deadline = setTimeout(kill, timeoutMs);
-  child.stdout.on("data", (d) => { stdout += d; });
-  child.stderr.on("data", (d) => { stderr += d; });
+  let stdout = "", stderr = "", timedOut = false, closed = false, deadline;
   const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
-  // Mid-suite: the copy has started its suite child and that child has made a database under the copy's scope.
-  while (killMidSuite && !closed && !timedOut) {
-    if (/^CHILD /m.test(stdout) && (await harnessDatabases()).some((n) => n.startsWith(`prrs_${scope}`))) kill();
-    else await new Promise((r) => setTimeout(r, 50));
+  child.on("error", () => undefined); // a failed spawn still emits close, and its error is the exit below
+  /** Kill and reap the whole group, put back changed modules, sweep the scope; each failure is named. */
+  const ownedCleanup = async () => {
+    const failures = [];
+    let groupGone = true;
+    if (child.pid !== undefined) {
+      killGroup(child.pid);
+      // Reap the copy (bounded), then require its whole group gone before any database is touched.
+      await Promise.race([closing, new Promise((r) => setTimeout(r, 5_000))]);
+      for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
+      groupGone = !groupAlive(child.pid);
+      if (!groupGone) failures.push(`process group ${child.pid} outlived SIGKILL`);
+      pending.groups.delete(child.pid);
+    }
+    const mutatedAtEnd = [];
+    harnessFiles.forEach((f, i) => {
+      try {
+        if (!readFileSync(f).equals(originals[i])) { mutatedAtEnd.push(fileURLToPath(f)); writeFileSync(f, originals[i]); }
+      } catch (error) { failures.push(`restore of ${fileURLToPath(f)}: ${error.message}`); }
+    });
+    const scoped = async () => (await harnessDatabases()).filter((n) => n.startsWith(`prrs_${scope}`));
+    let leftAtEnd = [];
+    if (groupGone) {
+      try {
+        leftAtEnd = await scoped();
+        await dropRunDatabases(scope);
+        const after = await scoped();
+        if (after.length) failures.push(`databases left under scope ${scope}: ${after.join(", ")}`);
+      } catch (error) { failures.push(`sweep of scope ${scope}: ${error.message}`); }
+    }
+    return { failures, mutatedAtEnd, leftAtEnd };
+  };
+  // Ownership starts at the spawn: whatever happens from here (an observation that throws included) is caught, and the
+  // cleanup above runs before this function returns or throws.
+  let exit, failure;
+  try {
+    if (child.pid !== undefined) pending.groups.add(child.pid);
+    const kill = () => { timedOut = true; if (child.pid !== undefined) killGroup(child.pid); };
+    deadline = setTimeout(kill, timeoutMs);
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    // Mid-suite: the copy has started its suite child and that child has made a database under the copy's scope.
+    while (killMidSuite && !closed && !timedOut) {
+      if (/^CHILD /m.test(stdout)) {
+        // The observation-failure control: the probe throws once the copy's suite child is active.
+        if (probeFails) throw new Error("control: the observation fails");
+        if ((await harnessDatabases()).some((n) => n.startsWith(`prrs_${scope}`))) { kill(); continue; }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    exit = await closing;
+  } catch (error) { failure = error; } finally { clearTimeout(deadline); }
+  const cleaned = await ownedCleanup();
+  // A cleanup failure is added to the observation's own error, never put in its place.
+  if (failure || cleaned.failures.length) {
+    const error = new CleanupError([...(failure ? [`${failure.message}`] : []), ...cleaned.failures], { cleaned, failure, scope, pid: child.pid });
+    // The observation-failure control expects this error and checks it itself; it is not a harness failure to report.
+    if (probeFails) recorded.add(error);
+    throw error;
   }
-  const exit = await closing;
-  clearTimeout(deadline);
-  const failures = [];
-  // The copy is gone; anything still in its group (its suite child) is ended too, and must be gone before cleanup.
-  killGroup(child.pid);
-  for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
-  const groupGone = !groupAlive(child.pid);
-  if (!groupGone) failures.push(`process group ${child.pid} outlived SIGKILL`);
-  pending.groups.delete(child.pid);
-  const mutatedAtEnd = [];
-  harnessFiles.forEach((f, i) => {
-    if (!readFileSync(f).equals(originals[i])) { mutatedAtEnd.push(fileURLToPath(f)); writeFileSync(f, originals[i]); }
-  });
-  const scoped = async () => (await harnessDatabases()).filter((n) => n.startsWith(`prrs_${scope}`));
-  const leftAtEnd = groupGone ? await scoped() : [];
-  if (groupGone) {
-    try { await dropRunDatabases(scope); } catch (error) { failures.push(`sweep of scope ${scope}: ${error.message}`); }
-    const after = await scoped();
-    if (after.length) failures.push(`databases left under scope ${scope}: ${after.join(", ")}`);
-  }
-  if (failures.length) throw new CleanupError(failures);
-  return { ...exit, timedOut, stdout, stderr, scope, mutatedAtEnd, leftAtEnd };
+  return { ...exit, timedOut, stdout, stderr, scope, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd };
 }
 /**
  * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point` during its first mutant,
@@ -316,6 +345,23 @@ async function timeoutControl() {
   process.stdout.write(`CONTROL a copy killed mid-suite: process group gone, ${child.mutatedAtEnd.length} module restored, ${child.leftAtEnd.length} database(s) swept by its owner\n`);
 }
 
+/**
+ * Observation-failure control: the owner's watch of a copy throws while the copy's suite child is active (first mutant
+ * written). The owner must still kill and reap the whole group, put the module back and sweep the scope, and its error
+ * must name the failed observation and nothing else.
+ */
+async function observationControl() {
+  const before = harnessFiles.map(sha);
+  const error = await ownedHarness({ PROMOTE_MUT_INTERRUPT: "none" }, { killMidSuite: true, probeFails: true }).then(() => undefined, (e) => e);
+  assert.ok(error instanceof CleanupError, `the observation fails: the owner reports an error (${error})`);
+  assert.deepEqual(error.failures, ["control: the observation fails"], "the observation fails: the error names it, and the cleanup itself had no failure");
+  assert.equal(groupAlive(error.pid), false, "the observation fails: the copy's whole process group is gone");
+  assert.deepEqual(error.cleaned.mutatedAtEnd, [fileURLToPath(mutations[0][3])], "the observation fails: the copy's written mutant was put back by its owner");
+  assert.deepEqual(harnessFiles.map(sha), before, "the observation fails: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.startsWith(`prrs_${error.scope}`)), [], "the observation fails: nothing is left under the copy's scope");
+  process.stdout.write("CONTROL an observation that throws mid-suite: process group gone, module restored, scope swept by the owner\n");
+}
+
 async function main() {
 if (INTERRUPT) {
   assert.ok(["write", "child", "none"].includes(INTERRUPT), `PROMOTE_MUT_INTERRUPT must be write, child or none, not ${INTERRUPT}`);
@@ -348,6 +394,8 @@ process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control,
 for (const point of ["write", "child"]) await interruptionControl(point);
 // Timeout-path control: a copy killed with its suite mid-journey is cleaned up by its owner.
 await timeoutControl();
+// Observation-failure control: the owner's own watch throws while the copy's suite child is active.
+await observationControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
 {
