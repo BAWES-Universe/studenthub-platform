@@ -23,7 +23,7 @@ The decisions that would switch analytics on are still open: D-OP1 (whether even
 4. **Real entry point:** `createGatewayServer` over `createRuntimeLoginFromEnv`, cookie sessions in `login_sessions`, grants in PostgreSQL, over a migrated fixture. The page service is never called directly.
 5. **Fixture:**
    - **Database scope:** the suite runs in a database of its own, made by `packages/db/test/helpers/isolated-import-database.ts` (prefix `events_acceptance_`, or the harness's `ACCEPTANCE_RUN_DATABASE`). Every fixture write, the login store and the gateway use only that database's exact URL. Teardown closes, then drops the database in a `finally`. Nothing in the shared database is read or written.
-   - Personas: a root admin, operator staff, an admin of a new company, a person with no grant, an unknown session and a signed-out visitor.
+   - Personas: a root admin, operator staff, an admin of a new company under the root organization, a person with no grant, an unknown session and a signed-out visitor.
    - Every table in the suite's database is snapshotted before and after each journey. The gateway's per-person write counter (`person_request_counts`) is left out of the whole-table compare and checked on its own: empty before, and only the admin's refused writes after.
 6. **Normal path** (`EVENTS_ACCEPT_NORMAL`): page and JSON, 200, `no-store`, `Vary: Accept`; both services off; consent required with 0 records; exactly the three identifier fields; the refused list; all 37 events. HEAD answers like GET with no body. Nothing is stored.
 7. **Preview** (`EVENTS_ACCEPT_PREVIEW`): each of the 37 events previews as its name, the fixed time and the made-up id, and each service reports "not sent: off". Nothing is stored.
@@ -39,6 +39,7 @@ The decisions that would switch analytics on are still open: D-OP1 (whether even
   - preview with a personal field in the sample; preview with a real-looking time; say an off service sent the event;
   - let operator staff, any organization's admin, or a visitor with no session read the page; answer other methods like GET; take any query; take several previews; show the page for an event the bus refused; match event names in any case; answer a refused caller with 403; keep a person's grants after they are taken back;
   - (unit, `EVENT_BUS_TIME`) format a time that names no instant without checking it parses.
+- **Exclusive workspace:** the harness rewrites built modules in `dist/` in place, including the page's access check, and restores each one before the next mutant. Run it only in a disposable checkout that nothing else builds from or serves. If a run is interrupted, rebuild (`npm run build`) before using that checkout again, and restart any gateway started from it.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
   - `DATABASE_URL=… node --test dist/packages/db/test/postgres-platform-events-acceptance.test.js` gives 3/3, and each journey passes alone.

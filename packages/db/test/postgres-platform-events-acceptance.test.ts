@@ -62,7 +62,7 @@ before(async () => {
   logins = new PostgresLoginStore({ connectionString: db.own(URL) });
   if (!(await pool.query("SELECT 1 FROM organizations WHERE id = $1", [ROOT])).rowCount) await authz.upsertOrganization(createOrganization({ id: ROOT, name: "StudentHub" }));
   const company = `${TAG}-company`;
-  await authz.upsertOrganization(createOrganization({ id: company, name: `Company ${TAG}`, parentId: ROOT } as never));
+  await authz.upsertOrganization(createOrganization({ id: company, name: `Company ${TAG}`, parentOrgId: ROOT }));
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM grants WHERE org_id = 'root' AND role = 'admin'")).rows[0].n, 0, "the suite's own database starts with no root admin");
   for (const key of ["admin", "staff", "companyAdmin", "nobody"] as const) {
     who[key] = `${TAG}-${key}-${randomUUID()}`;
