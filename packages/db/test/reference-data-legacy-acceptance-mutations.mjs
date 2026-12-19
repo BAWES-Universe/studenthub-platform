@@ -428,7 +428,7 @@ function lineageProcesses(scope, root = "/proc") {
       const line = env.find((e) => e.startsWith("REFLEG_MUT_LINEAGE="));
       if (!line || !line.slice("REFLEG_MUT_LINEAGE=".length).split(" ").includes(scope)) continue;
       const own = env.find((e) => e.startsWith("REFLEG_MUT_SCOPE="))?.slice("REFLEG_MUT_SCOPE=".length);
-      found.push({ pid: Number(pid), own });
+      found.push({ pid: Number(pid), own, start: stat[19] });
     } catch (error) {
       if (!ended(error)) unknown.push(`process ${pid} cannot be checked (${error?.code ?? error?.message})`);
     }
@@ -439,37 +439,49 @@ function lineageProcesses(scope, root = "/proc") {
  * SIGKILLs every process under `scope` by lineage until none is left and nothing is unknown (bounded). Returns the
  * scopes they carried; `gone` is false while anything is left or unknown.
  */
-async function endLineage(scope, root = "/proc") {
+async function endLineage(scope, root = "/proc", signal = (pid) => process.kill(pid, "SIGKILL")) {
   const scopes = new Set();
-  // Every descendant ever found stays here until it is confirmed gone: no longer found by lineage and no longer alive
-  // (a signal 0 fails, or it is a zombie). One that drops out of a scan (its environ unreadable for a moment, say) is
-  // still signalled every round and still returned in `left`.
-  const tracked = new Set();
+  // Every descendant ever found stays here, with its identity (its start time in stat), until it is confirmed gone: no
+  // longer found by lineage, and its stat is gone, a zombie's, or a different process's (the pid was reused). Before
+  // each signal its identity is read again: a reused pid is never signalled, and an identity that cannot be read is
+  // unknown, which blocks cleanup. One that drops out of a scan while it lives (its environ unreadable for a moment, say)
+  // is still signalled every round and returned in `left`. The final state is taken after the last wait, by one more
+  // scan, so `left` holds only processes still there at the end. `signal` is for the known-survivor control only.
+  const tracked = new Map();
   let unknown = [];
-  for (let i = 0; i < 200; i++) {
+  for (let round = 0; ; round++) {
     let found;
     ({ found, unknown } = lineageProcesses(scope, root));
-    const seenNow = new Set(found.map((p) => p.pid));
-    for (const { pid, own } of found) {
-      tracked.add(pid);
+    unknown = [...unknown];
+    const seenNow = new Map(found.map((p) => [p.pid, p.start]));
+    for (const { pid, own, start } of found) {
+      tracked.set(pid, start);
       if (own && /^s[0-9a-f]{8}$/.test(own)) scopes.add(own);
     }
-    for (const pid of [...tracked]) {
-      if (!seenNow.has(pid) && !pidAlive(pid)) { tracked.delete(pid); continue; }
-      try { process.kill(pid, "SIGKILL"); } catch { /* gone meanwhile; confirmed on the next round */ }
+    const toSignal = [];
+    for (const [pid, start] of [...tracked]) {
+      const now = processIdentity(pid, root);
+      if (now.gone || now.zombie || (now.start !== undefined && now.start !== start)) { tracked.delete(pid); continue; }
+      if (now.error) { unknown.push(`process ${pid}: its identity cannot be checked (${now.error})`); continue; }
+      if (seenNow.has(pid) || now.start === start) toSignal.push(pid);
     }
     if (!tracked.size && !unknown.length) return { gone: true, scopes: [...scopes], left: [], unknown: [] };
+    if (round >= 200) break;
+    for (const pid of toSignal) { try { signal(pid); } catch { /* gone meanwhile; confirmed on the next scan */ } }
     await sleep(25);
   }
-  return { gone: false, scopes: [...scopes], left: [...tracked], unknown };
+  return { gone: false, scopes: [...scopes], left: [...tracked.keys()], unknown };
 }
-/** Whether a process is still running: it answers signal 0 and is not a zombie. */
-function pidAlive(pid) {
-  try { process.kill(pid, 0); } catch { return false; }
+/** A process's identity in `root`: its start time and whether it is a zombie, or `gone`, or the read `error`. */
+function processIdentity(pid, root = "/proc") {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] !== "Z";
-  } catch { return true; } // it answered signal 0, and nothing shows it ended
+    const stat = readFileSync(`${root}/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { start: fields[19], zombie: fields[0] === "Z" };
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ESRCH") return { gone: true };
+    return { error: error?.code ?? error?.message };
+  }
 }
 /**
  * A report line to this copy's owner (RESERVED, OWNED), written with fs.writeSync to fd 1, so it is in the pipe before
@@ -524,7 +536,7 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what was left under its scope.
  */
 function ownedHarness(env, options = {}, seen = {}) { return track(ownedHarnessOnce(env, options, seen)); }
-async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false, closeStalls = false, killOnNested = false, holdAfterSpawn = false, killOnSpawned = false, killAfterReserve = false, procRoot = "/proc" }, seen) {
+async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false, closeStalls = false, killOnNested = false, holdAfterSpawn = false, killOnSpawned = false, killAfterReserve = false, procRoot = "/proc", signal }, seen) {
   checkpoint();
   const scope = seen.scope = `s${randomBytes(4).toString("hex")}`;
   pending.runNames.add(scope);
@@ -547,30 +559,47 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   const descendants = new Map();
   const retired = new Set();
   const reserved = new Set();
-  const learnDescendants = () => {
-    for (const [, owned] of stdout.matchAll(/^RESERVED (s[0-9a-f]{8})$/gm)) {
-      if (reserved.has(owned)) continue;
+  // Report lines are read only once their newline has arrived; a trailing fragment waits for the next read, so a pid cut
+  // in two (RETIRED 12 of RETIRED 1234) is never taken as a record. A relay up the chain that fails (EPIPE, say) is not
+  // thrown from the output handler: it is kept, ends the wait like a kill, and is named by the cleanup below.
+  let pendingLine = "", relayError;
+  const relay = (line) => {
+    if (SCOPE === undefined) return;
+    try { report(line); } catch (error) {
+      if (relayError === undefined) relayError = error;
+      if (group !== undefined) killGroup(group);
+      releaseWatch(); killed();
+    }
+  };
+  const learnLine = (line) => {
+    let m;
+    if ((m = /^RESERVED (s[0-9a-f]{8})$/.exec(line))) {
+      const owned = m[1];
+      if (reserved.has(owned)) return;
       reserved.add(owned);
       pending.runNames.add(owned);
-      if (SCOPE !== undefined) report(`RESERVED ${owned}`); // passed up, so an owner further out learns it
-    }
-    for (const [, pid, owned] of stdout.matchAll(/^OWNED (\d+) (s[0-9a-f]{8})$/gm)) {
-      const pgid = Number(pid);
-      if (descendants.has(pgid) || retired.has(pgid)) continue;
+      relay(`RESERVED ${owned}`); // passed up, so an owner further out learns it
+    } else if ((m = /^OWNED (\d+) (s[0-9a-f]{8})$/.exec(line))) {
+      const pgid = Number(m[1]), owned = m[2];
+      if (descendants.has(pgid) || retired.has(pgid)) return;
       descendants.set(pgid, owned);
       pending.groups.add(pgid);
       pending.runNames.add(owned);
-      if (SCOPE !== undefined) report(`OWNED ${pgid} ${owned}`);
-    }
-    // A group its owner has confirmed gone is no longer owned: it is never signalled again (its pid may be reused).
-    for (const [, pid] of stdout.matchAll(/^RETIRED (\d+)$/gm)) {
-      const pgid = Number(pid);
-      if (retired.has(pgid)) continue;
+      relay(`OWNED ${pgid} ${owned}`);
+    } else if ((m = /^RETIRED (\d+)$/.exec(line))) {
+      // A group its owner has confirmed gone is no longer owned: it is never signalled again (its pid may be reused).
+      const pgid = Number(m[1]);
+      if (retired.has(pgid)) return;
       retired.add(pgid);
       descendants.delete(pgid);
       pending.groups.delete(pgid);
-      if (SCOPE !== undefined) report(`RETIRED ${pgid}`);
+      relay(`RETIRED ${pgid}`);
     }
+  };
+  const learnDescendants = (chunk = "") => {
+    const lines = (pendingLine + chunk).split("\n");
+    pendingLine = lines.pop();
+    for (const line of lines) learnLine(line);
   };
   let stdout = "", stderr = "", timedOut = false, closed = false, observeError, releaseWatch, deadline, exit, killed;
   // Resolved by a kill: from then on the close has a deadline of its own.
@@ -584,16 +613,17 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // With `closeStalls` (the stalled-close-on-stop control) the close never comes, as with a pipe held open elsewhere.
   const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; if (!closeStalls) resolve({ status, signal }); }));
   closing.then(() => releaseWatch());
-  child.stdout.on("data", (d) => { stdout += d; learnDescendants(); });
+  child.stdout.on("data", (d) => { stdout += d; learnDescendants(String(d)); });
   child.stderr.on("data", (d) => { stderr += d; });
   // The control for the old spawn-to-report window: the copy stops here, after the spawn and before it reports the
   // group, until its owner kills it. The close, the stop release and the output are all registered already, and the
   // hold ends at the release.
-  if (holdAfterSpawn) { process.stdout.write("SPAWNED\n"); await Promise.race([sleep(120_000), released]); }
-  // The group too, so a stop handler further out can end it at once.
-  if (SCOPE !== undefined && group !== undefined) report(`OWNED ${group} ${scope}`);
+  if (holdAfterSpawn && group !== undefined) { process.stdout.write("SPAWNED\n"); await Promise.race([sleep(120_000), released]); }
   let killReason;
   try {
+    // The group too, so a stop handler further out can end it at once. Inside the protected part: a failed write here
+    // (EPIPE, say) goes to the same cleanup as any other failure after the spawn.
+    if (SCOPE !== undefined && group !== undefined) report(`OWNED ${group} ${scope}`);
     // Every kill names its cause, so a control can tell the observation it meant from the ordinary deadline.
     const kill = (reason) => { if (killReason === undefined) killReason = reason; timedOut = true; if (group !== undefined) killGroup(group); releaseWatch(); killed(); };
     deadline = setTimeout(() => kill("deadline"), timeoutMs);
@@ -639,22 +669,23 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // The copy is gone; anything still in its group (its suite child) is ended too, and must be gone before cleanup.
   if (exit.unreaped) failures.push(`the copy ${group} did not close within 5 s of SIGKILL`);
   let groupGone = true;
+  // Confirmed gone: no longer owned, so no owner further out signals that pid again. A failed report is named.
+  const retire = () => {
+    pending.groups.delete(group);
+    if (SCOPE !== undefined) { try { report(`RETIRED ${group}`); } catch (error) { failures.push(`a report to this copy's owner failed: ${error?.code ?? error?.message}`); } }
+  };
   if (group !== undefined) {
     for (let i = 0; i < 200 && groupAlive(group); i++) await sleep(25);
     groupGone = !groupAlive(group);
-    if (!groupGone) failures.push(`process group ${group} outlived SIGKILL`);
-    else {
-      pending.groups.delete(group);
-      // Confirmed gone: no longer owned, so no owner further out signals that pid again.
-      if (SCOPE !== undefined) report(`RETIRED ${group}`);
-    }
+    // A group still there is named with the other survivors at the decision below, after one more look.
+    if (groupGone) retire();
   }
   // Everything still running under this copy's scope, at any depth (nested copies have detached groups of their own, so
   // killing this copy's group alone would leave them running), is ended by lineage before any module is restored or
   // any database swept; its scopes are swept below with the reported ones.
   learnDescendants();
   for (const pgid of descendants.keys()) killGroup(pgid);
-  const ended = await endLineage(scope, typeof procRoot === "function" ? procRoot(scope) : procRoot);
+  const ended = await endLineage(scope, typeof procRoot === "function" ? procRoot(scope) : procRoot, signal);
   // Each reported group still owned gets a bounded liveness check of its own; one still present is a known survivor.
   const ownedAlive = [];
   for (const pgid of descendants.keys()) {
@@ -666,11 +697,16 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // (`left`), or a direct group that outlived SIGKILL, is a known survivor: it may still be writing the shared built
   // modules or the scope's databases, so nothing that could race it runs: no restore, no sweep. That is a named failure
   // of its own, and the modules and databases are left for an operator.
-  const survivors = [...(groupGone ? [] : [`process group ${group}`]), ...ownedAlive.map((g) => `owned process group ${g}`), ...ended.left.map((p) => `process ${p}`)];
+  // At the decision, every saved survivor is checked again: only exits still unconfirmed now hold the cleanup back. (The
+  // lineage set was already taken after its last wait; a group is looked at once more here.)
+  if (!groupGone && !groupAlive(group)) { groupGone = true; retire(); }
+  const stillOwned = ownedAlive.filter((g) => groupAlive(g));
+  const survivors = [...(groupGone ? [] : [`process group ${group}`]), ...stillOwned.map((g) => `owned process group ${g}`), ...ended.left.map((p) => `process ${p}`)];
+  if (relayError) failures.push(`a report to this copy's owner failed after the spawn: ${relayError.code ?? relayError.message}`);
   if (ended.unknown.length) failures.push(`descendant discovery under scope ${scope} is unavailable: ${ended.unknown.join(", ")}`);
   if (survivors.length) failures.push(`known live processes under scope ${scope} after SIGKILL: ${survivors.join(", ")}; restore and sweeps held back`);
   const quiet = survivors.length === 0;
-  for (const pgid of descendants.keys()) if (!ownedAlive.includes(pgid)) pending.groups.delete(pgid);
+  for (const pgid of descendants.keys()) if (!stillOwned.includes(pgid)) pending.groups.delete(pgid);
   const descendantsGone = quiet ? [...new Set([...reserved, ...descendants.values(), ...ended.scopes])].filter((s) => s !== scope) : [];
   const mutatedAtEnd = [];
   if (quiet) {
@@ -1015,7 +1051,8 @@ async function discoveryFailsClosedControl() {
  * ends it.) The owner must name the survivor and hold back the restore and every sweep: the module stays mutated and
  * the database stays. The control itself then puts the module back and sweeps the scope.
  */
-async function knownSurvivorControl() {
+function knownSurvivorControl() { return track(knownSurvivorControlOnce()); }
+async function knownSurvivorControlOnce() {
   checkpoint();
   const originals = harnessFiles.map((f) => readFileSync(f));
   const before = harnessFiles.map(sha);
@@ -1029,21 +1066,25 @@ async function knownSurvivorControl() {
     const uid = process.getuid?.() ?? 0;
     mkdirSync(`${root}/self`);
     writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
-    mkdirSync(`${root}/4194300`);
-    writeFileSync(`${root}/4194300/stat`, statOf(4194300, ownStart + 1n));
-    writeFileSync(`${root}/4194300/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
-    writeFileSync(`${root}/4194300/environ`, `REFLEG_MUT_LINEAGE=${scope}\0REFLEG_MUT_SCOPE=${scope}\0`);
+    mkdirSync(`${root}/4999999`);
+    writeFileSync(`${root}/4999999/stat`, statOf(4999999, ownStart + 1n));
+    writeFileSync(`${root}/4999999/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    writeFileSync(`${root}/4999999/environ`, `REFLEG_MUT_LINEAGE=${scope}\0REFLEG_MUT_SCOPE=${scope}\0`);
     return root;
   };
   const seen = {};
   try {
-    await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { killMidSuite: true, procRoot: fakeTable }, seen), (error) => {
+    // The fake survivor's pid is above any pid_max (at most 2^22), and its signals go to a recorder, never the kernel:
+    // nothing real can be hit. The real cleanup in the finally below uses real signals.
+    const signalled = new Set();
+    await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { killMidSuite: true, procRoot: fakeTable, signal: (pid) => { signalled.add(pid); } }, seen), (error) => {
       expectedRejection(error);
       assert.ok(error instanceof CleanupError, `known survivor: a cleanup failure is raised, not ${error}`);
-      assert.deepEqual(error.failures, [`known live processes under scope ${seen.scope} after SIGKILL: process 4194300; restore and sweeps held back`],
+      assert.deepEqual(error.failures, [`known live processes under scope ${seen.scope} after SIGKILL: process 4999999; restore and sweeps held back`],
         "known survivor: the survivor is the only failure, named, with the hold");
       return true;
     });
+    assert.deepEqual([...signalled], [4999999], "known survivor: the fake survivor was signalled through the recorder only");
     assert.notDeepEqual(harnessFiles.map(sha), before, "known survivor: the copy's mutant was not restored while the survivor was live");
     assert.ok((await harnessDatabases()).some((n) => n.startsWith(`refdata_acceptance_${seen.scope}`)), "known survivor: the copy's scope was not swept while the survivor was live");
     process.stdout.write("CONTROL a known live process under a copy's scope: the restore and sweeps were held back, and the survivor is named\n");
@@ -1077,6 +1118,52 @@ function preflight() {
     process.stderr.write(`PREREQUISITE missing for the reference data legacy mutation harness: ${missing.join("; ")}. Nothing was mutated or created.\n`);
     process.exit(2);
   }
+}
+
+/**
+ * Identity controls, on fake process tables with a signal recorder (no real signal is sent): a tracked descendant whose
+ * pid is reused by an unrelated process after the first signal is dropped and never signalled again; one whose identity
+ * becomes unreadable is unknown, so the scope is never reported gone.
+ */
+async function identityControl() {
+  checkpoint();
+  const own = readFileSync("/proc/self/stat", "utf8");
+  const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+  const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+  const uid = process.getuid?.() ?? 0;
+  const table = (scope) => {
+    const root = mkdtempSync(`${tmpdir()}/refleg-proc-`);
+    mkdirSync(`${root}/self`);
+    writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+    mkdirSync(`${root}/4999998`);
+    writeFileSync(`${root}/4999998/stat`, statOf(4999998, ownStart + 1n));
+    writeFileSync(`${root}/4999998/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    writeFileSync(`${root}/4999998/environ`, `REFLEG_MUT_LINEAGE=${scope}\0`);
+    return root;
+  };
+  const reusedRoot = table("s0000000a");
+  const unreadableRoot = table("s0000000b");
+  try {
+    const reusedSignals = [];
+    const reused = await endLineage("s0000000a", reusedRoot, (pid) => {
+      reusedSignals.push(pid);
+      // The descendant ends and an unrelated process (no lineage, a later start) takes its pid.
+      writeFileSync(`${reusedRoot}/4999998/stat`, statOf(4999998, ownStart + 99n));
+      writeFileSync(`${reusedRoot}/4999998/environ`, "PATH=/usr/bin\0");
+    });
+    assert.deepEqual([reused.gone, reusedSignals], [true, [4999998]], "identity: a reused pid is dropped and signalled only once, before the reuse");
+    const unreadable = await endLineage("s0000000b", unreadableRoot, () => {
+      // The identity can no longer be read (a directory where the stat was: EISDIR).
+      rmSync(`${unreadableRoot}/4999998/stat`, { force: true });
+      mkdirSync(`${unreadableRoot}/4999998/stat`, { recursive: true });
+    });
+    assert.equal(unreadable.gone, false, "identity: an unreadable identity is never gone");
+    assert.ok(unreadable.unknown.some((u) => /^process 4999998(: its identity)? cannot be checked/.test(u)), `identity: the unreadable process is named\n${unreadable.unknown.join("\n")}`);
+  } finally {
+    rmSync(reusedRoot, { recursive: true, force: true });
+    rmSync(unreadableRoot, { recursive: true, force: true });
+  }
+  process.stdout.write("CONTROL process identity: a reused pid is never signalled again, and an unreadable identity blocks the cleanup\n");
 }
 
 async function main() {
@@ -1165,6 +1252,7 @@ await spawnWindowControl();
 await reservationDeliveredControl();
 await discoveryFailsClosedControl();
 await knownSurvivorControl();
+await identityControl();
 await failedInventoryControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
