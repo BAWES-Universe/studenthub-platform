@@ -54,10 +54,14 @@ This is synthetic evidence that the two comms admin pages work in a real browser
 - **Negative check for the wrap test (author):** with only the webhooks table in its box, `campaigns-layout-390` failed and named the wrapped cells (Source, Medium, Campaign, Content, Term); with both boxes in place the run was 13/13.
 - **Commands:**
   - `npm run build`
-  - `prepare-tls.mjs` prints JSON with `HOME`, `BROWSER_ACCEPTANCE_TLS_CERT`, `BROWSER_ACCEPTANCE_TLS_KEY` and the test CA paths; it does not set them. Capture and export them in the same shell before the runner:
+  - `prepare-tls.mjs` prints JSON with `HOME`, `BROWSER_ACCEPTANCE_TLS_CERT`, `BROWSER_ACCEPTANCE_TLS_KEY` and the test CA paths. It does not set them, so export them in the same shell before the runner.
+  - The exported `HOME` is a throwaway one, so Playwright would look for its browsers there. As CI does, set an absolute `PLAYWRIGHT_BROWSERS_PATH` first, install the pinned Chromium into it, and run with the same path:
 
     ```sh
+    export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright-comms"  # your real HOME, outside the checkout
+    npx --no-install playwright install chromium
     eval "$(node tools/browser-acceptance/prepare-tls.mjs "$(mktemp -d)" | node -e 'const v=JSON.parse(require("fs").readFileSync(0,"utf8"));for(const[k,x]of Object.entries(v))console.log(`export ${k}=${JSON.stringify(x)}`)')"
     COMMS_BROWSER_DATABASE_URL=postgres://…@localhost:5432/… node tools/browser-acceptance/comms-admin.mjs
     ```
+  - **After an interrupted run:** a run that is killed before its cleanup can leave its database behind (CI's PostgreSQL service is thrown away with the job, so this only matters locally). The runner only ever creates databases named `comms_browser_…`, so on the same disposable server list them with `SELECT datname FROM pg_database WHERE datname LIKE 'comms_browser_%'` and drop each with `DROP DATABASE "<name>" WITH (FORCE)` once no run is going.
 - Product change: the webhooks and campaigns tables are wrapped in the existing `directory-table` box (markup only, no route, data or style change). No migrations or matrix rows changed. No production data, credentials or hosts are used.
