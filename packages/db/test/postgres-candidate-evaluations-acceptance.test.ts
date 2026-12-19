@@ -50,7 +50,8 @@ async function snapshot(): Promise<Record<string, string>> {
 const count = async (table: string) => (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`)).rows[0]!.n;
 
 before(async () => {
-  db = await isolatedImportDatabase(BASE_URL, "evaluations", (drop) => { dropDb = drop; }, "evaluations_acceptance_");
+  // A mutation harness names the database before it spawns this run (ACCEPTANCE_RUN_DATABASE), so it can drop it if this run never ends.
+  db = await isolatedImportDatabase(BASE_URL, "evaluations", (drop) => { dropDb = drop; }, "evaluations_acceptance_", process.env.ACCEPTANCE_RUN_DATABASE);
   pool = db.pool;
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   assert.deepEqual((await pool.query("SELECT (SELECT count(*)::int FROM grants) AS g, (SELECT count(*)::int FROM candidate_evaluation_questions) AS q, (SELECT count(*)::int FROM candidate_evaluations) AS e")).rows,

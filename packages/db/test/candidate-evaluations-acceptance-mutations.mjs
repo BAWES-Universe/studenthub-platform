@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { databaseExists, dropRunDatabase, ownedRun, runDatabaseName, runGroup } from "./helpers/owned-run-database.mjs";
+import { assertDropSparesNeighbours } from "./helpers/owned-run-database-control.mjs";
 
 // Synthetic acceptance evidence for release row A-30, candidate evaluations: the question bank, writing and reading an
 // evaluation and its PDF, and the reports list, on the real gateway over PostgreSQL. Each mutation rewrites one built
@@ -40,8 +41,14 @@ const mutations = [
   ["accept a cross-site fetch that names this origin", D, http, " || req.headers[\"sec-fetch-site\"] === \"cross-site\";", ";",
     "an admin's bank write from a cross-site fetch with this origin: forbidden"],
 ];
-const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
-  ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000 });
+const PREFIX = "evaluations_acceptance_", LABEL = "evaluations";
+const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
+/**
+ * One run of the suite, or of one named test. The harness names the run's database before it spawns, the runner gets a
+ * process group of its own (killed and reaped on the timeout), and the database is dropped by that exact name in
+ * finally: for the baseline, the controls, every mutant and the restored run.
+ */
+const run = (pattern, timeoutMs = 300_000) => ownedRun({ prefix: PREFIX, label: LABEL, args: args(pattern), timeoutMs });
 
 /**
  * A mutant counts as killed only when the child ran and exited normally with status 1, exactly one test failed, and
@@ -73,7 +80,7 @@ async function mutate(file, from, to, work) {
   try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
 }
 
-const baseline = run();
+const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 3$/m);
 // Harness check: a fixture that fails in setup (the suite's own empty-database check expects a grant that is not there,
@@ -83,6 +90,26 @@ assert.notEqual(control.status, 0, "the broken fixture fails the run");
 assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken fixture is reported as a hook failure");
 assert.notEqual(verdict(control, N), "killed", "a setup failure is never counted as a kill");
 process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(control, N).split("\n")[0]}\n`);
+// Harness check of the cleanup: a run whose fixture hangs once its database exists is killed at a short timeout. Its
+// database must have been created by the run, must be gone after the exact drop, and no process of its group may be left.
+const hung = await mutate(suite, "pool = db.pool;", "pool = db.pool; await new Promise(() => { setInterval(() => undefined, 1_000); });", async () => {
+  const database = runDatabaseName(PREFIX, LABEL);
+  let created = false, result;
+  try {
+    const running = runGroup(args(N), { ...process.env, ACCEPTANCE_RUN_DATABASE: database }, 30_000);
+    let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
+    while (!ended && !created) { created = await databaseExists(database); if (!created) await new Promise((resolve) => setTimeout(resolve, 200)); }
+    result = await running;
+  } finally { await dropRunDatabase(database); }
+  return { ...result, database, created };
+});
+assert.equal(hung.created, true, "the hanging run created its database");
+assert.equal(hung.timedOut, true, "the hanging run is stopped at its timeout");
+assert.notEqual(verdict(hung, N), "killed", "a timeout is never counted as a kill");
+assert.equal(await databaseExists(hung.database), false, "the hanging run's database is dropped");
+process.stdout.write(`CONTROL a hanging run is stopped, reaped and its database dropped: ${verdict(hung, N).split("\n")[0]}\n`);
+await assertDropSparesNeighbours(PREFIX, LABEL);
+process.stdout.write("CONTROL the exact drop spares a neighbouring database and idle sessions that named the target\n");
 
 for (const [name, pattern, file, from, to, expected] of mutations) {
   const result = await mutate(file, from, to, () => run(pattern));
@@ -90,7 +117,7 @@ for (const [name, pattern, file, from, to, expected] of mutations) {
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
 }
-const restored = run();
+const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs all three tests");
 process.stdout.write(`${mutations.length}/${mutations.length} candidate evaluations acceptance mutations killed\n`);
