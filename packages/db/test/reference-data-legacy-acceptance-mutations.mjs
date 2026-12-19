@@ -442,13 +442,15 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   child.on("error", () => undefined); // a failed spawn still emits close; it then has no pid and no group to end
   const group = child.pid;
   if (group !== undefined) pending.groups.add(group);
-  let stdout = "", stderr = "", timedOut = false, closed = false, observeError, releaseWatch, deadline, exit;
+  let stdout = "", stderr = "", timedOut = false, closed = false, observeError, releaseWatch, deadline, exit, killed;
+  // Resolved by a kill: from then on the close has a deadline of its own.
+  const afterKill = new Promise((resolve) => { killed = resolve; });
   // Released when the copy is killed, closes, or this harness stops, so no probe can hold the watch past any of them.
   const released = new Promise((resolve) => { releaseWatch = resolve; });
   pending.releases.add(releaseWatch);
   const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
   try {
-    const kill = () => { timedOut = true; if (group !== undefined) killGroup(group); releaseWatch(); };
+    const kill = () => { timedOut = true; if (group !== undefined) killGroup(group); releaseWatch(); killed(); };
     closing.then(() => releaseWatch());
     deadline = setTimeout(kill, timeoutMs);
     child.stdout.on("data", (d) => { stdout += d; });
@@ -466,8 +468,9 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
       }
       await sleep(50);
     }
-    // The deadline still runs here: a copy that never closes on its own is killed at it, and then closes.
-    exit = await closing;
+    // The deadline still runs here: a copy that never closes on its own is killed at it. After a kill the close gets
+    // 5 s; a copy that has not closed by then is reported below as a failed shutdown, never waited on for ever.
+    exit = await Promise.race([closing, afterKill.then(() => sleep(5_000)).then(() => ({ status: null, signal: "SIGKILL", unreaped: true }))]);
   } catch (error) {
     // The copy is not waited on any more; end its group now, so the cleanup below runs against a dead copy.
     observeError = error;
@@ -568,6 +571,9 @@ async function unrelatedControlOnce() {
     `refleg_inflight_template_r${randomBytes(5).toString("hex")}`, `refdata_acceptance_${other}abc_1_foreign`];
   for (const name of foreign) pending.templates.add(name);
   const admin = boundedClient();
+  // Every name whose CREATE was sent, recorded before it is sent: a read timeout can fire although the server commits
+  // the CREATE. `made` holds the ones that answered, for the assertion.
+  const attempted = [];
   const made = [];
   const dropFailures = [];
   let failure;
@@ -575,7 +581,7 @@ async function unrelatedControlOnce() {
     let child, copyError;
     try {
       await admin.connect();
-      for (const name of foreign) { checkpoint(); await admin.query(`CREATE DATABASE "${name}"`); made.push(name); }
+      for (const name of foreign) { checkpoint(); attempted.push(name); await admin.query(`CREATE DATABASE "${name}"`); made.push(name); }
     } finally {
       // The copy is always waited for, so its cleanup has run before anything is checked or dropped.
       try { child = await copy; } catch (error) { copyError = error; }
@@ -587,11 +593,29 @@ async function unrelatedControlOnce() {
     assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "unrelated names: nothing is left under the copy's own scope");
     process.stdout.write(`CONTROL another worker's ${made.length} databases and templates, made while a copy ran, are left by its owner's cleanup\n`);
   } catch (error) { failure = error; } finally {
-    // Only the fixtures this control made are dropped, each on its own; every failure is named and raised below.
-    for (const name of made) {
-      try { await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); } catch (error) { dropFailures.push(`drop of fixture ${name}: ${error.message}`); }
-    }
+    // Teardown: end the setup connection's backend first (a CREATE whose read timed out may still be running there),
+    // then drop every attempted name, each on its own, on a fresh connection. Every failure is named and raised below.
+    const setupPid = admin.processID;
     try { await closeClient(admin, "the control's admin connection"); } catch (error) { dropFailures.push(error.message); }
+    if (attempted.length) {
+      const fresh = boundedClient(process.env.DATABASE_URL, { application_name: "refleg_fixture_drop" });
+      try {
+        await fresh.connect();
+        if (setupPid) {
+          let left = 1;
+          for (let i = 0; i < 200 && left > 0; i++) {
+            ({ rowCount: left } = await fresh.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1", [setupPid]));
+            if (left > 0) await sleep(25);
+          }
+          if (left > 0) dropFailures.push(`the setup backend ${setupPid} did not end`);
+        }
+        for (const name of attempted) {
+          try { await fresh.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); } catch (error) { dropFailures.push(`drop of fixture ${name}: ${error.message}`); }
+        }
+      } catch (error) { dropFailures.push(`fixture drop connection: ${error.message}`); } finally {
+        try { await closeClient(fresh, "the fixture drop connection"); } catch (error) { dropFailures.push(error.message); }
+      }
+    }
   }
   // A drop failure is added to the control's own failure, never put in its place.
   if (dropFailures.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...dropFailures]);
