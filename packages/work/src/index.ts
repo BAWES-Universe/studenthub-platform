@@ -10,3 +10,4 @@ export * from "./legacy-staff.js";
 export * from "./staff-time.js";
 export * from "./standup.js";
 export * from "./staff-requests.js";
+export * from "./legacy-hours-totals.js";
