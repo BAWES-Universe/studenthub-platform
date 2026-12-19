@@ -27,7 +27,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
    - `company_contacts`, `company_contact_channels`, `grants`, `principals` and `access_grant_events` hash the same before and after, and the target contact is still live.
 8. **Still needed:**
    - a real identity provider sign-in (here the session is written directly);
-   - the migration of legacy company contacts without access (O4);
+   - the migration of legacy company contacts without access (O4) on a real legacy copy: the synthetic import is shown below ("Legacy contacts on the page"); the staging rehearsal is still to come;
    - a real browser check of the workspace header;
    - the operator's sign-off for the release row.
 
@@ -47,3 +47,36 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-access-contacts-acceptance.test.js`: 3/3
   - `DATABASE_URL=… node packages/db/test/access-contacts-acceptance-mutations.mjs`: 7/7 killed
 - No product source, routes, wiring, packages or matrix rows changed. No production data, credentials or hosts are used.
+
+## Legacy contacts on the page
+
+A separate suite, `packages/db/test/postgres-access-contacts-legacy-acceptance.test.ts` (tokens `A3LEG_ACCEPT_*`), for the O4 migration. Synthetic legacy rows, shaped like the four legacy tables M-4 reads for contacts (`company_contact`, `contact`, `contact_email`, `contact_phone`), and three companies, are imported through the M-4 operator CLI: plan, then keycheck, then write with the plan's hash. The real gateway's company contacts page then shows them. The CLI and the gateway run in a database of the suite's own (prefix `a3leg_acceptance_`), created on the `DATABASE_URL` server, proven new and empty, migrated, and dropped afterwards. Every write the suite causes lands in that database; this is not a claim about anything else on the server. The rows are synthetic and no legacy copy is read. Each journey uses an owner of its own, granted on the imported company, and the edit journey has a company of its own, so each passes alone.
+
+- **List** (`A3LEG_ACCEPT_LIST`):
+  - The first company's owner sees exactly two contacts, by name. Sara shows her legacy position, two phone numbers (a third row repeating the first number is kept once) and two email addresses (her sign-in address, trimmed and lower-cased, then the extra one; a third address repeating the first in capitals is kept once). Omar shows his position and the one number the contacts screen accepts; the refused number is dropped, and he has no address ("—").
+  - These are not listed: a contact deleted in legacy, a link with access (`allow_access = 1`), a link whose access value is unknown (null) and a contact whose name is blank.
+  - The second company's owner sees Sara too, as a contact of that company, with no position ("—").
+  - No table in the suite's database changes while the pages are read (snapshots of every enumerated public table).
+- **Map** (`A3LEG_ACCEPT_MAP`):
+  - Each listed contact (its edit link's id) is the row the id map names for its legacy link, with the outcome "imported". Sara's two links are two different contacts.
+  - The contact deleted in legacy is mapped and kept on its company with its name, marked removed. Its page answers 404 "This contact was removed or doesn’t exist."
+  - The member, unknown-access and blank-name links have no id map row. No contact row carries the member's name.
+  - No person whose name carries the run's tag, or whose email is at the synthetic legacy domains, exists in `principals`. The imported companies' grants are only those this suite gave its owners.
+- **Edit** (`A3LEG_ACCEPT_EDIT`):
+  - The owner opens an imported contact's edit form. It holds the legacy name, position, phone number (no label) and email address, and empty second slots.
+  - Posting that form back with a new role title answers 303 to the list, which shows the change.
+  - Removing it from the list's remove form answers 303. The list is then empty, and the imported row is kept with the new role title, marked removed.
+- **Mutations:** `packages/db/test/access-contacts-legacy-acceptance-mutations.mjs`. It is a copy of the A-07 legacy harness (`reference-data-legacy-acceptance-mutations.mjs`, as it stands on main after #1114), renamed for this suite (`A3LEG_*` environment names, `a3leg_` run tokens, application names and templates). It keeps that harness's mechanisms: the #934 classifier, the failing-setup control, each journey run alone first, the signal-safe stop, owned copies, and the cleanup and process controls. They are described under "Legacy catalogue rows on the pages" in `reference-data-acceptance-evidence.md`. It needs Linux with a readable procfs, like that harness. Nine mutants, all killed (author-run, locally):
+  - M-4 imports a link with access as a contact;
+  - M-4 guesses an unknown access value as a contact;
+  - M-4 drops the extra email addresses;
+  - M-4 keeps a repeated phone number twice;
+  - M-4 drops the legacy position;
+  - the page lists removed contacts (the contacts store's list query);
+  - the page shows no role title;
+  - M-4 imports a contact deleted in legacy as live (pinned to the map journey's removed-row assertion);
+  - the edit form drops the imported phone numbers and addresses.
+- **Not shown here:** a link with access importing as a grant (that goes through M-3, the account link migration, and is not part of this suite); the import's reconciliation report; a real legacy copy.
+- **Commands** (local PostgreSQL 16, Node 22):
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-access-contacts-legacy-acceptance.test.js`: 3/3
+  - `DATABASE_URL=… node packages/db/test/access-contacts-legacy-acceptance-mutations.mjs`: 9/9 killed, 23 controls, each journey passes alone
