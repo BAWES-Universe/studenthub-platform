@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { databaseExists, dropRunDatabase, ownedRun, runDatabaseName, runGroup } from "./helpers/owned-run-database.mjs";
+import { assertDropSparesNeighbours } from "./helpers/owned-run-database-control.mjs";
 
 // Synthetic acceptance evidence for release row A-30, candidate evaluations: the question bank, writing and reading an
 // evaluation and its PDF, and the reports list, on the real gateway over PostgreSQL. Each mutation rewrites one built
@@ -107,6 +108,8 @@ assert.equal(hung.timedOut, true, "the hanging run is stopped at its timeout");
 assert.notEqual(verdict(hung, N), "killed", "a timeout is never counted as a kill");
 assert.equal(await databaseExists(hung.database), false, "the hanging run's database is dropped");
 process.stdout.write(`CONTROL a hanging run is stopped, reaped and its database dropped: ${verdict(hung, N).split("\n")[0]}\n`);
+await assertDropSparesNeighbours(PREFIX, LABEL);
+process.stdout.write("CONTROL the exact drop spares a neighbouring database and idle sessions that named the target\n");
 
 for (const [name, pattern, file, from, to, expected] of mutations) {
   const result = await mutate(file, from, to, () => run(pattern));

@@ -82,6 +82,11 @@ export async function databaseExists(name) {
   try { return (await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [name])).rowCount === 1; } finally { await client.end(); }
 }
 
+/** Backends on the database itself, or actively running exactly `CREATE DATABASE "<name>"` (nothing after the quote). */
+export const BACKENDS_OF = `SELECT pid FROM pg_stat_activity
+  WHERE pid <> pg_backend_pid()
+    AND (datname = $1 OR (state = 'active' AND strpos(query, $2) = 1 AND length(rtrim(query, ' ;')) = length($2)))`;
+
 /**
  * Drops exactly `name`. A CREATE DATABASE for it that a killed client sent may still be running on the server and
  * could commit after a plain DROP, so every backend on that database or running that CREATE is ended first, until
@@ -92,9 +97,11 @@ export async function dropRunDatabase(name) {
   const client = admin();
   await client.connect();
   try {
-    const creating = `CREATE DATABASE "${name}"%`;
+    // The literal statement isolated-import-database sends. Compared with strpos (never LIKE, where `_` is a wildcard)
+    // and only on active backends, so an idle session whose last query named this database is left alone.
+    const creating = `CREATE DATABASE "${name}"`;
     for (const deadline = Date.now() + 10_000; ;) {
-      const { rows } = await client.query("SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND (datname = $1 OR query LIKE $2)", [name, creating]);
+      const { rows } = await client.query(BACKENDS_OF, [name, creating]);
       if (!rows.length) break;
       if (Date.now() > deadline) throw new Error(`backends of ${name} did not end: ${rows.map((r) => r.pid).join(", ")}`);
       await client.query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid", [rows.map((r) => r.pid)]);
