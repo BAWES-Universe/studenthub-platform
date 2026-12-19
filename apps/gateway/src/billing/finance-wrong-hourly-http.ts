@@ -34,7 +34,7 @@ const listHref = (filter: { status?: CompanyTransferStatus; page: number }) => {
 function transferHtml(t: WrongHourlyTransfer): string {
   const href = `${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(t.transferId)}`;
   const rows = t.wrongLines.map((l) => `<tr><td><a href="${esc(`${href}/lines/${encodeURIComponent(l.lineId)}`)}">${esc(l.lineId)}</a></td><td>${esc(l.storeName)}</td>`
-    + `<td>${esc(t.currencyCode)} ${esc(l.recordedRate)}</td><td>${esc(t.currencyCode)} ${esc(l.currentRate)}</td></tr>`).join("");
+    + `<td>${esc(t.currencyCode)} ${esc(l.recordedRate)}</td><td>${esc(l.currentCurrency)} ${esc(l.currentRate)}</td></tr>`).join("");
   return `<section><h2><a href="${esc(href)}">${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}</a></h2>`
     + `<p>${esc(transferStatus(t.status, t.paymentReceivedOn))}. ${t.wrongLines.length} of ${t.lineCount} ${t.lineCount === 1 ? "line" : "lines"} with a different hourly rate.</p>`
     + `<table><thead><tr><th>Line</th><th>Store</th><th>Hourly rate on the line</th><th>Hourly rate in effect today</th></tr></thead><tbody>${rows}</tbody></table></section>`;

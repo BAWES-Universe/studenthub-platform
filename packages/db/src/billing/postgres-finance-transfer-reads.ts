@@ -33,6 +33,8 @@ export interface WrongHourlyLine {
   readonly recordedRate: string;
   /** The candidate hourly rate of the person's active hourly contract at that store in effect today (Kuwait). */
   readonly currentRate: string;
+  /** That contract's currency code, which may differ from the transfer's: a currency change alone lists the line. */
+  readonly currentCurrency: string;
 }
 export interface WrongHourlyTransfer extends CompanyTransferEntry { readonly wrongLines: readonly WrongHourlyLine[] }
 /** `asOf` is the one Kuwait date both the list and its lines took "in effect today" on (YYYY-MM-DD). */
@@ -50,14 +52,16 @@ export interface WrongHourlyPage { readonly transfers: readonly WrongHourlyTrans
 const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'hourly'
   AND l.calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$'
   THEN (l.calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END`;
-const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded, cur.rate AS current
+const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded,
+    cur.rate AS current, cur.currency_code AS current_currency
   FROM pay_transfer_lines l
-  CROSS JOIN LATERAL (SELECT c.candidate_hourly_rate AS rate FROM pay_contracts c
+  CROSS JOIN LATERAL (SELECT c.candidate_hourly_rate AS rate, COALESCE(NULLIF(btrim(k.code), ''), k.name, '') AS currency_code
+    FROM pay_contracts c LEFT JOIN catalogue_items k ON k.id = c.currency_id
     WHERE c.candidate_principal_id = l.person_id AND lower(c.store_id) = l.store_id::text AND c.pay_model = 'hourly' AND c.status = 'active'
       AND c.start_date <= ${asOf}::date
       AND (c.end_date IS NULL OR c.end_date >= ${asOf}::date)
     ORDER BY c.start_date DESC, c.id LIMIT 1) cur
-  WHERE l.transfer_id ${transfers} AND ${RECORDED_RATE} <> cur.rate`;
+  WHERE l.transfer_id ${transfers} AND (${RECORDED_RATE} <> cur.rate OR (${RECORDED_RATE} IS NOT NULL AND cur.currency_code <> l.currency_code))`;
 
 /**
  * The companies listed by `candidates` (a query of one text column) that the reader may see as central finance,
@@ -147,7 +151,7 @@ export class PostgresFinanceTransferReads {
         ORDER BY "periodEnd" DESC, "periodStart" DESC, "transferId" DESC LIMIT $3 OFFSET $4`, [companies, filter.status ?? null, limit + 1, (page - 1) * limit, asOf])).rows;
       const older = rows.length > limit; rows.length = Math.min(rows.length, limit);
       const lines = rows.length ? (await client.query<WrongHourlyLine & { transferId: string }>(
-        `SELECT w.transfer_id AS "transferId", w.id AS "lineId", s.name AS "storeName", w.recorded::text AS "recordedRate", w.current::text AS "currentRate"
+        `SELECT w.transfer_id AS "transferId", w.id AS "lineId", s.name AS "storeName", w.recorded::text AS "recordedRate", w.current::text AS "currentRate", w.current_currency AS "currentCurrency"
          FROM (${wrongHourly("= ANY($1::text[])", "$2")}) w JOIN organization_stores s ON s.id = w.store_id
          ORDER BY w.id`, [rows.map((r) => r.transferId), asOf])).rows : [];
       return { transfers: rows.map((t) => ({ ...t, wrongLines: lines.filter((l) => l.transferId === t.transferId).map(({ transferId: _, ...l }) => l) })), page, more: older, asOf };
