@@ -1,0 +1,85 @@
+name: Comms browser acceptance
+
+on:
+  pull_request:
+    paths:
+      - 'tools/browser-acceptance/comms-admin.mjs'
+      - 'tools/browser-acceptance/prepare-tls.mjs'
+      - '.github/workflows/comms-browser-acceptance.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'apps/gateway/src/comms/**'
+      - 'apps/gateway/src/reports/**'
+      - 'apps/gateway/src/web-ui.ts'
+      - 'packages/comms/**'
+      - 'packages/reports/**'
+      - 'packages/db/src/comms/**'
+      - 'packages/db/src/reports/**'
+      - 'packages/db/migrations/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  comms-browser-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: comms-browser-acceptance-only
+          POSTGRES_DB: comms_browser_acceptance
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      COMMS_BROWSER_DATABASE_URL: postgresql://postgres:comms-browser-acceptance-only@127.0.0.1:55433/comms_browser_acceptance
+      BROWSER_ACCEPTANCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      COMMS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Initialize honest NOT_RUN evidence
+        run: node tools/browser-acceptance/comms-admin.mjs --initialize-report
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Install pinned Chromium and TLS tools
+        run: |
+          npx --no-install playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libnss3-tools openssl
+      - name: Build real gateway and stores
+        run: npm run build
+      - name: Prepare a trusted disposable browser CA
+        run: node tools/browser-acceptance/prepare-tls.mjs
+      - name: Execute comms admin browser checks
+        run: node tools/browser-acceptance/comms-admin.mjs
+      - name: Upload synthetic screenshots and case evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comms-browser-acceptance-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            comms-browser-acceptance-artifacts/*.png
+            comms-browser-acceptance-artifacts/evidence.json
+            comms-browser-acceptance-artifacts/evidence.md
+          if-no-files-found: warn
+          retention-days: 7
