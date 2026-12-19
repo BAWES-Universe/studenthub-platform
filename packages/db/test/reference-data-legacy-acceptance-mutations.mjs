@@ -397,11 +397,12 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  * failure named beside it). `seen.scope` gets the scope as soon as it is chosen. With `failObserve`, the wait fails on
  * purpose once the copy's suite child has started: that is the observation-failure control below. With `probeStalls`,
  * the probe never answers: only the deadline's kill (or the copy's close, or a stop) releases the watch; that is the
- * stalled-probe control. Every probe, check and sweep uses a bounded connection (10 s to connect, 30 s a query).
+ * stalled-probe control. With `inventoryFails`, the inventory before the sweep fails on purpose: that is the
+ * failed-inventory control. Every probe, check and sweep uses a bounded connection (10 s to connect, 30 s a query).
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what was left under its scope.
  */
 function ownedHarness(env, options = {}, seen = {}) { return track(ownedHarnessOnce(env, options, seen)); }
-async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false }, seen) {
+async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false }, seen) {
   checkpoint();
   const scope = seen.scope = `s${randomBytes(4).toString("hex")}`;
   pending.runNames.add(scope);
@@ -472,12 +473,18 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   const leftover = async () => (await harnessDatabases()).filter((n) => n.startsWith(`refdata_acceptance_${scope}`) || n.startsWith(`refleg_inflight_template_${scope}`));
   let leftAtEnd = [];
   if (groupGone) {
+    // The child is gone and the scope is known, so the inventory, the sweep and the verification each run on their own:
+    // a failed (or timed-out) inventory never skips the sweep, and a failed sweep never skips the verification. Each
+    // failure is named.
     try {
+      if (inventoryFails) throw new Error("control: the first inventory fails");
       leftAtEnd = await leftover();
-      await dropRunDatabases(scope);
+    } catch (error) { failures.push(`inventory of scope ${scope}: ${error.message}`); }
+    try { await dropRunDatabases(scope); } catch (error) { failures.push(`sweep of scope ${scope}: ${error.message}`); }
+    try {
       const after = await leftover();
       if (after.length) failures.push(`databases left under scope ${scope}: ${after.join(", ")}`);
-    } catch (error) { failures.push(`sweep of scope ${scope}: ${error.message}`); }
+    } catch (error) { failures.push(`verification of scope ${scope}: ${error.message}`); }
   }
   if (failures.length) throw new CleanupError(observeError ? [`observation: ${observeError.message}`, ...failures] : failures);
   if (observeError) throw observeError;
@@ -603,6 +610,25 @@ async function stalledCloseControl() {
   process.stdout.write("CONTROL a connection whose close stalls is given up after 5 s, its socket destroyed, with a named teardown error\n");
 }
 
+/**
+ * Failed-inventory control: a copy is killed mid-suite with a database of its own, and the owner's inventory before the
+ * sweep fails. The scoped sweep must still run and the verification must find nothing, so the only failure raised is
+ * the named inventory failure.
+ */
+async function failedInventoryControl() {
+  const before = harnessFiles.map(sha);
+  const seen = {};
+  await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { killMidSuite: true, inventoryFails: true }, seen),
+    (error) => {
+      assert.ok(error instanceof CleanupError, `a failed inventory: a cleanup failure is raised, not ${error}`);
+      assert.deepEqual(error.failures, [`inventory of scope ${seen.scope}: control: the first inventory fails`], "a failed inventory: the inventory failure is the only one; the sweep and the verification succeeded");
+      return true;
+    });
+  assert.deepEqual(harnessFiles.map(sha), before, "a failed inventory: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "a failed inventory: the scoped sweep still left nothing");
+  process.stdout.write("CONTROL a failed inventory before the sweep: the scoped sweep and its verification still ran, nothing left\n");
+}
+
 async function main() {
 if (INTERRUPT) {
   assert.ok(["write", "create", "child", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child or none, not ${INTERRUPT}`);
@@ -655,6 +681,7 @@ await unrelatedControl();
 await observeFailureControl();
 await stalledProbeControl();
 await stalledCloseControl();
+await failedInventoryControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
 {
