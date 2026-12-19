@@ -34,7 +34,7 @@ const listHref = (filter: { status?: CompanyTransferStatus; page: number }) => {
 function transferHtml(t: WrongHourlyTransfer): string {
   const href = `${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(t.transferId)}`;
   const rows = t.wrongLines.map((l) => `<tr><td><a href="${esc(`${href}/lines/${encodeURIComponent(l.lineId)}`)}">${esc(l.lineId)}</a></td><td>${esc(l.storeName)}</td>`
-    + `<td>${esc(t.currencyCode)} ${esc(l.recordedRate)}</td><td>${esc(t.currencyCode)} ${esc(l.currentRate)}</td></tr>`).join("");
+    + `<td>${esc(t.currencyCode)} ${esc(l.recordedRate)}</td><td>${esc(l.currentCurrency)} ${esc(l.currentRate)}</td></tr>`).join("");
   return `<section><h2><a href="${esc(href)}">${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}</a></h2>`
     + `<p>${esc(transferStatus(t.status, t.paymentReceivedOn))}. ${t.wrongLines.length} of ${t.lineCount} ${t.lineCount === 1 ? "line" : "lines"} with a different hourly rate.</p>`
     + `<table><thead><tr><th>Line</th><th>Store</th><th>Hourly rate on the line</th><th>Hourly rate in effect today</th></tr></thead><tbody>${rows}</tbody></table></section>`;
@@ -46,7 +46,7 @@ function listHtml(result: WrongHourlyPage, status: CompanyTransferStatus | undef
   const nav = [result.page > 1 ? `<a href="${esc(listHref({ ...(status ? { status } : {}), page: result.page - 1 }))}">Newer</a>` : "",
     result.more ? `<a href="${esc(listHref({ ...(status ? { status } : {}), page: result.page + 1 }))}">Older</a>` : ""].filter(Boolean).join(" ");
   return `<main><h1>Transfers with wrong hourly</h1><p>Transfers with a line paid at a different hourly rate from the person's contract rate at that store in effect today, newest period first. `
-    + `A difference may be a mistake or a change of rate since; check it on the transfer.</p><p>${filters}</p>`
+    + `A difference may be a mistake or a change of rate since; check it on the transfer. Rates in effect on ${esc(longDate(result.asOf))}, Kuwait time.</p><p>${filters}</p>`
     + (result.transfers.length ? result.transfers.map(transferHtml).join("") : "<p>No transfers here.</p>")
     + `${nav ? `<p>${nav}</p>` : ""}<p><a href="${FINANCE_TRANSFERS_PATH}">All transfers</a></p></main>`;
 }
