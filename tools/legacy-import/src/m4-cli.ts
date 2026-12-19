@@ -2072,7 +2072,10 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
  * It then walks the linked, unrecorded (person, kind) pairs of that generation in C order with a
  * cursor, only those the selected set names, reads each staged object back from staging (bounded by
  * its recorded size) and hands it to the promotion, which rechecks link, staged row and slot under
- * the person's lock. Bounded by M4_DOCPROMOTE_MAX_DOCS (500) and M4_DOCPROMOTE_MAX_MS (15 min).
+ * the person's lock. Before each pair it checks that the writer lock is still held, because the
+ * promotion commits on the document store's own sessions: once the lock is lost the run stops and
+ * fails `m4.writerLost`, whatever error the walk then meets. Bounded by M4_DOCPROMOTE_MAX_DOCS (500)
+ * and M4_DOCPROMOTE_MAX_MS (15 min).
  * The receipt carries counts per outcome only. Exit 0 when the walk reached the end and every pair
  * it met is settled; 3 when bounded or a pair is left to retry (an upload in progress, a link that
  * changed, a staged object that did not read back); 2 refused; 1 failed (the promotion's fixed
@@ -2195,6 +2198,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         const row = staged.get(tuple(pair.legacyId, pair.kind));
         if (!row || !selection.has(tuple(pair.legacyId, pair.kind))) continue;
         if (handled >= maxDocs || Date.now() - startedAt >= maxMs) { bounded = true; break walk; }
+        // The promotion commits on the document store's own sessions, not on the writer session, so the
+        // writer lock is checked before each pair: once it is lost, no further pair is promoted.
+        if (!await target.stillHeld()) throw new Error("m4.writerLost");
         handled++;
         const bytes = await objects.read(row.objectKey, row.size, AbortSignal.timeout(60_000)).catch(() => null);
         if (!bytes || bytes.kind !== "found" || bytes.bytes.length !== row.size || createHash("sha256").update(bytes.bytes).digest("hex") !== row.sha256) {
@@ -2208,7 +2214,8 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   } catch (error) {
     bind(base, counts());
     await promoter.close().catch(() => {});
-    return fail(error instanceof DocumentPromotionError ? error.code : error instanceof Error && error.message === "m4.promoteOrder" ? "m4.promoteOrder" : "m2.promote");
+    const lost = target.lost() || (error instanceof Error && error.message === "m4.writerLost");
+    return fail(lost ? "m4.writerLost" : error instanceof DocumentPromotionError ? error.code : error instanceof Error && error.message === "m4.promoteOrder" ? "m4.promoteOrder" : "m2.promote");
   }
   await promoter.close().catch(() => {});
   if (!await target.stillHeld()) { bind(base, counts()); return fail("m4.writerLost"); }
