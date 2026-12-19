@@ -5,9 +5,10 @@ import { handleFinanceBankFiles } from "../billing/finance-bank-files-http.js";
 import { handleFinanceContracts } from "../billing/finance-contracts-http.js";
 import { handleFinanceSettled } from "../billing/finance-settled-http.js";
 import { handleFinanceTransfers } from "../billing/finance-transfers-http.js";
+import { handleFinanceWrongHourly } from "../billing/finance-wrong-hourly-http.js";
 import type { GatewayRoute } from "./context.js";
 
-/** Company invoices (I3), each person's own pay history (F4.9) and StudentHub finance's bank result files (F5), transfers (A-18), bank files (A-19), settled view (A-20) and contracts (A-17); each handler answers only its own paths. */
+/** Company invoices (I3), each person's own pay history (F4.9) and StudentHub finance's bank result files (F5), transfers (A-18) and those with wrong hourly, bank files (A-19), settled view (A-20) and contracts (A-17); each handler answers only its own paths. */
 export const invoicesRoute: GatewayRoute = {
   name: "invoices",
   handle: async (ctx) => await handleInvoices(ctx.request, ctx.response, ctx.login?.invoices)
@@ -15,6 +16,7 @@ export const invoicesRoute: GatewayRoute = {
     || await handleBankResults(ctx.request, ctx.response, ctx.login?.bankResults)
     || await handleFinanceTransfers(ctx.request, ctx.response, ctx.login?.financeTransfers)
     || await handleFinanceBankFiles(ctx.request, ctx.response, ctx.login?.financeTransfers)
+    || await handleFinanceWrongHourly(ctx.request, ctx.response, ctx.login?.financeTransfers)
     || await handleFinanceSettled(ctx.request, ctx.response, ctx.login?.financeSettled)
     || handleFinanceContracts(ctx.request, ctx.response, ctx.login?.financeContracts),
 };
