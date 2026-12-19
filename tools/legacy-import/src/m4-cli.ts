@@ -1575,8 +1575,10 @@ async function docCopy(deps: CliDeps, revision: string,
       { maxDocuments: limits.maxDocuments!, maxApprovedBytes: limits.maxApprovedBytes!, maxObjectBytes: limits.maxObjectBytes!, maxMs: limits.maxMs!,
         opTimeoutMs: limits.opTimeoutMs!, settleMs: limits.settleMs!, maxListPages: limits.maxListPages!, listPageSize: 1000, now: () => Date.now() });
   } catch (error) {
-    if (error instanceof M2CopyError && error.code === "m2.copy.unsettled") abandonLocks();
-    return fail(error instanceof M2CopyError ? error.code : "m2.copy");
+    if (error instanceof M2CopyError && error.code === "m2.copy.unsettled") { abandonLocks(); return fail(error.code); }
+    // Every staging row and checkpoint is written on the writer session, so a lost session surfaces as
+    // a failed store call (`m2.copy.staging`); it is reported as the lost writer it is.
+    return fail(target.lost() ? "m4.writerLost" : error instanceof M2CopyError ? error.code : "m2.copy");
   }
   if (!await target.stillHeld()) return fail("m4.writerLost");
 
