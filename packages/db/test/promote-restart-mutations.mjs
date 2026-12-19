@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -267,7 +267,36 @@ async function harnessDatabases() {
 const harnessFiles = [cli, store, suiteUrl];
 /** The built modules as this process found them, for the stop handler's check of every module (not only its own mutant). */
 const startBytes = harnessFiles.map((f) => readFileSync(f));
-const groupAlive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+/**
+ * Whether a process group still has a live member. Signal 0 succeeds for a group whose only members are zombies, which
+ * would read as alive for ever, or (after a reap race) as gone while a member still runs; so on Linux the group is read
+ * from /proc: a member is live unless its state is Z. Anything that cannot be read for certain counts as live (fail
+ * closed), and so does any platform without /proc. `stats` is injectable for the parser control.
+ */
+function groupState(pgid, stats = procStats) {
+  if (process.platform !== "linux") {
+    try { process.kill(-pgid, 0); return "live"; } catch (error) { return error.code === "ESRCH" ? "gone" : "unknown"; }
+  }
+  let entries;
+  try { entries = stats(); } catch { return "unknown"; }
+  let live = false;
+  for (const stat of entries) {
+    if (stat === undefined) continue; // the process ended between the listing and the read
+    // `pid (comm) state ppid pgrp ...`: comm can hold spaces and parentheses, so fields are counted after the last ')'.
+    const close = stat.lastIndexOf(")");
+    const fields = close < 0 ? [] : stat.slice(close + 2).split(" ");
+    if (fields.length < 3 || !/^[A-Za-z]$/.test(fields[0]) || !/^\d+$/.test(fields[2])) return "unknown";
+    if (Number(fields[2]) === pgid && fields[0] !== "Z") live = true;
+  }
+  return live ? "live" : "gone";
+}
+/** Every process's /proc/<pid>/stat line; undefined for a process that ended before it was read; any other error throws. */
+function procStats() {
+  return readdirSync("/proc").filter((n) => /^\d+$/.test(n)).map((n) => {
+    try { return readFileSync(`/proc/${n}/stat`, "utf8"); } catch (error) { if (error.code === "ENOENT" || error.code === "ESRCH") return undefined; throw error; }
+  });
+}
+const groupAlive = (pid) => groupState(pid) !== "gone";
 function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
 /**
  * Runs a copy of this harness that this process owns whole:
@@ -308,7 +337,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
       await Promise.race([closing, new Promise((r) => setTimeout(r, 5_000))]);
       for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
       groupGone = !groupAlive(child.pid);
-      if (!groupGone) failures.push(`process group ${child.pid} outlived SIGKILL`);
+      if (!groupGone) failures.push(`process group ${child.pid} is still live after SIGKILL, or its state could not be read for certain`);
       pending.groups.delete(child.pid);
     }
     const mutatedAtEnd = [];
@@ -334,10 +363,21 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   };
   // Ownership starts at the spawn: whatever happens from here (an observation that throws included) is caught, and the
   // cleanup above runs before this function returns or throws.
-  let exit, failure;
+  let exit, failure, stopKill;
   try {
     if (child.pid !== undefined) pending.groups.add(child.pid);
-    const kill = () => { timedOut = true; if (child.pid !== undefined) killGroup(child.pid); releaseWatch(); };
+    // Every kill (the deadline, the mid-suite watch, or this harness stopping) also arms a post-kill deadline: a copy that
+    // has not closed 10 s after its group got SIGKILL is a failed shutdown, never a wait without end.
+    let killedAt, onKilled;
+    const postKill = new Promise((resolve) => { onKilled = () => setTimeout(() => resolve({ stuck: true }), 10_000); });
+    const kill = (why = "owner") => {
+      if (why !== "stop") timedOut = true;
+      if (child.pid !== undefined) killGroup(child.pid);
+      releaseWatch();
+      if (!killedAt) { killedAt = Date.now(); onKilled(); }
+    };
+    stopKill = () => kill("stop");
+    pending.releases.add(stopKill);
     closing.then(() => releaseWatch());
     deadline = setTimeout(kill, timeoutMs);
     child.stdout.on("data", (d) => { stdout += d; });
@@ -356,8 +396,10 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
       }
       await new Promise((r) => setTimeout(r, 50));
     }
-    exit = await closing;
-  } catch (error) { failure = error; } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(releaseWatch); }
+    const settled = await Promise.race([closing, postKill]);
+    if (settled.stuck) throw new Error(`the copy did not exit within 10 s of SIGKILL (process group ${child.pid} ${groupAlive(child.pid) ? "still live" : "gone, but never reported its exit"})`);
+    exit = settled;
+  } catch (error) { failure = error; } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(releaseWatch); pending.releases.delete(stopKill); }
   const cleaned = await ownedCleanup();
   // A cleanup failure is added to the observation's own error, never put in its place.
   if (failure || cleaned.failures.length) {
@@ -453,7 +495,7 @@ async function exactNameControlOnce() {
   let failure;
   try {
     await withClient("the exact-name control", async (client) => {
-      for (const d of [own, other]) await client.query(`CREATE DATABASE "${d}"`);
+      for (const d of [own, other]) { checkpoint(); await client.query(`CREATE DATABASE "${d}"`); }
       const made = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, other]])).rows.map((r) => r.datname);
       assert.deepEqual(made, [own, other].sort(), "both fixtures exist before the sweep");
       await dropRunDatabases(runName);
@@ -491,7 +533,7 @@ async function boundControls() {
   const url = new URL(process.env.DATABASE_URL);
   url.searchParams.set("query_timeout", "1");
   // The failure point is real: a plain client given the same URL and the same 30 s cap does cut the query.
-  const plain = new pg.Client({ connectionString: url.toString(), query_timeout: 30_000 });
+  const plain = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
   plain.on("error", () => undefined);
   await plain.connect();
   try {
@@ -502,6 +544,15 @@ async function boundControls() {
   try {
     await client.query("SELECT pg_sleep(0.2)");
   } finally { await closeBounded(client, "the URL-override control"); }
+  // Group-state parser: zombies are not live members; a live member (even beside zombies) is; an unreadable or garbled
+  // /proc entry is uncertain and counts as live (fail closed); a member of another group does not count.
+  const stat = (pid, comm, state, pgrp) => `${pid} (${comm}) ${state} 1 ${pgrp} ${pgrp} 0 -1 4194560`;
+  assert.equal(groupState(4242, () => [stat(4242, "node", "Z", 4242), stat(4243, "node (x) y", "Z", 4242)]), "gone", "a zombie-only group is gone");
+  assert.equal(groupState(4242, () => [stat(4242, "node", "Z", 4242), stat(4243, "sh", "S", 4242)]), "live", "a live member beside zombies keeps the group live");
+  assert.equal(groupState(4242, () => [stat(4243, "sh", "R", 4241), undefined]), "gone", "members of another group, and ended processes, do not count");
+  assert.equal(groupState(4242, () => ["garbled"]), "unknown", "a garbled entry is uncertain");
+  assert.equal(groupState(4242, () => { throw new Error("EACCES"); }), "unknown", "an unreadable /proc is uncertain");
+  process.stdout.write("CONTROL group state: zombie-only groups are gone, uncertain reads count as live\n");
   process.stdout.write("CONTROL a stuck end() is torn down by name, and a URL query_timeout does not override the harness cap\n");
 }
 
