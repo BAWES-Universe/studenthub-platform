@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'tools/browser-acceptance/comms-admin.mjs'
+      - 'tools/browser-acceptance/comms-feed.mjs'
       - 'tools/browser-acceptance/prepare-tls.mjs'
       - '.github/workflows/comms-browser-acceptance.yml'
       - 'package.json'
@@ -11,7 +12,10 @@ on:
       - 'apps/gateway/src/comms/**'
       - 'apps/gateway/src/reports/**'
       - 'apps/gateway/src/web-ui.ts'
+      - 'apps/gateway/src/notifications-http.ts'
       - 'packages/comms/**'
+      - 'packages/notifications/**'
+      - 'packages/db/src/postgres-notifications-store.ts'
       - 'packages/reports/**'
       - 'packages/db/src/comms/**'
       - 'packages/db/src/reports/**'
@@ -47,6 +51,7 @@ jobs:
       COMMS_BROWSER_DATABASE_URL: postgresql://postgres:comms-browser-acceptance-only@127.0.0.1:55433/comms_browser_acceptance
       BROWSER_ACCEPTANCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       COMMS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts
+      COMMS_FEED_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/feed
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +63,9 @@ jobs:
           node-version: 22
           cache: npm
       - name: Initialize honest NOT_RUN evidence
-        run: node tools/browser-acceptance/comms-admin.mjs --initialize-report
+        run: |
+          node tools/browser-acceptance/comms-admin.mjs --initialize-report
+          node tools/browser-acceptance/comms-feed.mjs --initialize-report
       - name: Install locked dependencies
         run: npm ci --ignore-scripts
       - name: Install pinned Chromium and TLS tools
@@ -69,9 +76,14 @@ jobs:
       - name: Build real gateway and stores
         run: npm run build
       - name: Prepare a trusted disposable browser CA
+        id: tls
         run: node tools/browser-acceptance/prepare-tls.mjs
       - name: Execute comms admin browser checks
         run: node tools/browser-acceptance/comms-admin.mjs
+      # Runs even when the admin checks fail, so both sets of evidence are uploaded.
+      - name: Execute staff messages and notifications feed browser checks
+        if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        run: node tools/browser-acceptance/comms-feed.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -81,5 +93,8 @@ jobs:
             comms-browser-acceptance-artifacts/*.png
             comms-browser-acceptance-artifacts/evidence.json
             comms-browser-acceptance-artifacts/evidence.md
+            comms-browser-acceptance-artifacts/feed/*.png
+            comms-browser-acceptance-artifacts/feed/evidence.json
+            comms-browser-acceptance-artifacts/feed/evidence.md
           if-no-files-found: warn
           retention-days: 7
