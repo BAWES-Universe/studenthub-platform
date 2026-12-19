@@ -431,7 +431,7 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what was left under its scope.
  */
 function ownedHarness(env, options = {}, seen = {}) { return track(ownedHarnessOnce(env, options, seen)); }
-async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false }, seen) {
+async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false, closeStalls = false }, seen) {
   checkpoint();
   const scope = seen.scope = `s${randomBytes(4).toString("hex")}`;
   pending.runNames.add(scope);
@@ -447,8 +447,12 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   const afterKill = new Promise((resolve) => { killed = resolve; });
   // Released when the copy is killed, closes, or this harness stops, so no probe can hold the watch past any of them.
   const released = new Promise((resolve) => { releaseWatch = resolve; });
-  pending.releases.add(releaseWatch);
-  const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
+  // The stop handler ends the group itself; this release both frees the watch and starts the same post-kill close
+  // deadline as a local kill, so a stop never waits on the run's own deadline for a close that does not come.
+  const stopRelease = () => { releaseWatch(); killed(); };
+  pending.releases.add(stopRelease);
+  // With `closeStalls` (the stalled-close-on-stop control) the close never comes, as with a pipe held open elsewhere.
+  const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; if (!closeStalls) resolve({ status, signal }); }));
   try {
     const kill = () => { timedOut = true; if (group !== undefined) killGroup(group); releaseWatch(); killed(); };
     closing.then(() => releaseWatch());
@@ -475,7 +479,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
     // The copy is not waited on any more; end its group now, so the cleanup below runs against a dead copy.
     observeError = error;
     if (group !== undefined) killGroup(group);
-  } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(releaseWatch); }
+  } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(stopRelease); }
   if (exit === undefined) {
     // The wait ended early (a failed observation). Reaping is bounded: the group is killed first, so the close comes at
     // once unless something is badly wrong.
@@ -692,11 +696,40 @@ async function failedInventoryControl() {
   process.stdout.write("CONTROL a failed inventory before the sweep: the scoped sweep and its verification still ran, nothing left\n");
 }
 
+/**
+ * Stalled-close-on-stop control: a copy starts a nested copy whose close never comes, then gets SIGTERM. Its stop
+ * handler ends the nested group and must start the same 5 s post-kill bound as a local kill: the copy exits 1 within
+ * seconds (not at the nested run's 10-minute deadline), names the unclosed copy, and the nested scope is swept.
+ */
+async function stalledCloseOnStopControl() {
+  const before = harnessFiles.map(sha);
+  const started = Date.now();
+  const child = await ownedHarness({ REFLEG_MUT_INTERRUPT: "stopclose" }, { timeoutMs: 90_000 });
+  const nested = /^NESTED (s[0-9a-f]{8})$/m.exec(child.stdout)?.[1];
+  assert.ok(nested, `a stalled close on stop: the nested copy started\n${child.stdout}${child.stderr}`);
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 1], `a stalled close on stop: the copy stopped by itself and exits 1\n${child.stdout}${child.stderr}`);
+  assert.ok(Date.now() - started < 60_000, "a stalled close on stop: the stop reached the post-kill bound, not the run's deadline");
+  assert.match(child.stdout, /^CLEANUP FAILED after SIGTERM: .*did not close within 5 s of SIGKILL/m, "a stalled close on stop: the unclosed copy is a named failure");
+  assert.deepEqual(harnessFiles.map(sha), before, "a stalled close on stop: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(nested) || n.includes(child.scope)), [], "a stalled close on stop: nothing is left under either scope");
+  process.stdout.write(`CONTROL a stop while a copy never closes: the 5 s post-kill bound applied, failed shutdown named, exit 1 after ${Math.round((Date.now() - started) / 1000)} s\n`);
+}
+
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "create", "child", "expected", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child, expected or none, not ${INTERRUPT}`);
+  assert.ok(["write", "create", "child", "expected", "stopclose", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child, expected, stopclose or none, not ${INTERRUPT}`);
   if (INTERRUPT === "create") await inFlightControl({}, {});
-  else if (INTERRUPT === "expected") {
+  else if (INTERRUPT === "stopclose") {
+    // A nested copy whose close never comes, then a stop: the stop must reach the 5 s post-kill bound, not the run's
+    // 10-minute deadline, and report the unclosed copy as a failed shutdown.
+    const seen = {};
+    const nested = ownedHarness({ REFLEG_MUT_INTERRUPT: "none", REFLEG_MUT_LINGER: "1" }, { closeStalls: true }, seen);
+    process.stdout.write(`NESTED ${seen.scope}\n`);
+    await sleep(1_500);
+    process.kill(process.pid, "SIGTERM");
+    await nested.catch(() => {});
+    await sleep(60_000);
+  } else if (INTERRUPT === "expected") {
     // A control's expected, asserted rejection first; a signal after it must still find a clean stop (exit 143).
     await assert.rejects(inFlightControl({ failAfterObserve: true }, {}), (error) => /control: injected failure after the CREATE was seen in flight/.test(String(expectedRejection(error))));
     interruptAt("expected");
@@ -750,6 +783,7 @@ await unrelatedControl();
 await observeFailureControl();
 await stalledProbeControl();
 await stalledCloseControl();
+await stalledCloseOnStopControl();
 await failedInventoryControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
