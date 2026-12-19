@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -393,38 +394,79 @@ async function harnessDatabases() {
   } finally { await closeClient(client); }
 }
 const harnessFiles = [page, store, mapping, suiteUrl];
-/** Processes (not zombies, not this one) whose REFLEG_MUT_LINEAGE names `scope`, each with its own scope if it is a copy. */
-function lineageProcesses(scope) {
+/**
+ * Processes (not zombies, not this one) whose REFLEG_MUT_LINEAGE names `scope`, each with its own scope if it is a
+ * copy, and `unknown`: whatever could not be checked. Discovery fails closed. A missing or unreadable /proc, or a process
+ * of this user whose stat, status or environ cannot be read for any reason but its having ended (ENOENT, ESRCH), is
+ * unknown, and an owner never reports a clean shutdown while anything is unknown. Two kinds of process cannot be a
+ * descendant and are skipped: one that started before this process (its start time in stat is earlier: init, say),
+ * and one of another user (a copy, and everything it starts, runs as this user). `root` is for the discovery controls.
+ */
+function lineageProcesses(scope, root = "/proc") {
   const found = [];
+  const unknown = [];
+  const ended = (error) => error?.code === "ENOENT" || error?.code === "ESRCH";
   let pids;
-  try { pids = readdirSync("/proc").filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid); } catch { return found; }
+  try { pids = readdirSync(root).filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid); } catch (error) {
+    return { found, unknown: [`${root} cannot be listed (${error?.code ?? error?.message}): descendants cannot be found`] };
+  }
+  const uid = process.getuid?.();
+  // Fields after the command name: state is field 3 and the start time (in clock ticks since boot) field 22.
+  const fields = (stat) => stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  let since;
+  try { since = BigInt(fields(readFileSync(`${root}/self/stat`, "utf8"))[19]); } catch (error) {
+    return { found, unknown: [`${root}/self/stat cannot be read (${error?.code ?? error?.message}): descendants cannot be told apart`] };
+  }
   for (const pid of pids) {
     try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-      if (stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] === "Z") continue;
-      const env = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+      const stat = fields(readFileSync(`${root}/${pid}/stat`, "utf8"));
+      if (stat[0] === "Z" || BigInt(stat[19]) < since) continue;
+      const status = readFileSync(`${root}/${pid}/status`, "utf8");
+      const owner = Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]);
+      if (uid !== undefined && Number.isInteger(owner) && owner !== uid) continue;
+      const env = readFileSync(`${root}/${pid}/environ`, "utf8").split("\0");
       const line = env.find((e) => e.startsWith("REFLEG_MUT_LINEAGE="));
       if (!line || !line.slice("REFLEG_MUT_LINEAGE=".length).split(" ").includes(scope)) continue;
       const own = env.find((e) => e.startsWith("REFLEG_MUT_SCOPE="))?.slice("REFLEG_MUT_SCOPE=".length);
       found.push({ pid: Number(pid), own });
-    } catch { /* ended meanwhile, or not readable */ }
+    } catch (error) {
+      if (!ended(error)) unknown.push(`process ${pid} cannot be checked (${error?.code ?? error?.message})`);
+    }
   }
-  return found;
+  return { found, unknown };
 }
-/** SIGKILLs every process under `scope` by lineage until none is left (bounded); returns the scopes they carried. */
-async function endLineage(scope) {
+/**
+ * SIGKILLs every process under `scope` by lineage until none is left and nothing is unknown (bounded). Returns the
+ * scopes they carried; `gone` is false while anything is left or unknown.
+ */
+async function endLineage(scope, root = "/proc") {
   const scopes = new Set();
-  let left = [];
+  let left = [], unknown = [];
   for (let i = 0; i < 200; i++) {
-    left = lineageProcesses(scope);
-    if (!left.length) return { gone: true, scopes: [...scopes], left: [] };
+    ({ found: left, unknown } = lineageProcesses(scope, root));
+    if (!left.length && !unknown.length) return { gone: true, scopes: [...scopes], left: [], unknown: [] };
     for (const { pid, own } of left) {
       if (own && /^s[0-9a-f]{8}$/.test(own)) scopes.add(own);
       try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
     }
     await sleep(25);
   }
-  return { gone: false, scopes: [...scopes], left: left.map((p) => p.pid) };
+  return { gone: false, scopes: [...scopes], left: left.map((p) => p.pid), unknown };
+}
+/**
+ * A report line to this copy's owner (RESERVED, OWNED), written with fs.writeSync to fd 1, so it is in the pipe before
+ * this call returns, before any spawn that follows it. process.stdout writes to a pipe can be asynchronous, and a line
+ * still buffered here would be lost if this copy were killed. EAGAIN (a full non-blocking pipe) is retried.
+ */
+function report(line) {
+  const bytes = Buffer.from(`${line}\n`);
+  let off = 0;
+  for (let tries = 0; off < bytes.length; ) {
+    try { off += writeSync(1, bytes, off); } catch (error) {
+      if (error?.code !== "EAGAIN" || ++tries > 10_000) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
 }
 /**
  * Whether any process of the group is still running. A zombie (state Z in /proc/<pid>/stat) has ended and only waits
@@ -464,17 +506,19 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what was left under its scope.
  */
 function ownedHarness(env, options = {}, seen = {}) { return track(ownedHarnessOnce(env, options, seen)); }
-async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false, closeStalls = false, killOnNested = false, holdAfterSpawn = false, killOnSpawned = false }, seen) {
+async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false, closeStalls = false, killOnNested = false, holdAfterSpawn = false, killOnSpawned = false, killAfterReserve = false, procRoot = "/proc" }, seen) {
   checkpoint();
   const scope = seen.scope = `s${randomBytes(4).toString("hex")}`;
   pending.runNames.add(scope);
   const originals = harnessFiles.map((f) => readFileSync(f));
   checkpoint();
-  // A copy reserves the scope with its owner before it spawns anything under it (a write to a pipe is synchronous on
-  // Linux), so there is no moment in which a copy runs under a scope its owner has not heard of. Every copy also carries
+  // A copy reserves the scope with its owner before it spawns anything under it (`report` writes it into the pipe with
+  // fs.writeSync before returning), so there is no moment in which a copy runs under a scope its owner cannot read. Every copy also carries
   // its lineage (REFLEG_MUT_LINEAGE: the scopes of all its owners and its own), and so does every process it starts; an
   // owner ends whatever runs under its copy's scope by that lineage (see `endLineage`), at any depth, reported or not.
-  if (SCOPE !== undefined) process.stdout.write(`RESERVED ${scope}\n`);
+  if (SCOPE !== undefined) report(`RESERVED ${scope}`);
+  // The reservation-delivery control: the copy dies at once after reserving, before it spawns anything.
+  if (killAfterReserve) process.kill(process.pid, "SIGKILL");
   const lineage = `${process.env.REFLEG_MUT_LINEAGE ?? ""} ${scope}`.trim();
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
     { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env, REFLEG_MUT_SCOPE: scope, REFLEG_MUT_LINEAGE: lineage } });
@@ -485,7 +529,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // group, until its owner kills it.
   if (holdAfterSpawn) { process.stdout.write("SPAWNED\n"); await sleep(120_000); }
   // The group too, so a stop handler further out can end it at once.
-  if (SCOPE !== undefined && group !== undefined) process.stdout.write(`OWNED ${group} ${scope}\n`);
+  if (SCOPE !== undefined && group !== undefined) report(`OWNED ${group} ${scope}`);
   /** Every copy this copy reported owning, at any depth: process group to scope, and every scope reserved. */
   const descendants = new Map();
   const reserved = new Set();
@@ -494,7 +538,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
       if (reserved.has(owned)) continue;
       reserved.add(owned);
       pending.runNames.add(owned);
-      if (SCOPE !== undefined) process.stdout.write(`RESERVED ${owned}\n`); // passed up, so an owner further out learns it
+      if (SCOPE !== undefined) report(`RESERVED ${owned}`); // passed up, so an owner further out learns it
     }
     for (const [, pid, owned] of stdout.matchAll(/^OWNED (\d+) (s[0-9a-f]{8})$/gm)) {
       const pgid = Number(pid);
@@ -502,7 +546,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
       descendants.set(pgid, owned);
       pending.groups.add(pgid);
       pending.runNames.add(owned);
-      if (SCOPE !== undefined) process.stdout.write(`OWNED ${pgid} ${owned}\n`);
+      if (SCOPE !== undefined) report(`OWNED ${pgid} ${owned}`);
     }
   };
   let stdout = "", stderr = "", timedOut = false, closed = false, observeError, releaseWatch, deadline, exit, killed;
@@ -575,8 +619,8 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // any database swept; its scopes are swept below with the reported ones.
   learnDescendants();
   for (const pgid of descendants.keys()) killGroup(pgid);
-  const ended = await endLineage(scope);
-  if (!ended.gone) failures.push(`processes under scope ${scope} outlived SIGKILL: ${ended.left.join(", ")}`);
+  const ended = await endLineage(scope, procRoot);
+  if (!ended.gone) failures.push(`processes under scope ${scope} not shown gone: ${[...ended.left.map((p) => `process ${p} outlived SIGKILL`), ...ended.unknown].join(", ")}`);
   for (const pgid of descendants.keys()) pending.groups.delete(pgid);
   const descendantsGone = ended.gone ? [...new Set([...reserved, ...descendants.values(), ...ended.scopes])].filter((s) => s !== scope) : [];
   const mutatedAtEnd = [];
@@ -847,17 +891,72 @@ async function spawnWindowControl() {
   assert.equal(child.owned.length, 0, "a spawn-window kill: the copy never reported the nested group");
   assert.equal(child.reserved.length, 1, "a spawn-window kill: the copy had reserved the nested scope before the spawn");
   const [nested] = child.reserved;
-  assert.deepEqual(lineageProcesses(nested), [], "a spawn-window kill: nothing runs under the nested scope");
+  assert.deepEqual(lineageProcesses(nested), { found: [], unknown: [] }, "a spawn-window kill: nothing runs, or is unknown, under the nested scope");
   assert.deepEqual(harnessFiles.map(sha), before, "a spawn-window kill: every built module is byte-identical to before");
   assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(nested) || n.includes(child.scope)), [], "a spawn-window kill: nothing is left under either scope");
   process.stdout.write("CONTROL a copy killed between spawning a nested copy and reporting it: the owner ended it by lineage and swept its scope\n");
 }
 
+/**
+ * Reservation-delivery control: a copy reserves a nested scope and SIGKILLs itself in the same turn, before any spawn.
+ * Its owner must still read the reservation (it was written into the pipe synchronously) and sweep that scope.
+ */
+async function reservationDeliveredControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ REFLEG_MUT_INTERRUPT: "reservekill" }, { timeoutMs: 60_000 });
+  assert.deepEqual([child.timedOut, child.signal], [false, "SIGKILL"], `reservation delivery: the copy killed itself\n${child.stdout}${child.stderr}`);
+  assert.equal(child.reserved.length, 1, "reservation delivery: the reservation reached the owner although the copy died right after it");
+  assert.deepEqual(harnessFiles.map(sha), before, "reservation delivery: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(child.reserved[0]) || n.includes(child.scope)), [], "reservation delivery: nothing is left under either scope");
+  process.stdout.write("CONTROL a copy killed right after reserving a nested scope: the reservation still reached its owner\n");
+}
+/**
+ * Discovery controls: descendant discovery fails closed. With no readable process table, or a process of this user
+ * whose environ cannot be read, endLineage never reports the scope as gone, and an owner whose discovery is unavailable
+ * raises a named failure instead of a clean shutdown (after restoring the modules and sweeping its own scope).
+ */
+async function discoveryFailsClosedControl() {
+  checkpoint();
+  const missing = await endLineage("s00000000", "/nonexistent-proc-root");
+  assert.equal(missing.gone, false, "discovery: no process table is never clean");
+  assert.match(missing.unknown.join("\n"), /\/nonexistent-proc-root cannot be listed \(ENOENT\): descendants cannot be found/, "discovery: the missing table is named");
+  const root = mkdtempSync(`${tmpdir()}/refleg-proc-`);
+  try {
+    const uid = process.getuid?.() ?? 0;
+    mkdirSync(`${root}/424242/environ`, { recursive: true }); // a directory: reading it fails with EISDIR, not ENOENT
+    writeFileSync(`${root}/424242/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    // A start time after this process's own (taken from the real table), so it could be a descendant.
+    const own = readFileSync("/proc/self/stat", "utf8");
+    const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+    const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+    mkdirSync(`${root}/self`);
+    writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+    writeFileSync(`${root}/424242/stat`, statOf(424242, ownStart + 1n));
+    const unreadable = await endLineage("s00000000", root);
+    assert.equal(unreadable.gone, false, "discovery: a process whose environ cannot be read is never clean");
+    assert.deepEqual(unreadable.unknown, ["process 424242 cannot be checked (EISDIR)"], "discovery: the unreadable process is named");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+  const before = harnessFiles.map(sha);
+  const seen = {};
+  await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "write" }, { procRoot: "/nonexistent-proc-root" }, seen), (error) => {
+    expectedRejection(error);
+    assert.ok(error instanceof CleanupError, `discovery: a cleanup failure is raised, not ${error}`);
+    assert.match(error.failures.join("\n"), /^processes under scope s[0-9a-f]{8} not shown gone: \/nonexistent-proc-root cannot be listed/m, "discovery: the owner names the unavailable discovery");
+    return true;
+  });
+  assert.deepEqual(harnessFiles.map(sha), before, "discovery: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "discovery: the owner still swept its own scope");
+  process.stdout.write("CONTROL descendant discovery fails closed: no process table, or an unreadable environ, is never a clean shutdown\n");
+}
+
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "create", "child", "expected", "stopclose", "nested", "spawnwindow", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child, expected, stopclose, nested, spawnwindow or none, not ${INTERRUPT}`);
+  assert.ok(["write", "create", "child", "expected", "stopclose", "nested", "spawnwindow", "reservekill", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child, expected, stopclose, nested, spawnwindow, reservekill or none, not ${INTERRUPT}`);
   if (INTERRUPT === "create") await inFlightControl({}, {});
-  else if (INTERRUPT === "spawnwindow") {
+  else if (INTERRUPT === "reservekill") {
+    // This copy reserves a nested scope and is killed by SIGKILL at once, before anything is spawned under it.
+    await ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { killAfterReserve: true }, {});
+  } else if (INTERRUPT === "spawnwindow") {
     // A nested copy that lingers, and this copy stops right after spawning it, before it reports the nested group.
     await ownedHarness({ REFLEG_MUT_INTERRUPT: "none", REFLEG_MUT_LINGER: "1" }, { holdAfterSpawn: true }, {}).catch(() => {});
     await sleep(60_000);
@@ -932,6 +1031,8 @@ await stalledCloseControl();
 await stalledCloseOnStopControl();
 await nestedCopyControl();
 await spawnWindowControl();
+await reservationDeliveredControl();
+await discoveryFailsClosedControl();
 await failedInventoryControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
