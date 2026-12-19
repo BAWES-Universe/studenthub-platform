@@ -33,15 +33,16 @@ This is synthetic evidence that the staff send page and a person's notifications
    - `send-layout-390`, `send-layout-1280`, `feed-layout-390`, `feed-layout-1280`:
      - Each page answers 200 on its own path (the feed with both of its lines), so a sign-in or error page cannot pass.
      - Neither page overflows sideways at 390 or 1280 pixels wide.
-     - On the send page, the three choices are visible and the message box fits the width.
+     - On the send page, the three choices are visible, in order, each on a line of its own and never broken across lines. The message label sits above its box, the box fits the width, and the page has a margin.
      - On the feed, no button and not the bell wraps onto a second line (measured on the text's line boxes, so the count badge does not count).
      - A screenshot is kept for each.
    - `non-staff-not-found`: a person who is not staff gets the 404 "Not found" page with no form for the send page, and nothing is sent. Signed out, the feed answers 401.
-6. **Finding (not a failure):** the send page and its answer pages are bare.
-   - They have no header, navigation or page margin, and the text starts at the window's edge.
-   - At 390 pixels the three choices run on as one paragraph ("Ask for their civil / ID" breaks across lines). The message label also runs into the box and the Send button.
-   - It works and does not overflow, so this check does not fail on it.
-   - It is a candidate for a small layout follow-up on `apps/gateway/src/comms/staff-messages-http.ts`, for example the staff page shell, one choice per line, and the label above the box.
+6. **Layout fix found by this check:** the first run showed that the send page and its answer pages were bare.
+   - The text started at the window's edge.
+   - At 390 pixels the three choices ran on as one paragraph ("Ask for their civil / ID" broke across lines), and the message label ran into the box and the Send button.
+   - The pages now use the shared page margin (`profile-main`), each choice is a paragraph of its own, and the label sits above a five-line box. This is markup only, in `apps/gateway/src/comms/staff-messages-http.ts`, with no route, data or style sheet change.
+   - The send layout cases fail if the choices run together again. Negative check: against the old markup, `send-layout-390` failed ("no choice breaks across lines") and `send-layout-1280` failed ("each choice starts below the one before").
+   - Not changed: the pages still have no staff header or navigation, because the comms pages render through `pageDocument`, not a staff shell. That would need a shared seam outside this lane.
 7. **Output:** `evidence.json` and `evidence.md`, plus one PNG for each case that takes one.
    - The evidence records each case's status, screenshot and first error line, the candidate SHA, the Playwright and Chromium versions, and whether Chromium was the pinned build.
    - No cookies, session values, HTML, traces or HAR are recorded.
@@ -75,4 +76,4 @@ This is synthetic evidence that the staff send page and a person's notifications
     COMMS_BROWSER_DATABASE_URL=postgres://…@localhost:5432/… node tools/browser-acceptance/comms-feed.mjs
     ```
   - **After an interrupted run:** a run that is killed before its cleanup can leave its database behind (CI's PostgreSQL service is thrown away with the job, so this only matters locally). The runner only ever creates databases named `comms_feed_browser_…`, so on the same disposable server list them with `SELECT datname FROM pg_database WHERE datname LIKE 'comms_feed_browser_%'` and drop each with `DROP DATABASE "<name>" WITH (FORCE)` once no run is going.
-- No product source, routes, migrations or matrix rows changed. No production data, credentials or hosts are used.
+- Product change: the staff send page and its answer pages (markup only, see the layout fix above). No routes, migrations or matrix rows changed. No production data, credentials or hosts are used.

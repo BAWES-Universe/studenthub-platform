@@ -42,7 +42,7 @@ const cookie = (v: string | undefined) => v?.split(";").map(x => x.trim()).find(
 const NOT_FOUND = { status: "not_found" } as const;
 
 function reply(req: IncomingMessage, res: ServerResponse, status: number, body: Record<string, unknown>, title: string, message: string, extra = ""): true {
-  if (wantsHtml(req.headers.accept)) writeHtml(res, status, pageDocument(title, `<main><h1>${esc(title)}</h1><p>${esc(message)}</p>${extra}</main>`), { "cache-control": "no-store" });
+  if (wantsHtml(req.headers.accept)) writeHtml(res, status, pageDocument(title, `<main class="profile-main"><h1>${esc(title)}</h1><p>${esc(message)}</p>${extra}</main>`), { "cache-control": "no-store" });
   else { res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept", "x-content-type-options": "nosniff" }); res.end(JSON.stringify(body)); }
   return true;
 }
@@ -56,8 +56,13 @@ async function form(req: IncomingMessage, allowed: readonly string[] = ["kind", 
   return params;
 }
 
+/**
+ * The send form. It uses the shared page margin (`profile-main`), puts each choice on a line of its own and the message
+ * label above its box, so on a phone screen the choices do not run together.
+ */
 function formPage(path: string): string {
-  return `<main><h1>Message this person</h1><p>They will see it in their notifications.</p><form method="post" action="${esc(path)}"><input type="hidden" name="send_key" value="${randomUUID()}"><fieldset><legend>What to send</legend><label><input type="radio" name="kind" value="profile_photo_request" required> Ask for a profile photo</label><label><input type="radio" name="kind" value="civil_id_request"> Ask for their civil ID</label><label><input type="radio" name="kind" value="message"> Send a message</label></fieldset><label>Message (only for "Send a message", up to ${STAFF_MESSAGE_BODY_MAX} characters) <textarea name="body" maxlength="${STAFF_MESSAGE_BODY_MAX}"></textarea></label><button type="submit">Send</button></form></main>`;
+  const choice = (value: string, label: string, required = "") => `<p><label><input type="radio" name="kind" value="${value}"${required}> ${label}</label></p>`;
+  return `<main class="profile-main"><h1>Message this person</h1><p>They will see it in their notifications.</p><form method="post" action="${esc(path)}"><input type="hidden" name="send_key" value="${randomUUID()}"><fieldset><legend>What to send</legend>${choice("profile_photo_request", "Ask for a profile photo", " required")}${choice("civil_id_request", "Ask for their civil ID")}${choice("message", "Send a message")}</fieldset><p><label for="staff-message-body">Message (only for "Send a message", up to ${STAFF_MESSAGE_BODY_MAX} characters)</label></p><p><textarea id="staff-message-body" name="body" rows="5" cols="32" maxlength="${STAFF_MESSAGE_BODY_MAX}"></textarea></p><p><button type="submit">Send</button></p></form></main>`;
 }
 
 const CLASS_LABELS: Record<string, string> = { "account.notice": "Account notice", "civil_id.result": "Civil ID result", "staff.morning_summary": "Morning summary", "staff.firing_spike": "Firing spike", "recruit.invitation": "Job invitation", "person.birthday": "Birthday", "person.civil_id_expired": "Civil ID expired", "person.civil_id_expiring": "Civil ID expiring", "person.bank_details_missing": "Bank details missing", "person.warning": "Warning notice" };
