@@ -14,3 +14,5 @@ export { PostgresWorkStandupStore } from "../postgres-work-standup.js";
 export type { WorkStandupAnswerRecord, WorkStandupQuestionRecord } from "../postgres-work-standup.js";
 export { PostgresWorkStaffRequestStore } from "../postgres-work-staff-requests.js";
 export type { WorkStaffExpenseContent, WorkStaffExpenseRecord, WorkStaffLeaveRecord } from "../postgres-work-staff-requests.js";
+export { PostgresWorkLegacyHoursTotals } from "../postgres-work-legacy-hours-totals.js";
+export type { WorkLegacyHoursTotal } from "../postgres-work-legacy-hours-totals.js";
