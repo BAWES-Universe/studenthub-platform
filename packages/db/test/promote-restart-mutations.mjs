@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -40,28 +40,154 @@ const mutations = [
     [["    bump(counts.email, result.outcomes.email);\n}", "    bump(counts.email, result.outcomes.email);\n    bump(counts.handle, String(result.legacyId));\n}"]]],
 ];
 /**
+ * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern of
+ * comms-webhooks-acceptance-mutations.mjs).
+ * - The handler runs only between turns of the event loop. A mutant is armed and written in one turn: its restore is
+ *   registered before the bytes change and the write is synchronous, so the handler sees either the original module or
+ *   the mutant with its restore armed, never a write still in flight.
+ * - The handler first sets `stopping` and puts the mutated module back (synchronously). Every step of the harness checks
+ *   `stopping` before it starts anything new (a mutant, a child), so nothing starts after the signal.
+ * - It then waits for the work already under way (every run and mutant is tracked): each stops at its next check and
+ *   sweeps its run's databases in its finally. A cleanup that fails is recorded, never swallowed.
+ * - Acknowledging the signal is not the same as a clean stop. Before it reports clean, the handler verifies the cleanup:
+ *   no cleanup failed, the armed module holds its original bytes again, and the server has no database left under any
+ *   of this process's run names. Then it exits 130 (SIGINT) or 143 (SIGTERM). Otherwise it prints what failed and exits 1.
+ * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the
+ *   latest).
+ * A copy of this harness that the outer controls start is owned whole (see `ownedHarness`): its process group, the built
+ * modules' original bytes and its exact run names. So a copy the outer timeout kills, mid-suite and unable to clean up after
+ * itself, still leaves no process, no mutated module and no database behind.
+ * PROMOTE_MUT_REPORT_RUNS (set only by `ownedHarness`) makes the copy write `RUN <run name>` to its stdout (a pipe, so the
+ * write is synchronous on Linux) before that run's suite child can make any database; its owner sweeps exactly those names.
+ * PROMOTE_MUT_INTERRUPT (set only by the interruption controls below, for a child copy of this harness) makes the run
+ * send itself SIGTERM at one point: `write` (just before the mutant is written) or `child` (just before a suite child
+ * starts); `none` runs the first mutant with no signal (the timeout control), `full` the same against the whole suite. PROMOTE_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show
+ * that such a stop is reported as failed.
+ */
+const INTERRUPT = process.env.PROMOTE_MUT_INTERRUPT;
+const REPORT_RUNS = process.env.PROMOTE_MUT_REPORT_RUNS === "1";
+/**
+ * Every database check and sweep of the harness is bounded (pg has no connection or query timeout by default), so a
+ * stalled server makes a cleanup or a verification report failure instead of waiting for ever.
+ */
+const boundedClient = (base = process.env.DATABASE_URL) => {
+  // A timeout in DATABASE_URL's query string would override these caps (pg reads it over the config), so it is removed.
+  const url = new URL(base);
+  for (const key of ["query_timeout", "statement_timeout", "connect_timeout", "connectionTimeoutMillis"]) url.searchParams.delete(key);
+  const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  client.on("error", () => undefined);
+  return client;
+};
+/** Ends a client within 5 s; past that its socket is destroyed and a named teardown error is thrown. */
+async function closeBounded(client, label) {
+  let timer;
+  const ended = await Promise.race([
+    client.end().then(() => true, () => true),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
+  ]);
+  clearTimeout(timer);
+  if (!ended) {
+    client.connection?.stream?.destroy();
+    throw new Error(`teardown of ${label}: client.end() did not finish within 5 s; its socket was destroyed`);
+  }
+}
+/**
+ * Runs `work` on a bounded client and always closes it within its bound. A close failure after a failed `work` is added
+ * to that error (as a CleanupError naming both), never put in its place.
+ */
+async function withClient(label, work) {
+  const client = boundedClient();
+  let result, failure;
+  try { await client.connect(); result = await work(client); } catch (error) { failure = error; }
+  let closeFailure;
+  try { await closeBounded(client, label); } catch (error) { closeFailure = error; }
+  if (failure && closeFailure) throw new CleanupError([`${failure.message}`, closeFailure.message], { failure });
+  if (failure) throw failure;
+  if (closeFailure) throw closeFailure;
+  return result;
+}
+const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set(), fixtures: new Set() };
+class Stopped extends Error {}
+/** One or more cleanup steps that failed, each named. */
+class CleanupError extends Error { constructor(failures, detail = {}) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; Object.assign(this, detail); } }
+const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
+const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
+const recorded = new WeakSet();
+/** Tracks work so the handler can wait for it; any failure but the stop itself is recorded for the handler's verdict. */
+const track = (promise) => {
+  pending.active.add(promise);
+  promise.then(() => pending.active.delete(promise), (error) => {
+    // An error passes up through every tracked caller (a run inside a mutant); it is recorded once.
+    if (!(error instanceof Stopped) && !recorded.has(error)) recorded.add(error), pending.failures.push(...(error instanceof CleanupError ? error.failures : [`${error?.message ?? error}`]));
+    pending.active.delete(promise);
+  });
+  return promise;
+};
+async function stop(signal) {
+  if (pending.stopping) return;
+  pending.stopping = true;
+  process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
+  const armed = pending.armed;
+  try { pending.restore?.(); } catch (error) { pending.failures.push(`restore of ${armed?.file.pathname}: ${error.message}`); }
+  // An owned harness copy is ended with its whole process group; its owner then restores and sweeps (tracked work).
+  for (const group of pending.groups) killGroup(group);
+  for (const release of pending.releases) release();
+  while (pending.active.size) await Promise.allSettled([...pending.active]);
+  // Verify, not assume: the module holds its original bytes, and nothing of this process's runs is left on the server.
+  try {
+    if (armed && readFileSync(armed.file, "utf8") !== armed.original) pending.failures.push(`${armed.file.pathname} is still mutated`);
+    // Every built module, including those a harness copy changed and its owner put back.
+    harnessFiles.forEach((f, i) => { if (!readFileSync(f).equals(startBytes[i])) pending.failures.push(`${fileURLToPath(f)} differs from its bytes at start`); });
+    const left = (await harnessDatabases()).filter((name) => [...pending.runNames].some((run) => name.startsWith(`prrs_${run}_`)) || pending.fixtures.has(name));
+    if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
+  } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
+  if (pending.failures.length) {
+    process.stdout.write(`CLEANUP FAILED after ${signal}: ${pending.failures.join("; ")}\n`);
+    process.exit(1);
+  }
+  process.stdout.write(`CLEANUP verified after ${signal}: built modules restored, run databases dropped\n`);
+  process.exit(signal === "SIGINT" ? 130 : 143);
+}
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop(signal); });
+
+/**
  * One child run of the suite under a fresh run name. The suite names every database it makes `prrs_<run name>_...` and
  * drops each in its after hook, which a child killed by the timeout never runs; so whatever is left under this child's
  * run name afterwards is its own and is dropped here. Databases with any other name are never touched.
  */
-async function run(pattern) {
+function run(pattern) { return track(runOnce(pattern)); }
+async function runOnce(pattern) {
+  checkpoint();
   const runName = `r${randomBytes(5).toString("hex")}`;
+  pending.runNames.add(runName);
   try {
+    if (REPORT_RUNS) process.stdout.write(`RUN ${runName}\n`);
+    interruptAt("child");
+    if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
     // killed runner and could still make a database after the drop below). Its tests run one at a time, in order.
-    return spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
+    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
       { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, PROMOTE_RESTART_RUN: runName } });
-  } finally { await dropRunDatabases(runName); }
+    checkpoint();
+    return result;
+  } finally {
+    // The sweep always runs; its failure is named and raised (and recorded by track), never swallowed.
+    try {
+      await dropRunDatabases(runName);
+      // The control's failure comes after the sweep's own awaits, as a real failure would, so a pending signal has had its turn.
+      if (process.env.PROMOTE_MUT_FAIL_SWEEP) throw new Error("control: the sweep fails");
+    } catch (error) { throw new CleanupError([`sweep of run ${runName}: ${error.message}`]); }
+  }
 }
+/** Drops every database under one exact run name (`prrs_<run name>_...`), and nothing else. */
 async function dropRunDatabases(runName) {
   if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
-  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
-  await client.connect();
-  try {
+  const tail = "\\_";
+  await withClient(`the sweep of run ${runName}`, async (client) => {
     // A SIGKILL can land while the child's CREATE DATABASE is running on the server; that statement would still commit
     // after the sweep below. So first end every backend still creating a database under this run's name, and wait
     // until none is left (the child is gone, so no new one can start), then sweep.
-    const creating = `CREATE DATABASE "prrs\\_${runName}\\_%`;
+    const creating = `CREATE DATABASE "prrs\\_${runName}${tail}%`;
     let left = 1;
     for (let i = 0; i < 200 && left > 0; i++) {
       // Each such backend is ended; one whose CREATE already finished (an idle backend still lists its last statement)
@@ -71,9 +197,9 @@ async function dropRunDatabases(runName) {
       if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
     }
     if (left > 0) throw new Error(`a CREATE DATABASE for run ${runName} did not end`);
-    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`prrs\\_${runName}\\_%`]);
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`prrs\\_${runName}${tail}%`]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
-  } finally { await client.end(); }
+  });
 }
 
 /**
@@ -111,16 +237,282 @@ function verdict(result, pattern, expected) {
   if (!error.includes(expected)) return `the failing assertion is not "${expected}": ${error}`;
   return "killed";
 }
-async function mutate(file, edits, work) {
-  const original = await readFile(file, "utf8");
+function mutate(file, edits, work) { return track(mutateOnce(file, edits, work)); }
+async function mutateOnce(file, edits, work) {
+  checkpoint();
+  const original = readFileSync(file, "utf8");
   let changed = original;
   for (const [from, to] of edits) {
     assert.equal(changed.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
     changed = changed.replace(from, () => to);
   }
-  try { await writeFile(file, changed); return await work(); } finally { await writeFile(file, original); }
+  // Armed and written in one turn (see the handler): the restore first, then the synchronous write.
+  pending.armed = { file, original };
+  pending.restore = () => writeFileSync(file, original);
+  try {
+    interruptAt("write");
+    writeFileSync(file, changed);
+    // Give a signal that came during the write its turn before any work starts; the check then refuses to start it.
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    checkpoint();
+    return await work();
+  } finally { writeFileSync(file, original); pending.restore = undefined; pending.armed = undefined; }
+}
+const sha = (url) => createHash("sha256").update(readFileSync(url)).digest("hex");
+/** Databases on the server under any harness run name. */
+async function harnessDatabases() {
+  return withClient("the database inventory", async (client) =>
+    (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'prrs\\_%' ORDER BY 1")).rows.map((r) => r.datname));
+}
+const harnessFiles = [cli, store, suiteUrl];
+/** The built modules as this process found them, for the stop handler's check of every module (not only its own mutant). */
+const startBytes = harnessFiles.map((f) => readFileSync(f));
+const groupAlive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+/**
+ * Runs a copy of this harness that this process owns whole:
+ * - its process group: the copy is started detached, as the leader of a group of its own, and the suite child it starts
+ *   with spawnSync stays in that group; at the timeout (or, with `killMidSuite`, as soon as the copy's suite child has a
+ *   database of its own, or when this harness is stopping) the whole group gets SIGKILL, and afterwards it must be gone;
+ * - the built modules' original bytes, read before it starts: any module that differs afterwards is put back and named;
+ * - its run names: the copy reports each exact run name before that run can make a database, and afterwards every
+ *   database under those names is swept (never a prefix another run could share).
+ * Returns the copy's exit, its output, the modules it left mutated (already restored) and what the sweep dropped.
+ */
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls)); }
+async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls) {
+  checkpoint();
+  const originals = harnessFiles.map((f) => readFileSync(f));
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
+    { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env, PROMOTE_MUT_REPORT_RUNS: "1" } });
+  let stdout = "", stderr = "", timedOut = false, closed = false, deadline, releaseWatch, probes = 0;
+  /** The exact run names the copy has reported so far; each is also known to the stop handler's check. */
+  const runs = () => {
+    const names = [...stdout.matchAll(/^RUN (r[0-9a-f]{10})$/gm)].map((m) => m[1]);
+    for (const n of names) pending.runNames.add(n);
+    return names;
+  };
+  const ours = (n) => runs().some((r) => n.startsWith(`prrs_${r}_`));
+  // Released when the copy is killed, closes, or this harness stops, so no probe can hold the watch past any of them.
+  const released = new Promise((resolve) => { releaseWatch = resolve; });
+  pending.releases.add(releaseWatch);
+  const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
+  child.on("error", () => undefined); // a failed spawn still emits close, and its error is the exit below
+  /** Kill and reap the whole group, put back changed modules, sweep its runs; each failure is named. */
+  const ownedCleanup = async () => {
+    const failures = [];
+    let groupGone = true;
+    if (child.pid !== undefined) {
+      killGroup(child.pid);
+      // Reap the copy (bounded), then require its whole group gone before any database is touched.
+      await Promise.race([closing, new Promise((r) => setTimeout(r, 5_000))]);
+      for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
+      groupGone = !groupAlive(child.pid);
+      if (!groupGone) failures.push(`process group ${child.pid} outlived SIGKILL`);
+      pending.groups.delete(child.pid);
+    }
+    const mutatedAtEnd = [];
+    harnessFiles.forEach((f, i) => {
+      try {
+        if (!readFileSync(f).equals(originals[i])) { mutatedAtEnd.push(fileURLToPath(f)); writeFileSync(f, originals[i]); }
+      } catch (error) { failures.push(`restore of ${fileURLToPath(f)}: ${error.message}`); }
+    });
+    const ourDatabases = async () => (await harnessDatabases()).filter(ours);
+    let leftAtEnd = [];
+    if (groupGone) {
+      // Each step is attempted whatever the one before it did: a failed inventory still lets every known run be swept.
+      try { leftAtEnd = await ourDatabases(); } catch (error) { failures.push(`inventory of the copy's databases before the sweep: ${error.message}`); }
+      for (const r of runs()) {
+        try { await dropRunDatabases(r); } catch (error) { failures.push(`sweep of run ${r}: ${error.message}`); }
+      }
+      try {
+        const after = await ourDatabases();
+        if (after.length) failures.push(`databases left under the copy's runs: ${after.join(", ")}`);
+      } catch (error) { failures.push(`check of the copy's databases after the sweep: ${error.message}`); }
+    }
+    return { failures, mutatedAtEnd, leftAtEnd };
+  };
+  // Ownership starts at the spawn: whatever happens from here (an observation that throws included) is caught, and the
+  // cleanup above runs before this function returns or throws.
+  let exit, failure;
+  try {
+    if (child.pid !== undefined) pending.groups.add(child.pid);
+    const kill = () => { timedOut = true; if (child.pid !== undefined) killGroup(child.pid); releaseWatch(); };
+    closing.then(() => releaseWatch());
+    deadline = setTimeout(kill, timeoutMs);
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    // Mid-suite: the copy has started its suite child and that child has made a database under one of its run names.
+    // Each probe is bounded and raced against the release, so a stalled probe never keeps the watch from the cleanup.
+    while (killMidSuite && !closed && !timedOut && !pending.stopping) {
+      if (/^CHILD /m.test(stdout)) {
+        // The observation-failure control: the probe throws once the copy's suite child is active.
+        if (probeFails) throw new Error("control: the observation fails");
+        // The stalled-probe control: a probe that never answers (as a stalled server would).
+        probes++;
+        const probe = probeStalls ? new Promise(() => {}) : harnessDatabases();
+        const names = await Promise.race([probe, released.then(() => [])]);
+        if (names.some(ours)) { kill(); continue; }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    exit = await closing;
+  } catch (error) { failure = error; } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(releaseWatch); }
+  const cleaned = await ownedCleanup();
+  // A cleanup failure is added to the observation's own error, never put in its place.
+  if (failure || cleaned.failures.length) {
+    const error = new CleanupError([...(failure ? [`${failure.message}`] : []), ...cleaned.failures], { cleaned, failure, runs: runs(), pid: child.pid, stdout, probes });
+    // Only the observation-failure control's own expected error, with a clean cleanup, is left for the control to check;
+    // any real cleanup failure stays visible to track and the stop handler.
+    if (probeFails && failure?.message === "control: the observation fails" && cleaned.failures.length === 0) recorded.add(error);
+    throw error;
+  }
+  return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd };
+}
+/**
+ * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point` during its first mutant,
+ * must exit 143 having put every built module back byte for byte and left no database of its own (checked before its
+ * owner's own restore and sweep).
+ */
+async function interruptionControl(point) {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ PROMOTE_MUT_INTERRUPT: point });
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
+  assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
+  assert.equal(/^CHILD /m.test(child.stdout), point === "child", `interrupted at ${point}: ${point === "child" ? "the suite child had started" : "no suite child started after the signal"}`);
+  assert.deepEqual([child.mutatedAtEnd, child.leftAtEnd], [[], []], `interrupted at ${point}: the copy itself restored every module and dropped its databases`);
+  assert.deepEqual(harnessFiles.map(sha), before, `interrupted at ${point}: every built module is byte-identical to before`);
+  process.stdout.write(`CONTROL interrupted at ${point}: exit 143, built modules unchanged, no database left\n`);
+}
+/**
+ * Timeout-path control: an owned copy runs its first mutant with no signal, and its owner kills the whole process group
+ * as soon as the copy's suite child has a database of its own, while the mutant is written and the suite is mid-journey. The
+ * copy cannot clean up; its owner must: the group is gone, the module it left mutated is put back, and its runs'
+ * databases are dropped.
+ */
+async function timeoutControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ PROMOTE_MUT_INTERRUPT: "none" }, { killMidSuite: true });
+  assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `the timeout path: the copy was killed by its owner\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "the timeout path: the suite child had started");
+  assert.doesNotMatch(child.stdout, /^CLEANUP /m, "the timeout path: the copy never ran its own cleanup");
+  assert.deepEqual(child.mutatedAtEnd, [fileURLToPath(mutations[0][3])], "the timeout path: the copy left its mutant written, and the owner put it back");
+  assert.ok(child.leftAtEnd.length > 0, "the timeout path: the killed suite left databases, and the owner swept them");
+  assert.deepEqual(harnessFiles.map(sha), before, "the timeout path: every built module is byte-identical to before");
+  assert.ok(child.runs.length > 0, "the timeout path: the copy reported its run");
+  assert.deepEqual((await harnessDatabases()).filter((n) => child.runs.some((r) => n.startsWith(`prrs_${r}_`))), [], "the timeout path: nothing is left under the copy's runs");
+  process.stdout.write(`CONTROL a copy killed mid-suite: process group gone, ${child.mutatedAtEnd.length} module restored, ${child.leftAtEnd.length} database(s) swept by its owner\n`);
 }
 
+/**
+ * Observation-failure control: the owner's watch of a copy throws while the copy's suite child is active (first mutant
+ * written). The owner must still kill and reap the whole group, put the module back and sweep its runs, and its error
+ * must name the failed observation and nothing else.
+ */
+async function observationControl() {
+  const before = harnessFiles.map(sha);
+  const error = await ownedHarness({ PROMOTE_MUT_INTERRUPT: "none" }, { killMidSuite: true, probeFails: true }).then(() => undefined, (e) => e);
+  assert.ok(error instanceof CleanupError, `the observation fails: the owner reports an error (${error})`);
+  // The failure point was reached: the copy's suite child was active when the observation threw.
+  assert.match(error.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "the observation fails: the copy's suite child had started");
+  assert.deepEqual(error.failures, ["control: the observation fails"], "the observation fails: the error names it, and the cleanup itself had no failure");
+  assert.equal(groupAlive(error.pid), false, "the observation fails: the copy's whole process group is gone");
+  assert.deepEqual(error.cleaned.mutatedAtEnd, [fileURLToPath(mutations[0][3])], "the observation fails: the copy's written mutant was put back by its owner");
+  assert.deepEqual(harnessFiles.map(sha), before, "the observation fails: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => error.runs.some((r) => n.startsWith(`prrs_${r}_`))), [], "the observation fails: nothing is left under the copy's runs");
+  process.stdout.write("CONTROL an observation that throws mid-suite: process group gone, module restored, runs swept by the owner\n");
+}
+
+/**
+ * Stalled-probe control: the owner's database probe never answers once the copy's suite child is active. The deadline
+ * must still kill the group and release the watch, so the cleanup runs: group gone, module put back, runs swept.
+ */
+async function stalledProbeControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ PROMOTE_MUT_INTERRUPT: "full" }, { killMidSuite: true, probeStalls: true, timeoutMs: 8_000 });
+  // The failure point was reached: the copy's suite child had started and the owner was inside a probe that never answered.
+  assert.match(child.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "a stalled probe: the copy's suite child had started");
+  assert.equal(child.probes, 1, "a stalled probe: the owner entered exactly one probe, which never answered");
+  assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `a stalled probe: the deadline killed the copy\n${child.stdout}${child.stderr}`);
+  assert.equal(groupAlive(child.pid), false, "a stalled probe: the copy's whole process group is gone");
+  assert.deepEqual(harnessFiles.map(sha), before, "a stalled probe: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => child.runs.some((r) => n.startsWith(`prrs_${r}_`))), [], "a stalled probe: nothing is left under the copy's runs");
+  process.stdout.write("CONTROL a probe that never answers: the deadline still reached the cleanup (group gone, modules unchanged, runs swept)\n");
+}
+/**
+ * Exact-name control: a sweep drops only `prrs_<run name>_...`, never a database whose name merely starts with the run
+ * name. It is tracked through its teardown, and both fixture names are known to the stop handler's check, so an
+ * interruption waits for the teardown and then verifies that neither fixture is left.
+ */
+function exactNameControl() { return track(exactNameControlOnce()); }
+async function exactNameControlOnce() {
+  checkpoint();
+  const runName = `r${randomBytes(5).toString("hex")}`, own = `prrs_${runName}_own`, other = `prrs_${runName}0_other`;
+  for (const d of [own, other]) pending.fixtures.add(d);
+  let failure;
+  try {
+    await withClient("the exact-name control", async (client) => {
+      for (const d of [own, other]) await client.query(`CREATE DATABASE "${d}"`);
+      const made = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, other]])).rows.map((r) => r.datname);
+      assert.deepEqual(made, [own, other].sort(), "both fixtures exist before the sweep");
+      await dropRunDatabases(runName);
+      const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, other]])).rows.map((r) => r.datname);
+      assert.deepEqual(left, [other], "the sweep dropped its own run's database and left the one that only shares a prefix");
+    });
+  } catch (error) { failure = error; }
+  // Teardown: both drops and the close are attempted, each failure named.
+  const teardown = [];
+  try {
+    await withClient("the exact-name control's teardown", async (client) => {
+      for (const d of [own, other]) {
+        try { await client.query(`DROP DATABASE IF EXISTS "${d}" WITH (FORCE)`); } catch (error) { teardown.push(`drop of ${d}: ${error.message}`); }
+      }
+    });
+  } catch (error) { teardown.push(error.message); }
+  if (!teardown.length) for (const d of [own, other]) pending.fixtures.delete(d);
+  // The control's own failure stays first; a teardown failure is added to it, never put in its place.
+  if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown], { failure });
+  if (failure) throw failure;
+  process.stdout.write("CONTROL a sweep drops only its exact run's databases\n");
+}
+
+/**
+ * Bound controls: a client whose end() never settles is torn down within its bound (socket destroyed, named error), and
+ * a `query_timeout` in the database URL cannot lower or lift the harness's own cap.
+ */
+async function boundControls() {
+  checkpoint();
+  let destroyed = false;
+  const stuck = { end: () => new Promise(() => {}), connection: { stream: { destroy: () => { destroyed = true; } } } };
+  await assert.rejects(closeBounded(stuck, "a stuck client"), /^Error: teardown of a stuck client: client\.end\(\) did not finish within 5 s; its socket was destroyed$/,
+    "a client whose end() never settles fails its teardown by name");
+  assert.equal(destroyed, true, "and its socket is destroyed");
+  const url = new URL(process.env.DATABASE_URL);
+  url.searchParams.set("query_timeout", "1");
+  // The failure point is real: a plain client given the same URL and the same 30 s cap does cut the query.
+  const plain = new pg.Client({ connectionString: url.toString(), query_timeout: 30_000 });
+  plain.on("error", () => undefined);
+  await plain.connect();
+  try {
+    await assert.rejects(plain.query("SELECT pg_sleep(0.2)"), /Query read timeout/, "without the strip, the URL's query_timeout overrides the cap");
+  } finally { await closeBounded(plain, "the plain URL client"); }
+  const client = boundedClient(url.toString());
+  await client.connect();
+  try {
+    await client.query("SELECT pg_sleep(0.2)");
+  } finally { await closeBounded(client, "the URL-override control"); }
+  process.stdout.write("CONTROL a stuck end() is torn down by name, and a URL query_timeout does not override the harness cap\n");
+}
+
+async function main() {
+if (INTERRUPT) {
+  assert.ok(["write", "child", "none", "full"].includes(INTERRUPT), `PROMOTE_MUT_INTERRUPT must be write, child, none or full, not ${INTERRUPT}`);
+  const [, , pattern, file, edits] = mutations[0];
+  // `full` runs the first mutant against the whole suite (the longest child), for the stalled-probe control's deadline.
+  await mutate(file, edits, () => run(INTERRUPT === "full" ? undefined : pattern));
+  throw new Error(`the run was not interrupted at ${INTERRUPT}`);
+}
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
 assert.match(baseline.stdout, /^# pass 3$/m);
@@ -142,6 +534,34 @@ assert.match(control.stdout, /control: setup fails/, "the broken setup is what f
 assert.notEqual(verdict(control, PARTIAL, "run 1 ends failed"), "killed", "a setup failure is never counted as a kill");
 process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control, PARTIAL, "run 1 ends failed").split("\n")[0]}\n`);
 
+// Interruption controls: a signal while the mutant is written, and while a suite child runs.
+for (const point of ["write", "child"]) await interruptionControl(point);
+// Timeout-path control: a copy killed with its suite mid-journey is cleaned up by its owner.
+await timeoutControl();
+// Observation-failure control: the owner's own watch throws while the copy's suite child is active.
+await observationControl();
+// Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
+await stalledProbeControl();
+// Exact-name control: a run's sweep never touches a database that only shares its prefix.
+await exactNameControl();
+// Bound controls: a stuck close and a URL timeout override.
+await boundControls();
+// Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
+// line naming the failed sweep), never as a clean interruption.
+{
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ PROMOTE_MUT_INTERRUPT: "child", PROMOTE_MUT_FAIL_SWEEP: "1" });
+  const started = /^CHILD (r[0-9a-f]{10}) starts$/m.exec(child.stdout)?.[1];
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 1], `a failed sweep: exits 1, not 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, "a failed sweep: the signal is acknowledged");
+  assert.doesNotMatch(child.stdout, /^CLEANUP verified/m, "a failed sweep: the cleanup is not reported as verified");
+  assert.match(child.stdout, new RegExp(`^CLEANUP FAILED after SIGTERM: sweep of run ${started}: control: the sweep fails$`, "m"),
+    "a failed sweep: the line names the run whose sweep failed");
+  assert.deepEqual(child.mutatedAtEnd, [], "a failed sweep: the copy itself restored the built modules");
+  assert.deepEqual(harnessFiles.map(sha), before, "a failed sweep: the built modules are byte-identical to before");
+  process.stdout.write("CONTROL a sweep that fails during an interruption is reported as failed (exit 1), not as clean\n");
+}
+
 for (const [name, expected, pattern, file, edits] of mutations) {
   const result = await mutate(file, edits, () => run(pattern));
   const outcome = verdict(result, pattern, expected);
@@ -152,3 +572,10 @@ const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
 assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} promote restart mutations killed\n`);
+}
+main().catch((error) => {
+  // Once stopping, the handler owns the exit; any other failure is the harness's own.
+  if (pending.stopping) return;
+  console.error(error);
+  process.exit(1);
+});
