@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -60,7 +60,7 @@ const mutations = [
  * sweeps only the templates under its own run or scope, never one another worker made.
  * REFLEG_MUT_INTERRUPT (set only by the controls below, for a copy) makes the copy send itself SIGTERM at one point:
  * `write` (just before the first mutant is written), `create` (just before the in-flight control's CREATE DATABASE) or
- * `child` (just before a suite child starts); `none` runs the first mutant with no signal (the timeout control).
+ * `child` (just before a suite child starts), `expected` (right after a control's expected, asserted rejection); `none` runs the first mutant with no signal (the timeout control).
  * REFLEG_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show that such a
  * stop is reported as failed.
  */
@@ -102,17 +102,24 @@ class Stopped extends Error {}
 class CleanupError extends Error { constructor(failures) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; } }
 const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
-const recorded = new WeakSet();
+/** Failures of tracked work, by error, for the handler's verdict; a control's own expected rejection is taken out. */
+const trackedFailures = new Map();
 /** Tracks work so the handler can wait for it; any failure but the stop itself is recorded for the handler's verdict. */
 const track = (promise) => {
   pending.active.add(promise);
   promise.then(() => pending.active.delete(promise), (error) => {
     // An error passes up through every tracked caller (a run inside a mutant); it is recorded once.
-    if (!(error instanceof Stopped) && !recorded.has(error)) recorded.add(error), pending.failures.push(...(error instanceof CleanupError ? error.failures : [`${error?.message ?? error}`]));
+    if (!(error instanceof Stopped) && !trackedFailures.has(error)) trackedFailures.set(error, error instanceof CleanupError ? error.failures : [`${error?.message ?? error}`]);
     pending.active.delete(promise);
   });
   return promise;
 };
+/**
+ * A control's rejection that it expected and asserted: taken out of the handler's verdict, so a later signal still
+ * exits 130/143 when the cleanup is clean. Returns the error, for the control's own checks.
+ */
+const expectedRejection = (error) => { trackedFailures.delete(error); return error; };
+const allFailures = () => [...pending.failures, ...[...trackedFailures.values()].flat()];
 async function stop(signal) {
   if (pending.stopping) return;
   pending.stopping = true;
@@ -130,8 +137,9 @@ async function stop(signal) {
     const left = names.filter((name) => [...pending.runNames].some((run) => name.startsWith(`refdata_acceptance_${run}`)) || pending.templates.has(name));
     if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
   } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
-  if (pending.failures.length) {
-    process.stdout.write(`CLEANUP FAILED after ${signal}: ${pending.failures.join("; ")}\n`);
+  const failures = allFailures();
+  if (failures.length) {
+    process.stdout.write(`CLEANUP FAILED after ${signal}: ${failures.join("; ")}\n`);
     process.exit(1);
   }
   process.stdout.write(`CLEANUP verified after ${signal}: built modules restored, run databases dropped\n`);
@@ -198,10 +206,13 @@ async function dropRunDatabases(token) {
     // every backend running a CREATE DATABASE under this run's token, and wait until none is left. If one will not end,
     // fail.
     const creating = `CREATE DATABASE "refdata\\_acceptance\\_${token}${tail}%`;
+    // A control template is made on a connection with no run application name, so a CREATE of one under this run (or
+    // scope) is ended by its text; only while it runs, as an idle connection keeps its last query's text.
+    const creatingTemplate = `CREATE DATABASE "${templates}${isScope ? "" : '"'}%`;
     let left = 1;
     for (let i = 0; i < 200 && left > 0; i++) {
       ({ rowCount: left } = await client.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-        WHERE (application_name LIKE $1 OR query LIKE $2) AND pid <> pg_backend_pid()`, [app, creating]));
+        WHERE (application_name LIKE $1 OR query LIKE $2 OR (state = 'active' AND query LIKE $3)) AND pid <> pg_backend_pid()`, [app, creating, creatingTemplate]));
       if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
     }
     if (left > 0) throw new Error(`a backend of run ${token} did not end`);
@@ -382,7 +393,25 @@ async function harnessDatabases() {
   } finally { await closeClient(client); }
 }
 const harnessFiles = [page, store, mapping, suiteUrl];
-const groupAlive = (pid) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+/**
+ * Whether any process of the group is still running. A zombie (state Z in /proc/<pid>/stat) has ended and only waits
+ * to be reaped (a container's init may never do so), so it does not count; otherwise a dead group could skip the sweep
+ * for ever. Without /proc, a signal 0 to the group is the check.
+ */
+function groupAlive(pgid) {
+  let pids;
+  try { pids = readdirSync("/proc").filter((name) => /^\d+$/.test(name)); } catch {
+    try { process.kill(-pgid, 0); return true; } catch { return false; }
+  }
+  for (const pid of pids) {
+    let stat;
+    try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { continue; } // the process ended meanwhile
+    // Fields after the command name (which is in parentheses and may hold spaces): state, ppid, pgrp, ...
+    const [state, , pgrp] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (Number(pgrp) === pgid && state !== "Z") return true;
+  }
+  return false;
+}
 function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
 /**
  * Runs a copy of this harness that this process owns whole:
@@ -539,12 +568,14 @@ async function unrelatedControlOnce() {
     `refleg_inflight_template_r${randomBytes(5).toString("hex")}`, `refdata_acceptance_${other}abc_1_foreign`];
   for (const name of foreign) pending.templates.add(name);
   const admin = boundedClient();
-  await admin.connect();
+  const made = [];
+  const dropFailures = [];
+  let failure;
   try {
-    const made = [];
     let child, copyError;
     try {
-      for (const name of foreign) { await admin.query(`CREATE DATABASE "${name}"`); made.push(name); }
+      await admin.connect();
+      for (const name of foreign) { checkpoint(); await admin.query(`CREATE DATABASE "${name}"`); made.push(name); }
     } finally {
       // The copy is always waited for, so its cleanup has run before anything is checked or dropped.
       try { child = await copy; } catch (error) { copyError = error; }
@@ -555,9 +586,16 @@ async function unrelatedControlOnce() {
     assert.deepEqual(rows.map((r) => r.datname), [...made].sort(), "unrelated names: the owner's cleanup left every database it does not own");
     assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "unrelated names: nothing is left under the copy's own scope");
     process.stdout.write(`CONTROL another worker's ${made.length} databases and templates, made while a copy ran, are left by its owner's cleanup\n`);
-  } finally {
-    try { for (const name of foreign) await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); } finally { await closeClient(admin, "the control's admin connection"); }
+  } catch (error) { failure = error; } finally {
+    // Only the fixtures this control made are dropped, each on its own; every failure is named and raised below.
+    for (const name of made) {
+      try { await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); } catch (error) { dropFailures.push(`drop of fixture ${name}: ${error.message}`); }
+    }
+    try { await closeClient(admin, "the control's admin connection"); } catch (error) { dropFailures.push(error.message); }
   }
+  // A drop failure is added to the control's own failure, never put in its place.
+  if (dropFailures.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...dropFailures]);
+  if (failure) throw failure;
 }
 /**
  * Observation-failure control: the owner's wait on a copy fails once the copy's suite child has started. The owner must
@@ -566,7 +604,7 @@ async function unrelatedControlOnce() {
 async function observeFailureControl() {
   const before = harnessFiles.map(sha);
   const seen = {};
-  await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { failObserve: true }, seen), /^Error: control: the observation of the copy fails$/,
+  await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { failObserve: true }, seen), (error) => /^Error: control: the observation of the copy fails$/.test(String(expectedRejection(error))),
     "observation failure: the failure itself is raised, with no cleanup failure beside it");
   assert.deepEqual(harnessFiles.map(sha), before, "observation failure: every built module is byte-identical to before");
   assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "observation failure: nothing is left under the copy's scope");
@@ -620,6 +658,7 @@ async function failedInventoryControl() {
   const seen = {};
   await assert.rejects(ownedHarness({ REFLEG_MUT_INTERRUPT: "none" }, { killMidSuite: true, inventoryFails: true }, seen),
     (error) => {
+      expectedRejection(error);
       assert.ok(error instanceof CleanupError, `a failed inventory: a cleanup failure is raised, not ${error}`);
       assert.deepEqual(error.failures, [`inventory of scope ${seen.scope}: control: the first inventory fails`], "a failed inventory: the inventory failure is the only one; the sweep and the verification succeeded");
       return true;
@@ -631,8 +670,14 @@ async function failedInventoryControl() {
 
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "create", "child", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child or none, not ${INTERRUPT}`);
+  assert.ok(["write", "create", "child", "expected", "none"].includes(INTERRUPT), `REFLEG_MUT_INTERRUPT must be write, create, child, expected or none, not ${INTERRUPT}`);
   if (INTERRUPT === "create") await inFlightControl({}, {});
+  else if (INTERRUPT === "expected") {
+    // A control's expected, asserted rejection first; a signal after it must still find a clean stop (exit 143).
+    await assert.rejects(inFlightControl({ failAfterObserve: true }, {}), (error) => /control: injected failure after the CREATE was seen in flight/.test(String(expectedRejection(error))));
+    interruptAt("expected");
+    await sleep(60_000);
+  }
   else {
     const [, , pattern, file, from, to] = mutations[0];
     await mutate(file, from, to, () => run(pattern));
@@ -648,7 +693,7 @@ process.stdout.write("CONTROL a child killed during its CREATE DATABASE leaves n
 // The failure path: the control first sees the real CREATE in flight, then fails on purpose. It must still confirm the
 // child's exit, sweep its run and drop its template.
 const failed = {};
-await assert.rejects(inFlightControl({ failAfterObserve: true }, failed), /control: injected failure after the CREATE was seen in flight/, "failed control: it fails where injected");
+await assert.rejects(inFlightControl({ failAfterObserve: true }, failed), (error) => /control: injected failure after the CREATE was seen in flight/.test(String(expectedRejection(error))), "failed control: it fails where injected");
 assert.equal(failed.observed, true, "failed control: the real CREATE was in flight before the failure");
 await assertNothingLeft(failed, "failed control");
 process.stdout.write("CONTROL a control that fails after seeing the CREATE in flight leaves no child, database, connection or template\n");
@@ -673,7 +718,7 @@ process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control,
 
 // Interruption controls: a signal just before the mutant is written, just before the in-flight control's CREATE DATABASE,
 // and just before a suite child starts.
-for (const point of ["write", "create", "child"]) await interruptionControl(point);
+for (const point of ["write", "create", "child", "expected"]) await interruptionControl(point);
 // Timeout-path control: a copy killed with its suite mid-journey is cleaned up by its owner.
 await timeoutControl();
 // Ownership controls: another worker's names survive an owner's cleanup, and a failed observation still cleans up.
