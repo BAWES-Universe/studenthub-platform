@@ -72,9 +72,10 @@ try {
   assert.ok(base, "COMMS_BROWSER_DATABASE_URL (a disposable loopback PostgreSQL) is required");
   assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname), "the acceptance database must be on loopback");
   const log = console.log; console.log = () => {};
-  let db, dropDb;
-  try { db = await isolatedImportDatabase(base, "run", (drop) => { dropDb = drop; }, "comms_browser_"); } finally { console.log = log; }
-  cleanups.push(() => dropDb?.());
+  // The drop is registered the moment the helper hands it over (before CREATE DATABASE), so a failed migration or setup
+  // still drops the database.
+  let db;
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(drop), "comms_browser_"); } finally { console.log = log; }
   const pool = db.pool, authz = new PostgresAuthzStore(pool);
   const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   cleanups.push(() => logins.close?.());
@@ -173,7 +174,7 @@ try {
     assert.equal(await count("SELECT count(*)::int n FROM comms_webhooks WHERE endpoint = $1 AND method = 'PUT' AND version = 2 AND removed_at IS NULL", [endpoint]), 1, "edit: stored at version 2");
     await webhookRow(page, endpoint).locator("summary", { hasText: "Edit" }).click();
     assert.equal(await submit(page, webhookRow(page, endpoint).getByRole("button", { name: "Remove" })), 200, "remove: back on the page");
-    const removed = page.locator("h2", { hasText: "Removed" }).locator("xpath=following-sibling::table[1]").locator("tr", { has: page.locator("code", { hasText: endpoint }) });
+    const removed = page.locator("h2", { hasText: "Removed" }).locator("xpath=following-sibling::*[1]").locator("tr.removed", { has: page.locator("code", { hasText: endpoint }) });
     await removed.waitFor();
     assert.ok((await removed.innerText()).includes("Removed"), "remove: the row is listed under Removed");
     assert.equal(await removed.locator("form").count(), 0, "remove: the removed row has no form");
@@ -291,6 +292,12 @@ try {
         assert.equal(status, 200, "the page loads");
         await page.getByRole("heading", { level: 1, name: heading }).waitFor();
         await noOverflow(page);
+        // No word is broken mid-word: each column heading and each event or method cell stays on one line.
+        const broken = await page.evaluate(() => [...document.querySelectorAll("main table thead th, main table td")]
+          .filter((cell) => cell.children.length === 0 && cell.textContent.trim() && !cell.textContent.trim().includes(" ") && cell.getClientRects().length)
+          .filter((cell) => { const range = document.createRange(); range.selectNodeContents(cell); return new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size > 1; })
+          .map((cell) => cell.textContent.trim()));
+        assert.deepEqual(broken, [], `no single-word cell wraps onto a second line (wrapped: ${broken.slice(0, 5).join(", ")})`);
         return { screenshot: await shot(page, `${label}-layout-${width}`) };
       });
     }

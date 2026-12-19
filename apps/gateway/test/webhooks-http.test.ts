@@ -136,7 +136,7 @@ test("WEBHOOKS_HTTP an edit or removal carries its version: a stale form is a 40
   assert.deepEqual(await (await x.post("s-admin", form({ action: "remove", id: "seed", version: "5" }))).json(), { status: "invalid", field: "removed" });
   assert.deepEqual(await (await x.post("s-admin", form({ action: "remove", id: "ghost", version: "1" }))).json(), { status: "invalid", field: "unknown" });
   const html = await (await x.get("s-admin", "text/html")).text();
-  assert.match(html, /<h2>Removed<\/h2><table>.*paid-v2.*<small>Removed<\/small>/s, "a removed webhook is listed apart, without edit");
+  assert.match(html, /<h2>Removed<\/h2><div class="directory-table"><table>.*paid-v2.*<small>Removed<\/small>/s, "a removed webhook is listed apart, without edit");
 });
 
 test("WEBHOOKS_HTTP with a signing key: each live webhook shows its key, and a test call is queued for an admin only", async (t) => {

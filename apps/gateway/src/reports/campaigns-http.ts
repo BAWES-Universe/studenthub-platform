@@ -65,8 +65,9 @@ function campaignsHtml(page: CampaignsPage, alert?: string): string {
     + `Recent clicks are the last ${page.clickDays} days.</p>`
     + (alert ? `<p role="alert">${esc(alert)}</p>` : "")
     + `<p>Also tracked in legacy, waiting on other lanes:</p><ul>${missing}</ul>`
-    + (page.campaigns.length ? `<table><thead><tr>${CAMPAIGN_FIELDS.map(f => `<th scope="col">${esc(LABEL[f])}</th>`).join("")}`
-      + `<th scope="col">Investment</th><th scope="col">Clicks (${page.clickDays}d)</th><th scope="col">Clicks (all)</th><th scope="col"></th></tr></thead><tbody>${rows}</tbody></table>`
+    // The table sits in the shared `directory-table` box, which scrolls sideways on a narrow screen rather than breaking words mid-word.
+    + (page.campaigns.length ? `<div class="directory-table"><table><thead><tr>${CAMPAIGN_FIELDS.map(f => `<th scope="col">${esc(LABEL[f])}</th>`).join("")}`
+      + `<th scope="col">Investment</th><th scope="col">Clicks (${page.clickDays}d)</th><th scope="col">Clicks (all)</th><th scope="col"></th></tr></thead><tbody>${rows}</tbody></table></div>`
       : `<p>No campaigns yet.</p>`)
     + `<h2>New campaign</h2><form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="create">`
     + fields({}, "") + ` <button type="submit">Create</button></form>`
