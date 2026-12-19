@@ -17,3 +17,4 @@ export { FINANCE_SETTLED_STATUSES, PostgresFinanceSettledReads, type FinanceSett
 export { FINANCE_CONTRACT_STATUSES, PostgresFinanceContractReads, type FinanceContractEntry, type FinanceContractPage, type FinanceContractStatus } from "./postgres-finance-contract-reads.js";
 export { PostgresBankFileBatchStore, bankFileManifestDigest, bankFilePayeesDigest, type BankFilePayees, type BankFileFreeze, type BankFileRenderReady, type BankFileFacts, type BankFileFactsFreeze, type BankFileManifest, type BankFileManifestLine, type BankFilePrepare, type BankFileVoid,
   type BankFileVoidReason, type BankFileManifestSummary, type BankFileManifestSummaryPage, BANK_FILE_SUMMARY_PAGE_SIZE } from "./postgres-bank-file-batch-store.js";
+export { PostgresLegacyPayTotalsReads } from "./postgres-legacy-pay-totals.js";
