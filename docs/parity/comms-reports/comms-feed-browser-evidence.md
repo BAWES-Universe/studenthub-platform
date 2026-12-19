@@ -27,10 +27,11 @@ This is synthetic evidence that the staff send page and a person's notifications
      - After three sends, the person's bell reads "Notifications 3".
      - The feed lists the message, the civil ID request and the photo request, newest first, each linking to where to act (`/notifications`, `/profile/civil-id`, `/profile/documents`), each with Mark read.
      - The message's `<b>…</b>` and `&` show as text, not markup.
-   - `feed-mark-one-read`: Mark read on the civil ID line lands back on `/notifications`. The bell drops to 1, that line has no button, and the other line is still unread.
+   - `feed-mark-one-read`: Mark read on the civil ID line lands back on `/notifications`. The bell drops to 1, that line is still listed with no button, the other line is still unread, and the stored civil ID row is read while the photo row is not.
    - `feed-mark-all-read`: Mark all read lands back on the feed. The bell has no count, no Mark read is left, both lines are still listed, and nothing is unread.
    - `feed-other-person-apart`: a second person sees only their own line and their own count. The first person's line is untouched.
    - `send-layout-390`, `send-layout-1280`, `feed-layout-390`, `feed-layout-1280`:
+     - Each page answers 200 on its own path (the feed with both of its lines), so a sign-in or error page cannot pass.
      - Neither page overflows sideways at 390 or 1280 pixels wide.
      - On the send page, the three choices are visible and the message box fits the width.
      - On the feed, no button and not the bell wraps onto a second line (measured on the text's line boxes, so the count badge does not count).
@@ -44,7 +45,7 @@ This is synthetic evidence that the staff send page and a person's notifications
 7. **Output:** `evidence.json` and `evidence.md`, plus one PNG for each case that takes one.
    - The evidence records each case's status, screenshot and first error line, the candidate SHA, the Playwright and Chromium versions, and whether Chromium was the pinned build.
    - No cookies, session values, HTML, traces or HAR are recorded.
-   - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked or a cleanup step fails.
+   - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked or a cleanup step fails, including a browser context that will not close after a case.
 8. **Still needed:**
    - an Arabic reading of the feed;
    - legacy parity on real rows and the imported data shape (as in the acceptance note);
@@ -64,10 +65,14 @@ This is synthetic evidence that the staff send page and a person's notifications
   - In each run every other case passed.
 - **Commands:**
   - `npm run build`
-  - `prepare-tls.mjs` prints JSON with `HOME`, `BROWSER_ACCEPTANCE_TLS_CERT`, `BROWSER_ACCEPTANCE_TLS_KEY` and the test CA paths. It does not set them, so capture and export them in the same shell before the runner:
+  - `prepare-tls.mjs` prints JSON with `HOME`, `BROWSER_ACCEPTANCE_TLS_CERT`, `BROWSER_ACCEPTANCE_TLS_KEY` and the test CA paths. It does not set them, so export them in the same shell before the runner.
+  - The exported `HOME` is a throwaway one, so Playwright would look for its browsers there. As CI does, set an absolute `PLAYWRIGHT_BROWSERS_PATH` first, install the pinned Chromium into it, and run with the same path:
 
     ```sh
+    export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright-comms"  # your real HOME, outside the checkout
+    npx --no-install playwright install chromium
     eval "$(node tools/browser-acceptance/prepare-tls.mjs "$(mktemp -d)" | node -e 'const v=JSON.parse(require("fs").readFileSync(0,"utf8"));for(const[k,x]of Object.entries(v))console.log(`export ${k}=${JSON.stringify(x)}`)')"
     COMMS_BROWSER_DATABASE_URL=postgres://…@localhost:5432/… node tools/browser-acceptance/comms-feed.mjs
     ```
+  - **After an interrupted run:** a run that is killed before its cleanup can leave its database behind (CI's PostgreSQL service is thrown away with the job, so this only matters locally). The runner only ever creates databases named `comms_feed_browser_…`, so on the same disposable server list them with `SELECT datname FROM pg_database WHERE datname LIKE 'comms_feed_browser_%'` and drop each with `DROP DATABASE "<name>" WITH (FORCE)` once no run is going.
 - No product source, routes, migrations or matrix rows changed. No production data, credentials or hosts are used.

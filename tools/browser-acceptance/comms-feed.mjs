@@ -159,7 +159,11 @@ try {
     const entry = evidence.cases.find((c) => c.name === name);
     try { Object.assign(entry, (await work()) ?? {}); entry.status = "PASS"; }
     catch (error) { entry.status = "FAIL"; entry.error = String(error?.message ?? error).split("\n")[0].slice(0, 300); }
-    finally { for (const context of contexts) await context.close().catch(() => {}); contexts.clear(); }
+    finally {
+      // A context that will not close is a cleanup failure: record it (the run then fails) and close the rest.
+      for (const context of contexts) await context.close().catch((error) => { evidence.cleanupFailure ??= `closing a browser context after ${name}: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; });
+      contexts.clear();
+    }
   };
   await mkdir(output, { recursive: true });
 
@@ -260,7 +264,10 @@ try {
     assert.equal(await submit(page, civil.getByRole("button", { name: "Mark read" })), 200, "mark read lands back on the feed");
     assert.equal(new URL(page.url()).pathname, FEED, "back on /notifications");
     assert.equal((await bell(page).innerText()).replace(/\s+/g, " ").trim(), "Notifications 1", "the bell drops to 1");
+    assert.equal(await feedItems(page).filter({ hasText: TEXT.civilId }).count(), 1, "the read line is still listed");
     assert.equal(await feedItems(page).filter({ hasText: TEXT.civilId }).getByRole("button").count(), 0, "the read line has no Mark read");
+    assert.deepEqual((await pool.query("SELECT m.kind, n.read_at IS NOT NULL AS read FROM notifications n JOIN staff_messages m ON n.subject_reference = 'staff_message:' || m.id::text WHERE n.recipient_principal_id = $1 ORDER BY m.kind", [to.id])).rows,
+      [{ kind: "civil_id_request", read: true }, { kind: "profile_photo_request", read: false }], "the civil ID row is stored as read, the photo row is not");
     assert.equal(await feedItems(page).filter({ hasText: TEXT.photo }).getByRole("button", { name: "Mark read" }).count(), 1, "the other line is still unread");
     assert.equal(await unreadOf(to), 1, "one row is still unread");
     return { screenshot: await shot(page, "feed-mark-one-read") };
@@ -304,7 +311,10 @@ try {
       const to = await person(`feedlay${width}`);
       await send(to, "civil_id_request");
       await send(to, "message", `A longer message so the line has to wrap on a phone screen, which is fine for text ${TAG}`);
-      const { page } = await visit(await open(to, width), FEED);
+      const { page, status } = await visit(await open(to, width), FEED);
+      assert.equal(status, 200, "the person gets their feed");
+      assert.equal(new URL(page.url()).pathname, FEED, "on /notifications, not a sign-in or error page");
+      assert.equal(await feedItems(page).count(), 2, "both lines are listed");
       await noOverflow(page);
       // Buttons and the bell keep their words whole: each sits on one line.
       const wrapped = await page.evaluate(() => [...document.querySelectorAll("main button, header a.nav-item, header button")]
