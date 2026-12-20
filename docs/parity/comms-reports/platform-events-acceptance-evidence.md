@@ -15,6 +15,10 @@ The decisions that would switch analytics on are still open: D-OP1 (whether even
   - "Analytics is off" notice, both services marked Off and linked to their integration entry, the consent rule, what an event may carry, what is refused by name, and every event.
   - `?preview=<event>` runs a made-up event (fixed time, `example-subject-id`) through the bus and shows each service's result ("Not sent: this service is off"). The page has no form and changes nothing.
 
+## Access
+
+The page is read and previewed on `admin:platform`, which the platform enforces as an admin grant at an operator organization, like A-27 and A-28. The navigation contract once asked for `admin:platform` *with* a consent/event capability for every action. No such capability exists: roles are a closed union, and the grant catalogue has no event or consent entry. The page writes nothing and shows only policy metadata and made-up previews, so the contract now asks for that capability only for writes (switching a sink on, recording consent). Those arrive with decisions D-OP1 and D5, and the slice that builds them owns the capability, its denial journey and its mutant.
+
 ## Template
 
 1. **Journey and row:** A-29, served at `/platform/events`. A StudentHub admin reads what the event bus would send, to whom, and under what consent rule, and previews an event.
