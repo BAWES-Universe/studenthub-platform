@@ -81,9 +81,21 @@ Before any mutant, each journey passes alone unmutated (exit 0, `# pass 1`, noth
 - a suite whose `before()` fails is a hook failure, never a kill;
 - a journey that hangs once its database and directory exist is killed with SIGKILL at 30 s, reaped, and swept. While it runs, the script records that it saw both the run's database and an `rdlt-<token>-` directory, and the control fails unless both were seen, so the sweep is shown removing real leftovers;
 - the sweep spares databases a `LIKE` pattern would take, and an idle session on one of them: another run's database, `rdltx<token>_...` and `rdlt_<token>x_...`;
-- two interruption controls run a copy of the script under a scope of its own. One is sent SIGTERM right after it writes a mutant; the other gets SIGINT while a mutant's child holds its database. Each copy must print that it stopped cleanly and exit 143 or 130. Afterwards every mutated module and the suite hold their original bytes, and no database or temporary directory is left under the scope.
+- two interruption controls (plus a third, below) run a copy of the script under a scope of its own. One is sent SIGTERM right after it writes a mutant; the other gets SIGINT while a mutant's child holds its database. Each copy must print that it stopped cleanly and exit 143 or 130. Afterwards every mutated module and the suite hold their original bytes, and no database or temporary directory is left under the scope.
 
 On SIGINT or SIGTERM the script stops starting work, restores the module it has mutated, kills and reaps every child's process group, and sweeps every run it started. It exits 130 or 143 when all of that worked, and 1 when anything was left behind.
+
+A copy of the script (which the interruption controls run) is accounted for as well. Before the copy starts, the script notes the bytes of every module the copy could mutate and the copy's scope. The copy announces each suite child's process group on its stdout. On a signal, the script:
+- kills and reaps the copy's group, so it starts nothing more;
+- kills and reaps every group the copy announced, plus any process still running under the copy's scope (found by its `RDELTA_RUN` in `/proc`);
+- puts back any module whose bytes differ from the noted ones;
+- sweeps every database and temporary directory under the copy's scope.
+
+A third interruption control checks this end to end. It runs a copy (A), which runs a copy of its own (B) under a second scope. A sends itself SIGTERM once B has written its first mutant and B's suite child has a database. A must exit 143 after printing that it reaped B's group and one suite group and restored the module B armed. Afterwards:
+- every module holds its original bytes;
+- B's group is gone;
+- no process runs under either scope;
+- no database or temporary directory is left under either scope.
 
 A local run killed 9 of 9 mutants, and the restored suite passed 14 of 14. Each mutant is applied in the build only:
 

@@ -26,10 +26,17 @@ import { reapGroup } from "./helpers/owned-run-database.mjs";
 // (SIGINT) or 143 (SIGTERM); if any of that fails it prints what and exits 1. Every step checks the stopping mark before
 // it starts anything new. A mutant's restore is armed before its bytes are written, and the write is synchronous, so the
 // handler sees either the original module or the mutant with its restore armed.
+// A copy of this harness (the interruption controls run one) is accounted for too: before it starts, the harness notes
+// the bytes of every module the copy could mutate and the copy's scope; the copy announces each suite child's process
+// group on its stdout (`GROUP <pid>`). On a signal the harness kills and reaps the copy's group first (so it starts
+// nothing more), then every group the copy announced and any process still running under the copy's scope, found by its
+// RDELTA_RUN in /proc; it puts back any module whose bytes differ from the noted ones, and sweeps every database and
+// temporary directory under the copy's scope, before its own runs.
 // RDELTA_MUT_SCOPE and RDELTA_MUT_INTERRUPT are set only by the interruption controls below, for a copy of this harness:
 // the copy's run tokens are the scope and three more hex digits (a scope starts with s, a normal token with r), and it
-// signals itself at one point: `write` (just after the first mutant's bytes are written) or `child` (once the first
-// mutant's suite child has created its database), with RDELTA_MUT_SIGNAL (SIGINT or SIGTERM).
+// signals itself at one point: `write` (just after the first mutant's bytes are written), `child` (once the first
+// mutant's suite child has created its database) or `copy` (once a copy of its own, run under a second scope and
+// mid-way through its first mutant, has a suite child with a database), with RDELTA_MUT_SIGNAL (SIGINT or SIGTERM).
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the recruit delta and deletion mutations");
 const built = (p) => new URL(`../../../dist/${p}`, import.meta.url);
 // @studenthub/db/recruit and @studenthub/db/work resolve to the db package's own build.
@@ -47,9 +54,9 @@ const COUNTS = (j, of) => `${j}: the receipt's counts per ${of}`;
 const EXIT = (j) => `${j}: exit code, status, complete and clean`;
 const SCOPE = process.env.RDELTA_MUT_SCOPE, INTERRUPT = process.env.RDELTA_MUT_INTERRUPT, SIGNAL = process.env.RDELTA_MUT_SIGNAL ?? "SIGTERM";
 if (SCOPE !== undefined && !/^s[0-9a-f]{6}$/.test(SCOPE)) throw new Error("RDELTA_MUT_SCOPE is not a harness scope");
-if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child"].includes(INTERRUPT) || !["SIGINT", "SIGTERM"].includes(SIGNAL))) throw new Error("RDELTA_MUT_INTERRUPT is for a scoped copy only");
+if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child", "copy"].includes(INTERRUPT) || !["SIGINT", "SIGTERM"].includes(SIGNAL))) throw new Error("RDELTA_MUT_INTERRUPT is for a scoped copy only");
 const newToken = () => SCOPE ? `${SCOPE}${randomBytes(2).toString("hex").slice(0, 3)}` : `r${randomBytes(4).toString("hex")}`;
-const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), interrupted: false };
+const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), interrupted: false };
 class Stopped extends Error {}
 const checkpoint = () => { if (state.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => {
@@ -64,6 +71,20 @@ async function stop(signal) {
   process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
   const failures = [], armed = state.armed;
   if (armed) { try { writeFileSync(armed.file, armed.original); } catch (error) { failures.push(`restore of ${armed.file.pathname}: ${error.message}`); } }
+  // Copies first: their group, then their suite children's groups, then their modules and their scope.
+  for (const [pid, copy] of [...state.copies]) {
+    try {
+      await reapGroup(pid);
+      const groups = new Set([...copy.groups, ...scopeGroups(copy.scope)]);
+      for (const group of groups) await reapGroup(group);
+      const left = scopeGroups(copy.scope);
+      if (left.size) throw new Error(`processes still run under scope ${copy.scope}: groups ${[...left].join(", ")}`);
+      process.stdout.write(`REAPED copy ${copy.scope}: its group and ${groups.size} suite group${groups.size === 1 ? "" : "s"}\n`);
+      copy.files.forEach((file, k) => { if (readFileSync(file, "utf8") !== copy.bytes[k]) { writeFileSync(file, copy.bytes[k]); process.stdout.write(`RESTORED ${path.basename(file)} after copy ${copy.scope}\n`); } });
+      await sweepScope(copy.scope);
+      copy.files.forEach((file, k) => { if (readFileSync(file, "utf8") !== copy.bytes[k]) failures.push(`${file} does not hold the bytes it had before copy ${copy.scope}`); });
+    } catch (error) { failures.push(`copy ${copy.scope}: ${error.message}`); }
+  }
   for (const group of [...state.groups]) { try { await reapGroup(group); } catch (error) { failures.push(`reap of group ${group}: ${error.message}`); } }
   for (const token of [...state.tokens]) { try { await sweep(token); } catch (error) { failures.push(`sweep of ${token}: ${error.message}`); } }
   if (armed && readFileSync(armed.file, "utf8") !== armed.original) failures.push(`${armed.file.pathname} does not hold its original bytes`);
@@ -116,8 +137,10 @@ const databasesOf = async (client, prefix) => (await client.query("SELECT datnam
  * or still running a CREATE DATABASE for such a name (one a killed child sent may still commit), and each temporary
  * directory rdlt-<token>-.... Returns what it dropped; throws if anything is left.
  */
-async function sweep(token) {
-  const prefix = `rdlt_${token}_`;
+const sweep = (token) => sweepUnder(`rdlt_${token}_`, `rdlt-${token}-`, `run ${token}`);
+/** Everything under a copy's scope: the databases and temporary directories of every run the copy started. */
+const sweepScope = (scope) => sweepUnder(`rdlt_${scope}`, `rdlt-${scope}`, `scope ${scope}`);
+async function sweepUnder(prefix, dir, what) {
   const client = admin();
   await client.connect();
   const dropped = [];
@@ -127,7 +150,7 @@ async function sweep(token) {
         AND (starts_with(datname, $1) OR (state = 'active' AND starts_with(query, $2)))`, [prefix, `CREATE DATABASE "${prefix}`]);
       const names = await databasesOf(client, prefix);
       if (!rows.length && !names.length) break;
-      if (Date.now() > deadline) throw new Error(`run ${token}: ${names.join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
+      if (Date.now() > deadline) throw new Error(`${what}: ${names.join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
       if (rows.length) await client.query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid", [rows.map((r) => r.pid)]);
       for (const name of names) {
         assert.match(name, /^[a-z0-9_]{1,63}$/);
@@ -137,9 +160,24 @@ async function sweep(token) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   } finally { await client.end(); }
-  for (const entry of readdirSync(tmpdir())) if (entry.startsWith(`rdlt-${token}-`)) rmSync(path.join(tmpdir(), entry), { recursive: true, force: true });
-  assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(`rdlt-${token}-`)), [], `run ${token}: no temporary directory is left`);
+  for (const entry of readdirSync(tmpdir())) if (entry.startsWith(dir)) rmSync(path.join(tmpdir(), entry), { recursive: true, force: true });
+  assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(dir)), [], `${what}: no temporary directory is left`);
   return dropped;
+}
+
+/** The process groups of every process (of this user) whose RDELTA_RUN starts with `scope`, read from /proc. */
+function scopeGroups(scope) {
+  const groups = new Set();
+  let pids = [];
+  try { pids = readdirSync("/proc").filter((entry) => /^[0-9]+$/.test(entry)); } catch { return groups; }
+  for (const pid of pids) {
+    try {
+      if (!readFileSync(`/proc/${pid}/environ`, "latin1").split("\0").some((v) => v.startsWith(`RDELTA_RUN=${scope}`))) continue;
+      const stat = readFileSync(`/proc/${pid}/stat`, "latin1");
+      groups.add(Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]));
+    } catch { /* gone, or not ours to read */ }
+  }
+  return groups;
 }
 
 /**
@@ -147,19 +185,27 @@ async function sweep(token) {
  * group is killed with SIGKILL; either way it is reaped before this resolves. A timeout sets `error`, so it never counts
  * as a kill.
  */
-function runGroup(args, env, timeoutMs) {
+function runGroup(args, env, timeoutMs, copy) {
   checkpoint();
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    if (child.pid !== undefined) state.groups.add(child.pid);
+    if (child.pid !== undefined) {
+      state.groups.add(child.pid);
+      if (copy) state.copies.set(child.pid, { ...copy, groups: new Set() });
+      // A copy announces each suite child's group to the harness that runs it (stdout to a pipe is synchronous on Linux).
+      else if (SCOPE) process.stdout.write(`GROUP ${child.pid}\n`);
+    }
     let stdout = "", stderr = "", timedOut = false, spawnError;
-    child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
+    child.stdout.setEncoding("utf8").on("data", (d) => {
+      stdout += d;
+      if (copy) for (const [, group] of d.matchAll(/^GROUP ([0-9]+)$/gm)) state.copies.get(child.pid)?.groups.add(Number(group));
+    });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ } }, timeoutMs);
     child.on("error", (error) => { spawnError = error; });
     child.on("close", (status, signal) => {
       clearTimeout(timer);
-      const done = () => { state.groups.delete(child.pid); resolve({ error: spawnError ?? (timedOut ? Object.assign(new Error(`timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" }) : undefined),
+      const done = () => { state.groups.delete(child.pid); state.copies.delete(child.pid); resolve({ error: spawnError ?? (timedOut ? Object.assign(new Error(`timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" }) : undefined),
         signal: timedOut ? (signal ?? "SIGKILL") : signal, status, stdout, stderr, timedOut }); };
       if (child.pid === undefined) return done();
       reapGroup(child.pid).then(done, reject);
@@ -167,6 +213,15 @@ function runGroup(args, env, timeoutMs) {
   });
 }
 const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
+/** Every module a copy of this harness could mutate. */
+const copyFiles = () => [...new Set([suite, ...mutations.map((m) => fileURLToPath(m[2]))])];
+/** Runs a copy of this harness under `scope`, accounted for by the stop handler (its modules' bytes, its groups, its scope). */
+function runCopy(scope, env, timeoutMs) {
+  const files = copyFiles();
+  const base = { ...process.env };
+  delete base.RDELTA_MUT_INTERRUPT; delete base.RDELTA_MUT_SIGNAL;
+  return runGroup([fileURLToPath(import.meta.url)], { ...base, RDELTA_MUT_SCOPE: scope, ...env }, timeoutMs, { scope, files, bytes: files.map((f) => readFileSync(f, "utf8")) });
+}
 /** One run of the suite, or of one journey, under a fresh token; swept in finally, whatever the run did. */
 async function run(pattern, timeoutMs = 300_000, onStart) {
   checkpoint();
@@ -311,9 +366,9 @@ async function checks() {
   for (const [point, signal, code] of [["write", "SIGTERM", 143], ["child", "SIGINT", 130]]) {
     checkpoint();
     const scope = `s${randomBytes(3).toString("hex")}`;
-    const files = [...new Set([suite, ...mutations.map((m) => fileURLToPath(m[2]))])];
+    const files = copyFiles();
     const bytes = files.map((f) => readFileSync(f, "utf8"));
-    const copy = await runGroup([fileURLToPath(import.meta.url)], { ...process.env, RDELTA_MUT_SCOPE: scope, RDELTA_MUT_INTERRUPT: point, RDELTA_MUT_SIGNAL: signal }, 180_000);
+    const copy = await runCopy(scope, { RDELTA_MUT_INTERRUPT: point, RDELTA_MUT_SIGNAL: signal }, 180_000);
     assert.deepEqual([copy.error, copy.signal, copy.status], [undefined, null, code], `${point}/${signal}: the copy stops with ${code}\n${copy.stdout}${copy.stderr}`);
     for (const line of [`INTERRUPT ${point} ${signal}`, `SIGNAL ${signal} acknowledged: stopping`, "STOPPED clean"]) assert.ok(copy.stdout.includes(line), `${point}/${signal}: ${line}\n${copy.stdout}`);
     assert.ok(!copy.stdout.includes("KILLED "), `${point}/${signal}: the copy stopped at its first mutant`);
@@ -323,6 +378,50 @@ async function checks() {
     assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(`rdlt-${scope}`)), [], `${point}/${signal}: no temporary directory is left under the copy's scope`);
     process.stdout.write(`CONTROL interrupted at ${point} by ${signal}: restored, reaped and swept, exit ${code}\n`);
   }
+
+  // Interrupting a harness while its own copy is mid-mutant: copy A runs copy B (a second scope) and signals itself once
+  // B has written its first mutant and B's suite child has a database. A's stop must kill and reap B's group and B's
+  // suite group (which only B started), put back the module B armed, and sweep B's databases and directories.
+  {
+    checkpoint();
+    const scope = `s${randomBytes(3).toString("hex")}`;
+    const files = copyFiles();
+    const bytes = files.map((f) => readFileSync(f, "utf8"));
+    const outer = await runCopy(scope, { RDELTA_MUT_INTERRUPT: "copy", RDELTA_MUT_SIGNAL: "SIGTERM" }, 180_000);
+    assert.deepEqual([outer.error, outer.signal, outer.status], [undefined, null, 143], `copy/SIGTERM: the outer copy stops with 143\n${outer.stdout}${outer.stderr}`);
+    const inner = /^COPY ([0-9]+) (s[0-9a-f]{6})$/m.exec(outer.stdout);
+    assert.ok(inner, `copy/SIGTERM: the outer copy names its inner copy\n${outer.stdout}`);
+    const [, innerPid, innerScope] = inner;
+    for (const line of ["INTERRUPT copy SIGTERM", "SIGNAL SIGTERM acknowledged: stopping", `REAPED copy ${innerScope}: its group and 1 suite group`, "STOPPED clean"])
+      assert.ok(outer.stdout.includes(line), `copy/SIGTERM: ${line}\n${outer.stdout}`);
+    assert.match(outer.stdout, new RegExp(`^RESTORED [^ ]+ after copy ${innerScope}$`, "m"), `copy/SIGTERM: the module the inner copy armed was put back by the outer one\n${outer.stdout}`);
+    files.forEach((f, k) => assert.equal(readFileSync(f, "utf8"), bytes[k], `copy/SIGTERM: ${f} holds its original bytes`));
+    assert.throws(() => process.kill(-Number(innerPid), 0), { code: "ESRCH" }, "copy/SIGTERM: the inner copy's group is gone");
+    for (const s of [scope, innerScope]) {
+      assert.deepEqual([...scopeGroups(s)], [], `copy/SIGTERM: no process runs under scope ${s}`);
+      const client = admin(); await client.connect();
+      try { assert.deepEqual(await databasesOf(client, `rdlt_${s}`), [], `copy/SIGTERM: no database is left under scope ${s}`); } finally { await client.end(); }
+      assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(`rdlt-${s}`)), [], `copy/SIGTERM: no temporary directory is left under scope ${s}`);
+    }
+    process.stdout.write("CONTROL interrupted while its copy was mid-mutant: the copy's groups reaped, its module restored and its scope swept, exit 143\n");
+  }
+}
+
+/** The `copy` interruption point: run a copy under a second scope and signal this harness once it is mid-mutant. */
+async function copyInterrupt() {
+  const scope = `s${randomBytes(3).toString("hex")}`;
+  let pid;
+  const running = runCopy(scope, {}, 180_000);
+  for (const [p, c] of state.copies) if (c.scope === scope) pid = p;
+  process.stdout.write(`COPY ${pid} ${scope}\n`);
+  let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
+  const client = admin(); await client.connect();
+  try {
+    // Mid-mutant: the copy has announced its first suite group (written after the mutant) and that run has a database.
+    while (!ended && !(state.copies.get(pid)?.groups.size && (await databasesOf(client, `rdlt_${scope}`)).length)) await new Promise((resolve) => setTimeout(resolve, 100));
+  } finally { await client.end(); }
+  if (!ended) interruptAt("copy");
+  await running;
 }
 async function mutants() {
   for (const [name, pattern, file, from, to, expected] of mutations) {
@@ -335,8 +434,13 @@ async function mutants() {
   process.stdout.write(`${mutations.length}/${mutations.length} recruit delta and deletion mutations killed\n`);
 }
 try {
-  if (SCOPE === undefined) await checks();
-  await mutants();
+  if (INTERRUPT === "copy") await copyInterrupt();
+  else {
+    if (SCOPE === undefined) await checks();
+    await mutants();
+  }
+  // A run the handler killed may let the flow end first; the handler still owns the exit.
+  if (state.stopping) await new Promise(() => undefined);
 } catch (error) {
   // Once stopping, the handler owns the exit: a run it killed fails here, and that is not the harness's verdict.
   if (state.stopping) await new Promise(() => undefined);
