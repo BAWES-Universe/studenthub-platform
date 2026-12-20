@@ -139,7 +139,9 @@ part of the hand-over, not this repository.
 Migration `0597_pay_transfer_lines_by_transfer.sql` (a later change than the tool) adds that index as
 `pay_transfer_lines_by_transfer`. `packages/db/test/postgres-pay-lines-by-transfer.test.ts` captures every statement the
 transfer stores send that reads pay lines and checks, under a generic plan, that each reads them through that index with
-the transfer as the index condition. Even with the index, page 40 is about five times page 1, because OFFSET still
+the transfer as the index condition. The index is built without CONCURRENTLY, because the migrator runs each
+migration in a transaction. The build holds a SHARE lock that blocks pay line writes, so 0597 applies before pay writers
+start, as at cutover (the migration's header says so). Even with the index, page 40 is about five times page 1, because OFFSET still
 computes every skipped row. Keyset paging would remove that, but it changes the page's links and JSON (`?page=`,
 `page`, `more`) and their acceptance suite, so it is left out while page 40 stays near 0.1 s.
 

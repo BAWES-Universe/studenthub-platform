@@ -3,4 +3,9 @@
 -- that starts with transfer_id (the foreign key on (transfer_id, currency_code) has none behind it), so each of those
 -- reads scanned the whole table once per transfer: at legacy volume /finance/transfers took 1.9 s and its page 40 59 s
 -- (docs/parity/volume/x5-volume-evidence.md). This index serves those reads. Depends on 0550. No data change.
+-- Not CONCURRENTLY: the migrator runs every migration inside its own transaction (packages/db/src/migrate.ts), where
+-- CREATE INDEX CONCURRENTLY is refused. A plain CREATE INDEX holds a SHARE lock on pay_transfer_lines while it builds,
+-- which blocks pay line writes (reads go on). So apply it before pay writers start, as at cutover; on a database that
+-- is already taking pay writes, apply it in a quiet window. At legacy volume (72,000 lines) the build takes well under
+-- a second.
 CREATE INDEX pay_transfer_lines_by_transfer ON pay_transfer_lines(transfer_id);
