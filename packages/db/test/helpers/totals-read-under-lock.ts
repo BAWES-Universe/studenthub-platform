@@ -57,9 +57,16 @@ export function lockTotalsRead(pool: pg.Pool, mode: () => TotalsReadFailure | nu
   });
 }
 
-/** Advisory locks held in this database (the writer lock included) once a run has ended. */
-export async function advisoryLocks(pool: pg.Pool): Promise<number> {
-  const { rows: [r] } = await pool.query<{ n: number }>(
-    "SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())");
-  return r!.n;
+/**
+ * Advisory locks held in this database (the writer lock included) once a run has ended. The writer's backend can hold
+ * its lock briefly after the session is closed, so this polls for up to 2 s and returns the last count.
+ */
+export async function advisoryLocks(pool: pg.Pool, withinMs = 2_000): Promise<number> {
+  const until = Date.now() + withinMs;
+  for (;;) {
+    const { rows: [r] } = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())");
+    if (r!.n === 0 || Date.now() >= until) return r!.n;
+    await sleep(50);
+  }
 }

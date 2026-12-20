@@ -1842,10 +1842,14 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
   if (!await target.stillHeld()) return fail("m4.writerLost");
   // Legacy's hours, read independently of the planner from the same hour rows, against the imported sessions' totals
-  // read back on the writer session (M-5 "reconciled"). The importer reports codes on rows it also writes, so only
-  // reported rows this run did not accept are held.
+  // read back on the writer session (M-5 "reconciled"). The importer's reasons are the run's own: the plan's issues,
+  // the sessions held back because their placement was not accepted (placement_not_accepted), and the sessions the
+  // store refused. It reports codes on rows it also writes, so only rows this run did not accept are held. A stored
+  // conflict is not a reason: legacy and the store disagree, so it stays unexplained.
   const accepted = new Set(outcome.acceptedSessions);
-  const notWritten = plan.issues.work_sessions.filter((i) => !accepted.has(i.legacyRef));
+  const sessionRefs = outcome.refs.work_sessions;
+  const notWritten = [...Object.entries(sessionRefs.issues), ...Object.entries(sessionRefs.refused)]
+    .flatMap(([code, refs]) => (refs ?? []).filter((legacyRef) => !accepted.has(legacyRef)).map((legacyRef) => ({ legacyRef, code })));
   let totals: LegacyHoursReport;
   try {
     totals = compareLegacyHours(readLegacyHours(sources.candidate_working_hour, links, stores), await target.candidateWorkTotals()(), notWritten);

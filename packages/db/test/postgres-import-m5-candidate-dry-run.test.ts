@@ -253,3 +253,21 @@ test("M-5 candidate hours totals read failures on the real writer session: a rea
     assert.deepEqual([after.exit, after.receipt.status, after.receipt.candidateWork!.legacyTotals.clean], [0, "ok", true], "a plain re-run reads the totals and completes");
   } finally { await h.close(); }
 });
+
+test("M-5 candidate hours dry run, paused candidate: a placement the store refuses holds its sessions as placement_not_accepted, and the totals name them as that gap rather than unexplained", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  // A paused person gets no current placement (the work store refuses it as paused), so the run sends none of their sessions.
+  await pool.query("INSERT INTO account_pauses (id, principal_id, paused_by, reason, suspended_grants, suspended_stores) VALUES ($1, $2, $3, 'Synthetic pause', '[]', '[]')",
+    [randomUUID(), db.person, "c".repeat(64)]);
+  const h = await harness(t, db, () => legacy());
+  try {
+    const run = await h.run();
+    const c = run.receipt.candidateWork!;
+    assert.deepEqual([c.tables.work_assignments.refused, c.tables.work_assignments.inserted, c.tables.work_sessions.inserted], [{ paused: 1 }, 0, 0]);
+    assert.deepEqual(c.tables.work_sessions.issues, { no_person: 1, no_store: 1, placement_not_accepted: 2 });
+    assert.deepEqual([c.legacyTotals.unexplained, c.legacyTotals.unreadable, c.legacyTotals.clean], [0, 0, true], "every hour not imported is a named gap");
+    assert.deepEqual(c.legacyTotals.gaps, { no_person: 1, no_store: 1, "held:placement_not_accepted": 2 });
+    assert.deepEqual([run.exit, run.receipt.status, c.complete], [0, "ok", true], "an explained skip does not fail the totals");
+  } finally { await h.close(); }
+});
+

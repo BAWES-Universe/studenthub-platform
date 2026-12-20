@@ -74,7 +74,7 @@ The importer lane wires this comparison into the candidatework receipt and owns 
 
 ## Wired into `m4 candidatework`
 
-The operator CLI (`tools/legacy-import/src/m4-cli.ts`) now runs this comparison on every `candidatework` run, on the writer session and only while the run still holds the writer lock, after its own read-back. The importer's reasons passed in are the sessions the plan reported that the run did not accept (the importer also reports codes on rows it writes).
+The operator CLI (`tools/legacy-import/src/m4-cli.ts`) now runs this comparison on every `candidatework` run, on the writer session and only while the run still holds the writer lock, after its own read-back. The importer's reasons passed in are the run's own, each only for a session this run did not accept (the importer also reports codes on rows it writes): the plan's issues, sessions held back because their placement was not accepted (`placement_not_accepted`), and sessions the store refused. A stored conflict stays unexplained. A journey with a paused candidate, whose placement the store refuses, shows the held hours as `held:placement_not_accepted` with nothing unexplained.
 
 - The receipt's `legacyTotals` holds counts only, never a key, id, amount or time. The private report on the staging host holds the whole comparison.
 - A key unexplained or unreadable makes the run not `complete` (exit 3). `clean` also needs the comparison clean.
