@@ -530,3 +530,38 @@ test("X4_DRILL_SCRATCH_LOCK the drill's create step and reconcile share a lock o
     } finally { rmSync(root, { recursive: true, force: true }); }
   } finally { await holder.end().catch(() => undefined); }
 });
+
+test("X4_DRILL_SESSION_RESET a reset of the checked-out create-and-mark session, or of reconcile's locked session, fails no process: the drill still finishes and cleans up, and reconcile still handles the archive and reports the server failure", async () => {
+  // Ends every session with this application name, waits until the server shows none, then gives the client's 'error'
+  // event time to arrive while the client is still checked out.
+  const reset = async (app: string) => {
+    const ended = (await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [app])).rowCount ?? 0;
+    for (let i = 0; i < 100 && (await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [app])).rows[0]!.n; i++) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 200));
+    return ended;
+  };
+  const name = scratch("reset");
+  let ended = 0;
+  const report = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, keyTables: ["organizations"], afterMark: async (app) => { ended = await reset(app); } });
+  assert.equal(ended, 1, "the checked-out create-and-mark session was ended by the server");
+  assert.equal(report.ok, true, `the drill still passes\n${drill.formatRestoreDrillSummary(report)}`);
+  assert.deepEqual(report.cleanup, { scratch: "dropped", archive: "removed" }, "and cleans up");
+  assert.equal(await exists(name), false, "the scratch database is gone");
+
+  const root = mkdtempSync(path.join(tmpdir(), "x4reset-"));
+  try {
+    const runId = randomBytes(8).toString("hex");
+    const marked = scratch("resetmarked");
+    await admin.query(`CREATE DATABASE "${marked}"`);
+    await admin.query(`COMMENT ON DATABASE "${marked}" IS 'studenthub restore drill run ${runId} 00'`);
+    mkdirSync(path.join(root, `restore-drill-${runId}-left`));
+    let resetDuringLock = 0;
+    const result = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: marked, tmpRoot: root, afterLock: async () => { resetDuringLock = await reset("studenthub_restore_drill_reconcile"); } });
+    assert.equal(resetDuringLock, 1, "reconcile's locked session was ended by the server");
+    assert.deepEqual([result.scratch, result.archive], ["unchecked", { removed: 1, failed: 0 }], "the archive is still handled after the reset");
+    assert.equal(result.errors.length, 1, `one named failure: ${result.errors.join(" ; ")}`);
+    assert.match(result.errors[0]!, /^the server step failed: /, "the reset is reported as the server step's failure");
+    noSecrets(result.errors[0]!, "reset reconcile");
+    assert.equal(await exists(marked), true, "nothing was dropped on a session that was reset");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
