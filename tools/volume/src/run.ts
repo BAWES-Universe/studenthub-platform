@@ -14,6 +14,8 @@ import { measurePages, type RouteResult } from "./measure.js";
  * Creates a database of its own on the DATABASE_URL server (never touches another one), migrates it, seeds the plan,
  * measures the main pages over the real gateway, writes report.json and report.md to --out, and drops the database in
  * every case. Synthetic data only; DATABASE_URL must be a local or CI server, never staging or production.
+ * A run that is killed (Ctrl-C, SIGKILL, a lost container) cannot drop its database: look for volume_x5_* databases
+ * and drop them by hand. Answers that are not 2xx are counted as failures, never timed, and the report flags them.
  */
 export interface VolumeReport {
   readonly measuredAt: string; readonly scale: number; readonly legacyTotalRows: number; readonly plan: VolumePlan;
@@ -25,14 +27,32 @@ export interface VolumeReport {
 export const SLOW_MS = 1_000;
 export const WATCH_MS = 300;
 
+const LOCAL_HOSTS = ["localhost", "127.0.0.1", "::1", "postgres"];
+
+/**
+ * Throws unless every host the pg driver could connect to for `base` is local or CI. The driver also reads a `host`
+ * query parameter (postgres://...@localhost/x?host=elsewhere connects to elsewhere), so the query string is checked
+ * too: a `host` there must be a unix socket directory (an absolute path, local by definition), and `hostaddr` is refused.
+ * An empty host is refused because the driver then falls back to PGHOST. IPv6 hosts are compared without brackets.
+ */
+export function assertLocalDatabase(base: string): void {
+  let url: URL;
+  try { url = new URL(base); } catch { throw new Error("volume: refusing a DATABASE_URL that is not a URL; run it on a local or CI database server only"); }
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
+  if (!LOCAL_HOSTS.includes(host)) throw new Error(`volume: refusing DATABASE_URL host ${host || "(none)"}; run it on a local or CI database server only`);
+  for (const [key, value] of url.searchParams) {
+    const k = key.toLowerCase();
+    if (k === "hostaddr" || (k === "host" && !value.startsWith("/"))) throw new Error(`volume: refusing DATABASE_URL ${k} override ${value}; run it on a local or CI database server only`);
+  }
+}
+
 /**
  * `afterSeed`: statements run on the seeded database before measuring (then ANALYZE), to try a candidate fix such as an
  * index without changing any migration; the report lists them, and a report with any is not the plain measurement.
  */
 export async function runVolume(base: string, options: { scale?: number; iterations?: number; warmup?: number; afterSeed?: readonly string[]; log?: (line: string) => void } = {}): Promise<VolumeReport> {
   const scale = options.scale ?? 1, iterations = options.iterations ?? 30, warmup = options.warmup ?? 3, log = options.log ?? (() => undefined);
-  const host = new URL(base).hostname;
-  if (!["localhost", "127.0.0.1", "::1", "postgres"].includes(host)) throw new Error(`volume: refusing DATABASE_URL host ${host}; run it on a local or CI database server only`);
+  assertLocalDatabase(base);
   const name = `volume_x5_${process.pid}_${randomBytes(6).toString("hex")}`;
   const at = (database: string) => { const u = new URL(base); u.pathname = `/${database}`; return u.toString(); };
   const admin = new pg.Client({ connectionString: base });
@@ -74,7 +94,7 @@ export async function runVolume(base: string, options: { scale?: number; iterati
 
 const cell = (s: string) => s.replaceAll("|", "\\|").replaceAll("\n", " ");
 export function reportMarkdown(r: VolumeReport): string {
-  const status = (x: RouteResult) => x.p95Ms >= SLOW_MS ? "SLOW" : x.p95Ms >= WATCH_MS ? "watch" : "ok";
+  const status = (x: RouteResult) => x.failures ? `FAILED ${x.failures} of ${x.samples + x.failures} (${x.failedStatuses.join(", ")})` : x.p95Ms >= SLOW_MS ? "SLOW" : x.p95Ms >= WATCH_MS ? "watch" : "ok";
   const rows = r.routes.map((x) => `| ${cell(x.name)} | \`${cell(x.path)}\` | ${x.status} "${cell(x.heading)}" | ${x.samples} | ${x.p50Ms} | ${x.p95Ms} | ${x.maxMs} | ${x.queriesPerRequest} | ${Math.round(x.bytes / 1024)} KB | ${status(x)} |`);
   const slow = r.routes.filter((x) => x.p95Ms >= WATCH_MS).map((x) => [`### ${x.name} (p95 ${x.p95Ms} ms)`, "",
     `Rows in the tables it reads: ${Object.entries(x.tableRows).map(([t, n]) => `${t} ${n.toLocaleString("en-US")}`).join(", ")}.`, "",
@@ -96,7 +116,11 @@ function arg(flag: string, fallback: string): string {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const base = process.env.DATABASE_URL;
-  if (!base) throw new Error("DATABASE_URL is required");
+  if (!base || process.argv.includes("--help")) {
+    console.error("usage: DATABASE_URL=postgres://...@localhost/... node dist/tools/volume/src/run.js [--scale 1] [--iterations 30] [--warmup 3] [--out volume-report] [--after-seed SQL]...\n"
+      + "Local or CI servers only. A killed run leaves its volume_x5_* database behind: drop it by hand.");
+    process.exit(base ? 0 : 1);
+  }
   const out = resolve(arg("--out", "volume-report"));
   const afterSeed = process.argv.flatMap((a, i) => a === "--after-seed" && process.argv[i + 1] ? [process.argv[i + 1]!] : []);
   const report = await runVolume(base, { scale: Number(arg("--scale", "1")), iterations: Number(arg("--iterations", "30")), warmup: Number(arg("--warmup", "3")), afterSeed, log: (l) => console.error(l) });

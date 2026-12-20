@@ -5,7 +5,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 import { LEGACY_TOTAL_ROWS, legacyVolumePlan, plannedRows } from "../../../tools/volume/src/plan.js";
 import { PERSONAS, foreignKeyOrphans, seedVolume } from "../../../tools/volume/src/seed.js";
 import { mainRoutes, measurePages, type RouteResult } from "../../../tools/volume/src/measure.js";
-import { SLOW_MS, reportMarkdown, runVolume, type VolumeReport } from "../../../tools/volume/src/run.js";
+import { SLOW_MS, assertLocalDatabase, reportMarkdown, runVolume, type VolumeReport } from "../../../tools/volume/src/run.js";
 
 // Synthetic check of the X-5 volume tools (tools/volume): the seeder writes exactly its plan, every foreign key holds,
 // and nothing but synthetic values; the timing harness reads every main page through the real gateway and reports what
@@ -30,6 +30,7 @@ after(async () => { await dropDb?.(); });
 
 test("VOLUME_SEED writes exactly its plan, synthetic only, with every foreign key holding, and refuses a database that is not empty", async () => {
   assert.deepEqual(seededRows, plannedRows(plan), "each table has the plan's rows");
+  assert.equal(seededRows.grants, 4, "the inventory counts the operator's three grants and the owner's one");
   const total = Object.values(seededRows).reduce((a, b) => a + b, 0);
   assert.equal(total, Math.round(LEGACY_TOTAL_ROWS * SCALE), "the rows add up to legacy's total at this scale");
   assert.ok(seconds >= 0);
@@ -87,7 +88,7 @@ test("VOLUME_MEASURE reads every main page through the real gateway and reports 
   assert.deepEqual(results.map((r) => r.name), mainRoutes("-").map((r) => r.name), "every main route, in order");
   for (const r of results) {
     assert.deepEqual([r.status, r.cache, r.heading], [200, "no-store", HEADINGS[r.name]], `${r.name}: the page itself answered`);
-    assert.equal(r.samples, 2, `${r.name}: two samples`);
+    assert.deepEqual([r.samples, r.failures], [2, 0], `${r.name}: two samples, no failed answer`);
     assert.ok(r.p50Ms > 0 && r.p50Ms <= r.p95Ms && r.p95Ms <= r.maxMs, `${r.name}: p50 <= p95 <= max`);
     assert.ok(r.queriesPerRequest >= 1 && r.slowest.length >= 1, `${r.name}: its statements were timed`);
     for (const [table, rows] of Object.entries(r.tableRows)) assert.equal(rows, await count(`SELECT count(*)::int AS n FROM ${table}`), `${r.name}: ${table} rows`);
@@ -95,6 +96,9 @@ test("VOLUME_MEASURE reads every main page through the real gateway and reports 
   // A route that has used up its time budget stops after three samples.
   const budgeted = await measurePages(db!.own(db!.url), { warmup: 0, iterations: 10, budgetMs: 0, routes: [mainRoutes("-")[0]!] });
   assert.deepEqual(budgeted.map((r) => [r.name, r.samples]), [["workspace", 3]], "a spent budget stops at three samples");
+  // An answer that is not 2xx is counted as a failure and never timed as a sample.
+  const failing = await measurePages(db!.own(db!.url), { warmup: 0, iterations: 3, routes: [{ name: "no such page", persona: "operator", path: "/no-such-page", reads: [] }] });
+  assert.deepEqual(failing.map((r) => [r.samples, r.failures, r.failedStatuses, r.p95Ms]), [[0, 3, [404], 0]], "a refused answer is a failure, not a sample");
   const detail = results.find((r) => r.name === "finance transfer detail")!;
   assert.match(detail.path, /^\/finance\/transfers\/[0-9a-f-]{36}$/, "the detail is a real transfer of company 1");
   const report: VolumeReport = { measuredAt: "2026-12-20T00:00:00.000Z", scale: SCALE, legacyTotalRows: LEGACY_TOTAL_ROWS, plan, seed: { rows: seededRows, seconds },
@@ -103,6 +107,7 @@ test("VOLUME_MEASURE reads every main page through the real gateway and reports 
   const md = reportMarkdown(report);
   for (const r of results) assert.ok(md.includes(`\`${r.path}\``), `${r.name} is in the report`);
   assert.equal(md.match(/\| SLOW \|/g)?.length, 1, "a p95 at the slow mark is flagged SLOW, and only it");
+  assert.ok(reportMarkdown({ ...report, routes: [...report.routes, { ...failing[0]!, path: "/no-such-page" }] }).includes("| FAILED 3 of 3 (404) |"), "a failing page is flagged FAILED");
   assert.ok(md.includes(`### ${results[0]!.name} (p95 ${SLOW_MS} ms)`), "the slow page is listed with its statements");
   assert.ok(md.includes("Nothing was changed after seeding."), "a plain run says so");
   assert.ok(reportMarkdown({ ...report, afterSeed: ["CREATE INDEX synthetic ON pay_transfers (id)"] }).includes("NOT THE PLAIN MEASUREMENT"), "a run with statements after seeding says so");
@@ -110,4 +115,26 @@ test("VOLUME_MEASURE reads every main page through the real gateway and reports 
 
 test("VOLUME_LOCAL_ONLY refuses a database server that is not local or CI, before connecting", async () => {
   await assert.rejects(runVolume("postgres://synthetic:synthetic@staging.example.invalid:5432/synthetic"), /refusing DATABASE_URL host staging\.example\.invalid/);
+  // The pg driver connects to a host query parameter over the URL's host, so a local-looking URL can still go remote.
+  await assert.rejects(runVolume("postgres://synthetic:synthetic@localhost:5432/synthetic?host=staging.example.invalid"), /refusing DATABASE_URL host override staging\.example\.invalid/,
+    "a host query parameter is refused");
+  assert.throws(() => assertLocalDatabase("postgres://synthetic@localhost/synthetic?sslmode=disable&HOST=staging.example.invalid"), /host override/, "in any case");
+  assert.throws(() => assertLocalDatabase("postgres://synthetic@localhost/synthetic?hostaddr=192.0.2.1"), /hostaddr override/, "hostaddr is refused");
+  assert.throws(() => assertLocalDatabase("postgres:///synthetic"), /refusing DATABASE_URL host \(none\)/, "no host (the driver would use PGHOST) is refused");
+  assert.throws(() => assertLocalDatabase("not a url"), /not a URL/);
+  for (const local of ["postgres://synthetic@localhost:5432/synthetic", "postgres://synthetic@127.0.0.1/synthetic", "postgres://synthetic@[::1]:5432/synthetic",
+    "postgres://synthetic@postgres/synthetic", "postgres://synthetic@localhost/synthetic?host=/tmp", "postgres://synthetic@localhost/synthetic?options=-c%20search_path%3Dx"]) {
+    assert.doesNotThrow(() => assertLocalDatabase(local), `${local} is local`);
+  }
+});
+
+test("VOLUME_PLAN_FLOOR plans enough sessions for every decision at any scale it accepts, and refuses one too small", () => {
+  for (let scale = 0.0001; scale <= 0.02; scale += 0.00005) {
+    let p;
+    try { p = legacyVolumePlan(scale); } catch (error) { assert.match(String(error), /scale too small for the session floor/, `scale ${scale}`); continue; }
+    // Each contracted person's newest session is pending (at most one each), so at most `contracts` sessions are never decided.
+    assert.ok(p.sessions - p.contracts >= p.decisions, `scale ${scale}: ${p.sessions} sessions leave ${p.decisions} decisions room`);
+    assert.ok(p.sessions - (p.contracts - 1) >= p.heavySessions, `scale ${scale}: the heavy person has all their sessions`);
+  }
+  assert.throws(() => legacyVolumePlan(0.00025), /scale too small for the session floor/, "24 sessions, 10 contracts and 15 decisions is refused");
 });

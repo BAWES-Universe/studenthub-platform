@@ -50,7 +50,7 @@ const ESTIMATE: Omit<VolumePlan, "sessions"> = Object.freeze({
 export function plannedRows(plan: VolumePlan): Record<string, number> {
   return {
     catalogue_items: 1, organizations: plan.companies + 1, organization_profiles: plan.companies, organization_stores: plan.stores,
-    principals: plan.people + STAFF_PRINCIPALS, person_profiles: plan.people, legacy_account_links: plan.people,
+    principals: plan.people + STAFF_PRINCIPALS, grants: STAFF_GRANTS, person_profiles: plan.people, legacy_account_links: plan.people,
     candidate_profile_records: plan.profileRecords, pay_contracts: plan.contracts, work_assignments: plan.contracts,
     work_sessions: plan.sessions, work_decisions: plan.decisions, pay_transfers: plan.transfers, pay_transfer_lines: plan.transferLines,
     transfer_invoice: invoicedTransfers(plan), legacy_pay_history_transfers: plan.legacyTransfers, legacy_pay_history_lines: plan.legacyLines,
@@ -60,6 +60,8 @@ export function plannedRows(plan: VolumePlan): Record<string, number> {
 
 /** The operator (finance, staff, admin on StudentHub) and the owner of the largest company. */
 export const STAFF_PRINCIPALS = 2;
+/** Their grants: finance, staff and admin on StudentHub for the operator, org-owner of the largest company for the owner. */
+export const STAFF_GRANTS = 4;
 /** Each company's newest transfer is a draft (never invoiced); every other one is invoiced. */
 export function invoicedTransfers(plan: Pick<VolumePlan, "transfers" | "companies">): number {
   return plan.transfers - plan.companies;
@@ -88,6 +90,8 @@ export function legacyVolumePlan(scale = 1): VolumePlan {
   };
   const others = Object.entries(plannedRows({ ...base, sessions: 0 })).reduce((sum, [table, rows]) => table === "work_sessions" ? sum : sum + rows, 0);
   const sessions = Math.round(LEGACY_TOTAL_ROWS * scale) - others;
-  if (sessions < Math.max(base.decisions, base.heavySessions + contracts)) throw new Error("volume plan: scale too small for the session floor");
+  // Each contracted person's newest session is pending and never decided, so the decided sessions need `decisions`
+  // sessions beyond one per contract; person 1 also needs all of `heavySessions`.
+  if (sessions < contracts + Math.max(base.decisions, base.heavySessions)) throw new Error("volume plan: scale too small for the session floor");
   return Object.freeze({ ...base, sessions });
 }

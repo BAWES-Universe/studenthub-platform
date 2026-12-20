@@ -12,8 +12,9 @@ if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the
 const seed = new URL("../../../dist/tools/volume/src/seed.js", import.meta.url);
 const measure = new URL("../../../dist/tools/volume/src/measure.js", import.meta.url);
 const report = new URL("../../../dist/tools/volume/src/run.js", import.meta.url);
+const plan = new URL("../../../dist/tools/volume/src/plan.js", import.meta.url);
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-volume-measure.test.js", import.meta.url));
-const S = "VOLUME_SEED", O = "VOLUME_ORPHANS", M = "VOLUME_MEASURE", L = "VOLUME_LOCAL_ONLY";
+const S = "VOLUME_SEED", O = "VOLUME_ORPHANS", M = "VOLUME_MEASURE", L = "VOLUME_LOCAL_ONLY", F = "VOLUME_PLAN_FLOOR";
 const mutations = [
   ["seed a database that already has rows", S, seed, "if (empty.n !== 0)\n", "if (false)\n", "a second seed is refused"],
   ["give the heavy person's sessions to someone else", S, seed, "CASE WHEN g <= ${H} THEN 1 ELSE", "CASE WHEN g <= ${H} THEN 2 ELSE", "the heavy person's sessions"],
@@ -24,10 +25,16 @@ const mutations = [
   ["miss a single orphan", O, seed, "if (r.n > 0)\n            orphans.push", "if (r.n > 1)\n            orphans.push", "the broken foreign key, and only it, is named"],
   ["leave the statement timer in place", M, measure, "timer.restore();", "", "the statement timer is removed afterwards"],
   ["report a table's rows off by one", M, measure, "SELECT count(*)::int AS n FROM ${t}", "SELECT count(*)::int + 1 AS n FROM ${t}", "workspace: grants rows"],
-  ["stop a spent budget after one sample", M, measure, "if (samples.length >= 3 && ", "if (", "a spent budget stops at three samples"],
+  ["stop a spent budget after one sample", M, measure, "if (i + 1 >= 3 && ", "if (", "a spent budget stops at three samples"],
   ["read a refusal page as the page", M, measure, "/<h1[^>]*>([\\s\\S]*?)<\\/h1>/", "/<title[^>]*>([\\s\\S]*?)<\\/title>/", "the page itself answered"],
   ["flag only pages past the slow mark", M, report, "x.p95Ms >= SLOW_MS ? \"SLOW\"", "x.p95Ms > SLOW_MS ? \"SLOW\"", "a p95 at the slow mark is flagged SLOW, and only it"],
-  ["run against any server", L, report, "if (![\"localhost\", \"127.0.0.1\", \"::1\", \"postgres\"].includes(host))", "if (false)", "refusing DATABASE_URL host"],
+  ["run against any server", L, report, "if (!LOCAL_HOSTS.includes(host))", "if (false)", "refusing DATABASE_URL host"],
+  ["follow a host query parameter elsewhere", L, report, "if (k === \"hostaddr\" || (k === \"host\" && !value.startsWith(\"/\")))", "if (k === \"hostaddr\")", "a host query parameter is refused"],
+  ["compare an IPv6 host with its brackets", L, report, ".replace(/^\\[(.*)\\]$/, \"$1\")", "", "[::1]:5432/synthetic is local"],
+  ["leave the seeder's grants out of the inventory", S, plan, "grants: STAFF_GRANTS, ", "", "the inventory counts the operator's three grants"],
+  ["plan decisions out of the pending sessions", F, plan, "contracts + Math.max(base.decisions, base.heavySessions)", "Math.max(base.decisions, base.heavySessions + contracts)", "sessions leave 15 decisions room"],
+  ["time a refused answer as a sample", M, measure, "if (r.ok)\n", "if (true)\n", "a refused answer is a failure, not a sample"],
+  ["report a failing page as ok", M, report, "x.failures ? `FAILED", "false ? `FAILED", "a failing page is flagged FAILED"],
 ];
 const PREFIX = "volume_measure_", LABEL = "volume";
 const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
@@ -70,7 +77,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 5$/m);
 // Harness check: a fixture that fails in setup (before() asserts a seed time that cannot be) fails the named test as a
 // hook failure. That must not count as a kill.
 const control = await mutate(suite, "seconds = seeded.seconds;", "seconds = seeded.seconds; assert.equal(seconds, -1, \"a broken fixture\");", () => run(M));
@@ -107,5 +114,5 @@ for (const [name, pattern, file, from, to, expected] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs all four tests");
+assert.match(restored.stdout, /^# pass 5$/m, "the restored suite runs all five tests");
 process.stdout.write(`${mutations.length}/${mutations.length} volume tools mutations killed\n`);
