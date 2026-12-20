@@ -260,8 +260,9 @@ export class PostgresBankFileBatchStore {
       await client.query("SELECT pay_bank_file_lock_payees($1)", [batchId]);
       // So do their banks' catalogue names and existing payment details, which operator admins can edit: an edit to those
       // rows waits for the freeze to commit, or the freeze waits for the edit and copies what it wrote. A bank's first
-      // payment details have no row to lock yet; one inserted meanwhile makes 0703's guard refuse the freeze, which rolls
-      // back whole and can be retried.
+      // payment details have no row to lock yet. One committed before the source read below is copied, and one committed
+      // after 0703's guard has checked a payee row is not seen. Only one committed between the two, and only if it makes
+      // the values differ, makes the guard refuse the freeze, which rolls back whole and can be retried.
       await client.query(`SELECT 1 FROM catalogue_items WHERE id IN (${PAYEE_BANKS}) ORDER BY id FOR SHARE`, [batchId]);
       await client.query(`SELECT 1 FROM catalogue_bank_payment_details WHERE bank_id IN (${PAYEE_BANKS}) ORDER BY bank_id FOR SHARE`, [batchId]);
       const source = (await client.query<Omit<BankFileRenderPayee, "iban"> & { iban: string | null }>(`SELECT ${PAYEE} FROM pay_bank_file_payee_source($1)`, [batchId])).rows;
