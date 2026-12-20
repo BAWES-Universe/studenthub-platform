@@ -84,6 +84,7 @@ It prints `{ runId, sessions: { ended, left }, scratch, archive: { removed, fail
 - `not_owned`: see below.
 - `drop_blocked`: the database is this run's, but another session is using it. Find out whose session it is before running the command again.
 - `changed`: the database changed between the check and the drop, so it was left alone.
+- `locked`: another reconcile, or a drill creating that name, is working on it right now. Try again once it has finished. The lock covers this tool only: if someone drops and recreates the database by hand under the same name, that is outside the guarantee.
 - `unchecked`: the server step failed (named in `errors`). The archive folders were still handled.
 
 - **`not_owned` means leave it alone.** The database is not this run's. It existed before the run (the run was refused with "the scratch database already exists"), another run marked it, or the run stopped between creating and marking it. In the last case nothing proves ownership. Do not drop it on that evidence. Escalate, with the run's start line, to whoever owns the server.
