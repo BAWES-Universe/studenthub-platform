@@ -39,6 +39,44 @@ export const M4_SOURCES = {
   candidate: [...new Set<string>([...M1_SOURCES.candidate, ...M1_CONTACT_SOURCES.candidate])],
 } as const satisfies Record<string, readonly string[]>;
 export type M4Table = keyof typeof M4_SOURCES;
+
+/**
+ * Steps whose imported rows the id map (`legacy_id_maps`) keys by one legacy id column: legacy table, the id map's
+ * entity and that column. A later run can tell which of them legacy no longer has (M-7 deletions). Brand links and
+ * person contacts are keyed otherwise and are not listed.
+ */
+export const M4_ID_MAPPED = {
+  "catalogue.country": { table: "country", entity: "catalogue_item", id: "country_id" },
+  "catalogue.currency": { table: "currency", entity: "catalogue_item", id: "currency_id" },
+  "catalogue.bank": { table: "bank", entity: "catalogue_item", id: "bank_id" },
+  "catalogue.tag": { table: "tag", entity: "catalogue_item", id: "tag_id" },
+  "catalogue.brand": { table: "brand", entity: "catalogue_item", id: "brand_uuid" },
+  "catalogue.mall": { table: "mall", entity: "catalogue_item", id: "mall_uuid" },
+  "catalogue.university": { table: "university", entity: "catalogue_item", id: "university_id" },
+  "catalogue.area": { table: "area", entity: "catalogue_item", id: "area_uuid" },
+  company: { table: "company", entity: "organization", id: "company_id" },
+  store: { table: "store", entity: "organization_store", id: "store_id" },
+  company_contact: { table: "company_contact", entity: "company_contact", id: "company_contact_uuid" },
+  candidate: { table: "candidate", entity: "person_snapshot", id: "candidate_id" },
+} as const satisfies Record<string, { readonly table: M4Table; readonly entity: string; readonly id: string }>;
+
+/** One id map row, as `legacy_id_maps` holds it. */
+export interface MappedLegacyId { readonly legacyTable: string; readonly entity: string; readonly legacyId: string }
+
+/**
+ * Per step in M4_ID_MAPPED: the legacy ids the id map holds that this run's legacy read no longer has, sorted. A row
+ * legacy soft-deleted is still read, so it is not here (the mapper reports it under its own rule); a row legacy
+ * hard-deleted after an earlier run imported it is. The importer never deletes or changes the platform row: these
+ * are reported for disposition.
+ */
+export function vanishedFromLegacy(sources: M4Sources, mapped: readonly MappedLegacyId[]): Record<keyof typeof M4_ID_MAPPED, string[]> {
+  const out = {} as Record<keyof typeof M4_ID_MAPPED, string[]>;
+  for (const [step, m] of Object.entries(M4_ID_MAPPED) as [keyof typeof M4_ID_MAPPED, (typeof M4_ID_MAPPED)[keyof typeof M4_ID_MAPPED]][]) {
+    const present = new Set(sources[m.table].map((row) => row[m.id]).filter((v) => v !== null && v !== undefined).map((v) => String(v)));
+    out[step] = [...new Set(mapped.filter((x) => x.legacyTable === m.table && x.entity === m.entity && !present.has(x.legacyId)).map((x) => x.legacyId))].sort();
+  }
+  return out;
+}
 export type M4Sources = Readonly<Record<M4Table, readonly Row[]>>;
 
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;

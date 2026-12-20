@@ -134,7 +134,7 @@ import { COMPANY_MAP_SQL, M5_PAY_REVISION, M5PayInputError, payHistoryCounts, pa
 import { DocumentPromotionError, LegacyDocumentPromotion, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
 import { PostgresDocumentPartitions, R2Objects } from "../../../packages/private-documents/src/r2-storage.js";
 import type { StagedDocument } from "./m2-copy.js";
-import { kuwaitDay, planIdentity, planM4, readM4Sources, receiptSafe, receiptStep, runM4, type M4Report, type M4Step, type M4Writers, type ReceiptStep } from "./m4-run.js";
+import { kuwaitDay, M4_ID_MAPPED, planIdentity, planM4, readM4Sources, receiptSafe, receiptStep, runM4, vanishedFromLegacy, type M4Report, type M4Step, type M4Writers, type MappedLegacyId, type ReceiptStep } from "./m4-run.js";
 
 export const DEFAULT_M4_OUTPUT_DIR = "/var/lib/legacy-import/m4";
 
@@ -223,6 +223,12 @@ export interface M4Receipt {
   readonly steps: readonly ReceiptStep[];
   /** For a failed write: the steps not confirmed; the first may have committed in part. */
   readonly unconfirmed?: readonly string[];
+  /**
+   * For a completed `write`: per id-mapped step, how many rows earlier runs imported that this run's legacy read no
+   * longer has (hard-deleted in legacy). Counts only; the legacy ids are in the private report. Any makes the run
+   * incomplete (exit 3): the platform rows are kept and each needs an operator disposition.
+   */
+  readonly vanished?: Readonly<Record<string, number>>;
   /** For a refused or failed run: the fixed code. */
   readonly code?: string;
   /** For `promote`: counts only, never a principal or legacy id. */
@@ -562,6 +568,8 @@ export interface WriteTarget {
   promoter(): ContactPromoter;
   /** contactSetDigest over every staged legacy_candidate_contacts row, read on the writer session. */
   stagedContacts(): Promise<string>;
+  /** Every id map row of the given legacy tables, on the lock-holding session; only after claimWriter. */
+  mappedLegacyIds(tables: readonly string[]): Promise<readonly MappedLegacyId[]>;
   /** Whether the link report's tables are migrated (LINK_REPORT_READY_SQL). */
   linkReportReady(): Promise<boolean>;
   /** The M-3 link report, read in one read-only snapshot; needs no writer lock. */
@@ -849,6 +857,12 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       const promotion = new PostgresContactPromotion(writer, new CivilIdVault(keys.civilId), keys.digest);
       return { pending: (limit, after) => promotion.pending(limit, after), promote: (id) => promotion.promote(id) };
     },
+    mappedLegacyIds: async (tables) => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const { rows } = await writer.query<MappedLegacyId>(
+        `SELECT legacy_table AS "legacyTable", entity, legacy_id AS "legacyId" FROM legacy_id_maps WHERE legacy_table = ANY($1::text[])`, [tables]);
+      return rows;
+    },
     stagedContacts: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
       const { rows } = await writer.query<{ id: string; digest: string }>("SELECT legacy_candidate_id AS id, digest FROM legacy_candidate_contacts");
@@ -1081,11 +1095,12 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let candidateWork: M4Receipt["candidateWork"];
   let payHistory: M4Receipt["payHistory"];
   let recruit: M4Receipt["recruit"];
+  let vanished: M4Receipt["vanished"];
   const publish = (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => {
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -1178,13 +1193,22 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     writing = true;
     const report = await runM4(sources, target.writers(), deps.now().toISOString(), (s) => confirmed.push(s), plan);
     if (!receiptSafe(report)) throw new Error("m4.report.unsafe");
+    // M-7 deletions: rows earlier runs imported that legacy no longer has, read from the id map on the writer
+    // session. Nothing is deleted or changed; they are reported for disposition.
+    const tables = [...new Set(Object.values(M4_ID_MAPPED).map((m) => m.table))];
+    const vanishedIds = vanishedFromLegacy(sources, await target.mappedLegacyIds(tables));
+    if (!Object.values(vanishedIds).every((ids) => ids.every((id) => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)))) throw new Error("m4.report.unsafe");
+    vanished = Object.fromEntries(Object.entries(vanishedIds).map(([step, ids]) => [step, ids.length]));
+    const gone = Object.values(vanishedIds).reduce((n, ids) => n + ids.length, 0);
     // The lock is checked once more immediately before the outcome is published.
     if (!await target.stillHeld()) throw new Error("m4.writerLost");
-    writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound });
-    publish(report.ok ? "ok" : "refused_rows");
+    writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound, vanished: vanishedIds });
+    const status = !report.ok ? "refused_rows" : gone > 0 ? "incomplete" : "ok";
+    publish(status);
     for (const line of receipt(report)) deps.log(line);
+    deps.log(`m4 write vanished=${gone}`);
     deps.log(`m4 write ok=${report.ok} invocation=${invocation} plan=${identity}`);
-    return report.ok ? 0 : 3;
+    return status === "ok" ? 0 : 3;
   } catch (error) {
     if (error instanceof Refusal && !writing) {
       deps.error(`m4: refused.${error.message}`);

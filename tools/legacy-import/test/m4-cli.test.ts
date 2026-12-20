@@ -96,6 +96,8 @@ interface FakeDb {
   /** Seconds the fake hours totals read adds to every key: imported sessions that disagree with legacy. */
   hoursTotalsSkew?: number;
   candidateFailOn?: "totals";
+  /** The id map rows the fake target holds for `mappedLegacyIds` (M-7 deletions). */
+  mappedIds?: { legacyTable: string; entity: string; legacyId: string }[];
   /** A work import table whose write throws (a database error mid-run). */
   staffFailOn?: string;
   /** Whether the M-5 candidate migrations are applied; legacy candidate id to linked principal; legacy store id to platform store. */
@@ -220,6 +222,11 @@ function harness(opts: HarnessOptions = {}): Harness {
           return result;
         },
       };
+    },
+    mappedLegacyIds: async (tables) => {
+      assert.equal(db.writer, me, "the id map is read only by the lock holder");
+      calls.push("mappedLegacyIds");
+      return (db.mappedIds ?? []).filter((m) => tables.includes(m.legacyTable));
     },
     stagedContacts: async () => { assert.equal(db.writer, me, "the staged set is read under the writer lock"); return db.staged; },
     linkReportReady: async () => db.linkReportReady,
@@ -602,11 +609,12 @@ test("write imports in order under the writer lock and its own receipt passes ac
   try {
     const code = await main(["write"], h.deps);
     assert.equal(code, 0);
-    assert.equal(h.calls.length, 14);
-    assert.equal(h.calls.at(-1), "candidate_contact");
+    assert.equal(h.calls.length, 15);
+    assert.deepEqual(h.calls.slice(-2), ["candidate_contact", "mappedLegacyIds"], "the id map is read after every write");
     const r = h.receipt("write");
     assert.deepEqual([r.kind, r.status, r.plan, r.invocation, r.code, r.unconfirmed], ["write", "ok", expected, h.invocation, undefined, undefined]);
-    assert.deepEqual(r.steps.map((s) => s.step), h.calls);
+    assert.deepEqual(r.steps.map((s) => s.step), h.calls.slice(0, -1));
+    assert.ok(Object.values(r.vanished!).every((n) => n === 0) && Object.keys(r.vanished!).length === 12, "nothing imported earlier is gone from legacy");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
     assert.ok(!acceptWrite(r, h.invocation, expected, 1));
     assert.ok(!acceptWrite(r, randomUUID(), expected, 0));
@@ -616,6 +624,31 @@ test("write imports in order under the writer lock and its own receipt passes ac
     assert.equal(db.writer, null, "the writer lock is released");
     assert.equal(h.state.receiptAtRelease, "ok", "the lock is held until the terminal receipt is published");
     assert.deepEqual([h.state.released, h.state.closed], [1, 1]);
+  } finally { cleanup(h); }
+});
+
+test("write reports rows an earlier run imported that legacy no longer has as vanished, counts only, and exits 3 with a receipt acceptWrite refuses", async () => {
+  const expected = await planId();
+  const db = fakeDb();
+  // The id map holds a store and a person that this legacy read no longer has, a store it still has, and another table's row.
+  db.mappedIds = [
+    { legacyTable: "store", entity: "organization_store", legacyId: "gone-store-77" },
+    { legacyTable: "candidate", entity: "person_snapshot", legacyId: "990001" },
+    { legacyTable: "transfer", entity: "legacy_pay_history", legacyId: "123" },
+  ];
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    const code = await main(["write"], h.deps);
+    assert.equal(code, 3);
+    const r = h.receipt("write");
+    assert.deepEqual([r.status, r.code], ["incomplete", undefined]);
+    assert.deepEqual([r.vanished!.store, r.vanished!.candidate, r.vanished!.company], [1, 1, 0], "a table the step does not own is not counted");
+    assert.ok(!acceptWrite(r, h.invocation, expected, code), "a write with vanished rows is not accepted for promotion");
+    const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.write.report.json`), "utf8"));
+    assert.deepEqual([report.vanished.store, report.vanished.candidate], [["gone-store-77"], ["990001"]], "the private report names them");
+    const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
+    for (const v of ["gone-store-77", "990001"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
+    assert.equal(db.writer, null, "the writer lock is released");
   } finally { cleanup(h); }
 });
 
