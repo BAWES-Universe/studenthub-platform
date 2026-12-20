@@ -42,9 +42,14 @@ let browser;
 const report = async () => {
   await mkdir(output, { recursive: true });
   evidence.finishedAt = new Date().toISOString();
+  // A blocker or a cleanup failure makes the whole run invalid, whatever the cases say: evidence.json records it as
+  // valid: false, and the Markdown says so first.
+  const invalid = [evidence.blocker && `Blocker: ${evidence.blocker}`, evidence.cleanupFailure && `Cleanup failure: ${evidence.cleanupFailure}`].filter(Boolean);
+  evidence.valid = invalid.length === 0;
   await writeFile(path.join(output, "evidence.json"), JSON.stringify(evidence, null, 2) + "\n");
   const lines = evidence.cases.map((c) => `- ${c.status} ${c.name}${c.screenshot ? ` (${c.screenshot})` : ""}${c.error ? `: ${c.error}` : ""}`);
-  await writeFile(path.join(output, "evidence.md"), `# Reports browser acceptance\n\nCandidate ${evidence.candidateSha}, Chromium ${evidence.chromiumVersion} (pinned: ${evidence.pinnedChromium}).\n\n${lines.join("\n")}\n`);
+  const verdict = invalid.length ? `**Run invalid.** ${invalid.join(" ")}\n\n` : "";
+  await writeFile(path.join(output, "evidence.md"), `# Reports browser acceptance\n\n${verdict}Candidate ${evidence.candidateSha}, Chromium ${evidence.chromiumVersion} (pinned: ${evidence.pinnedChromium}).\n\n${lines.join("\n")}\n`);
 };
 
 /** The Kuwait day (YYYY-MM-DD) of `date`, and whole months before it as YYYY-MM. */
@@ -131,7 +136,9 @@ try {
   // again after the cases: if it changed anyway, the run fails with a blocker that says so, never a misleading case.
   const NEAR_MIDNIGHT_MS = 10 * 60_000;
   const untilKuwaitMidnight = () => { const now = Date.now(); const day = kuwaitDay(new Date(now)); let t = now; while (kuwaitDay(new Date(t)) === day) t += 60_000; return t - now; };
-  if (untilKuwaitMidnight() <= NEAR_MIDNIGHT_MS) await new Promise((resolve) => setTimeout(resolve, untilKuwaitMidnight() + 30_000));
+  // One reading serves both the check and the wait: reading twice could straddle midnight and wait a whole day.
+  const toMidnight = untilKuwaitMidnight();
+  if (toMidnight <= NEAR_MIDNIGHT_MS) await new Promise((resolve) => setTimeout(resolve, toMidnight + 30_000));
   const today = kuwaitDay(new Date()), thisMonth = today.slice(0, 7), lastMonth = monthsBefore(today, 1);
   const company = { id: `${TAG}-company`, shop: randomUUID() };
   await authz.upsertOrganization(createOrganization({ id: company.id, name: COMPANY, parentOrgId: "root" }));

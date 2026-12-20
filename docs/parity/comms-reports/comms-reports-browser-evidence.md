@@ -24,7 +24,7 @@ This is synthetic evidence that the Operations, Statistics (with the firing hit 
      - operator finance (`finance`, subtree);
      - a candidate (`candidate`, self).
    - **Fixture:** dated from the run's own Kuwait day, so nothing depends on the clock being pinned.
-     - **One day per run:** the pages read the live clock, so the fixture's day must still be today at the last case. A run that starts within 10 minutes of Kuwait midnight waits for the new day first, since a run takes about a minute. The day is read again after the cases. If it changed anyway, the run fails with a blocker that says so ("the run crossed Kuwait midnight …; run it again"), never with a misleading case. Negative check (author): with the second reading forced to another day, the run exited 1 with that blocker.
+     - **One day per run:** the pages read the live clock, so the fixture's day must still be today at the last case. A run that starts within 10 minutes of Kuwait midnight waits for the new day first, since a run takes about a minute. The day is read again after the cases. If it changed anyway, the run fails with a blocker that says so ("the run crossed Kuwait midnight …; run it again"), never with a misleading case. The time to midnight is read once and used for both the check and the wait, so the wait can never stretch to the next day's midnight. Negative check (author): with the second reading forced to another day, the run exited 1 with that blocker, and `evidence.md` opened with "Run invalid".
      - **Company:** one, under the root organization, with a store.
      - **Placements:** six that end, each for a person of its own. Five end today and one on the last day of last month. Six over twelve months is an average of 0.5, so this month (5) is marked "more than twice the average" and last month (1) "more than the average".
      - **Transfers:** two for last month's pay period, in a currency code of the run's own. They move through the pay lane's own lifecycle (`TransferLifecycleService`): one is locked then payment sent, and one is locked. The fixture's lifecycle policy allows every move. That policy only builds the fixture; who may read the report is decided by the real gateway wiring.
@@ -78,6 +78,7 @@ This is synthetic evidence that the Operations, Statistics (with the firing hit 
    - The evidence records each case's status, screenshot and first error line. It also records the candidate SHA, the Playwright and Chromium versions, and whether Chromium was the pinned build.
    - No cookies, session values, HTML, traces or HAR are recorded.
    - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
+   - A blocker or a cleanup failure makes the whole run invalid, whatever the cases say. `evidence.json` records `valid: false`, and `evidence.md` opens with "Run invalid" and the reason.
 8. **Still needed:**
    - an Arabic reading of the pages;
    - legacy parity on real rows (as in the acceptance notes);
