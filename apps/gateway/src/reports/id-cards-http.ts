@@ -112,7 +112,7 @@ function json(res: ServerResponse, status: number, body: unknown): true {
   res.end(JSON.stringify(body)); return true;
 }
 function reply(req: IncomingMessage, res: ServerResponse, status: number, body: Record<string, unknown>, title: string, message: string, extra = ""): true {
-  if (wantsHtml(req.headers.accept)) { writeHtml(res, status, pageDocument(title, `<main><h1>${esc(title)}</h1><p>${esc(message)}</p>${extra}</main>`), { "cache-control": "no-store" }); return true; }
+  if (wantsHtml(req.headers.accept)) { writeHtml(res, status, pageDocument(title, `<main class="profile-main"><h1>${esc(title)}</h1><p>${esc(message)}</p>${extra}</main>`), { "cache-control": "no-store" }); return true; }
   return json(res, status, body);
 }
 function pdf(res: ServerResponse, bytes: Buffer, fileName: string): true {
@@ -131,7 +131,7 @@ async function verifyPage(req: IncomingMessage, res: ServerResponse, service: Id
   if (wait !== undefined) {
     const headers = { "retry-after": String(wait), ...PUBLIC_HEADERS };
     if (!wantsHtml(req.headers.accept)) { res.writeHead(429, { "content-type": "application/json", "x-content-type-options": "nosniff", ...headers }); res.end(JSON.stringify({ status: "rate_limited" })); return true; }
-    writeHtml(res, 429, pageDocument("Please slow down", `<main><h1>Please slow down</h1><p>Too many card checks from this address. Try again in a minute.</p><p lang="ar" dir="rtl">عدد كبير من عمليات التحقق من هذا العنوان. حاول مرة أخرى بعد دقيقة.</p></main>`), headers);
+    writeHtml(res, 429, pageDocument("Please slow down", `<main class="profile-main"><h1>Please slow down</h1><p>Too many card checks from this address. Try again in a minute.</p><p lang="ar" dir="rtl">عدد كبير من عمليات التحقق من هذا العنوان. حاول مرة أخرى بعد دقيقة.</p></main>`), headers);
     return true;
   }
   const photoPath = /^\/v\/([^/]{1,80})\/photo$/.exec(path);
@@ -140,7 +140,7 @@ async function verifyPage(req: IncomingMessage, res: ServerResponse, service: Id
   const html = wantsHtml(req.headers.accept);
   if (result.status === "unknown") {
     if (!html) { res.writeHead(404, { "content-type": "application/json", "x-content-type-options": "nosniff", ...PUBLIC_HEADERS }); res.end(JSON.stringify({ status: "not_found" })); return true; }
-    writeHtml(res, 404, pageDocument("Card not found", `<main><h1>Card not found</h1><p>This link does not match a StudentHub ID card.</p><p lang="ar" dir="rtl">هذا الرابط لا يطابق أي بطاقة من StudentHub.</p></main>`), PUBLIC_HEADERS);
+    writeHtml(res, 404, pageDocument("Card not found", `<main class="profile-main"><h1>Card not found</h1><p>This link does not match a StudentHub ID card.</p><p lang="ar" dir="rtl">هذا الرابط لا يطابق أي بطاقة من StudentHub.</p></main>`), PUBLIC_HEADERS);
     return true;
   }
   const photo = result.photoKey ? `${path}/photo?k=${encodeURIComponent(result.photoKey)}` : null;
@@ -150,7 +150,7 @@ async function verifyPage(req: IncomingMessage, res: ServerResponse, service: Id
     : `<p role="alert"><strong>Not valid</strong> · <span lang="ar" dir="rtl">غير سارية</span></p><p>${REASONS[result.reason!][0]}</p><p lang="ar" dir="rtl">${REASONS[result.reason!][1]}</p>`;
   const rows: [string, string, string][] = [["Name", "الاسم", result.name ?? "Not set"], ["Company", "الشركة", result.company ?? "Not assigned"], ["Valid until", "صالحة حتى", result.validUntil]];
   const img = photo ? `<p><img src="${esc(photo)}" alt="Photo of the card holder · صورة حامل البطاقة" width="160" height="160" style="object-fit:cover;border-radius:50%"></p>` : "";
-  writeHtml(res, 200, pageDocument("StudentHub ID card", `<main><h1>StudentHub ID card</h1>${verdict}${img}<dl>${rows.map(([en, ar, v]) => `<dt>${en} · <span lang="ar" dir="rtl">${ar}</span></dt><dd>${esc(v)}</dd>`).join("")}</dl></main>`), PUBLIC_HEADERS);
+  writeHtml(res, 200, pageDocument("StudentHub ID card", `<main class="profile-main"><h1>StudentHub ID card</h1>${verdict}${img}<dl>${rows.map(([en, ar, v]) => `<dt>${en} · <span lang="ar" dir="rtl">${ar}</span></dt><dd>${esc(v)}</dd>`).join("")}</dl></main>`), PUBLIC_HEADERS);
   return true;
 }
 
@@ -191,9 +191,9 @@ function listPage(view: IdCardView, name: string | null, page: number, list: { r
     : `<button type="submit" name="action" value="renew">Renew cards</button> <button type="submit" name="action" value="issue">Re-issue cards</button>`;
   const pages = Math.max(1, Math.ceil(list.total / ID_CARD_PAGE_SIZE));
   const nav = `${page > 1 ? `<a href="${esc(query(view, page - 1))}">Previous</a> ` : ""}${page < pages ? `<a href="${esc(query(view, page + 1))}">Next</a>` : ""}`;
-  const table = list.total ? `<form method="post" action="${ID_CARDS_PATH}"><table><thead><tr><th>Select</th><th>Name</th><th>Employee ID</th><th>Company and store</th><th>Card</th><th>Valid until</th></tr></thead><tbody>${rows}</tbody></table><p>Up to ${ID_CARD_BATCH_MAX} at a time. Each card is valid for three months from today.</p>${action}</form><p>${nav}</p>`
+  const table = list.total ? `<form method="post" action="${ID_CARDS_PATH}"><div class="directory-table"><table><thead><tr><th>Select</th><th>Name</th><th>Employee ID</th><th>Company and store</th><th>Card</th><th>Valid until</th></tr></thead><tbody>${rows}</tbody></table></div><p>Up to ${ID_CARD_BATCH_MAX} at a time. Each card is valid for three months from today.</p>${action}</form><p>${nav}</p>`
     : `<p>${view === "needs" ? "Everyone assigned to a store has a card." : view === "expired" ? "No assigned person has an expired card." : "No cards have been issued yet."}</p>`;
-  return `<main><h1>ID cards</h1>${notice}<p>${tabs}</p>${search}<p>${list.total} ${list.total === 1 ? "person" : "people"}.</p>${table}</main>`;
+  return `<main class="profile-main"><h1>ID cards</h1>${notice}<p>${tabs}</p>${search}<p>${list.total} ${list.total === 1 ? "person" : "people"}.</p>${table}</main>`;
 }
 
 async function staffPage(req: IncomingMessage, res: ServerResponse, service: IdCardsHttpService, viewer: string, origin: string | undefined): Promise<true> {
@@ -209,7 +209,7 @@ async function staffPage(req: IncomingMessage, res: ServerResponse, service: IdC
     if (result.status === "refused") {
       if (!wantsHtml(req.headers.accept)) return json(res, 409, { status: "refused", refusals: result.refusals });
       const items = result.refusals.map(r => `<li>${esc(r.personId)} ${esc(REFUSALS[r.code] ?? r.code)}</li>`).join("");
-      writeHtml(res, 409, pageDocument("Not saved", `<main><h1>Not saved</h1><p>No card was ${action === "issue" ? "issued" : "renewed"}, because:</p><ul>${items}</ul><p><a href="${ID_CARDS_PATH}">Back to ID cards</a></p></main>`), { "cache-control": "no-store" });
+      writeHtml(res, 409, pageDocument("Not saved", `<main class="profile-main"><h1>Not saved</h1><p>No card was ${action === "issue" ? "issued" : "renewed"}, because:</p><ul>${items}</ul><p><a href="${ID_CARDS_PATH}">Back to ID cards</a></p></main>`), { "cache-control": "no-store" });
       return true;
     }
     const print = `${PRINT_PATH}?${new URLSearchParams(body.people.map(p => ["person", p])).toString()}`;
@@ -260,11 +260,11 @@ async function ownPage(req: IncomingMessage, res: ServerResponse, service: IdCar
   if (!person) return reply(req, res, 401, { status: "unauthenticated" }, "Sign in", "Sign in to see your ID card.", `<p><a href="/profile">Go to your profile</a></p>`);
   const card = await service.own(person);
   if (!wantsHtml(req.headers.accept)) return json(res, 200, card ? { status: "ok", card: { ...card, issuedAt: card.issuedAt.toISOString() } } : { status: "none" });
-  if (!card) { writeHtml(res, 200, pageDocument("Your ID card", `<main><h1>Your ID card</h1><p>You do not have a StudentHub ID card yet. StudentHub staff issue one when you are assigned to a store.</p></main>`), { "cache-control": "no-store" }); return true; }
+  if (!card) { writeHtml(res, 200, pageDocument("Your ID card", `<main class="profile-main"><h1>Your ID card</h1><p>You do not have a StudentHub ID card yet. StudentHub staff issue one when you are assigned to a store.</p></main>`), { "cache-control": "no-store" }); return true; }
   const rows: [string, string][] = [["Name", card.name ?? "Not set"], ...(card.arabicName ? [["Arabic name", card.arabicName] as [string, string]] : []), ["Card number", String(card.cardNumber)],
     ...(card.employeeId ? [["Employee ID", card.employeeId] as [string, string]] : []), ["Company", card.placement?.company ?? "Not assigned"], ["Store", card.placement?.store ?? "Not assigned"], ["Valid until", card.expiresOn]];
   const status = card.valid ? `<p>This card is valid.</p>` : `<p role="alert">This card expired on ${esc(card.expiresOn)}. Ask StudentHub staff to renew it.</p>`;
-  writeHtml(res, 200, pageDocument("Your ID card", `<main><h1>Your ID card</h1>${status}<dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl><p><a class="button" href="${OWN_PDF_PATH}">Download to print (PDF)</a></p></main>`), { "cache-control": "no-store" });
+  writeHtml(res, 200, pageDocument("Your ID card", `<main class="profile-main"><h1>Your ID card</h1>${status}<dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl><p><a class="button" href="${OWN_PDF_PATH}">Download to print (PDF)</a></p></main>`), { "cache-control": "no-store" });
   return true;
 }
 

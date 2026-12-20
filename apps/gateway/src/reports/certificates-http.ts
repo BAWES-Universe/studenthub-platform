@@ -30,7 +30,7 @@ function json(res: ServerResponse, status: number, body: unknown): true {
   res.end(JSON.stringify(body)); return true;
 }
 function reply(req: IncomingMessage, res: ServerResponse, status: number, body: Record<string, unknown>, title: string, message: string, extra = ""): true {
-  if (wantsHtml(req.headers.accept)) { writeHtml(res, status, pageDocument(title, `<main><h1>${esc(title)}</h1><p>${esc(message)}</p>${extra}</main>`), { "cache-control": "no-store" }); return true; }
+  if (wantsHtml(req.headers.accept)) { writeHtml(res, status, pageDocument(title, `<main class="profile-main"><h1>${esc(title)}</h1><p>${esc(message)}</p>${extra}</main>`), { "cache-control": "no-store" }); return true; }
   return json(res, status, body);
 }
 const notFound = (req: IncomingMessage, res: ServerResponse) => reply(req, res, 404, { status: "not_found" }, "Not found", "The page could not be found.");
@@ -43,19 +43,19 @@ function pdf(res: ServerResponse, bytes: Buffer): true {
 function listHtml(title: string, intro: string, list: { readonly name: string | null; readonly rows: readonly CertificateEntry[] }, pdfPath: (id: string) => string, empty: string,
   detailPath?: (id: string) => string): string {
   const rows = list.rows.map(r => `<tr><td>${esc(r.company)}</td><td>${esc(r.store)}</td><td>${esc(longDate(r.startDate))}</td><td>${esc(r.ongoing ? "Still working" : longDate(r.until))}</td><td><a href="${esc(pdfPath(r.assignmentId))}">Certificate (PDF)</a>${detailPath ? ` <a href="${esc(detailPath(r.assignmentId))}">View certificate</a>` : ""}</td></tr>`).join("");
-  return `<main><h1>${esc(title)}</h1><p>${esc(intro)}</p>${list.rows.length
-    ? `<table><thead><tr><th>Company</th><th>Store</th><th>From</th><th>To</th><th>Certificate</th></tr></thead><tbody>${rows}</tbody></table><p>A certificate for work that is still going on is dated to today.</p>`
+  return `<main class="profile-main"><h1>${esc(title)}</h1><p>${esc(intro)}</p>${list.rows.length
+    ? `<div class="directory-table"><table><thead><tr><th>Company</th><th>Store</th><th>From</th><th>To</th><th>Certificate</th></tr></thead><tbody>${rows}</tbody></table></div><p>A certificate for work that is still going on is dated to today.</p>`
     : `<p>${esc(empty)}</p>`}</main>`;
 }
 const entryJson = (r: CertificateEntry) => ({ assignmentId: r.assignmentId, company: r.company, store: r.store, startDate: r.startDate, endDate: r.endDate, until: r.until, ongoing: r.ongoing });
 
 function detailHtml(row: CertificateEntry): string {
-  return `<main><h1>Experience certificate</h1><dl><dt>Company</dt><dd>${esc(row.company)}</dd><dt>Store</dt><dd>${esc(row.store)}</dd><dt>From</dt><dd>${esc(longDate(row.startDate))}</dd><dt>To</dt><dd>${esc(row.ongoing ? "Still working" : longDate(row.until))}</dd></dl><p><a href="${esc(`${OWN_CERTIFICATES_PATH}/${row.assignmentId}.pdf`)}">Certificate (PDF)</a></p><p><a href="${OWN_CERTIFICATES_PATH}">Back to your experience certificates</a></p></main>`;
+  return `<main class="profile-main"><h1>Experience certificate</h1><dl><dt>Company</dt><dd>${esc(row.company)}</dd><dt>Store</dt><dd>${esc(row.store)}</dd><dt>From</dt><dd>${esc(longDate(row.startDate))}</dd><dt>To</dt><dd>${esc(row.ongoing ? "Still working" : longDate(row.until))}</dd></dl><p><a href="${esc(`${OWN_CERTIFICATES_PATH}/${row.assignmentId}.pdf`)}">Certificate (PDF)</a></p><p><a href="${OWN_CERTIFICATES_PATH}">Back to your experience certificates</a></p></main>`;
 }
 
 function staffDetailHtml(name: string | null, personId: string, row: CertificateEntry): string {
   const company = esc(row.company);
-  return `<main><h1>Experience certificate</h1><p>Certificate of appreciation for ${esc(name ?? "this person")}.</p><dl><dt>Company</dt><dd>${company}</dd><dt>Store</dt><dd>${esc(row.store)}</dd><dt>From</dt><dd>${esc(longDate(row.startDate))}</dd><dt>To</dt><dd>${esc(row.ongoing ? "Still working" : longDate(row.until))}</dd></dl><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}/${row.assignmentId}.pdf`)}">Certificate (PDF)</a></p><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}?person=${encodeURIComponent(personId)}`)}">Back to this person's experience certificates</a></p></main>`;
+  return `<main class="profile-main"><h1>Experience certificate</h1><p>Certificate of appreciation for ${esc(name ?? "this person")}.</p><dl><dt>Company</dt><dd>${company}</dd><dt>Store</dt><dd>${esc(row.store)}</dd><dt>From</dt><dd>${esc(longDate(row.startDate))}</dd><dt>To</dt><dd>${esc(row.ongoing ? "Still working" : longDate(row.until))}</dd></dl><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}/${row.assignmentId}.pdf`)}">Certificate (PDF)</a></p><p><a href="${esc(`${STAFF_CERTIFICATES_PATH}?person=${encodeURIComponent(personId)}`)}">Back to this person's experience certificates</a></p></main>`;
 }
 
 /** Handles the certificate paths; false for any other path. `viewer` is the signed-in person, if any. */
@@ -108,6 +108,7 @@ export async function handleCertificates(req: IncomingMessage, res: ServerRespon
   const list = await service.own(person);
   if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", rows: list.rows.map(entryJson) });
   writeHtml(res, 200, pageDocument("Your experience certificates", listHtml("Your experience certificates", "A certificate of appreciation for each store you worked at through StudentHub.", list,
-    id => `${OWN_CERTIFICATES_PATH}/${id}.pdf`, "You have no store assignments yet. A certificate becomes available once you start working at a store.")), { "cache-control": "no-store" });
+    id => `${OWN_CERTIFICATES_PATH}/${id}.pdf`, "You have no store assignments yet. A certificate becomes available once you start working at a store.",
+    id => `${OWN_CERTIFICATES_PATH}/${id}`)), { "cache-control": "no-store" });
   return true;
 }

@@ -179,7 +179,7 @@ test("ID_ACCEPT_NORMAL staff find who needs a card, issue a batch all or nothing
   const saved = await call("staff", PAGE, { method: "POST", accept: "text/html", form: issue("issue", ["omar", "alia", "badr"]) });
   assert.equal(saved.status, 200);
   const printLink = `${PRINT}?${new URLSearchParams([["person", who.omar], ["person", who.alia], ["person", who.badr]]).toString()}`;
-  assert.ok(html(saved).includes(`<main><h1>Saved</h1><p>3 cards issued, valid until 1990-09-15.</p><p><a href="${esc(printLink)}">Download these cards to print (PDF)</a></p>`));
+  assert.ok(html(saved).includes(`<main class="profile-main"><h1>Saved</h1><p>3 cards issued, valid until 1990-09-15.</p><p><a href="${esc(printLink)}">Download these cards to print (PDF)</a></p>`));
   assert.deepEqual(await events(), [["omar", "issued", "1990-09-15"], ["alia", "issued", "1990-09-15"], ["badr", "issued", "1990-09-15"]]);
   const issued = await list(call, "issued");
   assert.equal(issued.total, 3);
