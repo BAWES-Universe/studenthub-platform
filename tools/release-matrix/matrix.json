@@ -1665,8 +1665,8 @@
       ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "dormant consent-aware event bus and /platform/events built with every sink off (comms lane, 2026-12-19); enabling stays gated on decisions D-OP1 and D5; built closes when the review cites this PR at its head"
+          "state": "done",
+          "evidence": "PR #1129 at 829db7c2 (dormant: every sink off, no consent records; landed in train 33 #1130). Enabling a sink stays gated on decisions D-OP1 and D5"
         },
         "verified": {
           "state": "open"
