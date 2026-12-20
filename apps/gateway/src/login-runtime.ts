@@ -306,7 +306,7 @@ export function createRuntimeLoginFromEnv(
   const payContractArea = wirePayContracts(settings, access.services);
   const billingArea = wireBilling(settings, access.services, env);
   const workArea = wireWork(settings, access.services, { enabled: workLaneEnabled(env.WORK_LANE_ENABLED) });
-  const ops = wireOps(settings, access.services, organizationArea.services, workArea.services.work ? workExportKinds(workArea.services.work) : []);
+  const ops = wireOps(settings, access.services, organizationArea.services, workArea.services.work ? workExportKinds(workArea.services.work) : [], env);
   const recruitArea = wireRecruit(settings, access.services, recruitPlacementPort(workArea.services.work));
   const accessLane = wireAccessLane(settings, access.services, env);
   // SHU-457: every reader of the login store's sessions gets the bound T check.

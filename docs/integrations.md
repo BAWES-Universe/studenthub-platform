@@ -20,8 +20,8 @@ The JSON file at `deploy/coolify/integration-register.json` is the source of tru
 | INT-14 | SMTP mail transport | SHU-189 | rotate-revoke | keep |
 | INT-15 | Ipstack geolocation | SHU-199 | rotate-revoke | pending |
 | INT-16 | Google Maps and Places | SHU-199 | operator-check | keep |
-| INT-17 | Mixpanel | SHU-199 | db-state-unknown | pending |
-| INT-18 | Segment | SHU-199 | db-state-unknown | pending |
+| INT-17 | Mixpanel | SHU-199 | db-state-unknown | replace |
+| INT-18 | Segment | SHU-199 | db-state-unknown | replace |
 | INT-19 | Staff-configured outbound webhooks | SHU-190 | db-state-unknown | keep |
 | INT-20 | Legacy Sentry | SHU-90 | rotate-revoke | keep |
 | INT-21 | Slack logging and reports | SHU-198 | rotate-revoke | replace |

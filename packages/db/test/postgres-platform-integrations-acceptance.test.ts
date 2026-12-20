@@ -32,7 +32,7 @@ const NOT_FOUND_JSON = '{"ok":false,"error":"not_found"}';
 // The page's words, pinned as literal text.
 const PLAN = { keep: "Keep", replace: "Replace", drop: "Drop", pending: "Waiting for a decision" } as const;
 const CREDENTIALS = { "rotate-revoke": "Rotate or revoke before the move", "operator-check": "An operator checks it", "db-state-unknown": "Kept in the old database, not yet checked", none: "No credential" } as const;
-const COUNTS = { keep: 7, replace: 6, drop: 7, pending: 7 } as const;
+const COUNTS = { keep: 7, replace: 8, drop: 7, pending: 5 } as const;
 
 interface DeployEntry { id: string; name: string; owner: string; owner_cards: string[]; credential_names: string[]; rotation_state: keyof typeof CREDENTIALS; disposition: keyof typeof PLAN; notes: string }
 const deploy = (JSON.parse(readFileSync(new globalThis.URL("../../../../deploy/coolify/integration-register.json", import.meta.url), "utf8")) as { integrations: DeployEntry[] }).integrations;

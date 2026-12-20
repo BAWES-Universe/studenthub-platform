@@ -31,8 +31,8 @@ This is synthetic evidence that the Integrations, Operations and Events pages wo
      - No word in a table heading, a table cell, a caption or a field list breaks across lines. This is measured word by word on the text's line boxes, so a cell may still wrap between words. A break right after a hyphen is a normal break, so each part of a hyphenated word is measured on its own ("headless-" and "browser"); a break inside either part still fails.
      - A screenshot is kept for each.
    - **`integrations-to-entry`:**
-     - Segment's row reads "Waiting for a decision".
-     - "View Segment" opens its entry, which says it is waiting for a decision.
+     - Mixpanel's and Segment's rows read "Replace" (PostHog replaces them), and AWS MediaConvert's reads "Waiting for a decision".
+     - "View AWS MediaConvert" opens its entry, which says it is waiting for a decision.
      - "Back to integrations" returns, and "Operations" opens Operations.
    - **`operations-to-job`:**
      - The heartbeat row reads "Never run" and "None" on the fresh database.
@@ -41,8 +41,8 @@ This is synthetic evidence that the Integrations, Operations and Events pages wo
    - **`events-preview-to-integration`:**
      - The page says "Analytics is off." and has no form.
      - The "Candidate Profile Created" link opens its preview.
-     - The preview carries identifiers only (`event`, `occurredAt`, `subjectId`), and both Segment and Mixpanel read "Not sent: this service is off".
-     - Mixpanel's "INT-17" link opens its integration entry.
+     - The preview carries identifiers only (`event`, `occurredAt`, `subjectId`), and PostHog reads "Not sent: this service is off".
+     - PostHog's "INT-17" link (in its Replaces cell) opens Mixpanel's integration entry.
    - **`events-keyboard`:** Tab from the top of Events reaches the preview link, and Enter opens the same preview, with the same checks.
    - **`refused-not-found`:**
      - Operator staff and a candidate each get a 404 for the register, Segment's entry, Operations, Events and the preview.

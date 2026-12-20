@@ -12,7 +12,7 @@ const expected = [
   ["INT-07", "rotate-revoke", "replace"], ["INT-08", "none", "drop"], ["INT-09", "operator-check", "drop"],
   ["INT-10", "operator-check", "drop"], ["INT-11", "rotate-revoke", "pending"], ["INT-12", "rotate-revoke", "keep"],
   ["INT-13", "operator-check", "replace"], ["INT-14", "rotate-revoke", "keep"], ["INT-15", "rotate-revoke", "pending"],
-  ["INT-16", "operator-check", "keep"], ["INT-17", "db-state-unknown", "pending"], ["INT-18", "db-state-unknown", "pending"],
+  ["INT-16", "operator-check", "keep"], ["INT-17", "db-state-unknown", "replace"], ["INT-18", "db-state-unknown", "replace"],
   ["INT-19", "db-state-unknown", "keep"], ["INT-20", "rotate-revoke", "keep"], ["INT-21", "rotate-revoke", "replace"],
   ["INT-22", "rotate-revoke", "drop"], ["INT-23", "rotate-revoke", "pending"], ["INT-24", "rotate-revoke", "drop"],
   ["INT-25", "operator-check", "drop"], ["INT-26", "none", "keep"], ["INT-27", "rotate-revoke", "replace"],
