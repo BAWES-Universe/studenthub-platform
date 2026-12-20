@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { advisoryLocks, lockTotalsRead, SHORT_LOCK_LIMITS_SQL, type TotalsReadFailure } from "./helpers/totals-read-under-lock.js";
 
 // M-5 pay history through the operator CLI (`payhistory`): legacy transfers, their lines and a
 // sub-company child, on synthetic rows shaped like the legacy `transfer`, `transfer_candidate` and
@@ -74,7 +75,8 @@ async function isolated(t: TestContext) {
 }
 
 /** A staging-marked target, a refresh report with mirror provenance, the CLI's deps, and the files it wrote. */
-async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>) {
+async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>,
+  opts: { wrap?: (target: WriteTarget) => WriteTarget; limits?: () => string } = {}) {
   const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m5pay-dry-run-"));
   const generation = randomUUID(), lock = path.join(dir, "lock");
@@ -98,7 +100,10 @@ async function harness(db: IsolatedImportDatabase & { operator: string }, source
       return q.includes("COUNT(*)") ? [{ n: rows.length }] : rows;
     } }),
     // Every CLI connection is to this test's own database, or the run fails.
-    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), operator, null),
+    target: (e) => {
+      const target = postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), operator, null, opts.limits?.() ?? WRITER_SESSION_LIMITS_SQL);
+      return opts.wrap ? opts.wrap(target) : target;
+    },
     provenance: () => ({ head: revision, clean: true, artifact }),
     now: () => new Date(NOW),
     log: () => undefined,
@@ -144,6 +149,8 @@ test("M-5 pay history dry run: payhistory writes the planned transfers whole int
       totalsAgree: true, storeMatchesPlan: true, sourceComplete: false,
     });
     assert.deepEqual([c.complete, c.clean], [true, false]);
+    assert.deepEqual(c.legacyTotals, { keys: 2, matching: 2, gaps: { "held:lines_held": 1 }, unexplained: 0, unreadable: 0, excluded: { transfers: 0, lines: 1 },
+      orphanLines: 0, unusable: { transfers: 0, lines: 0 }, clean: true }, "legacy's own totals (readLegacyPayTotals) match the read model's (PostgresLegacyPayTotalsReads); held transfer 200 is a named gap");
 
     // The read model holds exactly the plan, as persisted: transfers, the child under its parent, lines under their parent.
     const { rows: transfers } = await pool.query("SELECT legacy_ref, org_id, legacy_status, candidate_total::text, company_total::text, source FROM legacy_pay_history_transfers ORDER BY legacy_ref");
@@ -185,6 +192,8 @@ test("M-5 pay history dry run: payhistory writes the planned transfers whole int
     assert.deepEqual([changed.receipt.payHistory!.reconciliation.transfers.changed, changed.receipt.payHistory!.reconciliation.lines.amountDiffers,
       changed.receipt.payHistory!.reconciliation.storeMatchesPlan], [1, 1, false]);
     assert.deepEqual(changed.report().write.conflicts.map((x: { legacyRef: string }) => x.legacyRef), ["lht:100"]);
+    assert.deepEqual([changed.receipt.payHistory!.legacyTotals.matching, changed.receipt.payHistory!.legacyTotals.unexplained, changed.receipt.payHistory!.legacyTotals.clean], [1, 1, false],
+      "the conflicting transfer's key no longer matches legacy's totals and stays unexplained");
     assert.deepEqual(await readModel(), held, "row for row, nothing overwritten");
     assert.deepEqual(await digests(), after);
 
@@ -201,4 +210,24 @@ test("M-5 pay history dry run: payhistory writes the planned transfers whole int
   } finally {
     await h.close();
   }
+});
+
+test("M-5 pay history totals read failures on the real writer session: a read error the reader rolls back fails m5pay.totals with the writer still held, and a writer terminated during the read fails m4.writerLost", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  let mode: TotalsReadFailure | null = null;
+  const h = await harness(db, legacy, {
+    wrap: lockTotalsRead(pool, () => mode, "payHistoryTotals", "legacy_pay_history_transfers"),
+    limits: () => mode === "recovered" ? SHORT_LOCK_LIMITS_SQL : WRITER_SESSION_LIMITS_SQL,
+  });
+  try {
+    for (const [m, code] of [["recovered", "m5pay.totals"], ["lost", "m4.writerLost"]] as const) {
+      mode = m;
+      const failed = await h.run();
+      assert.deepEqual([failed.exit, failed.receipt.status, failed.receipt.code, failed.receipt.payHistory], [1, "failed", code, undefined], m);
+      assert.equal(await advisoryLocks(pool), 0, `${m}: no writer lock is left held`);
+    }
+    mode = null;
+    const after = await h.run();
+    assert.deepEqual([after.exit, after.receipt.status, after.receipt.payHistory!.legacyTotals.clean], [0, "ok", true], "a plain re-run reads the totals and completes");
+  } finally { await h.close(); }
 });

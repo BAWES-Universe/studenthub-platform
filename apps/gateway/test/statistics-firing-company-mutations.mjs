@@ -9,7 +9,7 @@ const suite = fileURLToPath(new URL("test/statistics-firing-company.test.js", di
 const hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
   ["serve first company", "FIRINGDET_INHERITS", "FIRINGDET_INHERITS missing company is not found", "const company = map?.companies.find(row => row.orgId === orgId);", "const company = map?.companies[0];"],
-  ["drop heading escape", "FIRINGDET_SHOW", "FIRINGDET_SHOW company heading is escaped", "return `<main><h1>${esc(company.name)}</h1>", "return `<main><h1>${company.name}</h1>"],
+  ["drop heading escape", "FIRINGDET_SHOW", "FIRINGDET_SHOW company heading is escaped", "return `<main class=\"profile-main\"><h1>${esc(company.name)}</h1>", "return `<main class=\"profile-main\"><h1>${company.name}</h1>"],
   ["leak companies", "FIRINGDET_SHOW", "FIRINGDET_SHOW JSON has only the selected company and map dates", "months: map.months, company });", "months: map.months, company, companies: map.companies });"],
   ["render spike form", "FIRINGDET_READONLY", "FIRINGDET_READONLY detail renders no spike email form or control", "pageDocument(company.name, firingCompanyHtml(map, company))", "pageDocument(company.name, firingsHtml(map))"],
   ["skip detail isStaff", "FIRINGDET_DENY", "FIRINGDET_DENY nonstaff detail is not found", "!person || !allowed ||", "!person || (!allowed && !firingDetail) ||"],

@@ -15,7 +15,7 @@ const cases = [
   ["serve the first row", "RECRUITERDET_INHERITS", "RECRUITERDET_INHERITS missing member is not found",
     "const member = page.staff.find(row => row.principalId === principalId);", "const member = page.staff[0];"],
   ["do not escape the heading", "RECRUITERDET_SHOW", "RECRUITERDET_SHOW member heading is escaped",
-    "return `<main><h1>${esc(member.name)}</h1>", "return `<main><h1>${member.name}</h1>"],
+    "return `<main class=\"profile-main\"><h1>${esc(member.name)}</h1>", "return `<main class=\"profile-main\"><h1>${member.name}</h1>"],
   ["leak totals in JSON", "RECRUITERDET_SHOW", "RECRUITERDET_SHOW JSON has only the member and range",
     "today: page.today, member });", "today: page.today, member, totals: page.totals });"],
   ["ignore the query range", "RECRUITERDET_INHERITS", "RECRUITERDET_INHERITS query range reaches recruiters unchanged",

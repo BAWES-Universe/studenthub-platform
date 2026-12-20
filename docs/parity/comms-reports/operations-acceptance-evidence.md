@@ -59,8 +59,9 @@ The plan was proposed on #393 (comment 7479737046), and GPT Dot amended it (7480
 9. **Still needed:**
    - legacy parity of each counter against the legacy staff dashboard on real rows;
    - the real data shape;
-   - a real browser check;
    - the operator's sign-off for the release row.
+
+The real-browser check of this page is in `comms-reports-browser-evidence.md`.
 
 ## Output and run
 

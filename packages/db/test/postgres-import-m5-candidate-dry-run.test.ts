@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { advisoryLocks, lockTotalsRead, SHORT_LOCK_LIMITS_SQL, type TotalsReadFailure } from "./helpers/totals-read-under-lock.js";
 
 // M-5 candidate hours through the operator CLI (`candidatework`): legacy candidates' placements, work
 // sessions, employer decisions and day totals, on synthetic rows shaped like the legacy `candidate`,
@@ -77,7 +78,8 @@ async function isolated(t: TestContext) {
 }
 
 /** A staging-marked target (or, with `otherTarget`, a run naming another target), a refresh report with mirror provenance, the CLI's deps, and the files it wrote. */
-async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false) {
+async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false,
+  opts: { wrap?: (target: WriteTarget) => WriteTarget; limits?: () => string } = {}) {
   const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m5cand-dry-run-"));
   // Its removal is registered as soon as it exists, before the marker is read or any file is written.
@@ -106,7 +108,10 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
       return table === shrink ? rows.slice(1) : rows;
     } }),
     // Every CLI connection is to this test's own database, or the run fails.
-    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), operator, null),
+    target: (e) => {
+      const target = postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), operator, null, opts.limits?.() ?? WRITER_SESSION_LIMITS_SQL);
+      return opts.wrap ? opts.wrap(target) : target;
+    },
     provenance: () => ({ head: revision, clean: true, artifact }),
     now: () => new Date(NOW),
     log: () => undefined,
@@ -154,6 +159,8 @@ test("M-5 candidate hours dry run: candidatework resolves people by their link a
     assert.deepEqual(counts("work_decisions"), [2, 2, 0, 0, 0, 0, 0, 0, 0], "decisions: the hour's feedback and the day feedback written");
     assert.deepEqual(c.days, { compared: 2, notCompared: 1, drift: {}, clean: true }, "1001's two days match legacy totals; 1002's day is not compared");
     assert.deepEqual([c.complete, c.clean], [true, false], "nothing unexplained, but skipped rows keep it from clean");
+    assert.deepEqual(c.legacyTotals, { keys: 4, matching: 4, gaps: { no_person: 1, no_store: 1 }, unexplained: 0, unreadable: 0, unusable: 0, clean: true },
+      "legacy's own hour totals (readLegacyHours) match the imported sessions' (PostgresWorkLegacyHoursTotals); the two skipped hours are named gaps");
 
     // The work tables hold exactly the plan, for the linked person at the mapped store.
     const { rows: placements } = await pool.query("SELECT person_principal_id, org_id, store_id::text, to_char(start_date,'YYYY-MM-DD') AS start_date, end_date, source FROM work_assignments");
@@ -186,6 +193,8 @@ test("M-5 candidate hours dry run: candidatework resolves people by their link a
     assert.deepEqual([changed.exit, changed.receipt.status], [3, "incomplete"]);
     assert.equal(changed.receipt.candidateWork!.tables.work_sessions.conflicts, 1);
     assert.deepEqual(changed.report().tables.work_sessions.conflicts, [`cwh:${H1}`]);
+    assert.deepEqual([changed.receipt.candidateWork!.legacyTotals.matching, changed.receipt.candidateWork!.legacyTotals.unexplained, changed.receipt.candidateWork!.legacyTotals.clean], [3, 1, false],
+      "the conflicting session's key no longer matches legacy's hour totals and stays unexplained");
     assert.equal(changed.receipt.candidateWork!.days.clean, false, "the held session's day no longer matches legacy");
     assert.deepEqual(await work(), held, "row for row, nothing overwritten");
     assert.deepEqual(await digests(), after);
@@ -224,3 +233,41 @@ test("M-5 candidate hours dry run refusals: a run naming another target, and a s
     } finally { await h.close(); }
   }
 });
+
+test("M-5 candidate hours totals read failures on the real writer session: a read error the reader rolls back fails m5.candidate.totals with the writer still held, and a writer terminated during the read fails m4.writerLost", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  let mode: TotalsReadFailure | null = null;
+  const h = await harness(t, db, () => legacy(), false, {
+    wrap: lockTotalsRead(pool, () => mode, "candidateWorkTotals", "work_sessions"),
+    limits: () => mode === "recovered" ? SHORT_LOCK_LIMITS_SQL : WRITER_SESSION_LIMITS_SQL,
+  });
+  try {
+    for (const [m, code] of [["recovered", "m5.candidate.totals"], ["lost", "m4.writerLost"]] as const) {
+      mode = m;
+      const failed = await h.run();
+      assert.deepEqual([failed.exit, failed.receipt.status, failed.receipt.code, failed.receipt.candidateWork], [1, "failed", code, undefined], m);
+      assert.equal(await advisoryLocks(pool), 0, `${m}: no writer lock is left held`);
+    }
+    mode = null;
+    const after = await h.run();
+    assert.deepEqual([after.exit, after.receipt.status, after.receipt.candidateWork!.legacyTotals.clean], [0, "ok", true], "a plain re-run reads the totals and completes");
+  } finally { await h.close(); }
+});
+
+test("M-5 candidate hours dry run, paused candidate: a placement the store refuses holds its sessions as placement_not_accepted, and the totals name them as that gap rather than unexplained", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  // A paused person gets no current placement (the work store refuses it as paused), so the run sends none of their sessions.
+  await pool.query("INSERT INTO account_pauses (id, principal_id, paused_by, reason, suspended_grants, suspended_stores) VALUES ($1, $2, $3, 'Synthetic pause', '[]', '[]')",
+    [randomUUID(), db.person, "c".repeat(64)]);
+  const h = await harness(t, db, () => legacy());
+  try {
+    const run = await h.run();
+    const c = run.receipt.candidateWork!;
+    assert.deepEqual([c.tables.work_assignments.refused, c.tables.work_assignments.inserted, c.tables.work_sessions.inserted], [{ paused: 1 }, 0, 0]);
+    assert.deepEqual(c.tables.work_sessions.issues, { no_person: 1, no_store: 1, placement_not_accepted: 2 });
+    assert.deepEqual([c.legacyTotals.unexplained, c.legacyTotals.unreadable, c.legacyTotals.clean], [0, 0, true], "every hour not imported is a named gap");
+    assert.deepEqual(c.legacyTotals.gaps, { no_person: 1, no_store: 1, "held:placement_not_accepted": 2 });
+    assert.deepEqual([run.exit, run.receipt.status, c.complete], [0, "ok", true], "an explained skip does not fail the totals");
+  } finally { await h.close(); }
+});
+
