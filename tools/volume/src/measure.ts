@@ -20,7 +20,10 @@ export interface RouteResult {
   readonly name: string; readonly path: string; readonly persona: Persona; readonly status: number; readonly cache: string | null; readonly bytes: number;
   /** The page's first heading, so the report shows which page answered (a refusal page is not a measurement). */
   readonly heading: string;
+  /** Timed answers (2xx only), and the times; 0 ms when no answer was timed. */
   readonly samples: number; readonly p50Ms: number; readonly p95Ms: number; readonly maxMs: number;
+  /** Answers that were not 2xx (an error page is not a measurement), never timed, and their statuses. */
+  readonly failures: number; readonly failedStatuses: readonly number[];
   /** Rows, at measuring time, in each table the route's stores read. */
   readonly tableRows: Record<string, number>;
   /** SQL statements per request, and the slowest three statements by total time (text cut to 600 characters). */
@@ -134,28 +137,30 @@ export async function measurePages(url: string, options: MeasureOptions = {}): P
       const body = await res.arrayBuffer();
       const took = performance.now() - at;
       const h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/.exec(Buffer.from(body).toString("utf8"))?.[1] ?? "";
-      return { took, status: res.status, cache: res.headers.get("cache-control"), bytes: body.byteLength, heading: h1.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim().slice(0, 120) };
+      return { took, ok: res.ok, status: res.status, cache: res.headers.get("cache-control"), bytes: body.byteLength, heading: h1.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim().slice(0, 120) };
     };
     const results: RouteResult[] = [];
     for (const route of routes) {
       for (let i = 0; i < warmup; i++) if ((await get(route)).took > budgetMs / 3) break;
       timer.take();
-      const samples: number[] = [];
-      let last = { status: 0, cache: null as string | null, bytes: 0, heading: "" };
+      const samples: number[] = [], failedStatuses = new Set<number>();
+      let last = { status: 0, cache: null as string | null, bytes: 0, heading: "" }, failures = 0, spent = 0;
       for (let i = 0; i < iterations; i++) {
-        const r = await get(route); samples.push(r.took); last = r;
-        if (samples.length >= 3 && samples.reduce((a, b) => a + b, 0) >= budgetMs) break;
+        const r = await get(route); last = r; spent += r.took;
+        if (r.ok) samples.push(r.took); else { failures++; failedStatuses.add(r.status); }
+        if (i + 1 >= 3 && spent >= budgetMs) break;
       }
+      const timed = (quantile: number) => samples.length ? ms(percentile(samples, quantile)) : 0;
       const statements = [...timer.take().entries()].map(([sql, s]) => ({ sql, calls: s.calls, totalMs: ms(s.totalMs), maxMs: ms(s.maxMs) }));
       const calls = statements.reduce((sum, s) => sum + s.calls, 0);
       const result: RouteResult = {
         name: route.name, path: route.path, persona: route.persona, status: last.status, cache: last.cache, bytes: last.bytes, heading: last.heading, samples: samples.length,
-        p50Ms: ms(percentile(samples, 0.5)), p95Ms: ms(percentile(samples, 0.95)), maxMs: ms(Math.max(...samples)),
+        p50Ms: timed(0.5), p95Ms: timed(0.95), maxMs: samples.length ? ms(Math.max(...samples)) : 0, failures, failedStatuses: [...failedStatuses].sort((a, b) => a - b),
         tableRows: Object.fromEntries(route.reads.filter((t, i, all) => all.indexOf(t) === i).map((t) => [t, counts[t]!])),
-        queriesPerRequest: Math.round((calls / samples.length) * 10) / 10,
+        queriesPerRequest: Math.round((calls / (samples.length + failures)) * 10) / 10,
         slowest: statements.sort((a, b) => b.totalMs - a.totalMs).slice(0, 3),
       };
-      log(`${route.name} ("${result.heading}"): ${result.status}, p50 ${result.p50Ms} ms, p95 ${result.p95Ms} ms, ${result.queriesPerRequest} statements a request`);
+      log(`${route.name} ("${result.heading}"): ${result.status}, p50 ${result.p50Ms} ms, p95 ${result.p95Ms} ms, ${result.queriesPerRequest} statements a request${failures ? `, ${failures} FAILED (${result.failedStatuses.join(", ")})` : ""}`);
       results.push(result);
     }
     return results;

@@ -29,15 +29,20 @@ one synthetic run of it on a local machine. It names the pages that run found sl
    database.
    - Each route gets 3 unmeasured reads, then 30 measured reads, one at a time. A sample runs from sending the request
      to having read the whole body.
-   - A route stops early once it has 3 samples and its measured reads have taken 60 s in all.
+   - A route stops early once it has 3 measured reads and they have taken 60 s in all.
+   - Only 2xx answers are timed. Any other answer is counted as a failure with its status, and the report marks the
+     route FAILED instead of giving it a time.
    - While a route is measured, pg's `Client.query` is wrapped in this process only. That times every SQL statement the
      gateway runs, so each page names its slowest statements.
    - The report gives each route's status, first heading, p50, p95, max, statements per request and page size, plus
      the row count of each table its stores read.
    - Pages with p95 at or over 1,000 ms are marked SLOW. Pages at or over 300 ms are marked watch.
    - `run.ts` creates the database, seeds it, measures and writes `report.json` and `report.md`. It drops the
-     database in every case.
-   - It refuses any `DATABASE_URL` host other than localhost, 127.0.0.1, ::1 or the CI service name `postgres`.
+     database whenever the run ends normally or fails. A run that is killed (Ctrl-C, SIGKILL, a lost container)
+     cannot, and its `volume_x5_*` database is left behind: drop it by hand. `--help` says the same.
+   - It refuses any `DATABASE_URL` host other than localhost, 127.0.0.1, ::1 (bracketed or not) or the CI service name
+     `postgres`. The pg driver also connects to a `host` query parameter, so the guard also refuses a `host`
+     parameter that is not a unix socket directory, any `hostaddr`, and an empty host (which falls back to PGHOST).
    - `--after-seed` runs extra SQL before measuring, for example a candidate index. A report from such a run says at
      its top that it is not the plain measurement.
 
@@ -58,10 +63,16 @@ Shape of the seeded data, from the ids, which are deterministic:
 - Recruit has 6,000 requests, with 30,000 pipeline cards and 30,000 invitations.
 
 Rows seeded (865,915 in all): catalogue_items 1, organizations 801, organization_profiles 800, organization_stores 2,400,
-principals 40,002, person_profiles 40,000, legacy_account_links 40,000, candidate_profile_records 30,000,
-pay_contracts 24,000, work_assignments 24,000, work_sessions 387,511, work_decisions 60,000, pay_transfers 7,200,
+principals 40,002, grants 4, person_profiles 40,000, legacy_account_links 40,000, candidate_profile_records 30,000,
+pay_contracts 24,000, work_assignments 24,000, work_sessions 387,507, work_decisions 60,000, pay_transfers 7,200,
 pay_transfer_lines 72,000, transfer_invoice 6,400, legacy_pay_history_transfers 4,800, legacy_pay_history_lines 60,000,
 recruit_requests 6,000, recruit_pipeline_cards 30,000, recruit_invitations 30,000.
+
+The runs below were made before the plan counted the 4 grants. They wrote 387,511 sessions and 865,919 rows in all.
+Four sessions more or less does not change any timing.
+
+At very small scales, each contracted person's newest session is pending and never decided. So the plan needs at
+least `contracts + max(decisions, heavySessions)` sessions, and it refuses a smaller scale (0.00025 is refused).
 
 Pay appears twice on purpose. The imported legacy pay history is what /pay shows from day one. The native transfers are
 what the finance pages show once the new system has run as long as legacy did.
