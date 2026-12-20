@@ -154,6 +154,8 @@ test("M-5 candidate hours dry run: candidatework resolves people by their link a
     assert.deepEqual(counts("work_decisions"), [2, 2, 0, 0, 0, 0, 0, 0, 0], "decisions: the hour's feedback and the day feedback written");
     assert.deepEqual(c.days, { compared: 2, notCompared: 1, drift: {}, clean: true }, "1001's two days match legacy totals; 1002's day is not compared");
     assert.deepEqual([c.complete, c.clean], [true, false], "nothing unexplained, but skipped rows keep it from clean");
+    assert.deepEqual(c.legacyTotals, { keys: 4, matching: 4, gaps: { no_person: 1, no_store: 1 }, unexplained: 0, unreadable: 0, unusable: 0, clean: true },
+      "legacy's own hour totals (readLegacyHours) match the imported sessions' (PostgresWorkLegacyHoursTotals); the two skipped hours are named gaps");
 
     // The work tables hold exactly the plan, for the linked person at the mapped store.
     const { rows: placements } = await pool.query("SELECT person_principal_id, org_id, store_id::text, to_char(start_date,'YYYY-MM-DD') AS start_date, end_date, source FROM work_assignments");
@@ -186,6 +188,8 @@ test("M-5 candidate hours dry run: candidatework resolves people by their link a
     assert.deepEqual([changed.exit, changed.receipt.status], [3, "incomplete"]);
     assert.equal(changed.receipt.candidateWork!.tables.work_sessions.conflicts, 1);
     assert.deepEqual(changed.report().tables.work_sessions.conflicts, [`cwh:${H1}`]);
+    assert.deepEqual([changed.receipt.candidateWork!.legacyTotals.matching, changed.receipt.candidateWork!.legacyTotals.unexplained, changed.receipt.candidateWork!.legacyTotals.clean], [3, 1, false],
+      "the conflicting session's key no longer matches legacy's hour totals and stays unexplained");
     assert.equal(changed.receipt.candidateWork!.days.clean, false, "the held session's day no longer matches legacy");
     assert.deepEqual(await work(), held, "row for row, nothing overwritten");
     assert.deepEqual(await digests(), after);

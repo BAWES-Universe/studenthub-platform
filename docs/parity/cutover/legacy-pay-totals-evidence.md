@@ -119,3 +119,13 @@ Afterwards, no `pay_totals_acceptance_%` database is left.
 
 The importer lane wires this comparison into the CLI receipt and owns the plan line. Slice B, candidate hours, is
 separate.
+
+## Wired into `m4 payhistory`
+
+The operator CLI (`tools/legacy-import/src/m4-cli.ts`) now runs this comparison on every `payhistory` run, on the writer session and only while the run still holds the writer lock, after its own read-back. The importer's reasons passed in are the plan's held transfers.
+
+- The receipt's `legacyTotals` holds counts only, never a key, id, amount or time. The private report on the staging host holds the whole comparison.
+- A key unexplained or unreadable makes the run not `complete` (exit 3). `clean` also needs the comparison clean.
+- A failed totals read fails the run `m5pay.totals`, or `m4.writerLost` if the writer was lost.
+- Tests: the operator CLI unit tests (`tools/legacy-import/test/m4-cli.test.ts`) cover a matching run, an unexplained difference and a failed read. The isolated dry run through the CLI asserts the totals match on the first run and stay unexplained after a changed legacy row is held as a conflict. The M-7 restart-safety suite still converges.
+

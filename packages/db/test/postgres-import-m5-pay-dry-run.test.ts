@@ -144,6 +144,8 @@ test("M-5 pay history dry run: payhistory writes the planned transfers whole int
       totalsAgree: true, storeMatchesPlan: true, sourceComplete: false,
     });
     assert.deepEqual([c.complete, c.clean], [true, false]);
+    assert.deepEqual(c.legacyTotals, { keys: 2, matching: 2, gaps: { "held:lines_held": 1 }, unexplained: 0, unreadable: 0, excluded: { transfers: 0, lines: 1 },
+      orphanLines: 0, unusable: { transfers: 0, lines: 0 }, clean: true }, "legacy's own totals (readLegacyPayTotals) match the read model's (PostgresLegacyPayTotalsReads); held transfer 200 is a named gap");
 
     // The read model holds exactly the plan, as persisted: transfers, the child under its parent, lines under their parent.
     const { rows: transfers } = await pool.query("SELECT legacy_ref, org_id, legacy_status, candidate_total::text, company_total::text, source FROM legacy_pay_history_transfers ORDER BY legacy_ref");
@@ -185,6 +187,8 @@ test("M-5 pay history dry run: payhistory writes the planned transfers whole int
     assert.deepEqual([changed.receipt.payHistory!.reconciliation.transfers.changed, changed.receipt.payHistory!.reconciliation.lines.amountDiffers,
       changed.receipt.payHistory!.reconciliation.storeMatchesPlan], [1, 1, false]);
     assert.deepEqual(changed.report().write.conflicts.map((x: { legacyRef: string }) => x.legacyRef), ["lht:100"]);
+    assert.deepEqual([changed.receipt.payHistory!.legacyTotals.matching, changed.receipt.payHistory!.legacyTotals.unexplained, changed.receipt.payHistory!.legacyTotals.clean], [1, 1, false],
+      "the conflicting transfer's key no longer matches legacy's totals and stays unexplained");
     assert.deepEqual(await readModel(), held, "row for row, nothing overwritten");
     assert.deepEqual(await digests(), after);
 

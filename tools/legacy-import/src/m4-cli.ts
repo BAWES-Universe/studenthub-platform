@@ -120,7 +120,10 @@ import { M5_STAFF_REVISION, M5_STAFF_TABLES, M5InputError, planStaffWork, readM5
   type StaffMatcher, type StaffUnresolved, type StaffWorkOutcome } from "./m5-staff.js";
 import { CANDIDATE_LINK_SQL, M5_CANDIDATE_REVISION, M5_CANDIDATE_TABLES, M5CandidateInputError, STORE_MAP_SQL, candidateLookupIds, checkCandidateDays, planCandidateWork, readM5CandidateSources,
   runCandidateWork, type CandidateDayCounts, type CandidateLinkLookup, type CandidateWorkOutcome, type MappedStore, type StoreLookup } from "./m5-candidate.js";
-import { PostgresWorkImportStore } from "@studenthub/db/work";
+import { PostgresWorkImportStore, PostgresWorkLegacyHoursTotals } from "@studenthub/db/work";
+import { compareLegacyHours, readLegacyHours, type LegacyHoursReport, type StoredHoursTotals } from "../../../packages/work/src/index.js";
+import { PostgresLegacyPayTotalsReads } from "@studenthub/db/billing";
+import { compareLegacyPayTotals, readLegacyPayTotals, type LegacyPayTotalsReport, type StoredPayTotals } from "@studenthub/billing";
 import { PostgresRecruitImportStore } from "@studenthub/db/recruit";
 import { readRecruitSources, recruitLookupIds, RecruitRunInputError, RECRUIT_RUN_REVISIONS, RECRUIT_SLICES, runRecruitChain, type RecruitOutcome, type RecruitStore } from "./recruit-run.js";
 import { catalogueKey, CATALOGUE_MAP_SQL, type FulltimerCatalogueTable } from "./recruit-fulltimers.js";
@@ -299,9 +302,25 @@ export interface PayHistoryCounts {
     readonly storeMatchesPlan: boolean;
     readonly sourceComplete: boolean;
   };
-  /** The store holds exactly this plan and the write refused nothing and met no conflict. */
+  /**
+   * The read model's totals against an independent reading of legacy's own rows (compareLegacyPayTotals), per legacy
+   * company, period and status: keys compared and matching, transfers per named gap reason, keys unexplained or
+   * unreadable, and whether it is clean. Never a key, id or amount.
+   */
+  readonly legacyTotals: {
+    readonly keys: number;
+    readonly matching: number;
+    readonly gaps: Readonly<Record<string, number>>;
+    readonly unexplained: number;
+    readonly unreadable: number;
+    readonly excluded: { readonly transfers: number; readonly lines: number };
+    readonly orphanLines: number;
+    readonly unusable: { readonly transfers: number; readonly lines: number };
+    readonly clean: boolean;
+  };
+  /** The store holds exactly this plan, the write refused nothing and met no conflict, and legacy's totals leave nothing unexplained or unreadable. */
   readonly complete: boolean;
-  /** Complete, and the plan covers the whole source (nothing held or unaccounted). */
+  /** Complete, the plan covers the whole source (nothing held or unaccounted), and the totals comparison is clean. */
   readonly clean: boolean;
 }
 
@@ -312,7 +331,23 @@ export interface CandidateWorkCounts {
   readonly tables: CandidateWorkOutcome["tables"];
   /** The day totals check against legacy `candidate_working_date`: days compared and not, drift per field. */
   readonly days: CandidateDayCounts;
+  /**
+   * The imported sessions' totals against an independent reading of legacy's own hour rows (compareLegacyHours), per
+   * legacy candidate, store, Kuwait month and status: keys compared and matching, rows per named gap or adjustment,
+   * keys unexplained or unreadable, and whether it is clean. Never a key, id or time.
+   */
+  readonly legacyTotals: {
+    readonly keys: number;
+    readonly matching: number;
+    readonly gaps: Readonly<Record<string, number>>;
+    readonly unexplained: number;
+    readonly unreadable: number;
+    readonly unusable: number;
+    readonly clean: boolean;
+  };
+  /** Every table strictly clean and the totals comparison clean. */
   readonly clean: boolean;
+  /** Nothing unexplained: no table has a missing, extra or held row, and legacy's totals leave nothing unexplained or unreadable. */
   readonly complete: boolean;
 }
 
@@ -571,6 +606,10 @@ export interface WriteTarget {
   companyMap(): (ids: readonly string[]) => Promise<PayCompanyMap>;
   /** The legacy pay history read model on the lock-holding session; only after claimWriter. */
   payHistory(): Pick<PostgresLegacyPayHistoryStore, "importTransfers" | "stored">;
+  /** The read model's totals per legacy company, period and status (PostgresLegacyPayTotalsReads), on the lock-holding session; only after claimWriter. */
+  payHistoryTotals(): () => Promise<readonly StoredPayTotals[]>;
+  /** The imported work sessions' totals per legacy candidate, store, month and status (PostgresWorkLegacyHoursTotals), on the lock-holding session; only after claimWriter. */
+  candidateWorkTotals(): () => Promise<readonly StoredHoursTotals[]>;
   /** Whether the recruit tables, their import keys, ticks, stories, id maps and the address key are migrated (RECRUIT_READY_SQL). */
   recruitReady(): Promise<boolean>;
   /** The organization (M-4), person (M-1) and catalogue (M-4) id maps. */
@@ -901,6 +940,16 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     payHistory: () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
       return new PostgresLegacyPayHistoryStore(writer);
+    },
+    payHistoryTotals: () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const reads = new PostgresLegacyPayTotalsReads({ pool: writer });
+      return () => reads.totals();
+    },
+    candidateWorkTotals: () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const reads = new PostgresWorkLegacyHoursTotals({ pool: writer });
+      return () => reads.totals();
     },
     recruitReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(RECRUIT_READY_SQL, [RECRUIT_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
@@ -1721,8 +1770,11 @@ async function staffWorkRun(deps: CliDeps, revision: string, targetId: string,
  * new and a changed row is held, never overwritten (ending an imported open placement is the one update);
  * nothing sends a notice. A failed write lists every table, in write order, as unconfirmed. The private report
  * (mode 600, on the staging host only) holds legacy refs per table by code and the candidates whose
- * current store could not be placed; the receipt holds counts. Exit 0 when nothing is unexplained,
- * 3 when something is, 2 refused, 1 failed.
+ * current store could not be placed; the receipt holds counts. Still under the writer lock it reads the
+ * imported sessions' totals per legacy candidate, store, Kuwait month and status and compares them with an
+ * independent reading of legacy's hour rows (`compareLegacyHours`): a row not imported is a named gap, a
+ * total_time that differs from the times a named adjustment. Exit 0 when nothing is unexplained (in any
+ * table or in the totals), 3 when something is, 2 refused, 1 failed.
  */
 async function candidateWorkRun(deps: CliDeps, revision: string, targetId: string,
   publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
@@ -1789,22 +1841,41 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   try { days = await checkCandidateDays(target.workImport(), plan, outcome.acceptedSessions); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
   // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
   if (!await target.stillHeld()) return fail("m4.writerLost");
+  // Legacy's hours, read independently of the planner from the same hour rows, against the imported sessions' totals
+  // read back on the writer session (M-5 "reconciled"). The importer reports codes on rows it also writes, so only
+  // reported rows this run did not accept are held.
+  const accepted = new Set(outcome.acceptedSessions);
+  const notWritten = plan.issues.work_sessions.filter((i) => !accepted.has(i.legacyRef));
+  let totals: LegacyHoursReport;
+  try {
+    totals = compareLegacyHours(readLegacyHours(sources.candidate_working_hour, links, stores), await target.candidateWorkTotals()(), notWritten);
+  } catch { return fail(await target.stillHeld() ? "m5.candidate.totals" : "m4.writerLost"); }
+  if (!await target.stillHeld()) return fail("m4.writerLost");
 
+  const totalsAgree = totals.unexplained.length === 0 && totals.unreadable.length === 0;
+  const complete = outcome.complete && totalsAgree;
   const counts: CandidateWorkCounts = {
     candidates: { looked: ids.candidates.length, linked: links.size, people: outcome.people, unplaced: plan.unplaced.length, unplacedUnlinked: plan.unplacedUnlinked.length },
     stores: { looked: ids.stores.length, mapped: stores.size },
-    tables: outcome.tables, days: days.counts, clean: outcome.clean, complete: outcome.complete,
+    tables: outcome.tables, days: days.counts,
+    legacyTotals: {
+      keys: totals.keys.length, matching: totals.keys.filter((k) => k.matches).length,
+      gaps: Object.fromEntries(Object.entries(totals.gaps).map(([code, sum]) => [code, sum.sessions])),
+      unexplained: totals.unexplained.length, unreadable: totals.unreadable.length, unusable: totals.unusable, clean: totals.clean,
+    },
+    clean: outcome.clean && totals.clean, complete,
   };
   writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "candidatework", at: deps.now().toISOString(), ...bound,
-    revisions: { candidate: M5_CANDIDATE_REVISION }, unplaced: plan.unplaced, unplacedUnlinked: plan.unplacedUnlinked, tables: outcome.refs, dayDrift: days.drift });
+    revisions: { candidate: M5_CANDIDATE_REVISION }, unplaced: plan.unplaced, unplacedUnlinked: plan.unplacedUnlinked, tables: outcome.refs, dayDrift: days.drift, legacyTotals: totals });
   bind(bound, counts);
-  publish(outcome.complete ? "ok" : "incomplete");
+  publish(complete ? "ok" : "incomplete");
   for (const [table, t] of Object.entries(outcome.tables)) {
     deps.log(`candidatework ${table} legacy=${t.legacy} inserted=${t.inserted} unchanged=${t.unchanged} updated=${t.updated} conflicts=${t.conflicts} skipped=${t.skipped} missing=${t.missing} extra=${t.extra} held=${t.held} clean=${t.clean}`);
   }
   deps.log(`candidatework days compared=${days.counts.compared} notCompared=${days.counts.notCompared} drift=${Object.values(days.counts.drift).reduce((a, b) => a + (b ?? 0), 0)} clean=${days.counts.clean}`);
-  deps.log(`m4 candidatework ${outcome.complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} linked=${links.size} people=${outcome.people} unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
-  return outcome.complete ? 0 : 3;
+  deps.log(`candidatework legacyTotals keys=${counts.legacyTotals.keys} matching=${counts.legacyTotals.matching} unexplained=${counts.legacyTotals.unexplained} unreadable=${counts.legacyTotals.unreadable} clean=${counts.legacyTotals.clean}`);
+  deps.log(`m4 candidatework ${complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} linked=${links.size} people=${outcome.people} unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
+  return complete ? 0 : 3;
 }
 
 /**
@@ -1819,11 +1890,14 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
  * `legacy_account_links` only, stores and companies through the M-4 id map, plans (`planPayHistory`),
  * writes every planned transfer whole on the lock-holding session (a replay with the same digest is
  * unchanged; another digest is a conflict, never overwritten), and reconciles the stored read model to
- * the plan from its persisted rows while it still holds the writer lock.
+ * the plan from its persisted rows while it still holds the writer lock. Still under the lock, it reads the
+ * read model's totals per legacy company, period and status and compares them with an independent reading of
+ * the same legacy rows (`compareLegacyPayTotals`): a transfer not held as history must be a named gap.
  *
  * The receipt carries counts per code only; refs, digests and sums are in the private report. Exit 0
- * when the store holds exactly the plan and the write refused nothing and met no conflict (held source
- * rows are reported for disposition, not hidden); 3 when not; 2 refused; 1 failed.
+ * when the store holds exactly the plan, the write refused nothing and met no conflict, and the totals
+ * leave nothing unexplained or unreadable (held source rows are reported for disposition, not hidden);
+ * 3 when not; 2 refused; 1 failed.
  */
 async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
   publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
@@ -1894,11 +1968,20 @@ async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
   try { reconciled = reconcilePayHistory(plan, await target.payHistory().stored()); } catch { return fail(await target.stillHeld() ? "m5pay.reconcile" : "m4.writerLost"); }
   // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
   if (!await target.stillHeld()) return fail("m4.writerLost");
+  // Legacy's totals, read independently of the planner from the same source rows, against the read model's totals
+  // read back on the writer session: every transfer not held as history must be a named gap (M-5 "reconciled").
+  let totals: LegacyPayTotalsReport;
+  try {
+    totals = compareLegacyPayTotals(readLegacyPayTotals({ transfer: sources.transfer, transfer_candidate: sources.transfer_candidate }),
+      await target.payHistoryTotals()(), plan.held.transfers);
+  } catch { return fail(await target.stillHeld() ? "m5pay.totals" : "m4.writerLost"); }
+  if (!await target.stillHeld()) return fail("m4.writerLost");
 
   const refused: Record<string, number> = {};
   for (const r of written.refused) refused[r.code] = (refused[r.code] ?? 0) + 1;
   const t = reconciled.transfers, l = reconciled.lines;
-  const complete = reconciled.storeMatchesPlan && written.conflicts.length === 0 && written.refused.length === 0;
+  const totalsAgree = totals.unexplained.length === 0 && totals.unreadable.length === 0;
+  const complete = reconciled.storeMatchesPlan && written.conflicts.length === 0 && written.refused.length === 0 && totalsAgree;
   const counts: PayHistoryCounts = {
     lookups: {
       candidates: { looked: ids.candidates.length, linked: links.size },
@@ -1914,17 +1997,24 @@ async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
       totalsAgree: JSON.stringify(reconciled.totals.planned) === JSON.stringify(reconciled.totals.stored),
       storeMatchesPlan: reconciled.storeMatchesPlan, sourceComplete: reconciled.sourceComplete,
     },
-    complete, clean: complete && reconciled.sourceComplete,
+    legacyTotals: {
+      keys: totals.keys.length, matching: totals.keys.filter((k) => k.matches).length,
+      gaps: Object.fromEntries(Object.entries(totals.gaps).map(([code, sum]) => [code, sum.transfers])),
+      unexplained: totals.unexplained.length, unreadable: totals.unreadable.length,
+      excluded: totals.excluded, orphanLines: totals.orphanLines, unusable: totals.unusable, clean: totals.clean,
+    },
+    complete, clean: complete && reconciled.sourceComplete && totals.clean,
   };
   writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "payhistory", at: deps.now().toISOString(), ...bound,
     revisions: { pay: M5_PAY_REVISION }, held: plan.held, tracked: plan.tracked, excluded: plan.excluded,
     excludedUnaccounted: plan.excludedUnaccounted, unaccounted: plan.unaccounted,
     write: { inserted: written.inserted, unchanged: written.unchanged, conflicts: written.conflicts, refused: written.refused },
-    reconciliation: reconciled });
+    reconciliation: reconciled, legacyTotals: totals });
   bind(bound, counts);
   publish(complete ? "ok" : "incomplete");
   deps.log(`payhistory plan transfers=${counts.plan.transfers} lines=${counts.plan.lines} settledLines=${counts.plan.settledLines} heldTransfers=${plan.held.transfers.length} heldLines=${plan.held.lines.length} excluded=${counts.plan.excluded}`);
   deps.log(`payhistory write inserted=${written.inserted} unchanged=${written.unchanged} conflicts=${written.conflicts.length} refused=${written.refused.length}`);
+  deps.log(`payhistory legacyTotals keys=${counts.legacyTotals.keys} matching=${counts.legacyTotals.matching} unexplained=${counts.legacyTotals.unexplained} unreadable=${counts.legacyTotals.unreadable} clean=${counts.legacyTotals.clean}`);
   deps.log(`m4 payhistory ${complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} storeMatchesPlan=${reconciled.storeMatchesPlan} sourceComplete=${reconciled.sourceComplete} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
   return complete ? 0 : 3;
 }
