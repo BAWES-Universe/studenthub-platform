@@ -1197,8 +1197,8 @@
       ],
       "gates": {
         "built": {
-          "state": "open",
-          "note": "partly built (2026-12-02): request list /recruit/staff/requests (recruit-requests-http.test.ts) and the story view's pipeline (recruit-pipeline-http.test.ts) (assignment, cards, invitations, notes) at /recruit/staff/requests/:requestId are on main, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; a recruiter's active story (legacy /story/active-story and /story/all-old-stories) is served as My requests at /recruit/staff/my-requests (recruit-my-requests-http.test.ts, postgres-recruit-my-requests.test.ts); My requests landed in PR #819 at 9edb2ad45f4c4a66fbe723cb4a660d3a4bf9c78a; the lead's story list (/story/list) is covered by /recruit/staff/requests with its status filter; the legacy story status workflow (/story/change-story-status: free status, StoryActivity, time spent, one story at a time) is agreed out of v1 on #393 (GPT 2026-12-02, issue comment 7351561586) with pipeline stages and request status as rough analogies, not migration equivalences; it is entered in the contract as EX-08, whose decision gate is open; this row stays open until EX-08 is decided; staff side acceptance (queue, story view and recruiter assignment, My requests active and finished, denials): postgres-recruit-staff-requests-acceptance.test.ts, 3/3 with 15 pinned mutants, docs/parity/recruit/staff-requests-acceptance-evidence.md"
+          "state": "done",
+          "evidence": "request list /recruit/staff/requests and the story view's pipeline at /recruit/staff/requests/:requestId, PR #521 at 25b57ee25017e1403348d5455e8ce0d2bf7334b3; My requests at /recruit/staff/my-requests (legacy /story/active-story and /story/all-old-stories), PR #819 at 9edb2ad45f4c4a66fbe723cb4a660d3a4bf9c78a; the lead's story list (/story/list) is /recruit/staff/requests with its status filter; staff side acceptance, PR #1104 at 84e1cc3a58fc45d6dda7e18ae2ba99966cb76eab (landed in train 23 #1107). The legacy story status workflow (change-story-status, is-story-updated, create-story) is exclusion EX-08, decided by the owner on 2026-12-20 as not built in v1 (PR #393 comment 7884498589)"
         },
         "verified": {
           "state": "open"
@@ -1870,7 +1870,8 @@
       "subject": "Recruiter story status workflow: free story status (unstarted, started, finished, delivered, rejected, accepted, rework, stopped, cancelled), story activity log, time spent and the \"one story at a time\" rule",
       "gates": {
         "decision": {
-          "state": "open"
+          "state": "done",
+          "evidence": "SHU-213 approval by the owner (Khalid, 2026-12-20, answering SHU-213 and recorded there): stories are not in use today; the workflow is not built in v1 and legacy stories migrate cleanly as opaque rows (recruit_legacy_stories, PR #995 at 1f724793); recorded on the desk, PR #393 comment 7884498589, on the design agreed in PR #393 comment 7351561586"
         }
       }
     }
