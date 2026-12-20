@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+
+// X-4 restore drill mutants. Each mutant is a copy of the compiled drill module with one safeguard removed; the named
+// journey is run alone against it (RESTORE_DRILL_TEST_MODULE) and must fail by an AssertionError in that journey. Every
+// journey first runs alone unmutated and must pass, so a mutant is never counted as killed by a journey that fails on
+// its own. The suite file is the child itself (not under --test), so any database a killed or timed-out child leaves
+// behind carries its pid and is dropped after the run.
+
+const source = new URL("../../../dist/packages/db/src/restore-drill.js", import.meta.url);
+const original = await readFile(source, "utf8");
+const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-restore-drill.test.js", import.meta.url));
+const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED"];
+const mutations = [
+  ["ok ignores the key-table checksums", "X4_DRILL_CHANGED_ROW", "const ok = check.ok && checksums.every((c) => c.present && c.matches);", "const ok = check.ok;"],
+  ["checksum compares counts only", "X4_DRILL_CHANGED_ROW", "a.rows === b.rows && a.hash === b.hash", "a.rows === b.rows"],
+  ["a missing key table counts as present", "X4_DRILL_KEY_TABLE_MISSING", "const ok = check.ok && checksums.every((c) => c.present && c.matches);", "const ok = check.ok && checksums.every((c) => !c.present || c.matches);"],
+  ["scratch suffix guard removed", "X4_DRILL_REFUSED", "if (!NAME.test(scratch) || !scratch.endsWith(SCRATCH_SUFFIX))", "if (!NAME.test(scratch))"],
+  ["existing scratch database not refused", "X4_DRILL_REFUSED", "if (exists.rowCount)\n", "if (false)\n"],
+  ["connection failure not wrapped", "X4_DRILL_REFUSED", "throw new RestoreDrillError(`cannot reach the source server: ${scrub(error instanceof Error ? error.message : \"unknown error\", password)}`);", "throw error;"],
+  ["scrub keeps the password", "X4_DRILL_REFUSED", "out = out.split(password).join(\"[password]\");", "out = out;"],
+  ["scrub keeps connection URLs", "X4_DRILL_REFUSED", "text.replace(/postgres(?:ql)?:\\/\\/\\S+/g, \"[connection URL]\")", "text"],
+  ["scratch database kept after a passing drill", "X4_DRILL_PASS", "if (!options.keepScratch) {\n            await dropScratch(admin, scratch);", "if (false) {\n            await dropScratch(admin, scratch);"],
+];
+
+const base = process.env.DATABASE_URL;
+assert.ok(base, "DATABASE_URL is required");
+/** Drops the databases a child left behind: the suite's own (restore_drill_*_<pid>_*) and its scratch copies (x4drill_*_<pid>_*). */
+async function sweep(pid) {
+  const url = new URL(base); url.pathname = "/postgres";
+  const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
+  try {
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname ~ $1", [`^(restore_drill_x4|x4drill_[a-z]+)_${pid}_`]);
+    for (const { datname } of rows) await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+    return rows.length;
+  } finally { await admin.end(); }
+}
+async function run(pattern, module) {
+  const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {
+    encoding: "utf8", env: { ...process.env, ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, timeout: 180000, killSignal: "SIGKILL",
+  });
+  const left = result.pid ? await sweep(result.pid) : 0;
+  return { ...result, left, output: result.stdout + result.stderr };
+}
+
+const baseline = await run();
+assert.equal(baseline.status, 0, `unmutated restore-drill suite must pass\n${baseline.output}`);
+assert.match(baseline.stdout, new RegExp(`^# pass ${JOURNEYS.length}$`, "m"), `all ${JOURNEYS.length} journeys pass\n${baseline.output}`);
+assert.equal(baseline.left, 0, "the unmutated suite leaves no database behind");
+for (const journey of JOURNEYS) {
+  const alone = await run(journey);
+  assert.equal(alone.status, 0, `${journey} must pass alone\n${alone.output}`);
+  assert.match(alone.stdout, /^# pass 1$/m, `${journey} runs alone as one passing test\n${alone.output}`);
+}
+for (const [name, pattern, from, to] of mutations) {
+  assert.equal(original.split(from).length - 1, 1, `${name} binds once`);
+  const target = new URL(`./restore-drill-mutation-${process.pid}.js`, source);
+  try {
+    await writeFile(target, original.replace(from, to));
+    const result = await run(pattern, `${target.href}?mutation=${encodeURIComponent(name)}`);
+    assert.equal(result.error, undefined, `${name}: runner error ${result.error}`);
+    assert.notEqual(result.status, 0, `${name} survived\n${result.output}`);
+    assert.match(result.output, new RegExp(`not ok \\d+ - ${pattern} `), `${name}: named test did not fail\n${result.output}`);
+    assert.match(result.stdout, /^# fail 1$/m, `${name}: exactly one failure\n${result.output}`);
+    assert.doesNotMatch(result.output, /SyntaxError|ERR_MODULE_NOT_FOUND|PREREQUISITE/, `${name}: infrastructure failure\n${result.output}`);
+    assert.match(result.output, /code: 'ERR_ASSERTION'/, `${name}: must die by AssertionError\n${result.output}`);
+    process.stdout.write(`killed: ${name} (${pattern})\n`);
+  } finally { await unlink(target).catch(() => undefined); }
+}
+const restored = await run();
+assert.equal(restored.status, 0, `unmutated restore-drill suite must still pass\n${restored.output}`);
+process.stdout.write(`${mutations.length}/${mutations.length} X-4 restore drill mutations killed (${JOURNEYS.length} journeys passed alone first)\n`);

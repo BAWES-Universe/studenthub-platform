@@ -56,6 +56,10 @@ The command must exit zero and the report's `ok` value must be `true`. Review ev
 
 Keep the scratch database isolated and the incident open. A non-zero exit, missing table, count or migration mismatch, orphaned foreign key, sequence behind its column, or missing append-only trigger fails the exercise. Do not repair the scratch copy to manufacture a pass; investigate backup coverage or the restore process, then repeat from a fresh suffixed database. Never run migrations or application writes against the source as part of this procedure.
 
+## Timed drill (X-4)
+
+For a recovery exercise that also proves the backup step, `node dist/packages/db/src/restore-drill-cli.js --scratch <name>_restore_check --text` (source from `RESTORE_DRILL_SOURCE_URL`) dumps the source, restores it into a fresh scratch database, times both steps, runs the restore check above and checksums a few key tables. Use `--exec "docker compose -f deploy/coolify/compose.yaml exec -T platform-postgres" --exec-user "$PLATFORM_DB_USER"` to run the PostgreSQL 17 tools inside the service container. The tool and its synthetic evidence are described in [the restore drill evidence](../parity/platform/restore-drill-evidence.md); X-4 closes only on a recorded staging drill.
+
 ## Related
 
 [Recovery inventory](../recovery-inventory.md), [deploy](deploy.md), [rollback](rollback.md), [incident](incident.md), and `deploy/coolify/README.md`.
