@@ -45,7 +45,7 @@ Two active rows of one kind whose names normalize the same become one item: the 
 
 ## M-4 organizations map
 
-`tools/legacy-import/src/m4-organizations.ts` maps legacy `company` rows; `PostgresOrganizationImportStore` (`@studenthub/db/import`) writes the organization, its approved snapshot (`legacy_company_snapshots`, migration 0651) and the id map. `PostgresImportedOrganizationSnapshots` is the `ApprovedOrganizationAdapter` the organizations package reads; wiring it into the gateway replaces the unconfigured adapter and is the organizations owner's step (gateway wiring is outside this lane).
+`tools/legacy-import/src/m4-organizations.ts` maps legacy `company` rows; `PostgresOrganizationImportStore` (`@studenthub/db/import`) writes the organization, its approved snapshot (`legacy_company_snapshots`, migration 0651) and the id map. `PostgresImportedOrganizationSnapshots` is the `ApprovedOrganizationAdapter` the organizations package reads; the gateway wires it only with `ORGANIZATION_SNAPSHOTS=imported` (dormant, off by default; turning it on is a separate activation gate). Evidence: `docs/parity/organizations/imported-snapshots-acceptance-evidence.md` (#1131).
 
 - A top-level company hangs under the operator organization in the registry, as an approved registration does; its snapshot parent is null. A sub-company's parent is its legacy parent through the id map, so parents import first.
 - The platform allows one level of sub-company. A deeper company, one whose parent is missing, and one in a parent loop are reported and left out with their descendants.
