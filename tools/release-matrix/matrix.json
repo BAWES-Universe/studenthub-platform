@@ -1871,7 +1871,7 @@
       "gates": {
         "decision": {
           "state": "done",
-          "evidence": "owner decision 2026-12-20: stories are not in use today; the workflow is not built in v1 and legacy stories migrate cleanly as opaque rows (recruit_legacy_stories, PR #995 at 1f724793); recorded on the desk, PR #393 comment 7884498589, on the design agreed in PR #393 comment 7351561586"
+          "evidence": "SHU-213 approval by the owner (Khalid, 2026-12-20, answering SHU-213 and recorded there): stories are not in use today; the workflow is not built in v1 and legacy stories migrate cleanly as opaque rows (recruit_legacy_stories, PR #995 at 1f724793); recorded on the desk, PR #393 comment 7884498589, on the design agreed in PR #393 comment 7351561586"
         }
       }
     }
