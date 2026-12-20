@@ -52,15 +52,19 @@ export interface WrongHourlyPage { readonly transfers: readonly WrongHourlyTrans
 const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'hourly'
   AND l.calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$'
   THEN (l.calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END`;
+// The current contracts are chosen once for every person and store (DISTINCT ON keeps the newest-starting one, then the
+// lowest id) and joined to the lines, rather than looked up line by line: at legacy volume the list checks every line of
+// every transfer, and one hash join of the two sets costs a fraction of 70,000 index lookups (X-5 evidence).
 const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded,
     cur.rate AS current, cur.currency_code AS current_currency
   FROM pay_transfer_lines l
-  CROSS JOIN LATERAL (SELECT c.candidate_hourly_rate AS rate, COALESCE(NULLIF(btrim(k.code), ''), k.name, '') AS currency_code
+  JOIN (SELECT DISTINCT ON (c.candidate_principal_id, lower(c.store_id)) c.candidate_principal_id AS person_id, lower(c.store_id) AS store_id,
+      c.candidate_hourly_rate AS rate, COALESCE(NULLIF(btrim(k.code), ''), k.name, '') AS currency_code
     FROM pay_contracts c LEFT JOIN catalogue_items k ON k.id = c.currency_id
-    WHERE c.candidate_principal_id = l.person_id AND lower(c.store_id) = l.store_id::text AND c.pay_model = 'hourly' AND c.status = 'active'
+    WHERE c.pay_model = 'hourly' AND c.status = 'active'
       AND c.start_date <= ${asOf}::date
       AND (c.end_date IS NULL OR c.end_date >= ${asOf}::date)
-    ORDER BY c.start_date DESC, c.id LIMIT 1) cur
+    ORDER BY c.candidate_principal_id, lower(c.store_id), c.start_date DESC, c.id) cur ON cur.person_id = l.person_id AND cur.store_id = l.store_id::text
   WHERE l.transfer_id ${transfers} AND (${RECORDED_RATE} <> cur.rate OR (${RECORDED_RATE} IS NOT NULL AND cur.currency_code <> l.currency_code))`;
 
 /**

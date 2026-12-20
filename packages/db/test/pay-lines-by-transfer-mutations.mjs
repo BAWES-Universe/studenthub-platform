@@ -5,14 +5,15 @@ import { databaseExists, dropRunDatabase, runDatabaseName, ownedRun, runGroup } 
 import { assertDropSparesNeighbours } from "./helpers/owned-run-database-control.mjs";
 
 // Synthetic evidence for migration 0597 (pay_transfer_lines indexed by transfer_id): each mutation rewrites the
-// migration (read from packages/db/migrations by the built runner) or the built transfer reads store in place, the
+// migration (read from packages/db/migrations by the built runner) or a built transfer reads store in place, the
 // named test must fail by its pinned assertion, and the file is restored before the next. This shows the suite would
 // notice each fault; it is not release verification.
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the pay lines index mutations");
 const migration = new URL("../migrations/0597_pay_transfer_lines_by_transfer.sql", import.meta.url);
 const reads = new URL("../dist/billing/postgres-transfer-invoice-reads.js", import.meta.url);
+const finance = new URL("../dist/billing/postgres-finance-transfer-reads.js", import.meta.url);
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-pay-lines-by-transfer.test.js", import.meta.url));
-const I = "PAY_LINES_INDEX", P = "PAY_LINES_PLANS";
+const I = "PAY_LINES_INDEX", P = "PAY_LINES_PLANS", W = "WRONG_HOURLY_ONE_PASS";
 const INDEX = "CREATE INDEX pay_transfer_lines_by_transfer ON pay_transfer_lines(transfer_id);";
 const mutations = [
   ["leave the index out", I, migration, INDEX, "SELECT 1;", "pay_transfer_lines_by_transfer"],
@@ -21,6 +22,9 @@ const mutations = [
   ["count a transfer's lines through an expression the index cannot serve", P, reads,
     "(SELECT count(*)::int FROM pay_transfer_lines l WHERE l.transfer_id = t.id)", "(SELECT count(*)::int FROM pay_transfer_lines l WHERE l.transfer_id || '' = t.id)",
     "the transfer is the index condition"],
+  ["look up each line's current contract on its own", W, finance,
+    "  JOIN (SELECT DISTINCT ON (c.candidate_principal_id, lower(c.store_id))", "  JOIN LATERAL (SELECT DISTINCT ON (c.candidate_principal_id, lower(c.store_id))",
+    "contracts are read in one pass, never once per line", ["WHERE c.pay_model = 'hourly' AND c.status = 'active'", "WHERE c.candidate_principal_id = l.person_id AND lower(c.store_id) = l.store_id::text AND c.pay_model = 'hourly' AND c.status = 'active'"]],
 ];
 const PREFIX = "pay_lines_index_", LABEL = "paylines";
 const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
@@ -55,15 +59,20 @@ function verdict(result, pattern, expected) {
   if (expected && !block.includes(expected)) return `the failure is not the expected assertion "${expected}":\n${block}`;
   return "killed";
 }
-async function mutate(file, from, to, work) {
+/** Rewrites `from` to `to` (and, when given, a second `[from, to]` in the same file); each must bind exactly once. */
+async function mutate(file, from, to, work, also) {
   const original = await readFile(file, "utf8");
-  assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
-  try { await writeFile(file, original.replace(from, () => to)); return await work(); } finally { await writeFile(file, original); }
+  let text = original;
+  for (const [f, t] of [[from, to], ...(also ? [also] : [])]) {
+    assert.equal(text.split(f).length - 1, 1, `mutation binds exactly once: ${f}`);
+    text = text.replace(f, () => t);
+  }
+  try { await writeFile(file, text); return await work(); } finally { await writeFile(file, original); }
 }
 
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 2$/m);
+assert.match(baseline.stdout, /^# pass 3$/m);
 // Harness check: a fixture that fails in setup (before() asserts what cannot be) fails the named test as a
 // hook failure. That must not count as a kill.
 const control = await mutate(suite, "pool = db.pool;\n    await seedVolume(", "pool = db.pool;\n    assert.equal(pool, null, \"a broken fixture\");\n    await seedVolume(", () => run(P));
@@ -92,13 +101,13 @@ process.stdout.write(`CONTROL a hanging run is stopped, reaped and its database 
 await assertDropSparesNeighbours(PREFIX, LABEL);
 process.stdout.write("CONTROL the exact drop spares a neighbouring database and idle sessions that named the target\n");
 
-for (const [name, pattern, file, from, to, expected] of mutations) {
-  const result = await mutate(file, from, to, () => run(pattern));
+for (const [name, pattern, file, from, to, expected, also] of mutations) {
+  const result = await mutate(file, from, to, () => run(pattern), also);
   const outcome = verdict(result, pattern, expected);
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 2$/m, "the restored suite runs both tests");
+assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs all three tests");
 process.stdout.write(`${mutations.length}/${mutations.length} pay lines index mutations killed\n`);

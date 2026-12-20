@@ -63,13 +63,13 @@ function literal(client: pg.PoolClient, value: unknown): string {
   return client.escapeLiteral(String(value));
 }
 
-/** The statement's plan under a generic plan (parameters not folded in), sequential scans priced out, executed. */
-async function genericPlan(statement: Sent, i: number): Promise<string> {
+/** The statement's plan under a generic plan (parameters not folded in), executed; sequential scans priced out unless `seqscan`. */
+async function genericPlan(statement: Sent, i: number, seqscan = false): Promise<string> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     await client.query("SET LOCAL plan_cache_mode = force_generic_plan");
-    await client.query("SET LOCAL enable_seqscan = off");
+    if (!seqscan) await client.query("SET LOCAL enable_seqscan = off");
     await client.query(`PREPARE lines_${i} AS ${statement.text}`);
     const plan = (await client.query<{ "QUERY PLAN": string }>(
       `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE lines_${i}(${statement.values.map((v) => literal(client, v)).join(", ")})`))
@@ -78,6 +78,9 @@ async function genericPlan(statement: Sent, i: number): Promise<string> {
     return plan;
   } finally { await client.query("ROLLBACK").catch(() => undefined); client.release(); }
 }
+
+/** The wrong hourly list statement: transfers that have a wrong hourly line. */
+const WRONG_HOURLY_LIST = /AND EXISTS \(SELECT l\.transfer_id/;
 
 test("PAY_LINES_PLANS every read of pay lines by the transfer lists and pages is an index scan on the new index", async () => {
   const { rows: [newest] } = await pool.query<{ id: string }>("SELECT id FROM pay_transfers WHERE company_id = $1 AND status = 'complete' ORDER BY period_end DESC LIMIT 1", [PERSONAS.largestCompany]);
@@ -91,7 +94,9 @@ test("PAY_LINES_PLANS every read of pay lines by the transfer lists and pages is
   ];
   let i = 0;
   for (const [name, work] of reads) {
-    const statements = await captured(work);
+    // The wrong hourly list checks every line of every transfer, so it reads the lines in one pass by design
+    // (WRONG_HOURLY_ONE_PASS); its counts and totals and its lines query are checked here like every other read.
+    const statements = (await captured(work)).filter((s) => !WRONG_HOURLY_LIST.test(s.text));
     assert.ok(statements.length >= 1, `${name}: it reads pay lines`);
     for (const statement of statements) {
       const plan = await genericPlan(statement, i++);
@@ -111,5 +116,24 @@ test("PAY_LINES_PLANS every read of pay lines by the transfer lists and pages is
           `${name}: the transfer is the index condition\n${plan}`);
       }
     }
+  }
+});
+
+test("WRONG_HOURLY_ONE_PASS the wrong hourly list and its lines choose current contracts once, never once per line", async () => {
+  let shown = 0;
+  const statements = (await captured(async () => { shown = (await finance.wrongHourly(PERSONAS.operator))?.transfers.length ?? 0; }))
+    .filter((s) => /\bpay_contracts\b/.test(s.text));
+  assert.ok(shown > 0, "wrong hourly lists transfers");
+  assert.equal(statements.length, 2, "the list and its lines both read contracts");
+  assert.ok(statements.some((s) => WRONG_HOURLY_LIST.test(s.text)), "one of them is the list");
+  let i = 100;
+  for (const statement of statements) {
+    const plan = await genericPlan(statement, i++, true);
+    const lines = plan.split("\n");
+    const contracts = lines.filter((l) => /Scan.* on pay_contracts\b|Scan on pay_contracts_\w+/.test(l));
+    assert.ok(contracts.length >= 1, `the plan reads contracts\n${plan}`);
+    for (const scan of contracts) assert.match(scan, /loops=1\)/, `contracts are read in one pass, never once per line\n${plan}`);
+    const whole = lines.filter((l) => /Scan.* on pay_transfer_lines l\b/.test(l));
+    for (const scan of whole) assert.match(scan, /loops=1\)/, `the lines it checks are read in one pass\n${plan}`);
   }
 });

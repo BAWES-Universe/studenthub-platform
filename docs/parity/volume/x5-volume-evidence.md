@@ -169,14 +169,31 @@ The same plain run (scale 1, 30 samples a route, nothing run after seeding) on t
 | my work history, heaviest person | `/work/history` | 200 "History" | 30 | 4.9 | 6.9 | 7 | 5 | 3 KB | ok |
 | my placement, heaviest person | `/work/assignment` | 200 "Placement" | 30 | 2.1 | 4.4 | 4.7 | 4 | 1 KB | ok |
 
-The three slow pages are under 30 ms, 120 ms and 7 ms at p95. Wrong hourly is at 0.5 to 0.7 s (see the next section).
+The three slow pages are under 30 ms, 120 ms and 7 ms at p95. Wrong hourly was at 0.5 to 0.7 s (see the next section).
 Every other page is within run-to-run variation of the first run.
 
-### Watch: /finance/wrong-hourly stays at about 0.5 s with the index
+### /finance/wrong-hourly: current contracts read in one pass
 
-With the index, the list statement still checks the `EXISTS` (each line's current contract, through a lateral lookup on
-`pay_contracts` by person and `lower(store_id)`) for all 7,200 transfers before it sorts and pages. It is under the
-slow mark. It grows with the number of transfers.
+With the index, the list statement still looked up each line's current contract on its own (a lateral lookup on
+`pay_contracts` by person and `lower(store_id)`), once per line of all 7,200 transfers: 71,352 index lookups, about
+420 ms of the statement. The store now picks the current contract once for every person and store (`DISTINCT ON`,
+the newest-starting contract, then the lowest id, the same choice as before) and joins it to the lines. The
+statement's plan on this data takes about 185 ms.
+
+The same plain run with this change (scale 1, 30 samples):
+
+| Page | Path | Answer | Samples | p50 ms | p95 ms | max ms | SQL a request | Size | |
+|---|---|---|---|---|---|---|---|---|---|
+| finance wrong hourly | `/finance/wrong-hourly` | 200 "Transfers with wrong hourly" | 30 | 247.3 | 264.5 | 288.7 | 12 | 111 KB | ok |
+| finance transfers | `/finance/transfers` | 200 "Transfers" | 30 | 19.6 | 21.9 | 22.3 | 10 | 20 KB | ok |
+| finance transfers, page 40 | `/finance/transfers?page=40` | 200 "Transfers" | 30 | 101.5 | 125.4 | 140.8 | 10 | 24 KB | ok |
+| company transfers, largest company | `/organization/x5co-1/transfers` | 200 "Transfers" | 30 | 4.6 | 5.2 | 5.2 | 8 | 12 KB | ok |
+
+p95 went from 692.8 ms to 264.5 ms. The page still reads every line once to find the wrong ones, so it grows with the
+number of lines, but no longer with a lookup per line. `WRONG_HOURLY_ONE_PASS` in
+`packages/db/test/postgres-pay-lines-by-transfer.test.ts` runs the store's own wrong-hourly statements under a generic
+plan and asserts every scan of `pay_contracts` and of the lines runs once (`loops=1`). Its mutant puts the per-line
+lookup back.
 
 ### Watch: /workspace for StudentHub staff is a 702 KB page
 
