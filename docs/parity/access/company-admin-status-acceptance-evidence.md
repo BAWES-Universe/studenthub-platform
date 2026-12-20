@@ -86,7 +86,7 @@ The suite was built by the box (#932). This note and the mutation harness were a
 
 ## Still needed
 
-- legacy parity: legacy company status values compared with the override and the history;
+- legacy parity: legacy company status values compared with the override and the history. A dormant opt-in (`ORGANIZATION_SNAPSHOTS=imported`) and its synthetic evidence are in `docs/parity/organizations/imported-snapshots-acceptance-evidence.md`; a real legacy copy and the activation gate are still to come;
 - a real browser check;
 - the operator's sign-off for the release row.
 
