@@ -16,24 +16,24 @@ So this change adds no migration, and 0598 stays unused. The X-5 note's figure o
 
 `PostgresFinanceTransferReads.list()` used to put `LIMIT $3 OFFSET $4` on the whole statement. The line count, people count and company total are subqueries per transfer, and PostgreSQL evaluates them for every row it produces, skipped rows included. Page 40 therefore counted the lines of about 4,000 transfers to show 100.
 
-The list now picks the page's transfer ids from `pay_transfers` alone (same filter, same order, `LIMIT` and `OFFSET`), and counts and totals only those transfers. The visible-companies check stays on both the page and the outer read. The order is one constant used twice, so the page and the order it is shown in cannot drift apart.
+The list now picks the page's transfer ids first, through the same shared `TRANSFERS` read (same joins, same filter, same order, `LIMIT` and `OFFSET`), and counts and totals only those transfers. Because the page and the rows shown come from the same shared read, a change to that read, such as its deleted-transfer filter, applies to both. The order is one constant used twice, so the page and the order it is shown in cannot drift apart.
 
 Statement time, mean of 30 runs, page size 100 (the gateway's), 800 companies, no status filter:
 
 | Page | Before | After |
 |---|---|---|
-| 1 (OFFSET 0) | 12.6 ms | 10.7 ms |
-| 40 (OFFSET 3900) | 91.4 ms | 15.1 ms |
-| 72, the last (OFFSET 7100) | 144.1 ms | 14.5 ms |
+| 1 (OFFSET 0) | 12.6 ms | 11.8 ms |
+| 40 (OFFSET 3900) | 93.9 ms | 19.1 ms |
+| 72, the last (OFFSET 7100) | 154.6 ms | 15.6 ms |
 
-The same results, row for row: on the seeded database, before and after returned identical rows at OFFSET 0, 100, 3900, 7100, 7199 and 7200, with no status filter and with `complete` and `draft`.
+The same results, row for row: on the seeded database, before and after returned identical rows at OFFSET 0, 100, 3900, 7100, 7199 and 7200 (18 cases), with no status filter and with `complete` and `draft`.
 
 Whole page over the real gateway (X-5 tool, `--scale 1 --iterations 30`, p95):
 
 | Page | X-5 after 0597 | This change |
 |---|---|---|
 | `/finance/transfers` | 26.5 ms | 25.9 ms |
-| `/finance/transfers?page=40` | 117.6 ms | 32.9 ms |
+| `/finance/transfers?page=40` | 117.6 ms | 32.9 ms (measured before amend 1; the statement itself is about 4 ms slower since amend 1, see above) |
 | `/organization/x5co-1/transfers` | 6.7 ms | 6.2 ms |
 
 ### EXPLAIN before, page 40
@@ -89,54 +89,61 @@ Execution Time: 107.379 ms
 The subplans run 101 times each (the page plus one row, which tells the page whether an older page exists).
 
 ```
-Sort (actual time=10.471..10.482 rows=101 loops=1)
+Sort (actual time=11.111..11.121 rows=101 loops=1)
   Sort Key: t.period_end DESC, t.period_start DESC, t.id DESC
   Sort Method: quicksort  Memory: 40kB
-  ->  Nested Loop (actual time=7.955..10.346 rows=101 loops=1)
-        ->  Hash Right Join (actual time=7.864..8.017 rows=101 loops=1)
-              Hash Cond: (p.org_id = t.company_id)
-              ->  Seq Scan on organization_profiles p (actual time=0.006..0.062 rows=800 loops=1)
-              ->  Hash (actual time=7.850..7.854 rows=101 loops=1)
-                    Buckets: 1024  Batches: 1  Memory Usage: 19kB
-                    ->  Hash Semi Join (actual time=6.997..7.832 rows=101 loops=1)
-                          Hash Cond: (t.id = "ANY_subquery".id)
-                          ->  Seq Scan on pay_transfers t (actual time=0.028..1.055 rows=7200 loops=1)
-                                Filter: ((NOT deleted) AND (company_id = ANY ('{...800 company ids...}'::text[])))
-                          ->  Hash (actual time=6.255..6.258 rows=101 loops=1)
-                                Buckets: 1024  Batches: 1  Memory Usage: 15kB
-                                ->  Subquery Scan on "ANY_subquery" (actual time=6.214..6.239 rows=101 loops=1)
-                                      ->  Limit (actual time=6.212..6.227 rows=101 loops=1)
-                                            ->  Sort (actual time=5.889..6.103 rows=4001 loops=1)
-                                                  Sort Key: t_1.period_end DESC, t_1.period_start DESC, t_1.id DESC
-                                                  Sort Method: quicksort  Memory: 699kB
-                                                  ->  Seq Scan on pay_transfers t_1 (actual time=0.033..1.192 rows=7200 loops=1)
-                                                        Filter: ((NOT deleted) AND (company_id = ANY ('{...800 company ids...}'::text[])))
-        ->  Index Scan using organizations_pkey on organizations o (actual time=0.001..0.001 rows=1 loops=101)
-              Index Cond: (id = t.company_id)
+  ->  Hash Join (actual time=8.793..11.008 rows=101 loops=1)
+        Hash Cond: (o.id = t.company_id)
+        ->  Seq Scan on organizations o (actual time=0.006..0.054 rows=801 loops=1)
+        ->  Hash (actual time=8.704..8.708 rows=101 loops=1)
+              Buckets: 1024  Batches: 1  Memory Usage: 21kB
+              ->  Hash Right Join (actual time=8.579..8.690 rows=101 loops=1)
+                    Hash Cond: (p.org_id = t.company_id)
+                    ->  Seq Scan on organization_profiles p (actual time=0.007..0.052 rows=800 loops=1)
+                    ->  Hash (actual time=8.567..8.571 rows=101 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 19kB
+                          ->  Hash Semi Join (actual time=7.782..8.555 rows=101 loops=1)
+                                Hash Cond: (t.id = "ANY_subquery".id)
+                                ->  Seq Scan on pay_transfers t (actual time=0.027..0.944 rows=7200 loops=1)
+                                      Filter: ((NOT deleted) AND (company_id = ANY ('{...800 company ids...}'::text[])))
+                                ->  Hash (actual time=7.136..7.138 rows=101 loops=1)
+                                      Buckets: 1024  Batches: 1  Memory Usage: 15kB
+                                      ->  Subquery Scan on "ANY_subquery" (actual time=7.107..7.125 rows=101 loops=1)
+                                            ->  Limit (actual time=7.105..7.117 rows=101 loops=1)
+                                                  ->  Sort (actual time=6.781..6.984 rows=4001 loops=1)
+                                                        Sort Key: t_1.period_end DESC, t_1.period_start DESC, t_1.id DESC
+                                                        Sort Method: quicksort  Memory: 699kB
+                                                        ->  Hash Join (actual time=0.146..2.135 rows=7200 loops=1)
+                                                              Hash Cond: (t_1.company_id = o_1.id)
+                                                              ->  Seq Scan on pay_transfers t_1 (actual time=0.021..1.008 rows=7200 loops=1)
+                                                                    Filter: ((NOT deleted) AND (company_id = ANY ('{...800 company ids...}'::text[])))
+                                                              ->  Hash (actual time=0.115..0.116 rows=801 loops=1)
+                                                                    Buckets: 1024  Batches: 1  Memory Usage: 40kB
+                                                                    ->  Seq Scan on organizations o_1 (actual time=0.002..0.053 rows=801 loops=1)
         SubPlan 1
           ->  Aggregate (actual time=0.003..0.003 rows=1 loops=101)
-                ->  Index Only Scan using pay_transfer_lines_by_transfer on pay_transfer_lines l (actual time=0.002..0.003 rows=10 loops=101)
+                ->  Index Only Scan using pay_transfer_lines_by_transfer on pay_transfer_lines l (actual time=0.001..0.002 rows=10 loops=101)
                       Index Cond: (transfer_id = t.id)
                       Heap Fetches: 0
         SubPlan 2
-          ->  Aggregate (actual time=0.011..0.011 rows=1 loops=101)
-                ->  Sort (actual time=0.009..0.010 rows=10 loops=101)
+          ->  Aggregate (actual time=0.012..0.012 rows=1 loops=101)
+                ->  Sort (actual time=0.011..0.011 rows=10 loops=101)
                       Sort Key: l_1.person_id
                       Sort Method: quicksort  Memory: 25kB
-                      ->  Bitmap Heap Scan on pay_transfer_lines l_1 (actual time=0.003..0.007 rows=10 loops=101)
+                      ->  Bitmap Heap Scan on pay_transfer_lines l_1 (actual time=0.003..0.008 rows=10 loops=101)
                             Recheck Cond: (transfer_id = t.id)
                             Heap Blocks: exact=341
                             ->  Bitmap Index Scan on pay_transfer_lines_by_transfer (actual time=0.001..0.001 rows=10 loops=101)
                                   Index Cond: (transfer_id = t.id)
         SubPlan 3
-          ->  Aggregate (actual time=0.006..0.006 rows=1 loops=101)
-                ->  Bitmap Heap Scan on pay_transfer_lines l_2 (actual time=0.002..0.004 rows=10 loops=101)
+          ->  Aggregate (actual time=0.005..0.005 rows=1 loops=101)
+                ->  Bitmap Heap Scan on pay_transfer_lines l_2 (actual time=0.002..0.003 rows=10 loops=101)
                       Recheck Cond: (transfer_id = t.id)
                       Heap Blocks: exact=341
                       ->  Bitmap Index Scan on pay_transfer_lines_by_transfer (actual time=0.001..0.001 rows=10 loops=101)
                             Index Cond: (transfer_id = t.id)
-Planning Time: 5.155 ms
-Execution Time: 10.549 ms
+Planning Time: 5.097 ms
+Execution Time: 11.211 ms
 ```
 
 The 800 ids are elided from both plans as `'{...800 company ids...}'`.
@@ -149,7 +156,7 @@ The 800 ids are elided from both plans as `'{...800 company ids...}'`.
 
 Mutation harness `pay-lines-by-transfer-mutations.mjs`: a new mutant moves `LIMIT $3 OFFSET $4` from the page back onto the whole statement. `PAY_TRANSFERS_PAGE_FIRST` kills it with "lines are read for the page's transfers only". 6 of 6 mutants are killed.
 
-These existing suites and harnesses pass unchanged, since their mutants' from-strings still bind exactly once:
+These existing suites and harnesses pass unchanged, since their mutants' from-strings still bind exactly once. Amend 1 reran every harness that mutates the transfer or invoice reads (13), and all pass, including `finance-bank-files-acceptance-mutations` 16/16, whose deleted-transfer mutant had survived when the page used its own copy of the filter:
 - `postgres-billing-finance-transfers` 5/5 and `billing-finance-transfers-mutations` 21/21;
 - `postgres-finance-transfers-acceptance` 2/2 and `finance-transfers-acceptance-mutations` 12/12;
 - `postgres-finance-bank-files-acceptance` 2/2 and `postgres-volume-measure` 6/6.

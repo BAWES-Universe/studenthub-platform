@@ -109,8 +109,9 @@ export class PostgresFinanceTransferReads {
       // The page's transfers are chosen first, from pay_transfers alone, and only they are counted and totalled: with
       // LIMIT and OFFSET on the whole list, every skipped transfer's lines were counted too, so a late page cost as
       // much as reading every page before it (at legacy volume, page 72 took 130 ms instead of 12 ms).
-      const rows = (await client.query<CompanyTransferEntry>(`SELECT ${TRANSFER} ${TRANSFERS} AND t.id IN (SELECT t.id FROM pay_transfers t
-          WHERE NOT t.deleted AND t.company_id = ANY($1::text[]) AND ($2::text IS NULL OR t.status = $2) ${NEWEST_FIRST} LIMIT $3 OFFSET $4)
+      // The page is chosen through the same shared TRANSFERS read as the rows shown, so the two never filter differently.
+      const rows = (await client.query<CompanyTransferEntry>(`SELECT ${TRANSFER} ${TRANSFERS} AND t.id IN (SELECT t.id ${TRANSFERS}
+          AND ($2::text IS NULL OR t.status = $2) ${NEWEST_FIRST} LIMIT $3 OFFSET $4)
         ${NEWEST_FIRST}`, [companies, filter.status ?? null, limit + 1, (page - 1) * limit])).rows;
       const more = rows.length > limit; rows.length = Math.min(rows.length, limit);
       return { transfers: rows, page, more };
