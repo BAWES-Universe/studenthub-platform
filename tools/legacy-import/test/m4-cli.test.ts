@@ -58,6 +58,8 @@ interface FakeDb {
   operators: Set<string>;
   /** Whether migration 0653 (the people snapshot table) is applied. */
   schemaReady: boolean;
+  /** Whether the latest-write stamp (0665) is migrated; only `write` needs it. */
+  lastWriteReady?: boolean;
   writer: object | null;
   /** Set when the lock-holding session is lost: the lock is gone and that session is dead. */
   sessionLost: boolean;
@@ -189,6 +191,7 @@ function harness(opts: HarnessOptions = {}): Harness {
     marker: async () => db.marker,
     hasOperator: async (id) => db.operators.has(id),
     schemaReady: async () => db.schemaReady,
+    lastWriteReady: async () => db.lastWriteReady ?? true,
     civilKey: async (key) => (db.civilKeyCheck === null ? "missing" : key.toString("base64") === db.civilKeyCheck ? "ok" : "mismatch"),
     provisionCivilKeyCheck: async (key, targetId) => {
       calls.push("keycheck");
@@ -838,6 +841,7 @@ test("every refusal exits 2 before any write; after the name is claimed it publi
     { name: "target", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), marker: { environment: "staging", targetId: "33333333-3333-4333-8333-333333333333" } } }, receipt: true, reads: true },
     { name: "operator", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), operators: new Set(["someone-else"]) } }, receipt: true, reads: true },
     { name: "schema", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), schemaReady: false } }, receipt: true, reads: true },
+    { name: "schema", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), lastWriteReady: false } }, receipt: true, reads: true },
     { name: "writerBusy", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), writer: {} } }, receipt: true, reads: true },
   ];
   for (const c of cases) {
@@ -967,7 +971,8 @@ test("a write refuses before any step unless the civil ID key opens the target's
 });
 
 test("keycheck provisions the target's check once, confirms the same key, and refuses another; it reads no legacy data", async () => {
-  const db = { ...fakeDb(), civilKeyCheck: null };
+  // keycheck does not need the latest-write stamp (0665): only write does.
+  const db = { ...fakeDb(), civilKeyCheck: null, lastWriteReady: false };
   const run = async (env: Record<string, string | undefined>) => {
     const h = harness({ env, db });
     try {

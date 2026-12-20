@@ -548,6 +548,8 @@ export interface WriteTarget {
   hasOperator(orgId: string): Promise<boolean>;
   /** Whether every table the write needs is migrated (M4_REQUIRED_MIGRATION applied, its table present). */
   schemaReady(): Promise<boolean>;
+  /** Whether the latest-write stamp (M4_LAST_WRITE_MIGRATION applied, its table present) is migrated; `write` needs it, `keycheck` does not. */
+  lastWriteReady(): Promise<boolean>;
   /**
    * Whether this civil ID key opens the target's provisioned check value (migration 0656):
    * "missing" when none is provisioned, "mismatch" when the key does not open it.
@@ -647,9 +649,10 @@ export const M4_REQUIRED_MIGRATION = "0656_legacy_import_civil_key_check";
 /** The latest-write stamp (0665) that `write` sets and `promote` checks. */
 export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
 export const SCHEMA_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_REQUIRED_MIGRATION}')
-  AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_LAST_WRITE_MIGRATION}')
   AND to_regclass('public.legacy_candidate_snapshots') IS NOT NULL
-  AND to_regclass('public.legacy_candidate_contacts') IS NOT NULL
+  AND to_regclass('public.legacy_candidate_contacts') IS NOT NULL AS ready`;
+/** What `write` needs beyond SCHEMA_READY_SQL: the latest-write stamp (0665). `keycheck` does not need it. */
+export const LAST_WRITE_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_LAST_WRITE_MIGRATION}')
   AND to_regclass('public.legacy_import_last_write') IS NOT NULL AS ready`;
 
 /**
@@ -820,6 +823,9 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     },
     schemaReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(SCHEMA_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
+    },
+    lastWriteReady: async () => {
+      try { return (await pool.query<{ ready: boolean }>(LAST_WRITE_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
     civilKey: async (key) => {
       let check: Buffer | null | undefined;
@@ -1212,7 +1218,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const marker = await target.marker();
     if (marker?.environment !== "staging" || marker.targetId !== targetId) refuse("target");
     if (!await target.hasOperator(operator)) refuse("operator");
-    if (!await target.schemaReady()) refuse("schema");
+    if (!await target.schemaReady() || !await target.lastWriteReady()) refuse("schema");
     // The supplied civil ID key must open the target's provisioned check (the `keycheck` step),
     // so a well-formed wrong key is refused before any write.
     if (await target.civilKey(keys!.civilId!) !== "ok") refuse("civilKey");

@@ -98,7 +98,7 @@ test("the write target is staging only when the database's own marker row says s
   } finally { await elsewhere.close(); }
 });
 
-test("a write target is schema-ready only once migrations 0656 and 0665 are recorded and the snapshot, contact and latest-write tables exist", async () => {
+test("a write target is schema-ready only once migration 0656 is recorded and the snapshot and contact tables exist, and write-ready once 0665 and its latest-write table exist too", async () => {
   const target = postgresTarget(URL, ACTOR, operator, KEYS);
   try { assert.equal(await target.schemaReady(), true); } finally { await target.close(); }
   // An older target: the 0652 marker era, before the people snapshot table.
@@ -119,11 +119,12 @@ test("a write target is schema-ready only once migrations 0656 and 0665 are reco
     await old.query("CREATE TABLE legacy_candidate_snapshots (legacy_candidate_id text PRIMARY KEY)");
     assert.equal(await older.schemaReady(), false, "the contact table is missing");
     await old.query("CREATE TABLE legacy_candidate_contacts (legacy_candidate_id text PRIMARY KEY)");
-    assert.equal(await older.schemaReady(), false, "the latest-write stamp (0665) is not migrated");
+    assert.equal(await older.schemaReady(), true, "keycheck's readiness does not need the latest-write stamp");
+    assert.equal(await older.lastWriteReady(), false, "the latest-write stamp (0665) is not migrated, so write is refused");
     await old.query(`INSERT INTO schema_migrations VALUES ('${M4_LAST_WRITE_MIGRATION}')`);
-    assert.equal(await older.schemaReady(), false, "0665 recorded but its table is missing");
+    assert.equal(await older.lastWriteReady(), false, "0665 recorded but its table is missing");
     await old.query("CREATE TABLE legacy_import_last_write (singleton boolean PRIMARY KEY)");
-    assert.equal(await older.schemaReady(), true);
+    assert.equal(await older.lastWriteReady(), true);
   } finally {
     await older.close();
     await old.end();
