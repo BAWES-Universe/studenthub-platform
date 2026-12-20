@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
@@ -189,15 +190,20 @@ test("X4_DRILL_REFUSED bad scratch names, an existing scratch database and a mis
 
 // A stand-in for a tool connection that reaches another database than the one the drill checked (in production: an exec
 // prefix naming the wrong container). It runs the suite's own client tools, in exec mode, and swaps the value of
-// `--dbname` when it is `from`. Without `from` it changes nothing, which the first call below shows still passes.
+// the database named in `--dbname` when it is `from`. Without `from` it changes nothing, which the first call below shows
+// still passes. Like a container exec, it does not pass the caller's PGAPPNAME on, and it logs each `--dbname` value.
 const REDIRECT = `import { spawnSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import path from "node:path";
 const spec = JSON.parse(process.argv[2]);
 const [name, ...args] = process.argv.slice(3);
 const at = args.indexOf("--dbname");
-if (spec.from && at >= 0 && args[at + 1] === spec.from) args[at + 1] = spec.to;
+if (at >= 0) appendFileSync(spec.log, args[at + 1] + "\\n");
+if (spec.from && at >= 0) args[at + 1] = args[at + 1].replace(new RegExp("^dbname=" + spec.from + "( |$)"), "dbname=" + spec.to + "$1");
+const env = { ...process.env };
+delete env.PGAPPNAME;
 const command = [...spec.prefix, spec.bin ? path.join(spec.bin, name) : name, ...args];
-const result = spawnSync(command[0], command.slice(1), { stdio: "inherit" });
+const result = spawnSync(command[0], command.slice(1), { stdio: "inherit", env });
 process.exit(result.status ?? 1);
 `;
 function redirected(dir: string, from?: string, to?: string): DrillClient {
@@ -205,7 +211,7 @@ function redirected(dir: string, from?: string, to?: string): DrillClient {
   writeFileSync(file, REDIRECT);
   const inner = client.kind === "exec" ? { prefix: client.prefix } : { prefix: [], ...(client.bin ? { bin: client.bin } : {}) };
   const user = client.kind === "exec" ? client.user : decodeURIComponent(new URL(db!.url).username) || "postgres";
-  return { kind: "exec", prefix: [process.execPath, file, JSON.stringify({ ...inner, from, to })], user };
+  return { kind: "exec", prefix: [process.execPath, file, JSON.stringify({ ...inner, from, to, log: path.join(dir, "dbname.log") })], user };
 }
 
 test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one checked are refused before the dump or the restore, and write nothing there", async () => {
@@ -214,6 +220,10 @@ test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one chec
     // The stand-in itself works: with no redirect, a drill through it passes.
     const through = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: scratch("through"), client: redirected(dir) });
     assert.equal(through.ok, true, `a drill through the unchanged stand-in passes\n${drill.formatRestoreDrillSummary(through)}`);
+    // Exec mode names its tools' sessions in --dbname itself (a container exec does not forward PGAPPNAME), with no password.
+    const logged = readFileSync(path.join(dir, "dbname.log"), "utf8").trim().split("\n");
+    assert.ok(logged.length >= 4 && logged.every((v) => /^dbname=[a-z0-9_]+ application_name=studenthub_restore_drill_[0-9a-f]{16}$/.test(v) && v.endsWith(through.applicationName)), `every exec tool carries the run's name in --dbname: ${logged.join(" ; ")}`);
+    rmSync(path.join(dir, "dbname.log"));
     // A decoy database the tools are pointed at instead: empty, and it must stay empty.
     const decoy = scratch("decoy");
     await admin.query(`CREATE DATABASE "${decoy}"`);
@@ -316,7 +326,7 @@ test("X4_DRILL_RECONCILE recovery removes only what carries the run's own eviden
     await admin.query(`COMMENT ON DATABASE "${embedded}" IS 'copied: studenthub restore drill run ${runId} 00'`);
 
     const result = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: kept, tmpRoot: root });
-    assert.deepEqual(result, { runId, sessionsEnded: 1, scratch: "dropped", archiveDirs: 1 }, "this run's marked database, its folder and its session are cleaned up");
+    assert.deepEqual(result, { runId, sessions: { ended: 1, left: 0 }, scratch: "dropped", archive: { removed: 1, failed: 0 }, errors: [] }, "this run's marked database, its folder and its session are cleaned up");
     assert.equal(await exists(kept), false, "the run's own scratch database is gone");
     assert.deepEqual(readdirSync(root), [`restore-drill-${other}-left`], "only the run's own archive folder is removed");
     assert.equal(await alive(mine), "terminated", "the run's own session is ended");
@@ -338,12 +348,83 @@ test("X4_DRILL_RECONCILE recovery removes only what carries the run's own eviden
     });
     assert.match(refusedRun, /^[0-9a-f]{16}$/, "the refusal names its run");
     const refused = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId: refusedRun, scratchName: preexisting, tmpRoot: root });
-    assert.deepEqual([refused.scratch, refused.archiveDirs], ["not_owned", 0], "the refused run owns neither the database nor any folder");
+    assert.deepEqual([refused.scratch, refused.archive], ["not_owned", { removed: 0, failed: 0 }], "the refused run owns neither the database nor any folder");
     assert.equal(await exists(preexisting), true, "the database that existed before the run is untouched");
     // Malformed run ids are refused before anything is looked at.
     await assert.rejects(drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId: "0", scratchName: preexisting, tmpRoot: root }), /the run id must be the 16 hex characters/);
+
+    // A database this run marked but that another session is using: the drop is plain, so it is blocked, reported, and
+    // the other session keeps working. Once that session leaves, the same reconcile drops it.
+    const busy = scratch("busy");
+    await admin.query(`CREATE DATABASE "${busy}"`);
+    await admin.query(`COMMENT ON DATABASE "${busy}" IS 'studenthub restore drill run ${runId} 00'`);
+    const user = new pg.Client({ connectionString: new URL(`/${busy}`, db!.url).toString(), application_name: "x4_someone_else" });
+    user.on("error", () => undefined);
+    await user.connect();
+    const blocked = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: busy, tmpRoot: root });
+    const userAlive = await alive(user);
+    await user.end().catch(() => undefined);
+    assert.deepEqual([blocked.scratch, blocked.errors], ["drop_blocked", []], "a database in use by another session is not dropped");
+    assert.deepEqual(userAlive, [{ alive: 1 }], "the other session was not ended");
+    assert.equal(await exists(busy), true, "the busy database still exists");
+    assert.equal((await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: busy, tmpRoot: root })).scratch, "dropped", "once free, it is dropped");
+
+    // The server cannot be reached: the host's archive folder is still handled, and both outcomes are reported.
+    mkdirSync(path.join(root, `restore-drill-${runId}-again`));
+    const down = new URL(db!.url); down.port = "1";
+    const offline = await drill.reconcileRestoreDrill({ sourceUrl: down.toString(), runId, scratchName: busy, tmpRoot: root })
+      .catch((error: unknown) => ({ sessions: "threw", scratch: "threw", archive: "threw", errors: [String(error)] }) as unknown as import("../src/restore-drill.js").ReconcileReport);
+    assert.deepEqual([offline.sessions, offline.scratch, offline.archive], ["unchecked", "unchecked", { removed: 1, failed: 0 }], "the archive is handled although the server step failed");
+    assert.equal(offline.errors.length, 1, `one named failure: ${offline.errors.join(" ; ")}`);
+    assert.match(offline.errors[0]!, /^cannot reach the server: /, "the server failure is named");
+    noSecrets(offline.errors[0]!, "offline reconcile");
   } finally {
     await Promise.allSettled(sessions.map((c) => c.end()));
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("X4_DRILL_RUN_NAMED every session of a run carries the run's name, even when the source URL names another application, and the reused restore check is named too", async () => {
+  const name = scratch("named");
+  const source = decodeURIComponent(new URL(db!.url).pathname.slice(1));
+  const foreign = new URL(db!.url); foreign.searchParams.set("application_name", "x4_foreign_name");
+  const seen = new Set<string>();
+  let sampling = true;
+  const sampler = (async () => {
+    while (sampling) {
+      const { rows } = await admin.query<{ datname: string; app: string }>(
+        "SELECT datname, application_name AS app FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname = ANY($1::text[])", [[source, name, "postgres"]]);
+      for (const row of rows) seen.add(`${row.datname === name ? "scratch" : row.datname === source ? "source" : "server"}|${row.app}`);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+  })();
+  let report: import("../src/restore-drill.js").RestoreDrillReport;
+  try {
+    report = await drill.runRestoreDrill({ sourceUrl: foreign.toString(), scratchName: name, client });
+  } finally { sampling = false; await sampler; }
+  assert.equal(report.ok, true, `the drill passes\n${drill.formatRestoreDrillSummary(report)}`);
+  const names = [...seen];
+  assert.ok(names.includes(`scratch|${report.applicationName}`), `the run's sessions on the scratch database were seen: ${names.join(" ; ")}`);
+  assert.deepEqual(names.filter((n) => n.endsWith("|x4_foreign_name")), [], "no session took the URL's application name");
+  assert.deepEqual(names.filter((n) => n.startsWith("scratch|") && n !== `scratch|${report.applicationName}`), [], "every session on the scratch database is the run's (the restore check's too)");
+});
+
+test("X4_DRILL_CLI_OPTIONS the CLI refuses an option given with no value, or with another option in its place, and starts no drill", async () => {
+  const cli = fileURLToPath(new URL("../src/restore-drill-cli.js", import.meta.url));
+  const name = scratch("cliopts");
+  for (const [args, message] of [
+    [["--scratch", name, "--reconcile"], "--reconcile needs a value"],
+    [["--scratch", name, "--reconcile", "--text"], "--reconcile needs a value"],
+    [["--scratch", "--text"], "--scratch needs a value"],
+    [["--scratch", name, "--exec"], "--exec needs a value"],
+    [["--scratch", name, "--exec", "docker exec -i x", "--exec-user", "--keep"], "--exec-user needs a value"],
+    [["--scratch", name, "--bin"], "--bin needs a value"],
+    [["--scratch", name, "--key-tables", "--text"], "--key-tables needs a value"],
+  ] as const) {
+    const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env: { ...process.env, RESTORE_DRILL_SOURCE_URL: db!.url }, timeout: 60_000 });
+    assert.equal(result.status, 1, `${args.join(" ")} exits 1\n${result.stderr}`);
+    assert.ok(result.stderr.includes(`restore drill failed: ${message}`), `${args.join(" ")} is refused by name\n${result.stderr}`);
+    assert.doesNotMatch(result.stderr, /restore drill run [0-9a-f]{16}/, `${args.join(" ")} starts no run`);
+  }
+  assert.equal(await exists(name), false, "no scratch database was created");
 });

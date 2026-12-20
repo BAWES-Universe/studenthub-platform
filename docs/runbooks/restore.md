@@ -75,11 +75,16 @@ node dist/packages/db/src/restore-drill-cli.js --reconcile <run id> --scratch <n
 ```
 
 It does three things:
-- It ends only sessions whose application name is exactly `studenthub_restore_drill_<run id>`.
-- It drops the scratch database only if its comment starts with that run's marker.
-- It removes only folders named `restore-drill-<run id>-…` in this host's temp directory.
+- It ends only sessions whose application name is exactly `studenthub_restore_drill_<run id>`, and counts only the ones it sees gone.
+- It drops the scratch database only if its comment starts with that run's marker and it is still the same database right before the drop. The drop is plain (never `WITH (FORCE)`), so any other session using it blocks the drop rather than being ended.
+- It removes only folders named `restore-drill-<run id>-…` in this host's temp directory. It does this even if the database server can't be reached.
 
-It prints `{ runId, sessionsEnded, scratch: dropped|not_found|not_owned, archiveDirs }`.
+It prints `{ runId, sessions: { ended, left }, scratch, archive: { removed, failed }, errors }` and exits 1 unless the scratch database was dropped or not found and nothing failed. `scratch` is one of:
+- `dropped` or `not_found`: nothing more to do.
+- `not_owned`: see below.
+- `drop_blocked`: the database is this run's, but another session is using it. Find out whose session it is before running the command again.
+- `changed`: the database changed between the check and the drop, so it was left alone.
+- `unchecked`: the server step failed (named in `errors`). The archive folders were still handled.
 
 - **`not_owned` means leave it alone.** The database is not this run's. It existed before the run (the run was refused with "the scratch database already exists"), another run marked it, or the run stopped between creating and marking it. In the last case nothing proves ownership. Do not drop it on that evidence. Escalate, with the run's start line, to whoever owns the server.
 - **A refused run never owns its scratch name.** If the drill stopped with "the scratch database already exists; choose a new name", that database existed before the run. Reconciling that run id reports `not_owned` and changes nothing. Never drop it as drill leftovers.

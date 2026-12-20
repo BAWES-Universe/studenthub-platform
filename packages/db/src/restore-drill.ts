@@ -99,8 +99,15 @@ function checkScratchName(scratch: string): void {
 /** The comment a run puts on the scratch database it created: the only ownership evidence reconcileRestoreDrill accepts. */
 function ownerMarker(runId: string): string { return `studenthub restore drill run ${runId} `; }
 
+/**
+ * The source URL with any application_name removed: pg lets a URL's application_name win over the pool's own, which
+ * would hide the run's sessions under another name.
+ */
 function parse(url: string): URL {
-  try { return new URL(url); } catch { throw new RestoreDrillError("the source must be a connection URL"); }
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { throw new RestoreDrillError("the source must be a connection URL"); }
+  parsed.searchParams.delete("application_name");
+  return parsed;
 }
 function databaseOf(url: URL): string {
   const name = decodeURIComponent(url.pathname.slice(1));
@@ -178,6 +185,12 @@ function run(command: readonly string[], env: NodeJS.ProcessEnv, io: { toFile?: 
   });
 }
 
+/**
+ * The --dbname value for exec mode: a conninfo string with the database and the run's application name, since a
+ * container exec does not forward the caller's PGAPPNAME. It never holds a password. Both parts are checked names.
+ */
+function execDbname(database: string, app: string): string { return `dbname=${database} application_name=${app}`; }
+
 function tool(client: DrillClient, name: "pg_dump" | "pg_restore" | "psql"): string[] {
   if (client.kind === "exec") return [...client.prefix, name];
   return [client.bin ? path.join(client.bin, name) : name];
@@ -191,7 +204,7 @@ const IDENTITY_SQL = "SELECT d.datname || '|' || d.oid::text || '|' || extract(e
 async function toolIdentity(client: DrillClient, url: URL, database: string, password: string, app: string): Promise<string> {
   const args = ["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", `${IDENTITY_SQL}current_database()`];
   const result = client.kind === "exec"
-    ? await run([...tool(client, "psql"), ...args, "--username", client.user, "--dbname", database], connectionEnv(url, database, app))
+    ? await run([...tool(client, "psql"), ...args, "--username", client.user, "--dbname", execDbname(database, app)], connectionEnv(url, database, app))
     : await run([...tool(client, "psql"), ...args], connectionEnv(url, database, app));
   if (result.code !== 0) throw new RestoreDrillError(`psql failed: ${scrub(result.stderr, password) || `exit ${result.code}`}`);
   return result.stdout.trim();
@@ -250,7 +263,7 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     const dumpArgs = ["--format=custom", "--no-owner", "--no-privileges"];
     const dumpStarted = clock();
     const dumped = client.kind === "exec"
-      ? await run([...tool(client, "pg_dump"), ...dumpArgs, "--username", client.user, "--dbname", source], connectionEnv(url, source, app), { toFile: archive })
+      ? await run([...tool(client, "pg_dump"), ...dumpArgs, "--username", client.user, "--dbname", execDbname(source, app)], connectionEnv(url, source, app), { toFile: archive })
       : await run([...tool(client, "pg_dump"), ...dumpArgs], connectionEnv(url, source, app), { toFile: archive });
     const dumpEnded = clock();
     if (dumped.code !== 0) throw new RestoreDrillError(`pg_dump failed: ${scrub(dumped.stderr, password) || `exit ${dumped.code}`}`);
@@ -268,14 +281,14 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     const restoreArgs = ["--exit-on-error", "--no-owner", "--no-privileges"];
     const restoreStarted = clock();
     const restored = client.kind === "exec"
-      ? await run([...tool(client, "pg_restore"), ...restoreArgs, "--username", client.user, "--dbname", scratch], connectionEnv(url, scratch, app), { fromFile: archive })
+      ? await run([...tool(client, "pg_restore"), ...restoreArgs, "--username", client.user, "--dbname", execDbname(scratch, app)], connectionEnv(url, scratch, app), { fromFile: archive })
       : await run([...tool(client, "pg_restore"), ...restoreArgs, "--dbname", scratch, archive], connectionEnv(url, scratch, app));
     const restoreEnded = clock();
     if (restored.code !== 0) throw new RestoreDrillError(`pg_restore failed: ${scrub(restored.stderr, password) || `exit ${restored.code}`}`);
 
     if (options.afterRestore) await options.afterRestore(scratchUrl, app);
-    const check = await checkRestore(options.sourceUrl, scratchUrl, { scratchSuffix: SCRATCH_SUFFIX, now: clock });
-    const checksums = await compareKeyTables(options.sourceUrl, scratchUrl, keyTables, app);
+    const check = await checkRestore(url.toString(), scratchUrl, { scratchSuffix: SCRATCH_SUFFIX, now: clock, applicationName: app });
+    const checksums = await compareKeyTables(url.toString(), scratchUrl, keyTables, app);
     const verified = check.ok && checksums.every((c) => c.present && c.matches);
     finished = true;
     report = {
@@ -321,21 +334,29 @@ export interface ReconcileOptions {
   readonly tmpRoot?: string;
 }
 /**
- * What reconciling found and did. A scratch database is dropped only when it carries this run's own marker; one that
- * is missing it (another run's, one that existed before the run and was refused, or one the run created but stopped
- * before marking) is left alone as `not_owned`.
+ * What reconciling found and did. A scratch database is dropped only when it carries this run's own marker, is still
+ * the same database (oid and marker) right before the drop, and has no other session: the drop is plain, never FORCE.
+ * One that is missing the marker (another run's, one that existed before the run and was refused, or one the run
+ * created but stopped before marking) is `not_owned` and left alone. `drop_blocked` means another session holds it;
+ * `changed` means it was replaced between the check and the drop; `unchecked` means the server step failed (see
+ * `errors`). The host's archive folders are handled even when the server step fails.
  */
 export interface ReconcileReport {
   readonly runId: string;
-  readonly sessionsEnded: number;
-  readonly scratch: "dropped" | "not_found" | "not_owned";
-  readonly archiveDirs: number;
+  /** Sessions with the run's exact application name: ended (terminated and confirmed gone) and still left. */
+  readonly sessions: { readonly ended: number; readonly left: number } | "unchecked";
+  readonly scratch: "dropped" | "not_found" | "not_owned" | "drop_blocked" | "changed" | "unchecked";
+  /** The run's archive folders on this host: removed, and ones that could not be removed. */
+  readonly archive: { readonly removed: number; readonly failed: number } | "unchecked";
+  /** Named failures, never with a secret. */
+  readonly errors: readonly string[];
 }
 
 /**
  * Cleans up after an interrupted drill, only from evidence that run left: sessions with its exact application name,
  * the scratch database only if its comment carries the run's marker, and archive folders named for the run id. Run
- * it only after the drill's own process has exited.
+ * it only after the drill's own process has exited. The server step and the host step fail apart, and both outcomes
+ * are reported.
  */
 export async function reconcileRestoreDrill(options: ReconcileOptions): Promise<ReconcileReport> {
   const url = parse(options.sourceUrl);
@@ -343,25 +364,71 @@ export async function reconcileRestoreDrill(options: ReconcileOptions): Promise<
   const scratch = options.scratchName;
   if (!RUN_ID.test(runId)) throw new RestoreDrillError("the run id must be the 16 hex characters the drill printed at its start");
   checkScratchName(scratch);
+  const password = decodeURIComponent(url.password);
   const app = `${APP_PREFIX}${runId}`;
+  const errors: string[] = [];
+  let sessions: ReconcileReport["sessions"] = "unchecked";
+  let scratchState: ReconcileReport["scratch"] = "unchecked";
   const admin = drillPool(withDatabase(url, "postgres"), `${APP_PREFIX}reconcile`);
   try {
     await admin.query("SELECT 1").catch((error: unknown) => {
-      throw new RestoreDrillError(`cannot reach the server: ${scrub(error instanceof Error ? error.message : "unknown error", decodeURIComponent(url.password))}`);
+      throw new RestoreDrillError(`cannot reach the server: ${scrub(error instanceof Error ? error.message : "unknown error", password)}`);
     });
-    const ended = await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [app]);
-    const { rows: [db] } = await admin.query<{ marker: string | null }>("SELECT shobj_description(oid, 'pg_database') AS marker FROM pg_database WHERE datname = $1", [scratch]);
-    let scratchState: ReconcileReport["scratch"] = "not_found";
-    if (db) {
-      scratchState = db.marker?.startsWith(ownerMarker(runId)) ? "dropped" : "not_owned";
-      if (scratchState === "dropped") await dropScratch(admin, scratch);
-    }
-    const root = options.tmpRoot ?? tmpdir();
-    const dirs = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name.startsWith(`${ARCHIVE_PREFIX}${runId}-`));
-    for (const entry of dirs) rmSync(path.join(root, entry.name), { recursive: true, force: true });
-    return { runId, sessionsEnded: ended.rowCount ?? 0, scratch: scratchState, archiveDirs: dirs.length };
+    sessions = await endRunSessions(admin, app);
+    if (sessions.left) errors.push(`${sessions.left} session(s) named ${app} did not end`);
+    const marked = await scratchMarker(admin, scratch);
+    if (!marked) scratchState = "not_found";
+    else if (!marked.marker?.startsWith(ownerMarker(runId))) scratchState = "not_owned";
+    else scratchState = await dropOwnedScratch(admin, scratch, marked);
+  } catch (error) {
+    errors.push(error instanceof RestoreDrillError ? error.message : `the server step failed: ${scrub(error instanceof Error ? error.message : "unknown error", password)}`);
   } finally {
     await admin.end().catch(() => undefined);
+  }
+  let archive: ReconcileReport["archive"] = "unchecked";
+  try {
+    const root = options.tmpRoot ?? tmpdir();
+    const dirs = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name.startsWith(`${ARCHIVE_PREFIX}${runId}-`));
+    let removed = 0;
+    for (const entry of dirs) {
+      try { rmSync(path.join(root, entry.name), { recursive: true, force: true }); removed++; } catch { /* counted below */ }
+    }
+    archive = { removed, failed: dirs.length - removed };
+    if (archive.failed) errors.push(`${archive.failed} archive folder(s) could not be removed`);
+  } catch (error) {
+    errors.push(`the archive step failed: ${error instanceof Error ? (error as NodeJS.ErrnoException).code ?? "error" : "error"}`);
+  }
+  return { runId, sessions, scratch: scratchState, archive, errors };
+}
+
+/** Terminates the sessions with exactly this application name and counts only those confirmed gone. */
+async function endRunSessions(admin: pg.Pool, app: string): Promise<{ ended: number; left: number }> {
+  const { rows } = await admin.query<{ pid: number; ok: boolean }>("SELECT pid, pg_terminate_backend(pid) AS ok FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [app]);
+  const signalled = rows.filter((r) => r.ok).map((r) => r.pid);
+  let present: number[] = signalled;
+  for (let i = 0; i < 40 && present.length; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    present = (await admin.query<{ pid: number }>("SELECT pid FROM pg_stat_activity WHERE pid = ANY($1::int[])", [signalled])).rows.map((r) => r.pid);
+  }
+  const { rows: [still] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [app]);
+  return { ended: signalled.length - present.length, left: still!.n };
+}
+
+async function scratchMarker(admin: pg.Pool, scratch: string): Promise<{ oid: string; marker: string | null } | undefined> {
+  const { rows: [db] } = await admin.query<{ oid: string; marker: string | null }>("SELECT oid::text AS oid, shobj_description(oid, 'pg_database') AS marker FROM pg_database WHERE datname = $1", [scratch]);
+  return db;
+}
+
+/** Drops a scratch database this run owns: still the same one (oid and marker) right before, with a plain DROP that any other session blocks. */
+async function dropOwnedScratch(admin: pg.Pool, scratch: string, owned: { oid: string; marker: string | null }): Promise<"dropped" | "drop_blocked" | "changed"> {
+  const now = await scratchMarker(admin, scratch);
+  if (!now || now.oid !== owned.oid || now.marker !== owned.marker) return "changed";
+  try {
+    await admin.query(`DROP DATABASE ${ident(scratch)}`);
+    return "dropped";
+  } catch (error) {
+    if ((error as { code?: string }).code === "55006") return "drop_blocked";
+    throw error;
   }
 }
 
@@ -394,7 +461,9 @@ async function compareKeyTables(sourceUrl: string, scratchUrl: string, tables: r
 async function digest(pool: pg.Pool, table: string): Promise<{ rows: number; hash: string } | undefined> {
   const present = await pool.query("SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1 AND table_type = 'BASE TABLE'", [table]);
   if (!present.rowCount) return undefined;
-  const { rows: [row] } = await pool.query<{ n: string; h: string | null }>(`SELECT count(*)::text AS n, md5(string_agg(t::text, E'\\n' ORDER BY t::text)) AS h FROM public.${ident(table)} t`);
+  // A multiset hash: the sums of the two 64-bit halves of each row's md5, so no single value holds the whole table and
+  // row order does not matter, while a changed, missing or duplicated row changes the sums.
+  const { rows: [row] } = await pool.query<{ n: string; h: string | null }>(`SELECT count(*)::text AS n, sum(('x' || substr(r.h, 1, 16))::bit(64)::bigint::numeric)::text || ':' || sum(('x' || substr(r.h, 17, 16))::bit(64)::bigint::numeric)::text AS h FROM (SELECT md5(t::text) AS h FROM public.${ident(table)} t) r`);
   return { rows: Number(row!.n), hash: row!.h ?? "" };
 }
 

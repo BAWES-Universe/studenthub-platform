@@ -13,7 +13,7 @@ import pg from "pg";
 const source = new URL("../../../dist/packages/db/src/restore-drill.js", import.meta.url);
 const original = await readFile(source, "utf8");
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-restore-drill.test.js", import.meta.url));
-const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED", "X4_DRILL_ARCHIVE_WRITE_FAILS", "X4_DRILL_RECONCILE"];
+const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED", "X4_DRILL_ARCHIVE_WRITE_FAILS", "X4_DRILL_RECONCILE", "X4_DRILL_RUN_NAMED", "X4_DRILL_CLI_OPTIONS"];
 const mutations = [
   ["verified ignores the key-table checksums", "X4_DRILL_CHANGED_ROW", "const verified = check.ok && checksums.every((c) => c.present && c.matches);", "const verified = check.ok;"],
   ["checksum compares counts only", "X4_DRILL_CHANGED_ROW", "a.rows === b.rows && a.hash === b.hash", "a.rows === b.rows"],
@@ -29,10 +29,15 @@ const mutations = [
   ["archive write error treated as success", "X4_DRILL_ARCHIVE_WRITE_FAILS", "writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr }", "{ code, stdout, stderr }"],
   ["every drill shares one run id", "X4_DRILL_SESSION_TERMINATED", "const runId = randomBytes(8).toString(\"hex\");", "const runId = \"0000000000000000\";"],
   ["the start is never recorded", "X4_DRILL_PASS", "options.onStart?.({", "void ({"],
-  ["reconcile drops a database without the run's marker", "X4_DRILL_RECONCILE", "db.marker?.startsWith(ownerMarker(runId)) ? \"dropped\" : \"not_owned\"", "\"dropped\""],
-  ["reconcile accepts the marker anywhere in the comment", "X4_DRILL_RECONCILE", "db.marker?.startsWith(ownerMarker(runId))", "db.marker?.includes(ownerMarker(runId))"],
+  ["reconcile drops a database without the run's marker", "X4_DRILL_RECONCILE", "else if (!marked.marker?.startsWith(ownerMarker(runId)))", "else if (false)"],
+  ["reconcile accepts the marker anywhere in the comment", "X4_DRILL_RECONCILE", "!marked.marker?.startsWith(ownerMarker(runId))", "!marked.marker?.includes(ownerMarker(runId))"],
   ["reconcile removes every run's archive folders", "X4_DRILL_RECONCILE", "entry.name.startsWith(`${ARCHIVE_PREFIX}${runId}-`)", "entry.name.startsWith(ARCHIVE_PREFIX)"],
-  ["reconcile ends every drill's sessions", "X4_DRILL_RECONCILE", "WHERE application_name = $1 AND pid <> pg_backend_pid()\", [app]);", "WHERE application_name LIKE 'studenthub_restore_drill_%' AND $1::text IS NOT NULL AND pid <> pg_backend_pid()\", [app]);"],
+  ["the source URL's application name is kept", "X4_DRILL_RUN_NAMED", "parsed.searchParams.delete(\"application_name\");", "void parsed;"],
+  ["the reused restore check runs unnamed", "X4_DRILL_RUN_NAMED", "now: clock, applicationName: app });", "now: clock });"],
+  ["exec tools are named only through PGAPPNAME", "X4_DRILL_TOOL_MISMATCH", "return `dbname=${database} application_name=${app}`;", "return `dbname=${database}`;"],
+  ["reconcile forces the drop over other sessions", "X4_DRILL_RECONCILE", "await admin.query(`DROP DATABASE ${ident(scratch)}`);", "await admin.query(`DROP DATABASE ${ident(scratch)} WITH (FORCE)`);"],
+  ["reconcile stops at a server failure before the archive", "X4_DRILL_RECONCILE", "errors.push(error instanceof RestoreDrillError ? error.message", "throw error;\n        errors.push(error instanceof RestoreDrillError ? error.message"],
+  ["reconcile ends every drill's sessions", "X4_DRILL_RECONCILE", "pg_terminate_backend(pid) AS ok FROM pg_stat_activity WHERE application_name = $1 AND", "pg_terminate_backend(pid) AS ok FROM pg_stat_activity WHERE application_name LIKE 'studenthub_restore_drill_%' AND $1::text IS NOT NULL AND"],
 ];
 
 const base = process.env.DATABASE_URL;

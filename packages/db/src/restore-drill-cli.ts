@@ -8,9 +8,13 @@ import { formatRestoreDrillSummary, reconcileRestoreDrill, RestoreDrillError, ru
 // The source comes from RESTORE_DRILL_SOURCE_URL (never a flag, so it stays off the command line). The report never
 // holds a connection string, a password or a row value.
 
+/** A flag's operand. A flag given with no operand, or with another option in its place, is refused rather than ignored. */
 function value(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
-  return index < 0 ? undefined : process.argv[index + 1];
+  if (index < 0) return undefined;
+  const operand = process.argv[index + 1];
+  if (operand === undefined || operand.startsWith("--")) throw new Error(`${flag} needs a value`);
+  return operand;
 }
 
 async function main(): Promise<void> {
@@ -23,8 +27,14 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(result, null, 2));
     if (result.scratch === "not_owned") {
       console.error(`restore drill reconcile: ${scratchName} does not carry run ${reconcile}'s marker, so it was left alone (it may be another run's, it may have existed before, or the run stopped between creating and marking it). Do not drop it on this evidence.`);
-      process.exitCode = 1;
+    } else if (result.scratch === "drop_blocked") {
+      console.error(`restore drill reconcile: ${scratchName} is this run's, but another session is using it, so it was not dropped. Find out whose session it is before trying again.`);
+    } else if (result.scratch === "changed") {
+      console.error(`restore drill reconcile: ${scratchName} changed between the ownership check and the drop, so it was left alone.`);
     }
+    for (const error of result.errors) console.error(`restore drill reconcile: ${error}`);
+    const clean = (result.scratch === "dropped" || result.scratch === "not_found") && result.errors.length === 0;
+    if (!clean) process.exitCode = 1;
     return;
   }
   const exec = value("--exec");
