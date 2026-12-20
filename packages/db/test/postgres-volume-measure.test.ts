@@ -128,6 +128,22 @@ test("VOLUME_LOCAL_ONLY refuses a database server that is not local or CI, befor
   }
 });
 
+test("VOLUME_SAMPLE_COUNTS refuses zero, fractional or non-numeric sample counts before creating a database or starting the gateway", async () => {
+  // Port 1 has no server: a run that got as far as connecting would fail with ECONNREFUSED instead.
+  const nowhere = "postgres://synthetic:synthetic@localhost:1/synthetic";
+  for (const iterations of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(runVolume(nowhere, { iterations }), /iterations must be a whole number of at least 1/, `the run refuses iterations ${iterations}`);
+    await assert.rejects(measurePages(nowhere, { iterations }), /iterations must be a whole number of at least 1/, `measuring refuses iterations ${iterations}`);
+  }
+  for (const warmup of [-1, 0.5, Number.NaN]) {
+    await assert.rejects(runVolume(nowhere, { warmup }), /warmup must be a whole number of at least 0/, `the run refuses warmup ${warmup}`);
+    await assert.rejects(measurePages(nowhere, { warmup }), /warmup must be a whole number of at least 0/, `measuring refuses warmup ${warmup}`);
+  }
+  await assert.rejects(measurePages(nowhere, { budgetMs: Number.NaN }), /budgetMs must be a finite number/, "measuring refuses a NaN budget");
+  await assert.rejects(runVolume(nowhere, { scale: 0.00025 }), /scale too small for the session floor/, "the run refuses a too-small scale before connecting");
+  await assert.rejects(runVolume(nowhere, { iterations: 1, warmup: 0 }), /ECONNREFUSED/, "valid counts get as far as connecting");
+});
+
 test("VOLUME_PLAN_FLOOR plans enough sessions for every decision at any scale it accepts, and refuses one too small", () => {
   for (let scale = 0.0001; scale <= 0.02; scale += 0.00005) {
     let p;
