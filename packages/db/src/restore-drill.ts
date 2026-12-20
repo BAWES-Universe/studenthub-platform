@@ -97,6 +97,19 @@ function checkScratchName(scratch: string): void {
   if (!NAME.test(scratch) || !scratch.endsWith(SCRATCH_SUFFIX)) throw new RestoreDrillError(`the scratch database name must be a plain lower-case name ending in ${SCRATCH_SUFFIX}`);
 }
 /** The comment a run puts on the scratch database it created: the only ownership evidence reconcileRestoreDrill accepts. */
+/**
+ * The advisory lock both the drill's create-and-mark step and reconcile take on a scratch name (class key below, name
+ * hashed), on the server's postgres database, so two reconciles, or a reconcile and a new drill, cannot interleave on
+ * one name. It does not cover someone dropping and recreating the database by hand under the same name.
+ */
+export const SCRATCH_LOCK_CLASS = 0x58344452;
+async function tryScratchLock(session: pg.PoolClient, scratch: string): Promise<boolean> {
+  const { rows: [row] } = await session.query<{ ok: boolean }>("SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok", [SCRATCH_LOCK_CLASS, scratch]);
+  return row!.ok;
+}
+async function releaseScratchLock(session: pg.PoolClient, scratch: string): Promise<void> {
+  await session.query("SELECT pg_advisory_unlock($1, hashtext($2))", [SCRATCH_LOCK_CLASS, scratch]);
+}
 function ownerMarker(runId: string): string { return `studenthub restore drill run ${runId} `; }
 
 /**
@@ -142,8 +155,10 @@ export function scrub(text: string, password: string): string {
 function connectionEnv(url: URL, database: string, app: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) if (key.startsWith("PG")) delete env[key];
-  env.PGHOST = url.hostname.replace(/^\[|\]$/g, "") || "localhost";
-  if (url.port) env.PGPORT = url.port;
+  // The same server the drill's own pools reach: a ?host= (or ?port=) in the URL overrides its authority, as pg does.
+  env.PGHOST = url.searchParams.get("host") || url.hostname.replace(/^\[|\]$/g, "") || "localhost";
+  const port = url.searchParams.get("port") || url.port;
+  if (port) env.PGPORT = port;
   if (url.username) env.PGUSER = decodeURIComponent(url.username);
   if (url.password) env.PGPASSWORD = decodeURIComponent(url.password);
   env.PGDATABASE = database;
@@ -179,9 +194,18 @@ function run(command: readonly string[], env: NodeJS.ProcessEnv, io: { toFile?: 
     }) : Promise.resolve();
     if (!io.toFile) child.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
     child.stderr!.on("data", (chunk: Buffer) => { if (stderr.length < 8_192) stderr += chunk.toString(); });
-    if (io.fromFile) { const input = createReadStream(io.fromFile); input.on("error", () => child.stdin!.destroy()); child.stdin!.on("error", () => undefined); input.pipe(child.stdin!); }
-    child.on("error", (error) => done({ code: null, stdout, stderr: error.message }));
-    child.on("close", (code) => { void written.then(() => done(writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr })); });
+    // With an input file, its stream is kept and destroyed when the tool closes or fails (a tool that exits early would
+    // otherwise leave the file open), and the result waits for the stream to close.
+    const input = io.fromFile ? createReadStream(io.fromFile) : undefined;
+    const inputClosed = input ? new Promise<void>((ok) => input.once("close", () => ok())) : Promise.resolve();
+    if (input) {
+      input.on("error", () => child.stdin!.destroy());
+      child.stdin!.on("error", () => undefined);
+      input.pipe(child.stdin!);
+    }
+    const finish = (result: Run) => { input?.destroy(); void Promise.all([written, inputClosed]).then(() => done(result)); };
+    child.on("error", (error) => finish({ code: null, stdout, stderr: error.message }));
+    child.on("close", (code) => { void written.then(() => finish(writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr })); });
   });
 }
 
@@ -189,7 +213,9 @@ function run(command: readonly string[], env: NodeJS.ProcessEnv, io: { toFile?: 
  * The --dbname value for exec mode: a conninfo string with the database and the run's application name, since a
  * container exec does not forward the caller's PGAPPNAME. It never holds a password. Both parts are checked names.
  */
-function execDbname(database: string, app: string): string { return `dbname=${database} application_name=${app}`; }
+function execDbname(database: string, app: string): string { return `dbname=${conninfoValue(database)} application_name=${app}`; }
+/** A conninfo value in single quotes, with backslash and single quote escaped, so any database name (spaces included) survives. */
+export function conninfoValue(value: string): string { return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`; }
 
 function tool(client: DrillClient, name: "pg_dump" | "pg_restore" | "psql"): string[] {
   if (client.kind === "exec") return [...client.prefix, name];
@@ -198,7 +224,9 @@ function tool(client: DrillClient, name: "pg_dump" | "pg_restore" | "psql"): str
 
 /** Dumps, restores into a fresh scratch database, times both, and compares; the report says ok only when nothing differs. */
 /** Server instance, database oid and name, and the database's comment: what both sides must agree on. */
-const IDENTITY_SQL = "SELECT d.datname || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text || '|' || coalesce(shobj_description(d.oid, 'pg_database'), '') AS identity FROM pg_database d WHERE d.datname = ";
+// Hashed on the server, so the value has no whitespace that psql's output handling could change (a comment ending in
+// spaces would otherwise compare unequal).
+const IDENTITY_SQL = "SELECT md5(d.datname || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text || '|' || coalesce(shobj_description(d.oid, 'pg_database'), '')) AS identity FROM pg_database d WHERE d.datname = ";
 
 /** The identity of `database` through the tools' own connection (psql run the way the dump or restore runs). */
 async function toolIdentity(client: DrillClient, url: URL, database: string, password: string, app: string): Promise<string> {
@@ -207,7 +235,8 @@ async function toolIdentity(client: DrillClient, url: URL, database: string, pas
     ? await run([...tool(client, "psql"), ...args, "--username", client.user, "--dbname", execDbname(database, app)], connectionEnv(url, database, app))
     : await run([...tool(client, "psql"), ...args], connectionEnv(url, database, app));
   if (result.code !== 0) throw new RestoreDrillError(`psql failed: ${scrub(result.stderr, password) || `exit ${result.code}`}`);
-  return result.stdout.trim();
+  // Only psql's record terminator is removed; the value itself is a hex digest.
+  return result.stdout.replace(/\r?\n$/, "");
 }
 /** The same identity through the drill's own connection. */
 async function ownIdentity(admin: pg.Pool, database: string): Promise<string | undefined> {
@@ -269,11 +298,18 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     if (dumped.code !== 0) throw new RestoreDrillError(`pg_dump failed: ${scrub(dumped.stderr, password) || `exit ${dumped.code}`}`);
     const bytes = statSync(archive).size;
 
-    await admin.query(`CREATE DATABASE ${ident(scratch)} TEMPLATE template0`);
-    created = true;
+    // Create and mark under the scratch-name lock, on one session, so no reconcile can act on the name in between.
+    const session = await admin.connect();
+    try {
+      if (!await tryScratchLock(session, scratch)) throw new RestoreDrillError("another restore drill or reconcile is using this scratch name; try again or choose a new name");
+      try {
+        await session.query(`CREATE DATABASE ${ident(scratch)} TEMPLATE template0`);
+        created = true;
     // A fresh marker on the new scratch database, carrying the run id and a random part: the restore tool must see exactly
     // this database, or nothing is restored, and it is the run's evidence of ownership for reconcileRestoreDrill.
-    await admin.query(`COMMENT ON DATABASE ${ident(scratch)} IS '${ownerMarker(runId)}${randomBytes(16).toString("hex")}'`);
+        await session.query(`COMMENT ON DATABASE ${ident(scratch)} IS '${ownerMarker(runId)}${randomBytes(16).toString("hex")}'`);
+      } finally { await releaseScratchLock(session, scratch).catch(() => undefined); }
+    } finally { session.release(); }
     const scratchIdentity = await ownIdentity(admin, scratch);
     if (!scratchIdentity || await toolIdentity(client, url, scratch, password, app) !== scratchIdentity) {
       throw new RestoreDrillError("the restore tool does not see the scratch database this drill created; refusing before the restore");
@@ -338,14 +374,16 @@ export interface ReconcileOptions {
  * the same database (oid and marker) right before the drop, and has no other session: the drop is plain, never FORCE.
  * One that is missing the marker (another run's, one that existed before the run and was refused, or one the run
  * created but stopped before marking) is `not_owned` and left alone. `drop_blocked` means another session holds it;
- * `changed` means it was replaced between the check and the drop; `unchecked` means the server step failed (see
+ * `changed` means it was replaced between the check and the drop (by oid and marker; a manual drop and recreate under
+ * the same name between that re-read and the DROP stays outside this guarantee); `locked` means another reconcile or a
+ * drill creating that name holds the scratch-name lock; `unchecked` means the server step failed (see
  * `errors`). The host's archive folders are handled even when the server step fails.
  */
 export interface ReconcileReport {
   readonly runId: string;
   /** Sessions with the run's exact application name: ended (terminated and confirmed gone) and still left. */
   readonly sessions: { readonly ended: number; readonly left: number } | "unchecked";
-  readonly scratch: "dropped" | "not_found" | "not_owned" | "drop_blocked" | "changed" | "unchecked";
+  readonly scratch: "dropped" | "not_found" | "not_owned" | "drop_blocked" | "changed" | "locked" | "unchecked";
   /** The run's archive folders on this host: removed, and ones that could not be removed. */
   readonly archive: { readonly removed: number; readonly failed: number } | "unchecked";
   /** Named failures, never with a secret. */
@@ -376,10 +414,20 @@ export async function reconcileRestoreDrill(options: ReconcileOptions): Promise<
     });
     sessions = await endRunSessions(admin, app);
     if (sessions.left) errors.push(`${sessions.left} session(s) named ${app} did not end`);
-    const marked = await scratchMarker(admin, scratch);
-    if (!marked) scratchState = "not_found";
-    else if (!marked.marker?.startsWith(ownerMarker(runId))) scratchState = "not_owned";
-    else scratchState = await dropOwnedScratch(admin, scratch, marked);
+    // The ownership check and the drop run under the scratch-name lock, on one session: a second reconcile or a new
+    // drill on the same name waits its turn (reported as `locked` here) instead of interleaving.
+    const session = await admin.connect();
+    try {
+      if (!await tryScratchLock(session, scratch)) scratchState = "locked";
+      else {
+        try {
+          const marked = await scratchMarker(session, scratch);
+          if (!marked) scratchState = "not_found";
+          else if (!marked.marker?.startsWith(ownerMarker(runId))) scratchState = "not_owned";
+          else scratchState = await dropOwnedScratch(session, scratch, marked);
+        } finally { await releaseScratchLock(session, scratch).catch(() => undefined); }
+      }
+    } finally { session.release(); }
   } catch (error) {
     errors.push(error instanceof RestoreDrillError ? error.message : `the server step failed: ${scrub(error instanceof Error ? error.message : "unknown error", password)}`);
   } finally {
@@ -414,13 +462,13 @@ async function endRunSessions(admin: pg.Pool, app: string): Promise<{ ended: num
   return { ended: signalled.length - present.length, left: still!.n };
 }
 
-async function scratchMarker(admin: pg.Pool, scratch: string): Promise<{ oid: string; marker: string | null } | undefined> {
+async function scratchMarker(admin: pg.Pool | pg.PoolClient, scratch: string): Promise<{ oid: string; marker: string | null } | undefined> {
   const { rows: [db] } = await admin.query<{ oid: string; marker: string | null }>("SELECT oid::text AS oid, shobj_description(oid, 'pg_database') AS marker FROM pg_database WHERE datname = $1", [scratch]);
   return db;
 }
 
 /** Drops a scratch database this run owns: still the same one (oid and marker) right before, with a plain DROP that any other session blocks. */
-async function dropOwnedScratch(admin: pg.Pool, scratch: string, owned: { oid: string; marker: string | null }): Promise<"dropped" | "drop_blocked" | "changed"> {
+async function dropOwnedScratch(admin: pg.Pool | pg.PoolClient, scratch: string, owned: { oid: string; marker: string | null }): Promise<"dropped" | "drop_blocked" | "changed"> {
   const now = await scratchMarker(admin, scratch);
   if (!now || now.oid !== owned.oid || now.marker !== owned.marker) return "changed";
   try {
