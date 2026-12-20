@@ -74,7 +74,9 @@ try {
   // The database: a fresh one of this run's own, on a loopback server only.
   const base = process.env.COMMS_BROWSER_DATABASE_URL || process.env.DATABASE_URL;
   assert.ok(base, "COMMS_BROWSER_DATABASE_URL (a disposable loopback PostgreSQL) is required");
-  assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname), "the acceptance database must be on loopback");
+  // The effective endpoint, not only the authority: no ?host=/?hostaddr=/service override, no PGHOST elsewhere.
+  const { assertLoopbackDatabase } = await import("../../dist/tools/browser-acceptance/src/loopback-database.js");
+  assertLoopbackDatabase(base);
   const log = console.log; console.log = () => {};
   // The drop is registered the moment the helper hands it over (before CREATE DATABASE), so a failed migration or setup
   // still drops the database.

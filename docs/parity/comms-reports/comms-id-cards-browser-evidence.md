@@ -15,6 +15,7 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
    - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, and the browser carries them as the `__Host-studenthub_session` cookie.
    - **Database scope:** the run gets a database of its own (`helpers/isolated-import-database`, prefix `comms_id_cards_browser_`).
      - It is created on a loopback PostgreSQL server only, and proven fresh before use.
+     - The loopback rule is checked before the first connection by `tools/browser-acceptance/src/loopback-database.ts`, on the endpoint the driver would really use: the URL host must be localhost, 127.0.0.1 or ::1, the URL may set no query parameter but `sslmode` (so no `?host=`, `?hostaddr=`, `?port=` or `?service=` override), PGHOST and PGHOSTADDR must be unset or loopback, and PGSERVICE and PGSERVICEFILE must be unset. `dist/tools/browser-acceptance/test/loopback-database.test.js` covers each refusal and proves the ID cards runner refuses an overridden URL with zero connections to a counting listener.
      - It is migrated, then used by the gateway and the fixture.
      - It is dropped at the end. The drop is registered before the database is created.
    - **People:**
