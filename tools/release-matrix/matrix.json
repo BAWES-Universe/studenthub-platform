@@ -2095,7 +2095,8 @@
       "subject": "requirement r1",
       "gates": {
         "done": {
-          "state": "open"
+          "state": "open",
+          "note": "tool and a synthetic local run at legacy volume (865,915 rows, estimated split): docs/parity/volume/x5-volume-evidence.md; three transfer list pages are over 1 s there until pay_transfer_lines has an index on transfer_id; the staging measurement is still owed"
         }
       }
     },
