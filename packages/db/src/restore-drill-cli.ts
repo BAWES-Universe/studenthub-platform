@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { formatRestoreDrillSummary, runRestoreDrill, type DrillClient } from "./restore-drill.js";
 
-// X-4 restore drill: node dist/packages/db/src/restore-drill-cli.js --scratch <name>_restore_check [--text] [--keep]
+// X-4 restore drill (needs pg_dump, pg_restore and psql): node dist/packages/db/src/restore-drill-cli.js --scratch <name>_restore_check [--text] [--keep]
 //   [--bin <dir with pg_dump and pg_restore>] [--exec "<container command prefix>" --exec-user <db user>] [--key-tables a,b]
 // The source comes from RESTORE_DRILL_SOURCE_URL (never a flag, so it stays off the command line). The report never
 // holds a connection string, a password or a row value.

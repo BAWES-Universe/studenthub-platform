@@ -13,7 +13,7 @@ import pg from "pg";
 const source = new URL("../../../dist/packages/db/src/restore-drill.js", import.meta.url);
 const original = await readFile(source, "utf8");
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-restore-drill.test.js", import.meta.url));
-const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED"];
+const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED"];
 const mutations = [
   ["ok ignores the key-table checksums", "X4_DRILL_CHANGED_ROW", "const ok = check.ok && checksums.every((c) => c.present && c.matches);", "const ok = check.ok;"],
   ["checksum compares counts only", "X4_DRILL_CHANGED_ROW", "a.rows === b.rows && a.hash === b.hash", "a.rows === b.rows"],
@@ -23,6 +23,8 @@ const mutations = [
   ["connection failure not wrapped", "X4_DRILL_REFUSED", "throw new RestoreDrillError(`cannot reach the source server: ${scrub(error instanceof Error ? error.message : \"unknown error\", password)}`);", "throw error;"],
   ["scrub keeps the password", "X4_DRILL_REFUSED", "out = out.split(password).join(\"[password]\");", "out = out;"],
   ["scrub keeps connection URLs", "X4_DRILL_REFUSED", "text.replace(/postgres(?:ql)?:\\/\\/\\S+/g, \"[connection URL]\")", "text"],
+  ["the restore tool's view of the scratch database is not checked", "X4_DRILL_TOOL_MISMATCH", "if (!scratchIdentity || await toolIdentity(client, url, scratch, password) !== scratchIdentity) {", "if (false) {"],
+  ["the dump tool's view of the source is not checked", "X4_DRILL_TOOL_MISMATCH", "if (await toolIdentity(client, url, source, password) !== sourceIdentity) {", "if (false) {"],
   ["scratch database kept after a passing drill", "X4_DRILL_PASS", "if (!options.keepScratch) {\n            await dropScratch(admin, scratch);", "if (false) {\n            await dropScratch(admin, scratch);"],
 ];
 

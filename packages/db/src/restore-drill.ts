@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -15,6 +16,13 @@ import { checkRestore, type RestoreCheckReport } from "./restore-check.js";
 // environment variables (or, in exec mode, a container-local socket with no password), the report holds names, counts,
 // timings and match flags only (never a row value, a checksum value or a connection string), and a tool's error output
 // is scrubbed of the password and of any connection URL before it is reported.
+//
+// The tools may reach the server another way than the drill's own connection (exec mode runs them in a container the
+// operator names), so before the dump and again before the restore the drill proves, through the tools' own connection
+// (psql, with the same user, database and transport as the dump or restore), that they see the very database it checked:
+// the same server instance (its start time), the same database oid and name, and for the scratch database a random
+// marker the drill put on it right after creating it. Any difference refuses the drill before anything is read or
+// written through the tools.
 
 /** The key tables checksummed row by row by default. Each must exist in the source; a missing one fails the drill. */
 export const DEFAULT_KEY_TABLES = Object.freeze(["schema_migrations", "organizations", "principals", "grants", "authorization_mutation_audit"]);
@@ -70,6 +78,16 @@ function withDatabase(url: URL, name: string): string {
   copy.pathname = `/${encodeURIComponent(name)}`;
   return copy.toString();
 }
+/**
+ * Every pool the drill opens: named (application_name studenthub_restore_drill) and with an error listener, so an idle
+ * client the server ends (a scratch drop racing a closing pool, an operator's terminate) is dropped by the pool instead
+ * of raising an uncaught error.
+ */
+function drillPool(connectionString: string, extra: pg.PoolConfig = {}): pg.Pool {
+  const pool = new pg.Pool({ connectionString, max: 1, application_name: "studenthub_restore_drill", ...extra });
+  pool.on("error", () => undefined);
+  return pool;
+}
 const ident = (value: string): string => `"${value.replaceAll('"', '""')}"`;
 const seconds = (from: Date, to: Date) => Math.max(0, (to.getTime() - from.getTime()) / 1000);
 
@@ -112,12 +130,30 @@ function run(command: readonly string[], env: NodeJS.ProcessEnv, io: { toFile?: 
   });
 }
 
-function tool(client: DrillClient, name: "pg_dump" | "pg_restore"): string[] {
+function tool(client: DrillClient, name: "pg_dump" | "pg_restore" | "psql"): string[] {
   if (client.kind === "exec") return [...client.prefix, name];
   return [client.bin ? path.join(client.bin, name) : name];
 }
 
 /** Dumps, restores into a fresh scratch database, times both, and compares; the report says ok only when nothing differs. */
+/** Server instance, database oid and name, and the database's comment: what both sides must agree on. */
+const IDENTITY_SQL = "SELECT d.datname || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text || '|' || coalesce(shobj_description(d.oid, 'pg_database'), '') AS identity FROM pg_database d WHERE d.datname = ";
+
+/** The identity of `database` through the tools' own connection (psql run the way the dump or restore runs). */
+async function toolIdentity(client: DrillClient, url: URL, database: string, password: string): Promise<string> {
+  const args = ["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", `${IDENTITY_SQL}current_database()`];
+  const result = client.kind === "exec"
+    ? await run([...tool(client, "psql"), ...args, "--username", client.user, "--dbname", database], connectionEnv(url, database))
+    : await run([...tool(client, "psql"), ...args], connectionEnv(url, database));
+  if (result.code !== 0) throw new RestoreDrillError(`psql failed: ${scrub(result.stderr, password) || `exit ${result.code}`}`);
+  return result.stdout.trim();
+}
+/** The same identity through the drill's own connection. */
+async function ownIdentity(admin: pg.Pool, database: string): Promise<string | undefined> {
+  const { rows } = await admin.query<{ identity: string }>(`${IDENTITY_SQL}$1`, [database]);
+  return rows[0]?.identity;
+}
+
 export async function runRestoreDrill(options: RestoreDrillOptions): Promise<RestoreDrillReport> {
   const clock = options.now ?? (() => new Date());
   const client = options.client ?? { kind: "local" };
@@ -133,7 +169,7 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
   const password = decodeURIComponent(url.password);
   const scratchUrl = withDatabase(url, scratch);
 
-  const admin = new pg.Pool({ connectionString: withDatabase(url, "postgres"), max: 1 });
+  const admin = drillPool(withDatabase(url, "postgres"));
   const dir = mkdtempSync(path.join(tmpdir(), "restore-drill-"));
   let created = false;
   let dropped = false;
@@ -151,6 +187,12 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     const exists = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [scratch]);
     if (exists.rowCount) throw new RestoreDrillError("the scratch database already exists; choose a new name");
 
+    // The dump tool must see the source this drill checked, on the same server instance.
+    const sourceIdentity = await ownIdentity(admin, source);
+    if (!sourceIdentity) throw new RestoreDrillError("the source database is not on the server");
+    if (await toolIdentity(client, url, source, password) !== sourceIdentity) {
+      throw new RestoreDrillError("the dump tool does not see the source database this drill checked; refusing before the dump");
+    }
     const archive = path.join(dir, "drill.dump");
     const dumpArgs = ["--format=custom", "--no-owner", "--no-privileges"];
     const dumpStarted = clock();
@@ -163,6 +205,12 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
 
     await admin.query(`CREATE DATABASE ${ident(scratch)} TEMPLATE template0`);
     created = true;
+    // A fresh random marker on the new scratch database: the restore tool must see exactly this database, or nothing is restored.
+    await admin.query(`COMMENT ON DATABASE ${ident(scratch)} IS 'studenthub restore drill ${randomBytes(16).toString("hex")}'`);
+    const scratchIdentity = await ownIdentity(admin, scratch);
+    if (!scratchIdentity || await toolIdentity(client, url, scratch, password) !== scratchIdentity) {
+      throw new RestoreDrillError("the restore tool does not see the scratch database this drill created; refusing before the restore");
+    }
     const restoreArgs = ["--exit-on-error", "--no-owner", "--no-privileges"];
     const restoreStarted = clock();
     const restored = client.kind === "exec"
@@ -195,13 +243,19 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
 }
 
 async function dropScratch(admin: pg.Pool, scratch: string): Promise<void> {
+  // A closed pool's sessions can still be leaving (pg-pool's end() resolves first): give them up to 2 s before FORCE ends them.
+  for (let i = 0; i < 40; i++) {
+    const { rows: [left] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1", [scratch]);
+    if (!left!.n) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
   await admin.query(`DROP DATABASE IF EXISTS ${ident(scratch)} WITH (FORCE)`);
 }
 
 /** Row count and a whole-table checksum on each side; the report keeps only whether they match. */
 async function compareKeyTables(sourceUrl: string, scratchUrl: string, tables: readonly string[]): Promise<ChecksumCheck[]> {
-  const sourcePool = new pg.Pool({ connectionString: sourceUrl, max: 1, options: "-c default_transaction_read_only=on" });
-  const scratchPool = new pg.Pool({ connectionString: scratchUrl, max: 1 });
+  const sourcePool = drillPool(sourceUrl, { options: "-c default_transaction_read_only=on" });
+  const scratchPool = drillPool(scratchUrl);
   try {
     const out: ChecksumCheck[] = [];
     for (const table of tables) {

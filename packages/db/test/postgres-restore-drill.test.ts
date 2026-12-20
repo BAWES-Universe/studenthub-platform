@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { after, before, test } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
@@ -54,6 +56,7 @@ before(async () => {
   db = await isolatedImportDatabase(URL_, "x4", (drop) => { dropDb = drop; }, "restore_drill_");
   const adminUrl = new URL(URL_); adminUrl.pathname = "/postgres";
   admin = new pg.Pool({ connectionString: adminUrl.toString(), max: 1 });
+  admin.on("error", () => undefined);
   const { rows: [server] } = await admin.query<{ v: string }>("SELECT current_setting('server_version_num') AS v");
   client = resolveClient(Math.floor(Number(server!.v) / 10_000));
   const authz = new PostgresAuthzStore(db.pool);
@@ -80,6 +83,8 @@ function noSecrets(text: string, which: string, secret = password()): void {
 }
 async function onScratch(url: string, sql: string): Promise<void> {
   const pool = new pg.Pool({ connectionString: url, max: 1 });
+  // The drill drops the scratch database right after; a session still leaving must not be an uncaught error.
+  pool.on("error", () => undefined);
   try { await pool.query(sql); } finally { await pool.end(); }
 }
 
@@ -134,7 +139,7 @@ test("X4_DRILL_KEY_TABLE_MISSING a key table that the source does not have fails
   assert.equal(report.ok, false, "the drill fails");
 });
 
-test("X4_DRILL_REFUSED bad scratch names, an existing scratch database and a failed dump are refused with named errors, create nothing, and print no secret", async () => {
+test("X4_DRILL_REFUSED bad scratch names, an existing scratch database and a missing source are refused with named errors, create nothing, and print no secret", async () => {
   const before = (await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_database")).rows[0]!.n;
   const source = decodeURIComponent(new URL(db!.url).pathname.slice(1));
   for (const [name, message] of [
@@ -147,16 +152,16 @@ test("X4_DRILL_REFUSED bad scratch names, an existing scratch database and a fai
   await admin.query(`CREATE DATABASE "${taken}"`);
   await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: taken, client }), /the scratch database already exists/, "an existing scratch database is refused");
   await admin.query(`DROP DATABASE "${taken}"`);
-  // A dump that cannot read its source: a database that does not exist, with the real password in the URL.
+  // A source that does not exist, with the real password in the URL: refused before any tool runs against it.
   const missing = new URL(db!.url); missing.pathname = "/x4drill_no_such_source";
   const failed = scratch("failed");
   await assert.rejects(drill.runRestoreDrill({ sourceUrl: missing.toString(), scratchName: failed, client }), (error: Error) => {
     assert.ok(error instanceof drill.RestoreDrillError, `a named drill error, not ${error}`);
-    assert.match(error.message, /^pg_dump failed: /, "the dump failure is named");
-    noSecrets(error.message, "dump failure");
+    assert.equal(error.message, "the source database is not on the server", "the missing source is named");
+    noSecrets(error.message, "missing source");
     return true;
   });
-  assert.equal(await exists(failed), false, "a failed dump creates no scratch database");
+  assert.equal(await exists(failed), false, "a missing source creates no scratch database");
   // A wrong password, long and random: refused before anything runs, and the error does not repeat it.
   const fake = `x4drill${randomBytes(12).toString("hex")}`;
   const wrong = new URL(db!.url); wrong.password = fake;
@@ -168,4 +173,76 @@ test("X4_DRILL_REFUSED bad scratch names, an existing scratch database and a fai
   });
   assert.equal((await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_database")).rows[0]!.n, before, "no database was left behind");
   assert.equal(drill.scrub(`could not connect: postgres://u:s3cret@h:1/d failed for s3cret`, "s3cret"), "could not connect: [connection URL] failed for [password]", "the scrubber removes URLs and the password");
+});
+
+// A stand-in for a tool connection that reaches another database than the one the drill checked (in production: an exec
+// prefix naming the wrong container). It runs the suite's own client tools, in exec mode, and swaps the value of
+// `--dbname` when it is `from`. Without `from` it changes nothing, which the first call below shows still passes.
+const REDIRECT = `import { spawnSync } from "node:child_process";
+import path from "node:path";
+const spec = JSON.parse(process.argv[2]);
+const [name, ...args] = process.argv.slice(3);
+const at = args.indexOf("--dbname");
+if (spec.from && at >= 0 && args[at + 1] === spec.from) args[at + 1] = spec.to;
+const command = [...spec.prefix, spec.bin ? path.join(spec.bin, name) : name, ...args];
+const result = spawnSync(command[0], command.slice(1), { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`;
+function redirected(dir: string, from?: string, to?: string): DrillClient {
+  const file = path.join(dir, "redirect.mjs");
+  writeFileSync(file, REDIRECT);
+  const inner = client.kind === "exec" ? { prefix: client.prefix } : { prefix: [], ...(client.bin ? { bin: client.bin } : {}) };
+  const user = client.kind === "exec" ? client.user : decodeURIComponent(new URL(db!.url).username) || "postgres";
+  return { kind: "exec", prefix: [process.execPath, file, JSON.stringify({ ...inner, from, to })], user };
+}
+
+test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one checked are refused before the dump or the restore, and write nothing there", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "restore-drill-redirect-"));
+  try {
+    // The stand-in itself works: with no redirect, a drill through it passes.
+    const through = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: scratch("through"), client: redirected(dir) });
+    assert.equal(through.ok, true, `a drill through the unchanged stand-in passes\n${drill.formatRestoreDrillSummary(through)}`);
+    // A decoy database the tools are pointed at instead: empty, and it must stay empty.
+    const decoy = scratch("decoy");
+    await admin.query(`CREATE DATABASE "${decoy}"`);
+    const decoyUrl = new URL(db!.url); decoyUrl.pathname = `/${decoy}`;
+    const decoyTables = async () => {
+      const pool = new pg.Pool({ connectionString: decoyUrl.toString(), max: 1 });
+      pool.on("error", () => undefined);
+      try { return (await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'")).rows[0]!.n; } finally { await pool.end(); }
+    };
+    const before = (await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_database")).rows[0]!.n;
+    // The restore tool sees another database than the scratch database the drill created.
+    const target = scratch("mismatch");
+    await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: target, client: redirected(dir, target, decoy) }), (error: Error) => {
+      assert.ok(error instanceof drill.RestoreDrillError, `a named drill error, not ${error}`);
+      assert.equal(error.message, "the restore tool does not see the scratch database this drill created; refusing before the restore", "the scratch mismatch is refused before the restore");
+      noSecrets(error.message, "scratch mismatch");
+      return true;
+    });
+    assert.equal(await exists(target), false, "the scratch database the drill created is dropped");
+    // The dump tool sees another database than the source the drill checked.
+    const source = decodeURIComponent(new URL(db!.url).pathname.slice(1));
+    const unseen = scratch("unseen");
+    await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: unseen, client: redirected(dir, source, decoy) }), (error: Error) => {
+      assert.ok(error instanceof drill.RestoreDrillError, `a named drill error, not ${error}`);
+      assert.equal(error.message, "the dump tool does not see the source database this drill checked; refusing before the dump", "the source mismatch is refused before the dump");
+      return true;
+    });
+    assert.equal(await exists(unseen), false, "a source mismatch creates no scratch database");
+    assert.equal(await decoyTables(), 0, "nothing was restored into the decoy");
+    assert.equal((await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_database")).rows[0]!.n, before, "no database was left behind");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("X4_DRILL_SESSION_TERMINATED a drill whose own idle sessions are terminated mid-run still finishes, reports a pass, and leaves nothing behind", async () => {
+  const name = scratch("terminated");
+  let ended = 0;
+  const report = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, afterRestore: async () => {
+    // Every session the drill itself holds open at this point (its admin pool, named studenthub_restore_drill), ended by the server.
+    ended = (await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'studenthub_restore_drill' AND pid <> pg_backend_pid()")).rowCount ?? 0;
+  } });
+  assert.ok(ended >= 1, "at least one of the drill's own sessions was terminated mid-run");
+  assert.equal(report.ok, true, `the drill still passes\n${drill.formatRestoreDrillSummary(report)}`);
+  assert.equal(await exists(name), false, "the scratch database is gone");
 });
