@@ -47,13 +47,17 @@ const mutations = [
 
 const base = process.env.DATABASE_URL;
 assert.ok(base, "DATABASE_URL is required");
-/** Drops the databases a child left behind: the suite's own (restore_drill_*_<pid>_*) and its scratch copies (x4drill_*_<pid>_*). */
+/**
+ * Drops the databases a child left behind: the suite's own (restore_drill_*_<pid>_*), its scratch copies
+ * (x4drill_*_<pid>_*) and the spaced, quoted source of X4_DRILL_CONNECTION_EDGES (exactly "x4drill o'q <pid>").
+ */
+const SWEEP = (pid) => `^((restore_drill_x4|x4drill_[a-z]+)_${pid}_|x4drill o'q ${pid}$)`;
 async function sweep(pid) {
   const url = new URL(base); url.pathname = "/postgres";
   const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
   try {
-    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname ~ $1", [`^(restore_drill_x4|x4drill_[a-z]+)_${pid}_`]);
-    for (const { datname } of rows) await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname ~ $1", [SWEEP(pid)]);
+    for (const { datname } of rows) await admin.query(`DROP DATABASE IF EXISTS "${datname.replaceAll('"', '""')}" WITH (FORCE)`);
     return rows.length;
   } finally { await admin.end(); }
 }
@@ -63,6 +67,24 @@ async function run(pattern, module) {
   });
   const left = result.pid ? await sweep(result.pid) : 0;
   return { ...result, left, output: result.stdout + result.stderr };
+}
+
+// Sweep control: the spaced, quoted name is matched only for its own pid, and dropped.
+{
+  const fake = 2147480000 + Math.floor(Math.random() * 3000);
+  const url = new URL(base); url.pathname = "/postgres";
+  const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
+  try {
+    await admin.query(`CREATE DATABASE "x4drill o'q ${fake}"`);
+    await admin.query(`CREATE DATABASE "x4drill o'q ${fake}1"`);
+    assert.equal(await sweep(fake), 1, "the sweep drops exactly the pid's own spaced, quoted source");
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname LIKE $1 ORDER BY 1", [`x4drill o'q ${fake}%`]);
+    assert.deepEqual(rows.map((r) => r.datname), [`x4drill o'q ${fake}1`], "another pid's name (a longer number) is left");
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS "x4drill o'q ${fake}" WITH (FORCE)`).catch(() => undefined);
+    await admin.query(`DROP DATABASE IF EXISTS "x4drill o'q ${fake}1" WITH (FORCE)`).catch(() => undefined);
+    await admin.end();
+  }
 }
 
 const baseline = await run();

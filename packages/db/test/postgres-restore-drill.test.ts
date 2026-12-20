@@ -451,6 +451,11 @@ test("X4_DRILL_CONNECTION_EDGES a ?host= override reaches the same server for to
   const overridden = new URL(db!.url);
   overridden.searchParams.set("host", overridden.hostname.replace(/^\[|\]$/g, ""));
   overridden.hostname = "x4-not-a-host.invalid";
+  // The local-mode tool environment takes the overriding host, whichever client this run uses (in exec mode the tools
+  // never read PGHOST, so this is what pins the override in every client mode).
+  const toolEnv = drill.connectionEnv(overridden, "x4drill_env_check", "studenthub_restore_drill_0000000000000000");
+  assert.equal(toolEnv.PGHOST, new URL(db!.url).hostname.replace(/^\[|\]$/g, ""), "the tools get the ?host= override, not the URL's authority");
+  // And end to end: the pools and, in local mode, the tools reach the same server.
   const viaQuery = await outcome(drill.runRestoreDrill({ sourceUrl: overridden.toString(), scratchName: scratch("hostq"), client, keyTables: ["organizations"] }));
   assert.ok(!(viaQuery instanceof Error) && viaQuery.ok, `a ?host= override reaches the same server for the tools: ${viaQuery instanceof Error ? viaQuery.message : drill.formatRestoreDrillSummary(viaQuery)}`);
 

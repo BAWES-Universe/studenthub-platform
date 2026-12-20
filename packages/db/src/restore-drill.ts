@@ -152,7 +152,8 @@ export function scrub(text: string, password: string): string {
   return out.split("\n").map((line) => line.trim()).filter(Boolean).slice(0, 3).join(" | ");
 }
 
-function connectionEnv(url: URL, database: string, app: string): NodeJS.ProcessEnv {
+/** The client tools' environment in local mode (exported so the suite can check it in any client mode). */
+export function connectionEnv(url: URL, database: string, app: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) if (key.startsWith("PG")) delete env[key];
   // The same server the drill's own pools reach: a ?host= (or ?port=) in the URL overrides its authority, as pg does.
