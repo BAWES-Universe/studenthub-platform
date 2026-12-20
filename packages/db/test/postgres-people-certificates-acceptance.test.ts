@@ -123,8 +123,8 @@ const row = (assignmentId: string, company: string, store: string, startDate: st
   ({ assignmentId, company, store, startDate, endDate, until, ongoing });
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const longDates: Record<string, string> = { "1988-09-01": "1 September 1988", "1989-06-30": "30 June 1989", "1989-07-01": "1 July 1989", "1990-06-15": "15 June 1990", "1990-06-16": "16 June 1990" };
-const listRow = (r: Row) => `<tr><td>${esc(r.company)}</td><td>${esc(r.store)}</td><td>${longDates[r.startDate]}</td><td>${r.ongoing ? "Still working" : longDates[r.until]}</td><td><a href="${LIST}/${r.assignmentId}.pdf">Certificate (PDF)</a></td></tr>`;
-const detailPage = (r: Row) => `<main><h1>Experience certificate</h1><dl><dt>Company</dt><dd>${esc(r.company)}</dd><dt>Store</dt><dd>${esc(r.store)}</dd><dt>From</dt><dd>${longDates[r.startDate]}</dd><dt>To</dt><dd>${r.ongoing ? "Still working" : longDates[r.until]}</dd></dl><p><a href="${LIST}/${r.assignmentId}.pdf">Certificate (PDF)</a></p><p><a href="${LIST}">Back to your experience certificates</a></p></main>`;
+const listRow = (r: Row) => `<tr><td>${esc(r.company)}</td><td>${esc(r.store)}</td><td>${longDates[r.startDate]}</td><td>${r.ongoing ? "Still working" : longDates[r.until]}</td><td><a href="${LIST}/${r.assignmentId}.pdf">Certificate (PDF)</a> <a href="${LIST}/${r.assignmentId}">View certificate</a></td></tr>`;
+const detailPage = (r: Row) => `<main class="profile-main"><h1>Experience certificate</h1><dl><dt>Company</dt><dd>${esc(r.company)}</dd><dt>Store</dt><dd>${esc(r.store)}</dd><dt>From</dt><dd>${longDates[r.startDate]}</dd><dt>To</dt><dd>${r.ongoing ? "Still working" : longDates[r.until]}</dd></dl><p><a href="${LIST}/${r.assignmentId}.pdf">Certificate (PDF)</a></p><p><a href="${LIST}">Back to your experience certificates</a></p></main>`;
 
 /** The person's list as JSON and as a page, each detail page agreeing with it, and each certificate's PDF. */
 async function journey(call: Call, persona: Persona, name: string, rows: Row[]): Promise<void> {

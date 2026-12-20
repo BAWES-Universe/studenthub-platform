@@ -77,7 +77,6 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
    - legacy parity of the certificate against legacy's `appreciation-certificate` on real rows;
    - the imported work history;
    - a person reading the printed PDF, including the Arabic lines;
-   - a real browser check;
    - the operator's sign-off for the release row.
 
 ## Output and run
@@ -111,3 +110,5 @@ The plan was proposed on #393 (comment 7593674553), in the same shape as the A-2
   - No product source, routes, wiring, packages or matrix rows changed.
   - No production data, credentials or hosts are used.
   - Universe is untouched.
+
+The real-browser check of these pages is in `comms-id-cards-browser-evidence.md`.
