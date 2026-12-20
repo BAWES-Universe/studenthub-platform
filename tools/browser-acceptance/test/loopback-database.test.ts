@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createServer, type AddressInfo } from "node:net";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,25 +46,49 @@ test("LOOPBACK_DB_REFUSED any other host, any routing override in the URL or the
   }
 });
 
-test("LOOPBACK_DB_BEFORE_CONNECT the ID cards runner refuses an overridden URL before it makes any connection", async () => {
-  // A listener on loopback that only counts connections. The URL names it through a ?host= override, and through
-  // PGHOST, so a runner that connected anyway would be counted here.
+// Runs the ID cards runner as an async child, so this process's event loop (and the counting listener on it) stays
+// live while the child runs. `until` lets a control stop the child as soon as what it waits for has happened.
+function runRunner(root: string, env: NodeJS.ProcessEnv, until?: () => boolean): Promise<{ status: number | null; output: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["tools/browser-acceptance/comms-id-cards.mjs"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    const poll = setInterval(() => { if (until?.()) child.kill("SIGKILL"); }, 20);
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    child.on("error", (error) => { clearInterval(poll); clearTimeout(deadline); reject(error); });
+    child.on("close", (status) => { clearInterval(poll); clearTimeout(deadline); resolve({ status, output }); });
+  });
+}
+
+test("LOOPBACK_DB_BEFORE_CONNECT the ID cards runner refuses an overridden URL before it makes any connection, and the counting listener does see a runner that connects", async () => {
+  // A listener on loopback that only counts connections, on this process's event loop. The runner is awaited as an
+  // async child, so a connection it made would be counted here while it runs.
   let connections = 0;
   const server = createServer((socket) => { connections += 1; socket.destroy(); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
+  const root = path.resolve(import.meta.dirname, "../../../..");
+  const envFor = (url: string, out: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
+    ({ ...process.env, PGHOST: "", PGHOSTADDR: "", PGSERVICE: "", PGSERVICEFILE: "", COMMS_BROWSER_DATABASE_URL: url, DATABASE_URL: "", COMMS_ID_CARDS_BROWSER_ARTIFACTS: out, BROWSER_ACCEPTANCE_SHA: "", ...extra });
   try {
-    const root = path.resolve(import.meta.dirname, "../../../..");
+    // Positive control: a URL the guard allows, naming the listener. The runner connects, and the counter rises, so a
+    // zero below means the guard stopped it, not that the counter could not see it.
+    const control = await runRunner(root, envFor(`postgres://u:p@localhost:${port}/db`, mkdtempSync(path.join(tmpdir(), "loopback-guard-control-"))), () => connections > 0);
+    assert.ok(connections > 0, `the control run connects to the listener\n${control.output}`);
+
+    connections = 0;
     for (const [url, extra] of [[`postgres://u:p@localhost:${port}/db?host=127.0.0.1`, {}], [`postgres://u:p@localhost:${port}/db`, { PGSERVICE: "elsewhere" }]] as const) {
       const out = mkdtempSync(path.join(tmpdir(), "loopback-guard-"));
-      const env = { ...process.env, COMMS_BROWSER_DATABASE_URL: url, DATABASE_URL: "", COMMS_ID_CARDS_BROWSER_ARTIFACTS: out, BROWSER_ACCEPTANCE_SHA: "", ...extra };
-      const result = spawnSync(process.execPath, ["tools/browser-acceptance/comms-id-cards.mjs"], { cwd: root, env, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
-      assert.equal(result.status, 1, `the runner fails\n${result.stdout}${result.stderr}`);
+      const result = await runRunner(root, envFor(url, out, extra));
+      // Let any connection still in flight reach the listener before counting.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(connections, 0, `no connection reached the listener\n${result.output}`);
+      assert.equal(result.status, 1, `the runner fails\n${result.output}`);
       const evidence = JSON.parse(readFileSync(path.join(out, "evidence.json"), "utf8")) as { valid: boolean; blocker: string; cases: { status: string }[] };
       assert.equal(evidence.valid, false, "the run is invalid");
       assert.match(evidence.blocker, /^loopback database: /, "the guard is the blocker");
       assert.ok(evidence.cases.every((c) => c.status === "NOT_RUN"), "no case ran");
     }
-    assert.equal(connections, 0, "no connection reached the listener");
   } finally { server.close(); }
 });
