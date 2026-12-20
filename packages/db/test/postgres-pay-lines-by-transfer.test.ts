@@ -14,6 +14,8 @@ import { PERSONAS, seedVolume } from "../../../tools/volume/src/seed.js";
 // This suite runs the stores as the gateway wires them, on synthetic data from the X-5 volume seeder in a database of
 // its own, captures every statement they send that reads pay_transfer_lines, and EXPLAINs each one under a generic plan
 // on the store's own pool: every read of the lines must be an index scan on the new index, never a sequential scan.
+// PAY_TRANSFERS_PAGE_FIRST: the Finance transfers list picks its page of transfers before counting and totalling their
+// lines, so a later page reads the lines of that page's transfers only, not of every transfer it skips.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined, pool: pg.Pool;
@@ -135,5 +137,26 @@ test("WRONG_HOURLY_ONE_PASS the wrong hourly list and its lines choose current c
     for (const scan of contracts) assert.match(scan, /loops=1\)/, `contracts are read in one pass, never once per line\n${plan}`);
     const whole = lines.filter((l) => /Scan.* on pay_transfer_lines l\b/.test(l));
     for (const scan of whole) assert.match(scan, /loops=1\)/, `the lines it checks are read in one pass\n${plan}`);
+  }
+});
+
+test("PAY_TRANSFERS_PAGE_FIRST a later page of Finance transfers counts and totals the lines of that page's transfers only", async () => {
+  const size = 20, page = 3;
+  const { rows: [{ n }] } = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM pay_transfers WHERE NOT deleted");
+  assert.ok(n > page * size, `the fixture has transfers past page ${page} (${n})`);
+  const all = await finance.list(PERSONAS.operator, {}, 500);
+  assert.equal(all?.transfers.length, n, "one page of 500 holds every transfer");
+  let shown: Awaited<ReturnType<typeof finance.list>> = null;
+  const statements = (await captured(async () => { shown = await finance.list(PERSONAS.operator, { page }, size); }))
+    .filter((s) => /"lineCount"/.test(s.text));
+  // The same transfers, in the same order, as the matching slice of the whole list.
+  assert.deepEqual(shown, { transfers: all!.transfers.slice((page - 1) * size, page * size), page, more: true }, "the page is the matching slice of the whole list");
+  assert.equal(statements.length, 1, "one statement lists the page");
+  const plan = await genericPlan(statements[0]!, 200, true);
+  const scans = plan.split("\n").filter((l) => /Scan.* on pay_transfer_lines\b|Bitmap Index Scan on pay_transfer_lines/.test(l));
+  assert.ok(scans.length >= 3, `the plan counts and totals pay lines\n${plan}`);
+  for (const scan of scans) {
+    const loops = Number(/loops=(\d+)\)/.exec(scan)?.[1]);
+    assert.ok(loops >= 1 && loops <= size + 1, `lines are read for the page's transfers only (${loops} loops, at most ${size + 1})\n${plan}`);
   }
 });
