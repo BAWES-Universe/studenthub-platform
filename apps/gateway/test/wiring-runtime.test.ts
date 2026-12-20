@@ -92,3 +92,17 @@ test("PREP_WIRING_RECRUIT_PLACEMENT the recruit stage's \"placed\" reaches the w
   const source = await readFile(new URL("../src/login-runtime.js", import.meta.url), "utf8");
   assert.match(source, /wireRecruit\(settings, access\.services, recruitPlacementPort\(workArea\.services\.work\)\)/);
 });
+
+test("PREP_WIRING_ORG_SNAPSHOTS imported company snapshots are read only with ORGANIZATION_SNAPSHOTS=imported; another value stops startup; the extra pool closes once", async (t) => {
+  for (const value of ["yes", "Imported", " imported"]) assert.throws(() => createRuntimeLoginFromEnv({ ...env, ORGANIZATION_SNAPSHOTS: value }), /ORGANIZATION_SNAPSHOTS must be unconfigured or imported/, value);
+  const ended = new Map<pg.Pool, number>();
+  t.mock.method(pg.Pool.prototype, "end", async function(this: pg.Pool) { ended.set(this, (ended.get(this) ?? 0) + 1); });
+  for (const [environment, expected] of [[{ ...env, ORGANIZATION_SNAPSHOTS: "" }, 34], [{ ...env, ORGANIZATION_SNAPSHOTS: "unconfigured" }, 34], [{ ...env, ORGANIZATION_SNAPSHOTS: "imported" }, 35]] as const) {
+    ended.clear();
+    const runtime = createRuntimeLoginFromEnv(environment)!;
+    assert.deepEqual(Object.keys(runtime.application).sort(), always, `${environment.ORGANIZATION_SNAPSHOTS || "unset"}: the same services`);
+    await runtime.close();
+    assert.equal(ended.size, expected, `${environment.ORGANIZATION_SNAPSHOTS || "unset"}: pools`);
+    assert.ok([...ended.values()].every(count => count === 1));
+  }
+});
