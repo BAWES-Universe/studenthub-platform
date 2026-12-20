@@ -14,7 +14,7 @@ const measure = new URL("../../../dist/tools/volume/src/measure.js", import.meta
 const report = new URL("../../../dist/tools/volume/src/run.js", import.meta.url);
 const plan = new URL("../../../dist/tools/volume/src/plan.js", import.meta.url);
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-volume-measure.test.js", import.meta.url));
-const S = "VOLUME_SEED", O = "VOLUME_ORPHANS", M = "VOLUME_MEASURE", L = "VOLUME_LOCAL_ONLY", F = "VOLUME_PLAN_FLOOR";
+const S = "VOLUME_SEED", O = "VOLUME_ORPHANS", M = "VOLUME_MEASURE", L = "VOLUME_LOCAL_ONLY", F = "VOLUME_PLAN_FLOOR", C = "VOLUME_SAMPLE_COUNTS";
 const mutations = [
   ["seed a database that already has rows", S, seed, "if (empty.n !== 0)\n", "if (false)\n", "a second seed is refused"],
   ["give the heavy person's sessions to someone else", S, seed, "CASE WHEN g <= ${H} THEN 1 ELSE", "CASE WHEN g <= ${H} THEN 2 ELSE", "the heavy person's sessions"],
@@ -34,6 +34,10 @@ const mutations = [
   ["leave the seeder's grants out of the inventory", S, plan, "grants: STAFF_GRANTS, ", "", "the inventory counts the operator's three grants"],
   ["plan decisions out of the pending sessions", F, plan, "contracts + Math.max(base.decisions, base.heavySessions)", "Math.max(base.decisions, base.heavySessions + contracts)", "sessions leave 15 decisions room"],
   ["time a refused answer as a sample", M, measure, "if (r.ok)\n", "if (true)\n", "a refused answer is a failure, not a sample"],
+  ["measure with zero samples", C, measure, "iterations >= 1)", "iterations >= 0)", "the run refuses iterations 0"],
+  ["take a fractional warmup", C, measure, "if (!(Number.isSafeInteger(warmup) && warmup >= 0))", "if (!(warmup >= 0))", "the run refuses warmup 0.5"],
+  ["check the counts only after creating the database", C, report, "    assertSampleCounts({ iterations, warmup });\n", "", "the run refuses iterations 0"],
+  ["plan the scale only after creating the database", C, report, "    const plan = legacyVolumePlan(scale);\n    const name", "    const name", "the run refuses a too-small scale before connecting"],
   ["report a failing page as ok", M, report, "x.failures ? `FAILED", "false ? `FAILED", "a failing page is flagged FAILED"],
 ];
 const PREFIX = "volume_measure_", LABEL = "volume";
@@ -77,7 +81,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 5$/m);
+assert.match(baseline.stdout, /^# pass 6$/m);
 // Harness check: a fixture that fails in setup (before() asserts a seed time that cannot be) fails the named test as a
 // hook failure. That must not count as a kill.
 const control = await mutate(suite, "seconds = seeded.seconds;", "seconds = seeded.seconds; assert.equal(seconds, -1, \"a broken fixture\");", () => run(M));
@@ -114,5 +118,5 @@ for (const [name, pattern, file, from, to, expected] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 5$/m, "the restored suite runs all five tests");
+assert.match(restored.stdout, /^# pass 6$/m, "the restored suite runs all six tests");
 process.stdout.write(`${mutations.length}/${mutations.length} volume tools mutations killed\n`);
