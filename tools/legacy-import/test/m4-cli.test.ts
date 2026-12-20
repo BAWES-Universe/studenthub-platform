@@ -91,6 +91,11 @@ interface FakeDb {
   staffWorkReady: boolean;
   staffPeople: { id: string; email: string; verified: boolean; operator: boolean }[];
   staffImported: Map<string, Set<string>>;
+  /** The candidate sessions the fake work store holds, by legacy ref, as first written. */
+  candidateSessionRows?: Map<string, { placementLegacyRef: string; workDate: string; startedAt: string; endedAt: string; status: "pending" | "approved" | "rejected" }>;
+  /** Seconds the fake hours totals read adds to every key: imported sessions that disagree with legacy. */
+  hoursTotalsSkew?: number;
+  candidateFailOn?: "totals";
   /** A work import table whose write throws (a database error mid-run). */
   staffFailOn?: string;
   /** Whether the M-5 candidate migrations are applied; legacy candidate id to linked principal; legacy store id to platform store. */
@@ -103,7 +108,9 @@ interface FakeDb {
   payStored: Map<string, LegacyPayHistoryTransferRow>;
   /** Transfer refs the read model refuses (`missing_reference`); a pay history call that throws. */
   payRefuse: Set<string>;
-  payFailOn?: "write" | "stored" | "loseAfterWrite";
+  payFailOn?: "write" | "stored" | "loseAfterWrite" | "totals";
+  /** Milli-units the fake totals read adds to every stored candidate total: a read model that disagrees with legacy. */
+  payTotalsSkew?: bigint;
   /** The promotion destination recorded on the staging marker row (0662). */
   promotionDestination: { account: string; bucket: string; org: string } | null;
   /** What the promotion was handed: principal, kind, sha256 of the bytes. */
@@ -287,7 +294,11 @@ function harness(opts: HarnessOptions = {}): Harness {
         calls.push(`${step}.${table}:${rows.length}`);
         const set = db.staffImported.get(table) ?? new Set<string>(); db.staffImported.set(table, set);
         let inserted = 0, unchanged = 0;
-        for (const r of rows) { if (set.has(r.legacyRef)) unchanged++; else { set.add(r.legacyRef); inserted++; } }
+        for (const r of rows) {
+          if (set.has(r.legacyRef)) { unchanged++; continue; }
+          set.add(r.legacyRef); inserted++;
+          if (table === "work_sessions" && step === "candidatework") (db.candidateSessionRows ??= new Map()).set(r.legacyRef, r as never);
+        }
         return { inserted, unchanged, updated: 0, conflicts: [], refused: [] };
       };
       return {
@@ -309,6 +320,48 @@ function harness(opts: HarnessOptions = {}): Harness {
         return { legacy: refs.length, imported: here.size, missing, skipped, extra, covered, held: h, verified: covered - h.length,
           clean: !missing.length && !skipped.length && !extra.length && !h.length };
       }
+    },
+    // Like PostgresLegacyPayTotalsReads: the stored transfers totalled per legacy company (through the company map), period and status.
+    payHistoryTotals: () => {
+      assert.equal(db.writer, me, "the totals are read only by the lock holder");
+      return async () => {
+        calls.push("payhistory.totals");
+        if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
+        if (db.payFailOn === "totals") throw new Error("synthetic totals failure");
+        const milli = (v: string) => BigInt(v.replace(".", ""));
+        const text = (n: bigint) => `${n / 1000n}.${String(n % 1000n).padStart(3, "0")}`;
+        const keys = new Map<string, { key: { legacyCompanyId: string | null; periodStart: string; periodEnd: string; status: string }; transfers: number; lines: number; c: bigint; co: bigint; sc: bigint }>();
+        for (const t of db.payStored.values()) {
+          const legacy = [...db.companyMap].filter(([, org]) => org === t.orgId).map(([id]) => id);
+          const key = { legacyCompanyId: legacy.length === 1 ? legacy[0]! : null, periodStart: t.periodStart, periodEnd: t.periodEnd, status: t.legacyStatus };
+          const k = JSON.stringify(key);
+          const e = keys.get(k) ?? { key, transfers: 0, lines: 0, c: 0n, co: 0n, sc: 0n };
+          e.transfers++;
+          e.c += db.payTotalsSkew ?? 0n;
+          for (const l of t.lines) { e.lines++; e.c += milli(l.candidateTotal); e.co += milli(l.companyTotal); if (l.settled) e.sc += milli(l.candidateTotal); }
+          keys.set(k, e);
+        }
+        return [...keys.values()].map((e) => ({ key: e.key, totals: { transfers: e.transfers, lines: e.lines, candidate: text(e.c), company: text(e.co), settledCandidate: text(e.sc) } })) as never;
+      };
+    },
+    // Like PostgresWorkLegacyHoursTotals: the imported sessions totalled per legacy candidate and store (read back from the
+    // placement ref place:<candidate>:<store>:<start>), month and status.
+    candidateWorkTotals: () => {
+      assert.equal(db.writer, me, "the hours totals are read only by the lock holder");
+      return async () => {
+        calls.push("candidatework.totals");
+        if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
+        if (db.candidateFailOn === "totals") throw new Error("synthetic totals failure");
+        const keys = new Map<string, { key: { legacyCandidateId: string; legacyStoreId: string; month: string; status: "pending" | "approved" | "rejected" }; sessions: number; seconds: number }>();
+        for (const r of db.candidateSessionRows?.values() ?? []) {
+          const [, cand, store] = r.placementLegacyRef.split(":");
+          const key = { legacyCandidateId: cand!, legacyStoreId: store!, month: r.workDate.slice(0, 7), status: r.status };
+          const e = keys.get(JSON.stringify(key)) ?? { key, sessions: 0, seconds: db.hoursTotalsSkew ?? 0 };
+          e.sessions++; e.seconds += Math.round((Date.parse(r.endedAt) - Date.parse(r.startedAt)) / 1000);
+          keys.set(JSON.stringify(key), e);
+        }
+        return [...keys.values()].map((e) => ({ key: e.key, totals: { sessions: e.sessions, seconds: e.seconds } }));
+      };
     },
     payHistoryReady: async () => db.payHistoryReady,
     // The recruit mode is driven end to end against a real database (postgres-import-recruit-cli-dry-run); here only its gates.
@@ -1773,6 +1826,9 @@ test("candidatework imports linked candidates' hours at mapped stores, reports t
     assert.equal(r.candidateWork!.tables.work_decisions.inserted, 1);
     assert.deepEqual([r.candidateWork!.clean, r.candidateWork!.complete], [false, true], "an unlinked candidate is explained, not clean");
     assert.deepEqual(r.candidateWork!.days, { compared: 2, notCompared: 1, drift: { missing_here: 1 }, clean: false }, "day totals: counts only");
+    assert.deepEqual(r.candidateWork!.legacyTotals, { keys: 2, matching: 2, gaps: { no_person: 1 }, unexplained: 0, unreadable: 0, unusable: 0, clean: true },
+      "legacy's hour totals agree with the imported sessions; the unlinked candidate's hour is a named gap");
+    assert.ok(h.calls.indexOf("candidatework.totals") > h.calls.indexOf("candidatework.work_decisions:1"), "the totals are read back after every write");
     const order = ["work_assignments", "work_sessions", "work_decisions"].map((t) => h.calls.indexOf(`candidatework.${t}:1`));
     assert.ok(order.every((i) => i >= 0) && order[0]! < order[1]! && order[1]! < order[2]!, "placements, then sessions, then decisions");
     assert.equal(db.writer, null, "the writer lock is released");
@@ -1790,6 +1846,36 @@ test("candidatework imports linked candidates' hours at mapped stores, reports t
     assert.deepEqual([t.work_sessions.inserted, t.work_sessions.unchanged, t.work_assignments.unchanged], [0, 1, 1], "a re-run writes nothing new");
     cleanup(again);
   } finally { cleanup(h); }
+});
+
+test("candidatework whose imported sessions disagree with legacy's hour totals is incomplete, counted in the receipt and named only in the private report", async () => {
+  const db = { ...candidateDb(), hoursTotalsSkew: 60 };
+  const h = harness({ dir: provenancedDir(), db, rows: candidateSources(), env: staffEnv });
+  try {
+    assert.equal(await main(["candidatework"], h.deps), 3, h.err.join(" "));
+    const r = h.receipt("candidatework");
+    assert.equal(r.status, "incomplete");
+    const c = r.candidateWork!;
+    assert.equal(c.tables.work_sessions.missing, 0, "the per-reference reconciliation alone would pass");
+    assert.deepEqual([c.legacyTotals.keys, c.legacyTotals.matching, c.legacyTotals.unexplained, c.legacyTotals.clean, c.complete, c.clean], [2, 1, 1, false, false, false],
+      "the linked candidate's key is unexplained; the unlinked one still matches as a named gap");
+    const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.candidatework.report.json`), "utf8"));
+    assert.equal(report.legacyTotals.unexplained.length, 1, "the private report names the unexplained key");
+    const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
+    for (const v of ["principal-cand-7", "2026-11-01", "h-7", "3660"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
+  } finally { cleanup(h); }
+});
+
+test("a candidatework totals read that fails, or a lost writer lock during it, is published as failed", async () => {
+  for (const [db, code] of [[{ ...candidateDb(), candidateFailOn: "totals" as const }, "m5.candidate.totals"]] as const) {
+    const h = harness({ dir: provenancedDir(), db, rows: candidateSources(), env: staffEnv });
+    try {
+      assert.equal(await main(["candidatework"], h.deps), 1, code);
+      const r = h.receipt("candidatework");
+      assert.deepEqual([r.status, r.code, r.candidateWork], ["failed", code, undefined], code);
+      assert.equal(db.writer, null, `${code}: the writer lock is released`);
+    } finally { cleanup(h); }
+  }
 });
 
 test("a candidatework write that fails after some tables committed lists every table as unconfirmed", async () => {
@@ -1867,7 +1953,8 @@ test("payhistory writes the planned transfers into the read model, reconciles th
     assert.deepEqual(c.write, { inserted: 1, unchanged: 0, conflicts: 0, refused: {} });
     assert.deepEqual([c.reconciliation.storeMatchesPlan, c.reconciliation.sourceComplete, c.reconciliation.totalsAgree], [true, false, true]);
     assert.deepEqual([c.complete, c.clean], [true, false], "a held transfer is reported for disposition, not clean");
-    assert.deepEqual(h.calls.filter((x) => x.startsWith("payhistory.")), ["payhistory.import:1", "payhistory.stored"], "one write, then the read-back");
+    assert.deepEqual(h.calls.filter((x) => x.startsWith("payhistory.")), ["payhistory.import:1", "payhistory.stored", "payhistory.totals"], "one write, the read-back, then the totals read");
+    assert.deepEqual(c.legacyTotals, { keys: 1, matching: 1, gaps: { "held:lines_held": 1 }, unexplained: 0, unreadable: 0, excluded: { transfers: 0, lines: 0 }, orphanLines: 0, unusable: { transfers: 0, lines: 0 }, clean: true }, "the independent legacy totals agree with the read model; the held transfer is a named gap");
     assert.deepEqual([...db.payStored.keys()], ["lht:100"]);
     assert.equal(db.writer, null, "the writer lock is released");
     assert.equal(h.state.locked, false, "the refresh lock is released");
@@ -1910,8 +1997,26 @@ test("payhistory holds a changed transfer as a conflict and a refused one as ref
   } finally { cleanup(h); }
 });
 
+test("payhistory whose read model totals differ from legacy's own rows is incomplete: the key is unexplained, counted in the receipt, named only in the private report", async () => {
+  const db = { ...payDb(), payTotalsSkew: 1n };
+  const h = harness({ dir: provenancedDir(), db, rows: paySources(), env: staffEnv });
+  try {
+    assert.equal(await main(["payhistory"], h.deps), 3, h.err.join(" "));
+    const r = h.receipt("payhistory");
+    assert.equal(r.status, "incomplete");
+    const c = r.payHistory!;
+    assert.equal(c.reconciliation.storeMatchesPlan, true, "the plan read-back alone would pass");
+    assert.deepEqual([c.legacyTotals.keys, c.legacyTotals.matching, c.legacyTotals.unexplained, c.legacyTotals.clean], [1, 0, 1, false]);
+    assert.deepEqual([c.complete, c.clean], [false, false]);
+    const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.payhistory.report.json`), "utf8"));
+    assert.equal(report.legacyTotals.unexplained.length, 1, "the private report names the unexplained key");
+    const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
+    for (const v of ["company-7", "21.500", "21.501", "2026-10"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
+  } finally { cleanup(h); }
+});
+
 test("a payhistory write or read-back that fails, or a lost writer lock, is published as failed with the read model unconfirmed", async () => {
-  for (const [failOn, code] of [["write", "m5pay.write"], ["stored", "m5pay.reconcile"], ["loseAfterWrite", "m4.writerLost"]] as const) {
+  for (const [failOn, code] of [["write", "m5pay.write"], ["stored", "m5pay.reconcile"], ["totals", "m5pay.totals"], ["loseAfterWrite", "m4.writerLost"]] as const) {
     const db = { ...payDb(), payFailOn: failOn };
     const h = harness({ dir: provenancedDir(), db, rows: paySources(), env: staffEnv });
     try {
@@ -1919,7 +2024,8 @@ test("a payhistory write or read-back that fails, or a lost writer lock, is publ
       const r = h.receipt("payhistory");
       assert.deepEqual([r.status, r.code, r.payHistory, r.unconfirmed], ["failed", code, undefined, ["legacy_pay_history"]], code);
       assert.equal(db.writer, null, `${code}: the writer lock is released`);
-      assert.ok(!h.calls.includes("payhistory.stored") || failOn === "stored", `${code}: no read-back is evidence once the write failed or the lock was lost`);
+      assert.ok(!h.calls.includes("payhistory.stored") || failOn === "stored" || failOn === "totals", `${code}: no read-back is evidence once the write failed or the lock was lost`);
+      assert.ok(!h.calls.includes("payhistory.totals") || failOn === "totals", `${code}: totals are read only after a confirmed read-back`);
     } finally { cleanup(h); }
   }
 });

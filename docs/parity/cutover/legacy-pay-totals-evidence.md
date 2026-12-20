@@ -119,3 +119,13 @@ Afterwards, no `pay_totals_acceptance_%` database is left.
 
 The importer lane wires this comparison into the CLI receipt and owns the plan line. Slice B, candidate hours, is
 separate.
+
+## Wired into `m4 payhistory`
+
+The operator CLI (`tools/legacy-import/src/m4-cli.ts`) now runs this comparison on every `payhistory` run, on the writer session and only while the run still holds the writer lock, after its own read-back. The importer's reasons passed in are the plan's held transfers.
+
+- The receipt's `legacyTotals` holds counts only, never a key, id, amount or time. The private report on the staging host holds the whole comparison.
+- A key unexplained or unreadable makes the run not `complete` (exit 3). `clean` also needs the comparison clean.
+- A failed totals read fails the run `m5pay.totals`, or `m4.writerLost` if the writer was lost.
+- Tests: the operator CLI unit tests (`tools/legacy-import/test/m4-cli.test.ts`) cover a matching run, an unexplained difference and a failed read. The isolated dry run through the CLI asserts the totals match on the first run and stay unexplained after a changed legacy row is held as a conflict. The M-7 restart-safety suite still converges.
+- A read error that the reader rolls back keeps the connection: on the writer session, only a connection the rollback cannot reach is released as broken, which marks the writer lost. The isolated dry run covers both cases with the real reader and writer session. In the first, another session holds the read table locked and the writer session's lock timeout ends the read: the run fails with the totals code while the writer is still held. In the second, the writer session is terminated while it waits: the run fails `m4.writerLost`. In both, no writer lock is left, and a plain re-run then completes (`packages/db/test/helpers/totals-read-under-lock.ts`).
