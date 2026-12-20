@@ -94,7 +94,6 @@ The plan was proposed on #393 (comment 7593905645), in the same shape as the C-1
    - the imported cards and their legacy numbers;
    - the photo and QR code on a printed card with the production keys and storage (this run has neither, so the cards print without them);
    - a person reading a printed card;
-   - a real browser check;
    - the operator's sign-off for the release row.
 
 ## Output and run
@@ -126,3 +125,5 @@ The plan was proposed on #393 (comment 7593905645), in the same shape as the C-1
   - No product source, routes, wiring, packages or matrix rows changed.
   - No production data, credentials or hosts are used.
   - Universe is untouched.
+
+The real-browser check of these pages is in `comms-id-cards-browser-evidence.md`.

@@ -7,6 +7,7 @@ on:
       - 'tools/browser-acceptance/comms-feed.mjs'
       - 'tools/browser-acceptance/comms-reports.mjs'
       - 'tools/browser-acceptance/comms-platform.mjs'
+      - 'tools/browser-acceptance/comms-id-cards.mjs'
       - 'tools/browser-acceptance/prepare-tls.mjs'
       - '.github/workflows/comms-browser-acceptance.yml'
       - 'package.json'
@@ -62,6 +63,7 @@ jobs:
       COMMS_FEED_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/feed
       COMMS_REPORTS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/reports
       COMMS_PLATFORM_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/platform
+      COMMS_ID_CARDS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/id-cards
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -78,6 +80,7 @@ jobs:
           node tools/browser-acceptance/comms-feed.mjs --initialize-report
           node tools/browser-acceptance/comms-reports.mjs --initialize-report
           node tools/browser-acceptance/comms-platform.mjs --initialize-report
+          node tools/browser-acceptance/comms-id-cards.mjs --initialize-report
       - name: Install locked dependencies
         run: npm ci --ignore-scripts
       - name: Install pinned Chromium and TLS tools
@@ -104,6 +107,10 @@ jobs:
       - name: Execute platform pages browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
         run: node tools/browser-acceptance/comms-platform.mjs
+      # Runs even when the earlier checks fail, so every set of evidence is uploaded.
+      - name: Execute ID cards and certificates browser checks
+        if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        run: node tools/browser-acceptance/comms-id-cards.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -122,5 +129,8 @@ jobs:
             comms-browser-acceptance-artifacts/platform/*.png
             comms-browser-acceptance-artifacts/platform/evidence.json
             comms-browser-acceptance-artifacts/platform/evidence.md
+            comms-browser-acceptance-artifacts/id-cards/*.png
+            comms-browser-acceptance-artifacts/id-cards/evidence.json
+            comms-browser-acceptance-artifacts/id-cards/evidence.md
           if-no-files-found: warn
           retention-days: 7
