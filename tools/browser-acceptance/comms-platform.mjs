@@ -186,10 +186,11 @@ try {
 
   await run("integrations-to-entry", async () => {
     const { page } = await visit(await open(admin), INTEGRATIONS);
-    const segment = tableRows(page, "Integration register").filter({ has: page.locator("th", { hasText: "Segment" }) }).first();
-    assert.deepEqual((await segment.locator("td").allInnerTexts()).slice(0, 1), ["Waiting for a decision"], "Segment is waiting for a decision");
-    assert.equal(await follow(page, () => page.getByRole("link", { name: "View Segment", exact: true }).click()), 200, "the entry opens");
-    assert.equal(where(page), `${INTEGRATIONS}/INT-18`, "on Segment's entry");
+    const plan = async (name) => (await tableRows(page, "Integration register").filter({ has: page.locator("th", { hasText: name }) }).first().locator("td").allInnerTexts())[0];
+    // Mixpanel and Segment are replaced by PostHog (the owner's choice); MediaConvert still waits for a decision.
+    assert.deepEqual([await plan("Mixpanel"), await plan("Segment"), await plan("AWS MediaConvert")], ["Replace", "Replace", "Waiting for a decision"], "each entry's plan");
+    assert.equal(await follow(page, () => page.getByRole("link", { name: "View AWS MediaConvert", exact: true }).click()), 200, "the entry opens");
+    assert.equal(where(page), `${INTEGRATIONS}/INT-03`, "on MediaConvert's entry");
     assert.ok((await page.getByRole("status").innerText()).includes("waiting for a decision"), "the entry says it is waiting");
     const shotName = await shot(page, "integrations-to-entry");
     assert.equal(await follow(page, () => page.getByRole("link", { name: "Back to integrations" }).click()), 200, "back to the register");
@@ -218,7 +219,7 @@ try {
     const carried = await tableRows(page, "What the event would carry").evaluateAll((rows) => rows.map((r) => [...r.cells].map((c) => c.innerText)));
     assert.deepEqual(carried, [["event", "Candidate Profile Created"], ["occurredAt", "2026-01-01T00:00:00.000Z"], ["subjectId", "example-subject-id"]], "the preview carries identifiers only");
     const results = await tableRows(page, "What each service did with it").evaluateAll((rows) => rows.map((r) => [...r.cells].map((c) => c.innerText)));
-    assert.deepEqual(results, [["Segment", "Not sent: this service is off"], ["Mixpanel", "Not sent: this service is off"]], "neither service was handed it");
+    assert.deepEqual(results, [["PostHog", "Not sent: this service is off"]], "PostHog was not handed it");
   };
 
   await run("events-preview-to-integration", async () => {
@@ -230,7 +231,7 @@ try {
     await previewChecks(page);
     const shotName = await shot(page, "events-preview-to-integration");
     const services = tableRows(page, "Analytics services");
-    assert.equal(await follow(page, () => services.filter({ has: page.locator("th", { hasText: "Mixpanel" }) }).getByRole("link", { name: "INT-17" }).click()), 200, "Mixpanel's integration opens");
+    assert.equal(await follow(page, () => services.filter({ has: page.locator("th", { hasText: "PostHog" }) }).getByRole("link", { name: "INT-17" }).click()), 200, "Mixpanel's integration, which PostHog replaces, opens");
     assert.equal(where(page), `${INTEGRATIONS}/INT-17`, "on Mixpanel's entry");
     await page.getByRole("heading", { level: 1, name: "Mixpanel" }).waitFor();
     return { screenshot: shotName };

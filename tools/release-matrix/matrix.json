@@ -1666,7 +1666,7 @@
       "gates": {
         "built": {
           "state": "done",
-          "evidence": "PR #1129 at 829db7c2 (dormant: every sink off, no consent records; landed in train 33 #1130). Enabling a sink stays gated on decisions D-OP1 and D5"
+          "evidence": "PR #1129 at 829db7c2 (dormant: every sink off, no consent records; landed in train 33 #1130). Owner chose PostHog for D-OP1/D5 on 2026-12-20 (desk comment 7884498589); PostHog replaces Mixpanel and Segment as the one sink, off by default. Sending needs the deployment's PostHog settings and consent records, which do not exist yet"
         },
         "verified": {
           "state": "open"

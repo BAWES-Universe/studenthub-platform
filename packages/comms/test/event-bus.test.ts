@@ -13,41 +13,45 @@ import { WEBHOOK_EVENTS } from "../src/webhooks.js";
 // service.
 
 const event = { event: "Candidate Profile Created", occurredAt: "2026-12-19T10:00:00.000Z", subjectId: "person-1" } as const;
-const on: readonly AnalyticsSink[] = ANALYTICS_SINKS.map((sink) => ({ ...sink, enabled: true }));
+// PostHog switched on, plus a second, test-only sink, so one event offered to two sinks can be checked (consent asked
+// once, a failure kept at its sink).
+const other = "other" as AnalyticsSinkId;
+const on: readonly AnalyticsSink[] = [...ANALYTICS_SINKS.map((sink) => ({ ...sink, enabled: true })), { ...ANALYTICS_SINKS[0]!, id: other, name: "Other", enabled: true }];
 function recorder(fail?: AnalyticsSinkId) {
   const calls: [AnalyticsSinkId, AnalyticsPayload][] = [];
   return { calls, adapter: { async deliver(sink: AnalyticsSinkId, payload: AnalyticsPayload) { if (sink === fail) throw new Error("down"); calls.push([sink, payload]); } } };
 }
 const consent = (has: boolean, asked: string[] = []) => ({ asked, async hasConsent(subject: string) { asked.push(subject); return has; } });
 
-test("EVENT_BUS_DORMANT both analytics sinks are registered and off, no consent record exists, and by default nothing is handed to any sink", async () => {
-  assert.deepEqual(ANALYTICS_SINKS.map((s) => [s.id, s.name, s.integration, s.enabled]), [["segment", "Segment", "INT-18", false], ["mixpanel", "Mixpanel", "INT-17", false]]);
-  assert.ok(Object.isFrozen(ANALYTICS_SINKS) && ANALYTICS_SINKS.every((s) => Object.isFrozen(s)), "the registry cannot be switched on at run time");
+test("EVENT_BUS_DORMANT PostHog is the one analytics sink, it replaces Mixpanel and Segment and is off, no consent record exists, and by default nothing is handed to any sink", async () => {
+  assert.deepEqual(ANALYTICS_SINKS.map((s) => [s.id, s.name, s.replaces, s.enabled]), [["posthog", "PostHog", ["INT-17", "INT-18"], false]]);
+  assert.ok(Object.isFrozen(ANALYTICS_SINKS) && ANALYTICS_SINKS.every((s) => Object.isFrozen(s) && Object.isFrozen(s.replaces)), "the registry cannot be switched on at run time");
   assert.equal(await NO_CONSENT_RECORDS.hasConsent("person-1"), false);
   const { calls, adapter } = recorder(), asked: string[] = [];
   // Off sinks are skipped before consent is even looked up, even with an adapter and consent given.
   const result = await publishAnalyticsEvent(event, { adapter, consent: consent(true, asked) });
-  assert.deepEqual(result, { status: "checked", payload: event, sinks: [{ sink: "segment", outcome: "sink_off" }, { sink: "mixpanel", outcome: "sink_off" }] });
+  assert.deepEqual(result, { status: "checked", payload: event, sinks: [{ sink: "posthog", outcome: "sink_off" }] });
   assert.deepEqual([calls, asked], [[], []], "no sink is handed the event and no consent is looked up");
   // The defaults: the dormant registry, no consent records, no adapter.
   assert.deepEqual(await publishAnalyticsEvent(event), result);
   // A sink that is on but has no adapter is still off.
-  assert.deepEqual(await publishAnalyticsEvent(event, { sinks: on, consent: consent(true) }), result);
+  assert.deepEqual(await publishAnalyticsEvent(event, { sinks: on, consent: consent(true) }),
+    { status: "checked", payload: event, sinks: [{ sink: "posthog", outcome: "sink_off" }, { sink: other, outcome: "sink_off" }] });
 });
 
 test("EVENT_BUS_CONSENT with a sink on, a subject without a consent record gets nothing sent; consent is asked once per event", async () => {
   const { calls, adapter } = recorder(), asked: string[] = [];
   assert.deepEqual(await publishAnalyticsEvent(event, { sinks: on, adapter, consent: consent(false, asked) }),
-    { status: "checked", payload: event, sinks: [{ sink: "segment", outcome: "no_consent" }, { sink: "mixpanel", outcome: "no_consent" }] });
+    { status: "checked", payload: event, sinks: [{ sink: "posthog", outcome: "no_consent" }, { sink: other, outcome: "no_consent" }] });
   assert.deepEqual([calls, asked], [[], ["person-1"]]);
-  assert.deepEqual(await publishAnalyticsEvent(event, { sinks: on, adapter }), { status: "checked", payload: event, sinks: [{ sink: "segment", outcome: "no_consent" }, { sink: "mixpanel", outcome: "no_consent" }] },
+  assert.deepEqual(await publishAnalyticsEvent(event, { sinks: on, adapter }), { status: "checked", payload: event, sinks: [{ sink: "posthog", outcome: "no_consent" }, { sink: other, outcome: "no_consent" }] },
     "the default consent is no records at all");
   assert.deepEqual(calls, []);
   // Only with a consent record, and a sink on, does a (fake) sink get the identifier-only payload; a failure stays at its sink.
-  const yes = recorder("segment"), asked2: string[] = [];
+  const yes = recorder("posthog"), asked2: string[] = [];
   assert.deepEqual(await publishAnalyticsEvent(event, { sinks: on, adapter: yes.adapter, consent: consent(true, asked2) }),
-    { status: "checked", payload: event, sinks: [{ sink: "segment", outcome: "failed" }, { sink: "mixpanel", outcome: "sent" }] });
-  assert.deepEqual([yes.calls, asked2], [[["mixpanel", event]], ["person-1"]]);
+    { status: "checked", payload: event, sinks: [{ sink: "posthog", outcome: "failed" }, { sink: other, outcome: "sent" }] });
+  assert.deepEqual([yes.calls, asked2], [[[other, event]], ["person-1"]]);
   assert.deepEqual(Object.keys(yes.calls[0]![1]), ["event", "occurredAt", "subjectId"]);
 });
 
@@ -91,9 +95,9 @@ test("EVENT_BUS_TIME a time that matches the pattern but names no instant is ref
   }
 });
 
-test("EVENT_BUS_NO_SDK no source file imports an analytics SDK and no package depends on one", () => {
+test("EVENT_BUS_NO_SDK no source file imports an analytics SDK (PostHog's included: the adapter is plain fetch) and no package depends on one", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-  const sdk = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](?:@segment\/[^"']+|analytics-node|mixpanel(?:-browser)?|@mixpanel\/[^"']+)["']/;
+  const sdk = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](?:@segment\/[^"']+|analytics-node|mixpanel(?:-browser)?|@mixpanel\/[^"']+|posthog-(?:node|js)|@posthog\/[^"']+)["']/;
   const seen: string[] = [];
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir)) {
@@ -104,7 +108,7 @@ test("EVENT_BUS_NO_SDK no source file imports an analytics SDK and no package de
       if (entry === "package.json") {
         const pkg = JSON.parse(readFileSync(file, "utf8")) as Record<string, Record<string, string> | undefined>;
         for (const deps of [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies])
-          for (const name of Object.keys(deps ?? {})) assert.doesNotMatch(name, /^(?:@segment\/|analytics-node$|mixpanel|@mixpanel\/)/, `${path.relative(root, file)} depends on ${name}`);
+          for (const name of Object.keys(deps ?? {})) assert.doesNotMatch(name, /^(?:@segment\/|analytics-node$|mixpanel|@mixpanel\/|posthog-(?:node|js)$|@posthog\/)/, `${path.relative(root, file)} depends on ${name}`);
       }
     }
   };
