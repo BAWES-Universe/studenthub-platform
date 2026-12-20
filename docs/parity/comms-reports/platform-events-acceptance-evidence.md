@@ -33,7 +33,7 @@ The page is read and previewed on `admin:platform`, which the platform enforces 
 7. **Preview** (`EVENTS_ACCEPT_PREVIEW`): each of the 37 events previews as its name, the fixed time and the made-up id, and each service reports "not sent: off". Nothing is stored.
 8. **Denied paths** (`EVENTS_ACCEPT_DENIED`): operator staff, another company's admin, a person with no grant, an unknown session and a signed-out visitor get the gateway's not-found answer for the page and a preview (page, JSON and HEAD). POST, PUT, PATCH and DELETE get not-found even for the admin. "Test event", a lower-cased or padded event name, an empty preview, any other query key, several previews, a sub-path and `/platform/eventsx` get not-found. A revoked admin loses the page on the very next request and gets it back when the grant is restored. Nothing is stored.
 9. **Unit and handler tests:** `packages/comms/test/event-bus.test.ts` (6/6: `EVENT_BUS_DORMANT`, `_CONSENT`, `_FIELDS`, `_VALUES`, `_TIME`, `_NO_SDK`; `_TIME` publishes times that match the pattern but name no instant (month 13, hour 25) and requires a `bad_time` refusal with no consent lookup and no delivery; the last walks the repository and fails on any analytics SDK import or package dependency) and `apps/gateway/test/platform-events.test.ts` (4/4). The gateway wiring and route-order tests pass with the new route.
-10. **Still needed:** decisions D-OP1 and D5; a consent store and a real adapter if they say yes; a real browser check; the operator's sign-off for the release row.
+10. **Still needed:** decisions D-OP1 and D5; a consent store and a real adapter if they say yes; the operator's sign-off for the release row.
 
 ## Output and run
 
@@ -49,3 +49,5 @@ The page is read and previewed on `admin:platform`, which the platform enforces 
   - `DATABASE_URL=… node --test dist/packages/db/test/postgres-platform-events-acceptance.test.js` gives 3/3, and each journey passes alone.
   - `DATABASE_URL=… node packages/db/test/platform-events-acceptance-mutations.mjs` gives 20/20 killed.
 - **Scope:** no analytics SDK, credential, host or outside call. No migration. Production data is not used. Universe is untouched. The matrix row's built gate stays open with a note until the review cites this PR at its head.
+
+The real-browser check of this page is in `comms-platform-browser-evidence.md`.
