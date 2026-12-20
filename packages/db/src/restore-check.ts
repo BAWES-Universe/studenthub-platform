@@ -110,6 +110,10 @@ export async function checkRestore(sourceUrl: string, restoredUrl: string, optio
   const started = clock();
   const source = new pg.Pool({ connectionString: sourceUrl, max: 1, options: "-c default_transaction_read_only=on" });
   const restored = new pg.Pool({ connectionString: restoredUrl, max: 1 });
+  // An idle client the server ends (a drill dropping its scratch database, an operator's terminate) must not be an
+  // uncaught error: the pool drops it and the next query, if any, connects again.
+  source.on("error", () => undefined);
+  restored.on("error", () => undefined);
   try {
     const [sourceTables, restoredTables] = await Promise.all([tables(source), tables(restored)]);
     const readOnly = await source.query<{ default_transaction_read_only: string }>("SHOW default_transaction_read_only");
