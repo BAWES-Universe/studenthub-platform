@@ -98,8 +98,20 @@ function sqlTimer(): { take(): Map<string, { calls: number; totalMs: number; max
  */
 export interface MeasureOptions { readonly warmup?: number; readonly iterations?: number; readonly budgetMs?: number; readonly routes?: readonly Route[]; readonly log?: (line: string) => void }
 
+/**
+ * Throws unless `iterations` is a whole number of at least 1, `warmup` a whole number of at least 0 and `budgetMs` a
+ * finite number of at least 0. Zero or NaN samples would report a route as answered and ok with nothing measured.
+ */
+export function assertSampleCounts(options: Pick<MeasureOptions, "warmup" | "iterations" | "budgetMs">): void {
+  const { warmup = 3, iterations = 30, budgetMs = 60_000 } = options;
+  if (!(Number.isSafeInteger(iterations) && iterations >= 1)) throw new Error(`volume: iterations must be a whole number of at least 1, not ${iterations}`);
+  if (!(Number.isSafeInteger(warmup) && warmup >= 0)) throw new Error(`volume: warmup must be a whole number of at least 0, not ${warmup}`);
+  if (!(Number.isFinite(budgetMs) && budgetMs >= 0)) throw new Error(`volume: budgetMs must be a finite number of at least 0, not ${budgetMs}`);
+}
+
 /** Starts the gateway on `url` (the run's own seeded database), measures every route, and stops it. */
 export async function measurePages(url: string, options: MeasureOptions = {}): Promise<RouteResult[]> {
+  assertSampleCounts(options);
   const warmup = options.warmup ?? 3, iterations = options.iterations ?? 30, budgetMs = options.budgetMs ?? 60_000, log = options.log ?? (() => undefined);
   const origin = "https://studenthub.test.invalid";
   const pool = new pg.Pool({ connectionString: url });
