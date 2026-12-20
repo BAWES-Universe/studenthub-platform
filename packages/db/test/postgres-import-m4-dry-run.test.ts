@@ -357,3 +357,48 @@ test("dry run, M-7 deletions: legacy ids with padding are matched by each mapper
     await h.close();
   }
 });
+
+test("dry run, promotion handoff: a later write that found a row legacy no longer has stops an earlier accepted write's promotion, though the staged contacts did not change", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  let sources = legacy(c, r);
+  const h = await harness(db, () => sources);
+  const lastWrite = async () => (await pool.query("SELECT invocation::text AS invocation, status FROM legacy_import_last_write")).rows;
+  const staged = async () => (await pool.query("SELECT c::text AS row FROM legacy_candidate_contacts c ORDER BY 1")).rows.map((x) => x.row);
+  try {
+    assert.equal((await h.run("keycheck")).exit, 0);
+    // Operator A: a clean write, accepted.
+    const planA = await h.run("plan");
+    const a = await h.run("write", { M4_EXPECTED_PLAN: planA.receipt.plan! });
+    assert.deepEqual([a.exit, a.receipt.status], [0, "ok"]);
+    assert.deepEqual(await lastWrite(), [{ invocation: a.receipt.invocation, status: "ok" }], "A is the latest write");
+    const stagedAfterA = await staged();
+    // Operator B: a fresh write after legacy hard-deletes store B. It changes no staged contact and ends incomplete.
+    sources = legacy(c, r);
+    sources.store = sources.store.filter((s) => s.store_id !== c + 1);
+    const planB = await h.run("plan");
+    const b = await h.run("write", { M4_EXPECTED_PLAN: planB.receipt.plan! });
+    assert.deepEqual([b.exit, b.receipt.status, b.receipt.vanished!.store], [3, "incomplete", 1]);
+    assert.deepEqual(await staged(), stagedAfterA, "B left the staged contacts as A wrote them");
+    assert.equal(b.receipt.contacts, a.receipt.contacts, "so the staged-contact digest still matches A's receipt");
+    assert.deepEqual(await lastWrite(), [{ invocation: b.receipt.invocation, status: "incomplete" }], "B is the latest write");
+    // A promotes with its original accepted receipt: refused before any promotion.
+    const refused = await h.run("promote", { M4_ACCEPTED_WRITE: a.receipt.invocation, M4_EXPECTED_PLAN: planA.receipt.plan! });
+    assert.deepEqual([refused.exit, refused.receipt.status, refused.receipt.code], [2, "refused", "notLatestWrite"]);
+    assert.equal((await pool.query("SELECT 1 FROM legacy_contact_promotions")).rowCount, 0, "nothing promoted");
+    // B's own receipt is not accepted either: it is incomplete.
+    const own = await h.run("promote", { M4_ACCEPTED_WRITE: b.receipt.invocation, M4_EXPECTED_PLAN: planB.receipt.plan! });
+    assert.deepEqual([own.exit, own.receipt.code], [2, "acceptedWrite"]);
+    // Legacy has the store again: a fresh clean write is the latest, and its own promotion is not refused.
+    sources = legacy(c, r);
+    const planC = await h.run("plan");
+    const cw = await h.run("write", { M4_EXPECTED_PLAN: planC.receipt.plan! });
+    assert.deepEqual([cw.exit, cw.receipt.status], [0, "ok"]);
+    const ok = await h.run("promote", { M4_ACCEPTED_WRITE: cw.receipt.invocation, M4_EXPECTED_PLAN: planC.receipt.plan! });
+    assert.deepEqual([ok.exit, ok.receipt.status], [0, "ok"]);
+    const stale = await h.run("promote", { M4_ACCEPTED_WRITE: a.receipt.invocation, M4_EXPECTED_PLAN: planA.receipt.plan! });
+    assert.deepEqual([stale.exit, stale.receipt.code], [2, "notLatestWrite"], "A stays superseded");
+  } finally {
+    await h.close();
+  }
+});

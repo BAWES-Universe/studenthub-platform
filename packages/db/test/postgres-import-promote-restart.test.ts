@@ -90,13 +90,16 @@ async function defaultedColumns(pool: pg.Pool): Promise<Record<string, string[]>
 }
 /**
  * Columns two databases never agree on although no default fills them: values sealed with a fresh nonce (a staged civil
- * number, a promoted civil number, the keycheck's sealed check value), the time keycheck set that value, and the times
+ * number, a promoted civil number, the keycheck's sealed check value), the time keycheck set that value, the latest
+ * write's invocation (each database runs its own accepted write), and the times
  * the promotion stamps on a profile value from the clock in its own statement
  * (packages/db/src/import/person-contact-promotion.ts).
  */
 const RANDOMIZED: Record<string, string[]> = {
   "public.legacy_candidate_contacts": ["civil_number_ciphertext"],
   "public.legacy_import_target": ["civil_key_check", "civil_key_check_set_at"],
+  // The latest write's invocation (0665): each database's own accepted write; its status stays in the comparison.
+  "public.legacy_import_last_write": ["invocation"],
   "public.person_civil_ids": ["number_ciphertext"],
   "public.person_profiles": ["phone_written_at", "profile_handle_written_at"],
 };
