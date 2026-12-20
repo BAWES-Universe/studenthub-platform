@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import pg from "pg";
+import { PostgresFinanceTransferReads, PostgresTransferInvoiceReads, operatorFinanceGate } from "@studenthub/db/billing";
+import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
+import { TRANSFER_INVOICE_VOID_ROLE, transferInvoiceReadDecision, transferInvoiceVoidDecision } from "../../billing/src/transfer-invoice-access.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { legacyVolumePlan } from "../../../tools/volume/src/plan.js";
+import { PERSONAS, seedVolume } from "../../../tools/volume/src/seed.js";
+
+// Migration 0597 indexes pay_transfer_lines by transfer_id. Every transfer list (Finance transfers and wrong hourly, a
+// company's transfers) counts and totals each listed transfer's lines, and the transfer pages read one transfer's lines,
+// all by transfer_id; at legacy volume, without the index, each did a whole-table scan per transfer (X-5 evidence).
+// This suite runs the stores as the gateway wires them, on synthetic data from the X-5 volume seeder in a database of
+// its own, captures every statement they send that reads pay_transfer_lines, and EXPLAINs each one under a generic plan
+// on the store's own pool: every read of the lines must be an index scan on the new index, never a sequential scan.
+
+const BASE_URL = process.env.DATABASE_URL ?? "";
+let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined, pool: pg.Pool;
+let finance: PostgresFinanceTransferReads, company: PostgresTransferInvoiceReads;
+
+before(async () => {
+  db = await isolatedImportDatabase(BASE_URL, "paylines", (drop) => { dropDb = drop; }, "pay_lines_index_", process.env.ACCEPTANCE_RUN_DATABASE);
+  pool = db.pool;
+  await seedVolume(pool, legacyVolumePlan(0.01));
+  const voidDecision = (rows: Parameters<typeof transferInvoiceVoidDecision>[0], orgId: string, ancestors: readonly string[]) =>
+    transferInvoiceVoidDecision(rows, orgId, ancestors, DEFAULT_OPERATOR_ORG_IDS);
+  finance = new PostgresFinanceTransferReads(pool, operatorFinanceGate(DEFAULT_OPERATOR_ORG_IDS, TRANSFER_INVOICE_VOID_ROLE), voidDecision);
+  company = new PostgresTransferInvoiceReads({ pool, decision: (rows, orgId, ancestors) => transferInvoiceReadDecision(rows, orgId, ancestors, DEFAULT_OPERATOR_ORG_IDS) });
+});
+after(async () => { await dropDb?.(); });
+
+test("PAY_LINES_INDEX the migration adds exactly one index on pay_transfer_lines(transfer_id)", async () => {
+  const { rows } = await pool.query<{ name: string; def: string }>(
+    "SELECT indexname AS name, indexdef AS def FROM pg_indexes WHERE tablename = 'pay_transfer_lines' ORDER BY indexname");
+  assert.deepEqual(rows.map((r) => r.def), [
+    "CREATE INDEX pay_transfer_lines_by_transfer ON public.pay_transfer_lines USING btree (transfer_id)",
+    "CREATE UNIQUE INDEX pay_transfer_lines_pkey ON public.pay_transfer_lines USING btree (id)",
+  ]);
+});
+
+interface Sent { readonly text: string; readonly values: readonly unknown[] }
+/** Runs `work` and returns every statement it sent (on any client) whose text reads pay_transfer_lines. */
+async function captured(work: () => Promise<unknown>): Promise<Sent[]> {
+  const proto = pg.Client.prototype as unknown as { query: (...args: unknown[]) => unknown };
+  const original = proto.query, sent: Sent[] = [];
+  proto.query = function (this: unknown, ...args: unknown[]) {
+    const first = args[0] as string | { text?: string; values?: unknown[] } | undefined;
+    const text = typeof first === "string" ? first : first?.text ?? "";
+    const values = (Array.isArray(args[1]) ? args[1] : typeof first === "object" ? first?.values : undefined) ?? [];
+    if (/\bpay_transfer_lines\b/.test(text)) sent.push({ text, values });
+    return original.apply(this, args);
+  };
+  try { await work(); } finally { proto.query = original; }
+  return sent;
+}
+
+/** A parameter as an SQL literal for EXECUTE (text arrays as array literals). */
+function literal(client: pg.PoolClient, value: unknown): string {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "number") return String(value);
+  if (Array.isArray(value)) return client.escapeLiteral(`{${value.map((v) => `"${String(v).replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`).join(",")}}`);
+  return client.escapeLiteral(String(value));
+}
+
+/** The statement's plan under a generic plan (parameters not folded in), sequential scans priced out, executed. */
+async function genericPlan(statement: Sent, i: number): Promise<string> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL plan_cache_mode = force_generic_plan");
+    await client.query("SET LOCAL enable_seqscan = off");
+    await client.query(`PREPARE lines_${i} AS ${statement.text}`);
+    const plan = (await client.query<{ "QUERY PLAN": string }>(
+      `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE lines_${i}(${statement.values.map((v) => literal(client, v)).join(", ")})`))
+      .rows.map((r) => r["QUERY PLAN"]).join("\n");
+    await client.query(`DEALLOCATE lines_${i}`);
+    return plan;
+  } finally { await client.query("ROLLBACK").catch(() => undefined); client.release(); }
+}
+
+test("PAY_LINES_PLANS every read of pay lines by the transfer lists and pages is an index scan on the new index", async () => {
+  const { rows: [newest] } = await pool.query<{ id: string }>("SELECT id FROM pay_transfers WHERE company_id = $1 AND status = 'complete' ORDER BY period_end DESC LIMIT 1", [PERSONAS.largestCompany]);
+  const reads: [string, () => Promise<unknown>][] = [
+    ["finance transfers", async () => assert.ok((await finance.list(PERSONAS.operator))?.transfers.length, "finance sees transfers")],
+    ["finance transfers, page 2", async () => assert.ok((await finance.list(PERSONAS.operator, { page: 2 }, 20))?.transfers.length, "a second page")],
+    ["finance transfer", async () => assert.ok((await finance.transfer(PERSONAS.operator, newest!.id))?.lines.length, "the transfer's lines")],
+    ["wrong hourly", async () => assert.ok((await finance.wrongHourly(PERSONAS.operator))?.transfers.length, "wrong hourly lists transfers")],
+    ["company transfers", async () => assert.ok((await company.companyTransfers(PERSONAS.owner, PERSONAS.largestCompany))?.transfers.length, "the owner sees transfers")],
+    ["company transfer", async () => assert.ok((await company.companyTransfer(PERSONAS.owner, PERSONAS.largestCompany, newest!.id))?.lines.length, "the owner sees lines")],
+  ];
+  let i = 0;
+  for (const [name, work] of reads) {
+    const statements = await captured(work);
+    assert.ok(statements.length >= 1, `${name}: it reads pay lines`);
+    for (const statement of statements) {
+      const plan = await genericPlan(statement, i++);
+      const lines = plan.split("\n");
+      const scans = lines.flatMap((l, at) => /Scan.* on pay_transfer_lines\b|Bitmap Index Scan on pay_transfer_lines/.test(l) ? [at] : []);
+      assert.ok(scans.length >= 1, `${name}: the plan reads pay lines\n${plan}`);
+      assert.doesNotMatch(plan, /Seq Scan on pay_transfer_lines\b/, `${name}: never a sequential scan of pay lines\n${plan}`);
+      for (const at of scans) {
+        const scan = lines[at]!;
+        if (/Bitmap Heap Scan/.test(scan)) continue; // its Bitmap Index Scan child is checked as a scan of its own
+        assert.match(scan, /Index (Only )?Scan using pay_transfer_lines_by_transfer on pay_transfer_lines|Bitmap Index Scan on pay_transfer_lines_by_transfer/,
+          `${name}: pay lines are read through the transfer index\n${plan}`);
+        // The transfer is the index condition (a range of the index), not a filter over all of it.
+        const depth = scan.search(/\S/);
+        const detail = lines.slice(at + 1).filter((_, k, rest) => rest.slice(0, k + 1).every((l) => l.search(/\S/) > depth && !/->/.test(l)));
+        assert.ok(detail.some((l) => /Index Cond: \(+l(_\d+)?\.transfer_id = /.test(l) || /Index Cond: \(+transfer_id = /.test(l)),
+          `${name}: the transfer is the index condition\n${plan}`);
+      }
+    }
+  }
+});

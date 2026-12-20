@@ -136,9 +136,41 @@ part of the hand-over, not this repository.
 | finance wrong hourly | `/finance/wrong-hourly` | 200 "Transfers with wrong hourly" | 30 | 494.2 | 558.3 | 600.5 | 12 | 111 KB | watch |
 | company transfers, largest company | `/organization/x5co-1/transfers` | 200 "Transfers" | 30 | 6.5 | 7.5 | 7.6 | 8 | 12 KB | ok |
 
-The index is not part of this change. This change adds no migration and touches no product code. The fix is owed to the
-lane that owns `pay_transfer_lines` (pay). Even with the index, page 40 (109 ms) is about five times page 1 (25 ms),
-because OFFSET still computes every skipped row. Keyset paging would remove that.
+Migration `0597_pay_transfer_lines_by_transfer.sql` (a later change than the tool) adds that index as
+`pay_transfer_lines_by_transfer`. `packages/db/test/postgres-pay-lines-by-transfer.test.ts` captures every statement the
+transfer stores send that reads pay lines and checks, under a generic plan, that each reads them through that index with
+the transfer as the index condition. Even with the index, page 40 is about five times page 1, because OFFSET still
+computes every skipped row. Keyset paging would remove that, but it changes the page's links and JSON (`?page=`,
+`page`, `more`) and their acceptance suite, so it is left out while page 40 stays near 0.1 s.
+
+### After migration 0597
+
+The same plain run (scale 1, 30 samples a route, nothing run after seeding) on the tree with migration 0597:
+
+| Page | Path | Answer | Samples | p50 ms | p95 ms | max ms | SQL a request | Size | |
+|---|---|---|---|---|---|---|---|---|---|
+| workspace | `/workspace` | 200 "Your workspaces." | 30 | 327.8 | 351.1 | 354.5 | 12 | 702 KB | watch |
+| people directory | `/workspace/people` | 200 "People." | 30 | 131.3 | 141.8 | 229.9 | 4 | 10 KB | ok |
+| finance transfers | `/finance/transfers` | 200 "Transfers" | 30 | 22.6 | 26.5 | 28.8 | 10 | 20 KB | ok |
+| finance transfers, page 40 | `/finance/transfers?page=40` | 200 "Transfers" | 30 | 107.7 | 117.6 | 118.1 | 10 | 24 KB | ok |
+| finance transfer detail | `/finance/transfers/1f32ca20-b378-6616-9fd1-74dd92f79fd6` | 200 "Transfer" | 30 | 13.2 | 17.8 | 18.3 | 12 | 2 KB | ok |
+| finance settled | `/finance/settled` | 200 "Settled" | 30 | 49.5 | 71.5 | 72.4 | 12 | 143 KB | ok |
+| finance contracts | `/finance/contracts` | 200 "Contracts" | 30 | 111 | 118.7 | 131.3 | 10 | 25 KB | ok |
+| finance wrong hourly | `/finance/wrong-hourly` | 200 "Transfers with wrong hourly" | 30 | 510.4 | 692.8 | 695.3 | 12 | 111 KB | watch |
+| finance bank files | `/finance/bank-files` | 200 "Bank files" | 30 | 17 | 21.4 | 23.4 | 10 | 1 KB | ok |
+| work logs | `/work/logs` | 200 "Work logs" | 30 | 151.6 | 220.4 | 221 | 8 | 65 KB | ok |
+| work placements, largest company | `/work/assignments?org=x5co-1` | 200 "Placements" | 30 | 38.7 | 95.2 | 106.6 | 11 | 250 KB | ok |
+| recruit people search | `/recruit/staff/people` | 200 "Find people." | 30 | 3.8 | 5.2 | 7 | 4 | 1 KB | ok |
+| recruit people search, incomplete profiles too | `/recruit/staff/people?includeIncomplete=1` | 200 "Find people." | 30 | 127.3 | 164.2 | 183.7 | 4 | 7 KB | ok |
+| recruit requests | `/recruit/staff/requests` | 200 "All requests." | 30 | 2.3 | 3 | 3.3 | 3 | 16 KB | ok |
+| company invoices, largest company | `/organization/invoices/x5co-1` | 200 "Invoices" | 30 | 5.7 | 7.5 | 7.7 | 13 | 13 KB | ok |
+| company transfers, largest company | `/organization/x5co-1/transfers` | 200 "Transfers" | 30 | 5.5 | 6.7 | 6.8 | 8 | 12 KB | ok |
+| my pay, heaviest person | `/pay` | 200 "My pay" | 30 | 14.6 | 17.2 | 20.4 | 8 | 4 KB | ok |
+| my work history, heaviest person | `/work/history` | 200 "History" | 30 | 4.9 | 6.9 | 7 | 5 | 3 KB | ok |
+| my placement, heaviest person | `/work/assignment` | 200 "Placement" | 30 | 2.1 | 4.4 | 4.7 | 4 | 1 KB | ok |
+
+The three slow pages are under 30 ms, 120 ms and 7 ms at p95. Wrong hourly is at 0.5 to 0.7 s (see the next section).
+Every other page is within run-to-run variation of the first run.
 
 ### Watch: /finance/wrong-hourly stays at about 0.5 s with the index
 
