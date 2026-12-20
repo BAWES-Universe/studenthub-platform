@@ -74,7 +74,8 @@ function access(value: unknown): "member" | "contact" | "unknown" {
   return "unknown";
 }
 
-function key(value: unknown): string | null {
+/** The contact mapper's key rule; M-7 deletion checks normalise legacy ids with it too. */
+export function key(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const text = value.trim();
   return KEY.test(text) ? text : null;

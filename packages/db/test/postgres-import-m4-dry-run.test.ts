@@ -112,6 +112,7 @@ async function harness(db: IsolatedImportDatabase & { operator: string }, source
   // The legacy reader answers only the CLI's own allowlisted statements, from the synthetic rows.
   // `reads` holds the tables the last run read, in order.
   const reads: string[] = [];
+  const logged: string[] = [];
   const deps = (extra: Record<string, string> = {}): CliDeps => ({
     env: { ...env, ...extra, M4_INVOCATION: randomUUID() },
     lock: async () => ({ held: true, release: () => undefined }),
@@ -120,15 +121,16 @@ async function harness(db: IsolatedImportDatabase & { operator: string }, source
     target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
     provenance: () => ({ head: revision, clean: true, artifact }),
     now: () => new Date(NOW),
-    log: () => undefined,
+    log: (line) => { logged.push(line); },
     error: () => undefined,
   });
   const file = (d: CliDeps, kind: string, what: "receipt" | "report") => JSON.parse(readFileSync(path.join(dir, "out", `${d.env.M4_INVOCATION}.${kind}.${what}.json`), "utf8"));
   const run = async (mode: string, extra: Record<string, string> = {}) => {
     const d = deps(extra);
     reads.length = 0;
+    logged.length = 0;
     const exit = await main([mode], d);
-    return { exit, receipt: file(d, mode, "receipt") as M4Receipt, report: () => file(d, mode, "report") as M4Report };
+    return { exit, log: [...logged], receipt: file(d, mode, "receipt") as M4Receipt, report: () => file(d, mode, "report") as M4Report };
   };
   const files = () => readdirSync(path.join(dir, "out")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
   // Only this run's files; the database is dropped by its owner.
@@ -275,6 +277,82 @@ test("dry run: a write refuses orphans and holds a changed row as a conflict, na
     assert.deepEqual(rows, [{ name: `Company ${r}` }], "a conflict never overwrites");
     assert.deepEqual(await idMapRows(pool), afterOrphans, "a held conflict leaves the id map exactly as it was");
     for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r) && !f.text.includes(String(c)), `${f.name} carries no legacy id`);
+  } finally {
+    await h.close();
+  }
+});
+
+test("dry run, M-7 deletions: rows a complete write imported that legacy later hard-deletes are reported as vanished by legacy id, kept as they are, and end the run incomplete", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  let sources = legacy(c, r);
+  const h = await harness(db, () => sources);
+  try {
+    assert.equal((await h.run("keycheck")).exit, 0);
+    const first = await h.run("plan");
+    const complete = await h.run("write", { M4_EXPECTED_PLAN: first.receipt.plan! });
+    assert.deepEqual([complete.exit, complete.receipt.status], [0, "ok"]);
+    assert.ok(Object.values(complete.receipt.vanished!).every((n) => n === 0), "a first write finds nothing gone");
+    const imported = await idMapRows(pool);
+    const stores = async () => (await pool.query("SELECT s::text AS row FROM organization_stores s ORDER BY 1")).rows.map((x) => x.row);
+    const snapshots = async () => (await pool.query("SELECT s::text AS row FROM legacy_candidate_snapshots s ORDER BY 1")).rows.map((x) => x.row);
+    const [storesBefore, peopleBefore] = [await stores(), await snapshots()];
+
+    // Legacy hard-deletes store B and the live candidate; a soft-deleted row is still read, so it is not gone.
+    sources = legacy(c, r);
+    sources.store = sources.store.filter((s) => s.store_id !== c + 1);
+    sources.candidate = sources.candidate.filter((p) => p.candidate_id !== c);
+    for (const run of [1, 2]) {
+      const plan = await h.run("plan");
+      const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
+      assert.deepEqual([write.exit, write.receipt.status, write.receipt.code], [3, "incomplete", undefined], `run ${run}: vanished rows end the run incomplete`);
+      assert.deepEqual(Object.fromEntries(Object.entries(write.receipt.vanished!).filter(([, n]) => n > 0)), { store: 1, candidate: 1 }, `run ${run}: counts per step`);
+      assert.deepEqual([(write.report() as unknown as { vanished: Record<string, string[]> }).vanished.store, (write.report() as unknown as { vanished: Record<string, string[]> }).vanished.candidate], [[String(c + 1)], [String(c)]], `run ${run}: the private report names them`);
+      assert.ok(write.report().steps.every((s) => s.write!.conflicts.length === 0 && Object.keys(s.write!.refused).length === 0), `run ${run}: nothing else is held`);
+      assert.deepEqual(await idMapRows(pool), imported, `run ${run}: the id map is unchanged`);
+      assert.deepEqual([await stores(), await snapshots()], [storesBefore, peopleBefore], `run ${run}: the store and the person snapshot are kept as they were`);
+    }
+    for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r) && !f.text.includes(String(c)), `${f.name} carries no legacy id`);
+  } finally {
+    await h.close();
+  }
+});
+
+test("dry run, M-7 deletions: legacy ids with padding are matched by each mapper's own id rule, so a clean write and its rerun find nothing gone, and a genuinely deleted row is still found", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  // Every id column an M-7 step checks arrives padded, as text; references stay unpadded. The mappers trim ids before the id map stores them.
+  const padded = (): Record<M4Table, Row[]> => {
+    const src = legacy(c, r);
+    const id: Partial<Record<M4Table, string>> = {
+      country: "country_id", currency: "currency_id", bank: "bank_id", tag: "tag_id", brand: "brand_uuid", mall: "mall_uuid",
+      university: "university_id", area: "area_uuid", company: "company_id", store: "store_id", company_contact: "company_contact_uuid", candidate: "candidate_id",
+    };
+    for (const [table, col] of Object.entries(id) as [M4Table, string][]) src[table] = src[table].map((row) => ({ ...row, [col]: ` ${String(row[col])} ` }));
+    return src;
+  };
+  let sources = padded();
+  const h = await harness(db, () => sources);
+  try {
+    assert.equal((await h.run("keycheck")).exit, 0);
+    for (const run of [1, 2]) {
+      const plan = await h.run("plan");
+      const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
+      assert.deepEqual([write.exit, write.receipt.status], [0, "ok"], `run ${run}: padded ids are not reported as gone`);
+      assert.ok(Object.values(write.receipt.vanished!).every((n) => n === 0), `run ${run}: nothing vanished`);
+      assert.ok(write.log.some((l) => l.startsWith("m4 write ok ok=true ")), `run ${run}: the log agrees with the receipt`);
+    }
+    const ids = (await pool.query<{ legacy_id: string }>("SELECT legacy_id FROM legacy_id_maps WHERE legacy_table IN ('mall', 'company', 'store', 'company_contact', 'candidate')")).rows;
+    assert.ok(ids.length > 0 && ids.every((x) => x.legacy_id === x.legacy_id.trim()), "the id map holds the trimmed ids");
+
+    // Legacy really hard-deletes store B: still found, named by its trimmed id.
+    sources = padded();
+    sources.store = sources.store.filter((s) => String(s.store_id).trim() !== String(c + 1));
+    const plan = await h.run("plan");
+    const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
+    assert.deepEqual([write.exit, write.receipt.status], [3, "incomplete"], "a store legacy really deleted is still found");
+    assert.deepEqual(Object.fromEntries(Object.entries(write.receipt.vanished!).filter(([, n]) => n > 0)), { store: 1 });
+    assert.deepEqual((write.report() as unknown as { vanished: Record<string, string[]> }).vanished.store, [String(c + 1)]);
   } finally {
     await h.close();
   }
