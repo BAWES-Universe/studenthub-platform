@@ -1207,7 +1207,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     publish(status);
     for (const line of receipt(report)) deps.log(line);
     deps.log(`m4 write vanished=${gone}`);
-    deps.log(`m4 write ok=${report.ok} invocation=${invocation} plan=${identity}`);
+    deps.log(`m4 write ${status} ok=${status === "ok"} invocation=${invocation} plan=${identity}`);
     return status === "ok" ? 0 : 3;
   } catch (error) {
     if (error instanceof Refusal && !writing) {

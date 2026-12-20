@@ -615,6 +615,7 @@ test("write imports in order under the writer lock and its own receipt passes ac
     assert.deepEqual([r.kind, r.status, r.plan, r.invocation, r.code, r.unconfirmed], ["write", "ok", expected, h.invocation, undefined, undefined]);
     assert.deepEqual(r.steps.map((s) => s.step), h.calls.slice(0, -1));
     assert.ok(Object.values(r.vanished!).every((n) => n === 0) && Object.keys(r.vanished!).length === 12, "nothing imported earlier is gone from legacy");
+    assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true ")), "the log reports the final status");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
     assert.ok(!acceptWrite(r, h.invocation, expected, 1));
     assert.ok(!acceptWrite(r, randomUUID(), expected, 0));
@@ -648,6 +649,9 @@ test("write reports rows an earlier run imported that legacy no longer has as va
     assert.deepEqual([report.vanished.store, report.vanished.candidate], [["gone-store-77"], ["990001"]], "the private report names them");
     const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
     for (const v of ["gone-store-77", "990001"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
+    assert.ok(h.out.includes("m4 write vanished=2"), "the log counts vanished rows");
+    assert.ok(h.out.some((l) => l.startsWith("m4 write incomplete ok=false ")), "the log reports the same final status as the receipt and the exit code");
+    assert.ok(!h.out.some((l) => /ok=true/.test(l)), "no line reports the run as ok");
     assert.equal(db.writer, null, "the writer lock is released");
   } finally { cleanup(h); }
 });
