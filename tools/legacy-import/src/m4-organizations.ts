@@ -47,7 +47,8 @@ const TEXT_LIMITS: Partial<Record<CompanySnapshotColumn, number>> = {
   company_description_ar: 10_000, company_website: 2_048, company_email: 255,
 };
 
-function legacyId(value: unknown): string | null {
+/** The company mapper's id rule; M-7 deletion checks normalise legacy ids with it too. */
+export function legacyId(value: unknown): string | null {
   const text = typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? String(value)
     : typeof value === "string" && /^[1-9][0-9]{0,17}$/.test(value.trim()) ? value.trim() : null;
   return text;

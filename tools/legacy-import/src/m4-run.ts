@@ -7,11 +7,11 @@
 // digests only: no names, emails, phones or other legacy values. Read-only against legacy.
 
 import { createHash } from "node:crypto";
-import { LEGACY_CATALOGUE_TABLES, mapLegacyCatalogue, type LegacyCatalogueTable } from "./m4-catalogue.js";
-import { COMPANY_SNAPSHOT_COLUMNS, mapLegacyCompanies } from "./m4-organizations.js";
-import { mapLegacyBrandLinks, mapLegacyStores } from "./m4-stores.js";
-import { mapLegacyContacts } from "./m4-contacts.js";
-import { M1_MAPPER_REVISION, M1_SOURCES, mapLegacyCandidates } from "./m1-people.js";
+import { LEGACY_CATALOGUE_TABLES, legacyId as catalogueId, mapLegacyCatalogue, type LegacyCatalogueTable } from "./m4-catalogue.js";
+import { COMPANY_SNAPSHOT_COLUMNS, legacyId as companyId, mapLegacyCompanies } from "./m4-organizations.js";
+import { integerId as storeId, mapLegacyBrandLinks, mapLegacyStores } from "./m4-stores.js";
+import { key as contactKey, mapLegacyContacts } from "./m4-contacts.js";
+import { M1_MAPPER_REVISION, M1_SOURCES, legacyId as candidateId, mapLegacyCandidates } from "./m1-people.js";
 import { M1_CONTACT_MAPPER_REVISION, M1_CONTACT_SOURCES, mapLegacyPersonContacts, type PersonContactRow } from "./m1-contact.js";
 import type { LegacyReader } from "./twin/journey.js";
 
@@ -39,6 +39,46 @@ export const M4_SOURCES = {
   candidate: [...new Set<string>([...M1_SOURCES.candidate, ...M1_CONTACT_SOURCES.candidate])],
 } as const satisfies Record<string, readonly string[]>;
 export type M4Table = keyof typeof M4_SOURCES;
+
+/**
+ * Steps whose imported rows the id map (`legacy_id_maps`) keys by one legacy id column: legacy table, the id map's
+ * entity, that column and the mapper's own id rule that normalised it before it was stored. A later run can tell
+ * which of them legacy no longer has (M-7 deletions). Brand links and person contacts are keyed otherwise and are
+ * not listed.
+ */
+export const M4_ID_MAPPED = {
+  "catalogue.country": { table: "country", entity: "catalogue_item", id: "country_id", normalise: catalogueId },
+  "catalogue.currency": { table: "currency", entity: "catalogue_item", id: "currency_id", normalise: catalogueId },
+  "catalogue.bank": { table: "bank", entity: "catalogue_item", id: "bank_id", normalise: catalogueId },
+  "catalogue.tag": { table: "tag", entity: "catalogue_item", id: "tag_id", normalise: catalogueId },
+  "catalogue.brand": { table: "brand", entity: "catalogue_item", id: "brand_uuid", normalise: catalogueId },
+  "catalogue.mall": { table: "mall", entity: "catalogue_item", id: "mall_uuid", normalise: catalogueId },
+  "catalogue.university": { table: "university", entity: "catalogue_item", id: "university_id", normalise: catalogueId },
+  "catalogue.area": { table: "area", entity: "catalogue_item", id: "area_uuid", normalise: catalogueId },
+  company: { table: "company", entity: "organization", id: "company_id", normalise: companyId },
+  store: { table: "store", entity: "organization_store", id: "store_id", normalise: storeId },
+  company_contact: { table: "company_contact", entity: "company_contact", id: "company_contact_uuid", normalise: contactKey },
+  candidate: { table: "candidate", entity: "person_snapshot", id: "candidate_id", normalise: candidateId },
+} as const satisfies Record<string, { readonly table: M4Table; readonly entity: string; readonly id: string; readonly normalise: (value: unknown) => string | null }>;
+
+/** One id map row, as `legacy_id_maps` holds it. */
+export interface MappedLegacyId { readonly legacyTable: string; readonly entity: string; readonly legacyId: string }
+
+/**
+ * Per step in M4_ID_MAPPED: the legacy ids the id map holds that this run's legacy read no longer has, sorted. A row
+ * legacy soft-deleted is still read, so it is not here (the mapper reports it under its own rule); a row legacy
+ * hard-deleted after an earlier run imported it is. The importer never deletes or changes the platform row: these
+ * are reported for disposition.
+ */
+export function vanishedFromLegacy(sources: M4Sources, mapped: readonly MappedLegacyId[]): Record<keyof typeof M4_ID_MAPPED, string[]> {
+  const out = {} as Record<keyof typeof M4_ID_MAPPED, string[]>;
+  for (const [step, m] of Object.entries(M4_ID_MAPPED) as [keyof typeof M4_ID_MAPPED, (typeof M4_ID_MAPPED)[keyof typeof M4_ID_MAPPED]][]) {
+    // Legacy ids are normalised with the step's own mapper rule, as the id map stored them (a padded " m-1" was written as "m-1").
+    const present = new Set(sources[m.table].map((row) => m.normalise(row[m.id])).filter((v): v is string => v !== null));
+    out[step] = [...new Set(mapped.filter((x) => x.legacyTable === m.table && x.entity === m.entity && !present.has(x.legacyId)).map((x) => x.legacyId))].sort();
+  }
+  return out;
+}
 export type M4Sources = Readonly<Record<M4Table, readonly Row[]>>;
 
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
