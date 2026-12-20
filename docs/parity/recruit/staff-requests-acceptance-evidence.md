@@ -1,6 +1,6 @@
 # A-08 staff requests, stories and My requests: synthetic acceptance evidence
 
-This is synthetic acceptance evidence for the served part of one release row, against fixtures. It is **not release verification**. A-08's `built` gate stays open. The remaining legacy behaviour is exclusion EX-08 (the story status workflow), and EX-08's decision is still open.
+This is synthetic acceptance evidence for the served part of one release row, against fixtures. It is **not release verification**. The remaining legacy behaviour is exclusion EX-08 (the story status workflow). The owner decided EX-08 on 2026-12-20: stories are not in use today, so the workflow is not built in v1, and legacy stories migrate as opaque rows (PR #393 comment 7884498589). A-08's `built` gate is marked done on that basis; its `verified` gate stays open.
 
 ## Legacy comparison
 
@@ -12,8 +12,8 @@ Legacy staff `StoryController.php` against what is served:
 | `view` | `GET /recruit/staff/requests/:id` (the story view is the request's pipeline) | `A08_ACCEPT_QUEUE`, `A08_ACCEPT_STORY` |
 | `assign` (`staff_id`) | `POST /recruit/staff/requests/:id/assign` (`recruiterId`) | `A08_ACCEPT_STORY` |
 | `active-story`, `all-old-stories` | `GET /recruit/staff/my-requests` and `?state=past`; a lead adds `recruiter=` | `A08_ACCEPT_STORY` |
-| `change-story-status`, `is-story-updated` (free story status, activity, time spent, one story at a time) | not served | exclusion EX-08, decision open |
-| `create-story` (splitting a request's headcount into stories) | not served: R2 replaced stories with one pipeline per request | named in EX-08's disposition ("R2 replaced stories with the checked pipeline"), decision open |
+| `change-story-status`, `is-story-updated` (free story status, activity, time spent, one story at a time) | not served | exclusion EX-08, decided 2026-12-20: not built in v1 |
+| `create-story` (splitting a request's headcount into stories) | not served: R2 replaced stories with one pipeline per request | named in EX-08's disposition ("R2 replaced stories with the checked pipeline"), decided 2026-12-20: not built in v1 |
 
 Keyword and currency filters on the legacy list have no counterpart in the served queue. That is recorded here; this suite does not judge it.
 

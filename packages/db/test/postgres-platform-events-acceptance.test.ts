@@ -11,12 +11,12 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 
 // Synthetic acceptance evidence for release row A-29, the platform events page (/platform/events) over the dormant
 // analytics bus (packages/comms/src/event-bus.ts). It is not release verification, and it proves dormant behaviour
-// only: both analytics services are off until the owner's decision D-OP1, the consent rule and the field rules are the
-// proposal for D5, and nothing is sent.
+// only: PostHog, the owner's choice (decisions D-OP1/D5, 2026-12-20), is the one sink and is off as committed; switched
+// on by the deployment's settings it still sends nothing, since no consent record exists; and nothing is sent.
 //
 // The real gateway (createGatewayServer over createRuntimeLoginFromEnv, cookie sessions in login_sessions, grants in
 // PostgreSQL) runs over a synthetic fixture in a database of its own. An operator admin reads the page and previews
-// every legacy event name: each preview carries the event name, a fixed time and a made-up id, and neither service is
+// every legacy event name: each preview carries the event name, a fixed time and a made-up id, and PostHog is not
 // handed it. Nothing is written anywhere. Everyone else, any other method and any other query get the gateway's
 // not-found answer byte for byte. Each test stands alone.
 
@@ -29,7 +29,10 @@ const TAG = `evacc-${randomUUID().slice(0, 8)}`;
 const PAGE = "/platform/events";
 const NOT_FOUND_JSON = '{"ok":false,"error":"not_found"}';
 // The page's facts, pinned as literal values rather than read from the module under test.
-const SINKS = [["segment", "Segment", "INT-18"], ["mixpanel", "Mixpanel", "INT-17"]] as const;
+// PostHog, the owner's choice (2026-12-20), replaces Mixpanel (INT-17) and Segment (INT-18).
+const SINKS = [["posthog", "PostHog", ["INT-17", "INT-18"]]] as const;
+// Synthetic PostHog settings for the switched-on journey: no real key or project, and nothing is ever sent.
+const POSTHOG_ON = { ANALYTICS_POSTHOG: "on", POSTHOG_HOST: "https://eu.i.posthog.com", POSTHOG_PROJECT_KEY: `phc_${"synthetic0".repeat(3)}` };
 const FIELDS = ["event", "occurredAt", "subjectId"];
 const SAMPLE = { occurredAt: "2026-01-01T00:00:00.000Z", subjectId: "example-subject-id" };
 const EVENTS = [
@@ -78,12 +81,12 @@ after(async () => {
   try { await logins?.close?.(); } finally { await dropDb?.(); }
 });
 
-async function gateway(t: TestContext) {
+async function gateway(t: TestContext, extra: NodeJS.ProcessEnv = {}) {
   const env: NodeJS.ProcessEnv = {
     DATABASE_URL: db!.own(URL), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
     OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks",
-    LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`,
+    LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile`, ...extra,
   };
   const runtime = createRuntimeLoginFromEnv(env)!;
   const server = createGatewayServer(undefined, undefined, undefined, runtime.application);
@@ -96,7 +99,7 @@ async function gateway(t: TestContext) {
     const res = await fetch(base + path, { method, redirect: "manual",
       headers: { accept, ...(persona ? { cookie: `__Host-studenthub_session=${sessions[persona]}` } : {}), origin: ORIGIN, "sec-fetch-site": "same-origin",
         ...(hasBody ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
-      ...(hasBody ? { body: "sink=segment&enabled=on" } : {}) });
+      ...(hasBody ? { body: "sink=posthog&enabled=on" } : {}) });
     return { status: res.status, headers: res.headers, text: await res.text() };
   };
 }
@@ -112,6 +115,14 @@ async function everyRow(): Promise<Record<string, string[]>> {
   for (const t of tables) all[t] = (await pool.query<{ r: string }>(`SELECT x::text AS r FROM ${t} x ORDER BY 1`)).rows.map(r => r.r);
   return all;
 }
+/** The services table's rows: name, state cell, and each link in the Replaces cell as [href id, text]. */
+const sinkRows = (html: string) => [...html.matchAll(/<tr><th scope="row">([^<]*)<\/th><td>(.*?)<\/td><td>((?:<a [^>]*>[^<]*<\/a>(?:, )?)+)<\/td><\/tr>/g)]
+  .map(m => [m[1], m[2], [...m[3]!.matchAll(/<a class="text-link" href="\/platform\/integrations\/([^"]*)">([^<]*)<\/a>/g)].map(l => [l[1], l[2]])]);
+/** The preview's per-service results. */
+const resultRows = (html: string) => {
+  const at = html.indexOf("<caption>What each service did with it</caption>"); assert.ok(at >= 0, "the results table");
+  return [...html.slice(at, html.indexOf("</table>", at)).matchAll(/<tr><th scope="row">([^<]*)<\/th><td>([^<]*)<\/td><\/tr>/g)].map(m => [m[1], m[2]]);
+};
 /** The page never offers a way to change anything, and never shows a refused field as one an event carries. */
 function changesNothing(answer: Answer, label: string) {
   assert.doesNotMatch(answer.text, /<form|<input|<button|method="post"/i, `${label} has no way to change anything`);
@@ -132,16 +143,16 @@ const listItems = (html: string, heading: string) => {
   return [...list.matchAll(/<li><code>([^<]*)<\/code><\/li>/g)].map(m => m[1]);
 };
 
-test("EVENTS_ACCEPT_NORMAL an operator admin reads the bus as it is: both services off, consent required with no records, identifier fields only, every legacy event", async (t) => {
+test("EVENTS_ACCEPT_NORMAL an operator admin reads the bus as it is: PostHog off, consent required with no records, identifier fields only, every legacy event", async (t) => {
   const call = await gateway(t);
   const rows = await everyRow();
 
   const page = await call("admin", PAGE);
   isOk(page, "html", "the page");
   assert.ok(page.text.includes("<h1>Events</h1>"));
-  assert.ok(page.text.includes('<p class="status-warn" role="status">Analytics is off. No event leaves StudentHub until the owner decides which analytics service, if any, is kept, and how consent works.</p>'), "the page says analytics is off");
-  assert.deepEqual([...page.text.matchAll(/<tr><th scope="row">([^<]*)<\/th><td>(.*?)<\/td><td><a class="text-link" href="\/platform\/integrations\/([^"]*)">([^<]*)<\/a><\/td><\/tr>/g)].map(m => [m[1], m[2], m[3], m[4]]),
-    SINKS.map(([, name, int]) => [name, "<strong>Off</strong>", int, int]), "both services, off, each linked to its integration");
+  assert.ok(page.text.includes('<p class="status-warn" role="status">Analytics is off. PostHog is the analytics service the owner chose, and it is switched off here. No event leaves StudentHub until it is switched on and consent records exist.</p>'), "the page says analytics is off");
+  assert.deepEqual(sinkRows(page.text), SINKS.map(([, name, ids]) => [name, "<strong>Off</strong>", ids.map(id => [id, id])]), "PostHog, off, linked to the two integrations it replaces");
+  assert.doesNotMatch(page.text, /Segment|Mixpanel/, "the legacy services are not offered as sinks");
   assert.ok(page.text.includes("<h2>Consent</h2><p>No event is sent about a person or company without their analytics consent record. StudentHub has no consent records yet, so no event would be sent even with a service on.</p>"));
   assert.deepEqual(listItems(page.text, "What an event may carry"), FIELDS, "exactly the identifier fields");
   const refused = listItems(page.text, "Refused by name");
@@ -155,8 +166,8 @@ test("EVENTS_ACCEPT_NORMAL an operator admin reads the bus as it is: both servic
   const json = await call("admin", PAGE, { accept: "application/json" });
   isOk(json, "json", "the JSON");
   const body = JSON.parse(json.text) as Record<string, unknown>;
-  assert.deepEqual(body, { status: "ok", sinks: SINKS.map(([id, name, integration]) => ({ id, name, integration, enabled: false })),
-    consent: { required: true, records: 0 }, allowedFields: FIELDS, forbiddenFields: body.forbiddenFields, events: EVENTS }, "the JSON: both services off, consent required with no records, the fields and the events");
+  assert.deepEqual(body, { status: "ok", sinks: SINKS.map(([id, name, replaces]) => ({ id, name, replaces, enabled: false })),
+    consent: { required: true, records: 0 }, allowedFields: FIELDS, forbiddenFields: body.forbiddenFields, events: EVENTS }, "the JSON: PostHog off, consent required with no records, the fields and the events");
   for (const field of REFUSED) assert.ok((body.forbiddenFields as string[]).includes(field), `JSON lists ${field} as refused`);
 
   for (const accept of ["text/html", "application/json"]) {
@@ -167,21 +178,21 @@ test("EVENTS_ACCEPT_NORMAL an operator admin reads the bus as it is: both servic
   assert.deepEqual(await everyRow(), rows, "reading the page writes nothing anywhere");
 });
 
-test("EVENTS_ACCEPT_PREVIEW every legacy event previews as its name, a fixed time and a made-up id, and neither service is handed it", async (t) => {
+test("EVENTS_ACCEPT_PREVIEW every legacy event previews as its name, a fixed time and a made-up id, and PostHog is not handed it", async (t) => {
   const call = await gateway(t);
   const rows = await everyRow();
   for (const event of EVENTS) {
     const json = await call("admin", preview(event), { accept: "application/json" });
     isOk(json, "json", `${event} preview JSON`);
     assert.deepEqual((JSON.parse(json.text) as { preview: unknown }).preview, { event, payload: { event, ...SAMPLE },
-      sinks: [{ sink: "segment", outcome: "sink_off" }, { sink: "mixpanel", outcome: "sink_off" }] }, `${event}: identifiers only, both services off`);
+      sinks: [{ sink: "posthog", outcome: "sink_off" }] }, `${event}: identifiers only, PostHog off`);
     const page = await call("admin", preview(event));
     isOk(page, "html", `${event} preview page`);
     assert.ok(page.text.includes(`<h2 id="preview-title">Preview: ${esc(event)}</h2>`), `${event} preview heading`);
     assert.ok(page.text.includes("<p>A made-up event run through the bus as it is now. Nothing was sent.</p>"));
     const carried = [...page.text.matchAll(/<tr><th scope="row"><code>([^<]*)<\/code><\/th><td><code>([^<]*)<\/code><\/td><\/tr>/g)].map(m => [m[1], m[2]]);
     assert.deepEqual(carried, [["event", esc(event)], ["occurredAt", SAMPLE.occurredAt], ["subjectId", SAMPLE.subjectId]], `${event}: the carried fields`);
-    assert.deepEqual([...page.text.matchAll(/<tr><th scope="row">(Segment|Mixpanel)<\/th><td>([^<]*)<\/td><\/tr>/g)].map(m => [m[1], m[2]]), [["Segment", OFF], ["Mixpanel", OFF]], `${event}: each service's result`);
+    assert.deepEqual(resultRows(page.text), [["PostHog", OFF]], `${event}: the service's result`);
     changesNothing(page, `${event} preview`);
   }
   const head = await call("admin", preview("Ticket Added"), { method: "HEAD", accept: "application/json" });
@@ -199,8 +210,8 @@ test("EVENTS_ACCEPT_DENIED anyone but an operator admin, any change, any other q
   }
   for (const method of ["POST", "PUT", "PATCH", "DELETE"]) for (const path of [PAGE, preview("Ticket Added")])
     for (const accept of ["text/html", "application/json"]) isNotFound(await call("admin", path, { method, accept }), accept, `${method} ${path} ${accept}`);
-  for (const path of [preview("Test event"), preview("ticket added"), preview("Ticket Added "), `${PAGE}?preview=`, `${PAGE}?preview`, `${PAGE}?enable=segment`,
-    `${preview("Ticket Added")}&preview=Ticket%20Added`, `${preview("Ticket Added")}&raw=1`, `${PAGE}/`, `${PAGE}/segment`, `${PAGE}x`])
+  for (const path of [preview("Test event"), preview("ticket added"), preview("Ticket Added "), `${PAGE}?preview=`, `${PAGE}?preview`, `${PAGE}?enable=posthog`,
+    `${preview("Ticket Added")}&preview=Ticket%20Added`, `${preview("Ticket Added")}&raw=1`, `${PAGE}/`, `${PAGE}/posthog`, `${PAGE}x`])
     for (const accept of ["text/html", "application/json"]) isNotFound(await call("admin", path, { accept }), accept, `${path} ${accept}`);
   isOk(await call("admin", PAGE), "html", "the admin afterwards");
 
@@ -218,4 +229,48 @@ test("EVENTS_ACCEPT_DENIED anyone but an operator admin, any change, any other q
   const counted = after.person_request_counts!.map(r => /^\((.*),(\w+),"[^"]*",(\d+)\)$/.exec(r)!).map(m => [m[1], m[2], Number(m[3])] as const);
   assert.deepEqual([[...new Set(counted.map(([p, k]) => `${p} ${k}`))], counted.reduce((n, [, , c]) => n + c, 0)], [[`${who.admin} write`], 16], "the write-rate counter saw the 16 refused changes and nothing else");
   assert.equal(after.authorization_mutation_audit!.length - rows.authorization_mutation_audit!.length, 2, "only the revocation and restoration are audited");
+});
+
+test("EVENTS_ACCEPT_POSTHOG_ON with PostHog switched on by the deployment's settings, the page says so, every preview reads no consent record, nothing leaves the gateway and the settings never show", async (t) => {
+  // Every outbound request in this process is recorded; only the test's own calls to the local gateway may happen.
+  const realFetch = globalThis.fetch, outbound: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (!url.startsWith("http://127.0.0.1:")) outbound.push(url);
+    return realFetch(input, init);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  const call = await gateway(t, POSTHOG_ON);
+  const rows = await everyRow();
+  const page = await call("admin", PAGE);
+  isOk(page, "html", "the page");
+  assert.ok(page.text.includes(`<p class="status-warn" role="status">PostHog is switched on. No event is sent yet: an event needs its subject's consent record, and StudentHub has none.</p>`), "the page says PostHog is on");
+  assert.deepEqual(sinkRows(page.text), [["PostHog", "On", [["INT-17", "INT-17"], ["INT-18", "INT-18"]]]], "PostHog, on");
+  const json = await call("admin", PAGE, { accept: "application/json" });
+  assert.deepEqual((JSON.parse(json.text) as { sinks: unknown }).sinks, [{ id: "posthog", name: "PostHog", replaces: ["INT-17", "INT-18"], enabled: true }]);
+  for (const event of EVENTS) {
+    const answer = await call("admin", preview(event), { accept: "application/json" });
+    assert.deepEqual((JSON.parse(answer.text) as { preview: { sinks: unknown } }).preview.sinks, [{ sink: "posthog", outcome: "no_consent" }], `${event}: no consent record`);
+    for (const text of [answer.text, (await call("admin", preview(event))).text]) {
+      assert.ok(!text.includes(POSTHOG_ON.POSTHOG_PROJECT_KEY) && !text.includes("posthog.com"), `${event}: the key and host never show`);
+    }
+  }
+  assert.deepEqual(resultRows((await call("admin", preview("Ticket Added"))).text), [["PostHog", "Not sent: no consent record"]]);
+  for (const persona of ["staff", "companyAdmin", "nobody", null] as const) isNotFound(await call(persona, PAGE), "text/html", `switched on, ${persona ?? "signed out"} still gets not found`);
+  assert.deepEqual(outbound, [], "nothing left the gateway");
+  assert.deepEqual(await everyRow(), rows, "switched on, reading and previewing write nothing anywhere");
+});
+
+test("EVENTS_ACCEPT_BAD_SETTING a malformed PostHog setting stops the gateway from starting, and the error names the setting, never its value", () => {
+  const base = { DATABASE_URL: db!.own(URL), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
+    OIDC_CALLBACK_URL: `${ORIGIN}/login/callback`, OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
+    OIDC_TOKEN_URL: "https://identity.test.invalid/token", OIDC_JWKS_URL: "https://identity.test.invalid/jwks", LOGIN_ALLOWED_RETURN_URLS: `${ORIGIN}/profile` };
+  for (const [extra, setting] of [[{ ...POSTHOG_ON, ANALYTICS_POSTHOG: "yes" }, "ANALYTICS_POSTHOG"], [{ ...POSTHOG_ON, POSTHOG_HOST: "http://eu.i.posthog.com" }, "POSTHOG_HOST"],
+    [{ ...POSTHOG_ON, POSTHOG_PROJECT_KEY: "not-a-project-key-value" }, "POSTHOG_PROJECT_KEY"]] as const) {
+    assert.throws(() => createRuntimeLoginFromEnv({ ...base, ...extra }), (error: Error) => {
+      assert.ok(error.message.startsWith(setting), error.message);
+      assert.ok(!error.message.includes(extra.POSTHOG_PROJECT_KEY) && !error.message.includes("eu.i.posthog.com") && !error.message.includes(": yes"), "no value in the error");
+      return true;
+    }, setting);
+  }
 });

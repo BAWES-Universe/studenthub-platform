@@ -67,7 +67,7 @@ function render(v: PlatformIntegrationsView): string {
       <div><dt>Keep</dt><dd>${c.keep}</dd></div><div><dt>Replace</dt><dd>${c.replace}</dd></div>
       <div><dt>Drop</dt><dd>${c.drop}</dd></div><div><dt>Waiting for a decision</dt><dd>${c.pending}</dd></div>
     </dl>
-    <table><caption>Integration register</caption><thead><tr><th scope="col">Integration</th><th scope="col">Plan</th><th scope="col">Credentials</th><th scope="col">Notes</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="directory-table"><table><caption>Integration register</caption><thead><tr><th scope="col">Integration</th><th scope="col">Plan</th><th scope="col">Credentials</th><th scope="col">Notes</th></tr></thead><tbody>${rows}</tbody></table></div>
     <p><a class="text-link" href="/platform/operations">Operations</a></p></main>`;
 }
 

@@ -8,33 +8,34 @@ import { WEBHOOK_EVENTS, type WebhookEvent } from "./webhooks.js";
  * (docs/parity/platform-ops-and-integrations.md §6.1). Here every analytics event goes through one function,
  * `publish`, and three rules hold before anything could leave:
  *
- * - **Sinks are registered and off.** Segment (INT-18) and Mixpanel (INT-17) are the only analytics sinks, and both are
- *   off: which one survives, if either, is the owner's decision D-OP1, still open. An off sink is never handed an
- *   event, and its consent is not even looked up.
+ * - **One sink, off unless switched on.** PostHog is the only analytics sink: the owner chose it on 2026-12-20 (decisions
+ *   D-OP1/D5), and it replaces legacy's Mixpanel (INT-17) and Segment (INT-18). It is off as committed. Only the deployment's
+ *   own settings switch it on (`posthog-sink.ts`, `analyticsSinksFromEnv`); no key is in the repository. An off sink is
+ *   never handed an event, and its consent is not even looked up.
  * - **Identifiers only.** An event carries its legacy event name, when it happened and the StudentHub id of its subject,
  *   nothing else. Personal and free-text fields (name, email, age, gender, university, country, ticket, chat or message
  *   text, and the rest of FORBIDDEN_ANALYTICS_FIELDS) are refused by name, and any other field is refused as not
- *   allowed. This is the proposal for decision D5 ("only identifiers, only with consent"), not yet accepted.
+ *   allowed. This and the consent rule below are decision D5 ("only identifiers, only with consent"); the owner's
+ *   answer named the service, and these rules stay in force for it.
  * - **No consent, no event.** A sink that is on is still handed an event only for a subject with an analytics consent
  *   record. StudentHub keeps no such records yet (NO_CONSENT_RECORDS), so nothing would be sent even with a sink on.
  *
- * There is no SDK, credential or network call here: a sink is reached only through an injected `AnalyticsSinkAdapter`,
- * which only tests provide. Webhooks (A-23) are not analytics and do not go through this bus.
+ * There is no SDK, credential or network call here: a sink is reached only through an injected `AnalyticsSinkAdapter`.
+ * The PostHog adapter (`posthog-sink.ts`) exists, but nothing in StudentHub publishes events through it yet. Webhooks (A-23) are not analytics and do not go through this bus.
  */
 
-export type AnalyticsSinkId = "segment" | "mixpanel";
+export type AnalyticsSinkId = "posthog";
 export interface AnalyticsSink {
   readonly id: AnalyticsSinkId;
   readonly name: string;
-  /** The integration register entry (A-27) for the legacy service. */
-  readonly integration: "INT-17" | "INT-18";
-  /** Off until the owner's decision D-OP1 keeps this sink; nothing here turns it on. */
+  /** The integration register entries (A-27) of the legacy services this sink replaces. */
+  readonly replaces: readonly ("INT-17" | "INT-18")[];
+  /** Off as committed; only the deployment's settings switch it on (`analyticsSinksFromEnv`). */
   readonly enabled: boolean;
 }
-export const ANALYTICS_SINKS: readonly AnalyticsSink[] = Object.freeze([
-  Object.freeze({ id: "segment", name: "Segment", integration: "INT-18", enabled: false } as const),
-  Object.freeze({ id: "mixpanel", name: "Mixpanel", integration: "INT-17", enabled: false } as const),
-]);
+/** PostHog as committed: off. */
+export const POSTHOG_SINK: AnalyticsSink = Object.freeze({ id: "posthog", name: "PostHog", replaces: Object.freeze(["INT-17", "INT-18"] as const), enabled: false });
+export const ANALYTICS_SINKS: readonly AnalyticsSink[] = Object.freeze([POSTHOG_SINK]);
 
 /** The events analytics may name: legacy's own event names, less the webhook-only test call. */
 export const ANALYTICS_EVENTS: readonly Exclude<WebhookEvent, "Test event">[] = Object.freeze(

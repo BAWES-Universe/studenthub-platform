@@ -1,0 +1,61 @@
+# candidatework and payhistory: deltas and deletions between runs (M-7, synthetic characterization)
+
+This is synthetic evidence of what the operator CLI does **today** when legacy changes between two runs: a row added, changed, hard-deleted, or (pay) soft-deleted. Hours and pay keep changing until the final sync, so these are the two modes it covers. It is a characterization of the current CLI, **not a change to it, not a rehearsal on staging and not release verification**. No legacy copy is read.
+
+## What runs
+
+1. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
+2. **Named reviewer:** GPT Dot (#393).
+3. **Real code paths:** each run is `main` from `tools/legacy-import/src/m4-cli.ts` (`candidatework` or `payhistory`) with injected deps. A synthetic legacy reader answers only the CLI's own statements, and the target is `postgresTarget(db.own(url), ...)` with the real writer session limits. The test changes no CLI code, no store and no migration.
+4. **Database scope:** each journey runs in a database of its own (`helpers/isolated-import-database`, prefix `dlta_<run>_`, where `<run>` is `DELTA_RUN` or `local`). It is created on the `DATABASE_URL` server, migrated and proven fresh before any write. The CLI connects only through `own(url)`. The drop is registered the moment the database exists. Writes land in that database only; this is no claim about the rest of the server. The run's temporary directory is named `dlta-<run>-`, so the harness can remove what a killed run leaves.
+5. **Shape of every journey:**
+   - The baseline run is complete (exit 0, `ok`, legacy totals clean).
+   - Legacy then changes, and the second run is checked.
+   - Every public table (`pg_tables`, schema `public`) is compared row for row as text (`row::text`) between the baseline and the second run.
+   - A third run on the same legacy rows exits the same way, inserts nothing, reports the same counts otherwise, and changes no row in any table.
+   - No receipt carries a legacy ref, person, organization, store, amount, place or legacy date.
+
+## Fixtures
+
+- **candidatework:** linked legacy candidate 1001 at mapped store 501, with three approved one-hour days in November 2026 (hours H1 to H3), feedback on H1 and H3, and legacy day totals for each day.
+- **payhistory:** complete transfers 100 (October), 200 (November, two lines) and 300 (September), all for mapped company 7, with linked person 1 and mapped store 10.
+
+## What the second run does today
+
+| Journey | Legacy change | Second run |
+| --- | --- | --- |
+| `DELTA_CW_NEW` | new hour H4 (with its day total) | exit 0 `ok`, complete and clean. Sessions 4 legacy, 1 inserted, 3 unchanged. Only `work_sessions` changes, by one added row (H4); none is removed or changed. Days 4 compared, legacy totals 1 key matching. |
+| `DELTA_CW_CHANGED` | H2's end time and total time | exit 3 `incomplete`. Sessions 2 unchanged, 1 conflict, 1 held. The report names `cwh:H2` as the conflict and the held row. Day drift `missing_here` 1. Legacy totals: the November key is unexplained. No row in any table changes. |
+| `DELTA_CW_DELETED_HOUR` | H2 hard-deleted (its day row stays) | exit 3 `incomplete`. Sessions 2 legacy, 2 unchanged, **extra 1** (3 still imported). The report names `cwh:H2` as extra. Day drift `missing_here` 1. Legacy totals: the November key is unexplained (legacy 2 sessions, stored 3). No row in any table changes or is deleted. |
+| `DELTA_CW_DELETED_FEEDBACK` | H3's feedback deleted | exit 3 `incomplete`. Decisions 1 legacy, 1 unchanged, **extra 1**. The report names `cwlf:F3` as extra. Days and legacy totals stay clean (feedback carries no hours), so only the extra decision keeps the run incomplete. No row changes; the session keeps its decision. |
+| `DELTA_PAY_NEW` | new transfer 400 (August) with one line | exit 0 `ok`, complete and clean. Write 1 inserted, 3 unchanged. Only the read model's transfers and lines change, by one added row each; none is removed or changed. Legacy totals 4 keys matching. |
+| `DELTA_PAY_CHANGED_LINE` | line 2001's bonus, and transfer 200's total | exit 3 `incomplete`. Write 2 unchanged, 1 conflict (`lht:200`). Reconciliation: transfer changed `lht:200`, line changed and `amountDiffers` `lhl:2001`. Legacy totals: the November key is unexplained. No row changes. |
+| `DELTA_PAY_DELETED_TRANSFER` | transfer 300 and its line hard-deleted | exit 3 `incomplete`. Write 2 unchanged. Reconciliation: **extra** transfer `lht:300` and line `lhl:3000`. Legacy totals: the September key is unexplained (legacy 0, stored 1). No row changes or is deleted. |
+| `DELTA_PAY_SOFT_DELETED_LINE` | line 2001 `deleted = 1`, transfer 200's totals lowered to match | exit 3 `incomplete`. Plan excludes 1 line (`lhl:2001`, `deleted`). Write 2 unchanged, 1 conflict (`lht:200`). Reconciliation: transfer changed `lht:200`, line **extra** `lhl:2001`. Legacy totals: the November key is unexplained, 1 line excluded. No row changes. |
+| `DELTA_PAY_SOFT_DELETED_LINE_STALE_TOTAL` | line 2001 `deleted = 1`, transfer 200 keeps its old totals | exit 3 `incomplete`. Plan holds transfer 200 as `totals_differ` and excludes `lhl:2001`. Write 2 unchanged. Reconciliation: extra transfer `lht:200`, extra lines `lhl:2000` and `lhl:2001`; source not complete. Legacy totals: gap `totals_differ` 1, and the November key is still unexplained. No row changes. |
+
+In every case a stored row is never deleted or changed by a later run. A row legacy no longer has (hard-deleted, or soft-deleted pay line) is reported as `extra` in the receipt count and named in the private report. A changed row is a conflict and is held. The run exits 3 whenever anything is unexplained. No case found a deleted row reported nowhere, or one a re-run could touch, so there is **no product finding** for the importer.
+
+Two things to note for the final sync, as observed, not decided here:
+- A deleted feedback leaves the hours totals clean, so only the extra decision count shows it.
+- A soft-deleted pay line where legacy did not lower its transfer's totals holds that whole transfer as `totals_differ` and reports both of its stored lines as extra.
+
+## Mutation script
+
+`packages/db/test/import-delta-deletion-mutations.mjs` is a renamed copy of the signal-safe legacy-parity harness (the A-06/A3 copies). It keeps that harness's run tokens, sweeps, interruption and ownership controls, and the #934 classifier with pinned messages. A local run printed 23 CONTROL lines and killed 8 of 8 mutants. Each journey first passes alone unmutated. The control replaces the suite's `before()` check and must fail as a hook failure, never as a kill. The mutants, each in the build only:
+
+| Mutant | Module | Killed by |
+| --- | --- | --- |
+| a changed hour counts as unchanged | work import store | `DELTA_CW_CHANGED` |
+| a conflict is not held | M-5 hours planner | `DELTA_CW_CHANGED` |
+| a stored row legacy no longer has is not extra | work import store | `DELTA_CW_DELETED_HOUR` |
+| candidatework exits 0 when incomplete | CLI | `DELTA_CW_DELETED_FEEDBACK` |
+| a changed transfer counts as unchanged | legacy pay history store | `DELTA_PAY_CHANGED_LINE` |
+| a transfer legacy no longer has is not extra | M-5 pay planner | `DELTA_PAY_DELETED_TRANSFER` |
+| payhistory exits 0 when incomplete | CLI | `DELTA_PAY_DELETED_TRANSFER` |
+| a soft-deleted line stays in history | M-5 pay planner | `DELTA_PAY_SOFT_DELETED_LINE` |
+
+Not mutated:
+- "a changed transfer overwrites the stored one": the read model's tables refuse every update and delete (migration 0664 triggers), so an overwriting store fails the run instead.
+- "a changed hour overwrites the stored session": tried. The `work_sessions_enforce` trigger (migration 0501) refuses a change to an ended session's times, the store's guarded write turns that into a refused `invalid` row, and the journey fails on its refused-count check, not on the row-for-row check. The refusal is a layer below the store, so the mutant is left out rather than counted.
+- The two new-row journeys: a mutant that stops inserts also breaks the baseline run, so it would never fail the targeted assertion.

@@ -5,6 +5,7 @@ import { createAdminOutbox } from "../admin-outbox.js";
 import { createPlatformOperations } from "../platform/operations-page.js";
 import { createPlatformIntegrations } from "../platform/integrations-page.js";
 import { createPlatformEvents } from "../platform/events-page.js";
+import { analyticsSinksFromEnv } from "../../../../packages/comms/src/posthog-sink.js";
 import { createExportsHttp } from "../exports-http.js";
 import { createJobRegistry, writeJobAlert } from "../../../../packages/observability/src/jobs.js";
 import { ExportService, type ExportKind } from "../../../../packages/exports/src/exports.js";
@@ -20,7 +21,8 @@ type Access = ReturnType<typeof wireAccess>["services"];
 type Organizations = ReturnType<typeof wireOrganizations>["services"];
 
 /** `areaKinds` are export kinds other lanes register with the one service (the work lane's when it is on). */
-export function wireOps(settings: WiringSettings, access: Access, organizationArea: Organizations, areaKinds: readonly ExportKind<never>[] = []): Wired<{
+/** `env` carries the deployment's analytics settings for the Events page (`analyticsSinksFromEnv`); unset, PostHog is off. */
+export function wireOps(settings: WiringSettings, access: Access, organizationArea: Organizations, areaKinds: readonly ExportKind<never>[] = [], env: Readonly<Record<string, string | undefined>> = {}): Wired<{
   readonly exports: ReturnType<typeof createExportsHttp>;
   readonly adminJobs: ReturnType<typeof createAdminJobs>;
   readonly adminOutbox: ReturnType<typeof createAdminOutbox>;
@@ -40,7 +42,7 @@ export function wireOps(settings: WiringSettings, access: Access, organizationAr
       ...({adminJobs:createAdminJobs(access.loginStore.sessions,access.authzStore,jobRuns,createJobRegistry(jobRuns,writeJobAlert))} as { adminJobs: ReturnType<typeof createAdminJobs> }),
       platformOperations:createPlatformOperations({sessions:access.loginStore.sessions,authz:access.authzStore,jobRuns,jobs:createJobRegistry(jobRuns,writeJobAlert),email:emailOutbox}),
       platformIntegrations:createPlatformIntegrations({sessions:access.loginStore.sessions,authz:access.authzStore}),
-      platformEvents:createPlatformEvents({sessions:access.loginStore.sessions,authz:access.authzStore}),
+      platformEvents:createPlatformEvents({sessions:access.loginStore.sessions,authz:access.authzStore,sinks:analyticsSinksFromEnv(env)}),
       ...({adminOutbox:createAdminOutbox(access.loginStore.sessions,access.authzStore,emailOutbox)} as { adminOutbox: ReturnType<typeof createAdminOutbox> }),
     },
     async close() { await Promise.all([jobRuns.close(), exportsStore.close(), emailOutbox.close(), catalogueLists.close()]); },

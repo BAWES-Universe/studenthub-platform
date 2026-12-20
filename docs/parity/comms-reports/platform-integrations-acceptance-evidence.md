@@ -22,17 +22,17 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
    - A root admin.
      - There is one root admin per database (`one_root_admin_grant`). The suite's own database starts with none, which setup checks, so the suite makes its own.
    - Operator staff (taken back afterwards), an admin of a new company, a person with no grant, an unknown session and a signed-out visitor.
-   - The expected register is read from `deploy/coolify/integration-register.json`, the source of truth. The page's labels and the counts (7 keep, 6 replace, 7 drop, 7 waiting) are pinned as literal text.
+   - The expected register is read from `deploy/coolify/integration-register.json`, the source of truth. The page's labels and the counts (7 keep, 8 replace, 7 drop, 5 waiting; Mixpanel and Segment moved from waiting to replace on 2026-12-20, when the owner chose PostHog) are pinned as literal text.
    - The number of audit rows in the suite's own database is compared before and after.
 6. **Normal path** (`INTEGRATIONS_ACCEPT_NORMAL`):
    - **Register page:**
      - 200, `no-store` and `Vary: Accept`.
      - The four counts.
-     - The warning "7 integrations are waiting for a decision. …".
+     - The warning "5 integrations are waiting for a decision. …".
      - All 27 rows in the committed order, each with its name, plan ("Waiting for a decision" in bold where it applies), credential state and notes.
      - A link to each entry's page, and a link to Operations.
    - **Register JSON:** exactly `{status:"ok", counts, integrations}`, each entry with its id, name, credential state, plan and notes.
-   - **Each entry:** all 27 have a page with the name as heading, plan, credential state, notes and a link back. The waiting warning appears only on the seven waiting entries. The JSON is exactly that entry.
+   - **Each entry:** all 27 have a page with the name as heading, plan, credential state, notes and a link back. The waiting warning appears only on the five waiting entries. The JSON is exactly that entry.
    - **Kept back:** no credential name and no owner card (from the deploy register) appears on any page or in any JSON. No form, input or post appears either.
    - **HEAD** answers like GET with no body, for the register and an entry, as page and JSON.
    - **Nothing stored:** no audit row is written.
@@ -58,8 +58,7 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
 8. **Existing paths, run unchanged:** `apps/gateway/test/platform-integrations.test.ts` and `apps/gateway/test/platform-integration-detail.test.ts` (11/11). The first also checks the shown register against the deploy register.
 9. **Still needed:**
    - a live connection check and the credential rotation itself, which the page deliberately doesn't do;
-   - the owner decisions for the seven waiting integrations;
-   - a real browser check;
+   - the owner decisions for the five waiting integrations;
    - the operator's sign-off for the release row.
 
 ## Output and run
@@ -98,3 +97,5 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
   - No product source, routes, wiring, packages or matrix rows changed.
   - No production data, credentials or hosts are used.
   - Universe is untouched.
+
+The real-browser check of this page is in `comms-platform-browser-evidence.md`.
