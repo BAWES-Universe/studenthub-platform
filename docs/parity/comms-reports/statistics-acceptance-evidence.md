@@ -75,8 +75,9 @@ The plan was proposed on #393 (comment 7556810270). It has the same shape as the
    - legacy parity of the counts against legacy's `firing_hitmap` and dashboard on real rows;
    - the imported data shape;
    - the 8:00 spike email run itself (covered by `postgres-reports-firing-spike.test.ts`, not by this journey);
-   - a real browser check;
    - the operator's sign-off for the release row.
+
+The real-browser check of this page is in `comms-reports-browser-evidence.md`.
 
 ## Output and run
 

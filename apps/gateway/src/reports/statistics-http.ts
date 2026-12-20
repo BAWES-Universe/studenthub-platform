@@ -40,12 +40,13 @@ function notFound(req: IncomingMessage, res: ServerResponse): true {
 }
 const ratio = (n: number | null) => n === null ? "Not available (nothing to divide by)" : `${n}%`;
 
+/** Every page uses the shared page margin (`profile-main`), and each table sits in the shared `directory-table` box, which scrolls sideways on a narrow screen rather than breaking words mid-word. */
 function html(page: StatisticsPage): string {
-  const table = (rows: StatisticsPage["counters"], head: string) => `<table><thead><tr><th>What</th><th>${head}</th></tr></thead><tbody>${rows.map(c => `<tr><td>${esc(c.label)}</td><td>${c.value === null ? `Not available <small>(waits on ${esc(c.waitsOn ?? "")})</small>` : esc(String(c.value))}</td></tr>`).join("")}</tbody></table>`;
+  const table = (rows: StatisticsPage["counters"], head: string) => `<div class="directory-table"><table><thead><tr><th>What</th><th>${head}</th></tr></thead><tbody>${rows.map(c => `<tr><td>${esc(c.label)}</td><td>${c.value === null ? `Not available <small>(waits on ${esc(c.waitsOn ?? "")})</small>` : esc(String(c.value))}</td></tr>`).join("")}</tbody></table></div>`;
   const h = page.hiring;
   const hiring: [string, string][] = [["Hired (store assignments)", String(h.hired)], ["Retained more than a year", String(h.retained)], ["Retention ratio", ratio(h.retentionRatio)],
     ["Invitations sent", String(h.invitations)], ["Recruitment yield (hires per 100 invitations)", ratio(h.recruitmentYield)]];
-  return `<main><h1>Statistics</h1><p>Counted from the records as of ${esc(page.day)} (Kuwait time).</p>`
+  return `<main class="profile-main"><h1>Statistics</h1><p>Counted from the records as of ${esc(page.day)} (Kuwait time).</p>`
     + `<h2>Needs attention</h2>${table(page.counters, "Count")}`
     + `<h2>Hiring</h2><dl>${hiring.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`
     + `<p>An assignment counts as retained once it has lasted more than 365 days, including one that is still running.</p>`
@@ -64,15 +65,15 @@ function invitationsHtml(months: StatisticsPage["invitationsByMonth"]): string {
   const rows = months.map(m => `<tr><th scope="row">${esc(monthName(m.month))}</th><td><meter min="0" max="${most}" value="${m.total}"></meter> ${m.total}</td>`
     + `<td>${m.noAnswer}</td><td>${m.accepted}</td><td>${m.declined}</td><td>${m.withdrawn}</td><td>${rate(m.acceptanceRate)}</td><td>${rate(m.declineRate)}</td></tr>`).join("");
   return `<h2>Invitations by month</h2><p>Invitations sent in each of the last 12 whole months (Kuwait time), oldest first, and how each one stands now.</p>`
-    + `<table><thead><tr><th scope="col">Month</th><th scope="col">Sent</th><th scope="col">No answer yet</th><th scope="col">Accepted</th><th scope="col">Declined</th>`
-    + `<th scope="col">Withdrawn</th><th scope="col">Acceptance rate</th><th scope="col">Decline rate</th></tr></thead><tbody>${rows}</tbody></table>`;
+    + `<div class="directory-table"><table><thead><tr><th scope="col">Month</th><th scope="col">Sent</th><th scope="col">No answer yet</th><th scope="col">Accepted</th><th scope="col">Declined</th>`
+    + `<th scope="col">Withdrawn</th><th scope="col">Acceptance rate</th><th scope="col">Decline rate</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function emailsHtml(days: StatisticsPage["emailsByDay"], threshold: number): string {
   const most = Math.max(1, ...days.map(d => d.sent));
   const rows = days.map(d => `<tr><th scope="row">${esc(d.day)}</th><td><meter min="0" max="${most}" high="${threshold}" value="${d.sent}"></meter> ${d.sent}${d.overThreshold ? ` <strong>(over ${threshold})</strong>` : ""}</td><td>${d.failed}</td></tr>`).join("");
   return `<h2>Emails sent per day</h2><p>Emails sent in each of the last ${days.length} days (Kuwait time), oldest first. Past ${threshold} in a day, the daily volume alert goes out.</p>`
-    + `<table><thead><tr><th scope="col">Day</th><th scope="col">Sent</th><th scope="col">Failed attempts</th></tr></thead><tbody>${rows}</tbody></table>`;
+    + `<div class="directory-table"><table><thead><tr><th scope="col">Day</th><th scope="col">Sent</th><th scope="col">Failed attempts</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 const LEVEL = { danger: "more than twice the average", warning: "more than the average" } as const;
@@ -83,9 +84,9 @@ function firingsHtml(map: FiringHitMap & { readonly spikeEmail?: boolean | null 
   const rows = map.companies.map(c => `<tr><th scope="row">${esc(c.name)}</th>${c.cells.map(cell => cell.level
     ? `<td class="${cell.level}"><strong>${cell.total}</strong> <small>(${LEVEL[cell.level]})</small></td>` : `<td>${cell.total}</td>`).join("")}<td>${c.total}</td><td>${c.average}</td></tr>`
     + `<tr><td colspan="15"><a href="${FIRING_HIT_MAP_PATH}/${encodeURIComponent(c.orgId)}">View ${esc(c.name)} ended placements</a></td></tr>`).join("");
-  return `<main><h1>Placements ended per company</h1><p>Placements that ended in each of the last 12 months, newest first, counted from the records as of ${esc(map.day)} (Kuwait time). `
+  return `<main class="profile-main"><h1>Placements ended per company</h1><p>Placements that ended in each of the last 12 months, newest first, counted from the records as of ${esc(map.day)} (Kuwait time). `
     + `Sub-companies count under their company. A month is marked when it has more than the company's 12-month average, or more than twice it.</p>`
-    + (map.companies.length ? `<table><thead><tr><th scope="col">Company</th>${head}<th scope="col">12 months</th><th scope="col">Average a month</th></tr></thead><tbody>${rows}</tbody></table>` : `<p>No companies yet.</p>`)
+    + (map.companies.length ? `<div class="directory-table"><table><thead><tr><th scope="col">Company</th>${head}<th scope="col">12 months</th><th scope="col">Average a month</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p>No companies yet.</p>`)
     + toggle + `<p><a href="${STATISTICS_PATH}">Back to statistics</a></p></main>`;
 }
 
@@ -95,8 +96,8 @@ function firingCompanyHtml(map: FiringHitMap, company: FiringHitMap["companies"]
     const mark = cell.level ? ` <small>(${LEVEL[cell.level]})</small>` : "";
     return `<tr><th scope="row">${esc(month)}</th><td>${esc(String(cell.total))}${mark}</td></tr>`;
   }).join("");
-  return `<main><h1>${esc(company.name)}</h1><p>Placements counted from the records as of ${esc(map.day)} (Kuwait time).</p>`
-    + `<table><thead><tr><th scope="col">Month</th><th scope="col">Placements ended</th></tr></thead><tbody>${rows}</tbody></table>`
+  return `<main class="profile-main"><h1>${esc(company.name)}</h1><p>Placements counted from the records as of ${esc(map.day)} (Kuwait time).</p>`
+    + `<div class="directory-table"><table><thead><tr><th scope="col">Month</th><th scope="col">Placements ended</th></tr></thead><tbody>${rows}</tbody></table></div>`
     + `<dl><dt>12-month total</dt><dd>${esc(String(company.total))}</dd><dt>Average a month</dt><dd>${esc(String(company.average))}</dd></dl>`
     + `<p><a href="${FIRING_HIT_MAP_PATH}">Back to placements ended per company</a></p></main>`;
 }
@@ -118,17 +119,17 @@ function recruitersHtml(page: RecruiterActivityPage): string {
   const rows = page.staff.map(r => `<tr><th scope="row">${esc(r.name)}</th>${RECRUITER_ACTIVITY_COLUMNS.map(c => `<td>${r[c.key]}</td>`).join("")}</tr>`
     + `<tr><td colspan="${RECRUITER_ACTIVITY_COLUMNS.length + 1}"><a href="${RECRUITERS_PATH}/${encodeURIComponent(r.principalId)}${query}">View ${esc(r.name)} activity</a></td></tr>`).join("");
   const range = recruiterRange(page);
-  return `<main><h1>What each staff member did</h1><p>Counted from the records for ${range} (Kuwait days), busiest first. Each count goes to the person who recorded it, `
+  return `<main class="profile-main"><h1>What each staff member did</h1><p>Counted from the records for ${range} (Kuwait days), busiest first. Each count goes to the person who recorded it, `
     + `on the day it was recorded. Accepted and declined are the invitations sent in the range, as they stand now.</p>${recruitersForm(page.from, page.to, page.today)}`
-    + (page.staff.length ? `<table><thead><tr><th scope="col">Staff</th>${head}</tr></thead><tbody>${rows}</tbody>`
-      + `<tfoot><tr><th scope="row">All staff</th>${RECRUITER_ACTIVITY_COLUMNS.map(c => `<td>${page.totals[c.key]}</td>`).join("")}</tr></tfoot></table>` : `<p>No staff yet.</p>`)
+    + (page.staff.length ? `<div class="directory-table"><table><thead><tr><th scope="col">Staff</th>${head}</tr></thead><tbody>${rows}</tbody>`
+      + `<tfoot><tr><th scope="row">All staff</th>${RECRUITER_ACTIVITY_COLUMNS.map(c => `<td>${page.totals[c.key]}</td>`).join("")}</tr></tfoot></table></div>` : `<p>No staff yet.</p>`)
     + `<p><a href="${STATISTICS_PATH}">Back to statistics</a></p></main>`;
 }
 function recruiterDetailHtml(page: RecruiterActivityPage, member: RecruiterActivityPage["staff"][number], path: string): string {
   const range = recruiterRange(page);
   const counts = RECRUITER_ACTIVITY_COLUMNS.map(c => `<dt>${esc(c.label)}</dt><dd>${esc(String(member[c.key]))}</dd>`).join("");
   const back = `${RECRUITERS_PATH}?from=${encodeURIComponent(page.from)}&amp;to=${encodeURIComponent(page.to)}`;
-  return `<main><h1>${esc(member.name)}</h1><p>Counted from the records for ${range} (Kuwait days).</p>`
+  return `<main class="profile-main"><h1>${esc(member.name)}</h1><p>Counted from the records for ${range} (Kuwait days).</p>`
     + recruitersFormFor(path, page.from, page.to, page.today) + `<dl>${counts}</dl>`
     + `<p><a href="${back}">Back to what each staff member did</a></p></main>`;
 }
@@ -156,9 +157,9 @@ function operationsHtml(page: OperationsPage, readerOnly = false): string {
     [STATISTICS_PATH, "Statistics", "dashboard counters, hiring, invitations and emails"],
     [FIRING_HIT_MAP_PATH, "Placements ended per company", "the firing hit map"],
   ];
-  return `<main><h1>Operations</h1><p>Today, ${esc(page.day)} (Kuwait time).</p>`
-    + `<h2>Needs attention</h2><table><thead><tr><th>What</th><th>Count</th></tr></thead><tbody>${attention}</tbody></table>`
-    + `<h2>The team today</h2><p>${page.team.staff} staff.</p><table><thead><tr><th>What</th><th>Today</th></tr></thead><tbody>${team}</tbody></table>`
+  return `<main class="profile-main"><h1>Operations</h1><p>Today, ${esc(page.day)} (Kuwait time).</p>`
+    + `<h2>Needs attention</h2><div class="directory-table"><table><thead><tr><th>What</th><th>Count</th></tr></thead><tbody>${attention}</tbody></table></div>`
+    + `<h2>The team today</h2><p>${page.team.staff} staff.</p><div class="directory-table"><table><thead><tr><th>What</th><th>Today</th></tr></thead><tbody>${team}</tbody></table></div>`
     // A read-only admin reads this page only: the linked reports are staff pages, so they are not offered.
     + (readerOnly ? `<p>Read-only view. The other reports are not open to read-only admin.</p></main>`
       : `<h2>Reports</h2><ul>${links.map(([href, label, what]) => `<li><a href="${esc(href)}">${esc(label)}</a>: ${esc(what)}</li>`).join("")}</ul></main>`);
@@ -231,7 +232,7 @@ export async function handleStatistics(req: IncomingMessage, res: ServerResponse
     if (!page || "refused" in page) {
       const field = page && "refused" in page ? page.refused : null;
       if (!wantsHtml(req.headers.accept)) return json(res, 400, { status: "invalid", field: field ?? "query" });
-      writeHtml(res, 400, pageDocument("What each staff member did", `<main><h1>What each staff member did</h1><p role="alert">${field ? REFUSED[field] : "Only a start and an end day can be given."}</p>`
+      writeHtml(res, 400, pageDocument("What each staff member did", `<main class="profile-main"><h1>What each staff member did</h1><p role="alert">${field ? REFUSED[field] : "Only a start and an end day can be given."}</p>`
         + `<p><a href="${RECRUITERS_PATH}">Show today</a></p></main>`), { "cache-control": "no-store" });
       return true;
     }
@@ -255,7 +256,7 @@ export async function handleStatistics(req: IncomingMessage, res: ServerResponse
     if (!page || "refused" in page) {
       const field = page && "refused" in page ? page.refused : null;
       if (!wantsHtml(req.headers.accept)) return json(res, 400, { status: "invalid", field: field ?? "query" });
-      writeHtml(res, 400, pageDocument("What each staff member did", `<main><h1>What each staff member did</h1><p role="alert">${field ? REFUSED[field] : "Only a start and an end day can be given."}</p>`
+      writeHtml(res, 400, pageDocument("What each staff member did", `<main class="profile-main"><h1>What each staff member did</h1><p role="alert">${field ? REFUSED[field] : "Only a start and an end day can be given."}</p>`
         + `<p><a href="${RECRUITERS_PATH}">Show today</a></p></main>`), { "cache-control": "no-store" });
       return true;
     }

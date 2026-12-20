@@ -206,6 +206,8 @@ const goldenCases: RequestCase[] = [...ordinary, ...manifest.filter(c => c.metho
   .flatMap(c => ['application/json', 'text/html'].map(accept => ({ method: c.method, path: c.path, accept })));
 // Re-pinned for the shared not-found page (U-07): a text/html request that reaches the wildcard now
 // gets the page instead of the JSON; every other row, and every gate state, is unchanged.
+// Re-pinned for the shared style sheet (rows 36 and 37, GET /assets/studenthub.css): one rule keeps row headings in a
+// table box from breaking inside a word (reports browser check); every other row, and every gate state, is unchanged.
 const GOLDENS: string[] = [
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
@@ -243,8 +245,8 @@ const GOLDENS: string[] = [
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
-  "2560a85480b2437fb42380ced07f578e6976d25a7dc918edfb91f8882bf4efd8",
-  "2560a85480b2437fb42380ced07f578e6976d25a7dc918edfb91f8882bf4efd8",
+  "36addc8c785e47603c5d4ca03819cd883a2f151616fdde6551d15345957ad56e",
+  "36addc8c785e47603c5d4ca03819cd883a2f151616fdde6551d15345957ad56e",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",

@@ -22,18 +22,19 @@ function notFound(req: IncomingMessage, res: ServerResponse): true {
   res.end(JSON.stringify({ status: "not_found" })); return true;
 }
 
+/** Every page uses the shared page margin (`profile-main`), and each table sits in the shared `directory-table` box, which scrolls sideways on a narrow screen rather than breaking words mid-word. */
 function revenueHtml(page: RevenuePage, staff: boolean): string {
-  const received = page.received.length ? `<table><thead><tr><th scope="col">Currency</th><th scope="col">Paid by companies</th><th scope="col">Belonging to candidates</th><th scope="col">Gross profit</th><th scope="col">Transfers</th><th scope="col">Candidate lines</th></tr></thead><tbody>`
+  const received = page.received.length ? `<div class="directory-table"><table><thead><tr><th scope="col">Currency</th><th scope="col">Paid by companies</th><th scope="col">Belonging to candidates</th><th scope="col">Gross profit</th><th scope="col">Transfers</th><th scope="col">Candidate lines</th></tr></thead><tbody>`
     + page.received.map(r => `<tr><th scope="row">${esc(r.currency)}</th><td>${esc(r.companyTotal)}</td><td>${esc(r.candidateTotal)}</td><td>${esc(r.grossProfit)}</td><td>${r.transfers}</td><td>${r.lines}</td></tr>`).join("")
-    + `</tbody></table>` : `<p>No payments received yet.</p>`;
+    + `</tbody></table></div>` : `<p>No payments received yet.</p>`;
   const currencies = [...new Set(page.monthly.map(r => r.currency))];
-  const monthly = currencies.map(c => `<h3>${esc(c)}</h3><table><thead><tr><th scope="col">Month</th><th scope="col">Transfers</th><th scope="col">Billed to companies</th><th scope="col">Belonging to candidates</th><th scope="col">Gross profit</th><th scope="col">Payment received</th></tr></thead><tbody>`
+  const monthly = currencies.map(c => `<h3>${esc(c)}</h3><div class="directory-table"><table><thead><tr><th scope="col">Month</th><th scope="col">Transfers</th><th scope="col">Billed to companies</th><th scope="col">Belonging to candidates</th><th scope="col">Gross profit</th><th scope="col">Payment received</th></tr></thead><tbody>`
     + page.monthly.filter(r => r.currency === c).map(r => `<tr><th scope="row">${esc(monthName(r.month))}</th><td>${r.transfers}</td><td>${esc(r.companyTotal)}</td><td>${esc(r.candidateTotal)}</td><td>${esc(r.grossProfit)}</td><td>${esc(r.received)}</td></tr><tr><td colspan="6"><a href="${REVENUE_PATH}/${encodeURIComponent(r.currency)}/${encodeURIComponent(r.month)}">Open ${esc(monthName(r.month))} ${esc(r.currency)}</a></td></tr>`).join("")
-    + `</tbody></table>`).join("");
-  const recon = page.reconciliation.length ? `<table><thead><tr><th scope="col">Currency</th><th scope="col">Status</th><th scope="col">Transfers</th><th scope="col">Candidate lines</th><th scope="col">Company total</th><th scope="col">Candidate total</th><th scope="col">Difference</th></tr></thead><tbody>`
+    + `</tbody></table></div>`).join("");
+  const recon = page.reconciliation.length ? `<div class="directory-table"><table><thead><tr><th scope="col">Currency</th><th scope="col">Status</th><th scope="col">Transfers</th><th scope="col">Candidate lines</th><th scope="col">Company total</th><th scope="col">Candidate total</th><th scope="col">Difference</th></tr></thead><tbody>`
     + page.reconciliation.map(r => `<tr><td>${esc(r.currency)}</td><td>${esc(STATUS_LABEL[r.status] ?? r.status)}</td><td>${r.transfers}</td><td>${r.lines}</td><td>${esc(r.companyTotal)}</td><td>${esc(r.candidateTotal)}</td><td>${esc(r.grossProfit)}</td></tr>`).join("")
-    + `</tbody></table>` : `<p>No transfers yet.</p>`;
-  return `<main><h1>Revenue</h1><p>Counted live from the transfer lines as of ${esc(page.day)} (Kuwait time). Every amount is per currency; currencies are never added together. Deleted transfers are left out.</p>`
+    + `</tbody></table></div>` : `<p>No transfers yet.</p>`;
+  return `<main class="profile-main"><h1>Revenue</h1><p>Counted live from the transfer lines as of ${esc(page.day)} (Kuwait time). Every amount is per currency; currencies are never added together. Deleted transfers are left out.</p>`
     + `<h2>Payment received</h2><p>Transfers whose payment was sent or received, or that are complete.</p>${received}`
     + `<p>Not available yet:</p><ul>${page.missing.map(m => `<li>${esc(m.label)}: Not available <small>(waits on ${esc(m.waitsOn)})</small></li>`).join("")}</ul>`
     + `<h2>By month</h2><p>The last 12 whole months, by the month each transfer's pay period ends, oldest first. Drafts and cancelled transfers are left out.</p>${monthly || "<p>No transfers yet.</p>"}`
@@ -43,7 +44,7 @@ function revenueHtml(page: RevenuePage, staff: boolean): string {
 }
 
 function revenueMonthHtml(day: string, month: RevenueMonthRow): string {
-  return `<main><h1>${esc(monthName(month.month))} — ${esc(month.currency)}</h1>`
+  return `<main class="profile-main"><h1>${esc(monthName(month.month))} — ${esc(month.currency)}</h1>`
     + `<p>Figures read on ${esc(day)} (Kuwait time). Every amount below is in ${esc(month.currency)} alone.</p>`
     + `<dl><dt>Transfers</dt><dd>${esc(String(month.transfers))}</dd>`
     + `<dt>Billed to companies</dt><dd>${esc(month.companyTotal)}</dd>`

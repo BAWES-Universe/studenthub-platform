@@ -57,8 +57,9 @@ The plan was proposed on #393 (comment 7495660975), in the same shape as the A-2
 9. **Still needed:**
    - legacy parity of the figures against legacy's revenue statistics on real rows;
    - the imported data shape;
-   - a real browser check;
    - the operator's sign-off for the release row.
+
+The real-browser check of this page is in `comms-reports-browser-evidence.md`.
 
 ## Output and run
 
