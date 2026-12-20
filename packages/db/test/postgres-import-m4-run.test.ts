@@ -384,14 +384,15 @@ test("civil ID key: keycheck provisions the target once; a well-formed wrong key
     const wrongDigest = deps({ ...accepted, M4_CONTACT_DIGEST_KEY: randomBytes(32).toString("base64") });
     assert.equal(await main(["promote"], wrongDigest), 2);
     assert.equal(receipt(wrongDigest, "promote").code, "digestKey");
-    // Rows another write staged (the suite's earlier tests) are not this write's input: refused.
-    if ((await pool.query("SELECT 1 FROM legacy_candidate_contacts WHERE legacy_candidate_id <> $1 LIMIT 1", [String(c)])).rowCount) {
-      const mixed = deps(accepted);
-      assert.equal(await main(["promote"], mixed), 2);
-      assert.equal(receipt(mixed, "promote").code, "stagedInput");
-      // test:db runs postgres-* files one at a time (--test-concurrency=1), so no other test is using these rows now.
-      await pool.query("DELETE FROM legacy_candidate_contacts WHERE legacy_candidate_id <> $1", [String(c)]);
-    }
+    // A staged row the accepted write did not stage is not its input: refused. This database is this test's own and
+    // starts empty, so the test seeds one unrelated staged contact itself, then removes it before promoting.
+    const unrelated = String(c + 500);
+    await pool.query("INSERT INTO legacy_candidate_contacts (legacy_candidate_id, profile_handle, digest) VALUES ($1, $2, $3)", [unrelated, `unrelated-${r}`, "b".repeat(64)]);
+    const mixed = deps(accepted);
+    assert.equal(await main(["promote"], mixed), 2);
+    assert.equal(receipt(mixed, "promote").code, "stagedInput");
+    assert.equal((await pool.query("SELECT 1 FROM legacy_contact_promotions")).rowCount, 0, "a refused promote promotes nothing");
+    await pool.query("DELETE FROM legacy_candidate_contacts WHERE legacy_candidate_id = $1", [unrelated]);
     const promoted = deps(accepted);
     assert.equal(await main(["promote"], promoted), 0);
     const counted = receipt(promoted, "promote");

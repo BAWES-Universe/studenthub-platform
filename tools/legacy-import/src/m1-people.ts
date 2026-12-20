@@ -72,7 +72,8 @@ export interface M1People {
   readonly issues: readonly PersonIssue[];
 }
 
-function legacyId(value: unknown): string | null {
+/** The person mapper's id rule; M-7 deletion checks normalise legacy ids with it too. */
+export function legacyId(value: unknown): string | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? String(value)
     : typeof value === "string" && /^[1-9][0-9]{0,17}$/.test(value.trim()) ? value.trim() : null;
 }
