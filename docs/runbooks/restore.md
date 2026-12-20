@@ -64,11 +64,26 @@ For a recovery exercise that also proves the backup step, `node dist/packages/db
 
 **Reading the result.** The CLI prints the verification verdict and the cleanup state on separate lines: `verification PASS|FAIL` says whether the copy matched, and `cleanup: scratch <dropped|kept|not_created|drop_failed>, archive <removed|remove_failed>` says what the run left behind. The exit code is non-zero if either fails. A passing verification with a failed cleanup still needs the leftovers removed.
 
-**Reconciling leftovers.** Each run names itself `studenthub_restore_drill_<8 hex>` (printed in the summary and on stderr at start, together with the scratch name and the archive folder). If a run was interrupted (Ctrl-C, a killed container) or reports a failed cleanup:
+**Where the archive lives.** The dump is always written on the host running the CLI, in a folder named `restore-drill-<run id>-…` under that host's temp directory, also with `--exec`: the tools in the container stream the dump back to the CLI, which writes it. Nothing is written inside the container.
 
-1. Sessions: `SELECT pid, datname, state FROM pg_stat_activity WHERE application_name = 'studenthub_restore_drill_<id>'`; end them with `pg_terminate_backend(pid)` only for that exact name.
-2. Scratch database: `SELECT datname FROM pg_database WHERE datname = '<name>_restore_check'`; drop it with `DROP DATABASE "<name>_restore_check" WITH (FORCE)`. Only names ending `_restore_check` are drill scratch databases.
-3. Archive: remove the printed `restore-drill-*` folder under the temp directory (`/tmp` by default, or inside the service container when `--exec` was used).
+**Reconciling leftovers.** Before any work, the CLI prints one line on stderr: `restore drill run <run id>: scratch database <name>; archive <exact path> (on this host); sessions named studenthub_restore_drill_<run id>`. Record it. The run id is 16 random hex characters. Right after creating the scratch database, the run puts a comment on it that starts with `studenthub restore drill run <run id> `. That comment is the only evidence that the run owns the database. A scratch name ending in `_restore_check` proves nothing: the drill refuses any name that already exists, so a refused or interrupted run may have a name that belongs to someone else.
+
+If a run was interrupted (Ctrl-C, a killed container) or reports a failed cleanup, first make sure its process has exited. Then, on the same host, with the same `RESTORE_DRILL_SOURCE_URL`, run:
+
+```
+node dist/packages/db/src/restore-drill-cli.js --reconcile <run id> --scratch <name>_restore_check
+```
+
+It does three things:
+- It ends only sessions whose application name is exactly `studenthub_restore_drill_<run id>`.
+- It drops the scratch database only if its comment starts with that run's marker.
+- It removes only folders named `restore-drill-<run id>-…` in this host's temp directory.
+
+It prints `{ runId, sessionsEnded, scratch: dropped|not_found|not_owned, archiveDirs }`.
+
+- **`not_owned` means leave it alone.** The database is not this run's. It existed before the run (the run was refused with "the scratch database already exists"), another run marked it, or the run stopped between creating and marking it. In the last case nothing proves ownership. Do not drop it on that evidence. Escalate, with the run's start line, to whoever owns the server.
+- **A refused run never owns its scratch name.** If the drill stopped with "the scratch database already exists; choose a new name", that database existed before the run. Reconciling that run id reports `not_owned` and changes nothing. Never drop it as drill leftovers.
+- If the start line was lost, nothing can be proved. Leave the databases alone. You may remove only `restore-drill-*` folders that you know this host's drills made.
 
 ## Related
 

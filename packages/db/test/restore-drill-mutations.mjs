@@ -13,7 +13,7 @@ import pg from "pg";
 const source = new URL("../../../dist/packages/db/src/restore-drill.js", import.meta.url);
 const original = await readFile(source, "utf8");
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-restore-drill.test.js", import.meta.url));
-const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED", "X4_DRILL_ARCHIVE_WRITE_FAILS"];
+const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED", "X4_DRILL_ARCHIVE_WRITE_FAILS", "X4_DRILL_RECONCILE"];
 const mutations = [
   ["verified ignores the key-table checksums", "X4_DRILL_CHANGED_ROW", "const verified = check.ok && checksums.every((c) => c.present && c.matches);", "const verified = check.ok;"],
   ["checksum compares counts only", "X4_DRILL_CHANGED_ROW", "a.rows === b.rows && a.hash === b.hash", "a.rows === b.rows"],
@@ -27,7 +27,12 @@ const mutations = [
   ["the dump tool's view of the source is not checked", "X4_DRILL_TOOL_MISMATCH", "if (await toolIdentity(client, url, source, password, app) !== sourceIdentity) {", "if (false) {"],
   ["scratch database kept after a passing drill", "X4_DRILL_PASS", "if (created && options.keepScratch && finished)\n", "if (created)\n"],
   ["archive write error treated as success", "X4_DRILL_ARCHIVE_WRITE_FAILS", "writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr }", "{ code, stdout, stderr }"],
-  ["every drill shares one application name", "X4_DRILL_SESSION_TERMINATED", "`studenthub_restore_drill_${randomBytes(4).toString(\"hex\")}`", "`studenthub_restore_drill_00000000`"],
+  ["every drill shares one run id", "X4_DRILL_SESSION_TERMINATED", "const runId = randomBytes(8).toString(\"hex\");", "const runId = \"0000000000000000\";"],
+  ["the start is never recorded", "X4_DRILL_PASS", "options.onStart?.({", "void ({"],
+  ["reconcile drops a database without the run's marker", "X4_DRILL_RECONCILE", "db.marker?.startsWith(ownerMarker(runId)) ? \"dropped\" : \"not_owned\"", "\"dropped\""],
+  ["reconcile accepts the marker anywhere in the comment", "X4_DRILL_RECONCILE", "db.marker?.startsWith(ownerMarker(runId))", "db.marker?.includes(ownerMarker(runId))"],
+  ["reconcile removes every run's archive folders", "X4_DRILL_RECONCILE", "entry.name.startsWith(`${ARCHIVE_PREFIX}${runId}-`)", "entry.name.startsWith(ARCHIVE_PREFIX)"],
+  ["reconcile ends every drill's sessions", "X4_DRILL_RECONCILE", "WHERE application_name = $1 AND pid <> pg_backend_pid()\", [app]);", "WHERE application_name LIKE 'studenthub_restore_drill_%' AND $1::text IS NOT NULL AND pid <> pg_backend_pid()\", [app]);"],
 ];
 
 const base = process.env.DATABASE_URL;

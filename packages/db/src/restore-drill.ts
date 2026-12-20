@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, mkdtempSync, rmSync, statSync } from "node:fs";
+import { createReadStream, createWriteStream, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pg from "pg";
@@ -50,7 +50,17 @@ export interface RestoreDrillOptions {
   readonly afterRestore?: (scratchUrl: string, applicationName: string) => Promise<void>;
   /** For tests only: the file the dump is written to (default: a file in the drill's own temporary directory). */
   readonly archiveFile?: string;
+  /** The directory the run's temporary archive folder is made in (default: the OS temp directory on the host running the drill). */
+  readonly tmpRoot?: string;
+  /**
+   * Called once, before any database work, with this run's opaque id, application name, scratch name and the exact
+   * archive path, so an interrupted run can be reconciled (reconcileRestoreDrill) from what was recorded here.
+   */
+  readonly onStart?: (start: DrillStart) => void;
 }
+
+/** What a run records before it starts: everything reconcileRestoreDrill needs to prove what this run owns. */
+export interface DrillStart { readonly runId: string; readonly applicationName: string; readonly scratchName: string; readonly archiveFile: string; readonly archiveDir: string }
 
 export interface ChecksumCheck { readonly table: string; readonly present: boolean; readonly rows: number; readonly matches: boolean }
 export interface RestoreDrillReport {
@@ -63,7 +73,9 @@ export interface RestoreDrillReport {
   readonly checksums: readonly ChecksumCheck[];
   /** The comparison found no difference (the drill's verdict on the copy). */
   readonly verified: boolean;
-  /** This run's application name (`studenthub_restore_drill_<id>`): every session and tool of the run carries it. */
+  /** This run's opaque id (16 hex); its application name, archive folder and scratch marker all carry it. */
+  readonly runId: string;
+  /** This run's application name (`studenthub_restore_drill_<run id>`): every session and tool of the run carries it. */
   readonly applicationName: string;
   /** What the drill cleaned up, apart from the verdict: `ok` also needs the cleanup to have succeeded. */
   readonly cleanup: DrillCleanup;
@@ -75,7 +87,17 @@ export interface DrillCleanup { readonly scratch: "dropped" | "kept" | "not_crea
  * A failure before the comparison ends (a refused target, a tool that failed): named, never with a secret. `cleanup`,
  * once the drill has cleaned up after it, says what was dropped and removed.
  */
-export class RestoreDrillError extends Error { cleanup?: DrillCleanup; applicationName?: string }
+export class RestoreDrillError extends Error { cleanup?: DrillCleanup; applicationName?: string; runId?: string }
+
+const RUN_ID = /^[0-9a-f]{16}$/;
+const APP_PREFIX = "studenthub_restore_drill_";
+const ARCHIVE_PREFIX = "restore-drill-";
+/** A scratch database name the drill may create or reconcile: plain, lower-case, ending in _restore_check. */
+function checkScratchName(scratch: string): void {
+  if (!NAME.test(scratch) || !scratch.endsWith(SCRATCH_SUFFIX)) throw new RestoreDrillError(`the scratch database name must be a plain lower-case name ending in ${SCRATCH_SUFFIX}`);
+}
+/** The comment a run puts on the scratch database it created: the only ownership evidence reconcileRestoreDrill accepts. */
+function ownerMarker(runId: string): string { return `studenthub restore drill run ${runId} `; }
 
 function parse(url: string): URL {
   try { return new URL(url); } catch { throw new RestoreDrillError("the source must be a connection URL"); }
@@ -187,7 +209,7 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
   const source = databaseOf(url);
   const scratch = options.scratchName;
   // The target is checked before anything runs.
-  if (!NAME.test(scratch) || !scratch.endsWith(SCRATCH_SUFFIX)) throw new RestoreDrillError(`the scratch database name must be a plain lower-case name ending in ${SCRATCH_SUFFIX}`);
+  checkScratchName(scratch);
   if (scratch === source) throw new RestoreDrillError("the scratch database must differ from the source");
   if (client.kind === "exec" && (client.prefix.length === 0 || !client.user)) throw new RestoreDrillError("exec mode needs a command prefix and a database user");
   const keyTables = [...(options.keyTables ?? DEFAULT_KEY_TABLES)];
@@ -195,9 +217,13 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
   const password = decodeURIComponent(url.password);
   const scratchUrl = withDatabase(url, scratch);
 
-  const app = `studenthub_restore_drill_${randomBytes(4).toString("hex")}`;
+  const runId = randomBytes(8).toString("hex");
+  const app = `${APP_PREFIX}${runId}`;
+  const dir = mkdtempSync(path.join(options.tmpRoot ?? tmpdir(), `${ARCHIVE_PREFIX}${runId}-`));
+  const archive = options.archiveFile ?? path.join(dir, "drill.dump");
+  try { options.onStart?.({ runId, applicationName: app, scratchName: scratch, archiveFile: archive, archiveDir: dir }); }
+  catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
   const admin = drillPool(withDatabase(url, "postgres"), app);
-  const dir = mkdtempSync(path.join(tmpdir(), "restore-drill-"));
   let created = false;
   let finished = false;
   let report: Omit<RestoreDrillReport, "ok" | "cleanup"> | undefined;
@@ -221,7 +247,6 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     if (await toolIdentity(client, url, source, password, app) !== sourceIdentity) {
       throw new RestoreDrillError("the dump tool does not see the source database this drill checked; refusing before the dump");
     }
-    const archive = options.archiveFile ?? path.join(dir, "drill.dump");
     const dumpArgs = ["--format=custom", "--no-owner", "--no-privileges"];
     const dumpStarted = clock();
     const dumped = client.kind === "exec"
@@ -233,8 +258,9 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
 
     await admin.query(`CREATE DATABASE ${ident(scratch)} TEMPLATE template0`);
     created = true;
-    // A fresh random marker on the new scratch database: the restore tool must see exactly this database, or nothing is restored.
-    await admin.query(`COMMENT ON DATABASE ${ident(scratch)} IS 'studenthub restore drill ${randomBytes(16).toString("hex")}'`);
+    // A fresh marker on the new scratch database, carrying the run id and a random part: the restore tool must see exactly
+    // this database, or nothing is restored, and it is the run's evidence of ownership for reconcileRestoreDrill.
+    await admin.query(`COMMENT ON DATABASE ${ident(scratch)} IS '${ownerMarker(runId)}${randomBytes(16).toString("hex")}'`);
     const scratchIdentity = await ownIdentity(admin, scratch);
     if (!scratchIdentity || await toolIdentity(client, url, scratch, password, app) !== scratchIdentity) {
       throw new RestoreDrillError("the restore tool does not see the scratch database this drill created; refusing before the restore");
@@ -253,7 +279,7 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     const verified = check.ok && checksums.every((c) => c.present && c.matches);
     finished = true;
     report = {
-      verified, applicationName: app, startedAt: started.toISOString(), endedAt: clock().toISOString(),
+      verified, runId, applicationName: app, startedAt: started.toISOString(), endedAt: clock().toISOString(),
       dump: { seconds: seconds(dumpStarted, dumpEnded), bytes, clientMajor, serverMajor },
       restore: { seconds: seconds(restoreStarted, restoreEnded) },
       check, checksums,
@@ -277,10 +303,66 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
       : new RestoreDrillError(`the drill failed: ${scrub(failure instanceof Error ? failure.message : "unknown error", password)}`);
     error.cleanup = cleanup;
     error.applicationName = app;
+    error.runId = runId;
     throw error;
   }
   const cleanupOk = scratchState !== "drop_failed" && archiveState === "removed";
   return { ...report, ok: report.verified && cleanupOk, cleanup };
+}
+
+export interface ReconcileOptions {
+  /** A connection URL on the drill's server (only its server and credentials are used). */
+  readonly sourceUrl: string;
+  /** The run id the interrupted run recorded at its start. */
+  readonly runId: string;
+  /** The scratch name that run was given. */
+  readonly scratchName: string;
+  /** Where that run made its archive folder (default: the OS temp directory on this host). */
+  readonly tmpRoot?: string;
+}
+/**
+ * What reconciling found and did. A scratch database is dropped only when it carries this run's own marker; one that
+ * is missing it (another run's, one that existed before the run and was refused, or one the run created but stopped
+ * before marking) is left alone as `not_owned`.
+ */
+export interface ReconcileReport {
+  readonly runId: string;
+  readonly sessionsEnded: number;
+  readonly scratch: "dropped" | "not_found" | "not_owned";
+  readonly archiveDirs: number;
+}
+
+/**
+ * Cleans up after an interrupted drill, only from evidence that run left: sessions with its exact application name,
+ * the scratch database only if its comment carries the run's marker, and archive folders named for the run id. Run
+ * it only after the drill's own process has exited.
+ */
+export async function reconcileRestoreDrill(options: ReconcileOptions): Promise<ReconcileReport> {
+  const url = parse(options.sourceUrl);
+  const runId = options.runId;
+  const scratch = options.scratchName;
+  if (!RUN_ID.test(runId)) throw new RestoreDrillError("the run id must be the 16 hex characters the drill printed at its start");
+  checkScratchName(scratch);
+  const app = `${APP_PREFIX}${runId}`;
+  const admin = drillPool(withDatabase(url, "postgres"), `${APP_PREFIX}reconcile`);
+  try {
+    await admin.query("SELECT 1").catch((error: unknown) => {
+      throw new RestoreDrillError(`cannot reach the server: ${scrub(error instanceof Error ? error.message : "unknown error", decodeURIComponent(url.password))}`);
+    });
+    const ended = await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [app]);
+    const { rows: [db] } = await admin.query<{ marker: string | null }>("SELECT shobj_description(oid, 'pg_database') AS marker FROM pg_database WHERE datname = $1", [scratch]);
+    let scratchState: ReconcileReport["scratch"] = "not_found";
+    if (db) {
+      scratchState = db.marker?.startsWith(ownerMarker(runId)) ? "dropped" : "not_owned";
+      if (scratchState === "dropped") await dropScratch(admin, scratch);
+    }
+    const root = options.tmpRoot ?? tmpdir();
+    const dirs = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name.startsWith(`${ARCHIVE_PREFIX}${runId}-`));
+    for (const entry of dirs) rmSync(path.join(root, entry.name), { recursive: true, force: true });
+    return { runId, sessionsEnded: ended.rowCount ?? 0, scratch: scratchState, archiveDirs: dirs.length };
+  } finally {
+    await admin.end().catch(() => undefined);
+  }
 }
 
 async function dropScratch(admin: pg.Pool, scratch: string): Promise<void> {

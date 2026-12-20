@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -90,7 +90,17 @@ async function onScratch(url: string, sql: string): Promise<void> {
 
 test("X4_DRILL_PASS an untouched copy passes: every table's count and the key tables' checksums match, both steps are timed, and the scratch database is dropped", async () => {
   const name = scratch("pass");
-  const report = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client });
+  const root = mkdtempSync(path.join(tmpdir(), "x4pass-"));
+  let start: import("../src/restore-drill.js").DrillStart | undefined;
+  let report: import("../src/restore-drill.js").RestoreDrillReport;
+  try {
+    report = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, tmpRoot: root, onStart: (s) => { start = s; } });
+    assert.ok(start, "the run recorded its start");
+    assert.deepEqual([start.runId, start.applicationName, start.scratchName], [report.runId, report.applicationName, name], "the start record names this run");
+    assert.equal(path.dirname(start.archiveFile), start.archiveDir, "the exact archive path is inside the run's own folder");
+    assert.ok(start.archiveDir.startsWith(path.join(root, `restore-drill-${report.runId}-`)), `the archive folder is named for the run id: ${start.archiveDir}`);
+    assert.deepEqual(readdirSync(root), [], "the archive folder is removed");
+  } finally { rmSync(root, { recursive: true, force: true }); }
   assert.equal(report.ok, true, `the drill passes\n${drill.formatRestoreDrillSummary(report)}`);
   assert.equal(report.check.ok, true, "the restore check passes");
   assert.ok(report.check.tables.length > 50 && report.check.tables.every((t) => t.matches && t.restoredCount >= 0), "every table is present with the same count");
@@ -101,11 +111,12 @@ test("X4_DRILL_PASS an untouched copy passes: every table's count and the key ta
   assert.ok(report.dump.seconds >= 0 && report.restore.seconds >= 0 && report.dump.bytes > 0, "both steps are timed, and the archive has bytes");
   assert.ok(report.dump.clientMajor >= report.dump.serverMajor, "the client tools are at or above the server's major version");
   assert.deepEqual([report.verified, report.cleanup], [true, { scratch: "dropped", archive: "removed" }], "the verdict and the cleanup are reported apart: verified, scratch dropped, archive removed");
-  assert.match(report.applicationName, /^studenthub_restore_drill_[0-9a-f]{8}$/, "the run has its own application name");
+  assert.match(report.runId, /^[0-9a-f]{16}$/, "the run has an opaque id");
+  assert.equal(report.applicationName, `studenthub_restore_drill_${report.runId}`, "the run's application name carries its id");
   assert.equal(await exists(name), false, "the scratch database is gone");
   noSecrets(JSON.stringify(report), "report");
   noSecrets(drill.formatRestoreDrillSummary(report), "summary");
-  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill PASS \(studenthub_restore_drill_[0-9a-f]{8}\): dump [0-9.]+s .* restore [0-9.]+s, check PASS .* key-table checksums match \(5\); cleanup: scratch dropped, archive removed$/, "the summary");
+  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill PASS \(studenthub_restore_drill_[0-9a-f]{16}\): dump [0-9.]+s .* restore [0-9.]+s, check PASS .* key-table checksums match \(5\); cleanup: scratch dropped, archive removed$/, "the summary");
 });
 
 test("X4_DRILL_DROPPED_TABLE a copy missing a table fails, with the table named as absent", async () => {
@@ -130,7 +141,7 @@ test("X4_DRILL_CHANGED_ROW a copy with one changed row and the same counts passe
   assert.equal(report.check.ok, true, "the counts, migrations and integrity all match");
   assert.deepEqual(report.checksums.filter((c) => !c.matches).map((c) => c.table), ["organizations"], "only the organizations checksum differs");
   assert.equal(report.ok, false, "the drill fails");
-  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill FAIL \(studenthub_restore_drill_[0-9a-f]{8}\): .* key-table checksums differ: organizations; cleanup: scratch dropped, archive removed$/, "the summary names the table");
+  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill FAIL \(studenthub_restore_drill_[0-9a-f]{16}\): .* key-table checksums differ: organizations; cleanup: scratch dropped, archive removed$/, "the summary names the table");
   assert.ok(!JSON.stringify(report).includes("Drill Company 2"), "the report carries no row value");
 });
 
@@ -240,7 +251,7 @@ test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one chec
 test("X4_DRILL_SESSION_TERMINATED a drill whose own idle sessions are terminated mid-run still finishes, reports a pass, and leaves nothing behind; another drill's sessions are not touched", async () => {
   const name = scratch("terminated");
   // A session named like another drill's run: terminating this run by its own application name must leave it alone.
-  const other = new pg.Client({ connectionString: new URL("/postgres", db!.url).toString(), application_name: "studenthub_restore_drill_00000000" });
+  const other = new pg.Client({ connectionString: new URL("/postgres", db!.url).toString(), application_name: "studenthub_restore_drill_0000000000000000" });
   other.on("error", () => undefined);
   await other.connect();
   try {
@@ -262,7 +273,8 @@ test("X4_DRILL_SESSION_TERMINATED a drill whose own idle sessions are terminated
 test("X4_DRILL_ARCHIVE_WRITE_FAILS an archive that cannot be written (ENOSPC) fails the drill promptly with a named error: the dump is killed, nothing is created, and the cleanup is reported", async () => {
   const name = scratch("fullarchive");
   // /dev/full fails every write with ENOSPC; the source is far larger than a pipe buffer, so a dump left undrained would block.
-  const settled = drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, archiveFile: "/dev/full" }).then(() => "resolved", (error: unknown) => error);
+  let recorded = "";
+  const settled = drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, archiveFile: "/dev/full", onStart: (s) => { recorded = s.archiveFile; } }).then(() => "resolved", (error: unknown) => error);
   const outcome = await Promise.race([settled, new Promise((resolve) => setTimeout(() => resolve("timeout"), 30_000).unref())]);
   assert.notEqual(outcome, "timeout", "the drill settles after the archive write fails");
   assert.ok(outcome instanceof drill.RestoreDrillError, `a named drill error, not ${String(outcome)}`);
@@ -271,4 +283,67 @@ test("X4_DRILL_ARCHIVE_WRITE_FAILS an archive that cannot be written (ENOSPC) fa
   assert.equal(await exists(name), false, "no scratch database");
   const { rows: [left] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [outcome.applicationName]);
   assert.equal(left!.n, 0, "no session of the run is left (the dump was killed)");
+  assert.equal(recorded, "/dev/full", "the exact archive path was recorded before the work");
+});
+
+test("X4_DRILL_RECONCILE recovery removes only what carries the run's own evidence (its marked scratch database, its archive folders, its sessions); a database that existed before the run, another run's database and an unproved one are left alone", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "x4reconcile-"));
+  const serverUrl = new URL("/postgres", db!.url).toString();
+  const sessions: pg.Client[] = [];
+  const session = async (app: string) => { const c = new pg.Client({ connectionString: serverUrl, application_name: app }); c.on("error", () => undefined); await c.connect(); sessions.push(c); return c; };
+  const alive = (c: pg.Client) => c.query("SELECT 1 AS alive").then((r) => r.rows, () => "terminated");
+  try {
+    // A run that kept its scratch database stands in for one interrupted after creating and marking it.
+    const kept = scratch("kept");
+    let start: import("../src/restore-drill.js").DrillStart | undefined;
+    const report = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: kept, client, keepScratch: true, tmpRoot: root, onStart: (s) => { start = s; } });
+    assert.deepEqual([report.cleanup.scratch, start?.runId], ["kept", report.runId], "the run kept its scratch database and recorded its id");
+    const runId = report.runId;
+    const other = randomBytes(8).toString("hex");
+    // Leftovers of this run and of another: archive folders and open sessions.
+    mkdirSync(path.join(root, `restore-drill-${runId}-left`)); writeFileSync(path.join(root, `restore-drill-${runId}-left`, "drill.dump"), "x");
+    mkdirSync(path.join(root, `restore-drill-${other}-left`));
+    // The kept run's closed pools can still be leaving (pg-pool's end() resolves first): wait, so the only session left is the one opened here.
+    for (let i = 0; i < 100 && (await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [`studenthub_restore_drill_${runId}`])).rows[0]!.n; i++) await new Promise((r) => setTimeout(r, 50));
+    const mine = await session(`studenthub_restore_drill_${runId}`);
+    const theirs = await session(`studenthub_restore_drill_${other}`);
+    // A database another run marked, and one with this run's marker text not at the start: neither is this run's.
+    const foreign = scratch("foreign");
+    await admin.query(`CREATE DATABASE "${foreign}"`);
+    await admin.query(`COMMENT ON DATABASE "${foreign}" IS 'studenthub restore drill run ${other} 00'`);
+    const embedded = scratch("embedded");
+    await admin.query(`CREATE DATABASE "${embedded}"`);
+    await admin.query(`COMMENT ON DATABASE "${embedded}" IS 'copied: studenthub restore drill run ${runId} 00'`);
+
+    const result = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: kept, tmpRoot: root });
+    assert.deepEqual(result, { runId, sessionsEnded: 1, scratch: "dropped", archiveDirs: 1 }, "this run's marked database, its folder and its session are cleaned up");
+    assert.equal(await exists(kept), false, "the run's own scratch database is gone");
+    assert.deepEqual(readdirSync(root), [`restore-drill-${other}-left`], "only the run's own archive folder is removed");
+    assert.equal(await alive(mine), "terminated", "the run's own session is ended");
+    assert.deepEqual(await alive(theirs), [{ alive: 1 }], "another run's session is not touched");
+    for (const name of [foreign, embedded]) {
+      const again = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: name, tmpRoot: root });
+      assert.equal(again.scratch, "not_owned", `${name} does not carry this run's marker, so it is left alone`);
+      assert.equal(await exists(name), true, `${name} still exists`);
+    }
+
+    // A database that existed before the run: the drill refuses it, and its run id gives no claim to it.
+    const preexisting = scratch("preexisting");
+    await admin.query(`CREATE DATABASE "${preexisting}"`);
+    let refusedRun = "";
+    await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: preexisting, client, tmpRoot: root }), (error: Error) => {
+      assert.ok(error instanceof drill.RestoreDrillError && /the scratch database already exists/.test(error.message), `refused as existing, not ${error}`);
+      refusedRun = error.runId ?? "";
+      return true;
+    });
+    assert.match(refusedRun, /^[0-9a-f]{16}$/, "the refusal names its run");
+    const refused = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId: refusedRun, scratchName: preexisting, tmpRoot: root });
+    assert.deepEqual([refused.scratch, refused.archiveDirs], ["not_owned", 0], "the refused run owns neither the database nor any folder");
+    assert.equal(await exists(preexisting), true, "the database that existed before the run is untouched");
+    // Malformed run ids are refused before anything is looked at.
+    await assert.rejects(drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId: "0", scratchName: preexisting, tmpRoot: root }), /the run id must be the 16 hex characters/);
+  } finally {
+    await Promise.allSettled(sessions.map((c) => c.end()));
+    rmSync(root, { recursive: true, force: true });
+  }
 });
