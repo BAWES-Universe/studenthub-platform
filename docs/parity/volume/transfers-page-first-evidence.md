@@ -156,5 +156,5 @@ These existing suites and harnesses pass unchanged, since their mutants' from-st
 
 ## Not done here
 
-- **`/finance/wrong-hourly` (p95 303 ms, "watch").** Its cost is not `pay_transfers` but the join of all 72,000 lines with current contracts. That join filter reads each line's recorded rate from JSON, which takes about 185 ms of the statement's 215 ms. Making it cheaper needs the recorded rate stored as a column or an expression index, so it would be a change of its own.
+- **`/finance/wrong-hourly` (p95 303 ms, "watch").** Its cost is not `pay_transfers` but checking the recorded rate of all 72,000 lines; see [wrong-hourly-evidence.md](wrong-hourly-evidence.md).
 - **Keyset paging** is still not done, for the reasons in the X-5 evidence. After this change a later page costs about the same as the first, so it isn't needed for speed.

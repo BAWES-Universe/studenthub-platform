@@ -16,6 +16,8 @@ import { PERSONAS, seedVolume } from "../../../tools/volume/src/seed.js";
 // on the store's own pool: every read of the lines must be an index scan on the new index, never a sequential scan.
 // PAY_TRANSFERS_PAGE_FIRST: the Finance transfers list picks its page of transfers before counting and totalling their
 // lines, so a later page reads the lines of that page's transfers only, not of every transfer it skips.
+// WRONG_HOURLY_SET_ASIDE: wrong hourly sets aside a line whose rate text is the current rate before it checks any
+// line's rate pattern, and lists exactly the lines the full check alone would.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined, pool: pg.Pool;
@@ -158,5 +160,47 @@ test("PAY_TRANSFERS_PAGE_FIRST a later page of Finance transfers counts and tota
   for (const scan of scans) {
     const loops = Number(/loops=(\d+)\)/.exec(scan)?.[1]);
     assert.ok(loops >= 1 && loops <= size + 1, `lines are read for the page's transfers only (${loops} loops, at most ${size + 1})\n${plan}`);
+  }
+});
+
+/** The cheap check that sets aside a line whose rate text is exactly the current rate, in the same currency. */
+const SET_ASIDE = "AND NOT (cur.currency_code = l.currency_code AND l.calculation #>> '{input,rate,candidateHourlyRate}' = cur.rate::text)";
+
+test("WRONG_HOURLY_SET_ASIDE wrong hourly sets aside lines at the current rate before reading any rate, and lists the same lines", async () => {
+  // Two lines at the current rate, written in ways the cheap check does not set aside: they must reach the full check
+  // and still not be listed ("1.25" equals 1.250; " 1.250" is not a well-formed rate, so it has none).
+  const { rows: picked } = await pool.query<{ id: string }>(`SELECT l.id FROM pay_transfer_lines l
+      WHERE l.calculation #>> '{input,rate,candidateHourlyRate}' = '1.250' ORDER BY l.id LIMIT 2`);
+  assert.equal(picked.length, 2, "two lines at the usual rate");
+  const writer = await pool.connect();
+  try {
+    await writer.query("BEGIN");
+    await writer.query("SET LOCAL session_replication_role = replica"); // past the draft-only guards, on this suite's own database
+    for (const [line, rate] of [[picked[0]!.id, "1.25"], [picked[1]!.id, " 1.250"]] as const)
+      await writer.query("UPDATE pay_transfer_lines SET calculation = jsonb_set(calculation, '{input,rate,candidateHourlyRate}', to_jsonb($2::text)) WHERE id = $1", [line, rate]);
+    await writer.query("COMMIT");
+  } finally { writer.release(); }
+  let shown: Awaited<ReturnType<typeof finance.wrongHourly>> = null;
+  const statements = (await captured(async () => { shown = await finance.wrongHourly(PERSONAS.operator, {}, 200); }))
+    .filter((s) => /\bpay_contracts\b/.test(s.text));
+  assert.ok(shown!.transfers.length > 0, "wrong hourly lists transfers");
+  const listed = shown!.transfers.flatMap((t) => t.wrongLines.map((l) => l.lineId));
+  assert.ok(!listed.includes(picked[0]!.id) && !listed.includes(picked[1]!.id), "lines at the current rate are never listed, however the rate is written");
+  assert.equal(statements.length, 2, "the list and its lines");
+  let i = 300;
+  for (const statement of statements) {
+    assert.equal(statement.text.split(SET_ASIDE).length - 1, 1, "the statement sets lines aside once");
+    // The same rows as the full check alone.
+    const full = { text: statement.text.replace(SET_ASIDE, ""), values: statement.values };
+    const [fast, slow] = await Promise.all([pool.query(statement.text, [...statement.values]), pool.query(full.text, [...full.values])]);
+    assert.deepEqual(fast.rows, slow.rows, "setting lines aside changes no row");
+    // The plan checks the rate text before the rate pattern, so the pattern runs only on lines not set aside.
+    const plan = await genericPlan(statement, i++, true);
+    const filters = plan.split("\n").filter((l) => /~ '\^\[0-9\]\{1,9\}/.test(l));
+    assert.ok(filters.length >= 1, `the plan checks the rate pattern\n${plan}`);
+    for (const filter of filters) {
+      const aside = filter.search(/candidateHourlyRate\}'::text\[\]\) <> \((cur\.rate|c\.candidate_hourly_rate)\)::text/);
+      assert.ok(aside >= 0 && aside < filter.indexOf("~ '^[0-9]{1,9}"), `the rate text is compared before the rate pattern runs\n${plan}`);
+    }
   }
 });

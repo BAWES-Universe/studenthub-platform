@@ -13,7 +13,7 @@ const migration = new URL("../migrations/0597_pay_transfer_lines_by_transfer.sql
 const reads = new URL("../dist/billing/postgres-transfer-invoice-reads.js", import.meta.url);
 const finance = new URL("../dist/billing/postgres-finance-transfer-reads.js", import.meta.url);
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-pay-lines-by-transfer.test.js", import.meta.url));
-const I = "PAY_LINES_INDEX", P = "PAY_LINES_PLANS", W = "WRONG_HOURLY_ONE_PASS", F = "PAY_TRANSFERS_PAGE_FIRST";
+const I = "PAY_LINES_INDEX", P = "PAY_LINES_PLANS", W = "WRONG_HOURLY_ONE_PASS", F = "PAY_TRANSFERS_PAGE_FIRST", S = "WRONG_HOURLY_SET_ASIDE";
 const INDEX = "CREATE INDEX pay_transfer_lines_by_transfer ON pay_transfer_lines(transfer_id);";
 const mutations = [
   ["leave the index out", I, migration, INDEX, "SELECT 1;", "pay_transfer_lines_by_transfer"],
@@ -28,6 +28,9 @@ const mutations = [
   ["count every transfer up to the page, as LIMIT and OFFSET on the whole list did", F, finance,
     "${NEWEST_FIRST} LIMIT $3 OFFSET $4)\n        ${NEWEST_FIRST}`", "${NEWEST_FIRST})\n        ${NEWEST_FIRST} LIMIT $3 OFFSET $4`",
     "lines are read for the page's transfers only"],
+  ["check every line's rate pattern, setting none aside", S, finance,
+    "  WHERE l.transfer_id ${transfers} AND NOT (cur.currency_code = l.currency_code AND l.calculation #>> '{input,rate,candidateHourlyRate}' = cur.rate::text)\n    AND (",
+    "  WHERE l.transfer_id ${transfers} AND (", "the statement sets lines aside once"],
 ];
 const PREFIX = "pay_lines_index_", LABEL = "paylines";
 const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
@@ -75,7 +78,7 @@ async function mutate(file, from, to, work, also) {
 
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 5$/m);
 // Harness check: a fixture that fails in setup (before() asserts what cannot be) fails the named test as a
 // hook failure. That must not count as a kill.
 const control = await mutate(suite, "pool = db.pool;\n    await seedVolume(", "pool = db.pool;\n    assert.equal(pool, null, \"a broken fixture\");\n    await seedVolume(", () => run(P));
@@ -112,5 +115,5 @@ for (const [name, pattern, file, from, to, expected, also] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs all four tests");
+assert.match(restored.stdout, /^# pass 5$/m, "the restored suite runs all five tests");
 process.stdout.write(`${mutations.length}/${mutations.length} pay lines index mutations killed\n`);

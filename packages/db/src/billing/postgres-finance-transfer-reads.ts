@@ -55,6 +55,10 @@ const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'ho
 // The current contracts are chosen once for every person and store (DISTINCT ON keeps the newest-starting one, then the
 // lowest id) and joined to the lines, rather than looked up line by line: at legacy volume the list checks every line of
 // every transfer, and one hash join of the two sets costs a fraction of 70,000 index lookups (X-5 evidence).
+// Before the recorded rate is read, a line whose rate text is exactly the current rate (as the pay run copies it from
+// the contract) in the same currency is set aside: such a line is never wrong, and checking every line's rate against
+// its pattern took most of the list's time at legacy volume (docs/parity/volume/wrong-hourly-evidence.md). A rate
+// written any other way, or a NULL on either side, falls through to the full check, so the result is the same.
 const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded,
     cur.rate AS current, cur.currency_code AS current_currency
   FROM pay_transfer_lines l
@@ -65,7 +69,8 @@ const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, 
       AND c.start_date <= ${asOf}::date
       AND (c.end_date IS NULL OR c.end_date >= ${asOf}::date)
     ORDER BY c.candidate_principal_id, lower(c.store_id), c.start_date DESC, c.id) cur ON cur.person_id = l.person_id AND cur.store_id = l.store_id::text
-  WHERE l.transfer_id ${transfers} AND (${RECORDED_RATE} <> cur.rate OR (${RECORDED_RATE} IS NOT NULL AND cur.currency_code <> l.currency_code))`;
+  WHERE l.transfer_id ${transfers} AND NOT (cur.currency_code = l.currency_code AND l.calculation #>> '{input,rate,candidateHourlyRate}' = cur.rate::text)
+    AND (${RECORDED_RATE} <> cur.rate OR (${RECORDED_RATE} IS NOT NULL AND cur.currency_code <> l.currency_code))`;
 
 /**
  * The companies listed by `candidates` (a query of one text column) that the reader may see as central finance,
