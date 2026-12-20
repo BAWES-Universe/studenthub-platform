@@ -21,7 +21,7 @@ import type { BrowserLoginApplication } from "./web-ui.js";
 import { wireAccess } from "./wiring/access.js";
 import { wireAccessLane } from "./wiring/access-lane.js";
 import { wireProfile } from "./wiring/profile.js";
-import { wireOrganizations } from "./wiring/organizations.js";
+import { organizationSnapshotSource, wireOrganizations } from "./wiring/organizations.js";
 import { wirePayContracts } from "./wiring/pay-contracts.js";
 import { wireBilling } from "./wiring/billing.js";
 import { recruitPlacementPort, wireWork, workLaneEnabled } from "./wiring/work.js";
@@ -297,10 +297,12 @@ export function createRuntimeLoginFromEnv(
   // SHU-84: the first safe write is off unless its own signing key is set. The
   // deployment does not pass this variable, so no deployed gateway writes.
   const safeWriteKey = safeWriteSigningKey(env.SAFE_WRITE_SIGNING_KEY);
+  // Read before any pool exists, so an unknown value stops startup with nothing to close.
+  const snapshotSource = organizationSnapshotSource(env.ORGANIZATION_SNAPSHOTS);
   const settings = { databaseUrl: value("DATABASE_URL"), safeWriteKey, callbackUrl };
   const access = wireAccess(settings);
   const profile = wireProfile(settings, access.services, approvedProfiles);
-  const organizationArea = wireOrganizations(settings, access.services);
+  const organizationArea = wireOrganizations(settings, access.services, snapshotSource);
   const payContractArea = wirePayContracts(settings, access.services);
   const billingArea = wireBilling(settings, access.services, env);
   const workArea = wireWork(settings, access.services, { enabled: workLaneEnabled(env.WORK_LANE_ENABLED) });
