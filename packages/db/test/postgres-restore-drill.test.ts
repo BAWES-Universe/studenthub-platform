@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -199,19 +199,20 @@ const spec = JSON.parse(process.argv[2]);
 const [name, ...args] = process.argv.slice(3);
 const at = args.indexOf("--dbname");
 if (at >= 0) appendFileSync(spec.log, args[at + 1] + "\\n");
-if (spec.from && at >= 0) args[at + 1] = args[at + 1].replace(new RegExp("^dbname=" + spec.from + "( |$)"), "dbname=" + spec.to + "$1");
+if (spec.from && at >= 0) args[at + 1] = args[at + 1].replace("dbname='" + spec.from + "' ", "dbname='" + spec.to + "' ");
+if (spec.quitRestore && name === "pg_restore") process.exit(3);
 const env = { ...process.env };
 delete env.PGAPPNAME;
 const command = [...spec.prefix, spec.bin ? path.join(spec.bin, name) : name, ...args];
 const result = spawnSync(command[0], command.slice(1), { stdio: "inherit", env });
 process.exit(result.status ?? 1);
 `;
-function redirected(dir: string, from?: string, to?: string): DrillClient {
+function redirected(dir: string, from?: string, to?: string, quitRestore = false): DrillClient {
   const file = path.join(dir, "redirect.mjs");
   writeFileSync(file, REDIRECT);
   const inner = client.kind === "exec" ? { prefix: client.prefix } : { prefix: [], ...(client.bin ? { bin: client.bin } : {}) };
   const user = client.kind === "exec" ? client.user : decodeURIComponent(new URL(db!.url).username) || "postgres";
-  return { kind: "exec", prefix: [process.execPath, file, JSON.stringify({ ...inner, from, to, log: path.join(dir, "dbname.log") })], user };
+  return { kind: "exec", prefix: [process.execPath, file, JSON.stringify({ ...inner, from, to, quitRestore, log: path.join(dir, "dbname.log") })], user };
 }
 
 test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one checked are refused before the dump or the restore, and write nothing there", async () => {
@@ -222,7 +223,7 @@ test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one chec
     assert.equal(through.ok, true, `a drill through the unchanged stand-in passes\n${drill.formatRestoreDrillSummary(through)}`);
     // Exec mode names its tools' sessions in --dbname itself (a container exec does not forward PGAPPNAME), with no password.
     const logged = readFileSync(path.join(dir, "dbname.log"), "utf8").trim().split("\n");
-    assert.ok(logged.length >= 4 && logged.every((v) => /^dbname=[a-z0-9_]+ application_name=studenthub_restore_drill_[0-9a-f]{16}$/.test(v) && v.endsWith(through.applicationName)), `every exec tool carries the run's name in --dbname: ${logged.join(" ; ")}`);
+    assert.ok(logged.length >= 4 && logged.every((v) => /^dbname='[a-z0-9_]+' application_name=studenthub_restore_drill_[0-9a-f]{16}$/.test(v) && v.endsWith(through.applicationName)), `every exec tool carries the run's name in --dbname: ${logged.join(" ; ")}`);
     rmSync(path.join(dir, "dbname.log"));
     // A decoy database the tools are pointed at instead: empty, and it must stay empty.
     const decoy = scratch("decoy");
@@ -442,4 +443,90 @@ test("X4_DRILL_CLI_OPTIONS the CLI checks every option before any database work:
     assert.equal(result.stdout, "", `${args.join(" ")} prints no report (no drill and no reconcile ran)`);
   }
   assert.equal(await exists(name), false, "no scratch database was created");
+});
+
+test("X4_DRILL_CONNECTION_EDGES a ?host= override reaches the same server for tools and pools, a source comment ending in spaces is still the same source, a database name with a space and a quote works in exec mode, and a restore tool that exits early leaves no open archive", async () => {
+  const outcome = (promise: Promise<import("../src/restore-drill.js").RestoreDrillReport>) => promise.then((r) => r, (error: unknown) => error instanceof Error ? error : new Error(String(error)));
+  // The URL's authority names a host that does not exist; ?host= names the real one, as pg honours it.
+  const overridden = new URL(db!.url);
+  overridden.searchParams.set("host", overridden.hostname.replace(/^\[|\]$/g, ""));
+  overridden.hostname = "x4-not-a-host.invalid";
+  // The local-mode tool environment takes the overriding host, whichever client this run uses (in exec mode the tools
+  // never read PGHOST, so this is what pins the override in every client mode).
+  const toolEnv = drill.connectionEnv(overridden, "x4drill_env_check", "studenthub_restore_drill_0000000000000000");
+  assert.equal(toolEnv.PGHOST, new URL(db!.url).hostname.replace(/^\[|\]$/g, ""), "the tools get the ?host= override, not the URL's authority");
+  // And end to end: the pools and, in local mode, the tools reach the same server.
+  const viaQuery = await outcome(drill.runRestoreDrill({ sourceUrl: overridden.toString(), scratchName: scratch("hostq"), client, keyTables: ["organizations"] }));
+  assert.ok(!(viaQuery instanceof Error) && viaQuery.ok, `a ?host= override reaches the same server for the tools: ${viaQuery instanceof Error ? viaQuery.message : drill.formatRestoreDrillSummary(viaQuery)}`);
+
+  const source = decodeURIComponent(new URL(db!.url).pathname.slice(1));
+  await admin.query(`COMMENT ON DATABASE "${source}" IS 'x4 comment ending in spaces   '`);
+  try {
+    const spaced = await outcome(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: scratch("spaced"), client, keyTables: ["organizations"] }));
+    assert.ok(!(spaced instanceof Error) && spaced.ok, `a source whose comment ends in spaces is not refused: ${spaced instanceof Error ? spaced.message : "fail"}`);
+  } finally { await admin.query(`COMMENT ON DATABASE "${source}" IS NULL`); }
+
+  const dir = mkdtempSync(path.join(tmpdir(), "restore-drill-edges-"));
+  const odd = `x4drill o'q ${process.pid}`;
+  try {
+    await admin.query(`CREATE DATABASE "${odd}" TEMPLATE template0`);
+    const oddUrl = new URL(db!.url); oddUrl.pathname = `/${encodeURIComponent(odd)}`;
+    const quoted = await outcome(drill.runRestoreDrill({ sourceUrl: oddUrl.toString(), scratchName: scratch("quoted"), client: redirected(dir), keyTables: [] }));
+    assert.ok(!(quoted instanceof Error) && quoted.ok, `a source named with a space and a quote works in exec mode: ${quoted instanceof Error ? quoted.message : "fail"}`);
+    const logged = readFileSync(path.join(dir, "dbname.log"), "utf8");
+    assert.ok(logged.includes("dbname='x4drill o\\'q "), `the name is quoted and escaped in --dbname: ${logged}`);
+
+    // pg_restore exits at once without reading its input: the drill fails by name, drops its scratch database, and
+    // keeps no file descriptor on the archive.
+    const root = mkdtempSync(path.join(tmpdir(), "x4early-"));
+    try {
+      const name = scratch("early");
+      // A ref'd timer: a drill that never settles must fail this assert, not leave an empty event loop.
+      let timer: NodeJS.Timeout | undefined;
+      const early = await Promise.race([outcome(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client: redirected(dir, undefined, undefined, true), tmpRoot: root })),
+        new Promise<string>((resolve) => { timer = setTimeout(() => resolve("timeout"), 30_000); })]);
+      clearTimeout(timer);
+      assert.notEqual(early, "timeout", "the drill settles after the restore tool exits early");
+      assert.ok(early instanceof drill.RestoreDrillError, `a named drill error, not ${String(early)}`);
+      assert.equal(early.message, "pg_restore failed: exit 3", "the early exit is the error");
+      assert.deepEqual(early.cleanup, { scratch: "dropped", archive: "removed" }, "the scratch database it created is dropped, the archive removed");
+      assert.equal(await exists(name), false, "no scratch database");
+      const open = readdirSync("/proc/self/fd").map((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`); } catch { return ""; } }).filter((target) => target.startsWith(root));
+      assert.deepEqual(open, [], "no file descriptor is left on the archive");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS "${odd}" WITH (FORCE)`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("X4_DRILL_SCRATCH_LOCK the drill's create step and reconcile share a lock on the scratch name: while another session holds it, a drill refuses before creating and a reconcile drops nothing", async () => {
+  const holder = new pg.Client({ connectionString: new URL("/postgres", db!.url).toString(), application_name: "x4_lock_holder" });
+  holder.on("error", () => undefined);
+  await holder.connect();
+  try {
+    const name = scratch("locked");
+    await holder.query("SELECT pg_advisory_lock($1, hashtext($2))", [drill.SCRATCH_LOCK_CLASS, name]);
+    let refused: unknown;
+    try { await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, keyTables: ["organizations"] }); } catch (error) { refused = error; }
+    assert.ok(refused instanceof drill.RestoreDrillError, `the drill is refused, not ${String(refused)}`);
+    assert.equal(refused.message, "another restore drill or reconcile is using this scratch name; try again or choose a new name", "named");
+    assert.deepEqual(refused.cleanup, { scratch: "not_created", archive: "removed" }, "nothing was created");
+    assert.equal(await exists(name), false, "no scratch database");
+
+    // A database marked as this run's, with its name locked by another session: reconcile leaves it.
+    const runId = randomBytes(8).toString("hex");
+    const marked = scratch("lockmarked");
+    await admin.query(`CREATE DATABASE "${marked}"`);
+    await admin.query(`COMMENT ON DATABASE "${marked}" IS 'studenthub restore drill run ${runId} 00'`);
+    await holder.query("SELECT pg_advisory_lock($1, hashtext($2))", [drill.SCRATCH_LOCK_CLASS, marked]);
+    const root = mkdtempSync(path.join(tmpdir(), "x4lock-"));
+    try {
+      const waiting = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: marked, tmpRoot: root });
+      assert.deepEqual([waiting.scratch, waiting.errors], ["locked", []], "reconcile reports the lock and drops nothing");
+      assert.equal(await exists(marked), true, "the database is still there");
+      await holder.query("SELECT pg_advisory_unlock($1, hashtext($2))", [drill.SCRATCH_LOCK_CLASS, marked]);
+      assert.equal((await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: marked, tmpRoot: root })).scratch, "dropped", "once the lock is free, it is dropped");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { await holder.end().catch(() => undefined); }
 });

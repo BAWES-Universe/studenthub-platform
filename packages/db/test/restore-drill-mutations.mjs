@@ -13,7 +13,7 @@ import pg from "pg";
 const source = new URL("../../../dist/packages/db/src/restore-drill.js", import.meta.url);
 const original = await readFile(source, "utf8");
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-restore-drill.test.js", import.meta.url));
-const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED", "X4_DRILL_ARCHIVE_WRITE_FAILS", "X4_DRILL_RECONCILE", "X4_DRILL_RUN_NAMED", "X4_DRILL_CLI_OPTIONS"];
+const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED", "X4_DRILL_ARCHIVE_WRITE_FAILS", "X4_DRILL_RECONCILE", "X4_DRILL_RUN_NAMED", "X4_DRILL_CLI_OPTIONS", "X4_DRILL_CONNECTION_EDGES", "X4_DRILL_SCRATCH_LOCK"];
 const mutations = [
   ["verified ignores the key-table checksums", "X4_DRILL_CHANGED_ROW", "const verified = check.ok && checksums.every((c) => c.present && c.matches);", "const verified = check.ok;"],
   ["checksum compares counts only", "X4_DRILL_CHANGED_ROW", "a.rows === b.rows && a.hash === b.hash", "a.rows === b.rows"],
@@ -34,21 +34,30 @@ const mutations = [
   ["reconcile removes every run's archive folders", "X4_DRILL_RECONCILE", "entry.name.startsWith(`${ARCHIVE_PREFIX}${runId}-`)", "entry.name.startsWith(ARCHIVE_PREFIX)"],
   ["the source URL's application name is kept", "X4_DRILL_RUN_NAMED", "parsed.searchParams.delete(\"application_name\");", "void parsed;"],
   ["the reused restore check runs unnamed", "X4_DRILL_RUN_NAMED", "now: clock, applicationName: app });", "now: clock });"],
-  ["exec tools are named only through PGAPPNAME", "X4_DRILL_TOOL_MISMATCH", "return `dbname=${database} application_name=${app}`;", "return `dbname=${database}`;"],
+  ["exec tools are named only through PGAPPNAME", "X4_DRILL_TOOL_MISMATCH", "${conninfoValue(database)} application_name=${app}`; }", "${conninfoValue(database)}`; }"],
   ["reconcile forces the drop over other sessions", "X4_DRILL_RECONCILE", "await admin.query(`DROP DATABASE ${ident(scratch)}`);", "await admin.query(`DROP DATABASE ${ident(scratch)} WITH (FORCE)`);"],
   ["reconcile stops at a server failure before the archive", "X4_DRILL_RECONCILE", "errors.push(error instanceof RestoreDrillError ? error.message", "throw error;\n        errors.push(error instanceof RestoreDrillError ? error.message"],
+  ["the tools ignore a ?host= override", "X4_DRILL_CONNECTION_EDGES", "env.PGHOST = url.searchParams.get(\"host\") || ", "env.PGHOST = "],
+  ["the restore input is never closed", "X4_DRILL_CONNECTION_EDGES", "input?.destroy(); void Promise.all", "void Promise.all"],
+  ["the exec database name is not quoted", "X4_DRILL_CONNECTION_EDGES", "`dbname=${conninfoValue(database)} application_name", "`dbname=${database} application_name"],
+  ["the drill creates without the scratch-name lock", "X4_DRILL_SCRATCH_LOCK", "if (!await tryScratchLock(session, scratch))\n                throw", "if (false)\n                throw"],
+  ["reconcile drops without the scratch-name lock", "X4_DRILL_SCRATCH_LOCK", "if (!await tryScratchLock(session, scratch))\n                scratchState = \"locked\";", "if (false)\n                scratchState = \"locked\";"],
   ["reconcile ends every drill's sessions", "X4_DRILL_RECONCILE", "pg_terminate_backend(pid) AS ok FROM pg_stat_activity WHERE application_name = $1 AND", "pg_terminate_backend(pid) AS ok FROM pg_stat_activity WHERE application_name LIKE 'studenthub_restore_drill_%' AND $1::text IS NOT NULL AND"],
 ];
 
 const base = process.env.DATABASE_URL;
 assert.ok(base, "DATABASE_URL is required");
-/** Drops the databases a child left behind: the suite's own (restore_drill_*_<pid>_*) and its scratch copies (x4drill_*_<pid>_*). */
+/**
+ * Drops the databases a child left behind: the suite's own (restore_drill_*_<pid>_*), its scratch copies
+ * (x4drill_*_<pid>_*) and the spaced, quoted source of X4_DRILL_CONNECTION_EDGES (exactly "x4drill o'q <pid>").
+ */
+const SWEEP = (pid) => `^((restore_drill_x4|x4drill_[a-z]+)_${pid}_|x4drill o'q ${pid}$)`;
 async function sweep(pid) {
   const url = new URL(base); url.pathname = "/postgres";
   const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
   try {
-    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname ~ $1", [`^(restore_drill_x4|x4drill_[a-z]+)_${pid}_`]);
-    for (const { datname } of rows) await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname ~ $1", [SWEEP(pid)]);
+    for (const { datname } of rows) await admin.query(`DROP DATABASE IF EXISTS "${datname.replaceAll('"', '""')}" WITH (FORCE)`);
     return rows.length;
   } finally { await admin.end(); }
 }
@@ -58,6 +67,24 @@ async function run(pattern, module) {
   });
   const left = result.pid ? await sweep(result.pid) : 0;
   return { ...result, left, output: result.stdout + result.stderr };
+}
+
+// Sweep control: the spaced, quoted name is matched only for its own pid, and dropped.
+{
+  const fake = 2147480000 + Math.floor(Math.random() * 3000);
+  const url = new URL(base); url.pathname = "/postgres";
+  const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
+  try {
+    await admin.query(`CREATE DATABASE "x4drill o'q ${fake}"`);
+    await admin.query(`CREATE DATABASE "x4drill o'q ${fake}1"`);
+    assert.equal(await sweep(fake), 1, "the sweep drops exactly the pid's own spaced, quoted source");
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname LIKE $1 ORDER BY 1", [`x4drill o'q ${fake}%`]);
+    assert.deepEqual(rows.map((r) => r.datname), [`x4drill o'q ${fake}1`], "another pid's name (a longer number) is left");
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS "x4drill o'q ${fake}" WITH (FORCE)`).catch(() => undefined);
+    await admin.query(`DROP DATABASE IF EXISTS "x4drill o'q ${fake}1" WITH (FORCE)`).catch(() => undefined);
+    await admin.end();
+  }
 }
 
 const baseline = await run();
