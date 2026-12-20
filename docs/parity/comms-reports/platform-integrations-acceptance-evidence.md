@@ -59,7 +59,6 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
 9. **Still needed:**
    - a live connection check and the credential rotation itself, which the page deliberately doesn't do;
    - the owner decisions for the seven waiting integrations;
-   - a real browser check;
    - the operator's sign-off for the release row.
 
 ## Output and run
@@ -98,3 +97,5 @@ The plan was proposed on #393 (comment 7594977500), in the same shape as the U-0
   - No product source, routes, wiring, packages or matrix rows changed.
   - No production data, credentials or hosts are used.
   - Universe is untouched.
+
+The real-browser check of this page is in `comms-platform-browser-evidence.md`.

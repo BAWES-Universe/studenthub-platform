@@ -6,12 +6,16 @@ on:
       - 'tools/browser-acceptance/comms-admin.mjs'
       - 'tools/browser-acceptance/comms-feed.mjs'
       - 'tools/browser-acceptance/comms-reports.mjs'
+      - 'tools/browser-acceptance/comms-platform.mjs'
       - 'tools/browser-acceptance/prepare-tls.mjs'
       - '.github/workflows/comms-browser-acceptance.yml'
       - 'package.json'
       - 'package-lock.json'
       - 'apps/gateway/src/comms/**'
       - 'apps/gateway/src/reports/**'
+      - 'apps/gateway/src/platform/**'
+      - 'packages/observability/**'
+      - 'packages/db/src/postgres-email-outbox-store.ts'
       - 'apps/gateway/src/web-ui.ts'
       - 'apps/gateway/src/notifications-http.ts'
       - 'packages/comms/**'
@@ -57,6 +61,7 @@ jobs:
       COMMS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts
       COMMS_FEED_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/feed
       COMMS_REPORTS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/reports
+      COMMS_PLATFORM_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/platform
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -72,6 +77,7 @@ jobs:
           node tools/browser-acceptance/comms-admin.mjs --initialize-report
           node tools/browser-acceptance/comms-feed.mjs --initialize-report
           node tools/browser-acceptance/comms-reports.mjs --initialize-report
+          node tools/browser-acceptance/comms-platform.mjs --initialize-report
       - name: Install locked dependencies
         run: npm ci --ignore-scripts
       - name: Install pinned Chromium and TLS tools
@@ -94,6 +100,10 @@ jobs:
       - name: Execute reports pages browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
         run: node tools/browser-acceptance/comms-reports.mjs
+      # Runs even when the earlier checks fail, so every set of evidence is uploaded.
+      - name: Execute platform pages browser checks
+        if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        run: node tools/browser-acceptance/comms-platform.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -109,5 +119,8 @@ jobs:
             comms-browser-acceptance-artifacts/reports/*.png
             comms-browser-acceptance-artifacts/reports/evidence.json
             comms-browser-acceptance-artifacts/reports/evidence.md
+            comms-browser-acceptance-artifacts/platform/*.png
+            comms-browser-acceptance-artifacts/platform/evidence.json
+            comms-browser-acceptance-artifacts/platform/evidence.md
           if-no-files-found: warn
           retention-days: 7

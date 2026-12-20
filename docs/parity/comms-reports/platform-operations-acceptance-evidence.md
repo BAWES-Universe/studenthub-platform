@@ -78,7 +78,6 @@ The plan was proposed on #393 (comment 7595149000), in the same shape as the A-2
 9. **Still needed:**
    - real job runs from the worker and real email delivery against a provider;
    - the legacy cron and mail logs' history, which is not imported here;
-   - a real browser check;
    - the operator's sign-off for the release row.
 
 ## Output and run
@@ -121,3 +120,5 @@ The plan was proposed on #393 (comment 7595149000), in the same shape as the A-2
   - No product source, routes, wiring, packages or matrix rows changed.
   - No production data, credentials or hosts are used.
   - Universe is untouched.
+
+The real-browser check of this page is in `comms-platform-browser-evidence.md`.

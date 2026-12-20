@@ -86,14 +86,14 @@ function render(v: PlatformOperationsView): string {
   const jobRows = v.jobs.map(j => `<tr><th scope="row">${e(JOB_LABELS[j.name])}</th><td>${j.lastRun ? e(kuwait(j.lastRun.startedAt)) : "Never run"}</td><td>${!j.lastRun ? "None" : j.lastRun.outcome === "failed" ? `<strong>${e(OUTCOME_LABELS.failed)}</strong>` : e(OUTCOME_LABELS[j.lastRun.outcome])}</td><td>${j.late ? "<strong>Late</strong>" : "On time"}</td><td><a class="text-link" href="${PLATFORM_OPERATIONS_PATH}/jobs/${e(j.name)}">View job</a></td></tr>`).join("");
   const m = v.email, a = m.last24Hours;
   return `<main id="main" class="profile-main"><h1>Operations</h1>${status}<p class="field-meta">Checked ${e(kuwait(v.checkedAt))}.</p>
-    <h2>Scheduled jobs</h2><table><caption>Each job's last run</caption><thead><tr><th scope="col">Job</th><th scope="col">Last run</th><th scope="col">Outcome</th><th scope="col">Schedule</th><th scope="col">Details</th></tr></thead><tbody>${jobRows}</tbody></table>
+    <h2>Scheduled jobs</h2><div class="directory-table"><table><caption>Each job's last run</caption><thead><tr><th scope="col">Job</th><th scope="col">Last run</th><th scope="col">Outcome</th><th scope="col">Schedule</th><th scope="col">Details</th></tr></thead><tbody>${jobRows}</tbody></table></div>
     <p>A job is late when it has not succeeded for one and a half of its intervals. A job whose latest run failed needs attention even when it is on schedule. <a class="text-link" href="/admin/jobs">Job details</a></p>
     <h2>Email delivery</h2><dl class="profile-fields">
       <div><dt>Waiting to send</dt><dd>${e(String(m.waiting))}${m.oldestWaitingSince ? `, the oldest queued ${e(kuwait(m.oldestWaitingSince))}` : ""}</dd></div>
       <div><dt>Overdue</dt><dd>${m.overdue > 0 ? `<strong>${e(String(m.overdue))}</strong>` : "0"}</dd></div>
     </dl>
-    <table><caption>Delivery attempts in the last 24 hours</caption><thead><tr><th scope="col">Sent</th><th scope="col">Failed</th><th scope="col">Not sent</th><th scope="col">Suppressed</th></tr></thead>
-      <tbody><tr><td>${a.sent}</td><td>${a.failed > 0 ? `<strong>${a.failed}</strong>` : "0"}</td><td>${a.not_sent}</td><td>${a.suppressed}</td></tr></tbody></table>
+    <div class="directory-table"><table><caption>Delivery attempts in the last 24 hours</caption><thead><tr><th scope="col">Sent</th><th scope="col">Failed</th><th scope="col">Not sent</th><th scope="col">Suppressed</th></tr></thead>
+      <tbody><tr><td>${a.sent}</td><td>${a.failed > 0 ? `<strong>${a.failed}</strong>` : "0"}</td><td>${a.not_sent}</td><td>${a.suppressed}</td></tr></tbody></table></div>
     <p>Some failed attempts are tried again, up to the retry limit; one with no address is not. Not sent means this environment does not send email or delivery is not set up. Suppressed means the person turned that email off or it was no longer needed. An email with no address counts as failed. <a class="text-link" href="/admin/outbox">Email messages</a></p>
     <p><a class="text-link" href="/platform/integrations">Integrations</a></p></main>`;
 }

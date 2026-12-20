@@ -76,14 +76,14 @@ function render(v: PlatformEventsView): string {
   const sinks = v.sinks.map(s => `<tr><th scope="row">${e(s.name)}</th><td>${s.enabled ? "On" : "<strong>Off</strong>"}</td><td><a class="text-link" href="/platform/integrations/${e(s.integration)}">${e(s.integration)}</a></td></tr>`).join("");
   const preview = v.preview ? `<section aria-labelledby="preview-title"><h2 id="preview-title">Preview: ${e(v.preview.event)}</h2>
     <p>A made-up event run through the bus as it is now. Nothing was sent.</p>
-    <table><caption>What the event would carry</caption><thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead><tbody>${Object.entries(v.preview.payload).map(([k, x]) => `<tr><th scope="row"><code>${e(k)}</code></th><td><code>${e(String(x))}</code></td></tr>`).join("")}</tbody></table>
-    <table><caption>What each service did with it</caption><thead><tr><th scope="col">Service</th><th scope="col">Result</th></tr></thead><tbody>${v.preview.sinks.map(s => `<tr><th scope="row">${e(v.sinks.find(x => x.id === s.sink)?.name ?? s.sink)}</th><td>${e(OUTCOME_LABELS[s.outcome])}</td></tr>`).join("")}</tbody></table>
+    <div class="directory-table"><table><caption>What the event would carry</caption><thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead><tbody>${Object.entries(v.preview.payload).map(([k, x]) => `<tr><th scope="row"><code>${e(k)}</code></th><td><code>${e(String(x))}</code></td></tr>`).join("")}</tbody></table></div>
+    <div class="directory-table"><table><caption>What each service did with it</caption><thead><tr><th scope="col">Service</th><th scope="col">Result</th></tr></thead><tbody>${v.preview.sinks.map(s => `<tr><th scope="row">${e(v.sinks.find(x => x.id === s.sink)?.name ?? s.sink)}</th><td>${e(OUTCOME_LABELS[s.outcome])}</td></tr>`).join("")}</tbody></table></div>
     <p><a class="text-link" href="${PLATFORM_EVENTS_PATH}">Back to events</a></p></section>` : "";
   const events = v.events.map(x => `<li><a class="text-link" href="${e(previewLink(x))}">${e(x)}</a></li>`).join("");
   return `<main id="main" class="profile-main"><h1>Events</h1>
     <p class="status-warn" role="status">Analytics is off. No event leaves StudentHub until the owner decides which analytics service, if any, is kept, and how consent works.</p>
     ${preview}
-    <table><caption>Analytics services</caption><thead><tr><th scope="col">Service</th><th scope="col">State</th><th scope="col">Integration</th></tr></thead><tbody>${sinks}</tbody></table>
+    <div class="directory-table"><table><caption>Analytics services</caption><thead><tr><th scope="col">Service</th><th scope="col">State</th><th scope="col">Integration</th></tr></thead><tbody>${sinks}</tbody></table></div>
     <h2>Consent</h2><p>No event is sent about a person or company without their analytics consent record. StudentHub has no consent records yet, so no event would be sent even with a service on.</p>
     <h2>What an event may carry</h2><ul>${v.allowedFields.map(f => `<li><code>${e(f)}</code></li>`).join("")}</ul>
     <h2>Refused by name</h2><p>An event with any of these fields, or any field not listed above, is refused before any service sees it.</p><ul>${v.forbiddenFields.map(f => `<li><code>${e(f)}</code></li>`).join("")}</ul>
