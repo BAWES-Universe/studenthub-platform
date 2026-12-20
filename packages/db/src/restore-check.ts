@@ -1,6 +1,6 @@
 import pg from "pg";
 
-export interface RestoreCheckOptions { scratchSuffix?: string | readonly string[]; now?: () => Date }
+export interface RestoreCheckOptions { scratchSuffix?: string | readonly string[]; now?: () => Date; /** The application name for both pools (a caller such as the X-4 drill passes its run name). */ applicationName?: string }
 export interface CountCheck { table: string; sourceCount: number; restoredCount: number; matches: boolean }
 export interface IntegrityCheck { table: string; constraint: string; ok: boolean }
 export interface SequenceCheck { table: string; constraint: string; ok: boolean }
@@ -108,8 +108,13 @@ export async function checkRestore(sourceUrl: string, restoredUrl: string, optio
   validateTargets(sourceUrl, restoredUrl, options.scratchSuffix);
   const clock = options.now ?? (() => new Date());
   const started = clock();
-  const source = new pg.Pool({ connectionString: sourceUrl, max: 1, options: "-c default_transaction_read_only=on" });
-  const restored = new pg.Pool({ connectionString: restoredUrl, max: 1 });
+  const named = options.applicationName ? { application_name: options.applicationName } : {};
+  const source = new pg.Pool({ connectionString: sourceUrl, max: 1, options: "-c default_transaction_read_only=on", ...named });
+  const restored = new pg.Pool({ connectionString: restoredUrl, max: 1, ...named });
+  // An idle client the server ends (a drill dropping its scratch database, an operator's terminate) must not be an
+  // uncaught error: the pool drops it and the next query, if any, connects again.
+  source.on("error", () => undefined);
+  restored.on("error", () => undefined);
   try {
     const [sourceTables, restoredTables] = await Promise.all([tables(source), tables(restored)]);
     const readOnly = await source.query<{ default_transaction_read_only: string }>("SHOW default_transaction_read_only");

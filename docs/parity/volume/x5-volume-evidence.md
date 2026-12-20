@@ -43,6 +43,8 @@ one synthetic run of it on a local machine. It names the pages that run found sl
    - It refuses any `DATABASE_URL` host other than localhost, 127.0.0.1, ::1 (bracketed or not) or the CI service name
      `postgres`. The pg driver also connects to a `host` query parameter, so the guard also refuses a `host`
      parameter that is not a unix socket directory, any `hostaddr`, and an empty host (which falls back to PGHOST).
+   - It refuses an iteration count that is not a whole number of at least 1, a warmup that is not a whole number of
+     at least 0, and a scale the plan can't seed, all before it creates a database.
    - `--after-seed` runs extra SQL before measuring, for example a candidate index. A report from such a run says at
      its top that it is not the plain measurement.
 

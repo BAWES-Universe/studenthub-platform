@@ -6,7 +6,7 @@ import pg from "pg";
 import { runMigrations } from "@studenthub/db";
 import { LEGACY_TOTAL_ROWS, legacyVolumePlan, type VolumePlan } from "./plan.js";
 import { seedVolume, type SeedResult } from "./seed.js";
-import { measurePages, type RouteResult } from "./measure.js";
+import { assertSampleCounts, measurePages, type RouteResult } from "./measure.js";
 
 /**
  * npm run build && node dist/tools/volume/src/run.js [--scale 1] [--iterations 30] [--warmup 3] [--out volume-report] [--after-seed SQL]...
@@ -53,6 +53,9 @@ export function assertLocalDatabase(base: string): void {
 export async function runVolume(base: string, options: { scale?: number; iterations?: number; warmup?: number; afterSeed?: readonly string[]; log?: (line: string) => void } = {}): Promise<VolumeReport> {
   const scale = options.scale ?? 1, iterations = options.iterations ?? 30, warmup = options.warmup ?? 3, log = options.log ?? (() => undefined);
   assertLocalDatabase(base);
+  // Checked before the database is created, so a bad count or scale never leaves work behind.
+  assertSampleCounts({ iterations, warmup });
+  const plan = legacyVolumePlan(scale);
   const name = `volume_x5_${process.pid}_${randomBytes(6).toString("hex")}`;
   const at = (database: string) => { const u = new URL(base); u.pathname = `/${database}`; return u.toString(); };
   const admin = new pg.Client({ connectionString: base });
@@ -68,7 +71,6 @@ export async function runVolume(base: string, options: { scale?: number; iterati
     try {
       const quiet = console.log; console.log = () => undefined;
       try { await runMigrations(pool); } finally { console.log = quiet; }
-      const plan = legacyVolumePlan(scale);
       log(`seeding ${name} at scale ${scale}`);
       seed = await seedVolume(pool, plan, log);
       postgres = (await pool.query<{ v: string }>("SELECT current_setting('server_version') AS v")).rows[0]!.v;
