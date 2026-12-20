@@ -279,3 +279,39 @@ test("dry run: a write refuses orphans and holds a changed row as a conflict, na
     await h.close();
   }
 });
+
+test("dry run, M-7 deletions: rows a complete write imported that legacy later hard-deletes are reported as vanished by legacy id, kept as they are, and end the run incomplete", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  let sources = legacy(c, r);
+  const h = await harness(db, () => sources);
+  try {
+    assert.equal((await h.run("keycheck")).exit, 0);
+    const first = await h.run("plan");
+    const complete = await h.run("write", { M4_EXPECTED_PLAN: first.receipt.plan! });
+    assert.deepEqual([complete.exit, complete.receipt.status], [0, "ok"]);
+    assert.ok(Object.values(complete.receipt.vanished!).every((n) => n === 0), "a first write finds nothing gone");
+    const imported = await idMapRows(pool);
+    const stores = async () => (await pool.query("SELECT s::text AS row FROM organization_stores s ORDER BY 1")).rows.map((x) => x.row);
+    const snapshots = async () => (await pool.query("SELECT s::text AS row FROM legacy_candidate_snapshots s ORDER BY 1")).rows.map((x) => x.row);
+    const [storesBefore, peopleBefore] = [await stores(), await snapshots()];
+
+    // Legacy hard-deletes store B and the live candidate; a soft-deleted row is still read, so it is not gone.
+    sources = legacy(c, r);
+    sources.store = sources.store.filter((s) => s.store_id !== c + 1);
+    sources.candidate = sources.candidate.filter((p) => p.candidate_id !== c);
+    for (const run of [1, 2]) {
+      const plan = await h.run("plan");
+      const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
+      assert.deepEqual([write.exit, write.receipt.status, write.receipt.code], [3, "incomplete", undefined], `run ${run}: vanished rows end the run incomplete`);
+      assert.deepEqual(Object.fromEntries(Object.entries(write.receipt.vanished!).filter(([, n]) => n > 0)), { store: 1, candidate: 1 }, `run ${run}: counts per step`);
+      assert.deepEqual([(write.report() as unknown as { vanished: Record<string, string[]> }).vanished.store, (write.report() as unknown as { vanished: Record<string, string[]> }).vanished.candidate], [[String(c + 1)], [String(c)]], `run ${run}: the private report names them`);
+      assert.ok(write.report().steps.every((s) => s.write!.conflicts.length === 0 && Object.keys(s.write!.refused).length === 0), `run ${run}: nothing else is held`);
+      assert.deepEqual(await idMapRows(pool), imported, `run ${run}: the id map is unchanged`);
+      assert.deepEqual([await stores(), await snapshots()], [storesBefore, peopleBefore], `run ${run}: the store and the person snapshot are kept as they were`);
+    }
+    for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r) && !f.text.includes(String(c)), `${f.name} carries no legacy id`);
+  } finally {
+    await h.close();
+  }
+});
