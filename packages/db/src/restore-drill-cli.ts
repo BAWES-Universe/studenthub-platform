@@ -68,6 +68,8 @@ async function main(): Promise<void> {
       console.error(`restore drill reconcile: ${scratchName} does not carry run ${reconcile}'s marker, so it was left alone (it may be another run's, it may have existed before, or the run stopped between creating and marking it). Do not drop it on this evidence.`);
     } else if (result.scratch === "drop_blocked") {
       console.error(`restore drill reconcile: ${scratchName} is this run's, but another session is using it, so it was not dropped. Find out whose session it is before trying again.`);
+    } else if (result.scratch === "locked") {
+      console.error(`restore drill reconcile: another reconcile or drill is working on ${scratchName}; try again once it has finished.`);
     } else if (result.scratch === "changed") {
       console.error(`restore drill reconcile: ${scratchName} changed between the ownership check and the drop, so it was left alone.`);
     }
