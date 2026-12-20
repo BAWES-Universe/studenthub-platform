@@ -130,7 +130,8 @@ test("VOLUME_LOCAL_ONLY refuses a database server that is not local or CI, befor
 
 test("VOLUME_SAMPLE_COUNTS refuses zero, fractional or non-numeric sample counts before creating a database or starting the gateway", async () => {
   // Port 1 has no server: a run that got as far as connecting would fail with ECONNREFUSED instead.
-  const nowhere = "postgres://synthetic:synthetic@localhost:1/synthetic";
+  // An IPv4 literal, because "localhost" can resolve to ::1 and 127.0.0.1, and Node then rejects with an AggregateError whose message is empty.
+  const nowhere = "postgres://synthetic:synthetic@127.0.0.1:1/synthetic";
   for (const iterations of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
     await assert.rejects(runVolume(nowhere, { iterations }), /iterations must be a whole number of at least 1/, `the run refuses iterations ${iterations}`);
     await assert.rejects(measurePages(nowhere, { iterations }), /iterations must be a whole number of at least 1/, `measuring refuses iterations ${iterations}`);
