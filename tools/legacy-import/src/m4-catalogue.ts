@@ -109,7 +109,8 @@ function truthy(value: unknown): boolean {
 
 const LEGACY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
-function legacyId(value: unknown): string | null {
+/** The catalogue mapper's id rule; M-7 deletion checks normalise legacy ids with it too. */
+export function legacyId(value: unknown): string | null {
   const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : typeof value === "string" ? value.trim() : null;
   return text !== null && LEGACY_ID.test(text) ? text : null;
 }

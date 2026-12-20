@@ -54,7 +54,8 @@ type Row = Readonly<Record<string, unknown>>;
 
 const UUID_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
-function integerId(value: unknown): string | null {
+/** The store mapper's id rule; M-7 deletion checks normalise legacy ids with it too. */
+export function integerId(value: unknown): string | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? String(value)
     : typeof value === "string" && /^[1-9][0-9]{0,17}$/.test(value.trim()) ? value.trim() : null;
 }

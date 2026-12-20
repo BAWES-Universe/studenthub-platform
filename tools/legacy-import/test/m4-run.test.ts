@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { M4_SOURCES, readM4Sources, receiptSafe, runM4, sourceSql, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
+import { M4_ID_MAPPED, M4_SOURCES, readM4Sources, vanishedFromLegacy, receiptSafe, runM4, sourceSql, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
 import { errorCode, receipt } from "../src/m4-cli.js";
 import { bind } from "../src/twin/staging.js";
 
@@ -106,4 +106,34 @@ test("the run reads M-1's people and contact columns through the same allowlist,
   for (const column of ["candidate_password_hash", "candidate_iban", "candidate_auth_key", "candidate_password_reset_token"]) {
     assert.ok(!(M4_SOURCES.candidate as readonly string[]).includes(column), column);
   }
+});
+
+test("M-7 deletions match legacy ids by each mapper's own id rule: padded ids are present, ids legacy no longer has or that fail the rule are vanished", () => {
+  const src = sources();
+  const rows = {
+    ...src,
+    mall: [{ mall_uuid: " m-1 " }],
+    company: [{ company_id: " 7" }, { company_id: "x" }],
+    store: [{ store_id: "1 " }, { store_id: 2 }],
+    company_contact: [{ company_contact_uuid: "\tl-1 " }],
+    candidate: [{ candidate_id: " 31 " }, { candidate_id: "007" }],
+  } as M4Sources;
+  const mapped = [
+    { legacyTable: "mall", entity: "catalogue_item", legacyId: "m-1" },
+    { legacyTable: "company", entity: "organization", legacyId: "7" },
+    { legacyTable: "company", entity: "organization", legacyId: "x" },
+    { legacyTable: "store", entity: "organization_store", legacyId: "1" },
+    { legacyTable: "store", entity: "organization_store", legacyId: "2" },
+    { legacyTable: "store", entity: "organization_store", legacyId: "3" },
+    { legacyTable: "company_contact", entity: "company_contact", legacyId: "l-1" },
+    { legacyTable: "candidate", entity: "person_snapshot", legacyId: "31" },
+    { legacyTable: "candidate", entity: "person_snapshot", legacyId: "7" },
+  ];
+  const out = vanishedFromLegacy(rows, mapped);
+  assert.deepEqual(Object.keys(out).sort(), Object.keys(M4_ID_MAPPED).sort());
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(out).filter(([, ids]) => ids.length > 0)),
+    // "x" fails the company rule and "007" the person rule, so neither makes a mapped id present; store 3 is gone.
+    { company: ["x"], store: ["3"], candidate: ["7"] },
+  );
 });
