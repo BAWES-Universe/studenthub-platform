@@ -4574,6 +4574,7 @@
     "Velocity: a board read answered with a 5xx is asked again twice at most, and a write never",
     "Velocity A3: a queue that keeps the installed dispatch_scope and appends cards installs even when installed cards landed",
     "Velocity A3: an install main has ready holds new card starts until the host is idle, then installs and carries the installed claims over",
+    "Velocity A3: an install interrupted in its carry reuses a complete carried claim and fails closed on any other",
     "SHU71_SNAPSHOT_GIT_CAUSE: a failed snapshot step is held by its code with git's own last line",
     "SHU71_TMP_FLOOR: a launch needs room to publish, and an armed activation never depends on it",
     "SHU71_LANE_WRITERS: an armed pair carries each lane writer, and the selected lane names its own",
@@ -4734,7 +4735,7 @@
     "M15 W5: timer-install puts each card worker's timer on the host with its state directories and resident drop-ins; timer-remove takes them all off",
     "M15 W5: auto --worker N runs as card worker N, and a worker the config turns off skips",
     "M15 W5: no card run starts while the install lock is held",
-    "M15 W5: a card run never takes over an install lock whose holder died, and says so",
+    "M15 W5: a card run never takes over an install lock whose holder died; the timer start recovers it first and fails closed when it cannot check the host",
     "M15 W4: a landing lock whose holder died is taken over under a takeover marker, and a lock that changed hands or a takeover under way is left alone",
     "M15: a card a person merged at the head a landing updated it to counts as landed when that head holds the passed blobs, and not otherwise",
     "M15: with two workers a landing repair runs at the head a landing updated the pull request to, beside the other worker's run, which passes the live round over",
@@ -5005,6 +5006,18 @@
     "M16 Q7: a test file a runtime module imports is never a queue's to change",
     "M15 W5: a self-install holds the host-wide install lock, never takes another worker's, and keeps it with the run lock",
     "M15 W5: an install lock whose holder died is never taken over, and one whose kept reason could not be written stands the same way",
+    "install lock recovery: only a numeric pid that is gone is a dead holder",
+    "install lock recovery: an install that died mid-way is rolled back from its journal, R is put back, and N may install once more",
+    "install lock recovery: a VERIFIED receipt at N whose plan never ran is put back to R the same way",
+    "install lock recovery: N that dies a second time is not tried again",
+    "install lock recovery: an install that died before its claim leaves the host as it was, which is checked before the lock goes",
+    "install lock recovery: a busy host or a lock that changed is left for a later start",
+    "install lock recovery fails closed: a failed install that kept its pid, a rollback or restore that fails, a recovery that died",
+    "install lock recovery: the timer start recovers before anything else and runs no card",
+    "install lock recovery: the timer start takes over the run lock a dead install left with the install lock, and leaves any other run lock to the run gate",
+    "install lock recovery: a takeover that cannot be published keeps the old holder and pauses, and a lock that cannot be removed is not called recovered",
+    "install lock recovery: a report says the host state is not known when the dead install's claim could not be told",
+    "install lock recovery: the timer command exits 0 when recovered and nonzero when it failed closed",
     "SHU-322 mutation M30 install an owner-only path",
     "SHU-322 mutation M31 let code change the self-install policy",
     "SHU-322 mutation M32 read the policy from main",
@@ -5036,6 +5049,9 @@
     "SHU-322 mutation M58 tell an install lock whose holder died from a live one",
     "SHU-322 mutation M59 install while a run is still reporting",
     "SHU-322 mutation M60 ask a carried card to prepare",
+    "SHU-322 mutation M61 skip a claim already at N without reusing or reading it",
+    "SHU-322 mutation M62 reuse any claim already at N",
+    "SHU-322 mutation M63 write the carried claim in place",
     "Disk D1: a finished run clone older than two days goes; a recent one stays",
     "Disk D2: a clone whose git directory changed recently stays, however old the directory itself",
     "Disk D3: a clone whose preparation lock is held stays, in any worker's state folder",
@@ -33600,6 +33616,10 @@
       "capabilities": []
     },
     {
+      "name": "Velocity A3: an install interrupted in its carry reuses a complete carried claim and fails closed on any other",
+      "capabilities": []
+    },
+    {
       "name": "SHU71_SNAPSHOT_GIT_CAUSE: a failed snapshot step is held by its code with git's own last line",
       "capabilities": [
         {
@@ -34580,7 +34600,7 @@
       "capabilities": []
     },
     {
-      "name": "M15 W5: a card run never takes over an install lock whose holder died, and says so",
+      "name": "M15 W5: a card run never takes over an install lock whose holder died; the timer start recovers it first and fails closed when it cannot check the host",
       "capabilities": []
     },
     {
@@ -35688,6 +35708,54 @@
       "capabilities": []
     },
     {
+      "name": "install lock recovery: only a numeric pid that is gone is a dead holder",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: an install that died mid-way is rolled back from its journal, R is put back, and N may install once more",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a VERIFIED receipt at N whose plan never ran is put back to R the same way",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: N that dies a second time is not tried again",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: an install that died before its claim leaves the host as it was, which is checked before the lock goes",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a busy host or a lock that changed is left for a later start",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery fails closed: a failed install that kept its pid, a rollback or restore that fails, a recovery that died",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: the timer start recovers before anything else and runs no card",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: the timer start takes over the run lock a dead install left with the install lock, and leaves any other run lock to the run gate",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a takeover that cannot be published keeps the old holder and pauses, and a lock that cannot be removed is not called recovered",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: a report says the host state is not known when the dead install's claim could not be told",
+      "capabilities": []
+    },
+    {
+      "name": "install lock recovery: the timer command exits 0 when recovered and nonzero when it failed closed",
+      "capabilities": []
+    },
+    {
       "name": "SHU-322 mutation M30 install an owner-only path",
       "capabilities": []
     },
@@ -35809,6 +35877,18 @@
     },
     {
       "name": "SHU-322 mutation M60 ask a carried card to prepare",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-322 mutation M61 skip a claim already at N without reusing or reading it",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-322 mutation M62 reuse any claim already at N",
+      "capabilities": []
+    },
+    {
+      "name": "SHU-322 mutation M63 write the carried claim in place",
       "capabilities": []
     },
     {
