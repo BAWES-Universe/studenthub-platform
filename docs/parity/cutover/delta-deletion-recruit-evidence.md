@@ -79,8 +79,11 @@ It uses the strict classifier. A kill means exit 1 and exactly one failing test,
 
 Before any mutant, each journey passes alone unmutated (exit 0, `# pass 1`, nothing left to sweep), and then the whole suite passes (`# pass 14`). The controls:
 - a suite whose `before()` fails is a hook failure, never a kill;
-- a journey that hangs once its database and directory exist is killed with SIGKILL at 30 s, reaped, and swept;
-- the sweep spares databases a `LIKE` pattern would take, and an idle session on one of them: another run's database, `rdltx<token>_...` and `rdlt_<token>x_...`.
+- a journey that hangs once its database and directory exist is killed with SIGKILL at 30 s, reaped, and swept. While it runs, the script records that it saw both the run's database and an `rdlt-<token>-` directory, and the control fails unless both were seen, so the sweep is shown removing real leftovers;
+- the sweep spares databases a `LIKE` pattern would take, and an idle session on one of them: another run's database, `rdltx<token>_...` and `rdlt_<token>x_...`;
+- two interruption controls run a copy of the script under a scope of its own. One is sent SIGTERM right after it writes a mutant; the other gets SIGINT while a mutant's child holds its database. Each copy must print that it stopped cleanly and exit 143 or 130. Afterwards every mutated module and the suite hold their original bytes, and no database or temporary directory is left under the scope.
+
+On SIGINT or SIGTERM the script stops starting work, restores the module it has mutated, kills and reaps every child's process group, and sweeps every run it started. It exits 130 or 143 when all of that worked, and 1 when anything was left behind.
 
 A local run killed 9 of 9 mutants, and the restored suite passed 14 of 14. Each mutant is applied in the build only:
 
