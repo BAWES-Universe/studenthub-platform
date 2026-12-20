@@ -16,6 +16,7 @@ This is synthetic evidence that the Operations, Statistics (with the firing hit 
    - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`. The browser carries them as the `__Host-studenthub_session` cookie.
    - **Database scope:** the run gets a database of its own (`helpers/isolated-import-database`, prefix `comms_reports_browser_`).
      - It is created on a loopback PostgreSQL server only, and proven fresh before use.
+     - The loopback rule is checked before the first connection by `tools/browser-acceptance/src/loopback-database.ts`, on the endpoint the driver would really use: the URL host must be localhost, 127.0.0.1 or ::1, the URL may set no query parameter but `sslmode` (so no `?host=`, `?hostaddr=`, `?port=` or `?service=` override), PGHOST and PGHOSTADDR must be unset or loopback, and PGSERVICE and PGSERVICEFILE must be unset. `dist/tools/browser-acceptance/test/loopback-database.test.js` covers each refusal. It also runs the ID cards runner as an awaited async child against a listener that counts connections on the test's own event loop: a control run with an allowed URL naming the listener connects and the counter rises, then runs with a `?host=` override and with PGSERVICE set are refused by the guard with zero connections counted.
      - It is migrated, then used by the gateway and the fixture.
      - It is dropped at the end. The drop is registered before the database is created.
    - **People:** these all hold their grant on `root`:

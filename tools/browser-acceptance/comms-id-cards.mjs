@@ -1,0 +1,324 @@
+/**
+ * ID cards and certificates in a real browser: A-04 /workspace/id-cards (needs a card, batch issue, issued cards) with the
+ * person's own /profile/id-card, and C-16 /profile/certificates (the list and one certificate) with the staff view
+ * /workspace/certificates?person=. PDF bytes are left to the acceptance suites; here a PDF link must answer 200 as a PDF.
+ *
+ * Real Chromium (the Playwright pin) drives the real gateway (createRuntimeLoginFromEnv -> createGatewayServer) over
+ * HTTPS with a disposable CA (prepare-tls.mjs), backed by a database of its own on a loopback PostgreSQL server
+ * (helpers/isolated-import-database: created fresh, migrated, dropped afterwards). Synthetic data only; the run stays on
+ * fixed dates. Screenshots and evidence.json are written; no cookies, session values, HTML, traces or HAR are
+ * recorded. TLS verification stays on. This is synthetic evidence for the pages in a browser, not release verification.
+ *
+ * Env: COMMS_BROWSER_DATABASE_URL (or DATABASE_URL), BROWSER_ACCEPTANCE_TLS_CERT and _KEY (and HOME with the CA trusted,
+ * as prepare-tls.mjs sets), COMMS_ID_CARDS_BROWSER_ARTIFACTS (default artifacts/comms-id-cards-browser-acceptance). The
+ * pinned Chromium is required; only COMMS_BROWSER_EXECUTABLE (a local run with another Chromium build) lifts the pin,
+ * and the evidence says so.
+ */
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const root = process.cwd();
+const output = path.resolve(process.env.COMMS_ID_CARDS_BROWSER_ARTIFACTS || "artifacts/comms-id-cards-browser-acceptance");
+const TAG = `ic${randomUUID().slice(0, 8)}`;
+// Display names take letters only, so the names carry the tag spelled in letters.
+const WORD = `w${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
+const ID_CARDS = "/workspace/id-cards", OWN_CARD = "/profile/id-card", OWN_CERTS = "/profile/certificates", STAFF_CERTS = "/workspace/certificates";
+const COMPANY = "Al Sultan General Trading Company", STORE = "The Avenues, Phase Four", OLD_STORE = "Marina Mall, Salmiya";
+const LAYOUTS = ["id-cards-needs", "id-cards-issued", "own-card", "own-certificates", "own-certificate", "staff-certificates", "staff-certificate"];
+const names = [
+  ...[390, 1280].flatMap((width) => LAYOUTS.map((label) => `${label}-layout-${width}`)),
+  "issue-batch", "issue-keyboard", "own-card", "own-certificates-to-detail", "staff-certificates-to-detail", "refused-not-found",
+];
+const evidence = {
+  schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
+  pinnedChromium: null, startedAt: new Date().toISOString(), cases: names.map((name) => ({ name, status: "NOT_RUN" })),
+  policy: "Synthetic data only. No cookies, session values, HTML dumps, traces or HAR recorded. TLS verification enabled.",
+};
+const cleanups = [];
+let browser;
+const report = async () => {
+  await mkdir(output, { recursive: true });
+  evidence.finishedAt = new Date().toISOString();
+  // A blocker or a cleanup failure makes the whole run invalid, whatever the cases say: evidence.json records it as
+  // valid: false, and the Markdown says so first.
+  const invalid = [evidence.blocker && `Blocker: ${evidence.blocker}`, evidence.cleanupFailure && `Cleanup failure: ${evidence.cleanupFailure}`].filter(Boolean);
+  evidence.valid = invalid.length === 0;
+  await writeFile(path.join(output, "evidence.json"), JSON.stringify(evidence, null, 2) + "\n");
+  const lines = evidence.cases.map((c) => `- ${c.status} ${c.name}${c.screenshot ? ` (${c.screenshot})` : ""}${c.error ? `: ${c.error}` : ""}`);
+  const verdict = invalid.length ? `**Run invalid.** ${invalid.join(" ")}\n\n` : "";
+  await writeFile(path.join(output, "evidence.md"), `# ID cards and certificates browser acceptance\n\n${verdict}Candidate ${evidence.candidateSha}, Chromium ${evidence.chromiumVersion} (pinned: ${evidence.pinnedChromium}).\n\n${lines.join("\n")}\n`);
+};
+
+
+try {
+  evidence.candidateSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  if (process.env.BROWSER_ACCEPTANCE_SHA) assert.equal(evidence.candidateSha, process.env.BROWSER_ACCEPTANCE_SHA, "the checkout is the requested candidate");
+  if (process.argv.includes("--initialize-report")) { evidence.blocker = "Browser execution has not started; see the workflow steps."; await report(); process.exit(0); }
+
+  const require = createRequire(import.meta.url);
+  evidence.playwrightVersion = JSON.parse(await readFile(require.resolve("playwright/package.json"), "utf8")).version;
+  const manifest = JSON.parse(await readFile(path.join(path.dirname(require.resolve("playwright-core/package.json")), "browsers.json"), "utf8"));
+  evidence.expectedChromiumVersion = manifest.browsers.find((b) => b.name === "chromium").browserVersion;
+  const { chromium } = await import("playwright");
+  const { createOrganization, createPrincipal } = await import("@studenthub/contracts");
+  const { PostgresAuthzStore, PostgresLoginStore } = await import("@studenthub/db");
+  const { createRuntimeLoginFromEnv } = await import("../../dist/apps/gateway/src/login-runtime.js");
+  const { createGatewayServer } = await import("../../dist/apps/gateway/src/index.js");
+  const { isolatedImportDatabase } = await import("../../dist/packages/db/test/helpers/isolated-import-database.js");
+
+  // The database: a fresh one of this run's own, on a loopback server only.
+  const base = process.env.COMMS_BROWSER_DATABASE_URL || process.env.DATABASE_URL;
+  assert.ok(base, "COMMS_BROWSER_DATABASE_URL (a disposable loopback PostgreSQL) is required");
+  // The effective endpoint, not only the authority: no ?host=/?hostaddr=/service override, no PGHOST elsewhere.
+  const { assertLoopbackDatabase } = await import("../../dist/tools/browser-acceptance/src/loopback-database.js");
+  assertLoopbackDatabase(base);
+  const log = console.log; console.log = () => {};
+  // The drop is registered the moment the helper hands it over (before CREATE DATABASE), so a failed migration or setup
+  // still drops the database.
+  let db;
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(drop), "comms_id_cards_browser_"); } finally { console.log = log; }
+  const pool = db.pool, authz = new PostgresAuthzStore(pool);
+  const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
+  cleanups.push(() => logins.close?.());
+  await authz.upsertOrganization(createOrganization({ id: "root", name: "StudentHub" }));
+
+  // The gateway over HTTPS on localhost, with the disposable certificate.
+  const certPath = process.env.BROWSER_ACCEPTANCE_TLS_CERT, keyPath = process.env.BROWSER_ACCEPTANCE_TLS_KEY;
+  assert.ok(certPath && keyPath, "BROWSER_ACCEPTANCE_TLS_CERT and BROWSER_ACCEPTANCE_TLS_KEY are required (prepare-tls.mjs)");
+  let gateway;
+  const server = createServer({ cert: await readFile(certPath), key: await readFile(keyPath) }, (req, res) => gateway.emit("request", req, res));
+  cleanups.push(async () => { server.closeAllConnections(); if (server.listening) await new Promise((resolve) => server.close(resolve)); });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "localhost", resolve); });
+  const baseURL = `https://localhost:${server.address().port}`;
+  const runtime = createRuntimeLoginFromEnv({
+    DATABASE_URL: db.own(db.url), OIDC_ISSUER: "https://synthetic-provider.invalid", OIDC_CLIENT_ID: "synthetic-id-cards-browser",
+    OIDC_CLIENT_SECRET: "synthetic-unused-not-a-provider-credential", OIDC_CALLBACK_URL: `${baseURL}/login/callback`,
+    OIDC_AUTHORIZATION_URL: "https://synthetic-provider.invalid/authorize", OIDC_TOKEN_URL: "https://synthetic-provider.invalid/token",
+    OIDC_JWKS_URL: "https://synthetic-provider.invalid/jwks", LOGIN_ALLOWED_RETURN_URLS: `${baseURL}/workspace`,
+  });
+  assert.ok(runtime, "the complete runtime is constructed");
+  cleanups.push(() => runtime.close());
+  gateway = createGatewayServer(undefined, undefined, undefined, runtime.application);
+
+  // People: operator staff, three people working at the fixture store (Alia also worked at another store before), and
+  // Zed, a candidate never placed.
+  const principal = async (prefix, name) => {
+    const id = `${TAG}-${prefix}-${randomUUID()}`;
+    await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` }));
+    if (name) await pool.query("INSERT INTO person_profiles(principal_id,display_name,display_name_written_at) VALUES($1,$2,now())", [id, name]);
+    return id;
+  };
+  const persona = async (prefix, name, grants = []) => {
+    const id = await principal(prefix, name);
+    if (grants.length) await authz.grantMany(id, grants);
+    const session = (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
+    await logins.sessions.put({ id: session, personId: id });
+    return { id, name, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
+  };
+  const staff = await persona("staff", undefined, [{ orgId: "root", role: "staff", scope: "subtree" }]);
+  const alia = await persona("alia", `Alia ${WORD}`), faris = await persona("faris", `Faris ${WORD}`), omar = await persona("omar", `Omar ${WORD}`);
+  const zed = await persona("zed", `Zed ${WORD}`, [{ orgId: "root", role: "candidate", scope: "self" }]);
+  const org = `${TAG}-org-${randomUUID()}`, store = randomUUID(), oldStore = randomUUID();
+  await authz.upsertOrganization(createOrganization({ id: org, name: "Sultan Legal Name", parentOrgId: "root" }));
+  await pool.query("INSERT INTO organization_profiles(org_id,name_en) VALUES($1,$2)", [org, COMPANY]);
+  for (const [id, name] of [[store, STORE], [oldStore, OLD_STORE]]) await pool.query("INSERT INTO organization_stores(id,org_id,name,created_by_ref,updated_by_ref) VALUES($1,$2,$3,$4,$4)", [id, org, name, "a".repeat(64)]);
+  // Fixed dates, so nothing depends on the day of the run: the current assignments started in 2025 and are open.
+  const assign = async (person, storeId, start, end) => {
+    const id = randomUUID();
+    await pool.query(`INSERT INTO work_assignments(id,person_principal_id,org_id,store_id,contract_resolution,start_date,end_date,source,created_by)
+      VALUES($1,$2,$3,$4,'{}',$5,$6,'staff',$7)`, [id, person.id, org, storeId, start, end, staff.id]);
+    return id;
+  };
+  const aliaOld = await assign(alia, oldStore, "2025-01-05", "2025-03-20");
+  const aliaNow = await assign(alia, store, "2025-06-01", null);
+  await assign(faris, store, "2025-07-01", null);
+  await assign(omar, store, "2025-08-01", null);
+
+  const executablePath = process.env.COMMS_BROWSER_EXECUTABLE;
+  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : { channel: "chromium" }) });
+  cleanups.push(() => browser.close());
+  evidence.chromiumVersion = browser.version();
+  evidence.pinnedChromium = !executablePath;
+  if (!executablePath) assert.equal(evidence.chromiumVersion, evidence.expectedChromiumVersion, "the installed Chromium is the pinned one");
+
+  const contexts = new Set();
+  const open = async (who, width = 1280) => {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: "block" });
+    contexts.add(context);
+    await context.addCookies([who.cookie]);
+    return context;
+  };
+  const visit = async (context, route) => {
+    const page = await context.newPage();
+    const response = await page.goto(baseURL + route);
+    return { page, status: response.status() };
+  };
+  /** Follows `trigger` (a click or a key press) and returns the status of the document it lands on. */
+  const follow = async (page, trigger) => { const [response] = await Promise.all([page.waitForNavigation(), trigger()]); return response.status(); };
+  const where = (page) => { const url = new URL(page.url()); return decodeURIComponent(url.pathname + url.search); };
+  const noOverflow = async (page) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "no horizontal overflow of the document");
+  const shot = async (page, name) => { await page.screenshot({ path: path.join(output, `${name}.png`), fullPage: true, animations: "disabled" }); return `${name}.png`; };
+  const tableRows = (page, caption) => page.locator("table", { has: page.locator("caption", { hasText: caption }) }).locator("tbody tr");
+  const run = async (name, work) => {
+    const entry = evidence.cases.find((c) => c.name === name);
+    try { Object.assign(entry, (await work()) ?? {}); entry.status = "PASS"; }
+    catch (error) { entry.status = "FAIL"; entry.error = String(error?.message ?? error).split("\n")[0].slice(0, 300); }
+    finally { for (const context of contexts) await context.close().catch(() => {}); contexts.clear(); }
+  };
+  await mkdir(output, { recursive: true });
+
+  const pdfAnswer = async (page, href) => { const r = await page.request.get(new URL(href, page.url()).href); return [r.status(), r.headers()["content-type"]]; };
+  const layout = async (page, heading, label) => {
+    await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
+    await noOverflow(page);
+    // The shared page margin: the heading does not touch the screen's left edge.
+    assert.ok(await page.getByRole("heading", { level: 1 }).evaluate((h) => h.getBoundingClientRect().left >= 16), "the page keeps its margin");
+    // No word is broken mid-word: every word in a table heading or cell, or a field list, stays on one line, even
+    // where the cell wraps between words. A break after a hyphen is a normal break.
+    const broken = await page.evaluate(() => [...document.querySelectorAll("main th, main td, main dt, main dd, main caption")].flatMap((cell) => {
+      const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT), words = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (const match of node.data.matchAll(/[^\s-]+-?/g)) {
+          const range = document.createRange(); range.setStart(node, match.index); range.setEnd(node, match.index + match[0].length);
+          if (new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size > 1) words.push(match[0]);
+        }
+      }
+      return words;
+    }));
+    assert.deepEqual(broken, [], `no word in a table breaks across lines (broken: ${broken.slice(0, 5).join(", ")})`);
+    return { screenshot: await shot(page, label) };
+  };
+  /** One page at both widths. */
+  const layouts = async (label, who, route, heading) => {
+    for (const width of [390, 1280]) await run(`${label}-layout-${width}`, async () => {
+      const { page, status } = await visit(await open(who, width), typeof route === "function" ? route() : route);
+      assert.equal(status, 200, "the page loads");
+      return layout(page, heading, `${label}-layout-${width}`);
+    });
+  };
+  const listRows = (page) => page.locator("main table tbody tr").evaluateAll((rows) => rows.map((r) => [...r.cells].map((c) => c.innerText.trim())));
+  const needs = `${ID_CARDS}?name=${WORD}`;
+
+  // Before any card exists: the needs-a-card list.
+  await layouts("id-cards-needs", staff, needs, "ID cards");
+
+  await run("issue-batch", async () => {
+    // At phone width: the Saved page that answers the form is checked for layout like the other pages.
+    const { page } = await visit(await open(staff, 390), ID_CARDS);
+    // The search form narrows the list to the run's own people.
+    await page.getByRole("searchbox", { name: "Name" }).fill(WORD);
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "Search" }).click()), 200, "the search answers");
+    assert.equal(where(page), `${ID_CARDS}?view=needs&name=${WORD}`, "on the searched list");
+    assert.deepEqual((await listRows(page)).map((r) => r.slice(1)), [
+      [alia.name, "", `${COMPANY}, ${STORE}`, "No card", ""], [faris.name, "", `${COMPANY}, ${STORE}`, "No card", ""], [omar.name, "", `${COMPANY}, ${STORE}`, "No card", ""],
+    ], "three people need a card");
+    await page.getByRole("checkbox", { name: `Select ${alia.name}` }).check();
+    await page.getByRole("checkbox", { name: `Select ${faris.name}` }).check();
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "Issue cards" }).click()), 200, "the batch is issued");
+    await page.getByRole("heading", { level: 1, name: "Saved" }).waitFor();
+    assert.match(await page.locator("main p").first().innerText(), /^2 cards issued, valid until \d{4}-\d{2}-\d{2}\.$/, "two cards issued");
+    await layout(page, "Saved", "issue-batch-saved-390");
+    const print = page.getByRole("link", { name: "Download these cards to print (PDF)" });
+    assert.deepEqual(await pdfAnswer(page, await print.getAttribute("href")), [200, "application/pdf"], "the print link answers a PDF");
+    const shotName = await shot(page, "issue-batch");
+    assert.equal(await follow(page, () => page.getByRole("link", { name: "See all cards" }).click()), 200, "on to the issued cards");
+    assert.equal(where(page), `${ID_CARDS}?view=issued`, "on the issued view");
+    const issued = (await listRows(page)).filter((r) => r[1]?.endsWith(WORD)).map((r) => [r[1], /^\d+ PDF$/.test(r[4])]);
+    assert.deepEqual(issued, [[alia.name, true], [faris.name, true]], "both have a card number and a PDF link");
+    return { screenshot: shotName };
+  });
+
+  await run("issue-keyboard", async () => {
+    const { page } = await visit(await open(staff, 1280), needs);
+    // Keyboard only: Tab to Omar's checkbox and tick it with Space, then Tab to "Issue cards" and press Enter.
+    let reached = false;
+    for (let i = 0; i < 80 && !reached; i += 1) { await page.keyboard.press("Tab"); reached = await page.evaluate((label) => document.activeElement?.getAttribute("aria-label") === label, `Select ${omar.name}`); }
+    assert.ok(reached, "Tab reaches Omar's checkbox");
+    await page.keyboard.press("Space");
+    reached = false;
+    for (let i = 0; i < 10 && !reached; i += 1) { await page.keyboard.press("Tab"); reached = await page.evaluate(() => document.activeElement?.textContent === "Issue cards"); }
+    assert.ok(reached, "Tab reaches Issue cards");
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 200, "Enter issues the card");
+    assert.match(await page.locator("main p").first().innerText(), /^1 card issued, valid until \d{4}-\d{2}-\d{2}\.$/, "one card issued");
+    await layout(page, "Saved", "issue-keyboard-saved-1280");
+    const card = (await pool.query("SELECT count(*)::int AS n FROM id_card_events WHERE person_principal_id = $1", [omar.id])).rows[0].n;
+    assert.equal(card, 1, "the card is recorded for Omar alone");
+  });
+
+  await layouts("id-cards-issued", staff, `${ID_CARDS}?view=issued&name=${WORD}`, "ID cards");
+  await layouts("own-card", alia, OWN_CARD, "Your ID card");
+
+  await run("own-card", async () => {
+    const { page } = await visit(await open(alia), OWN_CARD);
+    assert.equal(await page.locator("main p").first().innerText(), "This card is valid.", "Alia's card is valid");
+    const fields = await page.locator("main dl").evaluate((dl) => [...dl.querySelectorAll("dt")].map((dt) => [dt.innerText, dt.nextElementSibling.innerText]));
+    assert.deepEqual(fields.filter(([k]) => ["Name", "Company", "Store"].includes(k)), [["Name", alia.name], ["Company", COMPANY], ["Store", STORE]], "the card's details");
+    assert.deepEqual(await pdfAnswer(page, await page.getByRole("link", { name: "Download to print (PDF)" }).getAttribute("href")), [200, "application/pdf"], "the card downloads as a PDF");
+    const shotName = await shot(page, "own-card");
+    const none = (await visit(await open(zed), OWN_CARD)).page;
+    assert.equal(await none.locator("main p").first().innerText(), "You do not have a StudentHub ID card yet. StudentHub staff issue one when you are assigned to a store.", "Zed has no card");
+    return { screenshot: shotName };
+  });
+
+  await layouts("own-certificates", alia, OWN_CERTS, "Your experience certificates");
+  await layouts("own-certificate", alia, `${OWN_CERTS}/${aliaOld}`, "Experience certificate");
+  await layouts("staff-certificates", staff, `${STAFF_CERTS}?person=${encodeURIComponent(alia.id)}`, "Experience certificates");
+  await layouts("staff-certificate", staff, `${STAFF_CERTS}/${aliaNow}?person=${encodeURIComponent(alia.id)}`, "Experience certificate");
+
+  await run("own-certificates-to-detail", async () => {
+    const { page } = await visit(await open(alia), OWN_CERTS);
+    assert.deepEqual((await listRows(page)).map((r) => r.slice(0, 4)).sort(), [[COMPANY, OLD_STORE, "5 January 2025", "20 March 2025"], [COMPANY, STORE, "1 June 2025", "Still working"]].sort(), "one certificate per store");
+    const row = page.locator("main table tbody tr", { hasText: OLD_STORE });
+    assert.deepEqual(await pdfAnswer(page, await row.getByRole("link", { name: "Certificate (PDF)" }).getAttribute("href")), [200, "application/pdf"], "the list's PDF link");
+    assert.equal(await follow(page, () => row.getByRole("link", { name: "View certificate" }).click()), 200, "the certificate opens");
+    assert.equal(where(page), `${OWN_CERTS}/${aliaOld}`, "on the certificate");
+    const fields = await page.locator("main dl").evaluate((dl) => [...dl.querySelectorAll("dt")].map((dt) => [dt.innerText, dt.nextElementSibling.innerText]));
+    assert.deepEqual(fields, [["Company", COMPANY], ["Store", OLD_STORE], ["From", "5 January 2025"], ["To", "20 March 2025"]], "the certificate's details");
+    const shotName = await shot(page, "own-certificates-to-detail");
+    assert.equal(await follow(page, () => page.getByRole("link", { name: "Back to your experience certificates" }).click()), 200, "back to the list");
+    assert.equal(where(page), OWN_CERTS, "on the list");
+    return { screenshot: shotName };
+  });
+
+  await run("staff-certificates-to-detail", async () => {
+    const { page } = await visit(await open(staff), `${STAFF_CERTS}?person=${encodeURIComponent(alia.id)}`);
+    assert.ok((await page.locator("main p").first().innerText()).startsWith(`Certificates of appreciation for ${alia.name}`), "the list names the person");
+    const row = page.locator("main table tbody tr", { hasText: STORE });
+    assert.equal(await follow(page, () => row.getByRole("link", { name: "View certificate" }).click()), 200, "the certificate opens");
+    assert.equal(where(page), `${STAFF_CERTS}/${aliaNow}?person=${alia.id}`, "on the staff certificate");
+    assert.deepEqual(await pdfAnswer(page, await page.getByRole("link", { name: "Certificate (PDF)" }).getAttribute("href")), [200, "application/pdf"], "the certificate downloads");
+    const shotName = await shot(page, "staff-certificates-to-detail");
+    assert.equal(await follow(page, () => page.getByRole("link", { name: "Back to this person's experience certificates" }).click()), 200, "back to the list");
+    return { screenshot: shotName };
+  });
+
+  await run("refused-not-found", async () => {
+    // A candidate gets "Not found" for every staff page, and for another person's certificate.
+    const context = await open(zed);
+    for (const route of [needs, `${ID_CARDS}?view=issued`, `${STAFF_CERTS}?person=${encodeURIComponent(alia.id)}`, `${STAFF_CERTS}/${aliaNow}?person=${encodeURIComponent(alia.id)}`, `${OWN_CERTS}/${aliaOld}`]) {
+      const { page, status } = await visit(context, route);
+      assert.equal(status, 404, `a candidate gets not found for ${route}`);
+      assert.deepEqual(await page.locator("h1").allTextContents(), ["Not found"], `the not-found page for ${route}`);
+      assert.equal(await page.locator("main form, main input").count(), 0, `nothing to submit on ${route}`);
+    }
+    const { page } = await visit(context, needs);
+    return { screenshot: await shot(page, "refused-not-found") };
+  });
+} catch (error) {
+  evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);
+} finally {
+  for (const step of cleanups.reverse()) { try { await step(); } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); } }
+  await report();
+}
+const failed = evidence.cases.filter((c) => c.status !== "PASS");
+process.stdout.write(evidence.cases.map((c) => `${c.status} ${c.name}${c.error ? `: ${c.error}` : ""}`).join("\n") + "\n");
+if (evidence.blocker || evidence.cleanupFailure || failed.length) {
+  process.stdout.write(`ID cards and certificates browser acceptance: ${failed.length} of ${evidence.cases.length} not passed${evidence.blocker ? `; blocker: ${evidence.blocker}` : ""}${evidence.cleanupFailure ? `; cleanup: ${evidence.cleanupFailure}` : ""}\n`);
+  process.exit(1);
+}
+process.stdout.write(`ID cards and certificates browser acceptance: ${evidence.cases.length}/${evidence.cases.length} passed\n`);
