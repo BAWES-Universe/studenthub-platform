@@ -52,6 +52,8 @@ export interface RestoreDrillOptions {
   readonly archiveFile?: string;
   /** The directory the run's temporary archive folder is made in (default: the OS temp directory on the host running the drill). */
   readonly tmpRoot?: string;
+  /** For tests only: runs on the create-and-mark session after the scratch database is marked, before the lock is released. */
+  readonly afterMark?: (applicationName: string) => Promise<void>;
   /**
    * Called once, before any database work, with this run's opaque id, application name, scratch name and the exact
    * archive path, so an interrupted run can be reconciled (reconcileRestoreDrill) from what was recorded here.
@@ -95,6 +97,19 @@ const ARCHIVE_PREFIX = "restore-drill-";
 /** A scratch database name the drill may create or reconcile: plain, lower-case, ending in _restore_check. */
 function checkScratchName(scratch: string): void {
   if (!NAME.test(scratch) || !scratch.endsWith(SCRATCH_SUFFIX)) throw new RestoreDrillError(`the scratch database name must be a plain lower-case name ending in ${SCRATCH_SUFFIX}`);
+}
+/**
+ * A pool client checked out for a guarded step (the advisory lock and the queries it guards run on it). A checked-out
+ * client is not covered by its pool's error listener, so it gets its own until release: a reset of that session (the
+ * server ending it, a dropped connection) becomes a failed query, and cleanup still runs, instead of an uncaught error
+ * that ends the process. A client that saw an error is destroyed on release rather than returned to the pool.
+ */
+async function guardedSession(pool: pg.Pool): Promise<{ client: pg.PoolClient; release: () => void }> {
+  const client = await pool.connect();
+  let broken: Error | undefined;
+  const onError = (error: Error) => { broken = error; };
+  client.on("error", onError);
+  return { client, release: () => { client.off("error", onError); client.release(broken ?? false); } };
 }
 /** The comment a run puts on the scratch database it created: the only ownership evidence reconcileRestoreDrill accepts. */
 /**
@@ -300,7 +315,7 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     const bytes = statSync(archive).size;
 
     // Create and mark under the scratch-name lock, on one session, so no reconcile can act on the name in between.
-    const session = await admin.connect();
+    const { client: session, release } = await guardedSession(admin);
     try {
       if (!await tryScratchLock(session, scratch)) throw new RestoreDrillError("another restore drill or reconcile is using this scratch name; try again or choose a new name");
       try {
@@ -309,8 +324,9 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     // A fresh marker on the new scratch database, carrying the run id and a random part: the restore tool must see exactly
     // this database, or nothing is restored, and it is the run's evidence of ownership for reconcileRestoreDrill.
         await session.query(`COMMENT ON DATABASE ${ident(scratch)} IS '${ownerMarker(runId)}${randomBytes(16).toString("hex")}'`);
+        if (options.afterMark) await options.afterMark(app);
       } finally { await releaseScratchLock(session, scratch).catch(() => undefined); }
-    } finally { session.release(); }
+    } finally { release(); }
     const scratchIdentity = await ownIdentity(admin, scratch);
     if (!scratchIdentity || await toolIdentity(client, url, scratch, password, app) !== scratchIdentity) {
       throw new RestoreDrillError("the restore tool does not see the scratch database this drill created; refusing before the restore");
@@ -369,6 +385,8 @@ export interface ReconcileOptions {
   readonly scratchName: string;
   /** Where that run made its archive folder (default: the OS temp directory on this host). */
   readonly tmpRoot?: string;
+  /** For tests only: runs on the reconcile session right after it takes the scratch-name lock. */
+  readonly afterLock?: () => Promise<void>;
 }
 /**
  * What reconciling found and did. A scratch database is dropped only when it carries this run's own marker, is still
@@ -417,18 +435,19 @@ export async function reconcileRestoreDrill(options: ReconcileOptions): Promise<
     if (sessions.left) errors.push(`${sessions.left} session(s) named ${app} did not end`);
     // The ownership check and the drop run under the scratch-name lock, on one session: a second reconcile or a new
     // drill on the same name waits its turn (reported as `locked` here) instead of interleaving.
-    const session = await admin.connect();
+    const { client: session, release } = await guardedSession(admin);
     try {
       if (!await tryScratchLock(session, scratch)) scratchState = "locked";
       else {
         try {
+          if (options.afterLock) await options.afterLock();
           const marked = await scratchMarker(session, scratch);
           if (!marked) scratchState = "not_found";
           else if (!marked.marker?.startsWith(ownerMarker(runId))) scratchState = "not_owned";
           else scratchState = await dropOwnedScratch(session, scratch, marked);
         } finally { await releaseScratchLock(session, scratch).catch(() => undefined); }
       }
-    } finally { session.release(); }
+    } finally { release(); }
   } catch (error) {
     errors.push(error instanceof RestoreDrillError ? error.message : `the server step failed: ${scrub(error instanceof Error ? error.message : "unknown error", password)}`);
   } finally {
