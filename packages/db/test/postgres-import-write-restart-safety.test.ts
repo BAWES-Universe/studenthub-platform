@@ -23,7 +23,9 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //   - the re-run completes with no conflict and no refused row, the id map has no duplicate legacy row, and the whole
 //     database then matches a twin database that ran the same command once without interruption, row for row in every
 //     enumerated public table (pg_tables);
-//   - a third run writes nothing: every row of every table is byte-identical before and after;
+//   - a third run writes nothing: every row of every table is byte-identical before and after, except the target's
+//     latest-write stamp (legacy_import_last_write, 0665), which every write sets to its own invocation: it is asserted
+//     to name run 2, then run 3, as ok;
 //   - receipts carry counts and codes only: no legacy id, value, person or address.
 // The twin comparison leaves out only the columns the database fills from its own clock or a sequence on an imported
 // row (their names are asserted); a clock-default column the import writes itself (a legacy time, or the run's fixed
@@ -59,7 +61,8 @@ async function writerHoldersAfterExit(pool: pg.Pool): Promise<number> {
 
 /** Every public table's rows as text, whole. */
 async function exact(pool: pg.Pool): Promise<Record<string, string[]>> {
-  const { rows: tables } = await pool.query<{ t: string }>("SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables WHERE schemaname = 'public' ORDER BY 1");
+  // Every write stamps the latest-write row (0665) with its own invocation; callers assert that row on its own.
+  const { rows: tables } = await pool.query<{ t: string }>("SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'legacy_import_last_write' ORDER BY 1");
   return Object.fromEntries(await Promise.all(tables.map(async ({ t }) =>
     [t, (await pool.query<{ r: string }>(`SELECT x::text AS r FROM ${t} x ORDER BY 1`)).rows.map((x) => x.r)] as const)));
 }
@@ -101,6 +104,8 @@ async function generatedColumns(pool: pg.Pool): Promise<Record<string, string[]>
 const RANDOMIZED: Record<string, string[]> = {
   "public.legacy_candidate_contacts": ["civil_number_ciphertext"],
   "public.legacy_import_target": ["civil_key_check", "civil_key_check_set_at"],
+  // The latest write's invocation (0665): each database's own run; its status stays in the comparison.
+  "public.legacy_import_last_write": ["invocation"],
 };
 
 /**
@@ -334,10 +339,13 @@ async function m4Converges(db: Db, cli: Awaited<ReturnType<typeof m4Cli>>, twin:
   assert.deepEqual([...cli.reads].sort(), Object.keys(m4Legacy()).sort(), "the re-run reads each legacy table exactly once");
   assert.equal(await writerHoldersAfterExit(db.pool), 0, "run 2 released the writer lock in the fixture database");
   await noDuplicateMaps(db.pool);
+  const lastWrite = async () => (await db.pool.query("SELECT invocation::text AS invocation, status FROM legacy_import_last_write")).rows;
+  assert.deepEqual(await lastWrite(), [{ invocation: second.invocation, status: "ok" }], "run 2 is the target's latest write, ok");
   await convergedAndStill(db, twin, async () => {
     const third = await cli.write();
     assert.deepEqual([third.exit, third.receipt().status], [0, "ok"]);
     assert.deepEqual(writes(third.report()), allUnchanged(third.report()));
+    assert.deepEqual(await lastWrite(), [{ invocation: third.invocation, status: "ok" }], "run 3 is then the latest write, ok");
   });
   for (const f of cli.files().filter((x) => x.name.endsWith(".receipt.json"))) {
     for (const v of [...M4_VALUES, R, String(C)]) assert.ok(!f.text.includes(v), `${f.name} carries no legacy id or value`);
