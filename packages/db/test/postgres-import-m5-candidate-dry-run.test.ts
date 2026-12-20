@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { advisoryLocks, lockTotalsRead, SHORT_LOCK_LIMITS_SQL, type TotalsReadFailure } from "./helpers/totals-read-under-lock.js";
 
 // M-5 candidate hours through the operator CLI (`candidatework`): legacy candidates' placements, work
 // sessions, employer decisions and day totals, on synthetic rows shaped like the legacy `candidate`,
@@ -77,7 +78,8 @@ async function isolated(t: TestContext) {
 }
 
 /** A staging-marked target (or, with `otherTarget`, a run naming another target), a refresh report with mirror provenance, the CLI's deps, and the files it wrote. */
-async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false) {
+async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, otherTarget = false,
+  opts: { wrap?: (target: WriteTarget) => WriteTarget; limits?: () => string } = {}) {
   const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m5cand-dry-run-"));
   // Its removal is registered as soon as it exists, before the marker is read or any file is written.
@@ -106,7 +108,10 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
       return table === shrink ? rows.slice(1) : rows;
     } }),
     // Every CLI connection is to this test's own database, or the run fails.
-    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), operator, null),
+    target: (e) => {
+      const target = postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), operator, null, opts.limits?.() ?? WRITER_SESSION_LIMITS_SQL);
+      return opts.wrap ? opts.wrap(target) : target;
+    },
     provenance: () => ({ head: revision, clean: true, artifact }),
     now: () => new Date(NOW),
     log: () => undefined,
@@ -227,4 +232,24 @@ test("M-5 candidate hours dry run refusals: a run naming another target, and a s
       assert.deepEqual(await digests(), before, `${kind}: every enumerated public table keeps its count and digest`);
     } finally { await h.close(); }
   }
+});
+
+test("M-5 candidate hours totals read failures on the real writer session: a read error the reader rolls back fails m5.candidate.totals with the writer still held, and a writer terminated during the read fails m4.writerLost", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  let mode: TotalsReadFailure | null = null;
+  const h = await harness(t, db, () => legacy(), false, {
+    wrap: lockTotalsRead(pool, () => mode, "candidateWorkTotals", "work_sessions"),
+    limits: () => mode === "recovered" ? SHORT_LOCK_LIMITS_SQL : WRITER_SESSION_LIMITS_SQL,
+  });
+  try {
+    for (const [m, code] of [["recovered", "m5.candidate.totals"], ["lost", "m4.writerLost"]] as const) {
+      mode = m;
+      const failed = await h.run();
+      assert.deepEqual([failed.exit, failed.receipt.status, failed.receipt.code, failed.receipt.candidateWork], [1, "failed", code, undefined], m);
+      assert.equal(await advisoryLocks(pool), 0, `${m}: no writer lock is left held`);
+    }
+    mode = null;
+    const after = await h.run();
+    assert.deepEqual([after.exit, after.receipt.status, after.receipt.candidateWork!.legacyTotals.clean], [0, "ok", true], "a plain re-run reads the totals and completes");
+  } finally { await h.close(); }
 });

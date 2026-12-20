@@ -60,8 +60,9 @@ export class PostgresLegacyPayTotalsReads {
         totals: Object.freeze({ transfers: r.transfers, lines: r.lines, candidate: r.candidate, company: r.company, settledCandidate: r.settledCandidate }),
       })));
     } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error));
-      try { await client.query("ROLLBACK"); } catch { /* the connection is discarded below */ }
+      // A read that fails on a healthy connection is rolled back and the connection kept: on the importer's writer
+      // session, a broken release would mark the lock lost. Only a connection the rollback cannot reach is discarded.
+      try { await client.query("ROLLBACK"); } catch (broken) { failure = broken instanceof Error ? broken : new Error(String(broken)); }
       throw error;
     } finally {
       client.release(failure);
