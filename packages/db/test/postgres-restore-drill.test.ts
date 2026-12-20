@@ -409,7 +409,7 @@ test("X4_DRILL_RUN_NAMED every session of a run carries the run's name, even whe
   assert.deepEqual(names.filter((n) => n.startsWith("scratch|") && n !== `scratch|${report.applicationName}`), [], "every session on the scratch database is the run's (the restore check's too)");
 });
 
-test("X4_DRILL_CLI_OPTIONS the CLI refuses an option given with no value, or with another option in its place, and starts no drill", async () => {
+test("X4_DRILL_CLI_OPTIONS the CLI checks every option before any database work: a missing value, an unknown, repeated or stray argument, and an option that does not fit the mode are refused, and nothing starts", async () => {
   const cli = fileURLToPath(new URL("../src/restore-drill-cli.js", import.meta.url));
   const name = scratch("cliopts");
   for (const [args, message] of [
@@ -420,11 +420,26 @@ test("X4_DRILL_CLI_OPTIONS the CLI refuses an option given with no value, or wit
     [["--scratch", name, "--exec", "docker exec -i x", "--exec-user", "--keep"], "--exec-user needs a value"],
     [["--scratch", name, "--bin"], "--bin needs a value"],
     [["--scratch", name, "--key-tables", "--text"], "--key-tables needs a value"],
+    // A missing operand at the end is refused in local mode too, not ignored.
+    [["--scratch", name, "--exec-user"], "--exec-user needs a value"],
+    [["--scratch", name, "--exec-user", "postgres"], "--exec-user needs --exec"],
+    [["--scratch", name, "--exec", "docker exec -i x"], "--exec needs --exec-user"],
+    [["--scratch", name, "--exec", "docker exec -i x", "--exec-user", "postgres", "--bin", "/usr/bin"], "--bin does not apply with --exec"],
+    [["--scratch", name, "--key-tables", ","], "--key-tables needs at least one table name"],
+    [["--scratch", name, "--frobnicate"], "unknown option --frobnicate"],
+    [["--scratch", name, "stray"], "unexpected argument stray"],
+    [["--scratch", name, "--text", "--text"], "--text is given more than once"],
+    // Reconcile: every other option is checked before reconciling starts.
+    [["--scratch", name, "--reconcile", "0123456789abcdef", "--bin"], "--bin needs a value"],
+    [["--scratch", name, "--reconcile", "0123456789abcdef", "--exec-user"], "--exec-user needs a value"],
+    [["--scratch", name, "--reconcile", "0123456789abcdef", "--key-tables", "grants"], "--key-tables does not apply to --reconcile"],
+    [["--scratch", name, "--reconcile", "0123456789abcdef", "--keep"], "--keep does not apply to --reconcile"],
   ] as const) {
     const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env: { ...process.env, RESTORE_DRILL_SOURCE_URL: db!.url }, timeout: 60_000 });
     assert.equal(result.status, 1, `${args.join(" ")} exits 1\n${result.stderr}`);
     assert.ok(result.stderr.includes(`restore drill failed: ${message}`), `${args.join(" ")} is refused by name\n${result.stderr}`);
     assert.doesNotMatch(result.stderr, /restore drill run [0-9a-f]{16}/, `${args.join(" ")} starts no run`);
+    assert.equal(result.stdout, "", `${args.join(" ")} prints no report (no drill and no reconcile ran)`);
   }
   assert.equal(await exists(name), false, "no scratch database was created");
 });
