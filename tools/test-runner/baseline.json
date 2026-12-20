@@ -80,6 +80,7 @@
     "dist/packages/search/test/search-adapter.test.js",
     "dist/packages/search/test/typesense-indexer.test.js",
     "dist/packages/source-connection-contract/test/source-connection-contract.test.js",
+    "dist/tools/browser-acceptance/test/loopback-database.test.js",
     "dist/tools/fixtures/test/fixtures.test.js",
     "dist/tools/legacy-import/test/dry-run.test.js",
     "dist/tools/legacy-import/test/import.test.js",

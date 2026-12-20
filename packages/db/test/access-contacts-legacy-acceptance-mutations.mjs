@@ -739,10 +739,17 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // only while that check says `signalled`.
   for (const pgid of watched) {
     const { start } = descendants.get(pgid);
+    // A leader that is gone, or an identity that cannot be read, stops the signals but not the wait: the group's members
+    // were already sent SIGKILL by lineage and may still be exiting (a loaded runner reaps them late), so the group gets
+    // the same bounded wait before the decision judges it. Only a reused leader (another process's group now) ends it.
+    let signalling = true;
     for (let i = 0; i < 200 && groupAlive(pgid); i++) {
-      const result = signalOwnedGroup(pgid, start, root, groupSignal);
-      if (result === "unknown") ownershipUnknown.add(pgid);
-      if (result !== "signalled") break;
+      if (signalling) {
+        const result = signalOwnedGroup(pgid, start, root, groupSignal);
+        if (result === "unknown") ownershipUnknown.add(pgid);
+        if (result === "reused") break;
+        if (result !== "signalled") signalling = false;
+      }
       await sleep(25);
     }
   }
@@ -1318,6 +1325,8 @@ async function liveGroupControlOnce() {
   // assertion failed.
   const unknownSeen = {};
   const goneSeen = {};
+  const lateSeen = {};
+  let lateGroup;
   const discovery = /^descendant discovery under scope s[0-9a-f]{8} is unavailable: process \d+(: its identity)? cannot be checked \(EISDIR\)(, process \d+(: its identity)? cannot be checked \(EISDIR\))*$/;
   try {
     assert.ok(started && Number.isInteger(g) && groupState(g) === "alive", "live group: the sleeper started and its group is running");
@@ -1372,11 +1381,39 @@ async function liveGroupControlOnce() {
     });
     assert.deepEqual(goneSignals, [], "live group, leader gone: the group is never signalled");
     assert.equal(groupState(g), "alive", "live group, leader gone: the sleeper was never really signalled");
-    process.stdout.write("CONTROL a relayed group still live: an unreadable identity or a gone leader keeps it a survivor, and restore and sweeps are held back\n");
+    // Leader gone, members still exiting: the fake table has no leader, and the real group ends 300 ms after the owner
+    // starts judging it (as members killed by lineage are reaped late on a loaded runner). The bounded wait sees the group
+    // go, so nothing is named and nothing is held back.
+    const late = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { detached: true, stdio: "ignore" });
+    lateGroup = await new Promise((resolve) => { late.once("spawn", () => resolve(late.pid)); late.once("error", () => resolve(undefined)); });
+    assert.ok(Number.isInteger(lateGroup) && groupState(lateGroup) === "alive", "late exit: the second sleeper started");
+    const lateForge = Object.fromEntries(Object.entries(forge).map(([k, v]) => [k, v.replace(`OWNED ${g} `, `OWNED ${lateGroup} `)]));
+    const lateSignals = [];
+    let lateTimer;
+    try {
+      await ownedHarness(lateForge, {
+        procRoot: () => {
+          const root = mkdtempSync(`${tmpdir()}/a3leg-proc-`);
+          roots.push(root);
+          mkdirSync(`${root}/self`);
+          writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+          lateTimer = setTimeout(() => { try { process.kill(-lateGroup, "SIGKILL"); } catch { /* already gone */ } }, 300);
+          return root;
+        },
+        groupSignal: (pgid) => lateSignals.push(pgid),
+      }, lateSeen);
+    } finally { clearTimeout(lateTimer); }
+    assert.deepEqual(lateSignals, [], "late exit: the group is never signalled by the owner");
+    assert.equal(groupState(lateGroup), "gone", "late exit: the group did end within the wait");
+    process.stdout.write("CONTROL a relayed group still live: an unreadable identity or a gone leader keeps it a survivor, and restore and sweeps are held back; members that end within the wait are not\n");
   } finally {
     // The control's own cleanup: end the sleeper (its own group, by the pid this control spawned), confirm each copy's
     // lineage is gone on the real process table, and only then put modules back and sweep the copies' scopes.
-    const scopes = [unknownSeen.scope, goneSeen.scope].filter(Boolean);
+    const scopes = [unknownSeen.scope, goneSeen.scope, lateSeen.scope].filter(Boolean);
+    if (Number.isInteger(lateGroup)) {
+      try { process.kill(-lateGroup, "SIGKILL"); } catch { /* already gone */ }
+      for (let i = 0; i < 200 && groupAlive(lateGroup); i++) await sleep(25);
+    }
     if (started && Number.isInteger(g)) {
       try { process.kill(-g, "SIGKILL"); } catch { /* already gone */ }
       for (let i = 0; i < 200 && groupAlive(g); i++) await sleep(25);
