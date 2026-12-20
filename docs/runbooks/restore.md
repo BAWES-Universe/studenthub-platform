@@ -60,6 +60,16 @@ Keep the scratch database isolated and the incident open. A non-zero exit, missi
 
 For a recovery exercise that also proves the backup step, `node dist/packages/db/src/restore-drill-cli.js --scratch <name>_restore_check --text` (source from `RESTORE_DRILL_SOURCE_URL`) dumps the source, restores it into a fresh scratch database, times both steps, runs the restore check above and checksums a few key tables. Use `--exec "docker compose -f deploy/coolify/compose.yaml exec -T platform-postgres" --exec-user "$PLATFORM_DB_USER"` to run the PostgreSQL 17 tools inside the service container. The tool and its synthetic evidence are described in [the restore drill evidence](../parity/platform/restore-drill-evidence.md); X-4 closes only on a recorded staging drill.
 
+**Keep the source still during the drill.** The drill compares the restored copy with the live source after the restore, so any write to the source between the dump and the comparison makes an honest drill fail. Run it against a source that nothing writes to for the whole run: a staging database with its app stopped, or a copy taken for the drill. Never run it against production while it takes traffic.
+
+**Reading the result.** The CLI prints the verification verdict and the cleanup state on separate lines: `verification PASS|FAIL` says whether the copy matched, and `cleanup: scratch <dropped|kept|not_created|drop_failed>, archive <removed|remove_failed>` says what the run left behind. The exit code is non-zero if either fails. A passing verification with a failed cleanup still needs the leftovers removed.
+
+**Reconciling leftovers.** Each run names itself `studenthub_restore_drill_<8 hex>` (printed in the summary and on stderr at start, together with the scratch name and the archive folder). If a run was interrupted (Ctrl-C, a killed container) or reports a failed cleanup:
+
+1. Sessions: `SELECT pid, datname, state FROM pg_stat_activity WHERE application_name = 'studenthub_restore_drill_<id>'`; end them with `pg_terminate_backend(pid)` only for that exact name.
+2. Scratch database: `SELECT datname FROM pg_database WHERE datname = '<name>_restore_check'`; drop it with `DROP DATABASE "<name>_restore_check" WITH (FORCE)`. Only names ending `_restore_check` are drill scratch databases.
+3. Archive: remove the printed `restore-drill-*` folder under the temp directory (`/tmp` by default, or inside the service container when `--exec` was used).
+
 ## Related
 
 [Recovery inventory](../recovery-inventory.md), [deploy](deploy.md), [rollback](rollback.md), [incident](incident.md), and `deploy/coolify/README.md`.

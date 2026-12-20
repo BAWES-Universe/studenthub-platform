@@ -13,19 +13,21 @@ import pg from "pg";
 const source = new URL("../../../dist/packages/db/src/restore-drill.js", import.meta.url);
 const original = await readFile(source, "utf8");
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-restore-drill.test.js", import.meta.url));
-const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED"];
+const JOURNEYS = ["X4_DRILL_PASS", "X4_DRILL_DROPPED_TABLE", "X4_DRILL_DELETED_ROW", "X4_DRILL_CHANGED_ROW", "X4_DRILL_KEY_TABLE_MISSING", "X4_DRILL_REFUSED", "X4_DRILL_TOOL_MISMATCH", "X4_DRILL_SESSION_TERMINATED", "X4_DRILL_ARCHIVE_WRITE_FAILS"];
 const mutations = [
-  ["ok ignores the key-table checksums", "X4_DRILL_CHANGED_ROW", "const ok = check.ok && checksums.every((c) => c.present && c.matches);", "const ok = check.ok;"],
+  ["verified ignores the key-table checksums", "X4_DRILL_CHANGED_ROW", "const verified = check.ok && checksums.every((c) => c.present && c.matches);", "const verified = check.ok;"],
   ["checksum compares counts only", "X4_DRILL_CHANGED_ROW", "a.rows === b.rows && a.hash === b.hash", "a.rows === b.rows"],
-  ["a missing key table counts as present", "X4_DRILL_KEY_TABLE_MISSING", "const ok = check.ok && checksums.every((c) => c.present && c.matches);", "const ok = check.ok && checksums.every((c) => !c.present || c.matches);"],
+  ["a missing key table counts as present", "X4_DRILL_KEY_TABLE_MISSING", "const verified = check.ok && checksums.every((c) => c.present && c.matches);", "const verified = check.ok && checksums.every((c) => !c.present || c.matches);"],
   ["scratch suffix guard removed", "X4_DRILL_REFUSED", "if (!NAME.test(scratch) || !scratch.endsWith(SCRATCH_SUFFIX))", "if (!NAME.test(scratch))"],
   ["existing scratch database not refused", "X4_DRILL_REFUSED", "if (exists.rowCount)\n", "if (false)\n"],
   ["connection failure not wrapped", "X4_DRILL_REFUSED", "throw new RestoreDrillError(`cannot reach the source server: ${scrub(error instanceof Error ? error.message : \"unknown error\", password)}`);", "throw error;"],
   ["scrub keeps the password", "X4_DRILL_REFUSED", "out = out.split(password).join(\"[password]\");", "out = out;"],
   ["scrub keeps connection URLs", "X4_DRILL_REFUSED", "text.replace(/postgres(?:ql)?:\\/\\/\\S+/g, \"[connection URL]\")", "text"],
-  ["the restore tool's view of the scratch database is not checked", "X4_DRILL_TOOL_MISMATCH", "if (!scratchIdentity || await toolIdentity(client, url, scratch, password) !== scratchIdentity) {", "if (false) {"],
-  ["the dump tool's view of the source is not checked", "X4_DRILL_TOOL_MISMATCH", "if (await toolIdentity(client, url, source, password) !== sourceIdentity) {", "if (false) {"],
-  ["scratch database kept after a passing drill", "X4_DRILL_PASS", "if (!options.keepScratch) {\n            await dropScratch(admin, scratch);", "if (false) {\n            await dropScratch(admin, scratch);"],
+  ["the restore tool's view of the scratch database is not checked", "X4_DRILL_TOOL_MISMATCH", "if (!scratchIdentity || await toolIdentity(client, url, scratch, password, app) !== scratchIdentity) {", "if (false) {"],
+  ["the dump tool's view of the source is not checked", "X4_DRILL_TOOL_MISMATCH", "if (await toolIdentity(client, url, source, password, app) !== sourceIdentity) {", "if (false) {"],
+  ["scratch database kept after a passing drill", "X4_DRILL_PASS", "if (created && options.keepScratch && finished)\n", "if (created)\n"],
+  ["archive write error treated as success", "X4_DRILL_ARCHIVE_WRITE_FAILS", "writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr }", "{ code, stdout, stderr }"],
+  ["every drill shares one application name", "X4_DRILL_SESSION_TERMINATED", "`studenthub_restore_drill_${randomBytes(4).toString(\"hex\")}`", "`studenthub_restore_drill_00000000`"],
 ];
 
 const base = process.env.DATABASE_URL;

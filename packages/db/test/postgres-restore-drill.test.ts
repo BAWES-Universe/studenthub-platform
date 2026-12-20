@@ -100,11 +100,12 @@ test("X4_DRILL_PASS an untouched copy passes: every table's count and the key ta
   assert.ok(report.checksums.find((c) => c.table === "authorization_mutation_audit")!.rows > 0, "the audit table has rows to checksum");
   assert.ok(report.dump.seconds >= 0 && report.restore.seconds >= 0 && report.dump.bytes > 0, "both steps are timed, and the archive has bytes");
   assert.ok(report.dump.clientMajor >= report.dump.serverMajor, "the client tools are at or above the server's major version");
-  assert.equal(report.scratchDropped, true, "the report says the scratch database was dropped");
+  assert.deepEqual([report.verified, report.cleanup], [true, { scratch: "dropped", archive: "removed" }], "the verdict and the cleanup are reported apart: verified, scratch dropped, archive removed");
+  assert.match(report.applicationName, /^studenthub_restore_drill_[0-9a-f]{8}$/, "the run has its own application name");
   assert.equal(await exists(name), false, "the scratch database is gone");
   noSecrets(JSON.stringify(report), "report");
   noSecrets(drill.formatRestoreDrillSummary(report), "summary");
-  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill PASS: dump [0-9.]+s .* restore [0-9.]+s, check PASS .* key-table checksums match \(5\)$/, "the summary");
+  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill PASS \(studenthub_restore_drill_[0-9a-f]{8}\): dump [0-9.]+s .* restore [0-9.]+s, check PASS .* key-table checksums match \(5\); cleanup: scratch dropped, archive removed$/, "the summary");
 });
 
 test("X4_DRILL_DROPPED_TABLE a copy missing a table fails, with the table named as absent", async () => {
@@ -129,7 +130,7 @@ test("X4_DRILL_CHANGED_ROW a copy with one changed row and the same counts passe
   assert.equal(report.check.ok, true, "the counts, migrations and integrity all match");
   assert.deepEqual(report.checksums.filter((c) => !c.matches).map((c) => c.table), ["organizations"], "only the organizations checksum differs");
   assert.equal(report.ok, false, "the drill fails");
-  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill FAIL: .* key-table checksums differ: organizations$/, "the summary names the table");
+  assert.match(drill.formatRestoreDrillSummary(report), /^restore drill FAIL \(studenthub_restore_drill_[0-9a-f]{8}\): .* key-table checksums differ: organizations; cleanup: scratch dropped, archive removed$/, "the summary names the table");
   assert.ok(!JSON.stringify(report).includes("Drill Company 2"), "the report carries no row value");
 });
 
@@ -217,6 +218,7 @@ test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one chec
     await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: target, client: redirected(dir, target, decoy) }), (error: Error) => {
       assert.ok(error instanceof drill.RestoreDrillError, `a named drill error, not ${error}`);
       assert.equal(error.message, "the restore tool does not see the scratch database this drill created; refusing before the restore", "the scratch mismatch is refused before the restore");
+      assert.deepEqual(error.cleanup, { scratch: "dropped", archive: "removed" }, "the cleanup after the refusal is reported");
       noSecrets(error.message, "scratch mismatch");
       return true;
     });
@@ -235,14 +237,38 @@ test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one chec
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("X4_DRILL_SESSION_TERMINATED a drill whose own idle sessions are terminated mid-run still finishes, reports a pass, and leaves nothing behind", async () => {
+test("X4_DRILL_SESSION_TERMINATED a drill whose own idle sessions are terminated mid-run still finishes, reports a pass, and leaves nothing behind; another drill's sessions are not touched", async () => {
   const name = scratch("terminated");
-  let ended = 0;
-  const report = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, afterRestore: async () => {
-    // Every session the drill itself holds open at this point (its admin pool, named studenthub_restore_drill), ended by the server.
-    ended = (await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'studenthub_restore_drill' AND pid <> pg_backend_pid()")).rowCount ?? 0;
-  } });
-  assert.ok(ended >= 1, "at least one of the drill's own sessions was terminated mid-run");
-  assert.equal(report.ok, true, `the drill still passes\n${drill.formatRestoreDrillSummary(report)}`);
-  assert.equal(await exists(name), false, "the scratch database is gone");
+  // A session named like another drill's run: terminating this run by its own application name must leave it alone.
+  const other = new pg.Client({ connectionString: new URL("/postgres", db!.url).toString(), application_name: "studenthub_restore_drill_00000000" });
+  other.on("error", () => undefined);
+  await other.connect();
+  try {
+    let ended = 0, app = "";
+    const report = await drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, afterRestore: async (_url, applicationName) => {
+      app = applicationName;
+      // Every session this run holds open at this point (its admin pool), found by the run's own application name, ended by the server.
+      ended = (await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [applicationName])).rowCount ?? 0;
+    } });
+    assert.equal(app, report.applicationName, "the hook got this run's application name");
+    assert.ok(ended >= 1, "at least one of the drill's own sessions was terminated mid-run");
+    assert.equal(report.ok, true, `the drill still passes\n${drill.formatRestoreDrillSummary(report)}`);
+    assert.equal(await exists(name), false, "the scratch database is gone");
+    const alive = await other.query("SELECT 1 AS alive").then((r) => r.rows, () => "terminated");
+    assert.deepEqual(alive, [{ alive: 1 }], "another drill's session was not terminated");
+  } finally { await other.end().catch(() => undefined); }
+});
+
+test("X4_DRILL_ARCHIVE_WRITE_FAILS an archive that cannot be written (ENOSPC) fails the drill promptly with a named error: the dump is killed, nothing is created, and the cleanup is reported", async () => {
+  const name = scratch("fullarchive");
+  // /dev/full fails every write with ENOSPC; the source is far larger than a pipe buffer, so a dump left undrained would block.
+  const settled = drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client, archiveFile: "/dev/full" }).then(() => "resolved", (error: unknown) => error);
+  const outcome = await Promise.race([settled, new Promise((resolve) => setTimeout(() => resolve("timeout"), 30_000).unref())]);
+  assert.notEqual(outcome, "timeout", "the drill settles after the archive write fails");
+  assert.ok(outcome instanceof drill.RestoreDrillError, `a named drill error, not ${String(outcome)}`);
+  assert.equal(outcome.message, "pg_dump failed: writing the archive failed (ENOSPC)", "the write failure is the error, not the dump's exit");
+  assert.deepEqual(outcome.cleanup, { scratch: "not_created", archive: "removed" }, "the cleanup is reported: no scratch database was made, the temporary directory is removed");
+  assert.equal(await exists(name), false, "no scratch database");
+  const { rows: [left] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [outcome.applicationName]);
+  assert.equal(left!.n, 0, "no session of the run is left (the dump was killed)");
 });

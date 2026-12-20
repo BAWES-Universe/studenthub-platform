@@ -46,8 +46,10 @@ export interface RestoreDrillOptions {
   /** Keep the scratch database after the drill (default: drop it). */
   readonly keepScratch?: boolean;
   readonly now?: () => Date;
-  /** For tests only: runs after the restore and before the comparison, with the scratch database's URL. */
-  readonly afterRestore?: (scratchUrl: string) => Promise<void>;
+  /** For tests only: runs after the restore and before the comparison, with the scratch database's URL and this run's application name. */
+  readonly afterRestore?: (scratchUrl: string, applicationName: string) => Promise<void>;
+  /** For tests only: the file the dump is written to (default: a file in the drill's own temporary directory). */
+  readonly archiveFile?: string;
 }
 
 export interface ChecksumCheck { readonly table: string; readonly present: boolean; readonly rows: number; readonly matches: boolean }
@@ -59,11 +61,21 @@ export interface RestoreDrillReport {
   readonly restore: { readonly seconds: number };
   readonly check: RestoreCheckReport;
   readonly checksums: readonly ChecksumCheck[];
-  readonly scratchDropped: boolean;
+  /** The comparison found no difference (the drill's verdict on the copy). */
+  readonly verified: boolean;
+  /** This run's application name (`studenthub_restore_drill_<id>`): every session and tool of the run carries it. */
+  readonly applicationName: string;
+  /** What the drill cleaned up, apart from the verdict: `ok` also needs the cleanup to have succeeded. */
+  readonly cleanup: DrillCleanup;
 }
+/** The scratch database: dropped, kept (--keep, after a finished comparison), never created, or not dropped (a failure, named). The archive: removed or not. */
+export interface DrillCleanup { readonly scratch: "dropped" | "kept" | "not_created" | "drop_failed"; readonly archive: "removed" | "remove_failed" }
 
-/** A failure before the comparison (a refused target, a tool that failed): named, never with a secret. */
-export class RestoreDrillError extends Error {}
+/**
+ * A failure before the comparison ends (a refused target, a tool that failed): named, never with a secret. `cleanup`,
+ * once the drill has cleaned up after it, says what was dropped and removed.
+ */
+export class RestoreDrillError extends Error { cleanup?: DrillCleanup; applicationName?: string }
 
 function parse(url: string): URL {
   try { return new URL(url); } catch { throw new RestoreDrillError("the source must be a connection URL"); }
@@ -79,12 +91,12 @@ function withDatabase(url: URL, name: string): string {
   return copy.toString();
 }
 /**
- * Every pool the drill opens: named (application_name studenthub_restore_drill) and with an error listener, so an idle
+ * Every pool the drill opens: named with the run's own application name (studenthub_restore_drill_<id>) and with an error listener, so an idle
  * client the server ends (a scratch drop racing a closing pool, an operator's terminate) is dropped by the pool instead
  * of raising an uncaught error.
  */
-function drillPool(connectionString: string, extra: pg.PoolConfig = {}): pg.Pool {
-  const pool = new pg.Pool({ connectionString, max: 1, application_name: "studenthub_restore_drill", ...extra });
+function drillPool(connectionString: string, app: string, extra: pg.PoolConfig = {}): pg.Pool {
+  const pool = new pg.Pool({ connectionString, max: 1, application_name: app, ...extra });
   pool.on("error", () => undefined);
   return pool;
 }
@@ -98,7 +110,7 @@ export function scrub(text: string, password: string): string {
   return out.split("\n").map((line) => line.trim()).filter(Boolean).slice(0, 3).join(" | ");
 }
 
-function connectionEnv(url: URL, database: string): NodeJS.ProcessEnv {
+function connectionEnv(url: URL, database: string, app: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) if (key.startsWith("PG")) delete env[key];
   env.PGHOST = url.hostname.replace(/^\[|\]$/g, "") || "localhost";
@@ -108,7 +120,7 @@ function connectionEnv(url: URL, database: string): NodeJS.ProcessEnv {
   env.PGDATABASE = database;
   const sslmode = url.searchParams.get("sslmode");
   if (sslmode) env.PGSSLMODE = sslmode;
-  env.PGAPPNAME = "studenthub_restore_drill";
+  env.PGAPPNAME = app;
   return env;
 }
 
@@ -120,13 +132,27 @@ function run(command: readonly string[], env: NodeJS.ProcessEnv, io: { toFile?: 
     let stdout = "", stderr = "";
     let settled = false;
     const done = (result: Run) => { if (!settled) { settled = true; resolve(result); } };
-    // With an output file, the result waits for the file to be fully written as well as for the tool to exit.
-    const written = io.toFile ? new Promise<void>((ok) => { const file = createWriteStream(io.toFile!); file.on("finish", ok); file.on("error", () => ok()); child.stdout!.pipe(file); }) : Promise.resolve();
+    // With an output file, the result waits for the file to be fully written as well as for the tool to exit. A write
+    // that fails (ENOSPC, EFBIG, ...) stops draining the tool's output, so the tool is killed and its streams closed, and
+    // the run fails with the write error: a clean exit afterwards never makes it a success.
+    let writeError: string | undefined;
+    const written = io.toFile ? new Promise<void>((ok) => {
+      const file = createWriteStream(io.toFile!);
+      file.on("finish", ok);
+      file.on("error", (error: NodeJS.ErrnoException) => {
+        writeError = `writing the archive failed (${error.code ?? "error"})`;
+        child.stdout!.unpipe(file);
+        child.kill("SIGKILL");
+        child.stdout!.destroy(); child.stderr!.destroy(); child.stdin?.destroy();
+        ok();
+      });
+      child.stdout!.pipe(file);
+    }) : Promise.resolve();
     if (!io.toFile) child.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
     child.stderr!.on("data", (chunk: Buffer) => { if (stderr.length < 8_192) stderr += chunk.toString(); });
     if (io.fromFile) { const input = createReadStream(io.fromFile); input.on("error", () => child.stdin!.destroy()); child.stdin!.on("error", () => undefined); input.pipe(child.stdin!); }
     child.on("error", (error) => done({ code: null, stdout, stderr: error.message }));
-    child.on("close", (code) => { void written.then(() => done({ code, stdout, stderr })); });
+    child.on("close", (code) => { void written.then(() => done(writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr })); });
   });
 }
 
@@ -140,11 +166,11 @@ function tool(client: DrillClient, name: "pg_dump" | "pg_restore" | "psql"): str
 const IDENTITY_SQL = "SELECT d.datname || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text || '|' || coalesce(shobj_description(d.oid, 'pg_database'), '') AS identity FROM pg_database d WHERE d.datname = ";
 
 /** The identity of `database` through the tools' own connection (psql run the way the dump or restore runs). */
-async function toolIdentity(client: DrillClient, url: URL, database: string, password: string): Promise<string> {
+async function toolIdentity(client: DrillClient, url: URL, database: string, password: string, app: string): Promise<string> {
   const args = ["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", `${IDENTITY_SQL}current_database()`];
   const result = client.kind === "exec"
-    ? await run([...tool(client, "psql"), ...args, "--username", client.user, "--dbname", database], connectionEnv(url, database))
-    : await run([...tool(client, "psql"), ...args], connectionEnv(url, database));
+    ? await run([...tool(client, "psql"), ...args, "--username", client.user, "--dbname", database], connectionEnv(url, database, app))
+    : await run([...tool(client, "psql"), ...args], connectionEnv(url, database, app));
   if (result.code !== 0) throw new RestoreDrillError(`psql failed: ${scrub(result.stderr, password) || `exit ${result.code}`}`);
   return result.stdout.trim();
 }
@@ -169,18 +195,20 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
   const password = decodeURIComponent(url.password);
   const scratchUrl = withDatabase(url, scratch);
 
-  const admin = drillPool(withDatabase(url, "postgres"));
+  const app = `studenthub_restore_drill_${randomBytes(4).toString("hex")}`;
+  const admin = drillPool(withDatabase(url, "postgres"), app);
   const dir = mkdtempSync(path.join(tmpdir(), "restore-drill-"));
   let created = false;
-  let dropped = false;
   let finished = false;
+  let report: Omit<RestoreDrillReport, "ok" | "cleanup"> | undefined;
+  let failure: unknown;
   try {
     const started = clock();
     const server = await admin.query<{ v: string }>("SELECT current_setting('server_version_num') AS v").catch((error: unknown) => {
       throw new RestoreDrillError(`cannot reach the source server: ${scrub(error instanceof Error ? error.message : "unknown error", password)}`);
     });
     const serverMajor = Math.floor(Number(server.rows[0]!.v) / 10_000);
-    const version = await run([...tool(client, "pg_dump"), "--version"], connectionEnv(url, source));
+    const version = await run([...tool(client, "pg_dump"), "--version"], connectionEnv(url, source, app));
     const clientMajor = Number(/(\d+)(?:\.\d+)+/.exec(version.stdout)?.[1] ?? NaN);
     if (version.code !== 0 || !Number.isInteger(clientMajor)) throw new RestoreDrillError(`pg_dump --version failed: ${scrub(version.stderr, password) || `exit ${version.code}`}`);
     if (clientMajor < serverMajor) throw new RestoreDrillError(`pg_dump ${clientMajor} is older than the server (${serverMajor}); use client tools at or above the server's major version`);
@@ -190,15 +218,15 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     // The dump tool must see the source this drill checked, on the same server instance.
     const sourceIdentity = await ownIdentity(admin, source);
     if (!sourceIdentity) throw new RestoreDrillError("the source database is not on the server");
-    if (await toolIdentity(client, url, source, password) !== sourceIdentity) {
+    if (await toolIdentity(client, url, source, password, app) !== sourceIdentity) {
       throw new RestoreDrillError("the dump tool does not see the source database this drill checked; refusing before the dump");
     }
-    const archive = path.join(dir, "drill.dump");
+    const archive = options.archiveFile ?? path.join(dir, "drill.dump");
     const dumpArgs = ["--format=custom", "--no-owner", "--no-privileges"];
     const dumpStarted = clock();
     const dumped = client.kind === "exec"
-      ? await run([...tool(client, "pg_dump"), ...dumpArgs, "--username", client.user, "--dbname", source], connectionEnv(url, source), { toFile: archive })
-      : await run([...tool(client, "pg_dump"), ...dumpArgs], connectionEnv(url, source), { toFile: archive });
+      ? await run([...tool(client, "pg_dump"), ...dumpArgs, "--username", client.user, "--dbname", source], connectionEnv(url, source, app), { toFile: archive })
+      : await run([...tool(client, "pg_dump"), ...dumpArgs], connectionEnv(url, source, app), { toFile: archive });
     const dumpEnded = clock();
     if (dumped.code !== 0) throw new RestoreDrillError(`pg_dump failed: ${scrub(dumped.stderr, password) || `exit ${dumped.code}`}`);
     const bytes = statSync(archive).size;
@@ -208,38 +236,51 @@ export async function runRestoreDrill(options: RestoreDrillOptions): Promise<Res
     // A fresh random marker on the new scratch database: the restore tool must see exactly this database, or nothing is restored.
     await admin.query(`COMMENT ON DATABASE ${ident(scratch)} IS 'studenthub restore drill ${randomBytes(16).toString("hex")}'`);
     const scratchIdentity = await ownIdentity(admin, scratch);
-    if (!scratchIdentity || await toolIdentity(client, url, scratch, password) !== scratchIdentity) {
+    if (!scratchIdentity || await toolIdentity(client, url, scratch, password, app) !== scratchIdentity) {
       throw new RestoreDrillError("the restore tool does not see the scratch database this drill created; refusing before the restore");
     }
     const restoreArgs = ["--exit-on-error", "--no-owner", "--no-privileges"];
     const restoreStarted = clock();
     const restored = client.kind === "exec"
-      ? await run([...tool(client, "pg_restore"), ...restoreArgs, "--username", client.user, "--dbname", scratch], connectionEnv(url, scratch), { fromFile: archive })
-      : await run([...tool(client, "pg_restore"), ...restoreArgs, "--dbname", scratch, archive], connectionEnv(url, scratch));
+      ? await run([...tool(client, "pg_restore"), ...restoreArgs, "--username", client.user, "--dbname", scratch], connectionEnv(url, scratch, app), { fromFile: archive })
+      : await run([...tool(client, "pg_restore"), ...restoreArgs, "--dbname", scratch, archive], connectionEnv(url, scratch, app));
     const restoreEnded = clock();
     if (restored.code !== 0) throw new RestoreDrillError(`pg_restore failed: ${scrub(restored.stderr, password) || `exit ${restored.code}`}`);
 
-    if (options.afterRestore) await options.afterRestore(scratchUrl);
+    if (options.afterRestore) await options.afterRestore(scratchUrl, app);
     const check = await checkRestore(options.sourceUrl, scratchUrl, { scratchSuffix: SCRATCH_SUFFIX, now: clock });
-    const checksums = await compareKeyTables(options.sourceUrl, scratchUrl, keyTables);
-    const ok = check.ok && checksums.every((c) => c.present && c.matches);
+    const checksums = await compareKeyTables(options.sourceUrl, scratchUrl, keyTables, app);
+    const verified = check.ok && checksums.every((c) => c.present && c.matches);
     finished = true;
-    if (!options.keepScratch) { await dropScratch(admin, scratch); dropped = true; }
-    return {
-      ok, startedAt: started.toISOString(), endedAt: clock().toISOString(),
+    report = {
+      verified, applicationName: app, startedAt: started.toISOString(), endedAt: clock().toISOString(),
       dump: { seconds: seconds(dumpStarted, dumpEnded), bytes, clientMajor, serverMajor },
       restore: { seconds: seconds(restoreStarted, restoreEnded) },
-      check, checksums, scratchDropped: dropped,
+      check, checksums,
     };
-  } finally {
-    try {
-      // A drill that failed before its report never leaves its scratch database behind, even with keepScratch.
-      if (created && !dropped && !finished) await dropScratch(admin, scratch);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-      await admin.end();
-    }
+  } catch (error) {
+    failure = error;
   }
+  // Cleanup always runs and is reported apart from the verdict. A drill that failed before its comparison finished
+  // never keeps its scratch database, even with keepScratch.
+  let scratchState: DrillCleanup["scratch"] = created ? "dropped" : "not_created";
+  if (created && options.keepScratch && finished) scratchState = "kept";
+  else if (created) {
+    try { await dropScratch(admin, scratch); } catch { scratchState = "drop_failed"; }
+  }
+  let archiveState: DrillCleanup["archive"] = "removed";
+  try { rmSync(dir, { recursive: true, force: true }); } catch { archiveState = "remove_failed"; }
+  await admin.end().catch(() => undefined);
+  const cleanup: DrillCleanup = { scratch: scratchState, archive: archiveState };
+  if (failure !== undefined || !report) {
+    const error = failure instanceof RestoreDrillError ? failure
+      : new RestoreDrillError(`the drill failed: ${scrub(failure instanceof Error ? failure.message : "unknown error", password)}`);
+    error.cleanup = cleanup;
+    error.applicationName = app;
+    throw error;
+  }
+  const cleanupOk = scratchState !== "drop_failed" && archiveState === "removed";
+  return { ...report, ok: report.verified && cleanupOk, cleanup };
 }
 
 async function dropScratch(admin: pg.Pool, scratch: string): Promise<void> {
@@ -253,9 +294,9 @@ async function dropScratch(admin: pg.Pool, scratch: string): Promise<void> {
 }
 
 /** Row count and a whole-table checksum on each side; the report keeps only whether they match. */
-async function compareKeyTables(sourceUrl: string, scratchUrl: string, tables: readonly string[]): Promise<ChecksumCheck[]> {
-  const sourcePool = drillPool(sourceUrl, { options: "-c default_transaction_read_only=on" });
-  const scratchPool = drillPool(scratchUrl);
+async function compareKeyTables(sourceUrl: string, scratchUrl: string, tables: readonly string[], app: string): Promise<ChecksumCheck[]> {
+  const sourcePool = drillPool(sourceUrl, app, { options: "-c default_transaction_read_only=on" });
+  const scratchPool = drillPool(scratchUrl, app);
   try {
     const out: ChecksumCheck[] = [];
     for (const table of tables) {
@@ -278,5 +319,5 @@ async function digest(pool: pg.Pool, table: string): Promise<{ rows: number; has
 export function formatRestoreDrillSummary(report: RestoreDrillReport): string {
   const counts = report.check.tables.filter((t) => !t.matches).length;
   const sums = report.checksums.filter((c) => !c.present || !c.matches).map((c) => c.table);
-  return `restore drill ${report.ok ? "PASS" : "FAIL"}: dump ${report.dump.seconds.toFixed(3)}s (${report.dump.bytes} bytes, pg_dump ${report.dump.clientMajor} on server ${report.dump.serverMajor}), restore ${report.restore.seconds.toFixed(3)}s, check ${report.check.ok ? "PASS" : "FAIL"} (${report.check.tables.length} tables, ${counts} count differences), key-table checksums ${sums.length ? `differ: ${sums.join(", ")}` : `match (${report.checksums.length})`}`;
+  return `restore drill ${report.ok ? "PASS" : "FAIL"} (${report.applicationName}): dump ${report.dump.seconds.toFixed(3)}s (${report.dump.bytes} bytes, pg_dump ${report.dump.clientMajor} on server ${report.dump.serverMajor}), restore ${report.restore.seconds.toFixed(3)}s, check ${report.check.ok ? "PASS" : "FAIL"} (${report.check.tables.length} tables, ${counts} count differences), key-table checksums ${sums.length ? `differ: ${sums.join(", ")}` : `match (${report.checksums.length})`}; cleanup: scratch ${report.cleanup.scratch}, archive ${report.cleanup.archive}`;
 }
