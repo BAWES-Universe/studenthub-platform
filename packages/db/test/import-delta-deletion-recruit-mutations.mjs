@@ -40,6 +40,9 @@ import { reapGroup } from "./helpers/owned-run-database.mjs";
 // it signals itself at one point, with RDELTA_MUT_SIGNAL (SIGINT or SIGTERM): `write` (just after the first mutant's bytes
 // are written), `child` (once the first mutant's suite child has created its database) or `copy` (once a grandchild copy,
 // run through a child copy started with RDELTA_MUT_NEST=1, has written its first mutant and has a suite database).
+// `neighbour` signals once the neighbour check's three databases exist. RDELTA_MUT_HOLD=neighbour instead makes the copy
+// wait there until the harness running it kills it. A copy announces each neighbour name (`NEIGHBOUR <name>`) before its
+// CREATE, and the harness running it drops exactly those names in its cleanup, since they lie outside every scope.
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the recruit delta and deletion mutations");
 const built = (p) => new URL(`../../../dist/${p}`, import.meta.url);
 // @studenthub/db/recruit and @studenthub/db/work resolve to the db package's own build.
@@ -57,11 +60,14 @@ const COUNTS = (j, of) => `${j}: the receipt's counts per ${of}`;
 const EXIT = (j) => `${j}: exit code, status, complete and clean`;
 const SCOPE = process.env.RDELTA_MUT_SCOPE, INTERRUPT = process.env.RDELTA_MUT_INTERRUPT, SIGNAL = process.env.RDELTA_MUT_SIGNAL ?? "SIGTERM";
 const NEST = process.env.RDELTA_MUT_NEST === "1";
+// RDELTA_MUT_HOLD=neighbour: a copy creates its three neighbour databases and then waits, for the harness running it to kill it.
+const HOLD = process.env.RDELTA_MUT_HOLD;
 // Copies are found and reaped through /proc; on a host where it cannot be listed and read, the cleanup could not see them,
 // so the harness refuses to start rather than report a clean stop it cannot check.
 try { readdirSync("/proc"); readFileSync("/proc/self/environ"); readFileSync("/proc/self/stat"); } catch (error) { throw new Error(`the recruit delta mutations need a listable /proc: ${error.message}`); }
 if (SCOPE !== undefined && !/^s[0-9a-f]{6}(n[0-9a-f]{3})*$/.test(SCOPE)) throw new Error("RDELTA_MUT_SCOPE is not a harness scope");
 if (NEST && (SCOPE === undefined || process.env.RDELTA_MUT_INTERRUPT !== undefined)) throw new Error("RDELTA_MUT_NEST is for a scoped copy only");
+if (HOLD !== undefined && (SCOPE === undefined || HOLD !== "neighbour" || INTERRUPT !== undefined || NEST)) throw new Error("RDELTA_MUT_HOLD is for a scoped copy only");
 if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child", "copy", "neighbour"].includes(INTERRUPT) || !["SIGINT", "SIGTERM"].includes(SIGNAL))) throw new Error("RDELTA_MUT_INTERRUPT is for a scoped copy only");
 /** The scope for a copy this harness runs: under this harness's own scope, so the parent's prefix covers it. */
 // Nesting stops at a grandchild: its run tokens (18 characters) are the longest the suite takes (19).
@@ -94,24 +100,8 @@ async function stop(signal) {
   for (const token of [...state.tokens]) { try { await sweep(token); } catch (error) { failures.push(`sweep of ${token}: ${error.message}`); } }
   // The neighbour control's own databases, by their exact names (never by prefix).
   if (state.neighbours.size) {
-    const client = admin();
-    try {
-      await client.connect();
-      // A CREATE still in flight could commit after the drop, so end it first and check until neither is there.
-      for (const deadline = Date.now() + 15_000; ;) {
-        const names = [...state.neighbours];
-        const { rows } = await client.query("SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND query = ANY($1::text[])", [names.map((n) => `CREATE DATABASE "${n}"`)]);
-        const { rows: there } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names]);
-        if (!rows.length && !there.length) break;
-        if (Date.now() > deadline) throw new Error(`${there.map((r) => r.datname).join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
-        if (rows.length) await client.query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid", [rows.map((r) => r.pid)]);
-        for (const { datname } of there) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      state.neighbours.clear();
-    }
+    try { await dropNeighbours([...state.neighbours]); state.neighbours.clear(); }
     catch (error) { failures.push(`drop of the neighbour databases: ${error.message}`); }
-    finally { await client.end().catch(() => undefined); }
   }
   if (armed && readFileSync(armed.file, "utf8") !== armed.original) failures.push(`${armed.file.pathname} does not hold its original bytes`);
   if (failures.length) { process.stdout.write(`STOP FAILED: ${failures.join("; ")}\n`); process.exit(1); }
@@ -191,9 +181,37 @@ async function sweepUnder(prefix, dir, what) {
   return dropped;
 }
 
+/** The only names the neighbour control ever creates; an announced name must be one of them before it is dropped. */
+const NEIGHBOUR_NAME = /^(rdlt_r[0-9a-f]{8}_rc_neighbour|rdltxr[0-9a-f]{8}_rc_neighbour|rdlt_r[0-9a-f]{8}x_rc_neighbour)$/;
+/**
+ * Drops neighbour databases by their exact names (never by prefix: they are look-alikes the sweep must not reach). A
+ * CREATE still in flight could commit after the drop (its client may already be dead), so it is ended first, and this
+ * checks until neither the database nor such a backend is there. Returns the names it found and dropped.
+ */
+async function dropNeighbours(names) {
+  for (const name of names) assert.match(name, NEIGHBOUR_NAME);
+  const dropped = new Set();
+  if (!names.length) return [];
+  const client = admin();
+  await client.connect();
+  try {
+    for (const deadline = Date.now() + 15_000; ;) {
+      const { rows } = await client.query("SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND query = ANY($1::text[])", [names.map((n) => `CREATE DATABASE "${n}"`)]);
+      const { rows: there } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names]);
+      if (!rows.length && !there.length) break;
+      if (Date.now() > deadline) throw new Error(`${there.map((r) => r.datname).join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
+      if (rows.length) await client.query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid", [rows.map((r) => r.pid)]);
+      for (const { datname } of there) { await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`); dropped.add(datname); }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  } finally { await client.end().catch(() => undefined); }
+  return [...dropped].sort();
+}
+
 /**
  * The one cleanup for a copy (at its end, at its timeout, or on a stop): its group, then every group still running under
- * its scope and every group it announced, until none is left; then its modules and its scope. Returns what it found:
+ * its scope and every group it announced, until none is left; then its modules, its scope and the neighbour databases it
+ * announced. Returns what it found:
  * the descendant groups it reaped, the modules it put back and the databases it dropped. Throws if anything is left.
  */
 async function cleanupCopy(pid, copy) {
@@ -209,7 +227,9 @@ async function cleanupCopy(pid, copy) {
   }
   const restored = [];
   copy.files.forEach((file, k) => { if (readFileSync(file, "utf8") !== copy.bytes[k]) { writeFileSync(file, copy.bytes[k]); restored.push(file); } });
-  const dropped = await sweepScope(copy.scope);
+  // The copy's neighbour databases sit outside its scope by design, so they are dropped by the exact names it announced
+  // (`NEIGHBOUR <name>`, before each CREATE): a copy killed outright never runs its own handler.
+  const dropped = [...await sweepScope(copy.scope), ...await dropNeighbours([...copy.neighbours])];
   copy.files.forEach((file, k) => { if (readFileSync(file, "utf8") !== copy.bytes[k]) throw new Error(`${file} does not hold the bytes it had before copy ${copy.scope}`); });
   return { groups: reaped.size, restored, dropped };
 }
@@ -251,15 +271,22 @@ function runGroup(args, env, timeoutMs, copy) {
     const child = spawn(process.execPath, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     if (child.pid !== undefined) {
       state.groups.add(child.pid);
-      if (copy) state.copies.set(child.pid, { ...copy, groups: new Set() });
+      if (copy) state.copies.set(child.pid, { ...copy, groups: new Set(), neighbours: new Set() });
       // A copy announces each group it starts (a suite child or a copy of its own) to the harness that runs it (stdout to
       // a pipe is synchronous on Linux).
       if (SCOPE) process.stdout.write(`GROUP ${child.pid}\n`);
     }
-    let stdout = "", stderr = "", timedOut = false, spawnError;
+    let stdout = "", stderr = "", timedOut = false, spawnError, parsed = 0;
     child.stdout.setEncoding("utf8").on("data", (d) => {
       stdout += d;
-      if (copy) for (const [, group] of d.matchAll(/^GROUP ([0-9]+)$/gm)) state.copies.get(child.pid)?.groups.add(Number(group));
+      if (!copy) return;
+      // Whole lines only: a copy announces each group it starts and each neighbour database before it creates it.
+      const upTo = stdout.lastIndexOf("\n") + 1;
+      const lines = stdout.slice(parsed, upTo);
+      parsed = upTo;
+      const registered = state.copies.get(child.pid);
+      for (const [, group] of lines.matchAll(/^GROUP ([0-9]+)$/gm)) registered?.groups.add(Number(group));
+      for (const [, name] of lines.matchAll(/^NEIGHBOUR ([a-z0-9_]+)$/gm)) if (NEIGHBOUR_NAME.test(name)) registered?.neighbours.add(name);
     });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ } }, timeoutMs);
@@ -283,7 +310,7 @@ const copyFiles = () => [...new Set([suite, ...mutations.map((m) => fileURLToPat
 function runCopy(scope, env, timeoutMs) {
   const files = copyFiles();
   const base = { ...process.env };
-  delete base.RDELTA_MUT_INTERRUPT; delete base.RDELTA_MUT_SIGNAL; delete base.RDELTA_MUT_NEST;
+  delete base.RDELTA_MUT_INTERRUPT; delete base.RDELTA_MUT_SIGNAL; delete base.RDELTA_MUT_NEST; delete base.RDELTA_MUT_HOLD;
   return runGroup([fileURLToPath(import.meta.url)], { ...base, RDELTA_MUT_SCOPE: scope, ...env }, timeoutMs, { scope, files, bytes: files.map((f) => readFileSync(f, "utf8")) });
 }
 /** One run of the suite, or of one journey, under a fresh token; swept in finally, whatever the run did. */
@@ -482,10 +509,45 @@ async function checks() {
     for (const line of ["INTERRUPT neighbour SIGINT", "SIGNAL SIGINT acknowledged: stopping", "STOPPED clean"]) assert.ok(copy.stdout.includes(line), `neighbour/SIGINT: ${line}\n${copy.stdout}`);
     const names = /^NEIGHBOURS (.+)$/m.exec(copy.stdout)?.[1].split(" ") ?? [];
     assert.equal(names.length, 3, `neighbour/SIGINT: the copy created its three neighbours\n${copy.stdout}`);
+    assert.deepEqual(copy.left, { groups: 0, restored: [], dropped: [] }, "neighbour/SIGINT: the copy dropped its neighbours itself; the harness found nothing left");
     const client = admin(); await client.connect();
     try { assert.deepEqual((await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names])).rows, [], "neighbour/SIGINT: every neighbour database was dropped"); }
     finally { for (const name of names) await client.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); await client.end(); }
     process.stdout.write("CONTROL interrupted during the neighbour check: its three databases dropped by name, exit 130\n");
+  }
+
+  // A copy killed outright while its neighbour databases exist: its own handler never runs, and the names lie outside its
+  // scope, so only the names it announced to this harness can bring them back. The copy holds once its three neighbours
+  // exist; this harness kills the copy's group with SIGKILL, and its cleanup must drop all three by name.
+  {
+    checkpoint();
+    const scope = childScope();
+    const running = runCopy(scope, { RDELTA_MUT_HOLD: "neighbour" }, 120_000);
+    let pid;
+    for (const [p, c] of state.copies) if (c.scope === scope) pid = p;
+    assert.ok(pid, "neighbour/SIGKILL: the copy is registered");
+    const registered = state.copies.get(pid);
+    let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
+    const client = admin(); await client.connect();
+    let held = [];
+    try {
+      for (const deadline = Date.now() + 60_000; !ended && Date.now() < deadline; await new Promise((resolve) => setTimeout(resolve, 100))) {
+        const names = [...registered.neighbours];
+        if (names.length === 3 && (await client.query("SELECT 1 FROM pg_database WHERE datname = ANY($1::text[])", [names])).rowCount === 3) { held = names.sort(); break; }
+      }
+      assert.equal(held.length, 3, "neighbour/SIGKILL: the copy announced and created its three neighbours");
+      process.kill(-pid, "SIGKILL");
+      const copy = await running;
+      assert.deepEqual([copy.error, copy.signal], [undefined, "SIGKILL"], `neighbour/SIGKILL: the copy was killed by this harness\n${copy.stdout}${copy.stderr}`);
+      assert.ok(!copy.stdout.includes("acknowledged"), "neighbour/SIGKILL: the copy's own handler never ran");
+      assert.deepEqual([...copy.left.dropped].sort(), held, "neighbour/SIGKILL: this harness dropped the three neighbours by the names the copy announced");
+      assert.deepEqual((await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [held])).rows, [], "neighbour/SIGKILL: no neighbour database is left");
+      assert.deepEqual([...scopeGroups(scope)], [], `neighbour/SIGKILL: no process runs under scope ${scope}`);
+    } finally {
+      for (const name of held) await client.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      await client.end();
+    }
+    process.stdout.write("CONTROL a copy killed by this harness during the neighbour check: its three databases dropped by the names it announced\n");
   }
 }
 
@@ -500,9 +562,17 @@ async function neighbourControl() {
     const neighbours = [`rdlt_${other}_rc_neighbour`, `rdltx${token}_rc_neighbour`, `rdlt_${token}x_rc_neighbour`];
     const client = admin(); await client.connect();
     try {
-      for (const name of neighbours) { checkpoint(); state.neighbours.add(name); await client.query(`CREATE DATABASE "${name}"`); }
+      for (const name of neighbours) {
+        checkpoint();
+        state.neighbours.add(name);
+        // A copy tells the harness running it first (stdout to a pipe is synchronous), so a kill it cannot handle still leaves
+        // the name with someone who will drop it.
+        if (SCOPE) process.stdout.write(`NEIGHBOUR ${name}\n`);
+        await client.query(`CREATE DATABASE "${name}"`);
+      }
       process.stdout.write(`NEIGHBOURS ${neighbours.join(" ")}\n`);
       interruptAt("neighbour");
+      if (HOLD === "neighbour") await new Promise(() => { setInterval(() => undefined, 1_000); });
       checkpoint();
       const url = new URL(process.env.DATABASE_URL); url.pathname = `/${neighbours[1]}`;
       const idle = new pg.Client({ connectionString: url.toString() }); idle.on("error", () => undefined);
@@ -558,7 +628,7 @@ async function mutants() {
 }
 try {
   if (INTERRUPT === "copy") await copyInterrupt();
-  else if (INTERRUPT === "neighbour") await neighbourControl();
+  else if (INTERRUPT === "neighbour" || HOLD === "neighbour") await neighbourControl();
   else if (NEST) await nest();
   else {
     if (SCOPE === undefined) await checks();
