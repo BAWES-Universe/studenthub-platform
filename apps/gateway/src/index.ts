@@ -289,7 +289,7 @@ export function createGatewayServer(
     if (request.method === "GET" && request.url && /^\/exports\/[^/]+$/.test(requestPath(request.url))) {
       const file=await login?.exports?.download(cookieValue(request.headers.cookie,"__Host-studenthub_session"),requestPath(request.url).slice(9));
       // A browser following a link that is not theirs, or has expired, gets the shared not-found page, not JSON.
-      if(!file){if(wantsHtml(request.headers.accept))writeNotFound(request,response);else writeBrowserResponseSafely(response,{status:404,body:{error:"not_found"}});return;}
+      if(!file){if(wantsHtml(request.headers.accept))return writeNotFound(request,response);writeBrowserResponseSafely(response,{status:404,body:{error:"not_found"}});return;}
       const disposition="attachment; filename=\""+file.filename+"\"";
       response.writeHead(200,{"content-type":file.contentType,"content-disposition":disposition,"cache-control":"no-store","x-content-type-options":"nosniff","referrer-policy":"no-referrer"});response.end(file.bytes);return;
     }
