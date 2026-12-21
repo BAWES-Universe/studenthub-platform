@@ -36,7 +36,7 @@ export const M1_SOURCES = {
 export type M1Table = keyof typeof M1_SOURCES;
 
 /** Names this mapper's rules; the reviewed run plan pins it with the run's Kuwait date. */
-export const M1_MAPPER_REVISION = "m1-people-v3";
+export const M1_MAPPER_REVISION = "m1-people-v4";
 
 export { PERSON_SNAPSHOT_KEYS } from "../../../packages/db/src/import/person-snapshot-contract.js";
 export type { PersonSnapshot, PersonSnapshotKey } from "../../../packages/db/src/import/person-snapshot-contract.js";
@@ -164,9 +164,11 @@ export function mapLegacyCandidates(sources: M1Sources, today: string): M1People
 
     const snapshot = Object.fromEntries(PERSON_SNAPSHOT_KEYS.map((key) => [key, null])) as Record<PersonSnapshotKey, string | number | null>;
     const report = (rule: PersonIssueRule, field: string) => issues.push({ rule, legacyId: id, field });
-    /** Keeps the value when the projector reads it; otherwise not recorded, with a row. */
+    /** Keeps values that can be stored as JSONB and read by the projector. */
     const keep = (key: PersonSnapshotKey, value: string | number | null, field: string) => {
-      if (value === null) return report("candidate.badValue", field);
+      // PostgreSQL jsonb rejects U+0000 even when JSON.stringify escapes it. Report the field
+      // before hashing the snapshot so the reviewed plan matches what the writer can store.
+      if (value === null || (typeof value === "string" && value.includes("\u0000"))) return report("candidate.badValue", field);
       if (projectorAccepts(key, value, today)) snapshot[key] = value;
       else report("candidate.badValue", field);
     };

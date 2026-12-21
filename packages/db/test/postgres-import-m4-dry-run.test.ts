@@ -5,7 +5,8 @@ import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
-import type { M4Report, M4Sources, M4Table } from "../../../tools/legacy-import/src/m4-run.js";
+import type { M4Report, M4Sources, M4Table, M4Writers } from "../../../tools/legacy-import/src/m4-run.js";
+import { personSnapshotDigest } from "../src/import/person-snapshot-contract.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
 import { isolatedImportDatabase, variantsOf, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
@@ -98,7 +99,7 @@ function legacyIds(sources: Record<M4Table, Row[]>): Record<string, string[]> {
 }
 
 /** A staging-marked target with its civil ID key provisioned, the CLI's deps, and the receipts it wrote. */
-async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<M4Table, Row[]>) {
+async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<M4Table, Row[]>, wrap?: (writers: M4Writers) => M4Writers) {
   const { pool, operator } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m4-dry-run-"));
   const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
@@ -118,7 +119,10 @@ async function harness(db: IsolatedImportDatabase & { operator: string }, source
     lock: async () => ({ held: true, release: () => undefined }),
     reader: () => ({ rows: async (sql) => { const t = /FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table; reads.push(t); return sourcesOf()[t]; } }),
     // Every CLI connection is to this test's own database, or the run fails.
-    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
+    target: (e) => {
+      const target = postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") });
+      return wrap ? { ...target, writers: () => wrap(target.writers()) } : target;
+    },
     provenance: () => ({ head: revision, clean: true, artifact }),
     now: () => new Date(NOW),
     log: (line) => { logged.push(line); },
@@ -228,6 +232,66 @@ test("dry run: plan, write and replay reconcile every legacy row to the id map o
       for (const v of values) assert.ok(!f.text.includes(v), `${f.name} carries no legacy value`);
       if (f.name.endsWith(".receipt.json")) assert.ok(!f.text.includes(r) && !f.text.includes(id(0)), `${f.name} carries no legacy id`);
     }
+  } finally {
+    await h.close();
+  }
+});
+
+test("dry run: NUL in legacy candidate text is planned as omitted and a partial write resumes without duplicating prior steps", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  const sources = legacy(c, r);
+  const bad = "Synthetic\u0000intro", valid = "عمل مسائي 🌙";
+  sources.candidate[0] = { ...sources.candidate[0], candidate_intro: bad, candidate_objective: valid };
+
+  // Deliberately pass the unfixed field to the real writer once, after the plan is built.
+  // This simulates the previous build's failure without a staging connection or legacy records.
+  let inject = true, pgError: string | undefined;
+  const h = await harness(db, () => sources, (writers) => ({
+    ...writers,
+    people: async (rows) => {
+      if (!inject) return writers.people(rows);
+      try {
+        return await writers.people(rows.map((row) => {
+          const snapshot = { ...row.snapshot, candidate_intro: bad };
+          return { ...row, snapshot, digest: personSnapshotDigest(row.legacyId, snapshot) };
+        }));
+      } catch (error) {
+        pgError = (error as { code?: string }).code;
+        throw error;
+      }
+    },
+  }));
+  try {
+    assert.equal((await h.run("keycheck")).exit, 0);
+    const plan = await h.run("plan");
+    assert.equal(plan.exit, 0);
+    assert.equal(plan.receipt.steps.find((s) => s.step === "candidate")?.rules["candidate.badValue"], 1);
+    const expected = plan.receipt.plan!;
+    const partial = await h.run("write", { M4_EXPECTED_PLAN: expected });
+    assert.equal(pgError, "22P05", "Postgres rejects the original NUL-bearing JSONB value");
+    assert.deepEqual([partial.exit, partial.receipt.status, partial.receipt.plan], [1, "failed", expected]);
+    const priorSteps = STEPS.slice(0, -2);
+    assert.deepEqual(partial.receipt.steps.map((step) => step.step), priorSteps);
+    assert.deepEqual(partial.receipt.unconfirmed, ["candidate", "candidate_contact"]);
+    const priorMap = await idMapRows(pool);
+    assert.ok(priorMap.length > 0);
+    assert.deepEqual((await pool.query("SELECT legacy_candidate_id FROM legacy_candidate_snapshots")).rows, []);
+
+    inject = false;
+    const reviewedAgain = await h.run("plan");
+    assert.equal(reviewedAgain.receipt.plan, expected);
+    const resumed = await h.run("write", { M4_EXPECTED_PLAN: reviewedAgain.receipt.plan! });
+    assert.deepEqual([resumed.exit, resumed.receipt.status, resumed.receipt.plan], [0, "ok", expected]);
+    for (const step of resumed.receipt.steps.slice(0, -2)) {
+      const w = step.write!;
+      assert.deepEqual([w.inserted, w.merged, w.adopted, w.unchanged, w.conflicts, w.refused], [0, 0, 0, step.mapped, 0, {}], step.step);
+    }
+    assert.deepEqual((await idMapRows(pool)).filter((row) => !row.startsWith("(candidate,")), priorMap, "prior id-map rows are unchanged");
+    assert.equal(resumed.receipt.steps.find((s) => s.step === "candidate")?.rules["candidate.badValue"], 1);
+    assert.deepEqual((await pool.query("SELECT legacy_candidate_id AS id, snapshot->>'candidate_intro' AS intro, snapshot->>'candidate_objective' AS objective FROM legacy_candidate_snapshots")).rows,
+      [{ id: String(c), intro: null, objective: valid }]);
+    assert.deepEqual((await pool.query("SELECT legacy_candidate_id AS id FROM legacy_candidate_contacts")).rows, [{ id: String(c) }]);
   } finally {
     await h.close();
   }
