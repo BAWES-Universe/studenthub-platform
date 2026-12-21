@@ -282,13 +282,14 @@ export function createGatewayServer(
       const result=await login.exports.request(cookieValue(request.headers.cookie,"__Host-studenthub_session"),kind.id,filters);
       // A refused or unknown export answers exactly like an unknown kind, so the response never tells whether a kind exists.
       if(result.status===404){writeBrowserResponseSafely(response,{status:404,body:{error:"not_found"}});return;}
-      if(html){const content=result.status===200?`<main><h1>Export ready.</h1><p>${result.body.rowCount} ${kind.noun} exported.</p><a class="button primary" href="${result.body.downloadUrl}">Download CSV</a></main>`:`<main><h1>Export refused.</h1><p>This export exceeds the 10,000 row limit. Narrow the filters and try again.</p></main>`;writeHtml(response,result.status,pageDocument("Export",content),{},true);return;}
+      if(html){const content=result.status===200?`<main class="profile-main"><h1>Export ready.</h1><p>${result.body.rowCount} ${kind.noun} exported.</p><a class="button primary" href="${result.body.downloadUrl}">Download CSV</a></main>`:`<main class="profile-main"><h1>Export refused.</h1><p>This export exceeds the 10,000 row limit. Narrow the filters and try again.</p></main>`;writeHtml(response,result.status,pageDocument("Export",content),{},true);return;}
       writeBrowserResponseSafely(response,{...result,headers:{"cache-control":"no-store"}});return;
     }
 
     if (request.method === "GET" && request.url && /^\/exports\/[^/]+$/.test(requestPath(request.url))) {
       const file=await login?.exports?.download(cookieValue(request.headers.cookie,"__Host-studenthub_session"),requestPath(request.url).slice(9));
-      if(!file){writeBrowserResponseSafely(response,{status:404,body:{error:"not_found"}});return;}
+      // A browser following a link that is not theirs, or has expired, gets the shared not-found page, not JSON.
+      if(!file){if(wantsHtml(request.headers.accept))writeNotFound(request,response);else writeBrowserResponseSafely(response,{status:404,body:{error:"not_found"}});return;}
       const disposition="attachment; filename=\""+file.filename+"\"";
       response.writeHead(200,{"content-type":file.contentType,"content-disposition":disposition,"cache-control":"no-store","x-content-type-options":"nosniff","referrer-policy":"no-referrer"});response.end(file.bytes);return;
     }

@@ -26,6 +26,6 @@ export async function handleListExports(req: IncomingMessage, res: ServerRespons
   }
   if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
   const button = (kind: string, label: string) => `<form method="post" action="/exports/${kind}"><button class="button" type="submit">${label}</button></form>`;
-  writeHtml(res, 200, pageDocument("Lists", `<main><h1>Lists</h1><p>Each export has every active entry with how many people chose it. The download link works for 15 minutes.</p><h2>Countries</h2><p>Counted by nationality.</p>${button(CATALOGUE_LIST_KINDS.country, "Export countries")}<h2>Universities</h2>${button(CATALOGUE_LIST_KINDS.university, "Export universities")}</main>`), { "cache-control": "no-store" });
+  writeHtml(res, 200, pageDocument("Lists", `<main class="profile-main"><h1>Lists</h1><p>Each export has every active entry with how many people chose it. The download link works for 15 minutes.</p><h2>Countries</h2><p>Counted by nationality.</p>${button(CATALOGUE_LIST_KINDS.country, "Export countries")}<h2>Universities</h2>${button(CATALOGUE_LIST_KINDS.university, "Export universities")}</main>`), { "cache-control": "no-store" });
   return true;
 }

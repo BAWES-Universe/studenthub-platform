@@ -1,0 +1,83 @@
+# A-26 staff list exports: synthetic browser acceptance evidence
+
+This is synthetic evidence that the staff country and university list exports work in a real browser. Real Chromium opens Lists, presses the export buttons by mouse and by keyboard, and downloads the files as a person would, against the real gateway and PostgreSQL. It is **not release verification**. Row A-26 stays where the release matrix has it until the separate release check signs it off. The request and download rules, the audit and the expiry are covered in `list-exports-acceptance-evidence.md`. This note covers only what a browser adds.
+
+## Template
+
+1. **Journey and row:** A-26 `/workspace/lists`.
+   - A staff member opens Lists and presses "Export countries" or "Export universities".
+   - The browser sends the form itself, with its own `Origin` and `Sec-Fetch-Site`, to `POST /exports/catalogue-country` or `/exports/catalogue-university`.
+   - The Export ready page says how many rows were exported and links "Download CSV".
+   - The link starts a real browser download of `GET /exports/<id>`.
+2. **Revision:** `main` at the time of writing. CI runs it at the PR head.
+3. **Named reviewer:** GPT Dot (#393).
+4. **Real entry point:** `createGatewayServer(createRuntimeLoginFromEnv(env).application)`, served over HTTPS on `localhost` with the disposable certificate from `tools/browser-acceptance/prepare-tls.mjs`.
+   - The CA is trusted only in a throwaway browser `HOME`. TLS verification stays on.
+   - The callback URL is on the same origin, so the export route's Origin check sees the browser's real Origin, as in production.
+   - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, and the browser carries them as the `__Host-studenthub_session` cookie.
+   - **Database scope:** the run gets a database of its own (`helpers/isolated-import-database`, prefix `comms_lists_browser_`).
+     - It is created on a loopback PostgreSQL server only, and proven fresh before use.
+     - The loopback rule is checked before the first connection by `tools/browser-acceptance/src/loopback-database.ts`, as in `comms-id-cards-browser-evidence.md`.
+     - It is migrated, then used by the gateway and the fixture.
+     - It is dropped at the end. The drop is registered before the database is created.
+     - Because it is fresh, the catalogue holds only this run's entries, so each downloaded file is compared whole.
+   - **People:**
+     - two operator staff members (`staff` on `root`, subtree);
+     - a candidate;
+     - profiles that choose the entries below.
+   - **Fixture:**
+     - Countries: Kuwait (KW), chosen by 3 people; Bahrain (BH), chosen by 1; `=SUM(A1), "quoted"`, a formula-looking name with a comma and quotes and no code, chosen by 1; Qatar (QA), chosen by nobody; Oman, deleted, chosen by 2.
+     - Universities: Kuwait University (KU), chosen by 4; Gulf University for Science and Technology (GUST), chosen by 1; Closed College, deleted, chosen by 2.
+     - One person answered neither.
+   - **Browser:** Chromium from the Playwright pin. The runner refuses any other build, unless `COMMS_BROWSER_EXECUTABLE` names one for a local run. The evidence then records `pinnedChromium: false`.
+5. **Cases** (`tools/browser-acceptance/comms-list-exports.mjs`, 6):
+   - **Layout:** `lists-layout-390` and `lists-layout-1280`, and the Export ready page inside the two export journeys (390 and 1280).
+     - Each page answers 200 with its own heading, and does not overflow sideways.
+     - The heading keeps the shared page margin.
+     - No word in a heading, paragraph, button or link breaks across lines. This is measured word by word, and a break right after a hyphen counts as a normal break.
+     - Every button and link is at least 24 pixels square.
+     - Lists offers both lists, under "Countries" and "Universities".
+   - **`export-countries-390`:**
+     - Pressing "Export countries" lands on `/exports/catalogue-country` with "4 countries exported.".
+     - "Download CSV" downloads `countries.csv` from `/exports/<id>`.
+     - The file is exactly: a byte order mark, the header `ID,Name,Code,Total Candidate`, then in name order the formula line `"'=SUM(A1), ""quoted""",,1` (defused and escaped), `Bahrain,BH,1`, `Kuwait,KW,3` and `Qatar,QA,0`, each with its id, in CRLF lines. Oman is absent.
+     - Exactly one export is recorded: the staff member's, `catalogue-country`, 4 rows, `created`.
+   - **`export-universities-keyboard-1280`:**
+     - Tab reaches "Export universities", and Enter answers "2 universities exported.".
+     - Tab reaches "Download CSV", and Enter downloads `universities.csv`.
+     - The file is exactly: the BOM, the header, then `Gulf University for Science and Technology,GUST,1` and `Kuwait University,KU,4`, each with its id. Closed College is absent.
+   - **`download-only-requester`:**
+     - The other staff member and the candidate open both of the staff member's download links, and get 404 with the shared not-found page ("We can’t find that page.").
+     - The staff member's own link still answers 200.
+   - **`refused-not-found`:** the candidate gets 404 and "Not found" on Lists, with nothing to submit, and no export is recorded.
+6. **Findings fixed by this check:** the first run failed four cases on the page margin and one on the download page.
+   - **No margin.** On Lists and on the Export ready page, the text started at the window's edge. Both `<main>` elements now carry the shared `profile-main` class. The Export ready and Export refused pages are shared by every export kind, so this applies to them all. These changes are in `apps/gateway/src/reports/list-exports-http.ts` and `apps/gateway/src/index.ts`.
+   - **A JSON error in the browser.** A person who opened an export link that was not theirs, or had expired, saw the raw text `{"error":"not_found"}`. A browser now gets the shared not-found page, the same page as any unknown address. JSON callers still get the JSON error. This change is in the `GET /exports/<id>` branch of `apps/gateway/src/index.ts`.
+   - **Tests kept in step:**
+     - `postgres-reports-list-exports-acceptance` now checks that a browser's missed download gets that page, byte for byte the one an unknown address gets, and that JSON is unchanged.
+     - Its harness has a new mutant, "answer a browser's missed download with JSON", and kills 15/15.
+     - The E1 main-host golden table in `apps/gateway/test/universe-embed-http.test.ts` is re-pinned for row 21 (`GET /exports/example`, text/html), with a comment. Its JSON row and every gate state are unchanged.
+   - **Negative check:** before the fixes, the run failed with "the page keeps its margin" on the four layout pages, and `download-only-requester` failed on the not-found page. With the fixes, the run was 6/6.
+7. **Output:** `evidence.json` and `evidence.md`, plus PNGs.
+   - It records each case's status, screenshot and first error line, the candidate SHA, the Playwright and Chromium versions, and whether Chromium was the pinned build.
+   - No cookies, session values, HTML, CSV files, traces or HAR are recorded.
+   - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
+   - A blocker or a cleanup failure makes the whole run invalid (`valid: false`, and "Run invalid" first in `evidence.md`).
+8. **Still needed:**
+   - a person opening the downloaded files in Excel (legacy wrote Excel; this writes CSV with a BOM);
+   - an Arabic reading of the pages;
+   - legacy parity of the counts on real rows (as in the acceptance note);
+   - the operator's sign-off for the release row.
+
+## Output and run
+
+- **Runner:** `tools/browser-acceptance/comms-list-exports.mjs`, with the same setup shape as `comms-id-cards.mjs`.
+- **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`. It runs after the ID cards checks, and also when earlier checks fail, as long as the TLS step passed. Its evidence goes to `comms-browser-acceptance-artifacts/list-exports/`. The workflow now also runs on changes to `packages/exports/**`, `apps/gateway/src/exports-http.ts` and `tools/browser-acceptance/src/**`.
+- **Local run (author):** 6/6 against PostgreSQL 17, with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build). No `comms_lists_browser_` database was left.
+- **Other suites run after the fixes (author):**
+  - the whole gateway test folder: 1211/1211;
+  - `postgres-reports-list-exports-acceptance`, `postgres-company-directory-acceptance` and `postgres-work-store-approvals-acceptance` (the other suites that call `/exports/`);
+  - the list exports acceptance harness: 15/15.
+- **Commands:** as in `comms-feed-browser-evidence.md`, with `node tools/browser-acceptance/comms-list-exports.mjs` as the runner and `COMMS_LIST_EXPORTS_BROWSER_ARTIFACTS` for the output folder.
+  - **After an interrupted run:** the runner only ever creates databases named `comms_lists_browser_…`. On the same disposable server, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'comms_lists_browser_%'`, and drop each with `DROP DATABASE "<name>" WITH (FORCE)` once no run is going.
+- **Scope:** markup, plus the not-found page for a browser's missed download. No migrations, matrix rows, production data, credentials or outside hosts.
