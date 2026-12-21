@@ -58,6 +58,8 @@ interface FakeDb {
   operators: Set<string>;
   /** Whether migration 0653 (the people snapshot table) is applied. */
   schemaReady: boolean;
+  /** Whether the latest-write stamp (0665) is migrated; only `write` needs it. */
+  lastWriteReady?: boolean;
   writer: object | null;
   /** Set when the lock-holding session is lost: the lock is gone and that session is dead. */
   sessionLost: boolean;
@@ -96,6 +98,8 @@ interface FakeDb {
   /** Seconds the fake hours totals read adds to every key: imported sessions that disagree with legacy. */
   hoursTotalsSkew?: number;
   candidateFailOn?: "totals";
+  /** The target's latest-write stamp (0665), as `recordWrite` leaves it. */
+  lastWrite?: { invocation: string; status: string } | null;
   /** The id map rows the fake target holds for `mappedLegacyIds` (M-7 deletions). */
   mappedIds?: { legacyTable: string; entity: string; legacyId: string }[];
   /** A work import table whose write throws (a database error mid-run). */
@@ -187,6 +191,7 @@ function harness(opts: HarnessOptions = {}): Harness {
     marker: async () => db.marker,
     hasOperator: async (id) => db.operators.has(id),
     schemaReady: async () => db.schemaReady,
+    lastWriteReady: async () => db.lastWriteReady ?? true,
     civilKey: async (key) => (db.civilKeyCheck === null ? "missing" : key.toString("base64") === db.civilKeyCheck ? "ok" : "mismatch"),
     provisionCivilKeyCheck: async (key, targetId) => {
       calls.push("keycheck");
@@ -223,6 +228,13 @@ function harness(opts: HarnessOptions = {}): Harness {
         },
       };
     },
+    recordWrite: async (invocation, status) => {
+      assert.equal(db.writer, me, "the latest write is stamped only by the lock holder");
+      if (status === "started") { db.lastWrite = { invocation, status }; return; }
+      if (db.lastWrite?.invocation !== invocation || db.lastWrite.status !== "started") throw new Error("m4.lastWrite");
+      db.lastWrite = { invocation, status };
+    },
+    lastWrite: async () => { assert.equal(db.writer, me, "the latest write is read under the writer lock"); return db.lastWrite ?? null; },
     mappedLegacyIds: async (tables) => {
       assert.equal(db.writer, me, "the id map is read only by the lock holder");
       calls.push("mappedLegacyIds");
@@ -616,6 +628,7 @@ test("write imports in order under the writer lock and its own receipt passes ac
     assert.deepEqual(r.steps.map((s) => s.step), h.calls.slice(0, -1));
     assert.ok(Object.values(r.vanished!).every((n) => n === 0) && Object.keys(r.vanished!).length === 12, "nothing imported earlier is gone from legacy");
     assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true ")), "the log reports the final status");
+    assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the target's latest write is this one, ok");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
     assert.ok(!acceptWrite(r, h.invocation, expected, 1));
     assert.ok(!acceptWrite(r, randomUUID(), expected, 0));
@@ -652,6 +665,7 @@ test("write reports rows an earlier run imported that legacy no longer has as va
     assert.ok(h.out.includes("m4 write vanished=2"), "the log counts vanished rows");
     assert.ok(h.out.some((l) => l.startsWith("m4 write incomplete ok=false ")), "the log reports the same final status as the receipt and the exit code");
     assert.ok(!h.out.some((l) => /ok=true/.test(l)), "no line reports the run as ok");
+    assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "incomplete" }, "the target's latest write is stamped incomplete");
     assert.equal(db.writer, null, "the writer lock is released");
   } finally { cleanup(h); }
 });
@@ -779,13 +793,15 @@ test("a late failure ends failed, listing the confirmed steps and the unconfirme
 
 test("a step whose writer committed but whose result fails the checks is not counted as confirmed", async () => {
   const expected = await planId();
-  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, writers: {
+  const db = fakeDb();
+  const h = harness({ db, env: { M4_EXPECTED_PLAN: expected }, writers: {
     brandLinks: async (rows) => { h.calls.push("brand_company"); return { inserted: 0, unchanged: 0, conflicts: [], refused: rows.map(() => ({ legacyId: `${SECRET} id`, code: "invalid" })) }; },
   } as Partial<M4Writers> });
   try {
     assert.equal(await main(["write"], h.deps), 1);
     const r = h.receipt("write");
     assert.equal(r.status, "failed");
+    assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "started" }, "a failed write stays the latest, started, so it stops any earlier accepted write's promotion");
     assert.equal(r.code, "m4.report.unsafeRefusal");
     assert.equal(r.steps.at(-1)!.step, "company");
     assert.deepEqual(r.unconfirmed, ["brand_company", "store", "company_contact", "candidate", "candidate_contact"]);
@@ -825,6 +841,7 @@ test("every refusal exits 2 before any write; after the name is claimed it publi
     { name: "target", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), marker: { environment: "staging", targetId: "33333333-3333-4333-8333-333333333333" } } }, receipt: true, reads: true },
     { name: "operator", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), operators: new Set(["someone-else"]) } }, receipt: true, reads: true },
     { name: "schema", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), schemaReady: false } }, receipt: true, reads: true },
+    { name: "schema", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), lastWriteReady: false } }, receipt: true, reads: true },
     { name: "writerBusy", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), writer: {} } }, receipt: true, reads: true },
   ];
   for (const c of cases) {
@@ -954,7 +971,8 @@ test("a write refuses before any step unless the civil ID key opens the target's
 });
 
 test("keycheck provisions the target's check once, confirms the same key, and refuses another; it reads no legacy data", async () => {
-  const db = { ...fakeDb(), civilKeyCheck: null };
+  // keycheck does not need the latest-write stamp (0665): only write does.
+  const db = { ...fakeDb(), civilKeyCheck: null, lastWriteReady: false };
   const run = async (env: Record<string, string | undefined>) => {
     const h = harness({ env, db });
     try {
@@ -1083,6 +1101,14 @@ test("promote is refused before any promotion without an accepted same-target wr
     ["a write receipt without the contact set", () => ({ receipt: (r) => { delete r.contacts; } }), "acceptedWrite"],
     ["a different digest key", () => ({ env: { M4_CONTACT_DIGEST_KEY: otherDigest } }), "digestKey"],
     ["staged rows not from that write", () => ({ db: { staged: "1".repeat(64) } }), "stagedInput"],
+    // A later write on the target, with the staged set unchanged: it found rows legacy no longer has, is still
+    // running or was killed, or passed; the older accepted write is no longer the latest either way.
+    ["a later write that ended incomplete", () => ({ db: { lastWrite: { invocation: "44444444-4444-4444-8444-444444444444", status: "incomplete" } } }), "notLatestWrite"],
+    ["a later write still started or killed", () => ({ db: { lastWrite: { invocation: "44444444-4444-4444-8444-444444444444", status: "started" } } }), "notLatestWrite"],
+    ["a later write that passed", () => ({ db: { lastWrite: { invocation: "44444444-4444-4444-8444-444444444444", status: "ok" } } }), "notLatestWrite"],
+    ["no latest write stamped", () => ({ db: { lastWrite: null } }), "notLatestWrite"],
+    // The receipt says ok but the target never recorded that write as ok (an edited receipt, or a stamp lost).
+    ["the accepted write's own stamp not ok", (_db, w) => ({ db: { lastWrite: { invocation: w.invocation, status: "started" } } }), "notLatestWrite"],
     ["not staging", () => ({ db: { marker: { environment: "production", targetId: TARGET } } }), "target"],
     ["no promotion schema", () => ({ db: { promotionReady: false } }), "promotionSchema"],
     ["no civil ID key", () => ({ env: { M4_CIVIL_ID_ENCRYPTION_KEY: undefined } }), "contactKeys"],

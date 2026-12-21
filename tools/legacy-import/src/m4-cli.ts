@@ -548,6 +548,8 @@ export interface WriteTarget {
   hasOperator(orgId: string): Promise<boolean>;
   /** Whether every table the write needs is migrated (M4_REQUIRED_MIGRATION applied, its table present). */
   schemaReady(): Promise<boolean>;
+  /** Whether the latest-write stamp (M4_LAST_WRITE_MIGRATION applied, its table present) is migrated; `write` needs it, `keycheck` does not. */
+  lastWriteReady(): Promise<boolean>;
   /**
    * Whether this civil ID key opens the target's provisioned check value (migration 0656):
    * "missing" when none is provisioned, "mismatch" when the key does not open it.
@@ -568,6 +570,13 @@ export interface WriteTarget {
   promoter(): ContactPromoter;
   /** contactSetDigest over every staged legacy_candidate_contacts row, read on the writer session. */
   stagedContacts(): Promise<string>;
+  /**
+   * Stamps the latest write (0665) on the lock-holding session: "started" replaces any earlier write's row; a final
+   * status is set only on this invocation's own started row, and throws when there is none.
+   */
+  recordWrite(invocation: string, status: "started" | "ok" | "incomplete" | "refused_rows"): Promise<void>;
+  /** The latest write's invocation and status (0665), on the lock-holding session, or null when none ran. */
+  lastWrite(): Promise<{ readonly invocation: string; readonly status: string } | null>;
   /** Every id map row of the given legacy tables, on the lock-holding session; only after claimWriter. */
   mappedLegacyIds(tables: readonly string[]): Promise<readonly MappedLegacyId[]>;
   /** Whether the link report's tables are migrated (LINK_REPORT_READY_SQL). */
@@ -637,9 +646,14 @@ export interface WriteTarget {
  * steps after the others committed.
  */
 export const M4_REQUIRED_MIGRATION = "0656_legacy_import_civil_key_check";
+/** The latest-write stamp (0665) that `write` sets and `promote` checks. */
+export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
 export const SCHEMA_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_candidate_snapshots') IS NOT NULL
   AND to_regclass('public.legacy_candidate_contacts') IS NOT NULL AS ready`;
+/** What `write` needs beyond SCHEMA_READY_SQL: the latest-write stamp (0665). `keycheck` does not need it. */
+export const LAST_WRITE_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_LAST_WRITE_MIGRATION}')
+  AND to_regclass('public.legacy_import_last_write') IS NOT NULL AS ready`;
 
 /**
  * The newest migration `promote` needs: 0659 (after the promotion record 0657 and the shared ASCII
@@ -651,7 +665,9 @@ export const M4_DOCCOPY_REQUIRED_MIGRATION = "0660_legacy_candidate_documents";
 export const DOCUMENTS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_DOCCOPY_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_candidate_documents') IS NOT NULL AS ready`;
 export const PROMOTION_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_PROMOTE_REQUIRED_MIGRATION}')
+  AND EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_LAST_WRITE_MIGRATION}')
   AND to_regclass('public.legacy_contact_promotions') IS NOT NULL
+  AND to_regclass('public.legacy_import_last_write') IS NOT NULL
   AND to_regprocedure('public.principal_email_key(text)') IS NOT NULL AS ready`;
 /**
  * What `linkreport` reads: the snapshots (0653), the links (0215) and the promotion record (0657),
@@ -808,6 +824,9 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     schemaReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(SCHEMA_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
+    lastWriteReady: async () => {
+      try { return (await pool.query<{ ready: boolean }>(LAST_WRITE_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
+    },
     civilKey: async (key) => {
       let check: Buffer | null | undefined;
       try { check = (await pool.query<{ check: Buffer | null }>("SELECT civil_key_check AS check FROM legacy_import_target")).rows[0]?.check; } catch { return "missing"; }
@@ -856,6 +875,22 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       if (!keys?.civilId) throw new Error("m4.contactKeys");
       const promotion = new PostgresContactPromotion(writer, new CivilIdVault(keys.civilId), keys.digest);
       return { pending: (limit, after) => promotion.pending(limit, after), promote: (id) => promotion.promote(id) };
+    },
+    recordWrite: async (invocation, status) => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      if (status === "started") {
+        await writer.query(`INSERT INTO legacy_import_last_write (singleton, invocation, status) VALUES (true, $1, 'started')
+          ON CONFLICT (singleton) DO UPDATE SET invocation = EXCLUDED.invocation, status = 'started', at = clock_timestamp()`, [invocation]);
+        return;
+      }
+      const { rowCount } = await writer.query(
+        "UPDATE legacy_import_last_write SET status = $2, at = clock_timestamp() WHERE invocation = $1 AND status = 'started'", [invocation, status]);
+      if (rowCount !== 1) throw new Error("m4.lastWrite");
+    },
+    lastWrite: async () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const { rows } = await writer.query<{ invocation: string; status: string }>("SELECT invocation::text AS invocation, status FROM legacy_import_last_write");
+      return rows[0] ?? null;
     },
     mappedLegacyIds: async (tables) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
@@ -1183,12 +1218,14 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const marker = await target.marker();
     if (marker?.environment !== "staging" || marker.targetId !== targetId) refuse("target");
     if (!await target.hasOperator(operator)) refuse("operator");
-    if (!await target.schemaReady()) refuse("schema");
+    if (!await target.schemaReady() || !await target.lastWriteReady()) refuse("schema");
     // The supplied civil ID key must open the target's provisioned check (the `keycheck` step),
     // so a well-formed wrong key is refused before any write.
     if (await target.civilKey(keys!.civilId!) !== "ok") refuse("civilKey");
     if (!await target.claimWriter()) refuse("writerBusy");
     order = planned.steps.map((s) => s.step);
+    // Before any step: this write is now the target's latest, so no earlier accepted write can be promoted.
+    await target.recordWrite(invocation, "started");
     publish("started");
     writing = true;
     const report = await runM4(sources, target.writers(), deps.now().toISOString(), (s) => confirmed.push(s), plan);
@@ -1204,6 +1241,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     if (!await target.stillHeld()) throw new Error("m4.writerLost");
     writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound, vanished: vanishedIds });
     const status = !report.ok ? "refused_rows" : gone > 0 ? "incomplete" : "ok";
+    await target.recordWrite(invocation, status);
     publish(status);
     for (const line of receipt(report)) deps.log(line);
     deps.log(`m4 write vanished=${gone}`);
@@ -1276,7 +1314,9 @@ async function keycheck(deps: CliDeps, revision: string, targetId: string,
  * terminal receipt in M4_OUTPUT_DIR says ok for M4_EXPECTED_PLAN, for this target, revision and
  * artifact. Its contact digest key must have the fingerprint that write recorded (so a wrong but
  * well-formed key never records `mismatch`), and the staged table must hold exactly the contact
- * set that write recorded (so rows left by a partial, failed or other write are never consumed).
+ * set that write recorded (so rows left by a partial, failed or other write are never consumed),
+ * and the target's latest-write stamp (0665) must still name that write as ok, so a later write
+ * stops it even when the staged set did not change.
  * The civil ID key must open the target's check. Then it walks every pending principal once, in
  * id order with a cursor, so repeats and skipped principals never end the walk early. The receipt
  * carries counts per outcome only. Exit 0 when the walk finished, 1 when it failed part way (a
@@ -1322,6 +1362,11 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   let staged: string;
   try { staged = await target.stagedContacts(); } catch { staged = ""; }
   if (staged !== write.contacts) return refuse("stagedInput");
+  // Under the writer lock: the accepted write must still be the target's latest, and ok. A later write (whatever it
+  // found, and whoever ran it) or one that failed or was killed after it stops this promotion.
+  let last: { readonly invocation: string; readonly status: string } | null;
+  try { last = await target.lastWrite(); } catch { last = null; }
+  if (last?.invocation !== accepted || last.status !== "ok") return refuse("notLatestWrite");
   const counts: PromotionCounts = { promoted: 0, skipped: {}, phone: {}, handle: {}, civilId: {}, email: {} };
   publish("started", undefined, counts);
   try {
