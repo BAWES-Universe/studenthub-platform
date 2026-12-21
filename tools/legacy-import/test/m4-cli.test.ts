@@ -100,6 +100,8 @@ interface FakeDb {
   candidateFailOn?: "totals";
   /** The target's latest-write stamp (0665), as `recordWrite` leaves it. */
   lastWrite?: { invocation: string; status: string } | null;
+  /** Documents earlier runs promoted, as `promotedDocuments` reads them (M-7). */
+  promotedDocs?: { legacyId: string; kind: string; sha256: string }[];
   /** The id map rows the fake target holds for `mappedLegacyIds` (M-7 deletions). */
   mappedIds?: { legacyTable: string; entity: string; legacyId: string }[];
   /** A work import table whose write throws (a database error mid-run). */
@@ -292,6 +294,11 @@ function harness(opts: HarnessOptions = {}): Harness {
       const cmp = (a: { principalId: string; kind: string }, b: { principalId: string; kind: string }) =>
         Buffer.compare(Buffer.from(a.principalId), Buffer.from(b.principalId)) || Buffer.compare(Buffer.from(a.kind), Buffer.from(b.kind));
       return pairs.sort(cmp).filter((x) => !after || cmp(x, after) > 0).slice(0, limit);
+    },
+    promotedDocuments: async () => {
+      assert.equal(db.writer, me, "promoted documents are read under the writer lock");
+      calls.push("promotedDocuments");
+      return db.promotedDocs ?? [];
     },
     staffWorkReady: async () => db.staffWorkReady,
     staffMatcher: () => async (candidates, org) => {
@@ -1613,7 +1620,7 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
     assert.equal(await main(["docpromote"], h.deps), 0, h.err.join(" "));
     const r = promoteReceipt(a, h);
     assert.deepEqual([r.status, r.acceptedCopy, r.acceptedDoccheck, r.mirror, r.target], ["ok", a.accepted, a.doccheck, { generation: GENERATION_ID }, TARGET]);
-    assert.deepEqual({ ...r.docPromotion, rules: undefined }, { selected: 1, handled: 1, staged: a.staged, complete: true, bounded: false, rules: undefined });
+    assert.deepEqual({ ...r.docPromotion, rules: undefined }, { selected: 1, handled: 1, staged: a.staged, complete: true, bounded: false, rules: undefined, sincePromoted: { changed: 0, gone: 0 } });
     assert.equal(r.docPromotion!.rules.promoted, 1);
     assert.deepEqual(a.db.docPromoted, [[PERSON, "personal-photo", sha256(a.photo)]], "the staged bytes, read back from staging, reach the promotion");
     assert.equal(h.state.locked, false, "no refresh lock is taken");
@@ -1637,6 +1644,35 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
     assert.equal(await main(["docpromote"], late.deps), 0, late.err.join(" "));
     assert.equal(promoteReceipt(a, late).docPromotion!.rules.promoted, 1);
     cleanup(late);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
+test("M-7: docpromote reports documents an earlier run promoted that legacy has since changed or no longer has, counts only, keeps them, and ends incomplete", async () => {
+  const a = await acceptedCopy();
+  try {
+    // An earlier generation promoted 31's photo with other bytes, and 32's resume, which this selection no longer has.
+    a.db.promotedDocs = [{ legacyId: "31", kind: "personal-photo", sha256: "0a1b2c3d".repeat(8) }, { legacyId: "32", kind: "resume", sha256: "4e5f6a7b".repeat(8) }];
+    const h = promoteHarness(a);
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h);
+    assert.deepEqual([r.status, r.docPromotion!.complete, r.docPromotion!.sincePromoted], ["incomplete", true, { changed: 1, gone: 1 }]);
+    assert.equal(r.docPromotion!.rules.promoted, 1, "this run's own walk is unchanged");
+    assert.equal(h.calls.filter((c) => c === "promotedDocuments").length, 1, "read once, after the walk");
+    const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
+    assert.deepEqual(report.sincePromoted, { changed: [{ legacyId: "31", kind: "personal-photo" }], gone: [{ legacyId: "32", kind: "resume" }] }, "the private report names them");
+    assert.ok(!JSON.stringify(report).includes("0a1b2c3d".repeat(8)), "the report carries no promoted digest");
+    const everything = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
+    assert.ok(!everything.includes('"31"') && !everything.includes('"32"') && !everything.includes("0a1b2c3d".repeat(8)), "the receipt and log carry counts only");
+    assert.ok(h.out.includes("docpromote sincePromoted changed=1 gone=1"));
+    assert.ok(h.out.some((l) => l.startsWith("m4 docpromote incomplete ")));
+    assert.equal(a.db.writer, null, "the writer lock is released");
+    cleanup(h);
+    // A promotion record naming something no document kind or legacy id can be: refused as unsafe, never reported.
+    a.db.promotedDocs = [{ legacyId: "Secret 31", kind: "personal-photo", sha256: "0a1b2c3d".repeat(8) }];
+    const bad = promoteHarness(a);
+    assert.equal(await main(["docpromote"], bad.deps), 1);
+    assert.deepEqual([promoteReceipt(a, bad).status, promoteReceipt(a, bad).code], ["failed", "m4.report.unsafe"]);
+    cleanup(bad);
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 
