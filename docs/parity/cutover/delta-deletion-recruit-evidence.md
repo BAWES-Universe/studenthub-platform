@@ -97,7 +97,9 @@ After a normal end, the interruption controls require that this cleanup found no
 
 Two more controls check the nesting:
 - **Interrupted while its copy runs a copy.** Copy A runs copy B, which runs copy C. A sends itself SIGTERM once C has written its first mutant and C's suite child has a database. A knows only B. It must exit 143 after printing that it reaped B's group and at least two descendant groups (C and C's suite child), and that it restored the module C armed. Afterwards every module holds its original bytes, B's group is gone, and nothing (process, database or temporary directory) is left under A's scope or any scope below it.
-- **A copy past its timeout.** Copy B runs copy C and is killed at 20 s, while C is part-way through its mutants. The timeout kills only B's group; the cleanup must still reap C and what it started, and leave every module and the scope clean.
+- **A copy past its timeout.** Copy B runs copy C and is killed at 8 s, while C is part-way through its mutants (C's nine take about 15 s locally). The timeout kills only B's group; the cleanup must still reap C and what it started, and leave every module and the scope clean.
+
+The script refuses to start on a host where `/proc` cannot be listed and read: the cleanup finds a copy's descendants there, and without it a stop could not check that none is left. A copy announces every group it starts, a copy of its own included. The neighbour check registers each of its three databases by exact name before creating it, so a stop in the middle drops them too (ending a CREATE still in flight first). A control interrupts a copy with SIGINT once its neighbours exist: it must exit 130 with all three gone.
 
 A local run killed 9 of 9 mutants, and the restored suite passed 14 of 14. Each mutant is applied in the build only:
 
