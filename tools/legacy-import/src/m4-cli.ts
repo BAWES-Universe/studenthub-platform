@@ -114,7 +114,9 @@ import type { LegacyReader } from "./twin/journey.js";
 import { mirrorReader } from "./twin/staging.js";
 import { legacyBucketReader } from "./m2-bucket.js";
 import { checkLegacyDocuments, documentCheckCounts, documentSetDigest, M2_DOCUMENT_CHECK_REVISION, type CheckedDocument, type DocumentCheckRule, type LegacyObjectReader } from "./m2-document-check.js";
-import { M2_DOCUMENT_MAPPER_REVISION, type DocumentIssueRule } from "./m2-documents.js";
+import { DOCUMENT_COLUMNS, M2_DOCUMENT_MAPPER_REVISION, type DocumentIssueRule } from "./m2-documents.js";
+/** The document kinds a promotion record may name. */
+const DOC_KINDS = new Set<string>(DOCUMENT_COLUMNS.map(([kind]) => kind));
 import { M2InputError, planM2, readM2Sources } from "./m2-run.js";
 import { M5_STAFF_REVISION, M5_STAFF_TABLES, M5InputError, planStaffWork, readM5StaffSources, resolveStaff, runStaffWork, staffCandidates, STAFF_MATCH_SQL,
   type StaffMatcher, type StaffUnresolved, type StaffWorkOutcome } from "./m5-staff.js";
@@ -379,6 +381,12 @@ export interface DocPromotionCounts {
   readonly complete: boolean;
   /** True when the walk stopped at M4_DOCPROMOTE_MAX_DOCS or M4_DOCPROMOTE_MAX_MS. */
   readonly bounded: boolean;
+  /**
+   * M-7: documents an earlier run promoted that this accepted selection no longer has as promoted. `changed`: legacy
+   * now holds other bytes for that (legacy id, kind); `gone`: it is no longer selected (cleared, missing, refused or its
+   * person gone). Counts only, read once the walk ended; the private report names them. The promoted copy is kept.
+   */
+  readonly sincePromoted?: { readonly changed: number; readonly gone: number };
 }
 
 export interface DocCopyCounts {
@@ -602,6 +610,8 @@ export interface WriteTarget {
    * (principal, kind) C order strictly after `after`, at most `limit`; on the writer session.
    */
   pendingDocPromotions(generation: string, limit: number, after?: { readonly principalId: string; readonly kind: string }): Promise<readonly PendingDocPromotion[]>;
+  /** Every document an earlier run promoted (outcome promoted): legacy id, kind and the promoted bytes' sha256; on the writer session. */
+  promotedDocuments(): Promise<readonly { readonly legacyId: string; readonly kind: string; readonly sha256: string }[]>;
   /** Re-checks, on the lock session itself, that it is alive and still holds the lock. */
   stillHeld(): Promise<boolean>;
   /** Whether the M-5 staff tables (0505, 0506, 0508, 0509) and the address key (0658) are migrated. */
@@ -955,6 +965,12 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
           ORDER BY l.principal_id COLLATE "C", d.kind COLLATE "C" LIMIT $2`, [generation, limit, after?.principalId ?? null, after?.kind ?? null]);
       return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, kind: r.kind }));
     },
+    promotedDocuments: async () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const { rows } = await writer.query<{ legacy_candidate_id: string; kind: string; sha256: string }>(
+        "SELECT legacy_candidate_id, kind, sha256 FROM legacy_document_promotions WHERE outcome = 'promoted'");
+      return rows.map((r) => ({ legacyId: r.legacy_candidate_id, kind: r.kind, sha256: r.sha256 }));
+    },
     stillHeld: async () => (writer ? writer.fence() : false),
     staffWorkReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(STAFF_WORK_READY_SQL, [M5_STAFF_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
@@ -1155,7 +1171,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       return await docCopy(deps, revision, publish, reportPath, (b, c) => { bound = b; copy = c; }, (l) => { lock = l; }, (t) => { target = t; }, () => { abandon = true; });
     }
     if (mode === "docpromote") {
-      return await docPromote(deps, revision, publish, (b, c) => { bound = b; docPromotion = c; }, (t) => { target = t; });
+      return await docPromote(deps, revision, publish, reportPath, (b, c) => { bound = b; docPromotion = c; }, (t) => { target = t; });
     }
     if (mode === "staffwork") {
       return await staffWorkRun(deps, revision, targetId, publish, reportPath, (b, w) => { bound = b; staffWork = w; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
@@ -2248,7 +2264,7 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
  * changed, a staged object that did not read back); 2 refused; 1 failed (the promotion's fixed
  * code; each person commits on their own, so a re-run takes only the rest).
  */
-async function docPromote(deps: CliDeps, revision: string, publish: (status: M4Receipt["status"], code?: string) => void,
+async function docPromote(deps: CliDeps, revision: string, publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
   bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, counts?: DocPromotionCounts) => void,
   trackTarget: (target: WriteTarget) => void): Promise<number> {
   const { env } = deps;
@@ -2391,11 +2407,30 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
     return fail(lost ? "m4.writerLost" : error instanceof DocumentPromotionError ? error.code : error instanceof Error && error.message === "m4.promoteOrder" ? "m4.promoteOrder" : "m2.promote");
   }
   await promoter.close().catch(() => {});
+  // M-7: documents earlier runs promoted that this selection no longer has as promoted, read on the writer session once
+  // the walk ended. Nothing promoted is replaced or removed; they are reported for disposition.
+  const changed: { legacyId: string; kind: string }[] = [], gone: { legacyId: string; kind: string }[] = [];
+  if (ended && !bounded) {
+    let promoted: Awaited<ReturnType<WriteTarget["promotedDocuments"]>>;
+    try { promoted = await target.promotedDocuments(); } catch { bind(base, counts()); return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
+    for (const p of promoted) {
+      if (!/^[1-9][0-9]{0,17}$/.test(p.legacyId) || !DOC_KINDS.has(p.kind)) { bind(base, counts()); return fail("m4.report.unsafe"); }
+      const now = selection.get(tuple(p.legacyId, p.kind));
+      if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
+      else if (now.sha256 !== p.sha256) changed.push({ legacyId: p.legacyId, kind: p.kind });
+    }
+    const order = (a: { legacyId: string; kind: string }, b: { legacyId: string; kind: string }) => (a.legacyId.length - b.legacyId.length || (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0)) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
+    changed.sort(order); gone.sort(order);
+  }
   if (!await target.stillHeld()) { bind(base, counts()); return fail("m4.writerLost"); }
-  const result = counts();
+  const walked = counts();
+  const result: DocPromotionCounts = ended && !bounded ? { ...walked, sincePromoted: { changed: changed.length, gone: gone.length } } : walked;
+  const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";
   bind(base, result);
-  publish(result.complete ? "ok" : "incomplete");
+  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "docpromote", at: deps.now().toISOString(), ...base, ...result, sincePromoted: { changed, gone } });
+  publish(status);
   deps.log(`docpromote selected=${result.selected} handled=${result.handled} ${DOC_PROMOTION_RULES.map((r) => `${r}=${rules[r]}`).join(" ")} bounded=${bounded}`);
-  deps.log(`m4 docpromote ${result.complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} accepted=${accepted} generation=${generation} staged=${expected}`);
-  return result.complete ? 0 : 3;
+  deps.log(`docpromote sincePromoted changed=${changed.length} gone=${gone.length}`);
+  deps.log(`m4 docpromote ${status} invocation=${env.M4_INVOCATION} accepted=${accepted} generation=${generation} staged=${expected}`);
+  return status === "ok" ? 0 : 3;
 }

@@ -21,7 +21,9 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 
 const URL = process.env.DATABASE_URL ?? "";
 const RUN = process.env.RDELTA_RUN ?? "local";
-assert.match(RUN, /^[a-z0-9]{1,12}$/, "RDELTA_RUN is a short lower-case token");
+// At most 19 characters, so rdlt_<run>_ stays within isolatedImportDatabase's 25-character prefix (a harness copy run by
+// a copy has a token of 18).
+assert.match(RUN, /^[a-z0-9]{1,19}$/, "RDELTA_RUN is a short lower-case token");
 const PREFIX = `rdlt_${RUN}_`;
 const MIRROR_ID = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
 type Row = Record<string, unknown>;
