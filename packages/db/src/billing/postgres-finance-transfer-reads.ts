@@ -55,6 +55,10 @@ const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'ho
 // The current contracts are chosen once for every person and store (DISTINCT ON keeps the newest-starting one, then the
 // lowest id) and joined to the lines, rather than looked up line by line: at legacy volume the list checks every line of
 // every transfer, and one hash join of the two sets costs a fraction of 70,000 index lookups (X-5 evidence).
+// Before the recorded rate is read, a line whose rate text is exactly the current rate (as the pay run copies it from
+// the contract) in the same currency is set aside: such a line is never wrong, and checking every line's rate against
+// its pattern took most of the list's time at legacy volume (docs/parity/volume/wrong-hourly-evidence.md). A rate
+// written any other way, or a NULL on either side, falls through to the full check, so the result is the same.
 const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded,
     cur.rate AS current, cur.currency_code AS current_currency
   FROM pay_transfer_lines l
@@ -65,7 +69,8 @@ const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, 
       AND c.start_date <= ${asOf}::date
       AND (c.end_date IS NULL OR c.end_date >= ${asOf}::date)
     ORDER BY c.candidate_principal_id, lower(c.store_id), c.start_date DESC, c.id) cur ON cur.person_id = l.person_id AND cur.store_id = l.store_id::text
-  WHERE l.transfer_id ${transfers} AND (${RECORDED_RATE} <> cur.rate OR (${RECORDED_RATE} IS NOT NULL AND cur.currency_code <> l.currency_code))`;
+  WHERE l.transfer_id ${transfers} AND NOT (cur.currency_code = l.currency_code AND l.calculation #>> '{input,rate,candidateHourlyRate}' = cur.rate::text)
+    AND (${RECORDED_RATE} <> cur.rate OR (${RECORDED_RATE} IS NOT NULL AND cur.currency_code <> l.currency_code))`;
 
 /**
  * The companies listed by `candidates` (a query of one text column) that the reader may see as central finance,
@@ -86,6 +91,8 @@ export async function centralFinanceCompanies(client: pg.PoolClient, gate: BankR
 
 const TRANSFER_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const SNAPSHOT = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+/** Newest period first; the Finance transfers list picks its page and shows it in this one order. */
+const NEWEST_FIRST = "ORDER BY t.period_end DESC, t.period_start DESC, t.id DESC";
 
 export class PostgresFinanceTransferReads {
   readonly #pool: pg.Pool;
@@ -104,8 +111,13 @@ export class PostgresFinanceTransferReads {
     return this.#snapshot(async (client) => {
       const companies = await this.#companies(client, principalId);
       if (!companies) return null;
-      const rows = (await client.query<CompanyTransferEntry>(`SELECT ${TRANSFER} ${TRANSFERS} AND ($2::text IS NULL OR t.status = $2)
-        ORDER BY t.period_end DESC, t.period_start DESC, t.id DESC LIMIT $3 OFFSET $4`, [companies, filter.status ?? null, limit + 1, (page - 1) * limit])).rows;
+      // The page's transfers are chosen first, from pay_transfers alone, and only they are counted and totalled: with
+      // LIMIT and OFFSET on the whole list, every skipped transfer's lines were counted too, so a late page cost as
+      // much as reading every page before it (at legacy volume, page 72 took 130 ms instead of 12 ms).
+      // The page is chosen through the same shared TRANSFERS read as the rows shown, so the two never filter differently.
+      const rows = (await client.query<CompanyTransferEntry>(`SELECT ${TRANSFER} ${TRANSFERS} AND t.id IN (SELECT t.id ${TRANSFERS}
+          AND ($2::text IS NULL OR t.status = $2) ${NEWEST_FIRST} LIMIT $3 OFFSET $4)
+        ${NEWEST_FIRST}`, [companies, filter.status ?? null, limit + 1, (page - 1) * limit])).rows;
       const more = rows.length > limit; rows.length = Math.min(rows.length, limit);
       return { transfers: rows, page, more };
     });
