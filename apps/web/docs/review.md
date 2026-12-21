@@ -39,7 +39,7 @@
 
 ## Speed and evidence
 
-A clean install used Node 24.24.0, React 19.3.1, Vite 7.3.8, Playwright 1.66.1 and Chromium 158 headless on Linux. Workspace typecheck, zero-warning lint, 31 unit tests and the production build passed. Checks cover this workspace with the root npm dependency graph. The full backend suite was outside this isolated run.
+A clean install used Node 24.24.0, React 19.3.1, Vite 7.3.8, Chromium 158 headless on Linux and Playwright 1.66.1 for the recorded evidence. The review branch pins @playwright/test to the repository’s Playwright 1.64.1 so the CI installer and runner agree on Chromium revision 1248. The revision changes only the test harness and leaves the built app assets identical. Workspace typecheck, zero-warning lint, 31 unit tests and the production build passed. Checks cover this workspace with the root npm dependency graph. The full backend suite was outside this isolated run.
 
 The first warm check missed the target at 142.5 ms for opening and 170.4 ms for searching. The palette now keeps the query in place, uses a normalized bilingual index and avoids backdrop blur. The [repeatable measurement](../e2e/search.spec.mts) runs against 535 contexts. It discards five warm-ups, then records 30 lookups with changing IDs, one browser worker and a 1366 × 850 viewport. It uses page-clock intervals from synthetic key or input dispatch through two animation frames and verifies focused input or the expected first match. Values are browser-side proxies. They exclude hardware input latency and remote calls.
 
