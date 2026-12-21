@@ -1,0 +1,349 @@
+.adminScope {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  container: admin / inline-size;
+}
+
+.adRibbon,
+.adRoles {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.adRibbon > button,
+.adRoles > button {
+  display: flex;
+  align-items: center;
+  text-align: start;
+  gap: 14px;
+  padding: 20px;
+  min-inline-size: 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  transition:
+    border-color 160ms,
+    box-shadow 160ms;
+}
+.adRibbon > button:hover,
+.adRoles > button:hover {
+  border-color: var(--brand);
+  box-shadow: var(--shadow);
+}
+.adRibbon > button > svg,
+.adRoles > button > svg:last-child {
+  margin-inline-start: auto;
+  align-self: start;
+  color: var(--muted);
+  flex: none;
+}
+.adRibbon > button > span:nth-child(2) {
+  display: grid;
+  gap: 4px;
+}
+.adRibbon strong {
+  font-size: 27px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: -0.035em;
+}
+.adRibbon small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 600;
+}
+.adRibbon > .adRoot {
+  border-color: transparent;
+  background:
+    radial-gradient(circle at 91% 140%, #7ea6ff 0, transparent 44%), linear-gradient(120deg, #2446cb, #3c5ff6);
+  color: #fff;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+[dir='rtl'] .adRibbon > .adRoot {
+  background:
+    radial-gradient(circle at 9% 140%, #7ea6ff 0, transparent 44%), linear-gradient(-120deg, #2446cb, #3c5ff6);
+}
+.adRoot::before {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  inset-inline-end: -24px;
+  inset-block-end: -68px;
+  inline-size: 132px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: repeating-radial-gradient(circle, transparent 1px 7px, #ffffff38 7px 8px);
+  z-index: -1;
+}
+.adRibbon .adRoot > svg,
+.adRibbon .adRoot small {
+  color: #fff;
+}
+.adBadge {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--brand);
+  background: var(--tint);
+  inline-size: 38px;
+  block-size: 38px;
+  border-radius: 12px;
+}
+.adRoot .adBadge {
+  background: #ffffff26;
+  color: #fff;
+}
+.adRibbon button:last-child .adBadge {
+  color: var(--amber);
+  background: var(--honey);
+}
+.adRoles > button {
+  gap: 10px;
+  font-size: 14px;
+}
+.adRoles > button > svg:first-child {
+  color: var(--brand);
+  flex-shrink: 0;
+}
+.adRecent,
+.adPath,
+.adRecent span,
+.adPath button,
+.adStoreCount,
+.adPermission span,
+.adHeader {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+.adPath,
+.adRecent {
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+.adPath button {
+  color: var(--brand);
+  text-align: start;
+  min-block-size: 34px;
+}
+.adPath button:hover {
+  text-decoration: underline;
+}
+[dir='rtl'] :is(.adPath button, .adRibbon button, .adRoles button) > svg {
+  transform: scaleX(-1);
+}
+.adRecent {
+  margin-block: 4px;
+  gap: 7px;
+}
+.adRecent span {
+  color: var(--muted);
+  font-weight: 500;
+  margin-inline-end: 4px;
+}
+.adRecent button {
+  padding: 6px 10px;
+  min-block-size: 32px;
+  border-radius: 8px;
+  background: var(--soft);
+  text-align: start;
+}
+.adRecent button:hover,
+.adChooser button:hover {
+  background: var(--tint);
+  color: var(--brand);
+}
+.adHeader {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding-block: 10px;
+  border-block-end: 1px solid var(--line);
+}
+.adStore {
+  background: var(--soft);
+  border-radius: 11px;
+  padding: 13px;
+  font-size: 14px;
+}
+.adStoreCount {
+  min-inline-size: 44px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.adPermission,
+.adChooser button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  min-block-size: 40px;
+  padding-block: 6px;
+  border-block-end: 1px solid var(--line);
+}
+.adPermission span:last-child {
+  font-weight: 700;
+}
+.adAllow {
+  color: var(--green);
+}
+.adChooser {
+  max-block-size: 175px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.adChooser button {
+  inline-size: 100%;
+  text-align: start;
+  padding-inline: 8px;
+}
+.adChooser button bdi {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.adLookup {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.adLookup > svg {
+  position: absolute;
+  inset-inline-start: 15px;
+  pointer-events: none;
+  color: var(--muted);
+}
+.adLookup input[type='search'] {
+  padding-inline-start: 44px;
+  inline-size: 100%;
+  min-block-size: 46px;
+}
+.adShortLabel {
+  display: none;
+}
+
+@container main (max-width:460px) {
+  .page:has(.adRibbon) .page-heading p,
+  .adLongLabel {
+    display: none;
+  }
+  .adShortLabel {
+    display: inline;
+  }
+  .adDirectory .record {
+    display: flex;
+    gap: 9px;
+  }
+  .adDirectory .record .row-end {
+    max-width: 33%;
+  }
+  .adDirectory .adStoreCount {
+    min-inline-size: auto;
+    gap: 4px;
+  }
+  .adDirectory .adStoreCount svg {
+    width: 14px;
+  }
+  .adDirectory .row-sub {
+    font-size: 12px;
+  }
+  .adDirectory .adHeader {
+    padding-top: 0;
+  }
+  .adRecent {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 3px;
+    margin-inline: -3px;
+  }
+  .adRecent > * {
+    flex-shrink: 0;
+  }
+  .adRecent .adRecentLabel {
+    position: absolute;
+    clip-path: inset(50%);
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+  }
+}
+
+@container admin (max-width:830px) {
+  .adRibbon > button {
+    gap: 10px;
+    padding: 15px;
+  }
+  .adRibbon > button > svg,
+  .adRoles > button > svg:last-child {
+    display: none;
+  }
+}
+@container admin (max-width:655px) {
+  .adRibbon,
+  .adRoles {
+    gap: 8px;
+  }
+  .adRoles {
+    grid-template-columns: 1fr;
+  }
+  .adRoles > button {
+    padding: 13px;
+  }
+  .adRoles > button > svg:last-child {
+    display: block;
+  }
+  .adRibbon > button {
+    align-items: flex-start;
+    flex-direction: column;
+    padding: 13px;
+  }
+  .adRibbon .adBadge {
+    display: none;
+  }
+  .adRibbon strong {
+    font-size: 22px;
+  }
+  .adRibbon small {
+    font-size: 12px;
+  }
+}
+@container admin (max-width:380px) {
+  .adRibbon {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .adRibbon > .adRoot {
+    grid-column: 1/-1;
+  }
+  .adRibbon > button > span:nth-child(2) {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .adRibbon > button {
+    flex-direction: row;
+    align-items: center;
+    padding: 11px;
+  }
+  .adRibbon .adRoot > svg {
+    display: block;
+    align-self: center;
+  }
+  .adRecent button {
+    min-block-size: 38px;
+    max-width: 100%;
+    font-size: 12px;
+  }
+}
+@container admin (max-width:340px) {
+  .adRecent button:last-child {
+    display: none;
+  }
+}

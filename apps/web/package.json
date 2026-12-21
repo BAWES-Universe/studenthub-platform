@@ -1,0 +1,45 @@
+{
+  "name": "@studenthub/web",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src e2e test --max-warnings 0",
+    "dev": "npm run build && vite preview",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --import tsx --test test/*.test.mts",
+    "verify": "npm run typecheck && npm run lint && npm test && npm run build",
+    "e2e": "npm run build && playwright test"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.2.5",
+    "@fontsource-variable/noto-sans-arabic": "^5.2.5",
+    "@radix-ui/react-slot": "^1.2.2",
+    "@tanstack/react-query": "^5.85.0",
+    "@tanstack/react-router": "^1.130.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "immer": "^10.1.1",
+    "lucide-react": "^0.539.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "tailwind-merge": "^3.3.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.33.0",
+    "@playwright/test": "^1.55.0",
+    "@tailwindcss/vite": "^4.1.12",
+    "@types/react": "^19.1.9",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^5.0.1",
+    "eslint": "^9.33.0",
+    "tailwindcss": "^4.1.12",
+    "tsx": "^4.20.5",
+    "typescript": "~5.9.2",
+    "typescript-eslint": "^8.39.1",
+    "vite": "^7.1.2",
+    "@types/node": "^22.15.0"
+  }
+}
