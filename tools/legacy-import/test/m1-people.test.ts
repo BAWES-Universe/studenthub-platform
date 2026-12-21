@@ -43,6 +43,16 @@ test("a legacy candidate maps to a snapshot the profile projector reads in full"
   assert.deepEqual((profile.fields.pendingFields as unknown as { value: readonly string[] }).value, ["civil_id", "skill"]);
 });
 
+test("nul in a candidate text field is reported without discarding the profile or changing valid text", () => {
+  const objective = "عمل مسائي 🌙";
+  const { people, issues } = map([candidate(42, { candidate_intro: "Synthetic\u0000intro", candidate_objective: objective })]);
+  assert.deepEqual(issues, [{ rule: "candidate.badValue", legacyId: "42", field: "candidate_intro" }]);
+  assert.equal(people.length, 1);
+  assert.equal(people[0]!.snapshot.candidate_intro, null);
+  assert.equal(people[0]!.snapshot.candidate_objective, objective);
+  assert.ok(isValidPersonSnapshotRow(people[0]));
+});
+
 test("ids: bad, duplicate and archived rows are reported and never imported; order is by id", () => {
   const { people, issues } = map([candidate(10), candidate("x"), candidate(9), candidate(" 10"), candidate(11, { deleted: "1" }), candidate(8)]);
   assert.deepEqual(people.map((p) => p.legacyId), ["8", "9"]);
