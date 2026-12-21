@@ -90,13 +90,14 @@ function memoryBucket() {
 async function harness(db: IsolatedImportDatabase, sourcesOf: () => Record<string, Row[]>, legacyObjects: ReadonlyMap<string, Buffer>, tooLarge: ReadonlySet<string>) {
   const { pool } = db;
   const dir = mkdtempSync(path.join(tmpdir(), "m2-dry-run-"));
-  const generation = randomUUID();
+  let generation = randomUUID();
   const { rows: [marker] } = await pool.query<{ target_id: string }>(
     `INSERT INTO legacy_import_target (environment, document_account, document_bucket, promotion_account, promotion_bucket, promotion_org)
      VALUES ('staging', $1, $2, $3, $4, $5) RETURNING target_id::text`, [STAGING.account, STAGING.bucket, LIVE.account, LIVE.bucket, LIVE.org]);
   const lock = path.join(dir, "lock");
-  writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-09T01:00:00.000Z", finishedAt: "2026-12-09T01:05:00.000Z", totalRows: 1,
+  const writeRefresh = () => writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-09T01:00:00.000Z", finishedAt: "2026-12-09T01:05:00.000Z", totalRows: 1,
     mirror: { serverId: MIRROR_ID, schema: "legacy_mirror", generation }, lock, tables: { candidate: sourcesOf().candidate!.length } }));
+  writeRefresh();
   const revision = "b".repeat(40), artifact = "d".repeat(64);
   const env = {
     M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: marker!.target_id,
@@ -147,7 +148,9 @@ async function harness(db: IsolatedImportDatabase, sourcesOf: () => Record<strin
   const files = () => readdirSync(path.join(dir, "out")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
   // Only this run's files; the database is dropped by its owner.
   const close = async () => { rmSync(dir, { recursive: true, force: true }); };
-  return { run, files, generation, staging, live, legacyReads, sql, close };
+  // A later legacy refresh (M-7): a new mirror generation, recorded as the refresh report and answered by the mirror.
+  const refresh = () => { generation = randomUUID(); writeRefresh(); return generation; };
+  return { run, files, get generation() { return generation; }, refresh, staging, live, legacyReads, sql, close };
 }
 
 /** Legacy-shaped candidates, one per document rule, with the lookups M-1 needs to import them. */
@@ -338,6 +341,77 @@ test("M-2 dry run: doccheck, doccopy and docpromote move exactly the admitted do
     assert.ok(h.sql.every((q) => !/password|token|secret/i.test(q)), "only the allowlisted statements are read");
   } finally {
     await closeOwn();
+    await h.close();
+  }
+});
+
+test("M-7 documents: after a complete doccheck, doccopy and docpromote, a later refresh where legacy replaces, clears or loses a promoted document is reported by docpromote, counts only, and nothing promoted is replaced or removed; a new document is promoted", async (t) => {
+  const db = await isolatedImportDatabase(URL, "m2delta", (drop) => t.after(drop)), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  const id = (n: number) => String(c + n);
+  const fx = legacy(c, r);
+  const objects = fx.objects as Map<string, Buffer>;
+  const h = await harness(db, () => fx.sources, objects, fx.tooLarge);
+  const principal = (n: number) => `m2d-${r}-${n}`;
+  try {
+    const cycle = async () => {
+      const check = await h.run("doccheck");
+      const copy = await h.run("doccopy", { M4_ACCEPTED_DOCCHECK: check.invocation });
+      const promote = await h.run("docpromote", { M4_ACCEPTED_DOCCOPY: copy.invocation, M4_EXPECTED_STAGED: check.receipt.documents!.set });
+      return { check, copy, promote };
+    };
+    for (const n of [0, 1, 7]) await linkAs(pool, principal(n), id(n));
+    const first = await cycle();
+    assert.deepEqual([first.check.exit, first.copy.exit, first.promote.exit, first.promote.receipt.status], [0, 0, 0, "ok"]);
+    assert.deepEqual([first.promote.receipt.docPromotion!.rules.promoted, first.promote.receipt.docPromotion!.sincePromoted], [5, { changed: 0, gone: 0 }]);
+    const liveBefore = new Map([...h.live.objects].map(([k, b]) => [k, Buffer.from(b)]));
+    const recordsBefore = await promotions(pool);
+
+    // Legacy, refreshed (a new mirror generation): 0's resume object now holds other bytes, 0's civil back column is
+    // cleared, 7's photo object is gone from the bucket, and 1's photo object now exists.
+    const generation = h.refresh();
+    const name = (what: string) => `Named-Person-${r}-${what}`;
+    const resume2 = Buffer.from(pdf().toString("latin1").replace("100 100", "200 200"), "latin1");
+    objects.set(`candidate-resume/${name("cv-0")}.pdf`, resume2);
+    fx.sources.candidate.find((x) => x.candidate_id === c)!.candidate_civil_photo_back = null;
+    objects.delete(`candidate-profile-photos/${name("photo-7")}.png`);
+    const photo1 = png(11);
+    objects.set(`candidate-profile-photos/${name("photo-1")}.png`, photo1);
+    const second = await cycle();
+    assert.equal(second.check.receipt.mirror?.generation, generation);
+    const docs = second.check.receipt.documents!;
+    assert.deepEqual([second.check.exit, docs.mapped, docs.checked], [0, 7, 4], "0's photo, front and new resume, and 1's photo are admitted");
+    assert.deepEqual([docs.rules["document.missing"], docs.rules["document.admission"]], [1, 1], "7's photo is now missing; 1's is found");
+    assert.deepEqual([second.copy.exit, second.copy.receipt.copy!.rules.staged, second.copy.receipt.copy!.complete], [0, 4, true], "the new generation stages its own four");
+    const p = second.promote.receipt.docPromotion!;
+    assert.deepEqual([second.promote.exit, second.promote.receipt.status, p.complete, p.selected, p.handled, p.rules.promoted], [3, "incomplete", true, 4, 1, 1],
+      "only 1's new photo is promoted; the run ends incomplete");
+    assert.deepEqual(p.sincePromoted, { changed: 1, gone: 2 });
+    assert.deepEqual(second.promote.report().sincePromoted, {
+      changed: [{ legacyId: id(0), kind: "resume" }],
+      gone: [{ legacyId: id(0), kind: "civil-id-back" }, { legacyId: id(7), kind: "personal-photo" }],
+    }, "the private report names them by legacy id and kind");
+    // Nothing promoted is replaced or removed: the records, the slots and every live object are kept as they were.
+    const records = await promotions(pool);
+    assert.deepEqual(records.filter((x) => x.principal_id !== principal(1)), recordsBefore, "the earlier promotion records are unchanged");
+    assert.deepEqual(records.filter((x) => x.principal_id === principal(1)).map((x) => [x.kind, x.outcome, x.sha256]), [["personal-photo", "promoted", sha256(photo1)]]);
+    assert.deepEqual([await slots(pool, principal(0)), await slots(pool, principal(7))],
+      [["civil-id-back:active", "civil-id-front:active", "personal-photo:active", "resume:active"], ["personal-photo:active"]]);
+    assert.ok([...liveBefore].every(([k, b]) => h.live.objects.get(k)?.equals(b)), "every live object promoted earlier is unchanged");
+    assert.ok(![...h.live.objects.values()].some((b) => b.equals(resume2)), "the changed resume never reaches the live bucket");
+
+    // A third run on the same legacy rows promotes nothing new, changes nothing, and reports the same until disposition.
+    const rows = await promotionRows(pool), puts = h.live.log.puts.length;
+    const third = await cycle();
+    const q = third.promote.receipt.docPromotion!;
+    assert.deepEqual([third.promote.exit, q.handled, q.sincePromoted], [3, 0, { changed: 1, gone: 2 }]);
+    assert.deepEqual(await promotionRows(pool), rows, "a third run changes no promotion, slot or document store row");
+    assert.equal(h.live.log.puts.length, puts);
+    for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) {
+      for (let n = 0; n <= 8; n++) assert.ok(!f.text.includes(`"${id(n)}"`), `${f.name} carries no legacy id`);
+      for (const n of fx.names) assert.ok(!f.text.includes(n), `${f.name} carries no object name`);
+    }
+  } finally {
     await h.close();
   }
 });
