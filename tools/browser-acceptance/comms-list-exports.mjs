@@ -140,9 +140,18 @@ try {
   const goneUni = await entry("university", "Closed College", "CC", "deleted");
   await people(3, kuwait, ku); await people(1, bahrain, ku); await people(1, tricky, gust); await people(2, oman, goneUni);
   await people(1, null, null);
-  // The whole files, in the export's order (normalized name), with a byte order mark, CRLF lines and a final CRLF.
-  const COUNTRIES_CSV = ["\uFEFFID,Name,Code,Total Candidate", `${tricky},"'=SUM(A1), ""quoted""",,1`, `${bahrain},Bahrain,BH,1`, `${kuwait},Kuwait,KW,3`, `${qatar},Qatar,QA,0`].join("\r\n") + "\r\n";
-  const UNIVERSITIES_CSV = ["\uFEFFID,Name,Code,Total Candidate", `${gust},Gulf University for Science and Technology,GUST,1`, `${ku},Kuwait University,KU,4`].join("\r\n") + "\r\n";
+  // Each expected line, by entry id. The whole file is a byte order mark, the header, then these lines in the export's
+  // order, with CRLF line ends and a final CRLF. The export orders by normalized name under the database's collation,
+  // which decides where the formula-looking name falls (first under C and ICU en-US; a collation that ignores punctuation
+  // could put it among the S names), so the order is read
+  // from the database rather than assumed; the run checks that this order covers exactly the fixture's entries.
+  const COUNTRY_LINES = { [tricky]: `${tricky},"'=SUM(A1), ""quoted""",,1`, [bahrain]: `${bahrain},Bahrain,BH,1`, [kuwait]: `${kuwait},Kuwait,KW,3`, [qatar]: `${qatar},Qatar,QA,0` };
+  const UNIVERSITY_LINES = { [gust]: `${gust},Gulf University for Science and Technology,GUST,1`, [ku]: `${ku},Kuwait University,KU,4` };
+  const wholeFile = async (type, lines) => {
+    const order = (await pool.query("SELECT id FROM catalogue_items WHERE catalogue_type = $1 AND status = 'active' ORDER BY normalized_name, id", [type])).rows.map((r) => r.id);
+    assert.deepEqual([...order].sort(), Object.keys(lines).sort(), `the active ${type} entries are exactly the fixture's`);
+    return ["\uFEFFID,Name,Code,Total Candidate", ...order.map((id) => lines[id])].join("\r\n") + "\r\n";
+  };
 
   const executablePath = process.env.COMMS_BROWSER_EXECUTABLE;
   browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : { channel: "chromium" }) });
@@ -172,7 +181,11 @@ try {
     const entry = evidence.cases.find((c) => c.name === name);
     try { Object.assign(entry, (await work()) ?? {}); entry.status = "PASS"; }
     catch (error) { entry.status = "FAIL"; entry.error = String(error?.message ?? error).split("\n")[0].slice(0, 300); }
-    finally { for (const context of contexts) await context.close().catch(() => {}); contexts.clear(); }
+    // A context that will not close is a cleanup failure: it makes the whole run invalid, as any other cleanup step does.
+    finally {
+      for (const context of contexts) await context.close().catch((error) => { evidence.cleanupFailure ??= `closing a browser context in ${name}: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; });
+      contexts.clear();
+    }
   };
   await mkdir(output, { recursive: true });
 
@@ -222,7 +235,7 @@ try {
     const saved = await layout(page, "Export ready.", "export-countries-ready-390");
     const file = await downloadWith(page, () => page.getByRole("link", { name: "Download CSV" }).click());
     assert.equal(file.name, "countries.csv", "the file name");
-    assert.equal(file.text, COUNTRIES_CSV, "the whole file: BOM, header, the active countries with their counts, the formula defused");
+    assert.equal(file.text, await wholeFile("country", COUNTRY_LINES), "the whole file: BOM, header, the active countries with their counts, the formula defused");
     assert.match(file.url, /^\/exports\/[0-9a-f-]{36}$/, "the download link");
     exportIds.push(file.url);
     assert.deepEqual(await exportRows(), [{ kind: "catalogue-country", mine: true, row_count: 4, outcome: "created" }], "one audited export");
@@ -243,7 +256,7 @@ try {
     await tabTo("Download CSV", 60);
     const file = await downloadWith(page, () => page.keyboard.press("Enter"));
     assert.equal(file.name, "universities.csv", "the file name");
-    assert.equal(file.text, UNIVERSITIES_CSV, "the whole file: BOM, header, the active universities with their counts");
+    assert.equal(file.text, await wholeFile("university", UNIVERSITY_LINES), "the whole file: BOM, header, the active universities with their counts");
     exportIds.push(file.url);
     return saved;
   });

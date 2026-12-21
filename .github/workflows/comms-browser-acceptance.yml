@@ -33,6 +33,7 @@ on:
       - 'packages/db/migrations/**'
       - 'packages/exports/**'
       - 'apps/gateway/src/exports-http.ts'
+      - 'apps/gateway/src/index.ts'
   workflow_dispatch:
 
 concurrency:

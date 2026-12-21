@@ -40,7 +40,8 @@ This is synthetic evidence that the staff country and university list exports wo
    - **`export-countries-390`:**
      - Pressing "Export countries" lands on `/exports/catalogue-country` with "4 countries exported.".
      - "Download CSV" downloads `countries.csv` from `/exports/<id>`.
-     - The file is exactly: a byte order mark, the header `ID,Name,Code,Total Candidate`, then in name order the formula line `"'=SUM(A1), ""quoted""",,1` (defused and escaped), `Bahrain,BH,1`, `Kuwait,KW,3` and `Qatar,QA,0`, each with its id, in CRLF lines. Oman is absent.
+     - The file is exactly: a byte order mark, the header `ID,Name,Code,Total Candidate`, then the formula line `"'=SUM(A1), ""quoted""",,1` (defused and escaped), `Bahrain,BH,1`, `Kuwait,KW,3` and `Qatar,QA,0`, each with its id, in CRLF lines. Oman is absent.
+     - The lines come in the export's name order. That order depends on the database's collation: the formula-looking name sorts first under C and under ICU `en-US` (both checked), but a collation that ignores punctuation, such as glibc `en_US`, could place it among the S names. So the runner reads the order from the database with the export's own `ORDER BY`, and first checks that it covers exactly the fixture's entries.
      - Exactly one export is recorded: the staff member's, `catalogue-country`, 4 rows, `created`.
    - **`export-universities-keyboard-1280`:**
      - Tab reaches "Export universities", and Enter answers "2 universities exported.".
@@ -62,7 +63,7 @@ This is synthetic evidence that the staff country and university list exports wo
    - It records each case's status, screenshot and first error line, the candidate SHA, the Playwright and Chromium versions, and whether Chromium was the pinned build.
    - No cookies, session values, HTML, CSV files, traces or HAR are recorded.
    - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
-   - A blocker or a cleanup failure makes the whole run invalid (`valid: false`, and "Run invalid" first in `evidence.md`).
+   - A blocker or a cleanup failure makes the whole run invalid (`valid: false`, and "Run invalid" first in `evidence.md`). A browser context that fails to close after a case counts as a cleanup failure.
 8. **Still needed:**
    - a person opening the downloaded files in Excel (legacy wrote Excel; this writes CSV with a BOM);
    - an Arabic reading of the pages;
@@ -72,7 +73,7 @@ This is synthetic evidence that the staff country and university list exports wo
 ## Output and run
 
 - **Runner:** `tools/browser-acceptance/comms-list-exports.mjs`, with the same setup shape as `comms-id-cards.mjs`.
-- **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`. It runs after the ID cards checks, and also when earlier checks fail, as long as the TLS step passed. Its evidence goes to `comms-browser-acceptance-artifacts/list-exports/`. The workflow now also runs on changes to `packages/exports/**`, `apps/gateway/src/exports-http.ts` and `tools/browser-acceptance/src/**`.
+- **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`. It runs after the ID cards checks, and also when earlier checks fail, as long as the TLS step passed. Its evidence goes to `comms-browser-acceptance-artifacts/list-exports/`. The workflow now also runs on changes to `packages/exports/**`, `apps/gateway/src/exports-http.ts`, `apps/gateway/src/index.ts` (which serves the export answer and download) and `tools/browser-acceptance/src/**`.
 - **Local run (author):** 6/6 against PostgreSQL 17, with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build). No `comms_lists_browser_` database was left.
 - **Other suites run after the fixes (author):**
   - the whole gateway test folder: 1211/1211;
