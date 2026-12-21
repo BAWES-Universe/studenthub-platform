@@ -1,35 +1,87 @@
 @import 'tailwindcss' source('./');
 @font-face {
-  font-family: Manrope;
-  src: url('@fontsource-variable/manrope/files/manrope-latin-wght-normal.woff2') format('woff2');
-  font-weight: 200 800;
+  font-family: 'IBM Plex Sans';
+  src: url('@fontsource-variable/ibm-plex-sans/files/ibm-plex-sans-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 700;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
-  font-family: NotoArabic;
-  src: url('@fontsource-variable/noto-sans-arabic/files/noto-sans-arabic-arabic-wght-normal.woff2')
-    format('woff2');
-  font-weight: 100 900;
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-latin-400-normal.woff2') format('woff2');
+  font-weight: 400;
   font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-latin-500-normal.woff2') format('woff2');
+  font-weight: 500;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-latin-600-normal.woff2') format('woff2');
+  font-weight: 600;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-latin-700-normal.woff2') format('woff2');
+  font-weight: 700;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-400-normal.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+0600-06FF, U+0750-077F, U+0870-089F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+}
+@font-face {
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-500-normal.woff2') format('woff2');
+  font-weight: 500;
+  font-display: swap;
+  unicode-range: U+0600-06FF, U+0750-077F, U+0870-089F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+}
+@font-face {
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-600-normal.woff2') format('woff2');
+  font-weight: 600;
+  font-display: swap;
+  unicode-range: U+0600-06FF, U+0750-077F, U+0870-089F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+}
+@font-face {
+  font-family: 'IBM Plex Sans Arabic';
+  src: url('@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-700-normal.woff2') format('woff2');
+  font-weight: 700;
+  font-display: swap;
+  unicode-range: U+0600-06FF, U+0750-077F, U+0870-089F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
 }
 :root {
-  --ink: #171d33;
-  --muted: #606980;
-  --line: #e1e5ef;
-  --bg: #f6f7fb;
-  --card: #fff;
-  --soft: #f1f3f9;
-  --brand: #4241da;
-  --tint: #edeeff;
-  --green: #0c7355;
-  --mint: #dcf7eb;
-  --red: #b52e47;
-  --rose: #ffebef;
-  --amber: #955116;
-  --honey: #fff1d6;
-  --radius: 16px;
-  --shadow: 0 2px 4px #19245105, 0 5px 18px #20285503;
-  font-family: Manrope, NotoArabic, Arial, sans-serif;
+  --ink: #1c2430;
+  --muted: #5c675f;
+  --line: #e4ddd0;
+  --bg: #f4f1e8;
+  --card: #fffdf8;
+  --soft: #efeae0;
+  --brand: #1d684c;
+  --on-brand: #f4fff8;
+  --lime: #e4f56b;
+  --tint: #e5f3ec;
+  --green: #0e6b45;
+  --mint: #dff6ea;
+  --red: #a33b45;
+  --rose: #fde8e6;
+  --amber: #8a5a12;
+  --honey: #fff1d4;
+  --radius: 14px;
+  --shadow: 0 1px 2px #1c24300a, 0 10px 28px #1c24300d;
+  font-family: 'IBM Plex Sans', 'IBM Plex Sans Arabic', sans-serif;
   font-variant-numeric: tabular-nums;
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
@@ -38,22 +90,27 @@
   color-scheme: light;
 }
 :root[data-theme='dark'] {
-  --ink: #f0f2fb;
-  --muted: #aeb7d0;
-  --line: #2e374e;
-  --bg: #0e1320;
-  --card: #171e30;
-  --soft: #222b40;
-  --brand: #acafff;
-  --tint: #292e59;
-  --green: #63e1b6;
-  --mint: #143b35;
-  --red: #ff9ca8;
-  --rose: #492433;
-  --amber: #ffc486;
-  --honey: #49321f;
-  --shadow: 0 3px 12px #05071219;
+  --ink: #f6f3ea;
+  --muted: #b7beb4;
+  --line: #313a33;
+  --bg: #121613;
+  --card: #1c221e;
+  --soft: #262e28;
+  --brand: #d7ef84;
+  --on-brand: #17210d;
+  --lime: #d7ef84;
+  --tint: #243028;
+  --green: #8ee0b2;
+  --mint: #173328;
+  --red: #ffb4b0;
+  --rose: #3d2426;
+  --amber: #f0c27a;
+  --honey: #3a2e1c;
+  --shadow: 0 10px 28px #05070566;
   color-scheme: dark;
+}
+:root:lang(ar) {
+  font-family: 'IBM Plex Sans Arabic', 'IBM Plex Sans', sans-serif;
 }
 * {
   box-sizing: border-box;
@@ -62,10 +119,10 @@
 }
 body {
   font-size: 14px;
-  font-weight: 540;
-  line-height: 1.53;
+  font-weight: 440;
+  line-height: 1.55;
   overflow-wrap: anywhere;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.011em;
 }
 body,
 h1,
@@ -78,13 +135,14 @@ h1,
 h2,
 h3,
 h4 {
-  font-weight: 800;
-  line-height: 1.26;
-  letter-spacing: -0.03em;
+  font-weight: 640;
+  line-height: 1.28;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
 }
 h1 {
-  font-size: clamp(1.5rem, 3.3cqi, 2rem);
-  letter-spacing: -0.045em;
+  font-size: clamp(1.45rem, 3cqi, 1.85rem);
+  letter-spacing: -0.028em;
 }
 h2 {
   font-size: 1.1rem;
@@ -95,11 +153,7 @@ h3 {
 b,
 strong,
 .strong {
-  font-weight: 770;
-}
-:root:lang(ar) :is(body, h1, h2, h3, h4, .kicker, .stat-value, .num) {
-  letter-spacing: normal;
-  line-height: 1.65;
+  font-weight: 620;
 }
 :root:lang(ar) .flip {
   transform: scaleX(-1);
@@ -171,7 +225,7 @@ input[type='radio'] {
 }
 .field > span {
   font-size: 0.82rem;
-  font-weight: 730;
+  font-weight: 600;
 }
 .btn {
   border: 1px solid transparent;
@@ -181,7 +235,7 @@ input[type='radio'] {
   padding: 9px 15px;
   font-size: 0.865rem;
   line-height: 1.45;
-  font-weight: 730;
+  font-weight: 600;
   white-space: normal;
 }
 .btn svg {
@@ -191,8 +245,8 @@ input[type='radio'] {
 .btn.primary,
 .btn.success,
 .btn.danger {
-  background: #4545e6;
-  color: white;
+  background: var(--brand);
+  color: var(--on-brand);
   box-shadow:
     0 2px 3px #21296c14,
     inset 0 1px #ffffff22;
@@ -286,7 +340,7 @@ input[type='radio'] {
 .kicker {
   color: var(--brand);
   font-size: 0.69rem;
-  font-weight: 800;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.11em;
 }
@@ -327,7 +381,7 @@ bdi {
 }
 .stat-value {
   font-size: clamp(1.18rem, 2.8cqi, 1.72rem);
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: -0.04em;
   margin-block: 3px;
 }
@@ -355,7 +409,7 @@ bdi {
   color: var(--muted);
   line-height: 1.4;
   font-size: 0.735rem;
-  font-weight: 760;
+  font-weight: 650;
   padding: 4px 9px;
   max-width: 100%;
 }
@@ -400,7 +454,7 @@ bdi {
   place-items: center;
   width: 40px;
   height: 40px;
-  font-weight: 800;
+  font-weight: 700;
   font-size: 12px;
   border-radius: 12px;
 }
@@ -445,10 +499,10 @@ bdi {
   display: flex;
   align-items: center;
   text-align: start;
-  gap: 13px;
-  min-height: 58px;
-  line-height: 1.42;
-  padding: 13px 8px;
+  gap: 12px;
+  min-height: 44px;
+  line-height: 1.4;
+  padding: 8px;
   transition: background 0.13s ease;
 }
 .record + .record {
@@ -484,7 +538,7 @@ button.record[aria-current='true'] {
 }
 .kv > div {
   text-align: end;
-  font-weight: 720;
+  font-weight: 600;
 }
 .tabs {
   display: flex;
@@ -504,7 +558,7 @@ button.record[aria-current='true'] {
   flex-shrink: 0;
   padding: 7px 12px;
   font-size: 0.82rem;
-  font-weight: 710;
+  font-weight: 600;
   color: var(--muted);
   border-radius: 9px;
 }
@@ -600,6 +654,35 @@ button.record[aria-current='true'] {
   :where(input:not([type='checkbox'], [type='radio'], [type='file']), textarea, select) {
     font-size: 16px;
   }
+}
+@media (max-width: 420px) {
+  .page-heading.between {
+    align-items: stretch;
+  }
+  .page-heading h1 {
+    font-size: 1.28rem;
+  }
+}
+:root:lang(ar),
+:root:lang(ar) body {
+  letter-spacing: 0;
+  font-weight: 400;
+  line-height: 1.65;
+}
+:root:lang(ar) :where(h1, h2) {
+  font-weight: 700;
+  line-height: 1.45;
+}
+:root:lang(ar) :where(h3, h4, b, strong, .strong, button, .btn, .pill, .kicker, .field > span) {
+  font-weight: 600;
+  line-height: 1.55;
+}
+:root:lang(ar) :where(p, li, .small, .notice, .page-heading p, label, .record, .staff-log li) {
+  line-height: 1.65;
+}
+:root:lang(ar) *,
+:root[dir='rtl'] * {
+  letter-spacing: 0 !important;
 }
 @media (prefers-reduced-motion: reduce) {
   *,

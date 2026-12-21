@@ -3,6 +3,8 @@ import { Check, ChevronDown, FileCheck2, Landmark, ReceiptText } from 'lucide-re
 import { today, type T, type Work } from './model'
 import { useHub } from './hub'
 import { Button, Field, Inspector, KV, Logo, Modal, Notice, Pill } from './ui'
+import { contractFor } from './loop'
+import { Thread } from './contracts'
 import {
   actionsFor,
   invalidPosting,
@@ -17,7 +19,7 @@ import {
 } from './billingLedger'
 
 export const dateText = (iso: string, ar: boolean) =>
-  new Intl.DateTimeFormat(ar ? 'ar-KW' : 'en-GB', {
+  new Intl.DateTimeFormat(ar ? 'ar-KW-u-nu-latn' : 'en-GB', {
     day: 'numeric',
     month: 'short',
     year: 'numeric',
@@ -364,9 +366,25 @@ export function Invoice({ job }: { job: Work }) {
               </summary>
               <KV label={t('Approved time', 'ساعات معتمدة')} value={<bdi>{'TS-' + job.id}</bdi>} />
               <KV
-                label={t('Service agreement', 'اتفاقية الخدمة')}
-                value={<bdi>{'AG-' + (job.org + 1) + '-' + (job.branch + 1)}</bdi>}
+                label={t('Approved hours', 'الساعات المعتمدة')}
+                value={
+                  <bdi>
+                    {v.terms.hours} {t('h', 'س')}
+                  </bdi>
+                }
               />
+              {contractFor(data, job.id) ? (
+                <KV
+                  label={t('Contract', 'العقد')}
+                  value={<bdi>{contractFor(data, job.id)?.id}</bdi>}
+                />
+              ) : (
+                <KV
+                  label={t('Service agreement', 'اتفاقية الخدمة')}
+                  value={<bdi>{'AG-' + (job.org + 1) + '-' + (job.branch + 1)}</bdi>}
+                />
+              )}
+              <Thread jobId={job.id} />
             </details>
           </div>
           <div className="bill-rule" />

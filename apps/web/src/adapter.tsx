@@ -1,8 +1,9 @@
 import { projectStaff } from './staffRecords'
 import { produce } from 'immer'
-import { fixtures, type Data, type Role, type Work } from './model'
+import { currentWorker, fixtures, type Data, type Role, type Work } from './model'
 import { billingProjection } from './billingLedger'
 import { publicJob } from './candidateActions'
+import { acceptingInvite, projectLoop } from './loop'
 
 export function visible(d: Data, r: Role, j: Work) {
   switch (r) {
@@ -17,8 +18,13 @@ export function visible(d: Data, r: Role, j: Work) {
         j.branch === d.branch &&
         (r === 'owner' || (d.delegateEnabled && d.org === 0 && d.branch === 0))
       )
-    case 'recruiter':
-      return j.assigned && j.status !== 'draft'
+    case 'recruiter': {
+      if (j.status === 'draft') return false
+      const note = d.staffExtra?.[j.id]
+      const covered = !!note?.away && note.coveredBy === 'yousef'
+      if (d.recruiterSeat === 'yousef') return covered
+      return j.assigned && !note?.away
+    }
     case 'ops':
     case 'support':
       return j.status !== 'draft'
@@ -69,7 +75,7 @@ export function projection(d: Data, r: Role): Data {
     active: allowed.has(d.active) ? d.active : jobs[0]?.id || '',
     org: employer ? d.org : 0,
     branch: employer ? d.branch : 0,
-    document: r === 'worker' ? d.document : 'offline',
+    document: r === 'worker' || r === 'recruiter' ? d.document : 'offline',
     delegateEnabled: r === 'admin' || r === 'delegate' ? d.delegateEnabled : false,
     proposals: d.proposals.filter((x) => x.scope === scoped(d, r)),
     revoked: d.revoked.filter((x) => x === r),
@@ -98,14 +104,16 @@ export function projection(d: Data, r: Role): Data {
         : undefined,
     payrollExtra: r === 'payroll' || r === 'approver' ? d.payrollExtra : undefined,
     billingExtra: billingProjection(d, r),
+    loop: projectLoop(d, r, jobs),
+    recruiterSeat: d.recruiterSeat,
   }
 }
 // Fixture-only guard rails. A browser cannot enforce real grant or resource access.
 const extraKeys: Record<Role, string[]> = {
-  worker: ['workerExtra', 'document'],
+  worker: ['workerExtra', 'document', 'loop'],
   owner: ['employerExtra', 'billingExtra'],
   delegate: ['employerExtra'],
-  recruiter: ['staffExtra'],
+  recruiter: ['staffExtra', 'loop'],
   ops: ['staffExtra'],
   support: ['staffExtra'],
   admin: ['adminExtra', 'delegateEnabled'],
@@ -137,7 +145,7 @@ const workKeys: Record<Role, string[]> = {
   approver: ['pay'],
   billing: ['invoice', 'received', 'credit', 'dispute', 'overdue'],
 }
-function checkRow(prev: Work, j: Work, r: Role) {
+function checkRow(data: Data, prev: Work, j: Work, r: Role) {
   const editable = prev.status === 'draft' && ['owner', 'delegate'].includes(r)
   if (editable)
     return (
@@ -150,7 +158,12 @@ function checkRow(prev: Work, j: Work, r: Role) {
     )
   if (Object.keys(prev).some((k) => prev[k as keyof Work] !== j[k as keyof Work] && !workKeys[r].includes(k)))
     return false
-  if (r === 'worker' && !prev.mine && (!j.mine || j.stage !== 'applied' || !publicJob(prev))) return false
+  if (r === 'worker' && !prev.mine) {
+    const invited =
+      j.mine && j.stage === 'placed' && j.worker === currentWorker[0] && acceptingInvite(data, prev)
+    const applying = j.mine && j.stage === 'applied' && publicJob(prev)
+    if (!invited && !applying) return false
+  }
   if (r === 'owner' && j.invoice !== prev.invoice && j.invoice !== 'disputed') return false
   if ((r === 'payroll' || r === 'approver') && j.pay !== prev.pay) {
     const link = prev.pay + '>' + j.pay
@@ -188,7 +201,7 @@ export function commit(d: Data, r: Role, actor: string, message: string, recipe:
     if (prev && j.pay === 'reversed' && prev.pay !== j.pay && !d.payrollExtra?.records[j.id]?.reversal)
       return d
     if (prev) {
-      if (!visible(d, r, prev) || !checkRow(prev, j, r)) return d
+      if (!visible(d, r, prev) || !checkRow(d, prev, j, r)) return d
     } else if (
       !['owner', 'delegate', 'ops'].includes(r) ||
       !visible(d, r, j) ||
@@ -233,6 +246,10 @@ export class FixtureAdapter {
   switchBranch(org: number, branch: number) {
     if (![0, 1].includes(org) || ![0, 1].includes(branch)) return
     this.records = { ...this.records, org, branch }
+  }
+  setSeat(seat: Data['recruiterSeat']) {
+    if (this.records.recruiterSeat === seat) return
+    this.records = { ...this.records, recruiterSeat: seat }
   }
   scenario(change: (d: Data) => void) {
     this.records = produce(this.records, (d) => {

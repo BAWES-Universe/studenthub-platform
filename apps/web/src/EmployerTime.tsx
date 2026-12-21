@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Check, Send, Undo2 } from 'lucide-react'
 import { useHub } from './hub'
+import { workedHours } from './candidateActions'
 import type { Work, T } from './model'
 import { Button, Field, KV, Modal, Notice, Pill } from './ui'
 
@@ -55,16 +56,12 @@ export function EmployerTime({ job }: { job: Work }) {
     if (next === 'prepare' ? role !== 'delegate' || !data.delegateEnabled : !owner) return
     if (
       next === 'correct' &&
-      (!Number.isFinite(+hours) ||
-        +hours <= 0 ||
-        +hours > 24 ||
-        +hours === job.hours ||
-        !/^\d+(\.\d{1,2})?$/.test(hours.trim()))
+      (!Number.isFinite(workedHours(hours)) || workedHours(hours) === job.hours)
     ) {
       setError(
         t(
-          'Enter a different number of hours, above 0 and up to 24, with at most two decimals.',
-          'أدخل عدد ساعات مختلفًا أكبر من صفر وحتى ٢٤، بمنزلتين عشريتين كحد أقصى.',
+          'Use quarter-hour steps, above 0 and up to 24, and different from the recorded hours.',
+          'استخدم أرباع الساعة، أكبر من صفر وحتى ٢٤، ومختلفة عن الساعات المسجّلة.',
         ),
       )
       return
@@ -97,7 +94,7 @@ export function EmployerTime({ job }: { job: Work }) {
         } else if (next === 'correct') {
           record.shift = 'correction'
           record.reason = message.trim()
-          record.requestedHours = +hours
+          record.requestedHours = workedHours(hours)
           delete d.employerExtra.prepared[job.id]
         } else {
           d.employerExtra.prepared[job.id] = { by: person, hours: record.hours, note: message.trim() }
@@ -222,8 +219,8 @@ export function EmployerTime({ job }: { job: Work }) {
               <Field label={t('Correct hours', 'عدد الساعات الصحيح')}>
                 <input
                   type="number"
-                  min="0.01"
-                  step=".01"
+                  min="0.25"
+                  step="0.25"
                   max="24"
                   value={hours}
                   onChange={(e) => setHours(e.target.value)}

@@ -36,18 +36,19 @@ export function EmployerOverview({
     <div className="emp-overview">
       <button className="emp-coverage" type="button" onClick={() => go('team')}>
         <span className="emp-meter">
-          <svg viewBox="0 0 112 112" aria-hidden="true">
-            {Array.from({ length: 40 }, (_, i) => (
-              <path
-                key={i}
-                transform={`rotate(${i * 9} 56 56)`}
-                d="M56 5v10"
-                stroke="currentColor"
-                strokeWidth="4"
-                opacity={i < Math.round(fraction * 40) ? 1 : 0.22}
-                strokeLinecap="round"
-              />
-            ))}
+          <svg viewBox="0 0 40 40" aria-hidden="true">
+            <circle cx="20" cy="20" r="15" fill="none" stroke="currentColor" strokeOpacity="0.28" strokeWidth="3.5" />
+            <circle
+              cx="20"
+              cy="20"
+              r="15"
+              fill="none"
+              stroke="#e4f56b"
+              strokeWidth="3.5"
+              strokeLinecap="round"
+              strokeDasharray={`${fraction * 94.2} 94.2`}
+              transform="rotate(-90 20 20)"
+            />
           </svg>
           <bdi className="num">{total ? `${Math.round(fraction * 100)}%` : '—'}</bdi>
         </span>

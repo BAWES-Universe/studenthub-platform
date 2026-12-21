@@ -14,7 +14,7 @@
 }
 .bill-amount {
   font-size: clamp(25px, 3vw, 34px);
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: -0.04em;
   line-height: 1.28;
   overflow-wrap: anywhere;
@@ -328,7 +328,7 @@
   font-weight: 600;
 }
 .bill-compare button bdi {
-  font-weight: 800;
+  font-weight: 700;
   font-size: 19px;
   letter-spacing: -0.025em;
 }

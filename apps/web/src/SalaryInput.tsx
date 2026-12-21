@@ -5,6 +5,7 @@ import { useHub } from './hub'
 import { type Work } from './model'
 import { columns, csvLimit, header, readPayroll, type SalaryEntry } from './salary-file'
 import { basePay, initialEntry, needsInput, prepareRun, review, verb, verified } from './payroll-engine'
+import { contractFor } from './loop'
 
 interface InputProps {
   job?: Work
@@ -243,6 +244,9 @@ export function SalaryInput({ job, onClose }: InputProps) {
                 </bdi>
               }
             />
+            {contractFor(data, job.id) && (
+              <KV label={t('Contract', 'العقد')} value={<bdi>{contractFor(data, job.id)?.id}</bdi>} />
+            )}
           </div>
           <div className="pr-fields">
             <Field label={t('Pay period', 'شهر الاستحقاق')}>

@@ -45,7 +45,7 @@ This is a synthetic product proposal against [5123bb99](https://github.com/BAWES
 | C-05 | candidate:self | SHU-146 | [V](../../gateway/src/civil-id-http.ts) | `/profile/civil-id` submission and review state | MOB-B046..049, MOB-B050, WEB-B025 |
 | C-06 | candidate:self | SHU-180 | C | Discover → request terms, filters and saved jobs | MOB-B012..013, WEB-B040..041 |
 | C-07 | candidate:self | SHU-180 | C | Applications → review, apply, withdraw or accept an offer | MOB-B007, MOB-B012..013, WEB-B042..043, WEB-B064 |
-| C-08 | candidate:self | SHU-179 | [V](../../gateway/src/recruit/invitations-http.ts) | `/recruit/invitations` response | MOB-B008..009, MOB-B053, WEB-B036..037 |
+| C-08 | candidate:self | SHU-179 | [C](../../gateway/src/recruit/invitations-http.ts) | Preview: candidate accepts or declines a work invitation. Gateway `/recruit/invitations` remains the wiring target. | MOB-B008..009, MOB-B053, WEB-B036..037 |
 | C-09 | candidate:self | SHU-181 | [V](../../gateway/src/recruit/interviews-http.ts) | `/recruit/my-interviews` | MOB-B010..011, WEB-B038..039 |
 | C-10 | candidate:self | SHU-169 | C | Shifts → placement and schedule | MOB-B019, MOB-B053, WEB-B055 |
 | C-11 | candidate:self + assignment:active | SHU-170 | C | Shift detail → clock and submit hours | MOB-B004, MOB-B016..018, WEB-B056..058 |
@@ -70,7 +70,7 @@ This is a synthetic product proposal against [5123bb99](https://github.com/BAWES
 | O-09 | org:recruiter | SHU-179 | [V](../../gateway/src/recruit/requests-http.ts) | `/recruit/requests/:id/matches` read view | EMP-B022..023, EMP-B032..034 |
 | O-10 | org:recruiter | SHU-181 | [V](../../gateway/src/organizations/interviews-page.ts) | `/organization/:id/interviews` | EMP-B032..034, EMP-B035 |
 | O-11 | org:recruiter reads, store:manager decides | SHU-172 | C | Timesheets → prepare, return for correction or approve | EMP-B025..031 |
-| O-12 | org:finance | SHU-182 | [V](../../gateway/src/pay-contracts-http.ts) | `/organization/:id/contracts` → terms and periods | EMP-B039..040 |
+| O-12 | org:finance | SHU-182 | [C](../../gateway/src/pay-contracts-http.ts) | Preview: bilingual contract sheet from a placement, linked into invoices. Gateway `/organization/:id/contracts` remains the wiring target. Binding terms are an open decision. | EMP-B039..040 |
 | O-13 | org:finance | SHU-183 | [V](../../gateway/src/billing/invoices-http.ts) | `/organization/:id/transfers` → amounts owed | EMP-B004, EMP-B041..044 |
 | O-14 | org:finance + report grant for reports | SHU-185 | C | Invoices → issued lines, payments and dispute. No statement export | ADM-B043..051, EMP-B004 |
 
@@ -96,15 +96,15 @@ This is a synthetic product proposal against [5123bb99](https://github.com/BAWES
 | A-06 | staff:org-admin | SHU-164 | C | Companies → manage company and store records | ADM-B043..051, ADM-B102, ADM-B103, ADM-B105, STAFF-B025..028, STAFF-B031..032, STAFF-B034, STAFF-B045, STAFF-B046..048, STAFF-B049, STAFF-B069, STAFF-B090 |
 | A-07 | staff:org-admin with catalogue capability | SHU-166 | C | Reference data → bilingual labels, archive and restore | ADM-B043..051, ADM-B094..099, STAFF-B024, STAFF-B029, STAFF-B036, STAFF-B037, STAFF-B059, STAFF-B069, STAFF-B090 |
 | A-08 | staff:recruiter, recruiting lead assigns | SHU-177 | C | Dispatch → assign. Requests → Applicants → Contact log | ADM-B074..080, ADM-B101, STAFF-B009, STAFF-B012, STAFF-B035, STAFF-B038..040, STAFF-B051, STAFF-B062, STAFF-B090 |
-| A-09 | scoped staff:recruiter | SHU-178 | [V](../../gateway/src/recruit/search-http.ts) | `/recruit/staff/people` → filtered search | STAFF-B003, STAFF-B007, STAFF-B090 |
-| A-10 | staff:recruiter | SHU-179 | [V](../../gateway/src/recruit/jobs-http.ts) | `/recruit/staff/jobs` and staff request invitations | ADM-B074..080, STAFF-B011, STAFF-B044, STAFF-B050, STAFF-B051, STAFF-B052, STAFF-B058, STAFF-B060, STAFF-B065, STAFF-B066, STAFF-B090 |
+| A-09 | scoped staff:recruiter | SHU-178 | [C](../../gateway/src/recruit/search-http.ts) | Preview: searchable candidate pool with the gateway facets. `/recruit/staff/people` remains the wiring target. | STAFF-B003, STAFF-B007, STAFF-B090 |
+| A-10 | staff:recruiter | SHU-179 | [C](../../gateway/src/recruit/jobs-http.ts) | Preview: invite a shortlisted person to one client request, with conflict checks and live status. Distinct from assigning a request to a recruiter. Gateway handlers remain the wiring target. | ADM-B074..080, STAFF-B011, STAFF-B044, STAFF-B050, STAFF-B051, STAFF-B052, STAFF-B058, STAFF-B060, STAFF-B065, STAFF-B066, STAFF-B090 |
 | A-11 | staff:recruiter | SHU-181 | C | Applicants → schedule interview. No evaluation editor | STAFF-B082, STAFF-B085, STAFF-B090 |
 | A-12 | staff:candidate-admin or scoped work | SHU-171 | C | Dispatch and Attendance → assign, record absence, cover, verify | ADM-B032..036, STAFF-B070, STAFF-B071, STAFF-B072, STAFF-B081, STAFF-B090 |
 | A-13 | Staff + staff-work-review | SHU-173 | C | Corrections → review requested hours and resolve | ADM-B021..023, STAFF-B073, STAFF-B087, STAFF-B090 |
 | A-14 | staff:self | SHU-171 | [V](../../gateway/src/routes/work.ts) | `/me/work`, `/me/work/leave` and `/me/work/expenses` | ADM-B021..023, ADM-B024..028, STAFF-B002, STAFF-B013, STAFF-B073, STAFF-B075 |
 | A-15 | Staff/admin + account-admin | SHU-154 | S | Accounts → session and account controls. Access covers grants | ADM-B011..016, STAFF-B043 |
 | A-16 | staff:act-as or admin:act-as | SHU-156 | [V](../../gateway/src/access/staff-view.ts) | `/admin/access/people/:id/view` → timed read-only session | ADM-B011..016, MOB-B064 |
-| A-17 | staff:finance | SHU-182 | [V](../../gateway/src/billing/finance-contracts-http.ts) | `/finance/contracts` → terms | STAFF-B053..056, STAFF-B086 |
+| A-17 | staff:finance | SHU-182 | [C](../../gateway/src/billing/finance-contracts-http.ts) | Preview: contract provenance on payroll and client invoices. Gateway `/finance/contracts` remains the wiring target. | STAFF-B053..056, STAFF-B086 |
 | A-18 | staff:finance | SHU-183 | C | Salary inputs → import or enter, preview, submit | ADM-B056..061, STAFF-B053..056 |
 | A-19 | staff:finance | SHU-184 | C | Pay runs → approval, file readiness, dispatch and result | ADM-B017..020, ADM-B062..070, STAFF-B053..056 |
 | A-20 | staff:finance or admin:read-only + read-settled | SHU-185 | C | Ledger and Receipts → reconciliation and corrective entries | ADM-B017..020, ADM-B021..023, ADM-B062..070, ADM-B071..073, STAFF-B053..056, STAFF-B068, STAFF-B075 |

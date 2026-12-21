@@ -16,6 +16,7 @@ import { Button, Empty, Field, Inspector, Logo, Modal, Page, Panel, Pill, Row, T
 import { currentWorker, type T, type Work } from './model'
 import { ShiftPass } from './ShiftPass'
 import { CandidateProfile, ApplicationDetail } from './CandidateProfile'
+import { WorkerInviteDetail, WorkerInvites } from './CandidateInvite'
 import { ShiftDetail, Earnings, payLabel, shiftLabel, payAmount } from './CandidateWork'
 import './candidate.css'
 
@@ -78,10 +79,10 @@ function Spotlight({ listing }: { listing: Work }) {
             <CalendarDays size={15} />
             <bdi>{dateLabel(listing, ar)}</bdi>
           </span>
-          <span>
+          <span data-mixed-price="">
             <Wallet size={15} />
-            <bdi>{money(listing.rate)}</bdi>
-            {t('/ hr', 'للساعة')}
+            <bdi className="num">{money(listing.rate)}</bdi>
+            {t('/ hr', ' للساعة')}
           </span>
         </div>
         <button
@@ -395,6 +396,7 @@ function Worklist() {
       }
     >
       {pay && <Earnings jobs={jobs} />}
+      {!pay && !shifts && <WorkerInvites />}
       <Panel>
         <Tabs
           value={mode}
@@ -519,10 +521,16 @@ export default function Candidate() {
       )
     : undefined
   if (screen === 'profile') return <CandidateProfile />
+  const inviteOpen =
+    screen === 'applications' &&
+    !!detail &&
+    (data.loop.invitations.some((i) => i.id === detail) || data.loop.contracts.some((c) => c.id === detail))
   return (
     <>
       {screen === 'discover' ? <Discovery /> : <Worklist key={screen} />}
+      {inviteOpen && <WorkerInviteDetail key={detail} id={detail} />}
       {detail &&
+        !inviteOpen &&
         (item ? (
           screen === 'shifts' || screen === 'mypay' ? (
             <ShiftDetail key={screen + detail} job={item} />

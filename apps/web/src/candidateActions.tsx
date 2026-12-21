@@ -11,7 +11,7 @@ export function extras(d: Data): WorkerExtra {
   return (d.workerExtra ??= {})
 }
 
-const calendars = ['en-GB', 'ar-KW'].map(
+const calendars = ['en-GB', 'ar-KW-u-nu-latn'].map(
   (locale) =>
     new Intl.DateTimeFormat(locale, {
       weekday: 'short',

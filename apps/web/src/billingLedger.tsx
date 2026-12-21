@@ -76,7 +76,8 @@ export function postingTitle(kind: PostingKind, t: T) {
 }
 
 export function canReadInvoice(data: Data, job: Work, role: Role) {
-  if (data.revoked.includes(role)) return false
+  // Sadu revocation disables the assistant. Manual billing stays available.
+  if (role !== 'billing' && data.revoked.includes(role)) return false
   if (role === 'owner') {
     return job.org === data.org && job.branch === data.branch && !notIssued.has(job.invoice)
   }
@@ -272,7 +273,7 @@ export function postInvoice(data: Data, id: string, role: Role, actor: string, i
 // Account-scoped journal projection. Never pass other branches' draft history
 // or internal reviewer details through the employer-facing contract.
 export function billingProjection(data: Data, role: Role): BillingExtra | undefined {
-  if (!data.billingExtra || data.revoked.includes(role)) return
+  if (!data.billingExtra || (role !== 'billing' && data.revoked.includes(role))) return
   if (role === 'billing') return data.billingExtra
   if (role !== 'owner') return
   const records: BillingExtra['records'] = {}

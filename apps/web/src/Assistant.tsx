@@ -98,6 +98,7 @@ export function Assistant({ dismiss }: { dismiss: () => void }) {
           date: '2026-12-25',
           status: 'draft' as const,
           source: 'agent' as const,
+          agentActor: person,
         }
         d.jobs.unshift(job)
         const extra = (d.employerExtra ??= { advertised: {}, prepared: {}, signed: {} })

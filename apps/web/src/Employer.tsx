@@ -77,10 +77,10 @@ function DateBadge({ date }: { date: string }) {
   return (
     <time className="emp-calendar" dateTime={date}>
       <span>
-        {value.toLocaleDateString(ar ? 'ar-KW' : 'en-GB', { month: 'short', timeZone: 'Asia/Kuwait' })}
+        {value.toLocaleDateString(ar ? 'ar-KW-u-nu-latn' : 'en-GB', { month: 'short', timeZone: 'Asia/Kuwait' })}
       </span>
       <bdi>
-        {value.toLocaleDateString(ar ? 'ar-KW' : 'en-GB', { day: 'numeric', timeZone: 'Asia/Kuwait' })}
+        {value.toLocaleDateString(ar ? 'ar-KW-u-nu-latn' : 'en-GB', { day: 'numeric', timeZone: 'Asia/Kuwait' })}
       </bdi>
     </time>
   )

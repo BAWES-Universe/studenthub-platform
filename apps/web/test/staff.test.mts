@@ -118,3 +118,32 @@ test('Staff · cover closes an open application, its notes and edits to the form
   })
   assert.equal(stale, reassigned)
 })
+
+test('Staff · Yousef can work a request Mariam handed to cover', () => {
+  const data = fixtures()
+  const id = data.jobs.find((j) => j.assigned && j.stage === 'applied')!.id
+  const covered = commit(data, 'ops', 'B', 'Assign cover', (draft) => {
+    const job = draft.jobs.find((j) => j.id === id)!
+    job.assigned = false
+    const state = writeHistory(draft, job, 'B', { type: 'change', kind: 'cover' })
+    state.away = true
+    state.coveredBy = 'yousef'
+  })
+  const job = covered.jobs.find((j) => j.id === id)!
+  assert.equal(projection(covered, 'recruiter').jobs.some((j) => j.id === id), false)
+  assert.equal(
+    permitted('recruiter', job, { away: true, coveredBy: 'yousef' }, { type: 'change', kind: 'shortlist' }),
+    true,
+  )
+  assert.equal(permitted('recruiter', job, { away: true }, { type: 'change', kind: 'shortlist' }), false)
+  const mariam = commit(covered, 'recruiter', 'Mariam', 'Shortlist', (draft) => {
+    draft.jobs.find((j) => j.id === id)!.stage = 'shortlisted'
+  })
+  assert.equal(mariam, covered)
+  const yousefData = { ...covered, recruiterSeat: 'yousef' as const }
+  assert.equal(projection(yousefData, 'recruiter').jobs.some((j) => j.id === id), true)
+  const acted = commit(yousefData, 'recruiter', 'Yousef Ali', 'Shortlist', (draft) => {
+    draft.jobs.find((j) => j.id === id)!.stage = 'shortlisted'
+  })
+  assert.equal(acted.jobs.find((j) => j.id === id)?.stage, 'shortlisted')
+})

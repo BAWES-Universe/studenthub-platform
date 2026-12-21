@@ -4,6 +4,7 @@ import type { StaffExtra } from './Staff'
 import type { AdminExtra } from './Admin'
 import type { PayrollExtra } from './Payroll'
 import type { BillingExtra } from './Billing'
+import { seedLoop, type LoopState } from './loop'
 export const roles = [
   'worker',
   'owner',
@@ -59,6 +60,7 @@ export interface Work {
   credit: number
   dispute: string
   overdue: boolean
+  agentActor: string
 }
 export interface Audit {
   scope?: string
@@ -96,6 +98,8 @@ export interface Data {
   adminExtra?: AdminExtra
   payrollExtra?: PayrollExtra
   billingExtra?: BillingExtra
+  loop: LoopState
+  recruiterSeat: 'mariam' | 'yousef'
 }
 export type T = (en: string, ar: string) => string
 export const today = '2026-12-22'
@@ -286,6 +290,7 @@ export function makeJob(index: number): Work {
     credit: 0,
     dispute: '',
     overdue: false,
+    agentActor: '',
   }
 }
 const first = [
@@ -401,5 +406,7 @@ export function fixtures(): Data {
     proposals: [],
     revoked: [],
     audit: [{ id: 'E-700', role: 'admin', actor: 'Dana Ali', message: 'ORG-001 · P-701', time: '08:42' }],
+    loop: seedLoop(jobs),
+    recruiterSeat: 'mariam',
   }
 }

@@ -13,15 +13,15 @@
   color: var(--amber);
   border-radius: 99px;
   font-size: 0.8rem;
-  font-weight: 800;
+  font-weight: 700;
 }
 .sh-hero {
   color: #fff;
   position: relative;
   isolation: isolate;
   background:
-    radial-gradient(ellipse at 75% 24%, #5265f0 0%, transparent 48%),
-    linear-gradient(119deg, #182883, #293bcb 51%, #5155ec 100%);
+    radial-gradient(ellipse at 82% 18%, #e4f56b40, transparent 46%),
+    linear-gradient(128deg, #10281f, #1b5340 54%, #2c6a4c);
   border-radius: calc(var(--radius) + 5px);
   padding: clamp(22px, 3.6cqi, 42px);
   display: flex;
@@ -57,7 +57,7 @@
 }
 .sh-lead .sh-overline {
   font-size: 0.76rem;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: 0.1em;
   text-transform: uppercase;
   display: inline-flex;
@@ -78,8 +78,8 @@
 }
 .sh-lead h2 {
   font-size: clamp(1.6rem, 3.9cqi, 2.65rem);
-  font-weight: 790;
-  letter-spacing: -0.045em;
+  font-weight: 650;
+  letter-spacing: -0.03em;
   line-height: 1.13;
   margin: 0;
   color: #fff;
@@ -109,11 +109,11 @@
   gap: 12px;
   align-items: center;
   font-size: 0.91rem;
-  font-weight: 790;
+  font-weight: 650;
   padding: 12px 17px;
   border: 0;
-  background: #e3ff78;
-  color: #17203d;
+  background: var(--lime);
+  color: #173028;
   border-radius: 12px;
   line-height: 1.35;
   min-height: 44px;
@@ -167,7 +167,7 @@
 }
 .sh-count h2 {
   font-size: 1.1rem;
-  font-weight: 780;
+  font-weight: 650;
   margin: 0;
   display: flex;
   align-items: center;
@@ -541,7 +541,7 @@
   align-items: end;
 }
 .sh-hour-control input {
-  font-weight: 800;
+  font-weight: 700;
   text-align: center;
   font-size: 1.15rem;
   font-variant-numeric: tabular-nums;

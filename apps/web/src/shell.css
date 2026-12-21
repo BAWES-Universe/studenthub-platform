@@ -71,7 +71,7 @@
 .context-trigger,
 .user {
   width: 100%;
-  font-weight: 750;
+  font-weight: 600;
   line-height: 1.4;
   font-size: 0.82rem;
   text-align: start;
@@ -131,7 +131,7 @@
 :is(.rail nav, .more-nav) button[aria-current] {
   background: var(--tint);
   color: var(--brand);
-  font-weight: 800;
+  font-weight: 700;
 }
 nav b,
 .foot-tools kbd {
@@ -141,7 +141,7 @@ nav b {
   font-size: 0.72rem;
   background: var(--soft);
   color: var(--muted);
-  font-weight: 800;
+  font-weight: 700;
   padding: 1px 6px;
   border-radius: 6px;
 }
@@ -154,7 +154,7 @@ nav b {
   border-radius: 0;
   padding: 15px 2px 0;
   color: var(--ink);
-  font-weight: 780;
+  font-weight: 650;
 }
 .user small {
   display: block;
@@ -332,25 +332,22 @@ kbd {
   }
 }
 .preview-toggle {
-  position: fixed;
-  z-index: 7;
-  inset-inline-end: 18px;
-  bottom: 14px;
-  font-size: 0.73rem;
-  letter-spacing: 0.01em;
-  font-weight: 780;
-  gap: 5px;
-  background: var(--ink);
-  color: var(--card);
-  padding: 8px 13px;
-  border-radius: 40px;
-  box-shadow: 0 3px 12px #12184326;
-}
-.frame.inspecting ~ .preview-toggle {
-  inset-inline-end: calc(var(--pane) + 16px);
+  position: static;
+  z-index: 1;
+  flex: none;
+  font-size: 0.75rem;
+  font-weight: 600;
+  gap: 6px;
+  background: var(--soft);
+  color: var(--ink);
+  border: 1px dashed color-mix(in srgb, var(--brand) 55%, var(--line));
+  padding: 6px 10px;
+  border-radius: 999px;
+  box-shadow: none;
 }
 .preview-toggle:hover {
-  background: var(--brand);
+  background: var(--tint);
+  color: var(--brand);
 }
 .persona-grid,
 .scenario-grid {
@@ -362,7 +359,7 @@ kbd {
   padding: 9px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  font-weight: 750;
+  font-weight: 600;
 }
 .persona-grid button[aria-pressed='true'] {
   background: var(--tint);
@@ -390,7 +387,7 @@ kbd {
 }
 #results button {
   padding: 10px;
-  font-weight: 730;
+  font-weight: 600;
   width: 100%;
   border-radius: 11px;
 }
@@ -427,7 +424,8 @@ kbd {
   gap: 9px;
   position: fixed;
   z-index: 12;
-  bottom: 28px;
+  top: 76px;
+  bottom: auto;
   left: 50%;
   transform: translateX(-50%);
   font-weight: 690;
@@ -568,7 +566,7 @@ kbd {
     min-height: 53px;
     color: var(--muted);
     font-size: clamp(0.64rem, 2.9vw, 0.76rem);
-    font-weight: 720;
+    font-weight: 600;
     white-space: nowrap;
   }
   .bottom button span {
@@ -582,7 +580,7 @@ kbd {
   }
   .bottom button[aria-current] {
     color: var(--brand);
-    font-weight: 800;
+    font-weight: 700;
   }
   .bottom button[aria-current] svg {
     stroke-width: 2.5;
@@ -597,22 +595,21 @@ kbd {
     font-size: 0.61rem;
     padding: 1px 5px;
   }
-  .preview-toggle,
-  .frame.inspecting ~ .preview-toggle {
-    bottom: calc(74px + env(safe-area-inset-bottom));
-    inset-inline-end: 5px;
-    width: 33px;
-    height: 33px;
+  .preview-toggle {
+    width: 40px;
+    height: 44px;
     padding: 0;
+    border: none;
+    background: none;
     display: grid;
     place-items: center;
-    opacity: 0.84;
   }
   .preview-toggle span {
     display: none;
   }
   .toast {
-    bottom: 90px;
+    top: auto;
+    bottom: 78px;
     font-size: 0.82rem;
   }
   .inspector {
@@ -663,9 +660,23 @@ kbd {
   }
   .bar {
     padding-inline: 8px;
+    gap: 0;
+  }
+  .brand-lockup {
+    gap: 4px;
   }
   .brand-lockup img {
-    width: 83px;
+    width: 72px;
+  }
+  .brand-lockup svg {
+    width: 22px;
+  }
+  .toolbar .assistant-button,
+  .toolbar .btn,
+  .jump,
+  .preview-toggle,
+  .mobile-user .user {
+    width: 34px;
   }
 }
 

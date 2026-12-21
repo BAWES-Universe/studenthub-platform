@@ -19,7 +19,9 @@
   align-items: center;
   justify-content: flex-start;
   gap: clamp(16px, 3cqi, 36px);
-  background: linear-gradient(125deg, #1721a7, #3045eb 70%, #4363ed);
+  background:
+    radial-gradient(circle at 100% 0%, #e4f56b33, transparent 42%),
+    linear-gradient(128deg, #14352c, #1d684c 62%, #2f6a45);
   color: white;
   border: none;
   cursor: pointer;
@@ -57,7 +59,7 @@
 }
 .emp-meter bdi {
   font-size: clamp(17px, 2.3cqi, 23px);
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: -0.03em;
 }
 .emp-overview-copy {
@@ -69,10 +71,10 @@
 .emp-overview-copy > span:first-child {
   font-size: 13px;
   font-weight: 600;
-  color: #e1e6ff;
+  color: #e7f6ea;
 }
 .emp-overview-copy strong {
-  font-weight: 750;
+  font-weight: 600;
   line-height: 1.28;
   font-size: clamp(19px, 2.65cqi, 28px);
 }
@@ -124,7 +126,7 @@
   background: var(--soft);
   color: var(--ink);
   padding: 2px 7px;
-  font-weight: 750;
+  font-weight: 600;
   border-radius: 6px;
   min-width: 26px;
   text-align: center;
@@ -199,7 +201,7 @@
 .emp-calendar bdi {
   font-size: 16px;
   color: var(--ink);
-  font-weight: 750;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .emp-row-heading,
@@ -235,7 +237,7 @@
 }
 .emp-hours {
   margin-inline-start: auto;
-  font-weight: 750;
+  font-weight: 600;
   font-size: 22px;
   color: var(--brand);
 }

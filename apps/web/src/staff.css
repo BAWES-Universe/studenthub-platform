@@ -37,7 +37,7 @@
   margin-inline-start: auto;
   font-variant-numeric: tabular-nums;
   line-height: 1;
-  font-weight: 800;
+  font-weight: 700;
   font-size: 21px;
 }
 .staff-board.panel {
@@ -80,9 +80,9 @@
   background: var(--tint);
 }
 .staff-list .record {
-  padding: 14px 18px;
+  padding: 7px 14px;
   border-radius: 0;
-  min-block-size: 68px;
+  min-block-size: 44px;
 }
 .staff-list .record:last-child {
   border-end-start-radius: var(--radius);
@@ -181,7 +181,7 @@
 }
 .staff-path span[aria-current='step'] {
   color: var(--brand);
-  font-weight: 800;
+  font-weight: 700;
 }
 .staff-path span[aria-current='step']::before {
   background: var(--brand);
@@ -270,15 +270,19 @@
 }
 @container main (max-width:660px) {
   .staff-switch {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 7px;
+    display: flex;
+    grid-template-columns: none;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 2px;
   }
   .staff-switch button {
-    padding: 10px 12px;
-    min-block-size: 47px;
+    flex: 1 0 auto;
+    padding: 8px 12px;
+    min-block-size: 40px;
   }
   .staff-switch bdi {
-    font-size: 17px;
+    font-size: 16px;
   }
 }
 @container (max-width:860px) {

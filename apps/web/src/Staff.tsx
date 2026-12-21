@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import { useHub } from './hub'
 import { Avatar, Button, Empty, Inspector, KV, Logo, Notice, Page, Panel, Pill, Row } from './ui'
-import type { Work } from './model'
+import { today, type Work } from './model'
 import {
   card,
   caseState,
@@ -34,6 +34,7 @@ import {
   type SaveStaff,
 } from './staffRecords'
 import { Recruitment } from './StaffRecruit'
+import { People } from './People'
 import { Operations } from './StaffOperations'
 import { ownerFor, Service, subject } from './StaffSupport'
 import './staff.css'
@@ -178,7 +179,7 @@ function StaffPage() {
   if (byDate) listing.sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start))
   else listing.sort((a, b) => Number(b.id === data.active) - Number(a.id === data.active))
   const title = {
-    requests: t('My requests', 'طلبات التوظيف المسندة إليّ'),
+    requests: t('My requests', 'الطلبات المسندة'),
     applicants: t('Applicants', 'المتقدّمون'),
     contacts: t('Contact log', 'سجلّ التواصل'),
     operations: t('Coverage desk', 'تغطية الشواغر'),
@@ -313,6 +314,7 @@ function StaffPage() {
                     : (support ? j.support === 'resolved' : j.stage === 'placed')
                       ? 'good'
                       : 'neutral'
+              const age = Math.round((Date.parse(today) - Date.parse(j.date)) / 86_400_000)
               const contextText = support
                 ? isCase
                   ? teams(t)[ownerFor(j, item)]
@@ -343,7 +345,16 @@ function StaffPage() {
                     <span className="staff-meta">
                       <span className="staff-summary">
                         <bdi>{contextText}</bdi>
-                        <small>{dayOf(j.date, ar)}</small>
+                        <small>
+                          <bdi>{dayOf(j.date, ar)}</bdi>
+                          {!support && (
+                            <bdi className="staff-fill">
+                              {' '}
+                              · {j.stage === 'placed' ? 1 : 0}/{j.count}
+                              {age > 0 ? ` · ${age}${t('d', 'ي')}` : ''}
+                            </bdi>
+                          )}
+                        </small>
                       </span>
                       <Pill tone={tone}>{label}</Pill>
                     </span>
@@ -390,7 +401,7 @@ function StaffInspect({ job }: { job: Work }) {
       change?.(j, draft, record)
     })
   }
-  const at = new Intl.DateTimeFormat(ar ? 'ar-KW' : 'en-GB', {
+  const at = new Intl.DateTimeFormat(ar ? 'ar-KW-u-nu-latn' : 'en-GB', {
     timeZone: 'Asia/Kuwait',
     hour: '2-digit',
     minute: '2-digit',
@@ -398,7 +409,9 @@ function StaffInspect({ job }: { job: Work }) {
   const who = meta.coveringFor
     ? t('Operations · shift cover', 'العمليات · تغطية وردية')
     : job.source === 'agent'
-      ? t('Sadu for Dana Nasser · employer approved', 'سدو بالنيابة عن دانة ناصر · اعتمده صاحب العمل')
+      ? job.agentActor
+        ? t('Sadu for ', 'سدو نيابة عن ') + job.agentActor
+        : t('Sadu · employer approved', 'سدو · اعتمده صاحب العمل')
       : job.source === 'delegate'
         ? t('Faisal Mansour · delegate', 'فيصل منصور · مفوّض')
         : t('Employer', 'صاحب العمل')
@@ -486,5 +499,6 @@ function StaffInspect({ job }: { job: Work }) {
 
 export default function Staff() {
   const { screen, role } = useHub()
+  if (screen === 'pool') return <People key={role} />
   return <StaffPage key={role + screen} />
 }

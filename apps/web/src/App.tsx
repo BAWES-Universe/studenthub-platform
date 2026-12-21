@@ -50,10 +50,10 @@ function Wordmark() {
   return (
     <span className="brand-lockup" aria-label="StudentHub">
       <svg viewBox="0 0 38 38" aria-hidden="true">
-        <rect x="1" y="1" width="36" height="36" rx="12" fill="#4745ed" />
+        <rect x="1" y="1" width="36" height="36" rx="12" fill="#1d684c" />
         <path d="M30 13 17 20l-8-4 13-7z" fill="#e2ff75" />
         <path d="M8 17l8 4 14-7-2 6-12 6-8-4z" fill="#fff" />
-        <path d="m9 24 7 4 11-6-2 4-9 5-6-3z" fill="#b2c2ff" />
+        <path d="m9 24 7 4 11-6-2 4-9 5-6-3z" fill="#b7d7c4" />
       </svg>
       <img alt="StudentHub" src="./studenthub.svg" />
     </span>
@@ -67,7 +67,9 @@ const money = (amount: number) =>
   ) + ' KWD'
 const counters = (d: Data) =>
   ({
-    applications: d.jobs.filter((j) => j.mine && j.stage === 'offered').length,
+    applications:
+      d.jobs.filter((j) => j.mine && j.stage === 'offered').length +
+      d.loop.invitations.filter((i) => i.status === 'sent' || i.status === 'seen').length,
     mypay: d.jobs.filter((j) => j.mine && j.late && !['paid', 'reconciled'].includes(j.pay)).length,
     applicants: d.jobs.filter((j) => j.stage === 'applied').length,
     corrections: d.jobs.filter((j) => j.shift === 'correction').length,
@@ -87,6 +89,7 @@ export default function App() {
   const router = useRouter(),
     qc = useQueryClient()
   const path = useRouterState({ select: (s) => s.location.pathname })
+  const searchStr = useRouterState({ select: (s) => s.location.searchStr })
   const [, slug, rawId] = path.split('/')
   const [role, setRole] = useState<Role>('worker')
   const [access, setAccess] = useState<Access>(() => (slug === 'jobs' ? 'login' : 'active'))
@@ -105,8 +108,7 @@ export default function App() {
   const [revision, rev] = useState(0)
   const t = ar ? arText : en,
     nav = navigation(t),
-    names = roleNames(t),
-    person = t(...(actors[role] as [string, string]))
+    names = roleNames(t)
   const choices = pages[role],
     start = choices[0],
     screen = slug === 'jobs' ? 'discover' : slug || start
@@ -117,6 +119,10 @@ export default function App() {
     queryFn: () => adapter.read(role),
     initialData: () => adapter.read(role),
   })
+  const person =
+    role === 'recruiter' && data.recruiterSeat === 'yousef'
+      ? t('Yousef Ali', 'يوسف علي')
+      : t(...(actors[role] as [string, string]))
   const work = data.jobs.find((j) => j.id === data.active) ?? data.jobs[0] ?? makeJob(0)
   const counts = useMemo(() => counters(data), [data])
   const company = role === 'owner' || role === 'delegate',
@@ -124,8 +130,12 @@ export default function App() {
     org = orgs[data.org]
   const blocked = role === 'delegate' && !data.delegateEnabled
   const denied = blocked || !choices.includes(screen)
-  const missing =
-    !!detail && (screen === 'profile' || (role !== 'admin' && !data.jobs.some((j) => j.id === detail)))
+  const known =
+    data.jobs.some((j) => j.id === detail) ||
+    data.loop.people.some((p) => p.id === detail) ||
+    data.loop.invitations.some((i) => i.id === detail) ||
+    data.loop.contracts.some((c) => c.id === detail)
+  const missing = !!detail && (screen === 'profile' || (role !== 'admin' && !known))
   const ready = access === 'active' && !denied,
     openPane = ready && !!detail
   // Keep the origin mounted while a result from another queue is being inspected.
@@ -179,8 +189,8 @@ export default function App() {
           : { node: focusable(), top: scroll.current?.scrollTop ?? 0, screen }
     if (!id) restore.current = null
     dismiss()
-    const next = pathFor(target, id)
-    if (path !== next) {
+    const next = pathFor(target, id) + (target === screen ? searchStr : '')
+    if (path + searchStr !== next) {
       if (id && detail) router.history.replace(next)
       else router.history.push(next)
     }
@@ -188,7 +198,7 @@ export default function App() {
   const open = (id: string) => go(screen, id)
   const close = () => {
     const dest = restore.current?.screen || screen
-    router.history.replace(pathFor(dest))
+    router.history.replace(pathFor(dest) + (dest === screen ? searchStr : ''))
   }
   function enter(
     r: Role,
@@ -197,8 +207,10 @@ export default function App() {
     id = '',
     organization = 0,
     unit = 0,
+    seat: 'mariam' | 'yousef' = 'mariam',
   ) {
     setFault('off')
+    adapter.setSeat(seat)
     setToast('')
     setRole(r)
     setAccess(state)
@@ -528,7 +540,7 @@ export default function App() {
               </button>
               <nav aria-label={t('Workspace', 'مساحة العمل')}>{choices.map(navButton)}</nav>
               <div className="foot-tools">
-                <button onClick={() => modal('help')}>
+                <button onClick={() => modal('help')} aria-label={t('Shortcuts', 'الاختصارات')}>
                   <BookOpen size={18} />
                   <span>{t('Shortcuts', 'الاختصارات')}</span>
                   <kbd>?</kbd>
@@ -551,6 +563,7 @@ export default function App() {
                   <kbd>⌘ K</kbd>
                 </button>
                 <div className="toolbar">
+                  {dock}
                   <div className="desktop-tools">
                     {language}
                     {theme}
@@ -598,6 +611,7 @@ export default function App() {
             <header className="between">
               <Wordmark />
               <div className="line">
+                {dock}
                 {language}
                 {theme}
               </div>
@@ -686,7 +700,6 @@ export default function App() {
           />
         </Inspector>
       )}
-      {dock}
       {overlay === 'command' && <Palette dismiss={dismiss} switcher={() => modal('workspace')} />}
       {overlay === 'assistant' && <Assistant dismiss={dismiss} />}
       {overlay === 'more' && (
@@ -830,13 +843,22 @@ export default function App() {
                 key={r}
                 data-role={r}
                 type="button"
-                aria-pressed={r === role && ready}
+                aria-pressed={r === role && ready && data.recruiterSeat !== 'yousef'}
                 onClick={() => enter(r)}
               >
                 <Avatar name={t(actors[r][0], actors[r][1])} />
                 <span>{names[r]}</span>
               </button>
             ))}
+            <button
+              type="button"
+              data-role="yousef"
+              aria-pressed={role === 'recruiter' && data.recruiterSeat === 'yousef' && ready}
+              onClick={() => enter('recruiter', 'active', 'pool', '', 0, 0, 'yousef')}
+            >
+              <Avatar name={t('Yousef Ali', 'يوسف علي')} />
+              <span>{t('Yousef · cover', 'يوسف · تغطية')}</span>
+            </button>
           </div>
           <Button variant="secondary" onClick={() => setOther(!other)}>
             {t('Entry, errors and exceptions', 'حالات الدخول والأخطاء والاستثناءات')}

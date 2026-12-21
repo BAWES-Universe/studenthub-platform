@@ -20,6 +20,8 @@ import {
   type PayrollAction,
 } from './payroll-engine'
 import { SalaryInput } from './SalaryInput'
+import { contractFor } from './loop'
+import { Thread } from './contracts'
 import { decimal } from './salary-file'
 
 function explanation(action: PayrollAction, t: T) {
@@ -253,6 +255,14 @@ export function PayTransfer({ w }: { w: Work }) {
           <strong className="pr-amount">
             <bdi>{money(totalPay(w))}</bdi>
           </strong>
+          {contractFor(data, w.id) && (
+            <div className="small">
+              {t('Contract', 'العقد')} · <bdi>{contractFor(data, w.id)?.id}</bdi>
+              {' · '}
+              {t('Approved hours', 'الساعات المعتمدة')} · <bdi>{reference(w)}</bdi>
+            </div>
+          )}
+          <Thread jobId={w.id} />
           <div className="small">
             {w.pay === 'reversed' ? (
               t('Original payment · reversed in full', 'الدفعة الأصلية · عُكس القيد بالكامل')

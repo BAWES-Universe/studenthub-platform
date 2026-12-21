@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Archive,
   ArrowUpRight,
@@ -84,6 +84,10 @@ function Exceptions() {
   const selected = queue.find((task) => 'exception-' + task.id === detail)
   const [editing, setEditing] = useState<'escalated' | 'resolved'>()
   const [note, setNote] = useState('')
+  useEffect(() => {
+    setEditing(undefined)
+    setNote('')
+  }, [detail])
   const labels = {
     open: t('Open', 'مفتوحة'),
     escalated: t('Escalated', 'مُحالة'),
@@ -345,6 +349,11 @@ function Catalogue() {
   const [edit, setEdit] = useState<Reference>()
   const [toggle, setToggle] = useState(false)
   const [review, setReview] = useState(false)
+  useEffect(() => {
+    setToggle(false)
+    setEdit(undefined)
+    setReview(false)
+  }, [detail])
   const labels = {
     areas: t('Areas', 'المناطق'),
     brands: t('Brands', 'العلامات التجارية'),

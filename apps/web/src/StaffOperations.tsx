@@ -130,6 +130,7 @@ export function Operations({ job, record, save }: Props) {
       if (action === 'cover') {
         j.assigned = false
         state.away = true
+        state.coveredBy = 'yousef'
       } else if (action === 'absence') {
         j.shift = 'absent'
       } else if (action === 'restore') {

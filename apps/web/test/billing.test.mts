@@ -119,6 +119,19 @@ test('Employer projections exclude other contexts, internal drafts, payroll and 
   assert.equal(billingProjection(d, 'owner'), undefined)
 })
 
+test('Revoking the assistant keeps manual billing access', () => {
+  const { d, j, post, issue } = setup()
+  d.revoked.push('billing')
+  assert.equal(canReadInvoice(d, j, 'billing'), true)
+  issue()
+  assert.equal(j.invoice, 'issued')
+  assert.equal(billingProjection(d, 'billing')?.records[j.id].events.length, 3)
+  assert.equal(post('owner', { kind: 'ack' }), true)
+  d.revoked.push('owner')
+  assert.equal(post('owner', { kind: 'report', reference: 'AA-134', amount: 100 }), false)
+  assert.equal(billingProjection(d, 'owner'), undefined)
+})
+
 test('Integer fils and source activity remain stable across immutable state updates', () => {
   assert.equal(readFils('٣٫١٠٥'), 3105)
   assert.equal(readFils('4.999'), 4999)

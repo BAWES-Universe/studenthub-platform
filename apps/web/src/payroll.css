@@ -97,7 +97,7 @@
 .pr-tag bdi {
   color: var(--ink);
   font-size: 14px;
-  font-weight: 800;
+  font-weight: 700;
 }
 .pr-tag svg {
   margin-inline-start: auto;
@@ -117,19 +117,20 @@
   min-width: 102px;
   text-align: end;
 }
-.pr-bars {
-  height: 11px;
-  display: grid;
-  grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 3px;
-  margin-block-end: 4px;
+.pr-meter {
+  display: block;
+  height: 6px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--line) 80%, transparent);
+  overflow: hidden;
+  margin-block-end: 8px;
 }
-.pr-bars i {
-  background: var(--line);
-  border-radius: 2px;
-}
-.pr-bars .lit {
-  background: var(--stripe);
+.pr-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--brand);
+  min-width: 0;
 }
 .pr-receipt {
   display: grid;
@@ -282,10 +283,6 @@
     padding: 10px 14px;
     gap: 5px;
     font-size: 12px;
-  }
-  .pr-bars {
-    height: 7px;
-    gap: 2px;
   }
   .pr-tag {
     gap: 4px;

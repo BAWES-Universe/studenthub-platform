@@ -30,6 +30,7 @@ export type LogEntry = History & { at: number; by: string; note: string }
 export interface StaffItem {
   urgent?: boolean
   away?: boolean
+  coveredBy?: 'yousef'
   interview?: string
   replacement?: string
   owner?: Team
@@ -107,7 +108,7 @@ export type SaveStaff = (event: History, note?: string, change?: Change) => bool
 
 const shiftDate = { day: 'numeric', month: 'short', timeZone: 'Asia/Kuwait' } as const
 const englishDay = new Intl.DateTimeFormat('en-GB', shiftDate)
-const arabicDay = new Intl.DateTimeFormat('ar-KW', shiftDate)
+const arabicDay = new Intl.DateTimeFormat('ar-KW-u-nu-latn', shiftDate)
 
 export function dayOf(date: string, ar: boolean) {
   return (ar ? arabicDay : englishDay).format(new Date(date + 'T00:00:00+03:00'))
@@ -215,6 +216,8 @@ export function projectStaff(item: StaffItem, role: Role): StaffItem {
   if (role === 'recruiter')
     return {
       urgent: item.urgent,
+      away: item.away,
+      coveredBy: item.coveredBy,
       interview: item.interview,
       coveringFor: item.coveringFor,
       history: item.history?.filter(
@@ -234,7 +237,8 @@ export function permitted(role: Role, job: Work, meta: StaffItem, event: History
     if (event.change === 'claim') return job.support !== 'resolved'
     return job.support === 'open' || job.support === 'escalated'
   }
-  if (role === 'recruiter' && job.assigned && job.status !== 'closed') {
+  const covering = !job.assigned && meta.away && meta.coveredBy === 'yousef'
+  if (role === 'recruiter' && (job.assigned || covering) && job.status !== 'closed') {
     if (!['applied', 'shortlisted', 'contacted'].includes(job.stage)) return false
     if (event.type === 'contact' || event.kind === 'reject') return true
     if (event.kind === 'shortlist') return job.stage === 'applied'

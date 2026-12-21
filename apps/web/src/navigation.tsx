@@ -9,6 +9,7 @@ import {
   Clock3,
   ReceiptText,
   ClipboardList,
+  ScanSearch,
   BookOpenCheck,
   Phone,
   Headphones,
@@ -55,7 +56,7 @@ export const pages: Record<Role, string[]> = {
   worker: ['discover', 'applications', 'shifts', 'mypay', 'profile'],
   owner: ['hiring', 'team', 'time', 'invoices'],
   delegate: ['hiring', 'team', 'time'],
-  recruiter: ['requests', 'applicants', 'contacts'],
+  recruiter: ['requests', 'applicants', 'pool', 'contacts'],
   ops: ['operations', 'attendance', 'corrections'],
   support: ['cases', 'followup'],
   admin: ['organizations', 'people', 'access', 'reference', 'audit', 'exceptions'],
@@ -76,6 +77,7 @@ export function navigation(t: T): Record<string, [string, LucideIcon]> {
     invoices: [t('Invoices', 'الفواتير'), ReceiptText],
     requests: [t('Requests', 'الطلبات'), ClipboardList],
     applicants: [t('Applicants', 'المتقدّمون'), UsersRound],
+    pool: [t('Find people', 'المرشحون'), ScanSearch],
     contacts: [t('Contact log', 'التواصل'), Phone],
     operations: [t('Dispatch', 'التوزيع'), PanelsTopLeft],
     attendance: [t('Attendance', 'الحضور'), CalendarCheck2],
@@ -107,8 +109,11 @@ export function destination(r: Role, j: Work, current: string) {
       : 'discover'
   if (r === 'owner' && current === 'invoices' && !['none', 'draft', 'reviewed'].includes(j.invoice))
     return current
-  if (r === 'owner' || r === 'delegate')
-    return j.stage === 'placed' && j.shift !== 'scheduled' ? 'time' : 'hiring'
+  if (r === 'owner' || r === 'delegate') {
+    if (j.stage === 'placed' && ['submitted', 'correction', 'approved', 'verified'].includes(j.shift)) return 'time'
+    if (j.stage === 'placed') return 'team'
+    return 'hiring'
+  }
   if (r === 'support') return j.support === 'none' ? 'followup' : 'cases'
   if (r === 'ops')
     return j.stage !== 'placed' ? 'operations' : j.shift === 'correction' ? 'corrections' : 'attendance'

@@ -1,11 +1,12 @@
 import { useState } from 'react'
 import { ArrowUpRight, FileUp, Landmark, Plus, Search, ShieldCheck } from 'lucide-react'
 import { useHub } from './hub'
-import { Avatar, Button, Empty, Page, Panel, Pill, Row } from './ui'
+import { Avatar, Button, Empty, Modal, Page, Panel, Pill, Row } from './ui'
 import { today, type Work } from './model'
 import { PayTransfer, PayStatus } from './PayTransfer'
 import { SalaryInput } from './SalaryInput'
 import { booked, needsInput, readRecord, totalPay, verified } from './payroll-engine'
+import { contractFor } from './loop'
 import './payroll.css'
 
 export type { PayrollExtra } from './payroll-engine'
@@ -22,6 +23,8 @@ function PayQueue() {
   const [month, setMonth] = useState('')
   const [bucket, setBucket] = useState(-1)
   const [importing, setImporting] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [fresh, setFresh] = useState<Work>()
   const isInputs = screen === 'inputs'
   const isLedger = screen === 'ledger'
   const reviewer = role === 'approver'
@@ -32,7 +35,7 @@ function PayQueue() {
     .sort()
     .reverse()
   const periodName = (value: string) =>
-    new Intl.DateTimeFormat(ar ? 'ar-KW' : 'en-GB', {
+    new Intl.DateTimeFormat(ar ? 'ar-KW-u-nu-latn' : 'en-GB', {
       year: 'numeric',
       month: 'long',
       timeZone: 'Asia/Kuwait',
@@ -98,9 +101,6 @@ function PayQueue() {
     return group(w)
   }
   visible.sort((a, b) => priority(a) - priority(b) || b.date.localeCompare(a.date))
-  const first =
-    scope.find((w) => needsInput(w) && w.bankReady && w.id === data.active) ??
-    scope.find((w) => needsInput(w) && w.bankReady)
   const label = isLedger
     ? t('Payment ledger', 'سجل الدفعات')
     : isInputs
@@ -137,12 +137,10 @@ function PayQueue() {
               <FileUp size={16} aria-hidden />
               {t('Import CSV', 'استيراد CSV')}
             </Button>
-            {first && (
-              <Button onClick={() => open(first.id)}>
-                <Plus size={17} aria-hidden />
-                {t('New input', 'إدخال راتب')}
-              </Button>
-            )}
+            <Button onClick={() => setCreating(true)}>
+              <Plus size={17} aria-hidden />
+              {t('New input', 'إدخال راتب')}
+            </Button>
           </>
         ) : (
           <Pill tone={reviewer ? 'blue' : 'neutral'}>
@@ -202,10 +200,8 @@ function PayQueue() {
                 aria-pressed={bucket === i}
                 onClick={() => setBucket(bucket === i ? -1 : i)}
               >
-                <span className="pr-bars" aria-hidden="true">
-                  {Array.from({ length: 24 }, (_, j) => (
-                    <i key={j} className={j * rows.length < list.length * 24 ? 'lit' : ''} />
-                  ))}
+                <span className="pr-meter" aria-hidden="true">
+                  <span style={{ width: `${rows.length ? Math.round((list.length / rows.length) * 100) : 0}%` }} />
                 </span>
                 <span className="pr-tag">
                   <bdi>{list.length}</bdi>
@@ -258,6 +254,12 @@ function PayQueue() {
                   sub={
                     <span className="pr-source">
                       <bdi>{w.id}</bdi> · {ar ? w.companyAr : w.company} · <bdi>{w.hours}</bdi> {t('h', 'س')}
+                      {contractFor(data, w.id) && (
+                        <>
+                          {' '}
+                          · <bdi>{contractFor(data, w.id)?.id}</bdi>
+                        </>
+                      )}
                       {record.run !== '—' && (
                         <>
                           {' '}
@@ -306,6 +308,53 @@ function PayQueue() {
         />
       )}
       {importing && <SalaryInput onClose={() => setImporting(false)} />}
+      {fresh && (
+        <SalaryInput
+          job={fresh}
+          onClose={() => {
+            setFresh(undefined)
+          }}
+        />
+      )}
+      {creating && (
+        <Modal title={t('New salary input', 'إدخال راتب جديد')} onClose={() => setCreating(false)}>
+          <div className="stack">
+            <p className="small muted">
+              {t(
+                'Choose a verified placement. This starts a new pay line and does not open an existing one.',
+                'اختر تكليفًا مُحقَّقًا. يبدأ هذا بندًا جديدًا ولا يفتح بندًا موجودًا.',
+              )}
+            </p>
+            {assigned.filter((w) => needsInput(w) && w.bankReady).length ? (
+              <div className="list">
+                {assigned
+                  .filter((w) => needsInput(w) && w.bankReady)
+                  .map((w) => (
+                    <button
+                      key={w.id}
+                      type="button"
+                      className="record"
+                      data-input={w.id}
+                      onClick={() => {
+                        setFresh(w)
+                        setCreating(false)
+                      }}
+                    >
+                      <span className="row-text">
+                        <bdi>{ar ? w.workerAr : w.worker}</bdi>
+                        <span className="row-sub">
+                          <bdi>{w.id}</bdi> · <bdi>{w.hours}</bdi> {t('h', 'س')} · {money(w.rate)}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            ) : (
+              <Empty title={t('No verified placements are waiting', 'لا توجد تكليفات مُحقَّقة بانتظار الإدخال')} />
+            )}
+          </div>
+        </Modal>
+      )}
     </Page>
   )
 }
