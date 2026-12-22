@@ -42,7 +42,12 @@ Two things to note for the final sync, as observed, not decided here:
 
 ## Mutation script
 
-`packages/db/test/import-delta-deletion-mutations.mjs` is a renamed copy of the signal-safe legacy-parity harness (the A-06/A3 copies). It keeps that harness's run tokens, sweeps, interruption and ownership controls, and the #934 classifier with pinned messages. A local run printed 23 CONTROL lines and killed 8 of 8 mutants. Each journey first passes alone unmutated. The control replaces the suite's `before()` check and must fail as a hook failure, never as a kill. The mutants, each in the build only:
+`packages/db/test/import-delta-deletion-mutations.mjs` is a renamed copy of the signal-safe legacy-parity harness (the A-06/A3 copies). It keeps that harness's run tokens, sweeps, interruption and ownership controls, and the #934 classifier with pinned messages. Three later tightenings (from the brand delta harness review on #1186):
+- A run token's sweep removes only `dlta-<token>-…` directories; only a scope's sweep matches by prefix.
+- After the drops, the sweep reads `pg_database` again and fails, naming what is left.
+- A copy's own process group is signalled only until its leader's `exit` is seen. After that the record is dropped, in the stop handler too, and the copy's scope is ended by lineage.
+
+A local run printed 23 CONTROL lines and killed 8 of 8 mutants. Each journey first passes alone unmutated. The control replaces the suite's `before()` check and must fail as a hook failure, never as a kill. The mutants, each in the build only:
 
 | Mutant | Module | Killed by |
 | --- | --- | --- |
