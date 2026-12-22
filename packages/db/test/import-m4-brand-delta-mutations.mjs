@@ -242,6 +242,9 @@ async function dropRunDatabases(token) {
     if (left > 0) throw new Error(`a backend of run ${token} did not end`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2", [`bdlt\\_${token}${tail}%`, templates]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+    // The drops are checked, not assumed: the catalog must hold nothing under the run's patterns any more.
+    const { rows: remaining } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2 ORDER BY 1", [`bdlt\\_${token}${tail}%`, templates]);
+    if (remaining.length) throw new Error(`databases left under run ${token}: ${remaining.map((r) => r.datname).join(", ")}`);
   } finally { await closeClient(client, "the sweep connection"); }
 }
 
