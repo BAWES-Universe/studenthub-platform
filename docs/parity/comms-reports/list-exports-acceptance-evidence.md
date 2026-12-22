@@ -39,6 +39,7 @@ The plan was proposed on #393 (comment 7569708899), in the same shape as the A-2
    - **Only the requester downloads.** These callers get 404 on the staff member's link: another staff member, the root admin, finance, a person, a company admin, an unknown session and signed out.
    - **Authorized again at download:** a staff member downloads their own export, their staff grant is revoked, and the same link then gives 404.
    - **Refused before the service:** a query string, a foreign Origin, no Origin (sent as same-origin), the site's own Origin marked cross-site, and a JSON content type. Each gets `{"error":"not_found"}`, and the export table total is unchanged.
+   - **A browser's missed download:** the other staff member opening the link with `Accept: text/html` gets 404 and the shared not-found page, byte for byte the page an unknown address gets. A JSON request still gets `{"error":"not_found"}`.
    - **Expiry:** with the clock mocked, a download 1 ms before 15 minutes works, and at exactly 15 minutes it is 404.
 7. **Denied paths** (`LIST_ACCEPT_DENIED`):
    - These callers get 404 with the same bytes as a signed-out request using the same method and representation:
@@ -59,13 +60,12 @@ The plan was proposed on #393 (comment 7569708899), in the same shape as the A-2
    - legacy parity of the counts against legacy's `download-list-excel` on real rows;
    - the imported catalogue and profile data;
    - legacy wrote Excel and this writes CSV with a BOM, so a person should open the file in Excel;
-   - a real browser check;
    - the operator's sign-off for the release row.
 
 ## Output and run
 
 - **Test:** `packages/db/test/postgres-reports-list-exports-acceptance.test.ts` (tokens `LIST_ACCEPT_*`). Its `postgres-` name puts it in the existing `npm run test:db` group, so no runner change is needed.
-- **Mutations:** `packages/db/test/reports-list-exports-acceptance-mutations.mjs`. All 14 are killed, each by assertion in the named test:
+- **Mutations:** `packages/db/test/reports-list-exports-acceptance-mutations.mjs`. All 15 are killed, each by assertion in the named test:
   - leave formulas as they are;
   - leave quotes unescaped;
   - list deleted entries;
@@ -78,13 +78,15 @@ The plan was proposed on #393 (comment 7569708899), in the same shape as the A-2
   - accept an export request that is not a form;
   - accept a query string on a list export;
   - give links a longer life;
+  - answer a browser's missed download with JSON;
   - show the Lists page to anyone signed in;
   - stop auditing refused export requests.
 - **Commands,** with a disposable local PostgreSQL:
   - `npm run build`
   - `DATABASE_URL=… node --test dist/packages/db/test/postgres-reports-list-exports-acceptance.test.js` gives 2/2, and 2/2 again on a second run against the same database.
-  - `DATABASE_URL=… node packages/db/test/reports-list-exports-acceptance-mutations.mjs` gives 14/14 killed.
+  - `DATABASE_URL=… node packages/db/test/reports-list-exports-acceptance-mutations.mjs` gives 15/15 killed.
 - **Scope:**
   - No product source, routes, wiring, packages or matrix rows changed.
   - No production data, credentials or hosts are used.
   - Universe is untouched.
+- **Browser check:** the pages in real Chromium, the downloads included, are in `comms-list-exports-browser-evidence.md`.

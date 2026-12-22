@@ -195,6 +195,15 @@ test("LIST_ACCEPT_NORMAL staff export the country and university lists, download
     assert.equal((await download(call, persona, link)).status, 404, `${persona} downloads the staff member's export`);
   }
   assert.equal((await download(call, null, link)).status, 404, "signed out downloads the staff member's export");
+  // A browser following that link gets the shared not-found page, byte for byte the one an unknown address gets; a JSON
+  // caller still gets the JSON error.
+  const browserMiss = await call("other", link, { accept: "text/html" }), unknownPage = await call("other", "/no-such-page", { accept: "text/html" });
+  assert.equal(browserMiss.status, 404);
+  assert.match(browserMiss.headers.get("content-type") ?? "", /^text\/html/, "a browser gets a page");
+  const missHtml = await browserMiss.text();
+  assert.ok(missHtml.includes("We can’t find that page."), "the shared not-found page");
+  assert.equal(missHtml, await unknownPage.text(), "the same page as an unknown address");
+  assert.equal(await (await call("other", link)).text(), JSON.stringify({ error: "not_found" }), "JSON callers get the JSON error");
 
   // A grant taken away after the request stops the download: it is authorized again at download.
   const mine = await requestExport(call, "revoked", COUNTRY);

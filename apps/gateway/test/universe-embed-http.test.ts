@@ -208,6 +208,8 @@ const goldenCases: RequestCase[] = [...ordinary, ...manifest.filter(c => c.metho
 // gets the page instead of the JSON; every other row, and every gate state, is unchanged.
 // Re-pinned for the shared style sheet (rows 36 and 37, GET /assets/studenthub.css): one rule keeps row headings in a
 // table box from breaking inside a word (reports browser check); every other row, and every gate state, is unchanged.
+// Re-pinned for the export download not-found page (row 21, GET /exports/example text/html): a browser following an export
+// link that is not theirs gets the shared not-found page (list exports browser check), as row 23 (/unknown) does; JSON is unchanged.
 const GOLDENS: string[] = [
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
@@ -230,7 +232,7 @@ const GOLDENS: string[] = [
   "3e341a2136271404abce7549855eba0b47896692aca6dac6c7a8c129002a2004",
   "57eb11e12ec3921672475e0ff96a72ecd4e4c5941ba70c0f0f832f0d98c8da98",
   "9ba0a2230818044920e694bc17d4b7d48ae71304c43be05efd46eccd8c4023fc",
-  "9ba0a2230818044920e694bc17d4b7d48ae71304c43be05efd46eccd8c4023fc",
+  "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b876da759a3a05291f4d13c77d4f3802f50eedc5d5633aa7044e29fe21053319",
