@@ -12,7 +12,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // between two runs. After a complete first write (two companies, two brands, each linked to its company), legacy
 // moves a brand to the other company, clears a brand's company, hard-deletes a brand, or adds a new linked brand.
 // For each, the second and third `plan` + `write` pin the exit code, the receipt status, the catalogue.brand and
-// brand_company step counts, rule codes and write outcomes, the vanished counts, and organization_brands and the
+// brand_company step counts, rule codes and write outcomes, the vanished and stale counts, and organization_brands and the
 // brand id map rows row for row; every other public table is compared row for row too. It is a characterization of
 // today's CLI, not a change to it.
 //
@@ -141,8 +141,9 @@ const stepOf = (report: M4Report, name: string) => {
   const s = report.steps.find((x) => x.step === name)!;
   return { legacy: s.legacy, mapped: s.mapped, rules: s.rules, issueIds: s.issueIds, write: s.write } as Step;
 };
-/** The vanished counts with the zero entries left out. */
+/** The vanished and stale counts, each with the zero entries left out. */
 const vanishedOf = (receipt: M4Receipt) => Object.fromEntries(Object.entries(receipt.vanished ?? {}).filter(([, n]) => n > 0));
+const staleOf = (receipt: M4Receipt) => Object.fromEntries(Object.entries(receipt.stale ?? {}).filter(([, n]) => n > 0));
 
 /** Baseline write (complete), legacy changes, second write, third write on the same rows. */
 async function journey(t: TestContext, change: (s: Sources) => Sources) {
@@ -151,7 +152,7 @@ async function journey(t: TestContext, change: (s: Sources) => Sources) {
   const h = await harness(t, db, () => sources);
   assert.equal((await h.once("keycheck")).exit, 0, "the key check is provisioned");
   const baseline = await h.write();
-  assert.deepEqual([baseline.exit, baseline.receipt.status, vanishedOf(baseline.receipt)], [0, "ok", {}], "the baseline write completes");
+  assert.deepEqual([baseline.exit, baseline.receipt.status, vanishedOf(baseline.receipt), staleOf(baseline.receipt)], [0, "ok", {}, {}], "the baseline write completes");
   assert.deepEqual(await links(db.pool), [[B1, A], [B2, B]], "the baseline links b1 to A and b2 to B");
   const stored = await snapshot(db.pool);
   const storedMaps = { brand: await mapRows(db.pool, "brand"), brand_company: await mapRows(db.pool, "brand_company") };
@@ -167,12 +168,16 @@ async function journey(t: TestContext, change: (s: Sources) => Sources) {
   const afterThird = await snapshot(db.pool);
   return { db, h, baseline, second, third, stored, storedMaps, afterSecond, afterThird };
 }
+/** The private report's stale ids, with the empty entries left out. */
+function staleIds(run: Awaited<ReturnType<typeof journey>>["second"]) {
+  return Object.fromEntries(Object.entries((run.report() as { stale?: Record<string, string[]> }).stale ?? {}).filter(([, ids]) => ids.length > 0));
+}
 type Journey = Awaited<ReturnType<typeof journey>>;
 type Run = Journey["second"];
 
 /** The second and third writes: exit, status, vanished counts, and the two brand steps. */
 function outcome(run: Run) {
-  return { exit: run.exit, status: run.receipt.status, vanished: vanishedOf(run.receipt),
+  return { exit: run.exit, status: run.receipt.status, vanished: vanishedOf(run.receipt), stale: staleOf(run.receipt),
     catalogueBrand: stepOf(run.report(), "catalogue.brand"), brandCompany: stepOf(run.report(), "brand_company") };
 }
 /** No receipt carries a brand id, company id or name. */
@@ -189,7 +194,7 @@ test("BRAND_DELTA_MOVED a brand moved to another company is a held conflict and 
   assert.deepEqual(second.brandCompany, { legacy: 2, mapped: 2, rules: {}, issueIds: {}, write: write({ unchanged: 1, conflicts: [B1] }) },
     "the moved brand's link is a conflict, named by brand id, and the other is unchanged");
   assert.deepEqual(second.catalogueBrand, { legacy: 2, mapped: 2, rules: {}, issueIds: {}, write: write({ unchanged: 2 }) }, "the brand catalogue items are unchanged");
-  assert.deepEqual(second.vanished, {}, "nothing has vanished");
+  assert.deepEqual([second.vanished, second.stale], [{}, {}], "nothing has vanished and no link is stale: the plan still links b1");
   assert.deepEqual(await links(j.db.pool), [[B1, A], [B2, B]], "b1 stays linked to A: the conflict is held, not overwritten");
   assert.deepEqual(changedTables(j.stored, j.afterSecond), {}, "no other table changes, row for row");
   assert.deepEqual(outcome(j.third), second, "a third write on the same rows reports the same");
@@ -197,15 +202,15 @@ test("BRAND_DELTA_MOVED a brand moved to another company is a held conflict and 
   noPrivate(j);
 });
 
-test("BRAND_DELTA_CLEARED a brand whose company is cleared is a plan issue, the write is ok and the old link stays", async (t) => {
+test("BRAND_DELTA_CLEARED a brand whose company is cleared is a plan issue and a stale link, the write is incomplete and the old link stays", async (t) => {
   const j = await journey(t, (s) => ({ ...s, brand: [brand(B1, null, "Synthetic Brand One"), s.brand[1]!] }));
   const second = outcome(j.second);
   assert.deepEqual(second.brandCompany, { legacy: 2, mapped: 1, rules: { "brand.noCompany": 1 }, issueIds: { "brand.noCompany": [B1] }, write: write({ unchanged: 1 }) },
     "the cleared brand is set aside under brand.noCompany and not written");
   assert.deepEqual(second.catalogueBrand, { legacy: 2, mapped: 2, rules: {}, issueIds: {}, write: write({ unchanged: 2 }) }, "the brand catalogue items are unchanged");
-  assert.deepEqual(second.vanished, {}, "nothing has vanished");
-  // Today's behaviour: nothing in the write's outcome holds the stale link. The rule names the brand; the run is ok.
-  assert.deepEqual([second.exit, second.status], [0, "ok"], "the cleared brand leaves the write ok (exit 0)");
+  assert.deepEqual([second.vanished, second.stale], [{}, { brand_company: 1 }], "the cleared brand's link is stale, and nothing has vanished");
+  assert.deepEqual(staleIds(j.second), { brand_company: [B1] }, "the private report names the stale link by brand id");
+  assert.deepEqual([second.exit, second.status], [3, "incomplete"], "the stale link leaves the write incomplete (exit 3)");
   assert.deepEqual(await links(j.db.pool), [[B1, A], [B2, B]], "b1 stays linked to A");
   assert.deepEqual(await mapRows(j.db.pool, "brand_company"), j.storedMaps.brand_company, "the brand_company id map rows are unchanged");
   assert.deepEqual(changedTables(j.stored, j.afterSecond), {}, "no other table changes, row for row");
@@ -214,12 +219,12 @@ test("BRAND_DELTA_CLEARED a brand whose company is cleared is a plan issue, the 
   noPrivate(j);
 });
 
-test("BRAND_DELTA_DELETED a hard-deleted brand vanishes from the catalogue only and its link stays", async (t) => {
+test("BRAND_DELTA_DELETED a hard-deleted brand vanishes from the catalogue, its link is stale and stays", async (t) => {
   const j = await journey(t, (s) => ({ ...s, brand: [s.brand[1]!] }));
   const second = outcome(j.second);
   assert.deepEqual([second.exit, second.status], [3, "incomplete"], "the deleted brand leaves the write incomplete (exit 3)");
-  assert.deepEqual(second.vanished, { "catalogue.brand": 1 }, "the deleted brand vanished from the catalogue, and no other step names it");
-  assert.deepEqual(j.second.report().vanished?.["catalogue.brand"], [B1], "the private report names the vanished brand by id");
+  assert.deepEqual([second.vanished, second.stale], [{ "catalogue.brand": 1 }, { brand_company: 1 }], "the deleted brand vanished from the catalogue and its link is stale");
+  assert.deepEqual([j.second.report().vanished?.["catalogue.brand"], staleIds(j.second)], [[B1], { brand_company: [B1] }], "the private report names the vanished brand and its stale link by id");
   assert.deepEqual(second.brandCompany, { legacy: 1, mapped: 1, rules: {}, issueIds: {}, write: write({ unchanged: 1 }) },
     "the brand_company step sees only the brand legacy still has");
   assert.deepEqual(second.catalogueBrand, { legacy: 1, mapped: 1, rules: {}, issueIds: {}, write: write({ unchanged: 1 }) }, "the remaining brand item is unchanged");
@@ -235,7 +240,7 @@ test("BRAND_DELTA_DELETED a hard-deleted brand vanishes from the catalogue only 
 test("BRAND_DELTA_ADDED a new brand linked to a company is inserted and the write is ok", async (t) => {
   const j = await journey(t, (s) => ({ ...s, brand: [...s.brand, brand(B3, Number(A), "Synthetic Brand Three")] }));
   const second = outcome(j.second);
-  assert.deepEqual([second.exit, second.status, second.vanished], [0, "ok", {}], "the new brand leaves the write ok (exit 0)");
+  assert.deepEqual([second.exit, second.status, second.vanished, second.stale], [0, "ok", {}, {}], "the new brand leaves the write ok (exit 0)");
   assert.deepEqual(second.brandCompany, { legacy: 3, mapped: 3, rules: {}, issueIds: {}, write: write({ inserted: 1, unchanged: 2 }) }, "the new brand's link is inserted");
   assert.deepEqual(second.catalogueBrand, { legacy: 3, mapped: 3, rules: {}, issueIds: {}, write: write({ inserted: 1, unchanged: 2 }) }, "the new brand's item is inserted");
   assert.deepEqual(await links(j.db.pool), [[B1, A], [B2, B], [B3, A]], "b3 is linked to A");
