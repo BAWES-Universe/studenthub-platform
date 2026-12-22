@@ -36,14 +36,29 @@ On `main` before #1185, two cases were not fully reported. This suite found both
 
 ## Mutation script
 
-`packages/db/test/import-m4-brand-delta-mutations.mjs` works as follows:
-- Each child run is the suite file itself (not under `--test`), with a run token of its own (`BRAND_DELTA_RUN`, `r` and ten hex digits). It is killed with SIGKILL at a 180 s timeout.
-- After each child, every database under `bdlt_<token>_` and every temporary directory under `bdlt-<token>-` is dropped, and the drop is checked.
-- On SIGINT or SIGTERM, the harness puts back the mutated module and sweeps its runs before it exits.
-- Before any mutant, each journey must pass alone, unmutated.
-- A control replaces the suite's `before()` check with a failing one, and the result must never count as a kill.
-- Each mutant is scored with the #934 classifier: status 1, exactly one failing test and it is the named one, a `testCodeFailure` with `ERR_ASSERTION`, and the pinned message.
-- After the mutants, the whole suite passes unmutated again.
+`packages/db/test/import-m4-brand-delta-mutations.mjs` is a renamed copy of the signal-safe harness in `import-delta-deletion-mutations.mjs`: prefix `bdlt`, run env `BRAND_DELTA_RUN`, and control env `BDLT_MUT_*`. Only the built modules, the suite, the journeys and the mutants are its own. It keeps that harness's lifecycle unchanged:
+- Run tokens, and run-scoped exact ownership: a sweep touches only databases, templates and temporary directories under its own run or scope.
+- Each sweep first ends the run's backends and any in-flight `CREATE DATABASE`, and waits until none is left, before it reads `pg_database`.
+- Copies of the harness run as detached process groups, ended with a group SIGKILL and a bounded reap. Descendants are found by lineage.
+- A stopping flag: the handler restores the armed module, waits for tracked work, and verifies the cleanup before it exits 130/143, or 1 if a failure is named.
+- The #934 classifier with pinned messages.
+
+A local run printed 23 CONTROL lines. They cover:
+- a child killed during its `CREATE DATABASE`;
+- interruptions at write, create, child and after an expected rejection;
+- a copy killed mid-suite;
+- another worker's databases being left alone;
+- a failed observation;
+- stalled probes and stalled closes;
+- nested copies and the spawn window;
+- process discovery and identity failing closed;
+- a failed inventory;
+- a failed sweep reported as failed.
+
+It also checked that:
+- every journey passes alone, unmutated;
+- a failing `before()` is never counted as a kill;
+- the whole suite passes again after the mutants.
 
 A local run killed 11 of 11 mutants, each in the build only:
 
@@ -62,8 +77,6 @@ A local run killed 11 of 11 mutants, each in the build only:
 | a new link is reported as unchanged | store import store | `BRAND_DELTA_ADDED` |
 
 Not mutated: "every mapped link is stale". The baseline write already fails on it, so it would never reach a targeted assertion.
-
-This harness is smaller than the signal-safe copy in `import-delta-deletion-mutations.mjs`. It has no in-flight `CREATE DATABASE` or ownership controls.
 
 ## What this does not cover
 
