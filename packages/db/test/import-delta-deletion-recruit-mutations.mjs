@@ -154,6 +154,9 @@ const mutations = [
 function admin(application_name) {
   const url = new URL(process.env.DATABASE_URL);
   url.pathname = "/postgres";
+  // pg lets an application_name in the URL's query string override the one passed in, so a tag is set on the URL itself
+  // (an untagged client keeps the URL as given).
+  if (application_name) url.searchParams.set("application_name", application_name);
   const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, statement_timeout: 30_000, ...(application_name ? { application_name } : {}) });
   client.on("error", () => undefined);
   return client;
@@ -218,7 +221,7 @@ async function dropNeighbours(names, apps) {
   try {
     for (const deadline = Date.now() + 15_000; ;) {
       const { rows } = await client.query(`SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()
-        AND (application_name = ANY($2::text[]) OR (state = 'active' AND query = ANY($1::text[])))`, [names.map((n) => `CREATE DATABASE "${n}"`), apps]);
+        AND ((application_name = ANY($2::text[]) AND datname = 'postgres') OR (state = 'active' AND query = ANY($1::text[])))`, [names.map((n) => `CREATE DATABASE "${n}"`), apps]);
       const { rows: there } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names]);
       if (!rows.length && !there.length) break;
       if (Date.now() > deadline) throw new Error(`${there.map((r) => r.datname).join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
@@ -595,7 +598,8 @@ async function checks() {
     } finally {
       // Whatever failed above (the connection, the wait, a query), the held copy is killed and awaited (its own cleanup
       // drops what it announced), and anything it announced is dropped again by name.
-      if (!ended && pid !== undefined) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+      // Only while a live member still carries the copy's scope: the group may have exited, and its id been reused.
+      if (!ended && pid !== undefined && scopeGroups(scope).has(pid)) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
       await running.catch(() => undefined);
       await dropNeighbours([...new Set([...(registered?.neighbours ?? []), ...held])], [...(registered?.apps ?? [])]);
       await client?.end().catch(() => undefined);
@@ -608,7 +612,9 @@ async function checks() {
   // stops itself (its own handler must end the connection), and the copy is killed by this harness (the supervisor must).
   {
     checkpoint();
-    const copy = await runCopy(childScope(), { RDELTA_MUT_INTERRUPT: "busy", RDELTA_MUT_SIGNAL: "SIGINT" }, 120_000);
+    // The copy's DATABASE_URL already carries an application_name, which must not replace the connection's tag.
+    const tagged = new URL(process.env.DATABASE_URL); tagged.searchParams.set("application_name", "rdlt_url_given");
+    const copy = await runCopy(childScope(), { RDELTA_MUT_INTERRUPT: "busy", RDELTA_MUT_SIGNAL: "SIGINT", DATABASE_URL: tagged.toString() }, 120_000);
     assert.deepEqual([copy.error, copy.signal, copy.status], [undefined, null, 130], `busy/SIGINT: the copy stops with 130\n${copy.stdout}${copy.stderr}`);
     for (const line of ["BUSY", "INTERRUPT busy SIGINT", "ENDED 1 neighbour connection backend", "STOPPED clean"]) assert.ok(copy.stdout.split("\n").includes(line), `busy/SIGINT: ${line}\n${copy.stdout}`);
     const app = /^NEIGHBOURAPP (.+)$/m.exec(copy.stdout)?.[1];
@@ -650,7 +656,8 @@ async function checks() {
       assert.deepEqual((await client.query("SELECT pid FROM pg_stat_activity WHERE application_name = $1", [app])).rows, [], "busy/SIGKILL: no backend of the neighbour connection is left");
       assert.deepEqual((await client.query("SELECT datname FROM pg_database WHERE datname = $1", [name])).rows, [], "busy/SIGKILL: the pending neighbour database is not there");
     } finally {
-      if (!ended && pid !== undefined) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+      // Only while a live member still carries the copy's scope: the group may have exited, and its id been reused.
+      if (!ended && pid !== undefined && scopeGroups(scope).has(pid)) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
       await running.catch(() => undefined);
       await dropNeighbours([...(registered?.neighbours ?? [])], [...(registered?.apps ?? [])]);
       await client?.end().catch(() => undefined);
