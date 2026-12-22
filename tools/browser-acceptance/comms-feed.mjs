@@ -45,9 +45,14 @@ let browser;
 const report = async () => {
   await mkdir(output, { recursive: true });
   evidence.finishedAt = new Date().toISOString();
+  // A blocker or a cleanup failure makes the whole run invalid, whatever the cases say: evidence.json records it as
+  // valid: false, and the Markdown says so first.
+  const invalid = [evidence.blocker && `Blocker: ${evidence.blocker}`, evidence.cleanupFailure && `Cleanup failure: ${evidence.cleanupFailure}`].filter(Boolean);
+  evidence.valid = invalid.length === 0;
   await writeFile(path.join(output, "evidence.json"), JSON.stringify(evidence, null, 2) + "\n");
   const lines = evidence.cases.map((c) => `- ${c.status} ${c.name}${c.screenshot ? ` (${c.screenshot})` : ""}${c.error ? `: ${c.error}` : ""}`);
-  await writeFile(path.join(output, "evidence.md"), `# Comms feed browser acceptance\n\nCandidate ${evidence.candidateSha}, Chromium ${evidence.chromiumVersion} (pinned: ${evidence.pinnedChromium}).\n\n${lines.join("\n")}\n`);
+  const verdict = invalid.length ? `**Run invalid.** ${invalid.join(" ")}\n\n` : "";
+  await writeFile(path.join(output, "evidence.md"), `# Comms feed browser acceptance\n\n${verdict}Candidate ${evidence.candidateSha}, Chromium ${evidence.chromiumVersion} (pinned: ${evidence.pinnedChromium}).\n\n${lines.join("\n")}\n`);
 };
 
 try {

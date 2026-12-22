@@ -154,7 +154,11 @@ try {
     const entry = evidence.cases.find((c) => c.name === name);
     try { Object.assign(entry, (await work()) ?? {}); entry.status = "PASS"; }
     catch (error) { entry.status = "FAIL"; entry.error = String(error?.message ?? error).split("\n")[0].slice(0, 300); }
-    finally { for (const context of contexts) await context.close().catch(() => {}); contexts.clear(); }
+    // A context that will not close is a cleanup failure: it makes the whole run invalid, as any other cleanup step does.
+    finally {
+      for (const context of contexts) await context.close().catch((error) => { evidence.cleanupFailure ??= `closing a browser context in ${name}: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; });
+      contexts.clear();
+    }
   };
   await mkdir(output, { recursive: true });
 

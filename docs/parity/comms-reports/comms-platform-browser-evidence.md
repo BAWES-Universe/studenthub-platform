@@ -82,3 +82,4 @@ This is synthetic evidence that the Integrations, Operations and Events pages wo
   - The product change is limited to the table markup above.
   - No routes, migrations or matrix rows changed.
   - No production data, credentials or hosts are used.
+- **Cleanup failures:** a browser context that fails to close after a case is a cleanup failure, which makes the run invalid (`valid: false`) and exits 1. `tools/browser-acceptance/comms-close-control.mjs` proves this for this runner in CI. It makes every context's close reject after really closing it, then requires exit 1, `valid: false`, no blocker, every case PASS, the browser closed and the run's database dropped. See `comms-list-exports-browser-evidence.md`.
