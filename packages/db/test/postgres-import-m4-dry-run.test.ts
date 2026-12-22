@@ -466,3 +466,61 @@ test("dry run, promotion handoff: a later write that found a row legacy no longe
     await h.close();
   }
 });
+
+test("dry run, M-7 deletions: staged person contacts legacy later clears or archives are reported as stale by legacy candidate id, kept as they are, and end the run incomplete", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  let sources = legacy(c, r);
+  const h = await harness(db, () => sources);
+  const staged = async () => (await pool.query("SELECT s::text AS row FROM legacy_candidate_contacts s ORDER BY 1")).rows.map((x) => x.row);
+  const report = (w: { report: () => M4Report }) => w.report() as unknown as { staleContacts: string[]; vanished: Record<string, string[]> };
+  try {
+    assert.equal((await h.run("keycheck")).exit, 0);
+    const first = await h.run("plan");
+    const complete = await h.run("write", { M4_EXPECTED_PLAN: first.receipt.plan! });
+    assert.deepEqual([complete.exit, complete.receipt.status, complete.receipt.staleContacts], [0, "ok", 0], "a first write finds nothing stale");
+    const before = await staged();
+    assert.equal(before.length, 1, "candidate c is staged");
+
+    for (const [label, change] of [
+      ["legacy clears every contact value", (p: Row) => ({ ...p, candidate_phone: null, profile_url: null, candidate_civil_id: null, candidate_email_verification: 0 })],
+      ["legacy archives the candidate", (p: Row) => ({ ...p, deleted: 1 })],
+    ] as const) {
+      sources = legacy(c, r);
+      sources.candidate = sources.candidate.map((p) => (p.candidate_id === c ? change(p) : p));
+      for (const run of [1, 2]) {
+        const plan = await h.run("plan");
+        const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
+        assert.deepEqual([write.exit, write.receipt.status, write.receipt.code, write.receipt.staleContacts], [3, "incomplete", undefined, 1], `${label}, run ${run}: the run ends incomplete`);
+        assert.ok(Object.values(write.receipt.vanished!).every((n) => n === 0), `${label}, run ${run}: nothing in the id map is gone`);
+        assert.deepEqual(report(write).staleContacts, [String(c)], `${label}, run ${run}: the private report names the candidate`);
+        assert.ok(write.log.includes("m4 write vanished=0 staleContacts=1"), `${label}, run ${run}: the log counts it`);
+        assert.ok(write.log.some((l) => l.startsWith("m4 write incomplete ok=false ")), `${label}, run ${run}: the log agrees with the receipt`);
+        assert.deepEqual(await staged(), before, `${label}, run ${run}: the staged row is kept as it was`);
+        const promote = await h.run("promote", { M4_ACCEPTED_WRITE: write.receipt.invocation, M4_EXPECTED_PLAN: plan.receipt.plan! });
+        assert.deepEqual([promote.exit, promote.receipt.code], [2, "acceptedWrite"], `${label}, run ${run}: its receipt is not accepted for promotion`);
+      }
+    }
+    assert.equal((await pool.query("SELECT 1 FROM legacy_contact_promotions")).rowCount, 0, "nothing promoted");
+
+    // Hard-deleted in legacy: the candidate is vanished from the id map and its staged contact is stale too.
+    sources = legacy(c, r);
+    sources.candidate = sources.candidate.filter((p) => p.candidate_id !== c);
+    const planD = await h.run("plan");
+    const d = await h.run("write", { M4_EXPECTED_PLAN: planD.receipt.plan! });
+    assert.deepEqual([d.exit, d.receipt.status, d.receipt.staleContacts, d.receipt.vanished!.candidate], [3, "incomplete", 1, 1]);
+    assert.deepEqual([report(d).staleContacts, report(d).vanished.candidate], [[String(c)], [String(c)]]);
+
+    // Legacy has the values again: a clean write finds nothing stale, and its own promotion is not refused.
+    sources = legacy(c, r);
+    const planC = await h.run("plan");
+    const clean = await h.run("write", { M4_EXPECTED_PLAN: planC.receipt.plan! });
+    assert.deepEqual([clean.exit, clean.receipt.status, clean.receipt.staleContacts], [0, "ok", 0]);
+    assert.deepEqual(report(clean).staleContacts, []);
+    const ok = await h.run("promote", { M4_ACCEPTED_WRITE: clean.receipt.invocation, M4_EXPECTED_PLAN: planC.receipt.plan! });
+    assert.deepEqual([ok.exit, ok.receipt.status], [0, "ok"]);
+    for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r) && !f.text.includes(String(c)), `${f.name} carries no legacy id`);
+  } finally {
+    await h.close();
+  }
+});

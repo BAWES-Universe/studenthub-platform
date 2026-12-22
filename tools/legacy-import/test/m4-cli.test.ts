@@ -102,6 +102,8 @@ interface FakeDb {
   lastWrite?: { invocation: string; status: string } | null;
   /** Documents earlier runs promoted, as `promotedDocuments` reads them (M-7). */
   promotedDocs?: { legacyId: string; kind: string; sha256: string }[];
+  /** The legacy candidate ids of the staged contact rows, as `stagedContactIds` reads them (M-7). */
+  stagedIds?: string[];
   /** The id map rows the fake target holds for `mappedLegacyIds` (M-7 deletions). */
   mappedIds?: { legacyTable: string; entity: string; legacyId: string }[];
   /** A work import table whose write throws (a database error mid-run). */
@@ -243,6 +245,11 @@ function harness(opts: HarnessOptions = {}): Harness {
       return (db.mappedIds ?? []).filter((m) => tables.includes(m.legacyTable));
     },
     stagedContacts: async () => { assert.equal(db.writer, me, "the staged set is read under the writer lock"); return db.staged; },
+    stagedContactIds: async () => {
+      assert.equal(db.writer, me, "the staged ids are read under the writer lock");
+      calls.push("stagedContactIds");
+      return db.stagedIds ?? [];
+    },
     linkReportReady: async () => db.linkReportReady,
     linkReport: async () => {
       calls.push("linkReport");
@@ -628,12 +635,13 @@ test("write imports in order under the writer lock and its own receipt passes ac
   try {
     const code = await main(["write"], h.deps);
     assert.equal(code, 0);
-    assert.equal(h.calls.length, 15);
-    assert.deepEqual(h.calls.slice(-2), ["candidate_contact", "mappedLegacyIds"], "the id map is read after every write");
+    assert.equal(h.calls.length, 16);
+    assert.deepEqual(h.calls.slice(-3), ["candidate_contact", "mappedLegacyIds", "stagedContactIds"], "the id map and the staged contacts are read after every write");
     const r = h.receipt("write");
     assert.deepEqual([r.kind, r.status, r.plan, r.invocation, r.code, r.unconfirmed], ["write", "ok", expected, h.invocation, undefined, undefined]);
-    assert.deepEqual(r.steps.map((s) => s.step), h.calls.slice(0, -1));
+    assert.deepEqual(r.steps.map((s) => s.step), h.calls.slice(0, -2));
     assert.ok(Object.values(r.vanished!).every((n) => n === 0) && Object.keys(r.vanished!).length === 12, "nothing imported earlier is gone from legacy");
+    assert.equal(r.staleContacts, 0, "no staged contact is left without its legacy values");
     assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true ")), "the log reports the final status");
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the target's latest write is this one, ok");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
@@ -669,11 +677,46 @@ test("write reports rows an earlier run imported that legacy no longer has as va
     assert.deepEqual([report.vanished.store, report.vanished.candidate], [["gone-store-77"], ["990001"]], "the private report names them");
     const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
     for (const v of ["gone-store-77", "990001"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
-    assert.ok(h.out.includes("m4 write vanished=2"), "the log counts vanished rows");
+    assert.ok(h.out.includes("m4 write vanished=2 staleContacts=0"), "the log counts vanished rows");
     assert.ok(h.out.some((l) => l.startsWith("m4 write incomplete ok=false ")), "the log reports the same final status as the receipt and the exit code");
     assert.ok(!h.out.some((l) => /ok=true/.test(l)), "no line reports the run as ok");
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "incomplete" }, "the target's latest write is stamped incomplete");
     assert.equal(db.writer, null, "the writer lock is released");
+  } finally { cleanup(h); }
+});
+
+test("write reports staged contacts its plan no longer stages (legacy cleared, archived or deleted them) as stale, counts only, keeps them, and exits 3", async () => {
+  const expected = await planId();
+  const db = fakeDb();
+  // Candidate 31 is staged by this plan; 990002 was staged by an earlier run and legacy no longer gives it contact values.
+  db.stagedIds = ["31", "990002"];
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    const code = await main(["write"], h.deps);
+    assert.equal(code, 3);
+    const r = h.receipt("write");
+    assert.deepEqual([r.status, r.code, r.staleContacts], ["incomplete", undefined, 1]);
+    assert.ok(Object.values(r.vanished!).every((n) => n === 0), "nothing in the id map is gone");
+    assert.ok(!acceptWrite(r, h.invocation, expected, code), "a write with stale staged contacts is not accepted for promotion");
+    const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.write.report.json`), "utf8"));
+    assert.deepEqual(report.staleContacts, ["990002"], "the private report names it by legacy candidate id");
+    const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
+    assert.ok(!pub.includes("990002"), "the receipt and log carry no legacy id");
+    assert.ok(h.out.includes("m4 write vanished=0 staleContacts=1"));
+    assert.ok(h.out.some((l) => l.startsWith("m4 write incomplete ok=false ")));
+    assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "incomplete" });
+  } finally { cleanup(h); }
+});
+
+test("write fails m4.report.unsafe, publishing no report, when a staged contact id is not a safe legacy id", async () => {
+  const expected = await planId();
+  const db = fakeDb();
+  db.stagedIds = ["31", "bad id\n"];
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    assert.equal(await main(["write"], h.deps), 1);
+    assert.deepEqual([h.receipt("write").status, h.receipt("write").code], ["failed", "m4.report.unsafe"]);
+    assert.ok(!existsSync(path.join(h.file("out"), `${h.invocation}.write.report.json`)), "no report");
   } finally { cleanup(h); }
 });
 

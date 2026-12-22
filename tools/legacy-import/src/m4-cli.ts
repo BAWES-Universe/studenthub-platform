@@ -231,6 +231,13 @@ export interface M4Receipt {
    * incomplete (exit 3): the platform rows are kept and each needs an operator disposition.
    */
   readonly vanished?: Readonly<Record<string, number>>;
+  /**
+   * For a completed `write`: how many staged person contact rows (legacy_candidate_contacts) this run's plan no longer
+   * stages, because legacy cleared the candidate's contact values, archived or deleted the candidate. Counts only; the
+   * legacy candidate ids are in the private report. Any makes the run incomplete (exit 3): the staged rows are kept
+   * and each needs an operator disposition, since promotion would refuse them as `stagedInput`.
+   */
+  readonly staleContacts?: number;
   /** For a refused or failed run: the fixed code. */
   readonly code?: string;
   /** For `promote`: counts only, never a principal or legacy id. */
@@ -578,6 +585,8 @@ export interface WriteTarget {
   promoter(): ContactPromoter;
   /** contactSetDigest over every staged legacy_candidate_contacts row, read on the writer session. */
   stagedContacts(): Promise<string>;
+  /** The legacy candidate id of every staged legacy_candidate_contacts row, read on the writer session. */
+  stagedContactIds(): Promise<readonly string[]>;
   /**
    * Stamps the latest write (0665) on the lock-holding session: "started" replaces any earlier write's row; a final
    * status is set only on this invocation's own started row, and throws when there is none.
@@ -913,6 +922,11 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       const { rows } = await writer.query<{ id: string; digest: string }>("SELECT legacy_candidate_id AS id, digest FROM legacy_candidate_contacts");
       return contactSetDigest(rows.map((r) => [r.id, r.digest] as const));
     },
+    stagedContactIds: async () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const { rows } = await writer.query<{ id: string }>("SELECT legacy_candidate_id AS id FROM legacy_candidate_contacts ORDER BY 1");
+      return rows.map((r) => r.id);
+    },
     linkReportReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(LINK_REPORT_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
@@ -1147,11 +1161,12 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let payHistory: M4Receipt["payHistory"];
   let recruit: M4Receipt["recruit"];
   let vanished: M4Receipt["vanished"];
+  let staleContacts: M4Receipt["staleContacts"];
   const publish = (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => {
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(staleContacts !== undefined ? { staleContacts } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -1253,14 +1268,20 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     if (!Object.values(vanishedIds).every((ids) => ids.every((id) => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)))) throw new Error("m4.report.unsafe");
     vanished = Object.fromEntries(Object.entries(vanishedIds).map(([step, ids]) => [step, ids.length]));
     const gone = Object.values(vanishedIds).reduce((n, ids) => n + ids.length, 0);
+    // Staged person contacts are keyed by legacy candidate, not the id map: a staged row this plan no longer stages
+    // (legacy cleared the values, archived or deleted the candidate) is kept as it is and reported, never deleted.
+    const stagedByPlan = new Set(plan.personContacts.contacts.map((r) => r.legacyId));
+    const staleIds = (await target.stagedContactIds()).filter((id) => !stagedByPlan.has(id));
+    if (!staleIds.every((id) => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id))) throw new Error("m4.report.unsafe");
+    staleContacts = staleIds.length;
     // The lock is checked once more immediately before the outcome is published.
     if (!await target.stillHeld()) throw new Error("m4.writerLost");
-    writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound, vanished: vanishedIds });
-    const status = !report.ok ? "refused_rows" : gone > 0 ? "incomplete" : "ok";
+    writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound, vanished: vanishedIds, staleContacts: staleIds });
+    const status = !report.ok ? "refused_rows" : gone > 0 || staleIds.length > 0 ? "incomplete" : "ok";
     await target.recordWrite(invocation, status);
     publish(status);
     for (const line of receipt(report)) deps.log(line);
-    deps.log(`m4 write vanished=${gone}`);
+    deps.log(`m4 write vanished=${gone} staleContacts=${staleIds.length}`);
     deps.log(`m4 write ${status} ok=${status === "ok"} invocation=${invocation} plan=${identity}`);
     return status === "ok" ? 0 : 3;
   } catch (error) {
