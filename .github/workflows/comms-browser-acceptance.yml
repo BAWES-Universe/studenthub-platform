@@ -154,7 +154,7 @@ jobs:
             comms-browser-acceptance-artifacts/list-exports/*.png
             comms-browser-acceptance-artifacts/list-exports/evidence.json
             comms-browser-acceptance-artifacts/list-exports/evidence.md
-            comms-browser-acceptance-artifacts/list-exports-close-control/close-control.json
-            comms-browser-acceptance-artifacts/list-exports-close-control/runner/evidence.json
+            comms-browser-acceptance-artifacts/list-exports-close-control/run-*/close-control.json
+            comms-browser-acceptance-artifacts/list-exports-close-control/run-*/runner/evidence.json
           if-no-files-found: warn
           retention-days: 7

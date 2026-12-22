@@ -5,26 +5,29 @@
  *
  * It runs comms-list-exports.mjs as an awaited child with the preload controls/context-close-rejects.mjs, on the same
  * environment as the runner itself (a disposable loopback PostgreSQL, the TLS files), writing to its own artifacts
- * folder. Synthetic control only, not release verification.
+ * folder: each run writes to a new `run-…` directory beneath it, and nothing already there is removed. Synthetic
+ * control only, not release verification.
  *
  * Env: as comms-list-exports.mjs, plus COMMS_LIST_EXPORTS_CLOSE_CONTROL_ARTIFACTS (default
  * artifacts/comms-list-exports-close-control).
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
 
 const root = process.cwd();
 const output = path.resolve(process.env.COMMS_LIST_EXPORTS_CLOSE_CONTROL_ARTIFACTS || "artifacts/comms-list-exports-close-control");
-const runnerOutput = path.join(output, "runner"), marker = path.join(output, "close-control.json");
 const base = process.env.COMMS_BROWSER_DATABASE_URL || process.env.DATABASE_URL;
 const { assertLoopbackDatabase } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/loopback-database.js")).href);
 assertLoopbackDatabase(base);
-await rm(output, { recursive: true, force: true });
-await mkdir(output, { recursive: true });
+// A new directory of this run's own beneath the output folder. Nothing already in the output folder is removed or
+// overwritten (tools/browser-acceptance/src/run-directory.ts).
+const { freshRunDirectory } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/run-directory.js")).href);
+const run = await freshRunDirectory(output);
+const runnerOutput = path.join(run, "runner"), marker = path.join(run, "close-control.json");
 
 const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls/context-close-rejects.mjs")).href;
 const child = spawn(process.execPath, ["--import", preload, "tools/browser-acceptance/comms-list-exports.mjs"], {
