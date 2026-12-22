@@ -641,7 +641,7 @@ test("write imports in order under the writer lock and its own receipt passes ac
     assert.deepEqual([r.kind, r.status, r.plan, r.invocation, r.code, r.unconfirmed], ["write", "ok", expected, h.invocation, undefined, undefined]);
     assert.deepEqual(r.steps.map((s) => s.step), h.calls.slice(0, -2));
     assert.ok(Object.values(r.vanished!).every((n) => n === 0) && Object.keys(r.vanished!).length === 12, "nothing imported earlier is gone from legacy");
-    assert.equal(r.staleContacts, 0, "no staged contact is left without its legacy values");
+    assert.deepEqual(r.stale, { brand_company: 0, candidate_contact: 0 }, "nothing earlier runs wrote is left unwritten by this plan");
     assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true ")), "the log reports the final status");
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the target's latest write is this one, ok");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
@@ -677,7 +677,7 @@ test("write reports rows an earlier run imported that legacy no longer has as va
     assert.deepEqual([report.vanished.store, report.vanished.candidate], [["gone-store-77"], ["990001"]], "the private report names them");
     const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
     for (const v of ["gone-store-77", "990001"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
-    assert.ok(h.out.includes("m4 write vanished=2 staleContacts=0"), "the log counts vanished rows");
+    assert.ok(h.out.includes("m4 write vanished=2 stale=0"), "the log counts vanished rows");
     assert.ok(h.out.some((l) => l.startsWith("m4 write incomplete ok=false ")), "the log reports the same final status as the receipt and the exit code");
     assert.ok(!h.out.some((l) => /ok=true/.test(l)), "no line reports the run as ok");
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "incomplete" }, "the target's latest write is stamped incomplete");
@@ -685,24 +685,26 @@ test("write reports rows an earlier run imported that legacy no longer has as va
   } finally { cleanup(h); }
 });
 
-test("write reports staged contacts its plan no longer stages (legacy cleared, archived or deleted them) as stale, counts only, keeps them, and exits 3", async () => {
+test("write reports brand links and staged contacts its plan no longer writes (legacy cleared, archived or deleted them) as stale, counts only, keeps them, and exits 3", async () => {
   const expected = await planId();
   const db = fakeDb();
   // Candidate 31 is staged by this plan; 990002 was staged by an earlier run and legacy no longer gives it contact values.
   db.stagedIds = ["31", "990002"];
+  // A brand link an earlier run wrote for a brand this legacy read no longer links to a company.
+  db.mappedIds = [{ legacyTable: "brand_company", entity: "organization_brand", legacyId: "brand-unlinked-5" }];
   const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
   try {
     const code = await main(["write"], h.deps);
     assert.equal(code, 3);
     const r = h.receipt("write");
-    assert.deepEqual([r.status, r.code, r.staleContacts], ["incomplete", undefined, 1]);
+    assert.deepEqual([r.status, r.code, r.stale], ["incomplete", undefined, { brand_company: 1, candidate_contact: 1 }]);
     assert.ok(Object.values(r.vanished!).every((n) => n === 0), "nothing in the id map is gone");
     assert.ok(!acceptWrite(r, h.invocation, expected, code), "a write with stale staged contacts is not accepted for promotion");
     const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.write.report.json`), "utf8"));
-    assert.deepEqual(report.staleContacts, ["990002"], "the private report names it by legacy candidate id");
+    assert.deepEqual(report.stale, { brand_company: ["brand-unlinked-5"], candidate_contact: ["990002"] }, "the private report names them by legacy id");
     const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
-    assert.ok(!pub.includes("990002"), "the receipt and log carry no legacy id");
-    assert.ok(h.out.includes("m4 write vanished=0 staleContacts=1"));
+    for (const v of ["990002", "brand-unlinked-5"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
+    assert.ok(h.out.includes("m4 write vanished=0 stale=2"));
     assert.ok(h.out.some((l) => l.startsWith("m4 write incomplete ok=false ")));
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "incomplete" });
   } finally { cleanup(h); }
