@@ -29,6 +29,7 @@ const mutations = [
   ["accept an export request that is not a form", "LIST_ACCEPT_NORMAL", gateway, postGuard, postGuard.replace(' || contentType !== "application/x-www-form-urlencoded"', "")],
   ["accept a query string on a list export", "LIST_ACCEPT_NORMAL", http, "query.keys()].length ? null : {}", "query.keys()].length ? {} : {}"],
   ["give links a longer life", "LIST_ACCEPT_NORMAL", service, "15 * 60 * 1000", "16 * 60 * 1000"],
+  ["answer a browser's missed download with JSON", "LIST_ACCEPT_NORMAL", gateway, "if (wantsHtml(request.headers.accept))\n                            return writeNotFound(request, response);", "if (false)\n                            return writeNotFound(request, response);"],
   ["show the Lists page to anyone signed in", "LIST_ACCEPT_DENIED", page, "    if (!staff) {", "    if (!session) {"],
   ["stop auditing refused export requests", "LIST_ACCEPT_DENIED", service, 'await this.#save(principalId, kindId, closed, 0, "refused_authorization", null);', ""],
 ];
