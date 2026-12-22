@@ -209,9 +209,10 @@ const NEIGHBOUR_APP = /^rdlt_nb_r[0-9a-f]{8}$/;
  * have reached the server yet, so the neighbour connection's own backend and every active CREATE of such a name is
  * ended first; this checks until none of those backends and none of the databases is there. `conns` holds
  * [application_name, backend pid] pairs: the connection reports its own pg_backend_pid() before it sends any CREATE, and
- * a backend is ended only while that pid still carries that tag on the postgres database, so another session that happens
- * to carry the same tag (or a reused pid) is never touched. Returns the names it found and dropped, and how many
- * backends it ended.
+ * a backend is ended only while that pid still carries that tag on the postgres database. Selecting and ending happen in
+ * one statement, so another session that happens to carry the same tag is never touched; a reused pid is very unlikely
+ * to carry the same random tag, but this narrows that case rather than ruling it out. Returns the names it found and
+ * dropped, and how many backends it ended.
  */
 async function dropNeighbours(names, conns) {
   for (const name of names) assert.match(name, NEIGHBOUR_NAME);
@@ -222,13 +223,14 @@ async function dropNeighbours(names, conns) {
   await client.connect();
   try {
     for (const deadline = Date.now() + 15_000; ;) {
-      const { rows } = await client.query(`SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+      // Select and end in one statement, so the row that matched is the backend that is signalled.
+      const { rows } = await client.query(`SELECT pid, pg_terminate_backend(pid) AS signalled FROM pg_stat_activity WHERE pid <> pg_backend_pid()
         AND (((pid, application_name) IN (SELECT * FROM unnest($2::int[], $3::text[])) AND datname = 'postgres')
           OR (state = 'active' AND query = ANY($1::text[])))`, [names.map((n) => `CREATE DATABASE "${n}"`), conns.map(([, pid]) => pid), conns.map(([app]) => app)]);
       const { rows: there } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names]);
       if (!rows.length && !there.length) break;
       if (Date.now() > deadline) throw new Error(`${there.map((r) => r.datname).join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
-      if (rows.length) { await client.query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid", [rows.map((r) => r.pid)]); for (const { pid } of rows) ended.add(pid); }
+      for (const { pid, signalled } of rows) if (signalled) ended.add(pid);
       for (const { datname } of there) { await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`); dropped.add(datname); }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
