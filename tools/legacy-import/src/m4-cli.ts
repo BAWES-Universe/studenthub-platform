@@ -603,11 +603,11 @@ export interface WriteTarget {
    */
   stagedContacts(exclude?: readonly string[]): Promise<string>;
   /**
-   * Whether this principal is an operator who may record or confirm an M-7 disposition: it exists, its current
-   * address is OIDC-verified, and it holds an admin grant on the operator organization. Read on the writer session
-   * once claimed, else on the pool.
+   * Whether every one of these distinct principals is an operator who may record or confirm an M-7 disposition: it
+   * exists, its current address is OIDC-verified, and it holds an admin grant on the operator organization. One
+   * statement, so all of them are judged on one snapshot. Read on the writer session once claimed, else on the pool.
    */
-  operatorAdmin(principalId: string, orgId: string): Promise<boolean>;
+  operatorAdmins(principalIds: readonly string[], orgId: string): Promise<boolean>;
   /** The legacy candidate id of every staged legacy_candidate_contacts row, read on the writer session. */
   stagedContactIds(): Promise<readonly string[]>;
   /**
@@ -689,14 +689,15 @@ export interface WriteTarget {
  */
 export const M4_REQUIRED_MIGRATION = "0656_legacy_import_civil_key_check";
 /**
- * An M-7 disposition operator: the principal exists, its current address has an OIDC verification (the access lane's
- * principal_email_verifications, keyed by principal_email_key), and it holds an admin grant on the operator organization.
+ * M-7 disposition operators, all judged in one statement (one snapshot): true only when every distinct id in $1 is a
+ * principal whose current address has an OIDC verification (the access lane's principal_email_verifications, keyed by
+ * principal_email_key) and that holds an admin grant on the operator organization $2.
  */
-export const OPERATOR_ADMIN_SQL = `SELECT EXISTS (SELECT 1 FROM principals p
-  WHERE p.id = $1
+export const OPERATOR_ADMIN_SQL = `SELECT count(*) = cardinality($1::text[]) AS ok FROM principals p
+  WHERE p.id = ANY($1::text[])
     AND EXISTS (SELECT 1 FROM principal_email_verifications v
       WHERE v.principal_id = p.id AND v.email = principal_email_key(p.email) AND v.verified AND v.source = 'oidc')
-    AND EXISTS (SELECT 1 FROM grants g WHERE g.principal_id = p.id AND g.org_id = $2 AND g.role = 'admin')) AS ok`;
+    AND EXISTS (SELECT 1 FROM grants g WHERE g.principal_id = p.id AND g.org_id = $2 AND g.role = 'admin')`;
 /** The latest-write stamp (0665) that `write` sets and `promote` checks. */
 export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
 export const SCHEMA_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_REQUIRED_MIGRATION}')
@@ -956,9 +957,10 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
         "SELECT legacy_candidate_id AS id, digest FROM legacy_candidate_contacts WHERE NOT (legacy_candidate_id = ANY($1::text[]))", [[...exclude]]);
       return contactSetDigest(rows.map((r) => [r.id, r.digest] as const));
     },
-    operatorAdmin: async (principalId, orgId) => {
+    operatorAdmins: async (principalIds, orgId) => {
+      if (principalIds.length === 0 || new Set(principalIds).size !== principalIds.length) return false;
       try {
-        const { rows } = await (writer ?? pool).query<{ ok: boolean }>(OPERATOR_ADMIN_SQL, [principalId, orgId]);
+        const { rows } = await (writer ?? pool).query<{ ok: boolean }>(OPERATOR_ADMIN_SQL, [[...principalIds], orgId]);
         return rows[0]?.ok === true;
       } catch { return false; }
     },
@@ -1472,8 +1474,8 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   if (!await target.claimWriter()) return refuse("writerBusy");
   // Under the writer lock, so no write can change the staged set from here to the end.
   if (gate) {
-    // Both approvals are still by distinct operators, and every disposed contact is still staged.
-    if (!await target.operatorAdmin(gate.record.recordedBy, write.operator!) || !await target.operatorAdmin(gate.confirmation.confirmedBy, write.operator!)) return refuse("operatorRole");
+    // Both approvals are still by distinct operators, judged together on one snapshot, and every disposed contact is still staged.
+    if (!await target.operatorAdmins([gate.record.recordedBy, gate.confirmation.confirmedBy], write.operator!)) return refuse("operatorRole");
     let ids: readonly string[];
     try { ids = await target.stagedContactIds(); } catch { ids = []; }
     const present = new Set(ids);
@@ -1675,8 +1677,8 @@ async function dispose(deps: CliDeps, confirm: boolean, revision: string, target
   if (marker?.environment !== "staging" || marker.targetId !== targetId) return refuse("target");
   if (!await target.lastWriteReady()) return refuse("schema");
   if (!await target.claimWriter()) return refuse("writerBusy");
-  if (!await target.operatorAdmin(operator, write.operator)) return refuse("operatorRole");
-  if (recorded && !await target.operatorAdmin(recorded.record.recordedBy, write.operator)) return refuse("operatorRole");
+  // The recorder alone, or the recorder and the confirmer together on one snapshot.
+  if (!await target.operatorAdmins(recorded ? [recorded.record.recordedBy, operator] : [operator], write.operator)) return refuse("operatorRole");
   let last: { readonly invocation: string; readonly status: string } | null;
   try { last = await target.lastWrite(); } catch { last = null; }
   if (last?.invocation !== writeInvocation || last.status !== "incomplete") return refuse("notLatestWrite");

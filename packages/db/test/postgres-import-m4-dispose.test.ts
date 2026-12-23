@@ -236,6 +236,13 @@ test("DISPOSE_REFUSED wrong or repeated operators, a mismatched set, a wrong tar
   writeFileSync(reportFile, Buffer.concat([bytes, Buffer.from(" ")]));
   assert.deepEqual(await promote({}), [2, "reportChanged"], "a changed write report is refused");
   writeFileSync(reportFile, bytes);
+  // The recorder loses the admin grant after recording: a confirmation is refused, and so is promotion.
+  const grant = (who: string, role: string) => w.db.pool.query("UPDATE grants SET role = $3 WHERE principal_id = $1 AND org_id = $2", [who, w.operator, role]);
+  await grant(w.admins[0], "staff");
+  assert.deepEqual(await codes(h.run(["dispose", "--confirm"], { M4_DISPOSITION: rec.inv, M4_DISPOSE_OPERATOR: w.admins[1] })), [2, "operatorRole"],
+    "a recorder who lost the admin grant cannot be confirmed");
+  assert.deepEqual(await promote({}), [2, "operatorRole"], "a recorder who lost the admin grant is refused at promotion");
+  await grant(w.admins[0], "admin");
   // A confirmer who lost the admin grant after confirming: refused at promotion, under the writer lock.
   await w.db.pool.query("UPDATE grants SET role = 'staff' WHERE principal_id = $1 AND org_id = $2", [w.admins[1], w.operator]);
   assert.deepEqual(await promote({}), [2, "operatorRole"], "a confirmer who lost the admin grant is refused at promotion");

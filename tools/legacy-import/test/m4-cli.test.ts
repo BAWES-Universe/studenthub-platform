@@ -253,7 +253,7 @@ function harness(opts: HarnessOptions = {}): Harness {
       assert.equal(db.writer, me, "the staged set is read under the writer lock");
       return exclude?.length ? db.stagedWithout?.[exclude.join(",")] ?? "" : db.staged;
     },
-    operatorAdmin: async (id, org) => { calls.push(`operatorAdmin:${id}`); return db.admins?.has(`${id}@${org}`) ?? false; },
+    operatorAdmins: async (ids, org) => { calls.push(`operatorAdmins:${ids.join(",")}`); return ids.length > 0 && ids.every((id) => db.admins?.has(`${id}@${org}`)); },
     stagedContactIds: async () => {
       assert.equal(db.writer, me, "the staged ids are read under the writer lock");
       calls.push("stagedContactIds");
@@ -740,7 +740,7 @@ test("M-7 dispose: a write with a stale brand link is not eligible, whether or n
       const r = JSON.parse(readFileSync(path.join(w.dir, "out", `${d.invocation}.dispose.receipt.json`), "utf8")) as M4Receipt;
       assert.deepEqual([r.status, r.code, r.disposition], ["refused", "notEligible", undefined], label);
       assert.ok(!existsSync(path.join(w.dir, "out", `${d.invocation}.dispose.report.json`)), `${label}: no record is written`);
-      assert.ok(!d.calls.some((c) => c.startsWith("operatorAdmin:")), `${label}: refused before the target is opened`);
+      assert.ok(!d.calls.some((c) => c.startsWith("operatorAdmins:")), `${label}: refused before the target is opened`);
     }
   } finally { cleanup(w); }
 });
