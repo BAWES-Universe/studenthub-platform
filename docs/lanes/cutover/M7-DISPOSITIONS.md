@@ -17,17 +17,19 @@ Any of them ends the run `incomplete` (exit 3), so `acceptWrite` refuses it for 
 
 ## Proposal
 
-1. **A disposition file, ids and codes only.** Each line is `{ mode, step, legacyId, disposition, ticket }`, where:
-   - `disposition` is one of `keep_as_history` (the row stays as imported, shown as legacy history), `retire` (a later, separately reviewed slice archives it in the app; never a delete), or `fix_in_legacy` (legacy is wrong, and the next refresh should bring it back);
+1. **A disposition file, ids and codes only.** Each line is `{ mode, step, legacyId, kind, disposition, ticket }`, where:
+   - `kind` is the document kind for `docpromote` entries (one legacy id can have a changed resume and a gone civil ID back, and each gets its own decision) and `null` for every other step;
+   - `disposition` is one of `keep_as_history` (the row stays as imported, shown as legacy history), `retire` (a later, separately reviewed slice archives it in the app; never a delete), or `fix_in_legacy` (legacy is wrong and the next refresh should bring it back; this disposition never makes the current write promotable, only a later write whose report no longer lists the row);
    - `ticket` is a Linear SHU id;
    - there is no free text, so nothing personal enters the file.
-2. **`m4 dispose`, a new dormant mode.** It reads one terminal `incomplete` receipt and its private report, and the disposition file. It refuses unless every reported id has exactly one disposition, and every disposition names a reported id (no extras). Under the writer lock it records `{ receipt invocation, report digest, disposition-file digest, operator, at }` in a new cutover-range table. Its receipt carries counts per disposition only.
+2. **`m4 dispose`, a new dormant mode.** It reads one terminal receipt and its private report, in a state each mode lists as disposable: `incomplete` for `write` and `docpromote`; for `payhistory`, `candidatework`, `staffwork` and `recruit`, a terminal receipt whose `clean` is false only because of held, extra or missing rows (an `ok` `payhistory` receipt with held rows counts); and the disposition file. It refuses unless every reported id has exactly one disposition, and every disposition names a reported id (no extras). Under the writer lock it records `{ receipt invocation, report digest, disposition-file digest, operator, at }` in a new cutover-range table. Its receipt carries counts per disposition only.
 3. **Two people.** The disposition is recorded by one operator id and confirmed by a second, different operator id in a second `m4 dispose --confirm` run. Until it is confirmed, it counts for nothing.
 4. **Promotion.** `acceptWrite` and `promote` accept an `incomplete` write only when:
    - it is still the target's latest write (0665);
    - a confirmed disposition matches its report digest exactly;
    - the receipt has no `refused_rows`, conflicts or unreadable totals. Those are never disposable.
    `retire` rows are skipped by the promotion; `keep_as_history` rows promote as today.
+   - Staged contacts: promotion refuses `stagedInput` today when the staged set differs from the write's planned set. With a confirmed disposition, the check compares the staged set against the planned set plus exactly the stale `candidate_contact` ids that the disposition covers. Any other difference still refuses. A stale contact is never promoted, whatever its disposition: legacy no longer gives its values, so `keep_as_history` keeps the staged row only.
 5. **Nothing changes by itself.** A disposition never deletes or edits a stored row. `retire` only marks the row for a later, separately reviewed slice.
 
 ## Open questions for GPT
