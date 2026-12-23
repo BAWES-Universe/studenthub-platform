@@ -74,12 +74,24 @@ export function runGroup(args, env, timeoutMs) {
 function admin() {
   const url = new URL(process.env.DATABASE_URL);
   url.pathname = "/postgres";
-  return new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, statement_timeout: 30_000 });
+  // connectionTimeoutMillis bounds the connect and query_timeout bounds each query on this side; statement_timeout only
+  // asks the server, which a hung connection never answers.
+  return new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000, statement_timeout: 30_000 });
+}
+/** Ends the client within five seconds; if its end() has not settled by then, the socket is destroyed. */
+async function endWithin(client) {
+  let timer;
+  const settled = await Promise.race([
+    client.end().then(() => true, () => true),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
+  ]);
+  clearTimeout(timer);
+  if (!settled) client.connection?.stream?.destroy();
 }
 export async function databaseExists(name) {
   const client = admin();
   await client.connect();
-  try { return (await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [name])).rowCount === 1; } finally { await client.end(); }
+  try { return (await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [name])).rowCount === 1; } finally { await endWithin(client); }
 }
 
 /** Backends on the database itself, or actively running exactly `CREATE DATABASE "<name>"` (nothing after the quote). */
@@ -109,7 +121,7 @@ export async function dropRunDatabase(name) {
     }
     await client.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
     if ((await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [name])).rowCount) throw new Error(`${name} still exists after the drop`);
-  } finally { await client.end(); }
+  } finally { await endWithin(client); }
 }
 
 /**

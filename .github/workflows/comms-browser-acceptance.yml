@@ -50,9 +50,9 @@ permissions:
 jobs:
   comms-browser-acceptance:
     runs-on: ubuntu-24.04
-    # The sum of the step limits below (setup 2 + 8 + 8 + 8 + 2, runs 5 x 5 + 16, upload 5), so no step can starve
-    # another.
-    timeout-minutes: 75
+    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 5 x 5 + 16, upload 5), so no step can
+    # starve another.
+    timeout-minutes: 80
     services:
       postgres:
         image: postgres:17.11-alpine
@@ -79,10 +79,12 @@ jobs:
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 3
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
+        timeout-minutes: 3
         with:
           node-version: 22
           cache: npm
@@ -179,13 +181,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: admin, control-minutes: 12, job-minutes: 45 }
-          - { runner: feed, control-minutes: 12, job-minutes: 45 }
-          - { runner: reports, control-minutes: 23, job-minutes: 56 }
-          - { runner: platform, control-minutes: 12, job-minutes: 45 }
-          - { runner: id-cards, control-minutes: 12, job-minutes: 45 }
-          - { runner: list-exports, control-minutes: 12, job-minutes: 45 }
-    # Setup 8 + 8 + 8 + 2, the control, upload 5, and a few minutes for checkout and the database service.
+          - { runner: admin, control-minutes: 12, job-minutes: 49 }
+          - { runner: feed, control-minutes: 12, job-minutes: 49 }
+          - { runner: reports, control-minutes: 23, job-minutes: 60 }
+          - { runner: platform, control-minutes: 12, job-minutes: 49 }
+          - { runner: id-cards, control-minutes: 12, job-minutes: 49 }
+          - { runner: list-exports, control-minutes: 12, job-minutes: 49 }
+    # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.
     timeout-minutes: ${{ matrix.job-minutes }}
     services:
       postgres:
@@ -208,10 +210,12 @@ jobs:
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 3
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
+        timeout-minutes: 3
         with:
           node-version: 22
           cache: npm
