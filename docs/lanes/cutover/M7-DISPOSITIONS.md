@@ -13,7 +13,7 @@ Every M-7 check now reports rows that a later run will not change:
 | `m4 docpromote` | `sincePromoted.changed`, `sincePromoted.gone` | promoted documents legacy later replaced or lost |
 | `candidatework`, `payhistory`, `staffwork`, `recruit` | `extra`, `missing`, `changed`, held rows | stored rows legacy no longer has or changed |
 
-Any of them ends the run `incomplete` (exit 3), so `acceptWrite` refuses it for promotion. That rule is safe, but it also means one legacy row deleted on 31 Dec stops the 1 Jan promotion, with no way to record that an operator looked and decided. GPT said earlier that "recording a disposition alone does not make this receipt eligible". This proposal asks what would.
+Each of them makes the run's receipt not acceptable for promotion: `write` and `docpromote` end `incomplete` (exit 3), and the M-5 modes end with `clean` false (a `payhistory` receipt can be `ok` with held rows). That rule is safe, but it also means one legacy row deleted on 31 Dec stops the 1 Jan promotion, with no way to record that an operator looked and decided. GPT said earlier that "recording a disposition alone does not make this receipt eligible". This proposal asks what would.
 
 ## Proposal
 
