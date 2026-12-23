@@ -80,25 +80,24 @@ const reapRun = async (database) => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 };
-// The run's processes, then its database: dropRunDatabase first ends any backend on it or still running its CREATE
-// DATABASE (so a CREATE sent before a kill cannot commit after the check), then drops it and checks it is gone.
-// One cleanup per run, shared by the control's own finally and a signal handler that may run at the same time.
-const cleanups = new Map();
-const cleanUp = (database) => {
-  if (!cleanups.has(database)) cleanups.set(database, (async () => { await reapRun(database); await dropRunDatabase(database); })());
-  return cleanups.get(database);
-};
+// One bounded cleanup per run (tools/browser-acceptance/src/supervised-run.ts), the same for every way out of the run:
+// the run's processes, then its database by exact name (dropRunDatabase first ends any backend still running its CREATE
+// DATABASE, so a CREATE sent before a kill cannot commit after the check). Each step has its own bound and is reported
+// on its own; a failed step never skips the other, and the cleanup never rejects.
+const { onceCleanup, superviseRun, cleanupFailed, describeCleanup } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/supervised-run.js")).href);
+const CLEANUP_STEP_MS = 60_000;
+const cleanupFor = (database) => onceCleanup({ processes: () => reapRun(database), database: () => dropRunDatabase(database) }, CLEANUP_STEP_MS);
 
-// A SIGINT or SIGTERM to the supervisor stops the child it is running too: its processes are killed, its database is
-// dropped, and the supervisor exits 130 or 143 (1 if that cleanup failed).
+// A SIGINT or SIGTERM to the supervisor stops the run it is running too, through that same cleanup, and exits 130 or
+// 143, or 1 if the cleanup failed. The control loop then starts nothing new and prints no verdict.
 let current, stopping = false;
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
   process.once(signal, () => {
-    stopping = true; // the control loop stops and leaves the exit to this handler
+    stopping = true;
     process.stdout.write(`Comms close control: ${signal}, stopping\n`);
-    (current ? cleanUp(current) : Promise.resolve()).then(() => process.exit(code), (error) => {
-      process.stdout.write(`Comms close control: cleanup after ${signal} failed: ${String(error?.message ?? error)}\n`);
-      process.exit(1);
+    (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then((report) => {
+      process.stdout.write(`Comms close control: cleanup after ${signal}: ${describeCleanup(report)}\n`);
+      process.exit(cleanupFailed(report) ? 1 : code);
     });
   });
 }
@@ -108,30 +107,33 @@ const control = async (name) => {
   const runnerOutput = path.join(run, name, "runner"), marker = path.join(run, name, "close-control.json");
   await mkdir(path.join(run, name)); // inside this run's own new directory
   const database = runDatabaseName(prefix, "run");
-  current = database;
+  const cleanup = cleanupFor(database);
+  current = cleanup;
   const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database };
   delete env.DATABASE_URL; // set above for this process only; the runners read COMMS_BROWSER_DATABASE_URL
   if (process.env.COMMS_BROWSER_DATABASE_URL === undefined) env.COMMS_BROWSER_DATABASE_URL = base;
   const child = spawn(process.execPath, ["--import", preload, `tools/browser-acceptance/comms-${name}.mjs`], {
     cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true, env,
   });
-  let log = "", timedOut = false;
+  let log = "";
   child.stdout.on("data", (chunk) => { log += chunk; });
   child.stderr.on("data", (chunk) => { log += chunk; });
-  // At the deadline every process of the run is killed, the child and Chromium alike.
-  const deadline = setTimeout(() => { timedOut = true; reapRun(database).catch(() => undefined); }, deadlineMs);
+  const closed = new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
   // Positive control for the process scan: while the run is going, it must find a process of the run outside the
   // child's own process group (Chromium, which Playwright starts detached). Otherwise "nothing left" would prove nothing.
   let seenOutsideGroup = false;
   const groupOf = (pid) => { try { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]); } catch { return undefined; } };
   const sampler = setInterval(() => { if (runProcesses(database).some((pid) => { const g = groupOf(pid); return g !== undefined && g !== child.pid; })) seenOutsideGroup = true; }, 250);
-  let outcome;
+  let outcome, failure;
   try {
-    const status = await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
-    clearTimeout(deadline); clearInterval(sampler);
+    // At the deadline the wait ends on its own: the cleanup kills every process of the run (the child and Chromium
+    // alike) and drops its database, whether or not the child ever closes.
+    const end = await superviseRun(closed, deadlineMs, cleanup);
+    clearInterval(sampler);
+    assert.equal(end.kind, "exited", `${name}: the run finished within ${deadlineMs} ms (cleanup after the kill: ${end.kind === "deadline" ? describeCleanup(end.cleanup) : ""})`);
+    const status = end.status;
     // A run that ended on its own leaves no process behind: anything still alive under its name is a finding.
-    const leftRunning = timedOut ? [] : runProcesses(database);
-    assert.ok(!timedOut, `${name}: the run finished within ${deadlineMs} ms (it was killed, its processes reaped and its database dropped)`);
+    const leftRunning = runProcesses(database);
     assert.deepEqual(leftRunning, [], `${name}: no process of the run is left once it exits`);
     assert.ok(seenOutsideGroup, `${name}: the process scan found the run's browser outside the child's process group`);
 
@@ -152,12 +154,13 @@ const control = async (name) => {
       assert.equal(left, 0, `${name}: the run's database was dropped`);
     } finally { await Promise.race([pool.end(), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]); }
     outcome = evidence.cleanupFailure;
-  } finally {
-    clearTimeout(deadline); clearInterval(sampler);
-    // Whatever happened above, including a kill at the deadline: the run's processes and its database, by exact name.
-    await cleanUp(database);
-    current = undefined;
-  }
+  } catch (error) { failure = error; }
+  clearInterval(sampler);
+  // Whatever happened above, including a kill at the deadline: the same cleanup, and its failure fails the runner too.
+  const report = await cleanup();
+  current = undefined;
+  if (cleanupFailed(report)) throw new Error(`${name}: the supervisor's cleanup failed (${describeCleanup(report)})${failure ? `; before it: ${String(failure?.message ?? failure).split("\n")[0]}` : ""}`);
+  if (failure) throw failure;
   return outcome;
 };
 
