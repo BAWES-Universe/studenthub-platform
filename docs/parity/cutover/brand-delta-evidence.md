@@ -36,10 +36,10 @@ On `main` before #1185, two cases were not fully reported. This suite found both
 
 ## Mutation script
 
-`packages/db/test/import-m4-brand-delta-mutations.mjs` is a renamed copy of the signal-safe harness in `import-delta-deletion-mutations.mjs`: prefix `bdlt`, run env `BRAND_DELTA_RUN`, and control env `BDLT_MUT_*`. Only the built modules, the suite, the journeys and the mutants are its own. It keeps that harness's lifecycle unchanged:
-- Run tokens, and run-scoped exact ownership: a sweep touches only databases, templates and temporary directories under its own run or scope.
-- Each sweep first ends the run's backends and any in-flight `CREATE DATABASE`, and waits until none is left, before it reads `pg_database`.
-- Copies of the harness run as detached process groups, ended with a group SIGKILL and a bounded reap. Descendants are found by lineage.
+`packages/db/test/import-m4-brand-delta-mutations.mjs` is a renamed copy of the signal-safe harness in `import-delta-deletion-mutations.mjs`: prefix `bdlt`, run env `BRAND_DELTA_RUN`, and control env `BDLT_MUT_*`. Only the built modules, the suite, the journeys and the mutants are its own. It keeps that harness's lifecycle, with three tightenings (marked *own*):
+- Run tokens, and run-scoped exact ownership: a sweep touches only databases, templates and temporary directories under its own run or scope. *Own:* a run token's sweep removes only directories named `bdlt-<token>-…`, so one run never takes another whose token starts with its own; only a scope's sweep matches by prefix.
+- Each sweep first ends the run's backends and any in-flight `CREATE DATABASE`, and waits until none is left, before it reads `pg_database`. *Own:* after the drops it reads `pg_database` again and fails, naming what is left, if anything under the run or its templates remains.
+- Copies of the harness run as detached process groups, ended with a group SIGKILL and a bounded reap. Descendants are found by lineage. *Own:* a copy's group is signalled only until its leader's `exit` is seen, because until then its id cannot be reused. After that the record is dropped, also for the stop handler, and whatever still runs under the copy's scope is ended by lineage.
 - A stopping flag: the handler restores the armed module, waits for tracked work, and verifies the cleanup before it exits 130/143, or 1 if a failure is named.
 - The #934 classifier with pinned messages.
 

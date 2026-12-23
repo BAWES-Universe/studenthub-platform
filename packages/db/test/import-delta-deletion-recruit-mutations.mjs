@@ -76,7 +76,7 @@ if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child", "copy
 // Nesting stops at a grandchild: its run tokens (18 characters) are the longest the suite takes (19).
 const childScope = () => SCOPE ? `${SCOPE}n${randomBytes(2).toString("hex").slice(0, 3)}` : `s${randomBytes(3).toString("hex")}`;
 const newToken = () => SCOPE ? `${SCOPE}${randomBytes(2).toString("hex").slice(0, 3)}` : `r${randomBytes(4).toString("hex")}`;
-const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Set(), creating: undefined, interrupted: false };
+const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false };
 class Stopped extends Error {}
 const checkpoint = () => { if (state.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => {
@@ -108,7 +108,7 @@ async function stop(signal) {
     // (tracked apart from the names), so nothing queued on it can arrive later.
     if (state.creating) await Promise.race([state.creating.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000))]);
     try {
-      const { ended } = await dropNeighbours([...state.neighbours], [...state.neighbourApps]);
+      const { ended } = await dropNeighbours([...state.neighbours], [...state.neighbourApps].filter(([, pid]) => pid !== undefined));
       if (ended) process.stdout.write(`ENDED ${ended} neighbour connection backend${ended === 1 ? "" : "s"}\n`);
       state.neighbours.clear(); state.neighbourApps.clear();
     }
@@ -206,26 +206,31 @@ const NEIGHBOUR_APP = /^rdlt_nb_r[0-9a-f]{8}$/;
 /**
  * Drops neighbour databases by their exact names (never by prefix: they are look-alikes the sweep must not reach). A
  * CREATE still in flight could commit after the drop (its client may already be dead), and one already sent may not
- * have reached the server yet, so every backend of the neighbour connection (found by its application_name, which it
- * has from the moment it connects) and every active CREATE of such a name is ended first; this checks until none of
- * those backends and none of the databases is there. Returns the names it found and dropped, and how many backends it
- * ended.
+ * have reached the server yet, so the neighbour connection's own backend and every active CREATE of such a name is
+ * ended first; this checks until none of those backends and none of the databases is there. `conns` holds
+ * [application_name, backend pid] pairs: the connection reports its own pg_backend_pid() before it sends any CREATE, and
+ * a backend is ended only while that pid still carries that tag on the postgres database. Selecting and ending happen in
+ * one statement, so another session that happens to carry the same tag is never touched; a reused pid is very unlikely
+ * to carry the same random tag, but this narrows that case rather than ruling it out. Returns the names it found and
+ * dropped, and how many backends it ended.
  */
-async function dropNeighbours(names, apps) {
+async function dropNeighbours(names, conns) {
   for (const name of names) assert.match(name, NEIGHBOUR_NAME);
-  for (const app of apps) assert.match(app, NEIGHBOUR_APP);
+  for (const [app, pid] of conns) { assert.match(app, NEIGHBOUR_APP); assert.ok(Number.isInteger(pid) && pid > 0, `${pid} is a backend pid`); }
   const dropped = new Set(), ended = new Set();
-  if (!names.length && !apps.length) return { dropped: [], ended: 0 };
+  if (!names.length && !conns.length) return { dropped: [], ended: 0 };
   const client = admin();
   await client.connect();
   try {
     for (const deadline = Date.now() + 15_000; ;) {
-      const { rows } = await client.query(`SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()
-        AND ((application_name = ANY($2::text[]) AND datname = 'postgres') OR (state = 'active' AND query = ANY($1::text[])))`, [names.map((n) => `CREATE DATABASE "${n}"`), apps]);
+      // Select and end in one statement, so the row that matched is the backend that is signalled.
+      const { rows } = await client.query(`SELECT pid, pg_terminate_backend(pid) AS signalled FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+        AND (((pid, application_name) IN (SELECT * FROM unnest($2::int[], $3::text[])) AND datname = 'postgres')
+          OR (state = 'active' AND query = ANY($1::text[])))`, [names.map((n) => `CREATE DATABASE "${n}"`), conns.map(([, pid]) => pid), conns.map(([app]) => app)]);
       const { rows: there } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names]);
       if (!rows.length && !there.length) break;
       if (Date.now() > deadline) throw new Error(`${there.map((r) => r.datname).join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
-      if (rows.length) { await client.query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid", [rows.map((r) => r.pid)]); for (const { pid } of rows) ended.add(pid); }
+      for (const { pid, signalled } of rows) if (signalled) ended.add(pid);
       for (const { datname } of there) { await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`); dropped.add(datname); }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -258,7 +263,7 @@ async function cleanupCopy(pid, copy) {
   copy.files.forEach((file, k) => { if (readFileSync(file, "utf8") !== copy.bytes[k]) { writeFileSync(file, copy.bytes[k]); restored.push(file); } });
   // The copy's neighbour databases sit outside its scope by design, so they are dropped by the exact names it announced
   // (`NEIGHBOUR <name>`, before each CREATE): a copy killed outright never runs its own handler.
-  const neighbours = await dropNeighbours([...copy.neighbours], [...copy.apps]);
+  const neighbours = await dropNeighbours([...copy.neighbours], [...copy.conns]);
   const dropped = [...await sweepScope(copy.scope), ...neighbours.dropped];
   copy.files.forEach((file, k) => { if (readFileSync(file, "utf8") !== copy.bytes[k]) throw new Error(`${file} does not hold the bytes it had before copy ${copy.scope}`); });
   return { groups: reaped.size, restored, dropped, ended: neighbours.ended };
@@ -301,7 +306,7 @@ function runGroup(args, env, timeoutMs, copy) {
     const child = spawn(process.execPath, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     if (child.pid !== undefined) {
       state.groups.add(child.pid);
-      if (copy) state.copies.set(child.pid, { ...copy, groups: new Set(), neighbours: new Set(), apps: new Set() });
+      if (copy) state.copies.set(child.pid, { ...copy, groups: new Set(), neighbours: new Set(), conns: new Map() });
       // A copy announces each group it starts (a suite child or a copy of its own) to the harness that runs it (stdout to
       // a pipe is synchronous on Linux).
       if (SCOPE) process.stdout.write(`GROUP ${child.pid}\n`);
@@ -317,7 +322,7 @@ function runGroup(args, env, timeoutMs, copy) {
       const registered = state.copies.get(child.pid);
       for (const [, group] of lines.matchAll(/^GROUP ([0-9]+)$/gm)) registered?.groups.add(Number(group));
       for (const [, name] of lines.matchAll(/^NEIGHBOUR ([a-z0-9_]+)$/gm)) if (NEIGHBOUR_NAME.test(name)) registered?.neighbours.add(name);
-      for (const [, app] of lines.matchAll(/^NEIGHBOURAPP ([a-z0-9_]+)$/gm)) if (NEIGHBOUR_APP.test(app)) registered?.apps.add(app);
+      for (const [, app, pid] of lines.matchAll(/^NEIGHBOURAPP ([a-z0-9_]+) ([0-9]+)$/gm)) if (NEIGHBOUR_APP.test(app)) registered?.conns.set(app, Number(pid));
     });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ } }, timeoutMs);
@@ -601,7 +606,7 @@ async function checks() {
       // Only while a live member still carries the copy's scope: the group may have exited, and its id been reused.
       if (!ended && pid !== undefined && scopeGroups(scope).has(pid)) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
       await running.catch(() => undefined);
-      await dropNeighbours([...new Set([...(registered?.neighbours ?? []), ...held])], [...(registered?.apps ?? [])]);
+      await dropNeighbours([...new Set([...(registered?.neighbours ?? []), ...held])], [...(registered?.conns ?? [])]);
       await client?.end().catch(() => undefined);
     }
     process.stdout.write("CONTROL a copy killed by this harness during the neighbour check: its three databases dropped by the names it announced\n");
@@ -617,7 +622,7 @@ async function checks() {
     const copy = await runCopy(childScope(), { RDELTA_MUT_INTERRUPT: "busy", RDELTA_MUT_SIGNAL: "SIGINT", DATABASE_URL: tagged.toString() }, 120_000);
     assert.deepEqual([copy.error, copy.signal, copy.status], [undefined, null, 130], `busy/SIGINT: the copy stops with 130\n${copy.stdout}${copy.stderr}`);
     for (const line of ["BUSY", "INTERRUPT busy SIGINT", "ENDED 1 neighbour connection backend", "STOPPED clean"]) assert.ok(copy.stdout.split("\n").includes(line), `busy/SIGINT: ${line}\n${copy.stdout}`);
-    const app = /^NEIGHBOURAPP (.+)$/m.exec(copy.stdout)?.[1];
+    const app = /^NEIGHBOURAPP (\S+) [0-9]+$/m.exec(copy.stdout)?.[1];
     const names = [...copy.stdout.matchAll(/^NEIGHBOUR ([a-z0-9_]+)$/gm)].map((m) => m[1]);
     assert.equal(names.length, 1, `busy/SIGINT: one name was pending\n${copy.stdout}`);
     assert.ok(app && !names[0].includes(app.slice("rdlt_nb_".length)), "busy/SIGINT: the pending name does not hold the connection's token");
@@ -632,7 +637,7 @@ async function checks() {
     const scope = childScope();
     const running = runCopy(scope, { RDELTA_MUT_HOLD: "busy" }, 120_000);
     let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
-    let pid, client, app;
+    let pid, client, app, backend, decoy;
     for (const [p, c] of state.copies) if (c.scope === scope) pid = p;
     const registered = state.copies.get(pid);
     try {
@@ -640,29 +645,35 @@ async function checks() {
       client = admin(); await client.connect();
       let seen = false;
       for (const deadline = Date.now() + 60_000; !ended && Date.now() < deadline; await new Promise((resolve) => setTimeout(resolve, 100))) {
-        [app] = registered.apps;
+        [[app, backend] = []] = registered.conns;
         if (!app || registered.neighbours.size !== 1) continue;
-        const { rows } = await client.query("SELECT query FROM pg_stat_activity WHERE application_name = $1 AND state = 'active'", [app]);
+        const { rows } = await client.query("SELECT query FROM pg_stat_activity WHERE pid = $2 AND application_name = $1 AND state = 'active'", [app, backend]);
         if (rows.length === 1 && rows[0].query === "SELECT pg_sleep(60)") { seen = true; break; }
       }
       assert.ok(seen, "busy/SIGKILL: the copy's tagged connection is busy with its first name announced");
       const [name] = registered.neighbours;
       assert.ok(!name.includes(app.slice("rdlt_nb_".length)), "busy/SIGKILL: the pending name does not hold the connection's token");
       assert.equal((await client.query("SELECT 1 FROM pg_stat_activity WHERE query = $1", [`CREATE DATABASE "${name}"`])).rowCount, 0, "busy/SIGKILL: no CREATE is visible by its query text");
+      // A session the copy does not own, on the same database with the same tag: the cleanup must leave it alone.
+      decoy = admin(app); await decoy.connect();
+      const { rows: [{ pid: decoyPid }] } = await decoy.query("SELECT pg_backend_pid() AS pid");
+      assert.notEqual(decoyPid, backend, "busy/SIGKILL: the decoy is another backend");
       process.kill(-pid, "SIGKILL");
       const copy = await running;
       assert.deepEqual([copy.error, copy.signal], [undefined, "SIGKILL"], `busy/SIGKILL: the copy was killed by this harness\n${copy.stdout}${copy.stderr}`);
       assert.equal(copy.left.ended, 1, "busy/SIGKILL: this harness ended the copy's neighbour connection by the tag it announced");
-      assert.deepEqual((await client.query("SELECT pid FROM pg_stat_activity WHERE application_name = $1", [app])).rows, [], "busy/SIGKILL: no backend of the neighbour connection is left");
+      assert.deepEqual((await client.query("SELECT pid FROM pg_stat_activity WHERE pid = $1", [backend])).rows, [], "busy/SIGKILL: the copy's neighbour connection backend is gone");
+      assert.equal(await decoy.query("SELECT 1 AS alive").then((r) => r.rows[0].alive, () => 0), 1, "busy/SIGKILL: a session with the same tag that the copy does not own is left alone");
       assert.deepEqual((await client.query("SELECT datname FROM pg_database WHERE datname = $1", [name])).rows, [], "busy/SIGKILL: the pending neighbour database is not there");
     } finally {
       // Only while a live member still carries the copy's scope: the group may have exited, and its id been reused.
       if (!ended && pid !== undefined && scopeGroups(scope).has(pid)) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
       await running.catch(() => undefined);
-      await dropNeighbours([...(registered?.neighbours ?? [])], [...(registered?.apps ?? [])]);
+      await dropNeighbours([...(registered?.neighbours ?? [])], [...(registered?.conns ?? [])]);
+      await decoy?.end().catch(() => undefined);
       await client?.end().catch(() => undefined);
     }
-    process.stdout.write("CONTROL a copy killed with the first neighbour pending on a busy connection: the connection ended by the tag it announced\n");
+    process.stdout.write("CONTROL a copy killed with the first neighbour pending on a busy connection: the connection ended by the tag and backend it announced, a same-tag session spared\n");
   }
 }
 
@@ -675,12 +686,15 @@ async function neighbourControl() {
   {
     const token = `r${randomBytes(4).toString("hex")}`, other = `r${randomBytes(4).toString("hex")}`;
     const neighbours = [`rdlt_${other}_rc_neighbour`, `rdltx${token}_rc_neighbour`, `rdlt_${token}x_rc_neighbour`];
-    // The connection's tag is registered (and a copy announces it) before it connects, so a stop or a supervisor can end
-    // it whatever name is pending: the first name holds `other`, not `token`.
+    // The connection's tag and its own backend pid are registered (and a copy announces both) before any CREATE is sent,
+    // so a stop or a supervisor can end exactly that backend whatever name is pending: the first name holds `other`, not
+    // `token`.
     const app = neighbourApp(token);
-    state.neighbourApps.add(app);
-    if (SCOPE) process.stdout.write(`NEIGHBOURAPP ${app}\n`);
+    state.neighbourApps.set(app, undefined);
     const client = admin(app); await client.connect();
+    const { rows: [{ pid: backend }] } = await client.query("SELECT pg_backend_pid() AS pid");
+    state.neighbourApps.set(app, backend);
+    if (SCOPE) process.stdout.write(`NEIGHBOURAPP ${app} ${backend}\n`);
     try {
       for (const name of neighbours) {
         checkpoint();
