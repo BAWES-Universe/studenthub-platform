@@ -66,12 +66,14 @@ const control = async (name) => {
   assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
   assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
   assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
-  // The run's own database was dropped after the failure.
+  // The run's own database was dropped after the failure. isolatedImportDatabase names it
+  // `<prefix>run_<pid>_<random>` with the runner's pid, so the check looks for exactly this child's databases. A bare
+  // prefix would also match the base database itself on CI, where it is named comms_browser_acceptance.
   const pool = new pg.Pool({ connectionString: base, max: 1 });
   try {
-    const pattern = `${prefix.replaceAll("_", "\\_")}%`;
-    const left = (await pool.query("SELECT count(*)::int AS n FROM pg_database WHERE datname LIKE $1", [pattern])).rows[0].n;
-    assert.equal(left, 0, `${name}: the run's database was dropped`);
+    const pattern = `${prefix}run_${child.pid}_`.replaceAll("_", "\\_") + "%";
+    const left = (await pool.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [pattern])).rows.map((r) => r.datname);
+    assert.deepEqual(left, [], `${name}: the run's database was dropped`);
   } finally { await pool.end(); }
   return evidence.cleanupFailure;
 };
