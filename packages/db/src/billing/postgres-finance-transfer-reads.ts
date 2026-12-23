@@ -48,17 +48,15 @@ export interface WrongHourlyPage { readonly transfers: readonly WrongHourlyTrans
  * effect today in Kuwait (started on or before today, not ended before it), the newest-starting one if several are.
  * A line with no recorded hourly rate, or a person with no active hourly contract there, is never listed.
  */
-/** The line's recorded candidate hourly rate, or null when its calculation has no well-formed one (never a cast error). */
-const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'hourly'
-  AND l.calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$'
-  THEN (l.calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END`;
+/**
+ * The line's recorded candidate hourly rate, or null when its calculation has no well-formed one: stored per line by
+ * migration 0598 (a generated column, computed from the calculation by the rule this list used to apply to every line on
+ * every request), so the list never reads a line's calculation JSON.
+ */
+const RECORDED_RATE = "l.recorded_hourly_rate";
 // The current contracts are chosen once for every person and store (DISTINCT ON keeps the newest-starting one, then the
 // lowest id) and joined to the lines, rather than looked up line by line: at legacy volume the list checks every line of
 // every transfer, and one hash join of the two sets costs a fraction of 70,000 index lookups (X-5 evidence).
-// Before the recorded rate is read, a line whose rate text is exactly the current rate (as the pay run copies it from
-// the contract) in the same currency is set aside: such a line is never wrong, and checking every line's rate against
-// its pattern took most of the list's time at legacy volume (docs/parity/volume/wrong-hourly-evidence.md). A rate
-// written any other way, or a NULL on either side, falls through to the full check, so the result is the same.
 const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, l.id, l.person_id, l.store_id, ${RECORDED_RATE} AS recorded,
     cur.rate AS current, cur.currency_code AS current_currency
   FROM pay_transfer_lines l
@@ -69,7 +67,7 @@ const wrongHourly = (transfers: string, asOf: string) => `SELECT l.transfer_id, 
       AND c.start_date <= ${asOf}::date
       AND (c.end_date IS NULL OR c.end_date >= ${asOf}::date)
     ORDER BY c.candidate_principal_id, lower(c.store_id), c.start_date DESC, c.id) cur ON cur.person_id = l.person_id AND cur.store_id = l.store_id::text
-  WHERE l.transfer_id ${transfers} AND NOT (cur.currency_code = l.currency_code AND l.calculation #>> '{input,rate,candidateHourlyRate}' = cur.rate::text)
+  WHERE l.transfer_id ${transfers}
     AND (${RECORDED_RATE} <> cur.rate OR (${RECORDED_RATE} IS NOT NULL AND cur.currency_code <> l.currency_code))`;
 
 /**
