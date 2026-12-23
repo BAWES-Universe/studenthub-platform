@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
 import { before, test, type TestContext } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { k6SignedBytes, type K6Binding } from "../../../tools/legacy-import/src/m4-dispose.js";
 import { M4_SOURCES, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { CivilIdVault } from "@studenthub/profile";
 // The same build the CLI loads (@studenthub/db/import), so a mutant of the store reaches both.
@@ -30,6 +31,9 @@ const ACTOR = createHash("sha256").update("legacy-import:dispose").digest("hex")
 const NOW = "2026-12-23T06:00:00.000Z";
 const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
 const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
+/** A synthetic K-6 signer the journeys pin through deps, and another key nobody pinned. */
+const keyPair = () => { const { publicKey, privateKey } = generateKeyPairSync("ed25519"); return { pub: publicKey.export({ format: "der", type: "spki" }).toString("base64"), privateKey }; };
+const K6 = keyPair(), STRANGER = keyPair();
 
 type Row = Record<string, unknown>;
 
@@ -95,7 +99,8 @@ async function harness(t: TestContext, w: World, sourcesOf: () => Record<M4Table
     M4_IMPORT_ACTOR: ACTOR, M4_DATABASE_URL: w.db.url, ...KEY_ENV,
   };
   const logged: string[] = [];
-  const deps = (extra: Record<string, string | undefined>): CliDeps => ({
+  const deps = (extra: Record<string, string | undefined>, signers: readonly string[] | null): CliDeps => ({
+    ...(signers ? { k6Signers: signers } : {}),
     env: { ...env, M4_INVOCATION: randomUUID(), ...extra },
     lock: async () => ({ held: true, release: () => undefined }),
     reader: () => ({ rows: async (sql) => sourcesOf()[/FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table] }),
@@ -105,8 +110,9 @@ async function harness(t: TestContext, w: World, sourcesOf: () => Record<M4Table
     log: (line) => { logged.push(line); },
     error: () => undefined,
   });
-  const run = async (argv: string[], extra: Record<string, string | undefined> = {}) => {
-    const d = deps(extra);
+  /** `signers`: the K-6 keys the gate trusts (default the journey's own signer); null leaves the code's pinned list. */
+  const run = async (argv: string[], extra: Record<string, string | undefined> = {}, signers: readonly string[] | null = [K6.pub]) => {
+    const d = deps(extra, signers);
     logged.length = 0;
     const exit = await main(argv, d);
     const inv = d.env.M4_INVOCATION!;
@@ -120,10 +126,12 @@ async function harness(t: TestContext, w: World, sourcesOf: () => Record<M4Table
       decision: "exclude", reason: "cleared_in_legacy" })), ...extra] }));
     return file;
   };
-  /** The K-6 binding, as the cutover decision would write it, with any field overridden. */
-  const k6 = (fields: Row) => {
+  /** The K-6 binding, as the cutover decision would issue it, with any field overridden, signed by `key` (default the journey's signer). */
+  const k6 = (fields: Row, key: KeyObject = K6.privateKey) => {
     const file = path.join(dir, `k6-${randomUUID()}.json`);
-    writeFileSync(file, JSON.stringify({ schemaVersion: 1, kind: "m4-k6-binding", target: env.M4_TARGET_ID, buildRevision: revision, artifact, ...fields }));
+    const body = { schemaVersion: 1, kind: "m4-k6-binding", target: env.M4_TARGET_ID, buildRevision: revision, artifact, ...fields };
+    const signature = sign(null, k6SignedBytes(body as unknown as Omit<K6Binding, "signature">), key).toString("base64");
+    writeFileSync(file, JSON.stringify({ ...body, signature }));
     return file;
   };
   const report = (inv: string, mode: string) => path.join(out, `${inv}.${mode}.report.json`);
@@ -231,6 +239,10 @@ test("DISPOSE_REFUSED wrong or repeated operators, a mismatched set, a wrong tar
     assert.deepEqual(await promote({ M4_K6_BINDING: h.k6({ ...binding, [field]: value }) }), [2, "k6Binding"], `a K-6 binding with another ${field}`);
   }
   assert.deepEqual(await promote({ M4_K6_BINDING: h.k6({ ...binding, extra: 1 }) }), [2, "k6Binding"], "a K-6 binding with an unknown field");
+  // A binding whose fields all match but that no pinned K-6 signer issued, and the code's own pinned list (empty).
+  assert.deepEqual(await promote({ M4_K6_BINDING: h.k6(binding, STRANGER.privateKey) }), [2, "k6Signature"], "a K-6 binding signed by a key nobody pinned");
+  const unpinned = await h.run(["promote"], gate, null);
+  assert.deepEqual([unpinned.exit, unpinned.receipt.code], [2, "k6Unpinned"], "with no K-6 signer pinned in code, the gate refuses every binding");
   // The write's private report changes by one byte: the record no longer binds it.
   const reportFile = h.report(write, "write"), bytes = readFileSync(reportFile);
   writeFileSync(reportFile, Buffer.concat([bytes, Buffer.from(" ")]));

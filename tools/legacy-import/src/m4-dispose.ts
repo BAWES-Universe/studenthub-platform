@@ -14,7 +14,7 @@
  * and logs carry counts, codes and digests.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify } from "node:crypto";
 
 export const DISPOSITION_REVISION = "m7-disposition-v1";
 
@@ -70,7 +70,34 @@ export interface DispositionConfirmation {
   readonly confirmedBy: string;
 }
 
-/** The K-6 go/no-go binding the gate requires. Produced by the cutover decision, never by this tool. */
+/**
+ * The K-6 signers: base64 DER (SPKI) Ed25519 public keys whose holders issue K-6 bindings. A binding counts only when
+ * one of these keys signed it. Empty until the cutover decision pins its key here in a reviewed commit, so the gate
+ * refuses every binding (`k6Unpinned`) and no file a promotion caller supplies can stand for K-6.
+ */
+export const K6_SIGNERS: readonly string[] = [];
+
+/** The bytes a K-6 signer signs: the binding without its signature, keys sorted. */
+export const k6SignedBytes = (binding: Omit<K6Binding, "signature">): Buffer => Buffer.from(canonical(["m4-k6-binding-v1", binding]));
+
+/**
+ * Whether one of `signers` signed this binding (Ed25519 over k6SignedBytes). False for no signers, an unusable key,
+ * a missing or malformed signature, or any other signer.
+ */
+export function k6Signed(binding: unknown, signers: readonly string[]): boolean {
+  if (!binding || typeof binding !== "object") return false;
+  const { signature, ...rest } = binding as Record<string, unknown>;
+  if (typeof signature !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(signature)) return false;
+  const bytes = k6SignedBytes(rest as Omit<K6Binding, "signature">);
+  return signers.some((key) => {
+    try {
+      const k = createPublicKey({ key: Buffer.from(key, "base64"), format: "der", type: "spki" });
+      return k.asymmetricKeyType === "ed25519" && verify(null, bytes, k, Buffer.from(signature, "base64"));
+    } catch { return false; }
+  });
+}
+
+/** The K-6 go/no-go binding the gate requires. Issued and signed by the cutover decision (K6_SIGNERS), never by this tool. */
 export interface K6Binding {
   readonly schemaVersion: 1;
   readonly kind: "m4-k6-binding";
@@ -85,6 +112,8 @@ export interface K6Binding {
   readonly confirmation: string;
   readonly recordedBy: string;
   readonly confirmedBy: string;
+  /** Base64 Ed25519 signature over k6SignedBytes by one of K6_SIGNERS. */
+  readonly signature: string;
 }
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -207,11 +236,11 @@ export function readConfirmation(value: unknown): DispositionConfirmation | null
 }
 
 /** Whether the K-6 binding names every one of these values exactly. */
-export function k6Binds(binding: unknown, expected: Omit<K6Binding, "schemaVersion" | "kind">): boolean {
+export function k6Binds(binding: unknown, expected: Omit<K6Binding, "schemaVersion" | "kind" | "signature">): boolean {
   if (!binding || typeof binding !== "object") return false;
   const b = binding as Record<string, unknown>;
   if (b.schemaVersion !== 1 || b.kind !== "m4-k6-binding") return false;
   const keys = Object.keys(b).sort().join(",");
-  if (keys !== "artifact,buildRevision,confirmation,confirmedBy,disposition,dispositionDigest,kind,recordedBy,refresh,reportDigest,schemaVersion,target,write") return false;
+  if (keys !== "artifact,buildRevision,confirmation,confirmedBy,disposition,dispositionDigest,kind,recordedBy,refresh,reportDigest,schemaVersion,signature,target,write") return false;
   return (Object.keys(expected) as (keyof typeof expected)[]).every((k) => canonical(b[k]) === canonical(expected[k]));
 }

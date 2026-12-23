@@ -128,7 +128,7 @@ import { compareLegacyHours, readLegacyHours, type LegacyHoursReport, type Store
 import { PostgresLegacyPayTotalsReads } from "@studenthub/db/billing";
 import { compareLegacyPayTotals, readLegacyPayTotals, type LegacyPayTotalsReport, type StoredPayTotals } from "@studenthub/billing";
 import { PostgresRecruitImportStore } from "@studenthub/db/recruit";
-import { bytesDigest, checkCoverage, decisionCounts, digestOf, disposedContactIds, findingsOfWriteReport, k6Binds, parseDispositionInput, PRINCIPAL_ID, readConfirmation, readRecord,
+import { bytesDigest, checkCoverage, k6Signed, K6_SIGNERS, decisionCounts, digestOf, disposedContactIds, findingsOfWriteReport, k6Binds, parseDispositionInput, PRINCIPAL_ID, readConfirmation, readRecord,
   DISPOSITION_REVISION, type DispositionConfirmation, type DispositionDecision, type DispositionRecord } from "./m4-dispose.js";
 import { readRecruitSources, recruitLookupIds, RecruitRunInputError, RECRUIT_RUN_REVISIONS, RECRUIT_SLICES, runRecruitChain, type RecruitOutcome, type RecruitStore } from "./recruit-run.js";
 import { catalogueKey, CATALOGUE_MAP_SQL, type FulltimerCatalogueTable } from "./recruit-fulltimers.js";
@@ -1123,6 +1123,8 @@ export interface CliDeps {
    */
   readonly halt?: (code: number) => void;
   readonly provenance: () => Provenance;
+  /** The K-6 signers the promotion gate trusts (default K6_SIGNERS, pinned in code); tests inject their own. Not an env setting. */
+  readonly k6Signers?: readonly string[];
   readonly now: () => Date;
   readonly log: (line: string) => void;
   readonly error: (line: string) => void;
@@ -1459,7 +1461,7 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   bind({ revision, artifact, target: targetId, plan: expected, acceptedWrite: accepted });
   let gate: DispositionGate | undefined;
   if (gated) {
-    const g = readGate(dir, env, write as M4Receipt & { contacts: string }, { targetId, revision, artifact, accepted, expected });
+    const g = readGate(dir, env, deps.k6Signers ?? K6_SIGNERS, write as M4Receipt & { contacts: string }, { targetId, revision, artifact, accepted, expected });
     if (typeof g === "string") return refuse(g);
     gate = g;
     setDisposition({ step: "promote", findings: g.record.entries.length, decisions: decisionCounts(g.record.entries), digest: g.digest, k6: g.k6 });
@@ -1564,7 +1566,7 @@ function loadWriteReport(dir: string, write: Partial<M4Receipt>): { digest: stri
 }
 
 /** The promotion gate's files, checked against each other and the accepted write; a refusal code or the gate. */
-function readGate(dir: string, env: NodeJS.ProcessEnv, write: M4Receipt,
+function readGate(dir: string, env: NodeJS.ProcessEnv, signers: readonly string[], write: M4Receipt,
   at: { targetId: string; revision: string; artifact: string; accepted: string; expected: string }): DispositionGate | string {
   const disp = env.M4_DISPOSITION ?? "", conf = env.M4_DISPOSITION_CONFIRM ?? "", k6Path = env.M4_K6_BINDING ?? "";
   if (!UUID.test(disp) || !UUID.test(conf) || disp === conf || !path.isAbsolute(k6Path)) return "dispositionConfig";
@@ -1585,12 +1587,15 @@ function readGate(dir: string, env: NodeJS.ProcessEnv, write: M4Receipt,
   if (report.digest !== record.reportDigest) return "reportChanged";
   const coverage = checkCoverage(report.findings, record.entries);
   if (coverage) return coverage;
+  // Only a binding signed by a pinned K-6 signer stands for the go/no-go; none is pinned until the cutover decision.
+  if (signers.length === 0) return "k6Unpinned";
   let k6Bytes: Buffer;
   try { k6Bytes = readFileSync(k6Path); } catch { return "k6Binding"; }
   let k6: unknown;
   try { k6 = JSON.parse(k6Bytes.toString("utf8")); } catch { return "k6Binding"; }
   if (!k6Binds(k6, { target: at.targetId, write: at.accepted, buildRevision: at.revision, artifact: at.artifact, refresh: write.refresh ?? null,
     reportDigest: record.reportDigest, disposition: disp, dispositionDigest: digest, confirmation: conf, recordedBy: record.recordedBy, confirmedBy: confirmation.confirmedBy })) return "k6Binding";
+  if (!k6Signed(k6, signers)) return "k6Signature";
   return { record, confirmation, digest, k6: bytesDigest(k6Bytes), excluded: disposedContactIds(record.entries) };
 }
 

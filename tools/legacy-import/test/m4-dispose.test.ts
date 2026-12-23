@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkCoverage, digestOf, disposedContactIds, eligible, findingKey, findingsOfWriteReport, k6Binds, parseDispositionInput, readRecord,
-  DISPOSITION_REVISION, type Finding } from "../src/m4-dispose.js";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { checkCoverage, digestOf, disposedContactIds, eligible, findingKey, findingsOfWriteReport, k6Binds, k6Signed, k6SignedBytes, parseDispositionInput, readRecord,
+  DISPOSITION_REVISION, K6_SIGNERS, type Finding, type K6Binding } from "../src/m4-dispose.js";
 
 const INV = "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c3d";
 const stale = (legacyId: string, step = "candidate_contact"): Finding => ({ mode: "write", bucket: "stale", step, legacyId, kind: null });
@@ -64,9 +65,26 @@ test("record and K-6 binding: read back field by field, and the binding must nam
   assert.equal(digestOf("x", { a: 1, b: 2 }), digestOf("x", { b: 2, a: 1 }), "key order does not change a digest");
   const fields = { target: INV, write: INV, buildRevision: "b".repeat(40), artifact: "d".repeat(64), refresh: record.refresh, reportDigest: "c".repeat(64),
     disposition: INV, dispositionDigest: "e".repeat(64), confirmation: INV, recordedBy: "op-a", confirmedBy: "op-b" };
-  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...fields }, fields), true);
-  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...fields, refresh: { ...record.refresh, totalRows: 2 } }, fields), false, "another refresh");
-  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...fields, confirmedBy: "op-a" }, fields), false);
+  const sig = { signature: "A".repeat(86) + "==" };
+  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...fields, ...sig }, fields), true);
+  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...fields }, fields), false, "no signature field");
+  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...fields, ...sig, refresh: { ...record.refresh, totalRows: 2 } }, fields), false, "another refresh");
+  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...fields, ...sig, confirmedBy: "op-a" }, fields), false);
   const { confirmedBy: _, ...missing } = fields;
-  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...missing }, fields), false, "a missing field");
+  assert.equal(k6Binds({ schemaVersion: 1, kind: "m4-k6-binding", ...missing, ...sig }, fields), false, "a missing field");
+});
+
+test("K-6 signature: only a pinned Ed25519 signer counts, over the exact fields; nothing is pinned in code yet", () => {
+  assert.deepEqual(K6_SIGNERS, [], "no K-6 signer is pinned until the cutover decision");
+  const pair = () => { const { publicKey, privateKey } = generateKeyPairSync("ed25519"); return { pub: publicKey.export({ format: "der", type: "spki" }).toString("base64"), privateKey }; };
+  const signer = pair(), other = pair();
+  const body = { schemaVersion: 1, kind: "m4-k6-binding", target: INV, write: INV } as unknown as Omit<K6Binding, "signature">;
+  const signed = { ...body, signature: sign(null, k6SignedBytes(body), signer.privateKey).toString("base64") };
+  assert.equal(k6Signed(signed, [signer.pub]), true);
+  assert.equal(k6Signed(signed, [other.pub, signer.pub]), true, "any pinned signer");
+  assert.equal(k6Signed(signed, []), false, "no signer pinned");
+  assert.equal(k6Signed(signed, [other.pub]), false, "another signer");
+  assert.equal(k6Signed({ ...signed, write: "x" }, [signer.pub]), false, "a field changed after signing");
+  assert.equal(k6Signed({ ...body }, [signer.pub]), false, "unsigned");
+  assert.equal(k6Signed(signed, ["not a key"]), false, "an unusable pinned key");
 });
