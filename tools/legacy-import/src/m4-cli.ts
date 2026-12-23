@@ -1470,16 +1470,16 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   if (!await target.promotionReady()) return refuse("promotionSchema");
   if (await target.civilKey(keys.civilId!) !== "ok") return refuse("civilKey");
   if (!await target.claimWriter()) return refuse("writerBusy");
+  // Under the writer lock, so no write can change the staged set from here to the end.
   if (gate) {
-    // Under the writer lock: both approvals are still by distinct operators, and every disposed contact is still staged.
+    // Both approvals are still by distinct operators, and every disposed contact is still staged.
     if (!await target.operatorAdmin(gate.record.recordedBy, write.operator!) || !await target.operatorAdmin(gate.confirmation.confirmedBy, write.operator!)) return refuse("operatorRole");
     let ids: readonly string[];
     try { ids = await target.stagedContactIds(); } catch { ids = []; }
     const present = new Set(ids);
     if (!gate.excluded.every((id) => present.has(id))) return refuse("stagedInput");
   }
-  // Under the writer lock, so no write can change the staged set from here to the end. Under the gate, exactly the
-  // disposed ids are removed first; every other difference still refuses.
+  // Under the gate, exactly the disposed ids are removed first; every other difference still refuses.
   let staged: string;
   try { staged = await target.stagedContacts(gate?.excluded); } catch { staged = ""; }
   if (staged !== write.contacts) return refuse("stagedInput");
