@@ -135,8 +135,8 @@ async function stop(signal) {
   process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
   const armed = pending.armed;
   try { pending.restore?.(); } catch (error) { pending.failures.push(`restore of ${armed?.file.pathname}: ${error.message}`); }
-  // A direct child's group (no identity: an unreaped child's pid cannot be reused) is killed; a relayed one only after
-  // its leader's identity is checked (see signalOwnedGroup).
+  // A direct child's group is listed only until its leader's 'exit' (an unreaped child's pid cannot be reused), so it is
+  // killed only while that holds; a relayed one only after its leader's identity is checked (see signalOwnedGroup).
   for (const [g, start] of pending.groups) start === undefined ? killGroup(g) : signalOwnedGroup(g, start);
   // Any owner still watching a copy stops waiting on its probe, so its cleanup (tracked work) can run.
   for (const release of pending.releases) release();
@@ -207,7 +207,10 @@ async function dropRunDatabases(token) {
   if (!isScope && !/^(?:r[0-9a-f]{10}|s[0-9a-f]{11})$/.test(token)) throw new Error(`not a harness run token or scope: ${token}`);
   // The suite's M-4 output directory is named after its run token (`dlta-<token>-`): a child killed by SIGKILL
   // never reaches its own after hook, so its directory is removed here with its databases, and nothing else is.
-  for (const name of readdirSync(tmpdir())) if (name.startsWith(`dlta-${token}`)) rmSync(`${tmpdir()}/${name}`, { recursive: true, force: true });
+  // A run token's own directories only (`dlta-<token>-…`, so r0123456789 never matches r0123456789x's); a scope's sweep
+  // takes every run under it (`dlta-<scope>…`).
+  const dirPrefix = isScope ? `dlta-${token}` : `dlta-${token}-`;
+  for (const name of readdirSync(tmpdir())) if (name.startsWith(dirPrefix)) rmSync(`${tmpdir()}/${name}`, { recursive: true, force: true });
   const tail = isScope ? "" : "\\_";
   const app = isScope ? `dlta\\_${token}%` : `dlta\\_${token}`;
   const templates = isScope ? `dlta\\_inflight\\_template\\_${token}%` : `dlta\\_inflight\\_template\\_${token}`;
@@ -232,6 +235,9 @@ async function dropRunDatabases(token) {
     if (left > 0) throw new Error(`a backend of run ${token} did not end`);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2", [`dlta\\_${token}${tail}%`, templates]);
     for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+    // The drops are checked, not assumed: the catalog must hold nothing under the run's patterns any more.
+    const { rows: remaining } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2 ORDER BY 1", [`dlta\\_${token}${tail}%`, templates]);
+    if (remaining.length) throw new Error(`databases left under run ${token}: ${remaining.map((r) => r.datname).join(", ")}`);
   } finally { await closeClient(client, "the sweep connection"); }
 }
 
@@ -590,6 +596,12 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   child.on("error", () => undefined); // a failed spawn still emits close; it then has no pid and no group to end
   const group = child.pid;
   if (group !== undefined) pending.groups.set(group, undefined);
+  // The copy's own group is signalled only while its leader is unreaped: until 'exit' its pid (the group id) cannot be
+  // reused. Once 'exit' is seen the group record has no identity left, so it is dropped and never signalled again
+  // (here or by stop()); anything still running under the copy's scope is ended by lineage below (endLineage).
+  let leaderExited = false;
+  child.once("exit", () => { leaderExited = true; pending.groups.delete(group); });
+  const endOwnGroup = () => { if (group !== undefined && !leaderExited) killGroup(group); };
   /** Every copy this copy reported owning, at any depth: process group to scope, and every scope reserved. */
   const descendants = new Map();
   /** Every OWNED record ever read, in order, for the controls (a dropped group stays listed here). */
@@ -604,7 +616,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
     if (SCOPE === undefined) return;
     try { report(line); } catch (error) {
       if (relayError === undefined) relayError = error;
-      if (group !== undefined) killGroup(group);
+      endOwnGroup();
       releaseWatch(); killed();
     }
   };
@@ -667,7 +679,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
     // The forged-ownership control: a nested owner's group, relayed but never retired, whose id is now someone else's.
     if (forgeOwned) report(forgeOwned);
     // Every kill names its cause, so a control can tell the observation it meant from the ordinary deadline.
-    const kill = (reason) => { if (killReason === undefined) killReason = reason; timedOut = true; if (group !== undefined) killGroup(group); releaseWatch(); killed(); };
+    const kill = (reason) => { if (killReason === undefined) killReason = reason; timedOut = true; endOwnGroup(); releaseWatch(); killed(); };
     deadline = setTimeout(() => kill("deadline"), timeoutMs);
     // Mid-suite: the copy has started its suite child and that child has made a database under the copy's scope. Each
     // probe is bounded (boundedClient) and raced against the release, so a stalled probe never keeps the watch from the
@@ -697,16 +709,17 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   } catch (error) {
     // The copy is not waited on any more; end its group now, so the cleanup below runs against a dead copy.
     observeError = error;
-    if (group !== undefined) killGroup(group);
+    endOwnGroup();
   } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(stopRelease); }
   if (exit === undefined) {
     // The wait ended early (a failed observation). Reaping is bounded: the group is killed first, so the close comes at
     // once unless something is badly wrong.
-    if (group !== undefined) killGroup(group);
+    endOwnGroup();
     exit = await Promise.race([closing, sleep(5_000).then(() => ({ status: null, signal: null, unreaped: true }))]);
   }
-  // Anything still in the copy's group (its suite child) is ended too, and must be gone before cleanup.
-  if (group !== undefined) killGroup(group);
+  // Anything still in the copy's group (its suite child) is ended too, and must be gone before cleanup: by the group
+  // while the leader is unreaped, and otherwise by lineage below.
+  endOwnGroup();
   const failures = [];
   // The copy is gone; anything still in its group (its suite child) is ended too, and must be gone before cleanup.
   if (exit.unreaped) failures.push(`the copy ${group} did not close within 5 s of SIGKILL`);
