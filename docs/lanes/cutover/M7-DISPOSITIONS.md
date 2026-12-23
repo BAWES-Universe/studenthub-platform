@@ -1,6 +1,6 @@
 # M-7 operator dispositions: design proposal
 
-Status: **proposal under design review on desk #393.** Nothing here is built. No code, migration or run follows from this document until GPT agrees on the design. Revision 2 follows GPT's design block (review 6473945907 on #1191).
+Status: **proposal under design review on desk #393.** Nothing here is built. No code, migration or run follows from this document until GPT agrees on the design. Revision 3 follows GPT's design blocks (reviews 6473945907 and 6476810860 on #1191).
 
 ## Why
 
@@ -23,24 +23,24 @@ Each of them makes the run's receipt not acceptable for promotion: `write` and `
 
 ## Proposal
 
-1. **Eligible findings (first version).** Only verified `vanished` and `stale` identities from `m4 write`. Everything else stays blocking and cannot be disposed: changed bytes or assignments (`sincePromoted.changed`, `changed`), missing required inputs (`missing`), holds with no explicit non-promoting classification, conflicts, refusals, and unknown or incomplete totals. `sincePromoted.gone` and the M-5 `extra` rows may follow in a later revision, each with its own downstream effect defined first.
-2. **Finding identity.** A finding is `(mode, bucket, step, legacyId, kind)`, where `bucket` is `vanished` or `stale` and `kind` is the document kind or `null`. One legacy id that appears in two buckets (for example a hard-deleted candidate in `vanished.candidate` and `stale.candidate_contact`) is two findings, and each needs its own decision. Completeness is an exact set comparison between the report's findings and the disposition's findings: none missing, none extra.
+1. **Eligible findings (first version).** Only verified `stale.brand_company` and `stale.candidate_contact` identities from `m4 write`, each with the explicit downstream check below. `vanished.*` stays ineligible: a vanished company or store may already be active, and v1 does not define which surfaces show it as history only, how existing access and operations on it are handled, or a test proving no active use slips through. Each `vanished` step can become eligible later only with those three defined. Everything else stays blocking and cannot be disposed: changed bytes or assignments (`sincePromoted.changed`, `changed`), missing required inputs (`missing`), holds with no explicit non-promoting classification, conflicts, refusals, and unknown or incomplete totals. `sincePromoted.gone` and the M-5 `extra` rows may follow in a later revision, each with its own downstream effect defined first.
+2. **Finding identity.** A finding is `(mode, bucket, step, legacyId, kind)`, where `bucket` is the report bucket (`stale`, `vanished`, ...) and `kind` is the document kind or `null`. One legacy id that appears in two buckets (for example a hard-deleted candidate in `vanished.candidate` and `stale.candidate_contact`) is two findings. While `vanished` is ineligible, such a receipt stays blocked whatever the stale decision is. Completeness is an exact set comparison between the report's findings and the disposition's findings: none missing, none extra.
 3. **Decisions.** `retain_history`: the row stays as imported, inactive, shown only as legacy history. `exclude`: the row is left out of promotion. Both keep the stored row unchanged. Neither one promotes it.
 4. **Downstream effect per step, defined before the step is eligible:**
    - `stale.brand_company`: the link is not promoted, and the brand screen does not show it as active.
    - `stale.candidate_contact`: the staged contact is never promoted. The `stagedInput` check compares the staged set exactly with the planned set plus the disposed stale ids. A planned row that is missing from staging still blocks, and so does any other difference.
-   - `vanished.*`: the platform row is kept as imported. Retaining it grants no access the legacy row no longer has.
-5. **Authority.** Two distinct authenticated operators, each with an independently checked operator role, record and then confirm the disposition (`m4 dispose`, then `m4 dispose --confirm`, both dormant). K-6 must then bind both approvals to the exact target, the latest write invocation, the revision and runtime artifact, the mirror generation, the report digest and the disposition digest. At promotion, under the writer lock, every one of those values is checked again. A ticket or a receipt never implies an approval.
-6. **Lifetime.** A disposition covers one receipt only. A later write invalidates it, even if its report lists identical findings. Earlier choices may prefill a new review, but they carry no authority.
-7. **Evidence and tickets.** A stable Linear SHU reference may be stored for traceability. It is not authorization. Row ids stay in the restricted case evidence (the private report and the disposition file). Operational receipts, logs and ticket text carry counts and reason codes only.
+5. **Latest write.** `promote` today refuses `notLatestWrite` unless the latest-write stamp (0665) names the accepted write with status `ok`. That check stays as it is for ordinary promotion. Only the separate gate may accept a latest write whose status is `incomplete`, and only when its confirmed disposition covers that exact invocation.
+6. **Authority.** Two distinct authenticated operators, each with an independently checked operator role, record and then confirm the disposition (`m4 dispose`, then `m4 dispose --confirm`, both dormant). K-6 must then bind both approvals to the exact target, the latest write invocation, the revision and runtime artifact, the mirror generation, the report digest and the disposition digest. At promotion, under the writer lock, every one of those values is checked again. A ticket or a receipt never implies an approval.
+7. **Lifetime.** A disposition covers one receipt only. A later write invalidates it, even if its report lists identical findings. Earlier choices may prefill a new review, but they carry no authority.
+8. **Evidence and tickets.** A stable Linear SHU reference may be stored for traceability. It is not authorization. Row ids stay in the restricted case evidence (the private report and the disposition file). Operational receipts, logs and ticket text carry counts and reason codes only.
 
 ## Proof the build must add
 
-- one id that appears in both `stale` and `vanished`, needing two decisions;
+- one id that appears in both `stale` and `vanished`: the receipt stays blocked;
 - a later invocation with identical findings, refused;
 - a wrong target, and a wrong or identical second operator, refused;
 - a stale brand link retained as history that stays inactive;
-- a changed document that is never promoted (not eligible);
+- a changed document that is never promoted (not eligible), and a `vanished` finding that is refused as not eligible;
 - the exact staged-contact set comparison, where a missing planned row still blocks.
 
 ## Out of scope
