@@ -1,0 +1,125 @@
+.pool {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.pool-views,
+.pool-filters {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.pool-views {
+  overflow-x: auto;
+}
+.pool-views button {
+  flex: 1 0 auto;
+  min-height: 36px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-weight: 600;
+}
+.pool-views button[aria-pressed='true'] {
+  background: var(--tint);
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 40%, var(--line));
+}
+.pool-search input {
+  min-height: 40px;
+}
+.pool-filters {
+  flex-wrap: wrap;
+}
+.pool-filters select {
+  width: auto;
+  flex: 1 1 148px;
+  min-height: 36px;
+  padding-block: 6px;
+}
+.pool-board.panel {
+  padding: 0;
+}
+.pool-list .pool-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding-inline: 12px;
+  border-top: 1px solid var(--line);
+}
+.pool-list .pool-row:first-child {
+  border-top: 0;
+}
+.pool-list .record {
+  border: 0;
+  min-height: 44px;
+}
+.pool-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.contract-bilingual {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.contract-bilingual > div {
+  background: var(--soft);
+  border-radius: 12px;
+  padding: 12px;
+  min-width: 0;
+}
+.contract-sheet {
+  min-width: 0;
+}
+.thread {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  width: 100%;
+}
+.thread li {
+  min-width: 0;
+}
+.thread li > * {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-height: 52px;
+  text-align: start;
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 8px;
+  font-size: 0.75rem;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.thread button {
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.thread bdi {
+  font-weight: 600;
+  font-size: 0.8rem;
+}
+@media (max-width: 720px) {
+  .contract-bilingual {
+    grid-template-columns: 1fr;
+  }
+  .pool-filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  .pool-filters select {
+    flex: 0 0 auto;
+    width: max-content;
+  }
+}
