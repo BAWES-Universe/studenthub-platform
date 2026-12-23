@@ -9,7 +9,7 @@ on:
       - 'tools/browser-acceptance/comms-platform.mjs'
       - 'tools/browser-acceptance/comms-id-cards.mjs'
       - 'tools/browser-acceptance/comms-list-exports.mjs'
-      - 'tools/browser-acceptance/comms-list-exports-close-control.mjs'
+      - 'tools/browser-acceptance/comms-close-control.mjs'
       - 'tools/browser-acceptance/controls/**'
       - 'tools/browser-acceptance/src/**'
       - 'tools/browser-acceptance/prepare-tls.mjs'
@@ -72,7 +72,7 @@ jobs:
       COMMS_PLATFORM_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/platform
       COMMS_ID_CARDS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/id-cards
       COMMS_LIST_EXPORTS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/list-exports
-      COMMS_LIST_EXPORTS_CLOSE_CONTROL_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/list-exports-close-control
+      COMMS_CLOSE_CONTROL_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/close-control
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -125,11 +125,11 @@ jobs:
       - name: Execute staff list exports browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
         run: node tools/browser-acceptance/comms-list-exports.mjs
-      # Negative control: a browser context whose close rejects must make that runner's run invalid and exit 1, while the
-      # browser still closes and the run's database is still dropped.
-      - name: Check a failed context close invalidates the list exports run
+      # Negative control: for each of the six runners, a browser context whose close rejects must make its run invalid
+      # and exit 1, while the browser still closes and the run's database is still dropped.
+      - name: Check a failed context close invalidates every comms browser run
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
-        run: node tools/browser-acceptance/comms-list-exports-close-control.mjs
+        run: node tools/browser-acceptance/comms-close-control.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -154,7 +154,7 @@ jobs:
             comms-browser-acceptance-artifacts/list-exports/*.png
             comms-browser-acceptance-artifacts/list-exports/evidence.json
             comms-browser-acceptance-artifacts/list-exports/evidence.md
-            comms-browser-acceptance-artifacts/list-exports-close-control/run-*/close-control.json
-            comms-browser-acceptance-artifacts/list-exports-close-control/run-*/runner/evidence.json
+            comms-browser-acceptance-artifacts/close-control/run-*/*/close-control.json
+            comms-browser-acceptance-artifacts/close-control/run-*/*/runner/evidence.json
           if-no-files-found: warn
           retention-days: 7

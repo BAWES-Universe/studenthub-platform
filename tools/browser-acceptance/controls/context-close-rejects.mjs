@@ -1,5 +1,5 @@
 /**
- * Preload for the close-failure control (see comms-list-exports-close-control.mjs), loaded with `node --import`.
+ * Preload for the close-failure control (see comms-close-control.mjs), loaded with `node --import`.
  * It wraps the Playwright browser the runner launches: every browser context still closes for real, then its close()
  * rejects, so the runner sees a cleanup failure after each case. browser.close() is left to succeed, and the preload
  * records that it ran and resolved in the file named by CLOSE_CONTROL_MARKER. Synthetic control only.
