@@ -19,11 +19,15 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
 
-// Each runner: its artifacts variable and the prefix of the databases it creates.
+// Each runner: its artifacts variable and the prefix of the databases it creates. A child that runs past its deadline
+// is killed. The default leaves room for a full run and its cleanup.
+const DEADLINE_MS = 600_000;
 const RUNNERS = {
   admin: { artifacts: "COMMS_BROWSER_ARTIFACTS", prefix: "comms_browser_" },
   feed: { artifacts: "COMMS_FEED_BROWSER_ARTIFACTS", prefix: "comms_feed_browser_" },
-  reports: { artifacts: "COMMS_REPORTS_BROWSER_ARTIFACTS", prefix: "comms_reports_browser_" },
+  // Reports waits for Kuwait midnight to pass when it starts within 10 minutes of it, for up to 630 s (10 minutes plus
+  // 30 s), before its cases start. Its deadline adds that wait to the default.
+  reports: { artifacts: "COMMS_REPORTS_BROWSER_ARTIFACTS", prefix: "comms_reports_browser_", deadline: DEADLINE_MS + 630_000 },
   platform: { artifacts: "COMMS_PLATFORM_BROWSER_ARTIFACTS", prefix: "comms_platform_browser_" },
   "id-cards": { artifacts: "COMMS_ID_CARDS_BROWSER_ARTIFACTS", prefix: "comms_id_cards_browser_" },
   "list-exports": { artifacts: "COMMS_LIST_EXPORTS_BROWSER_ARTIFACTS", prefix: "comms_lists_browser_" },
@@ -43,7 +47,7 @@ const run = await freshRunDirectory(output);
 const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls/context-close-rejects.mjs")).href;
 
 const control = async (name) => {
-  const { artifacts, prefix } = RUNNERS[name];
+  const { artifacts, prefix, deadline: deadlineMs = DEADLINE_MS } = RUNNERS[name];
   const runnerOutput = path.join(run, name, "runner"), marker = path.join(run, name, "close-control.json");
   await mkdir(path.join(run, name)); // inside this run's own new directory
   const child = spawn(process.execPath, ["--import", preload, `tools/browser-acceptance/comms-${name}.mjs`], {
@@ -53,7 +57,7 @@ const control = async (name) => {
   let log = "";
   child.stdout.on("data", (chunk) => { log += chunk; });
   child.stderr.on("data", (chunk) => { log += chunk; });
-  const deadline = setTimeout(() => child.kill("SIGKILL"), 600_000);
+  const deadline = setTimeout(() => child.kill("SIGKILL"), deadlineMs);
   const status = await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
   clearTimeout(deadline);
 
