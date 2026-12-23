@@ -23,12 +23,15 @@ Each of them makes the run's receipt not acceptable for promotion: `write` and `
 
 ## Proposal
 
-1. **Eligible findings (first version).** Only verified `stale.brand_company` and `stale.candidate_contact` identities from `m4 write`, each with the explicit downstream check below. `vanished.*` stays ineligible: a vanished company or store may already be active, and v1 does not define which surfaces show it as history only, how existing access and operations on it are handled, or a test proving no active use slips through. Each `vanished` step can become eligible later only with those three defined. Everything else stays blocking and cannot be disposed: changed bytes or assignments (`sincePromoted.changed`, `changed`), missing required inputs (`missing`), holds with no explicit non-promoting classification, conflicts, refusals, and unknown or incomplete totals. `sincePromoted.gone` and the M-5 `extra` rows may follow in a later revision, each with its own downstream effect defined first.
+1. **Eligible findings (first version).** Only verified `stale.candidate_contact` identities from `m4 write`, with the explicit downstream check below. Everything else stays ineligible:
+   - `vanished.*`: a vanished company or store may already be active, and v1 does not define which surfaces show it as history only, how existing access and operations on it are handled, or a test proving no active use slips through.
+   - `stale.brand_company`: an earlier write already stored the link in `organization_brands`, and store operations (store import, store creation) treat that row as an active ownership link. Two legacy brands can also share one platform link. v1 defines no inactivity control for those, so the finding stays blocking.
+
+   Each of these can become eligible later only with its own surfaces, controls and tests defined.
 2. **Finding identity.** A finding is `(mode, bucket, step, legacyId, kind)`, where `bucket` is the report bucket (`stale`, `vanished`, ...) and `kind` is the document kind or `null`. One legacy id that appears in two buckets (for example a hard-deleted candidate in `vanished.candidate` and `stale.candidate_contact`) is two findings. While `vanished` is ineligible, such a receipt stays blocked whatever the stale decision is. Completeness is an exact set comparison between the report's findings and the disposition's findings: none missing, none extra.
 3. **Decisions.** `retain_history`: the row stays as imported, inactive, shown only as legacy history. `exclude`: the row is left out of promotion. Both keep the stored row unchanged. Neither one promotes it.
 4. **Downstream effect per step, defined before the step is eligible:**
-   - `stale.brand_company`: the link is not promoted, and the brand screen does not show it as active.
-   - `stale.candidate_contact`: the staged contact is never promoted. The `stagedInput` check compares the staged set exactly with the planned set plus the disposed stale ids. A planned row that is missing from staging still blocks, and so does any other difference.
+   - `stale.candidate_contact`: the staged contact is never promoted. The `stagedInput` check first removes exactly the disposed stale ids from the staged rows, then compares the remaining `(legacy_candidate_id, digest)` pairs with the accepted write's contact digest, as today. A planned row that is missing from staging still blocks, a planned row whose id matches but whose digest differs still blocks, and so does any other difference.
 5. **Latest write.** `promote` today refuses `notLatestWrite` unless the latest-write stamp (0665) names the accepted write with status `ok`. That check stays as it is for ordinary promotion. Only the separate gate may accept a latest write whose status is `incomplete`, and only when its confirmed disposition covers that exact invocation.
 6. **Authority.** Two distinct authenticated operators, each with an independently checked operator role, record and then confirm the disposition (`m4 dispose`, then `m4 dispose --confirm`, both dormant). K-6 must then bind both approvals to the exact target, the latest write invocation, the revision and runtime artifact, the mirror generation, the report digest and the disposition digest. At promotion, under the writer lock, every one of those values is checked again. A ticket or a receipt never implies an approval.
 7. **Lifetime.** A disposition covers one receipt only. A later write invalidates it, even if its report lists identical findings. Earlier choices may prefill a new review, but they carry no authority.
@@ -39,9 +42,9 @@ Each of them makes the run's receipt not acceptable for promotion: `write` and `
 - one id that appears in both `stale` and `vanished`: the receipt stays blocked;
 - a later invocation with identical findings, refused;
 - a wrong target, and a wrong or identical second operator, refused;
-- a stale brand link retained as history that stays inactive;
+- a `stale.brand_company` finding refused as not eligible;
 - a changed document that is never promoted (not eligible), and a `vanished` finding that is refused as not eligible;
-- the exact staged-contact set comparison, where a missing planned row still blocks.
+- the exact staged-contact comparison: a missing planned row still blocks, and a planned row with the same id but a different digest still blocks.
 
 ## Out of scope
 
