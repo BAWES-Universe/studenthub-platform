@@ -436,6 +436,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   // Ownership starts at the spawn: whatever happens from here (an observation that throws included) is caught, and the
   // cleanup above runs before this function returns or throws.
   let exit, failure, stopKill;
+  /** The record-window control's databases: committed, with no record yet, when the owner decided to kill. */
+  const windowHeld = [];
   try {
     if (child.pid !== undefined) pending.groups.add(child.pid);
     // Every kill (the deadline, the mid-suite watch, or this harness stopping) also arms a post-kill deadline: a copy that
@@ -465,7 +467,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
         const probe = probeStalls ? new Promise(() => {}) : harnessDatabases();
         const names = await Promise.race([probe, released.then(() => [])]);
         // The record-window control kills inside the window: a database exists for an intent with no CREATED record yet.
-        if (killInWindow) { if (runs().some((r) => readLedger(r).uncommitted.some((n) => names.includes(n)))) kill(); else await new Promise((r) => setTimeout(r, 10)); continue; }
+        if (killInWindow) { const held = runs().flatMap((r) => readLedger(r).uncommitted.filter((n) => names.includes(n))); if (held.length) { windowHeld.push(...held); kill(); } else await new Promise((r) => setTimeout(r, 10)); continue; }
         // The kill waits for positive evidence too: a database of the copy's runs that its ledger records as created.
         if (names.some(ours) && runs().some((r) => readLedger(r).created.some((n) => names.includes(n)))) { kill(); continue; }
       }
@@ -484,7 +486,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     if (probeFails && failure?.message === "control: the observation fails" && cleaned.failures.length === 0) recorded.add(error);
     throw error;
   }
-  return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd };
+  return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd, windowHeld };
 }
 /**
  * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point` during its first mutant,
@@ -550,10 +552,13 @@ async function recordWindowControl() {
   const before = harnessFiles.map(sha);
   const child = await ownedHarness({ DOCDELTA_MUT_INTERRUPT: "none", DOC_DELTA_RECORD_DELAY_MS: "1500" }, { killMidSuite: true, killInWindow: true });
   assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `the record window: the copy was killed by its owner\n${child.stdout}${child.stderr}`);
-  assert.ok(child.leftAtEnd.length > 0, "the record window: the database whose record the kill would have cut off was recorded, and swept");
+  // The cleanup did not fail (ownedHarness would have thrown): each held database was recorded before the kill. Whether the
+  // suite's own teardown dropped it in the moment the copy ran, or the owner's sweep did, it is gone.
+  assert.ok(child.windowHeld.length > 0, "the record window: the owner killed with a committed CREATE not yet recorded");
+  assert.deepEqual((await harnessDatabases()).filter((n) => child.windowHeld.includes(n)), [], "the record window: the held database is gone");
   assert.deepEqual(harnessFiles.map(sha), before, "the record window: every built module is byte-identical to before");
   assert.deepEqual((await harnessDatabases()).filter((n) => child.runs.some((r) => n.startsWith(`ddlt_${r}_`))), [], "the record window: nothing is left under the copy's runs");
-  process.stdout.write(`CONTROL a kill between a CREATE's commit and its record: the owner let the copy record it first, then swept ${child.leftAtEnd.length} database(s)\n`);
+  process.stdout.write(`CONTROL a kill between a CREATE's commit and its record: the owner let the copy record it first, and the cleanup was clean (${child.leftAtEnd.length} swept by the owner)\n`);
 }
 
 /**
