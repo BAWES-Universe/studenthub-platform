@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import pg from "pg";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_LOCK_KEY, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
@@ -45,6 +45,20 @@ const URL = process.env.DATABASE_URL ?? "";
 const RUN = process.env.RECRUIT_RESTART_RUN;
 if (RUN !== undefined && !/^r[0-9a-f]{10}$/.test(RUN)) throw new Error("RECRUIT_RESTART_RUN is not a harness run name");
 const RUN_PREFIX = RUN ? `rcrs_${RUN}_` : undefined;
+/**
+ * The harness's ownership ledger for this run (RECRUIT_RESTART_LEDGER, only with a run name): before each CREATE the suite appends
+ * `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops exactly the databases this
+ * run made, and nothing it merely finds under the run's prefix.
+ */
+const LEDGER = process.env.RECRUIT_RESTART_LEDGER;
+if (LEDGER !== undefined && (RUN === undefined || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RECRUIT_RESTART_LEDGER is not this run's ledger");
+/** A database of the journey's own, recorded in the harness's ledger when there is one. */
+function ownDatabase(t: TestContext, label: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER || !RUN_PREFIX) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
+  const name = `${RUN_PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+}
 type Row = Record<string, unknown>;
 type Db = IsolatedImportDatabase;
 type Wrap = (target: WriteTarget) => WriteTarget;
@@ -282,7 +296,7 @@ const SECRETS = [...new Set(Object.values(legacyRows()).flat().flatMap((r) => Ob
 
 /** A fresh database of its own: operator, company 7, area 77, people 41-43 (id maps as M-4 and M-1 leave them), recruiter for legacy staff 9, the staging marker. */
 async function seeded(t: TestContext, label: string): Promise<Db> {
-  const db = await isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
+  const db = await ownDatabase(t, label);
   const { pool } = db;
   await pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [OPERATOR]);
   await pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Company', $2)", [ORG, OPERATOR]);

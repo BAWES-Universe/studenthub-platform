@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // Recruit import restart safety through the operator CLI (`m4 recruit`, postgres-import-recruit-cli-restart). Each
 // mutation rewrites one built module in place (the CLI or the recruit import store), the named journey must fail by its
@@ -12,6 +16,24 @@ import pg from "pg";
 // recruit-chain-restart-mutations, recruit-cli-dry-run-mutations); these target what a restart depends on.
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the recruit CLI restart mutations");
 const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
+// The harness drops databases, so it runs only against a disposable test target: the loopback binding attested in
+// TEST_DISPOSABLE_DATABASE_URL, or the hosted Platform CI scratch service (the fixture reset's own rule).
+{
+  const { assertDisposableFixturePool } = await import(built("packages/db/test/helpers/pay-aware-fixture-reset.js"));
+  try { assertDisposableFixturePool({ options: { connectionString: process.env.DATABASE_URL } }); } catch (error) {
+    throw new Error(`the recruit CLI restart mutations drop databases, so they need a disposable test target: ${error.message}`);
+  }
+}
+/**
+ * Positive ownership: a run drops only the databases its own ledger records. Before each CREATE the suite appends
+ * `INTENT <name>` to the run's ledger file, and right after the CREATE commits it appends `CREATED <name>`
+ * (RECRUIT_RESTART_LEDGER, set only by this harness). A sweep drops exactly the recorded, well-formed names of its run,
+ * quoted as identifiers (helpers/run-database-ledger.mjs). A name with no record (even one under the run's prefix), a
+ * malformed line, and an intent whose CREATE may have committed without its record are left untouched and reported.
+ */
+const LEDGER_DIR = mkdtempSync(join(tmpdir(), "rcrs-ledger-"));
+process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+const ledgerOf = (runName) => join(LEDGER_DIR, `${runName}.ledger`);
 const cli = built("tools/legacy-import/src/m4-cli.js");
 // The CLI loads the store through the workspace package (@studenthub/db/recruit), built into packages/db/dist.
 const store = new URL("../dist/recruit/import-store.js", import.meta.url);
@@ -40,9 +62,9 @@ const mutations = [
     [["unaccounted: outcome.unaccounted, evaluationsHeld", "unaccounted: { ...outcome.unaccounted, ...Object.fromEntries(sources.invitations.map((r) => [String(r.invitation_uuid), 0])) }, evaluationsHeld"]]],
 ];
 /**
- * One child run of the suite under a fresh run name. The suite names every database it makes `rcrs_<run name>_...` and
- * drops each in its after hook, which a child killed by the timeout never runs; so whatever is left under this child's
- * run name afterwards is its own and is dropped here. Databases with any other name are never touched.
+ * One child run of the suite under a fresh run name. The suite names every database it makes `rcrs_<run name>_...`,
+ * records each in the run's ledger, and drops each in its after hook, which a child killed by the timeout never runs; so
+ * what the ledger records as created is dropped here, by its exact name. Nothing else is ever touched.
  */
 async function run(pattern) {
   const runName = `r${randomBytes(5).toString("hex")}`;
@@ -50,30 +72,49 @@ async function run(pattern) {
     // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
     // killed runner and could still make a database after the drop below). Its tests run one at a time, in order.
     return spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
-      { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, RECRUIT_RESTART_RUN: runName } });
+      { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, RECRUIT_RESTART_RUN: runName, RECRUIT_RESTART_LEDGER: ledgerOf(runName) } });
   } finally { await dropRunDatabases(runName); }
 }
+/** A run's ledger, checked against the run's own naming (`rcrs_<run>_<label>_<pid>_<12 hex>`, at most 63 characters). */
+const readLedger = (runName) => readRunLedger(ledgerOf(runName), new RegExp(`^rcrs_${runName}_[a-z0-9]{1,12}_[0-9]{1,10}_[0-9a-f]{12}$`));
+/** Drops exactly the databases one run's ledger records as created; anything ambiguous is left untouched and named. */
 async function dropRunDatabases(runName) {
   if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
+  const ledger = readLedger(runName);
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await client.connect();
+  try { return await dropRecordedDatabases(client, ledger); } finally { await client.end(); }
+}
+/**
+ * Ownership control: a sweep drops only what its run's ledger records as created. Under one fresh run name: own
+ * (intended and recorded), unowned (the run's prefix and shape, no record), uncommitted (an intent whose database exists
+ * with no record that its CREATE committed), orphan (a record with no intent) and an injection-shaped line naming
+ * another database. Only own is dropped, and the sweep fails naming each ambiguous entry. Every fixture is dropped by
+ * its exact name afterwards, whatever happened.
+ */
+async function ownershipControl() {
+  const runName = `r${randomBytes(5).toString("hex")}`, name = (n) => `rcrs_${runName}_ctl_${n}_${randomBytes(6).toString("hex")}`;
+  const own = name(1), unowned = name(2), uncommitted = name(3), orphan = name(5), target = name(6);
+  const fixtures = [own, unowned, uncommitted, orphan, target];
+  const bad = `CREATED ${name(4)}" WITH (FORCE); DROP DATABASE "${target}`;
+  writeFileSync(ledgerOf(runName), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
   try {
-    // A SIGKILL can land while the child's CREATE DATABASE is running on the server; that statement would still commit
-    // after the sweep below. So first end every backend still creating a database under this run's name, and wait
-    // until none is left (the child is gone, so no new one can start), then sweep.
-    const creating = `CREATE DATABASE "rcrs\\_${runName}\\_%`;
-    let left = 1;
-    for (let i = 0; i < 200 && left > 0; i++) {
-      // Each such backend is ended; one whose CREATE already finished (an idle backend still lists its last statement)
-      // is ended too, which is harmless: its database is in pg_database and the sweep drops it.
-      const { rowCount } = await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()", [creating]);
-      left = rowCount;
-      if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    if (left > 0) throw new Error(`a CREATE DATABASE for run ${runName} did not end`);
-    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [`rcrs\\_${runName}\\_%`]);
-    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
-  } finally { await client.end(); }
+    for (const d of fixtures) await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`);
+    await assert.rejects(dropRunDatabases(runName), (error) => {
+      assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "the uncommitted intent is reported");
+      assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
+      assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "a record with no intent before it is reported");
+      return true;
+    }, "a sweep with ambiguous entries fails, naming each");
+    const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
+    assert.deepEqual(left, [unowned, uncommitted, orphan, target].sort(), "the sweep dropped only its recorded database; the unrecorded one under its own prefix survives");
+  } finally {
+    for (const d of fixtures) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(d)} WITH (FORCE)`);
+    await client.end();
+    rmSync(ledgerOf(runName), { force: true });
+  }
 }
 
 /**
@@ -141,6 +182,8 @@ assert.notEqual(control.status, 0, "the broken setup fails the run");
 assert.match(control.stdout, /control: setup fails/, "the broken setup is what failed");
 assert.notEqual(verdict(control, PARTIAL, "run 1 ends failed"), "killed", "a setup failure is never counted as a kill");
 process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control, PARTIAL, "run 1 ends failed").split("\n")[0]}\n`);
+await ownershipControl();
+process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix, an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
 
 for (const [name, expected, pattern, file, edits] of mutations) {
   const result = await mutate(file, edits, () => run(pattern));
