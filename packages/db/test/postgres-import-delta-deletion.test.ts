@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { before, test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
@@ -21,6 +21,21 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // data only: no legacy copy is read and nothing here is a rehearsal on staging. Receipts carry counts and codes only.
 
 const URL = process.env.DATABASE_URL ?? "";
+/**
+ * The mutation harness's ownership ledger for this run (DELTA_LEDGER, set only by the harness, with DELTA_RUN): before each
+ * CREATE the suite appends `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops
+ * exactly the databases this run made, and nothing it merely finds under the run's prefix. Run directly, nothing is
+ * recorded.
+ */
+const LEDGER = process.env.DELTA_LEDGER;
+if (LEDGER !== undefined && (process.env.DELTA_RUN === undefined || path.basename(LEDGER) !== `${process.env.DELTA_RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("DELTA_LEDGER is not this run's ledger");
+/** A database of the suite's own (helpers/isolated-import-database), recorded in the harness's ledger when there is one. */
+function ownDatabase(label: string, cleanup: (drop: () => Promise<void>) => void, prefix: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER) return isolatedImportDatabase(URL, label, cleanup, prefix);
+  const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+}
 const RUN = process.env.DELTA_RUN ?? "local";
 assert.match(RUN, /^[a-z0-9]{1,12}$/, "DELTA_RUN is a short lower-case token");
 const PREFIX = `dlta_${RUN}_`;
@@ -76,7 +91,7 @@ const pay = (): Sources => ({
 
 /** A fresh database of the journey's own: the operator, company 7 with store 10 (pay) or a company with store 501 (hours), and the linked person. */
 async function isolated(t: TestContext, mode: Mode) {
-  const db = await isolatedImportDatabase(URL, mode === "candidatework" ? "cw" : "pay", (drop) => t.after(drop), PREFIX);
+  const db = await ownDatabase(mode === "candidatework" ? "cw" : "pay", (drop) => t.after(drop), PREFIX);
   const { pool } = db;
   assert.deepEqual((await pool.query("SELECT (SELECT count(*)::int FROM principals) AS p, (SELECT count(*)::int FROM work_sessions) AS s, (SELECT count(*)::int FROM legacy_pay_history_transfers) AS h")).rows,
     [{ p: 0, s: 0, h: 0 }], "the journey's own database starts with no person, session or pay history");
