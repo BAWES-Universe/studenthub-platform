@@ -91,7 +91,7 @@ export async function readRecruitJobSources(reader: LegacyReader): Promise<Recru
 export type JobRequestParents = ReadonlyMap<string, string>;
 /** `area:<legacy id>` to the platform catalogue item, from the M-4 catalogue map. */
 export type JobAreaMap = ReadonlyMap<string, string>;
-/** Legacy candidate id to the platform person (principal), from the M-1 person map. */
+/** Legacy candidate id to the platform person (principal), from the sign-in link (`legacy_account_links`). */
 export type JobPersonMap = ReadonlyMap<string, string>;
 /** The jobs this plan accepted: legacy uuid to the job's digest. */
 export type JobInterestParents = ReadonlyMap<string, string>;
@@ -117,7 +117,7 @@ export const jobAreaKey = (legacyId: string) => `area:${legacyId}`;
 export function jobAreaIds(rows: readonly Row[]): readonly string[] {
   return [...new Set(rows.filter((r) => !noArea(r.area_uuid)).map((r) => areaId(r.area_uuid)).filter((id): id is string => id !== undefined))].sort();
 }
-/** Every candidate id the interest plan will look up in the M-1 person map. */
+/** Every candidate id the interest plan will look up in the sign-in link (`legacy_account_links`). */
 export function jobInterestCandidateIds(rows: readonly Row[]): readonly string[] {
   return [...new Set(rows.map((r) => legacyId(r.candidate_id)).filter((id): id is string => id !== undefined))].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
 }
@@ -302,7 +302,7 @@ export type JobInterestIssueCode = "duplicate_ref"
   | "bad_subject"
   /** A job this plan did not accept (absent, deleted, refused or held). */
   | "no_job"
-  /** A candidate the M-1 person map does not hold. */
+  /** A candidate with no sign-in link (`legacy_account_links`). */
   | "no_person"
   /** One of several interests of the same person in the same job: all are held. */
   | "duplicate_interest"

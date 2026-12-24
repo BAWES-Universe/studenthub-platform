@@ -14,7 +14,7 @@
 //   (accepted or rejected) from `updated_at`, the only later time legacy has. That is a recorded update time, not a
 //   proven decision time: activation proves it from the legacy writers or labels it as such. A required time that is
 //   missing or malformed holds the row (`bad_timestamp`).
-// - The person comes through the M-1 person map. A row for a full-timer (no candidate) has no verified person to apply as
+// - The person comes through the sign-in link (`legacy_account_links`). A row for a full-timer (no candidate) has no verified person to apply as
 //   and is held under its own code (`fulltimer_subject`); no placeholder person is made. The request must be one this run accepted (the R1 plan), and its digest goes with the row.
 // - Every member of a group that would be one application (the same request and person) is held
 //   (`duplicate_application`), and no member wins by date; a row whose own ref is unusable or shared counts too.
@@ -71,9 +71,10 @@ export async function readRecruitApplicationSources(reader: LegacyReader): Promi
 
 /** Legacy candidate id to the platform person (principal). */
 export type ApplicationPersonMap = ReadonlyMap<string, string>;
-/** The M-1 person map: one platform person per legacy candidate. */
-export const APPLICATION_PERSON_MAP_SQL = `SELECT legacy_id, platform_id AS principal_id FROM legacy_id_maps
-  WHERE legacy_table = 'candidate' AND entity = 'person' AND legacy_id = ANY($1::text[]) ORDER BY legacy_id`;
+/** A legacy candidate maps to a principal only through `legacy_account_links`, the link the person made by signing in (or staff made),
+ * one per candidate and one per principal (0215), as M-5 does. M-1's `person_snapshot` map names the legacy id, not a person. */
+export const APPLICATION_PERSON_MAP_SQL = `SELECT legacy_candidate_id AS legacy_id, principal_id FROM legacy_account_links
+  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id`;
 /** The requests this run accepted: legacy uuid to the digest the R1 plan wrote. */
 export type ApplicationParents = ReadonlyMap<string, string>;
 
@@ -98,7 +99,7 @@ export type ApplicationIssueCode = "duplicate_ref"
   | "bad_subject"
   /** A request this run did not accept (absent, refused or held in the R1 plan). */
   | "no_request"
-  /** A candidate the M-1 person map does not hold. */
+  /** A candidate with no sign-in link (`legacy_account_links`). */
   | "no_person"
   /** A full-timer with no candidate: no verified person to apply as, and none is made up. */
   | "fulltimer_subject"

@@ -11,7 +11,7 @@
 //   shown as suggested, 2 as withdrawn labelled "Rejected by company", 3 in the offered column labelled "Accepted by
 //   company" (a company's acceptance, not an offer or a hire). Legacy 0 was never sent to the company and is held
 //   (`pending_not_sent`); any other value is reported. Legacy's own status and time are kept on the card.
-// - A suggestion names exactly one subject: a candidate (`candidate_id`, through the M-1 person map) or a full-timer
+// - A suggestion names exactly one subject: a candidate (`candidate_id`, through its sign-in link in `legacy_account_links`) or a full-timer
 //   (`fulltimer_uuid`). Both, neither or a malformed one is reported (`bad_subject`), never guessed.
 // - The parent request and full-timer must be ones this run accepted: the plan takes the R1 request plan and the R9
 //   full-timer plan, and carries each parent's digest so the store binds the card to that exact parent, never to a
@@ -70,9 +70,10 @@ export async function readRecruitSuggestionSources(reader: LegacyReader): Promis
 
 /** Legacy candidate id to the platform person (principal). */
 export type SuggestionPersonMap = ReadonlyMap<string, string>;
-/** The M-1 person map: one platform person per legacy candidate. */
-export const SUGGESTION_PERSON_MAP_SQL = `SELECT legacy_id, platform_id AS principal_id FROM legacy_id_maps
-  WHERE legacy_table = 'candidate' AND entity = 'person' AND legacy_id = ANY($1::text[]) ORDER BY legacy_id`;
+/** A legacy candidate maps to a principal only through `legacy_account_links`, the link the person made by signing in (or staff made),
+ * one per candidate and one per principal (0215), as M-5 does. M-1's `person_snapshot` map names the legacy id, not a person. */
+export const SUGGESTION_PERSON_MAP_SQL = `SELECT legacy_candidate_id AS legacy_id, principal_id FROM legacy_account_links
+  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id`;
 /** The parents this run accepted: legacy uuid to the digest its plan wrote. */
 export interface SuggestionParents {
   readonly requests: ReadonlyMap<string, string>;
@@ -100,7 +101,7 @@ export type SuggestionIssueCode = "duplicate_ref"
   | "bad_subject"
   /** A request this run did not accept (absent, refused or held in the R1 plan). */
   | "no_request"
-  /** A candidate the M-1 person map does not hold. */
+  /** A candidate with no sign-in link (`legacy_account_links`). */
   | "no_person"
   /** A full-timer this run did not accept (absent, refused or held in the R9 plan). */
   | "no_fulltimer"
