@@ -1,0 +1,1589 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+
+// M-7 contact deltas after promotion (characterization of today's CLI and promotion store): after a complete first
+// write, legacy changes a promoted contact, clears one, or changes a never-promoted one twice before it is linked, and a
+// promote is re-run; each journey runs in a database of its own. Each mutation rewrites one built module in place (the
+// contact staging store, the contact promotion store, the contact mapper, the M-4 run or the CLI, in the build only);
+// the named journey must fail by its own assertion with the pinned message, and the module is restored before the
+// next. Before any mutant, every journey runs alone, unmutated, and must pass.
+// The lifecycle, sweep, interruption and ownership controls are those of import-delta-deletion-mutations.mjs (a renamed
+// copy: prefix cdlt, env CONTACT_DELTA_RUN and CDLT_MUT_*), so a killed or interrupted run leaves no module or database.
+if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the contact delta mutations");
+const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
+// @studenthub/db/import resolves to the db package's own build.
+const staging = new URL("../dist/import/person-contact-import.js", import.meta.url);
+const promotion = new URL("../dist/import/person-contact-promotion.js", import.meta.url);
+const mapper = built("tools/legacy-import/src/m1-contact.js");
+const m4run = built("tools/legacy-import/src/m4-run.js");
+const cli = built("tools/legacy-import/src/m4-cli.js");
+const suiteUrl = built("packages/db/test/postgres-import-contact-delta.test.js");
+const suite = fileURLToPath(suiteUrl);
+const JOURNEYS = ["CONTACT_DELTA_PROMOTED_CHANGED", "CONTACT_DELTA_PROMOTED_CLEARED", "CONTACT_DELTA_UNPROMOTED_CHANGED", "CONTACT_DELTA_PROMOTE_RERUN"];
+const CHANGED = "the changed contact is a conflict, named by candidate id, and the write ends refused_rows (exit 3)";
+const CLEARED = "the cleared contact is not staged again, its old row is stale, and the write is incomplete (exit 3)";
+const mutations = [
+  ["a changed contact counts as unchanged", CHANGED, "CONTACT_DELTA_PROMOTED_CHANGED", staging,
+    'if (held[0].digest !== digest)\n                return "conflict";', 'if (held[0].digest !== digest)\n                return "unchanged";'],
+  ["a write with conflicts counts as ok", CHANGED, "CONTACT_DELTA_PROMOTED_CHANGED", m4run,
+    "(s.write.conflicts.length === 0 && Object.keys(s.write.refused).length === 0)", "(Object.keys(s.write.refused).length === 0)"],
+  ["write exits 0 whatever its status", CHANGED, "CONTACT_DELTA_PROMOTED_CHANGED", cli,
+    "deps.log(`m4 write ${status} ok=${status === \"ok\"} invocation=${invocation} plan=${identity}`);\n        return status === \"ok\" ? 0 : 3;",
+    "deps.log(`m4 write ${status} ok=${status === \"ok\"} invocation=${invocation} plan=${identity}`);\n        return 0;"],
+  ["a promote ignores a later write", "a promote on the first write is refused: it is no longer the latest", "CONTACT_DELTA_PROMOTED_CHANGED", cli,
+    'if (last?.invocation !== accepted || last.status !== wanted)\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
+  ["a promote accepts a write that is not ok", "a promote on the incomplete write is refused", "CONTACT_DELTA_PROMOTED_CLEARED", cli,
+    'write.invocation !== accepted || write.status !== wanted || write.plan !== expected', 'write.invocation !== accepted || write.plan !== expected'],
+  ["a cleared candidate still maps a contact", CLEARED, "CONTACT_DELTA_PROMOTED_CLEARED", mapper,
+    ".filter((d) => d.phone !== null || d.handle !== null || d.civilId !== null || d.verifiedEmail !== null)", ".filter((d) => d !== null)"],
+  ["no staged contact is ever stale", CLEARED, "CONTACT_DELTA_PROMOTED_CLEARED", cli,
+    "candidate_contact: (await target.stagedContactIds()).filter((id) => !stagedByPlan.has(id)),", "candidate_contact: [],"],
+  ["a stale contact does not hold the write", CLEARED, "CONTACT_DELTA_PROMOTED_CLEARED", cli,
+    ': gone > 0 || left > 0 ? "incomplete" : "ok";', ': gone > 0 ? "incomplete" : "ok";'],
+  ["a changed, never-promoted contact is promoted from a stale write", "once linked, a promote on the first write is refused: it is no longer the latest", "CONTACT_DELTA_UNPROMOTED_CHANGED", cli,
+    'if (last?.invocation !== accepted || last.status !== wanted)\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
+  ["a promoted person is pending again", "a re-run on the same accepted write finds nothing pending", "CONTACT_DELTA_PROMOTE_RERUN", promotion,
+    "WHERE NOT EXISTS (SELECT 1 FROM legacy_contact_promotions p WHERE p.principal_id = l.principal_id)", "WHERE true"],
+  ["a re-run after a changed write is let through", "a re-run after the changed write is refused", "CONTACT_DELTA_PROMOTE_RERUN", cli,
+    'if (last?.invocation !== accepted || last.status !== wanted)\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
+];
+
+/**
+ * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern GPT asked
+ * of comms-webhooks-acceptance-mutations.mjs and promote-restart-mutations.mjs).
+ * - The handler runs only between turns of the event loop. A mutant is armed and written in one turn: its restore is
+ *   registered before the bytes change and the write is synchronous, so the handler sees either the original module or
+ *   the mutant with its restore armed, never a write still in flight.
+ * - The handler first sets `stopping` and puts the mutated module back (synchronously). Every step checks `stopping`
+ *   before it starts anything new (a mutant, a suite child, a CREATE DATABASE, a control's child), including right after
+ *   each await that precedes one, so nothing starts after the signal.
+ * - It then waits for the work already under way (every run, mutant and control is tracked): each stops at its next check
+ *   and sweeps in its finally. A cleanup that fails is recorded, never swallowed.
+ * - Acknowledging the signal is not a clean stop. Before it reports clean, the handler verifies the cleanup: no cleanup
+ *   failed, the armed module holds its original bytes again, and the server has no database left under any of this
+ *   process's run tokens and no control template it made. Then it exits 130 (SIGINT) or 143 (SIGTERM); otherwise it
+ *   prints what failed and exits 1.
+ * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the
+ *   latest).
+ * A copy of this harness that the outer controls start is owned whole (see `ownedHarness`): its process group, the built
+ * modules' original bytes and its run scope.
+ * CDLT_MUT_SCOPE (set only by `ownedHarness`) is `s` and eight hex digits: every run token of that copy is the scope and
+ * three more hex digits. A process with no scope uses `r` and ten hex digits, so no scope is ever a prefix of one of its
+ * tokens. A control template is named after the run that made it (`cdlt_inflight_template_<token>`), so an owner
+ * sweeps only the templates under its own run or scope, never one another worker made.
+ * CDLT_MUT_INTERRUPT (set only by the controls below, for a copy) makes the copy send itself SIGTERM at one point:
+ * `write` (just before the first mutant is written), `create` (just before the in-flight control's CREATE DATABASE) or
+ * `child` (just before a suite child starts), `expected` (right after a control's expected, asserted rejection); `none` runs the first mutant with no signal (the timeout control).
+ * CDLT_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show that such a
+ * stop is reported as failed.
+ */
+const INTERRUPT = process.env.CDLT_MUT_INTERRUPT;
+const SCOPE = process.env.CDLT_MUT_SCOPE;
+if (SCOPE !== undefined && !/^s[0-9a-f]{8}$/.test(SCOPE)) throw new Error("CDLT_MUT_SCOPE is not a harness scope");
+/**
+ * Every database connection of the harness itself (checks, sweeps, controls) is bounded: pg has no connection or query
+ * timeout by default, so a stalled server makes a check or a cleanup report failure instead of waiting for ever.
+ */
+const boundedClient = (connectionString = process.env.DATABASE_URL, extra = {}) => {
+  // pg lets timeout parameters in the URL override the options below, so the URL loses any it carries.
+  const url = new URL(connectionString);
+  for (const key of ["query_timeout", "connect_timeout", "connectionTimeoutMillis"]) url.searchParams.delete(key);
+  const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000, ...extra });
+  client.on("error", () => undefined);
+  return client;
+};
+/**
+ * Closes a harness connection within 5 s. The connect and query deadlines do not cover `end()`, so a server that stalls
+ * at teardown would hang a sweep, a check or the stop handler. If the close does not finish in time, the socket is
+ * destroyed and a named teardown error is thrown.
+ */
+async function closeClient(client, label = "a harness connection") {
+  let timer;
+  const closed = await Promise.race([
+    client.end().then(() => true, () => true),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5_000); }),
+  ]);
+  clearTimeout(timer);
+  if (!closed) {
+    try { client.connection?.stream?.destroy(); } catch { /* already gone */ }
+    throw new Error(`teardown: ${label} did not close within 5 s; its socket was destroyed`);
+  }
+}
+const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), templates: new Set(), groups: new Map(), releases: new Set() };
+class Stopped extends Error {}
+/** One or more cleanup steps that failed, each named. */
+class CleanupError extends Error { constructor(failures) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; } }
+const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
+const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
+/** Failures of tracked work, by error, for the handler's verdict; a control's own expected rejection is taken out. */
+const trackedFailures = new Map();
+/** Tracks work so the handler can wait for it; any failure but the stop itself is recorded for the handler's verdict. */
+const track = (promise) => {
+  pending.active.add(promise);
+  promise.then(() => pending.active.delete(promise), (error) => {
+    // An error passes up through every tracked caller (a run inside a mutant); it is recorded once.
+    if (!(error instanceof Stopped) && !trackedFailures.has(error)) trackedFailures.set(error, error instanceof CleanupError ? error.failures : [`${error?.message ?? error}`]);
+    pending.active.delete(promise);
+  });
+  return promise;
+};
+/**
+ * A control's rejection that it expected and asserted: taken out of the handler's verdict, so a later signal still
+ * exits 130/143 when the cleanup is clean. Returns the error, for the control's own checks.
+ */
+const expectedRejection = (error) => { trackedFailures.delete(error); return error; };
+const allFailures = () => [...pending.failures, ...[...trackedFailures.values()].flat()];
+async function stop(signal) {
+  if (pending.stopping) return;
+  pending.stopping = true;
+  process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
+  const armed = pending.armed;
+  try { pending.restore?.(); } catch (error) { pending.failures.push(`restore of ${armed?.file.pathname}: ${error.message}`); }
+  // A direct child's group is listed only until its leader's 'exit' (an unreaped child's pid cannot be reused), so it is
+  // killed only while that holds; a relayed one only after its leader's identity is checked (see signalOwnedGroup).
+  for (const [g, start] of pending.groups) start === undefined ? killGroup(g) : signalOwnedGroup(g, start);
+  // Any owner still watching a copy stops waiting on its probe, so its cleanup (tracked work) can run.
+  for (const release of pending.releases) release();
+  while (pending.active.size) await Promise.allSettled([...pending.active]);
+  // Verify, not assume: the module holds its original bytes, and nothing of this process's runs is left on the server.
+  try {
+    if (armed && readFileSync(armed.file, "utf8") !== armed.original) pending.failures.push(`${armed.file.pathname} is still mutated`);
+    const names = await harnessDatabases();
+    const left = names.filter((name) => [...pending.runNames].some((run) => name.startsWith(`cdlt_${run}`)) || pending.templates.has(name));
+    if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
+  } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
+  const failures = allFailures();
+  if (failures.length) {
+    process.stdout.write(`CLEANUP FAILED after ${signal}: ${failures.join("; ")}\n`);
+    process.exit(1);
+  }
+  process.stdout.write(`CLEANUP verified after ${signal}: built modules restored, run databases dropped\n`);
+  process.exit(signal === "SIGINT" ? 130 : 143);
+}
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop(signal); });
+
+/**
+ * One child run of the suite. The suite file runs as the child itself, not under `--test`: a `--test` runner runs it in a
+ * grandchild, which outlives a runner killed by the timeout and could still make a database after the drop below. Its
+ * tests run one at a time, in order. Each child gets a run token of its own (`CONTACT_DELTA_RUN`, `r` and 10 random hex digits):
+ * the suite names its database `cdlt_<token>_<pid>_<random>`, and every connection the child opens carries
+ * the application name `cdlt_<token>` (PGAPPNAME). The suite drops its database in its after hook, which a child killed
+ * by the timeout never runs; so whatever is left under this child's token afterwards is its own and is dropped here.
+ * Nothing under any other token or name is touched, even from a run on another host whose child had the same pid.
+ */
+const newRun = () => SCOPE ? `${SCOPE}${randomBytes(2).toString("hex").slice(0, 3)}` : `r${randomBytes(5).toString("hex")}`;
+/**
+ * The child's environment for a run. The application name goes into the child's DATABASE_URL itself (an
+ * application_name already in the URL would win over PGAPPNAME), with every other parameter kept; PGAPPNAME is set too.
+ */
+function runEnv(token, env = {}) {
+  const url = new URL(process.env.DATABASE_URL);
+  url.searchParams.set("application_name", `cdlt_${token}`);
+  return { ...process.env, ...env, DATABASE_URL: url.toString(), CONTACT_DELTA_RUN: token, PGAPPNAME: `cdlt_${token}` };
+}
+function run(pattern) { return track(runOnce(pattern)); }
+async function runOnce(pattern) {
+  checkpoint();
+  const token = newRun();
+  pending.runNames.add(token);
+  try {
+    interruptAt("child");
+    if (INTERRUPT) process.stdout.write(`CHILD ${token} starts\n`);
+    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+      { encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", env: runEnv(token) });
+    checkpoint();
+    return result;
+  } finally {
+    // The sweep always runs; its failure is named and raised (and recorded by track), never swallowed.
+    try {
+      await dropRunDatabases(token);
+      // The control's failure comes after the sweep's own awaits, as a real failure would, so a pending signal has had its turn.
+      if (process.env.CDLT_MUT_FAIL_SWEEP) throw new Error("control: the sweep fails");
+    } catch (error) { throw new CleanupError([`sweep of run ${token}: ${error.message}`]); }
+  }
+}
+/**
+ * Ends the backends of, and drops every suite database and control template under, a run token (`r` and ten hex digits,
+ * or a scoped `s` and eleven) or a harness scope (`s` and eight), and nothing else.
+ */
+async function dropRunDatabases(token) {
+  const isScope = /^s[0-9a-f]{8}$/.test(token);
+  if (!isScope && !/^(?:r[0-9a-f]{10}|s[0-9a-f]{11})$/.test(token)) throw new Error(`not a harness run token or scope: ${token}`);
+  // The suite's M-4 output directory is named after its run token (`cdlt-<token>-`): a child killed by SIGKILL
+  // never reaches its own after hook, so its directory is removed here with its databases, and nothing else is.
+  // A run token's own directories only (`cdlt-<token>-…`, so r0123456789 never matches r0123456789x's); a scope's sweep
+  // takes every run under it (`cdlt-<scope>…`).
+  const dirPrefix = isScope ? `cdlt-${token}` : `cdlt-${token}-`;
+  for (const name of readdirSync(tmpdir())) if (name.startsWith(dirPrefix)) rmSync(`${tmpdir()}/${name}`, { recursive: true, force: true });
+  const tail = isScope ? "" : "\\_";
+  const app = isScope ? `cdlt\\_${token}%` : `cdlt\\_${token}`;
+  const templates = isScope ? `cdlt\\_inflight\\_template\\_${token}%` : `cdlt\\_inflight\\_template\\_${token}`;
+  const client = boundedClient(process.env.DATABASE_URL, { application_name: "cdlt_sweep" });
+  await client.connect();
+  try {
+    // The child is dead, so no new connection of its can start, but its backends may live on: one may be running a
+    // CREATE DATABASE, or hold one the client sent just before it was killed, and either would commit after the sweep
+    // below read pg_database. So first end every backend that carries this run's application name, idle or not, and
+    // every backend running a CREATE DATABASE under this run's token, and wait until none is left. If one will not end,
+    // fail.
+    const creating = `CREATE DATABASE "cdlt\\_${token}${tail}%`;
+    // A control template is made on a connection with no run application name, so a CREATE of one under this run (or
+    // scope) is ended by its text; only while it runs, as an idle connection keeps its last query's text.
+    const creatingTemplate = `CREATE DATABASE "${templates}${isScope ? "" : '"'}%`;
+    let left = 1;
+    for (let i = 0; i < 200 && left > 0; i++) {
+      ({ rowCount: left } = await client.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE (application_name LIKE $1 OR query LIKE $2 OR (state = 'active' AND query LIKE $3)) AND pid <> pg_backend_pid()`, [app, creating, creatingTemplate]));
+      if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (left > 0) throw new Error(`a backend of run ${token} did not end`);
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2", [`cdlt\\_${token}${tail}%`, templates]);
+    for (const { datname } of rows) await client.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
+    // The drops are checked, not assumed: the catalog must hold nothing under the run's patterns any more.
+    const { rows: remaining } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2 ORDER BY 1", [`cdlt\\_${token}${tail}%`, templates]);
+    if (remaining.length) throw new Error(`databases left under run ${token}: ${remaining.map((r) => r.datname).join(", ")}`);
+  } finally { await closeClient(client, "the sweep connection"); }
+}
+
+/**
+ * The #934 classifier, with the expected message pinned. A mutant counts as killed only when the child ran and exited
+ * normally with status 1, exactly one test failed, that failure is the named test's own assertion (its TAP record says
+ * `failureType: 'testCodeFailure'`, `code: 'ERR_ASSERTION'`, `name: 'AssertionError'`), and its error line is the
+ * assertion this mutant targets. A setup or hook failure, a timeout, a signal, a spawn error, another test's failure or
+ * another assertion is not a kill.
+ */
+function verdict(result, pattern, expected) {
+  if (result.error) return `spawn error: ${result.error.message}`;
+  if (result.signal !== null) return `killed by signal ${result.signal}`;
+  if (result.status !== 1) return `exit status ${result.status}, not 1`;
+  const lines = result.stdout.split("\n");
+  const failed = lines.filter((line) => /^not ok \d+ - /.test(line));
+  if (failed.length !== 1) return `${failed.length} failed tests, not exactly one`;
+  if (!new RegExp(`^not ok \\d+ - ${pattern} `).test(failed[0])) return `the failure is not ${pattern}: ${failed[0]}`;
+  if (!/^# fail 1$/m.test(result.stdout)) return "the run does not report exactly one failure";
+  const start = lines.indexOf(failed[0]);
+  const end = lines.indexOf("  ...", start);
+  if (end < 0) return "no diagnostic block for the failure";
+  const block = lines.slice(start + 1, end).join("\n");
+  if (!/^  failureType: 'testCodeFailure'$/m.test(block)) return `failure type is not testCodeFailure:\n${block}`;
+  if (!/^  code: 'ERR_ASSERTION'$/m.test(block) || !/^  name: 'AssertionError'$/m.test(block)) return `the failure is not an assertion:\n${block}`;
+  // The error value is one quoted line, or a YAML block scalar (`error: |-`) whose lines are indented further.
+  const at = lines.findIndex((line, index) => index > start && index < end && line.startsWith("  error: "));
+  if (at < 0) return "no error line for the failure";
+  const head = lines[at].slice("  error: ".length);
+  let error = head;
+  if (/^[|>]-?$/.test(head)) {
+    const body = [];
+    for (let index = at + 1; index < end && lines[index].startsWith("    "); index++) body.push(lines[index].trim());
+    error = body.join(" ");
+  }
+  if (!error.includes(expected)) return `the failing assertion is not "${expected}": ${error}`;
+  return "killed";
+}
+function mutate(file, from, to, work) { return track(mutateOnce(file, from, to, work)); }
+async function mutateOnce(file, from, to, work) {
+  checkpoint();
+  const original = readFileSync(file, "utf8");
+  assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${from}`);
+  const changed = original.replace(from, () => to);
+  // Armed and written in one turn (see the handler): the restore first, then the synchronous write.
+  pending.armed = { file, original };
+  pending.restore = () => writeFileSync(file, original);
+  try {
+    interruptAt("write");
+    writeFileSync(file, changed);
+    // Give a signal that came during the write its turn before any work starts; the check then refuses to start it.
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    checkpoint();
+    return await work();
+  } finally { writeFileSync(file, original); pending.restore = undefined; pending.armed = undefined; }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Kills the child if it still runs and waits at most 5 s for its exit. Returns only once the exit is confirmed; otherwise
+ * it throws, and nothing that relies on the child being gone may run after it.
+ */
+async function reap(child, exited) {
+  if (child.pid === undefined) return; // the spawn failed, so no process ever ran
+  // A refused kill (for example EPERM) emits 'error', not 'exit'; only an 'exit' confirms the child is gone.
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  const gone = await Promise.race([exited.then(() => true), sleep(5_000).then(() => false)]);
+  if (!gone) throw new Error(`control: child ${child.pid} did not exit within 5 s`);
+}
+/**
+ * Harness check of the sweep on a disposable fixture: a child is killed while its CREATE DATABASE is still in flight on
+ * the server, and the sweep must leave nothing of the child's run. The CREATE is held in flight by a session on its
+ * template (PostgreSQL waits up to 5 s for a template's other sessions to leave). Once the child's exit is confirmed, the
+ * hold is released, so the CREATE would commit unless the sweep ends it. The template is named after the run
+ * (`cdlt_inflight_template_<token>`); the run's sweep drops it after it has ended the run's backends.
+ *
+ * Every exit path, including a failed setup or observation, reaps the child first (bounded, confirmed). Only after a
+ * confirmed exit is the hold released and the run swept; the template is then dropped. If the exit is not confirmed,
+ * the control fails with that error and does not release, sweep or claim a clean teardown. `seen` gets the run's token,
+ * the child's pid, the template's name, and `observed` once the real CREATE was seen in flight. With
+ * `failAfterObserve`, the control fails on purpose right after that observation: that is the failure-path check below.
+ */
+function inFlightControl(options = {}, seen = {}) { return track(inFlightControlOnce(options, seen)); }
+async function inFlightControlOnce({ failAfterObserve = false } = {}, seen = {}) {
+  checkpoint();
+  const url = process.env.DATABASE_URL;
+  const token = seen.token = newRun();
+  // Named after this run, so only this run's owner (or the run itself) ever sweeps it.
+  const template = seen.template = `cdlt_inflight_template_${token}`;
+  pending.runNames.add(token);
+  const admin = boundedClient(url);
+  await admin.connect();
+  let holder, child, exited;
+  try {
+    try {
+      checkpoint();
+      interruptAt("create");
+      pending.templates.add(template);
+      await admin.query(`CREATE DATABASE "${template}"`);
+      checkpoint();
+      const target = new URL(url);
+      target.pathname = `/${template}`;
+      holder = boundedClient(target.toString());
+      await holder.connect();
+      checkpoint();
+      // The child opens one connection that stays idle and one whose CREATE DATABASE the template hold keeps waiting.
+      // It gives up on its own after 60 s, so even a child nothing kills does not run on.
+      const script = 'const pg = require("pg"); const idle = new pg.Client({ connectionString: process.env.DATABASE_URL }); idle.on("error", () => {}); idle.connect().catch(() => {}); '
+        + 'const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); '
+        + 'c.connect().then(() => c.query(`CREATE DATABASE "cdlt_${process.env.CONTACT_DELTA_RUN}_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setTimeout(() => process.exit(0), 60_000);';
+      child = spawn(process.execPath, ["-e", script], { env: runEnv(token, { TEMPLATE: template }), stdio: "ignore" });
+      // Only 'exit' confirms the child is gone; an 'error' (a failed spawn or a refused kill) is recorded, never taken as an exit.
+      exited = new Promise((resolve) => { child.once("exit", resolve); });
+      child.on("error", (error) => { seen.childError = error; });
+      seen.pid = child.pid;
+      const name = `cdlt_${token}_${child.pid}_inflight`;
+      let waiting = 0;
+      for (let i = 0; i < 200 && waiting === 0; i++) {
+        await sleep(10);
+        ({ rowCount: waiting } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1", [`CREATE DATABASE "${name}"%`]));
+      }
+      assert.equal(waiting, 1, "control: the child's CREATE DATABASE is in flight");
+      let open = 0;
+      for (let i = 0; i < 200 && open < 2; i++) {
+        ({ rowCount: open } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE application_name = $1", [`cdlt_${token}`]));
+        if (open < 2) await sleep(10);
+      }
+      assert.equal(open, 2, "control: the child's idle connection and its CREATE are both open");
+      seen.observed = true;
+      if (failAfterObserve) throw new Error("control: injected failure after the CREATE was seen in flight");
+      await reap(child, exited);
+      await closeClient(holder, "the template hold"); holder = undefined; // nothing holds the CREATE back any more
+      await dropRunDatabases(token);
+      await sleep(500);
+      const { rowCount: left } = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [name]);
+      assert.equal(left, 0, "control: no database is left under the killed child's run");
+      const { rowCount: running } = await admin.query("SELECT 1 FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid()", [`CREATE DATABASE "${name}"%`]);
+      assert.equal(running, 0, "control: no CREATE DATABASE for the killed child is still running");
+    } finally {
+      // Cleanup on every path. reap throws if the child's exit is not confirmed; then nothing below runs except
+      // closing the admin connection, and the control fails with that error.
+      if (child) await reap(child, exited);
+      try { if (holder) await closeClient(holder, "the template hold"); } finally {
+        try { await dropRunDatabases(token); } finally {
+          await admin.query(`DROP DATABASE IF EXISTS "${template}" WITH (FORCE)`);
+        }
+      }
+    }
+  } finally { await closeClient(admin, "the control's admin connection"); }
+}
+/** Nothing of a control run is left: its child is gone, and no database, template, connection or CREATE under its token remains. */
+async function assertNothingLeft(seen, label) {
+  assert.ok(Number.isInteger(seen.pid) && seen.pid > 0, `${label}: the child started`);
+  assert.throws(() => process.kill(seen.pid, 0), { code: "ESRCH" }, `${label}: the child is gone`);
+  const client = boundedClient();
+  await client.connect();
+  try {
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname = $2",
+      [`cdlt\\_${seen.token}\\_%`, seen.template]);
+    assert.deepEqual(rows, [], `${label}: no database or template is left`);
+    const { rowCount } = await client.query("SELECT 1 FROM pg_stat_activity WHERE (application_name = $1 OR query LIKE $2) AND pid <> pg_backend_pid()",
+      [`cdlt_${seen.token}`, `CREATE DATABASE "cdlt\\_${seen.token}\\_%`]);
+    assert.equal(rowCount, 0, `${label}: no connection or CREATE DATABASE of the run is left`);
+  } finally { await closeClient(client); }
+}
+const sha = (url) => createHash("sha256").update(readFileSync(url)).digest("hex");
+/** Databases on the server that any copy of this harness could have made: suite databases and control templates. */
+async function harnessDatabases() {
+  const client = boundedClient();
+  await client.connect();
+  try {
+    return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'cdlt\\_%' OR datname LIKE 'cdlt\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
+  } finally { await closeClient(client); }
+}
+const harnessFiles = [staging, promotion, mapper, m4run, cli, suiteUrl];
+/**
+ * Processes (not zombies, not this one) whose CDLT_MUT_LINEAGE names `scope`, each with its own scope if it is a
+ * copy, and `unknown`: whatever could not be checked. Discovery fails closed. A missing or unreadable /proc, or a process
+ * of this user whose stat, status or environ cannot be read for any reason but its having ended (ENOENT, ESRCH), is
+ * unknown, and an owner never reports a clean shutdown while anything is unknown. Two kinds of process cannot be a
+ * descendant and are skipped: one that started before this process (its start time in stat is earlier: init, say),
+ * and one of another user (a copy, and everything it starts, runs as this user). `root` is for the discovery controls.
+ */
+function lineageProcesses(scope, root = "/proc") {
+  const found = [];
+  const unknown = [];
+  const ended = (error) => error?.code === "ENOENT" || error?.code === "ESRCH";
+  let pids;
+  try { pids = readdirSync(root).filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid); } catch (error) {
+    return { found, unknown: [`${root} cannot be listed (${error?.code ?? error?.message}): descendants cannot be found`] };
+  }
+  const uid = process.getuid?.();
+  // Fields after the command name: state is field 3 and the start time (in clock ticks since boot) field 22.
+  const fields = (stat) => stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  let since;
+  try { since = BigInt(fields(readFileSync(`${root}/self/stat`, "utf8"))[19]); } catch (error) {
+    return { found, unknown: [`${root}/self/stat cannot be read (${error?.code ?? error?.message}): descendants cannot be told apart`] };
+  }
+  for (const pid of pids) {
+    try {
+      const stat = fields(readFileSync(`${root}/${pid}/stat`, "utf8"));
+      if (stat[0] === "Z" || BigInt(stat[19]) < since) continue;
+      const status = readFileSync(`${root}/${pid}/status`, "utf8");
+      const owner = Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]);
+      if (uid !== undefined && Number.isInteger(owner) && owner !== uid) continue;
+      const env = readFileSync(`${root}/${pid}/environ`, "utf8").split("\0");
+      const line = env.find((e) => e.startsWith("CDLT_MUT_LINEAGE="));
+      if (!line || !line.slice("CDLT_MUT_LINEAGE=".length).split(" ").includes(scope)) continue;
+      const own = env.find((e) => e.startsWith("CDLT_MUT_SCOPE="))?.slice("CDLT_MUT_SCOPE=".length);
+      found.push({ pid: Number(pid), own, start: stat[19] });
+    } catch (error) {
+      if (!ended(error)) unknown.push(`process ${pid} cannot be checked (${error?.code ?? error?.message})`);
+    }
+  }
+  return { found, unknown };
+}
+/**
+ * SIGKILLs every process under `scope` by lineage until none is left and nothing is unknown (bounded). Returns the
+ * scopes they carried; `gone` is false while anything is left or unknown.
+ */
+async function endLineage(scope, root = "/proc", signal = (pid) => process.kill(pid, "SIGKILL")) {
+  const scopes = new Set();
+  // Every descendant ever found stays here, with its identity (its start time in stat), until it is confirmed gone: no
+  // longer found by lineage, and its stat is gone, a zombie's, or a different process's (the pid was reused). Before
+  // each signal its identity is read again: a reused pid is never signalled, and an identity that cannot be read is
+  // unknown, which blocks cleanup. One that drops out of a scan while it lives (its environ unreadable for a moment, say)
+  // is still signalled every round and returned in `left`. The final state is taken after the last wait, by one more
+  // scan, so `left` holds only processes still there at the end. `signal` is for the known-survivor control only.
+  const tracked = new Map();
+  let unknown = [];
+  for (let round = 0; ; round++) {
+    let found;
+    ({ found, unknown } = lineageProcesses(scope, root));
+    unknown = [...unknown];
+    const seenNow = new Map(found.map((p) => [p.pid, p.start]));
+    for (const { pid, own, start } of found) {
+      tracked.set(pid, start);
+      if (own && /^s[0-9a-f]{8}$/.test(own)) scopes.add(own);
+    }
+    const toSignal = [];
+    for (const [pid, start] of [...tracked]) {
+      const now = processIdentity(pid, root);
+      if (now.gone || now.zombie || (now.start !== undefined && now.start !== start)) { tracked.delete(pid); continue; }
+      if (now.error) { unknown.push(`process ${pid}: its identity cannot be checked (${now.error})`); continue; }
+      if (seenNow.has(pid) || now.start === start) toSignal.push(pid);
+    }
+    if (!tracked.size && !unknown.length) return { gone: true, scopes: [...scopes], left: [], unknown: [] };
+    if (round >= 200) break;
+    for (const pid of toSignal) { try { signal(pid); } catch { /* gone meanwhile; confirmed on the next scan */ } }
+    await sleep(25);
+  }
+  return { gone: false, scopes: [...scopes], left: [...tracked.keys()], leftIdentities: [...tracked], unknown };
+}
+/**
+ * Signals a relayed process group only while its leader is the reported process: `signalled`, or `gone` (the leader
+ * has ended), `reused` (another process holds the id now) or `unknown` (the identity cannot be read, or was not
+ * reported), none of which is signalled. `signal` is for the forged-ownership control only.
+ */
+function signalOwnedGroup(pgid, start, root = "/proc", signal = (g) => process.kill(-g, "SIGKILL")) {
+  if (start === undefined || start === "?") return "unknown";
+  const now = processIdentity(pgid, root);
+  if (now.gone) return "gone";
+  if (now.error) return "unknown";
+  if (now.start !== start) return "reused";
+  try { signal(pgid); } catch { /* ended meanwhile */ }
+  return "signalled";
+}
+/** A process's identity in `root`: its start time and whether it is a zombie, or `gone`, or the read `error`. */
+function processIdentity(pid, root = "/proc") {
+  try {
+    const stat = readFileSync(`${root}/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return { start: fields[19], zombie: fields[0] === "Z" };
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ESRCH") return { gone: true };
+    return { error: error?.code ?? error?.message };
+  }
+}
+/**
+ * A report line to this copy's owner (RESERVED, OWNED), written with fs.writeSync to fd 1, so it is in the pipe before
+ * this call returns, before any spawn that follows it. process.stdout writes to a pipe can be asynchronous, and a line
+ * still buffered here would be lost if this copy were killed. EAGAIN (a full non-blocking pipe) is retried.
+ */
+function report(line) {
+  const bytes = Buffer.from(`${line}\n`);
+  let off = 0;
+  for (let tries = 0; off < bytes.length; ) {
+    try { off += writeSync(1, bytes, off); } catch (error) {
+      if (error?.code !== "EAGAIN" || ++tries > 10_000) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
+}
+/**
+ * Whether the group still has a running process: `alive`, `gone`, or `unknown` when that cannot be told. A zombie
+ * (state Z in /proc/<pid>/stat) has ended and only waits to be reaped (a container's init may never do so), so it does
+ * not count; otherwise a dead group could skip the sweep for ever. Only a proven absence is `gone`: a process whose stat
+ * cannot be read for any reason but its having ended (ENOENT, ESRCH) makes the answer `unknown`. Without a /proc
+ * listing, a signal 0 to the group is the check, and only ESRCH proves the group gone (EPERM means it exists).
+ */
+function groupState(pgid) {
+  let pids;
+  try { pids = readdirSync("/proc").filter((name) => /^\d+$/.test(name)); } catch {
+    try { process.kill(-pgid, 0); return "alive"; } catch (error) { return error?.code === "ESRCH" ? "gone" : "unknown"; }
+  }
+  let unreadable = false;
+  for (const pid of pids) {
+    let stat;
+    try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ESRCH") unreadable = true; // ended meanwhile, or unreadable
+      continue;
+    }
+    // Fields after the command name (which is in parentheses and may hold spaces): state, ppid, pgrp, ...
+    const [state, , pgrp] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (Number(pgrp) === pgid && state !== "Z") return "alive";
+  }
+  return unreadable ? "unknown" : "gone";
+}
+/** True unless the group is proven gone: a group whose liveness is unknown is waited on and held, never dropped. */
+function groupAlive(pgid) { return groupState(pgid) !== "gone"; }
+function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+/**
+ * Runs a copy of this harness that this process owns whole:
+ * - its process group: the copy is started detached, as the leader of a group of its own, and the suite child it starts
+ *   with spawnSync stays in that group; at the timeout (or, with `killMidSuite`, as soon as the copy's suite child has a
+ *   database of its own, or when this harness is stopping) the whole group gets SIGKILL, and afterwards it must be gone;
+ * - the built modules' original bytes, read before it starts: any module that differs afterwards is put back and named;
+ * - its run scope: every run token of the copy starts with a scope of its own, and afterwards everything under that
+ *   scope is swept.
+ * Every exit after the spawn, including a failed observation while waiting for the copy, ends the copy's group and
+ * then restores the modules and sweeps the scope; an observation failure is raised after that cleanup (with any cleanup
+ * failure named beside it). `seen.scope` gets the scope as soon as it is chosen. With `failObserve`, the wait fails on
+ * purpose once the copy's suite child has started: that is the observation-failure control below. With `probeStalls`,
+ * the probe never answers: only the deadline's kill (or the copy's close, or a stop) releases the watch; that is the
+ * stalled-probe control. With `inventoryFails`, the inventory before the sweep fails on purpose: that is the
+ * failed-inventory control. Every probe, check and sweep uses a bounded connection (10 s to connect, 30 s a query).
+ * Returns the copy's exit, its output, the modules it left mutated (already restored) and what was left under its scope.
+ */
+function ownedHarness(env, options = {}, seen = {}) { return track(ownedHarnessOnce(env, options, seen)); }
+async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false, failObserve = false, probeStalls = false, inventoryFails = false, closeStalls = false, killOnNested = false, holdAfterSpawn = false, killOnSpawned = false, killAfterReserve = false, procRoot = "/proc", signal, groupSignal, forgeOwned }, seen) {
+  checkpoint();
+  const scope = seen.scope = `s${randomBytes(4).toString("hex")}`;
+  pending.runNames.add(scope);
+  const originals = harnessFiles.map((f) => readFileSync(f));
+  checkpoint();
+  // A copy reserves the scope with its owner before it spawns anything under it (`report` writes it into the pipe with
+  // fs.writeSync before returning), so there is no moment in which a copy runs under a scope its owner cannot read. Every copy also carries
+  // its lineage (CDLT_MUT_LINEAGE: the scopes of all its owners and its own), and so does every process it starts; an
+  // owner ends whatever runs under its copy's scope by that lineage (see `endLineage`), at any depth, reported or not.
+  if (SCOPE !== undefined) report(`RESERVED ${scope}`);
+  // The reservation-delivery control: the copy dies at once after reserving, before it spawns anything.
+  if (killAfterReserve) process.kill(process.pid, "SIGKILL");
+  const lineage = `${process.env.CDLT_MUT_LINEAGE ?? ""} ${scope}`.trim();
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
+    { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env, CDLT_MUT_SCOPE: scope, CDLT_MUT_LINEAGE: lineage } });
+  child.on("error", () => undefined); // a failed spawn still emits close; it then has no pid and no group to end
+  const group = child.pid;
+  if (group !== undefined) pending.groups.set(group, undefined);
+  // The copy's own group is signalled only while its leader is unreaped: until 'exit' its pid (the group id) cannot be
+  // reused. Once 'exit' is seen the group record has no identity left, so it is dropped and never signalled again
+  // (here or by stop()); anything still running under the copy's scope is ended by lineage below (endLineage).
+  let leaderExited = false;
+  child.once("exit", () => { leaderExited = true; pending.groups.delete(group); });
+  const endOwnGroup = () => { if (group !== undefined && !leaderExited) killGroup(group); };
+  /** Every copy this copy reported owning, at any depth: process group to scope, and every scope reserved. */
+  const descendants = new Map();
+  /** Every OWNED record ever read, in order, for the controls (a dropped group stays listed here). */
+  const everOwned = [];
+  const retired = new Set();
+  const reserved = new Set();
+  // Report lines are read only once their newline has arrived; a trailing fragment waits for the next read, so a pid cut
+  // in two (RETIRED 12 of RETIRED 1234) is never taken as a record. A relay up the chain that fails (EPIPE, say) is not
+  // thrown from the output handler: it is kept, ends the wait like a kill, and is named by the cleanup below.
+  let pendingLine = "", relayError;
+  const relay = (line) => {
+    if (SCOPE === undefined) return;
+    try { report(line); } catch (error) {
+      if (relayError === undefined) relayError = error;
+      endOwnGroup();
+      releaseWatch(); killed();
+    }
+  };
+  const learnLine = (line) => {
+    let m;
+    if ((m = /^RESERVED (s[0-9a-f]{8})$/.exec(line))) {
+      const owned = m[1];
+      if (reserved.has(owned)) return;
+      reserved.add(owned);
+      pending.runNames.add(owned);
+      relay(`RESERVED ${owned}`); // passed up, so an owner further out learns it
+    } else if ((m = /^OWNED (\d+) (s[0-9a-f]{8}) (\d+|\?)$/.exec(line))) {
+      // A relayed group comes with its leader's start time: it is signalled only while that leader is still the same
+      // process (a RETIRED that never arrives must not let a reused group id be hit).
+      const pgid = Number(m[1]), owned = m[2], start = m[3];
+      if (descendants.has(pgid) || retired.has(pgid)) return;
+      descendants.set(pgid, { scope: owned, start });
+      everOwned.push([pgid, { scope: owned, start }]);
+      pending.groups.set(pgid, start);
+      pending.runNames.add(owned);
+      relay(`OWNED ${pgid} ${owned} ${start}`);
+    } else if ((m = /^RETIRED (\d+)$/.exec(line))) {
+      // A group its owner has confirmed gone is no longer owned: it is never signalled again (its pid may be reused).
+      const pgid = Number(m[1]);
+      if (retired.has(pgid)) return;
+      retired.add(pgid);
+      descendants.delete(pgid);
+      pending.groups.delete(pgid);
+      relay(`RETIRED ${pgid}`);
+    }
+  };
+  const learnDescendants = (chunk = "") => {
+    const lines = (pendingLine + chunk).split("\n");
+    pendingLine = lines.pop();
+    for (const line of lines) learnLine(line);
+  };
+  let stdout = "", stderr = "", timedOut = false, closed = false, observeError, releaseWatch, deadline, exit, killed;
+  // Resolved by a kill: from then on the close has a deadline of its own.
+  const afterKill = new Promise((resolve) => { killed = resolve; });
+  // Released when the copy is killed, closes, or this harness stops, so no probe can hold the watch past any of them.
+  const released = new Promise((resolve) => { releaseWatch = resolve; });
+  // The stop handler ends the group itself; this release both frees the watch and starts the same post-kill close
+  // deadline as a local kill, so a stop never waits on the run's own deadline for a close that does not come.
+  const stopRelease = () => { releaseWatch(); killed(); };
+  pending.releases.add(stopRelease);
+  // With `closeStalls` (the stalled-close-on-stop control) the close never comes, as with a pipe held open elsewhere.
+  const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; if (!closeStalls) resolve({ status, signal }); }));
+  closing.then(() => releaseWatch());
+  child.stdout.on("data", (d) => { stdout += d; learnDescendants(String(d)); });
+  child.stderr.on("data", (d) => { stderr += d; });
+  // The control for the old spawn-to-report window: the copy stops here, after the spawn and before it reports the
+  // group, until its owner kills it. The close, the stop release and the output are all registered already, and the
+  // hold ends at the release.
+  if (holdAfterSpawn && group !== undefined) { process.stdout.write("SPAWNED\n"); await Promise.race([sleep(120_000), released]); }
+  let killReason;
+  try {
+    // The group too, so a stop handler further out can end it at once. Inside the protected part: a failed write here
+    // (EPIPE, say) goes to the same cleanup as any other failure after the spawn.
+    if (SCOPE !== undefined && group !== undefined) report(`OWNED ${group} ${scope} ${processIdentity(group).start ?? "?"}`);
+    // The forged-ownership control: a nested owner's group, relayed but never retired, whose id is now someone else's.
+    if (forgeOwned) report(forgeOwned);
+    // Every kill names its cause, so a control can tell the observation it meant from the ordinary deadline.
+    const kill = (reason) => { if (killReason === undefined) killReason = reason; timedOut = true; endOwnGroup(); releaseWatch(); killed(); };
+    deadline = setTimeout(() => kill("deadline"), timeoutMs);
+    // Mid-suite: the copy has started its suite child and that child has made a database under the copy's scope. Each
+    // probe is bounded (boundedClient) and raced against the release, so a stalled probe never keeps the watch from the
+    // cleanup below.
+    while ((killMidSuite || failObserve || killOnNested || killOnSpawned) && !closed && !timedOut && !pending.stopping) {
+      if (killOnSpawned) {
+        // The spawn-window control: kill the copy's own group the moment it has spawned its nested copy, before it
+        // reports that copy's group.
+        if (/^SPAWNED$/m.test(stdout)) { kill("spawned"); continue; }
+      } else if (killOnNested && descendants.size) {
+        // The nested-copy control: once a copy this copy owns has a suite database, only this copy's own group is
+        // killed; its owned copy is left running, for the cleanup below to find.
+        const names = await Promise.race([harnessDatabases(), released.then(() => [])]);
+        if ([...descendants.values()].some((d) => names.some((n) => n.startsWith(`cdlt_${d.scope}`)))) { kill("nested-database"); continue; }
+      } else if (!killOnNested && /^CHILD /m.test(stdout)) {
+        if (failObserve) throw new Error("control: the observation of the copy fails");
+        // The stalled-probe control: a probe that never answers, as one to a stalled server would not.
+        const probe = probeStalls ? new Promise(() => {}) : harnessDatabases();
+        const names = await Promise.race([probe, released.then(() => [])]);
+        if (names.some((n) => n.startsWith(`cdlt_${scope}`))) { kill("mid-suite"); continue; }
+      }
+      await sleep(50);
+    }
+    // The deadline still runs here: a copy that never closes on its own is killed at it. After a kill the close gets
+    // 5 s; a copy that has not closed by then is reported below as a failed shutdown, never waited on for ever.
+    exit = await Promise.race([closing, afterKill.then(() => sleep(5_000)).then(() => ({ status: null, signal: "SIGKILL", unreaped: true }))]);
+  } catch (error) {
+    // The copy is not waited on any more; end its group now, so the cleanup below runs against a dead copy.
+    observeError = error;
+    endOwnGroup();
+  } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(stopRelease); }
+  if (exit === undefined) {
+    // The wait ended early (a failed observation). Reaping is bounded: the group is killed first, so the close comes at
+    // once unless something is badly wrong.
+    endOwnGroup();
+    exit = await Promise.race([closing, sleep(5_000).then(() => ({ status: null, signal: null, unreaped: true }))]);
+  }
+  // Anything still in the copy's group (its suite child) is ended too, and must be gone before cleanup: by the group
+  // while the leader is unreaped, and otherwise by lineage below.
+  endOwnGroup();
+  const failures = [];
+  // The copy is gone; anything still in its group (its suite child) is ended too, and must be gone before cleanup.
+  if (exit.unreaped) failures.push(`the copy ${group} did not close within 5 s of SIGKILL`);
+  let groupGone = true;
+  // Confirmed gone: no longer owned, so no owner further out signals that pid again. A failed report is named.
+  const retire = () => {
+    pending.groups.delete(group);
+    if (SCOPE !== undefined) { try { report(`RETIRED ${group}`); } catch (error) { failures.push(`a report to this copy's owner failed: ${error?.code ?? error?.message}`); } }
+  };
+  if (group !== undefined) {
+    for (let i = 0; i < 200 && groupAlive(group); i++) await sleep(25);
+    groupGone = !groupAlive(group);
+    // A group still there is named with the other survivors at the decision below, after one more look.
+    if (groupGone) retire();
+  }
+  // Everything still running under this copy's scope, at any depth (nested copies have detached groups of their own, so
+  // killing this copy's group alone would leave them running), is ended by lineage before any module is restored or
+  // any database swept; its scopes are swept below with the reported ones.
+  learnDescendants();
+  const root = typeof procRoot === "function" ? procRoot(scope) : procRoot;
+  // A relayed group is signalled only while its leader is the process that was reported (same start time). A leader
+  // reused by another process means the group is no longer the one owned: it is dropped and never signalled. A leader
+  // that is gone, or an identity that cannot be read, is not a reason to drop the group: Linux does not hand out a
+  // group's id while any member lives, so live members may still be writing. Such a group is not signalled (its members
+  // carry the lineage and are ended below), and is judged again at the decision.
+  const ownershipUnknown = new Set();
+  const watched = [];
+  for (const [pgid, { start }] of [...descendants]) {
+    const result = signalOwnedGroup(pgid, start, root, groupSignal);
+    if (result === "reused") { descendants.delete(pgid); pending.groups.delete(pgid); continue; }
+    if (result === "unknown") ownershipUnknown.add(pgid);
+    watched.push(pgid);
+  }
+  const ended = await endLineage(scope, root, signal);
+  // Each kept group gets a bounded liveness check of its own, re-checking ownership before every signal; it is signalled
+  // only while that check says `signalled`.
+  for (const pgid of watched) {
+    const { start } = descendants.get(pgid);
+    // A leader that is gone, or an identity that cannot be read, stops the signals but not the wait: the group's members
+    // were already sent SIGKILL by lineage and may still be exiting (a loaded runner reaps them late), so the group gets
+    // the same bounded wait before the decision judges it. Only a reused leader (another process's group now) ends it.
+    let signalling = true;
+    for (let i = 0; i < 200 && groupAlive(pgid); i++) {
+      if (signalling) {
+        const result = signalOwnedGroup(pgid, start, root, groupSignal);
+        if (result === "unknown") ownershipUnknown.add(pgid);
+        if (result === "reused") break;
+        if (result !== "signalled") signalling = false;
+      }
+      await sleep(25);
+    }
+  }
+  // Two different outcomes. Discovery that could not look everywhere (`unknown`) is a named failure, but no live writer
+  // was seen, so the restore and the own-scope sweep still run. A process seen alive after the bounded SIGKILL rounds
+  // (`left`), or a direct group that outlived SIGKILL, is a known survivor: it may still be writing the shared built
+  // modules or the scope's databases, so nothing that could race it runs: no restore, no sweep. That is a named failure
+  // of its own, and the modules and databases are left for an operator.
+  // At the decision, every saved survivor is checked again: only exits still unconfirmed now hold the cleanup back. (The
+  // lineage set was already taken after its last wait; a group is looked at once more here.)
+  const ownState = groupGone ? "gone" : groupState(group);
+  if (!groupGone && ownState === "gone") { groupGone = true; retire(); }
+  // Each kept group is judged once more here, from its liveness and its leader's identity read now. Only a group with no
+  // live process left, or whose leader is now another process, is dropped. A live group whose identity cannot be read
+  // may be a writer, and so may a live group whose leader has gone (its other members live on): both hold the cleanup.
+  const stillOwned = [];
+  const unknownAlive = [];
+  const leaderless = [];
+  const livenessUnknown = [];
+  for (const pgid of watched) {
+    const state = groupState(pgid);
+    if (state === "gone") continue;
+    if (state === "unknown") { livenessUnknown.push(pgid); continue; }
+    const { start } = descendants.get(pgid);
+    const now = processIdentity(pgid, root);
+    if (start === undefined || start === "?" || now.error) { ownershipUnknown.add(pgid); unknownAlive.push(pgid); }
+    else if (now.gone) leaderless.push(pgid);
+    else if (now.start !== start) { descendants.delete(pgid); pending.groups.delete(pgid); }
+    else stillOwned.push(pgid);
+  }
+  // The lineage survivors were found before the waits above; each is judged again now, by its saved identity. A process
+  // that has ended, is a zombie, or whose pid another process now holds is dropped; one still the same, or whose
+  // identity cannot be read, holds the cleanup.
+  const lineageLeft = [];
+  for (const [pid, start] of ended.leftIdentities ?? []) {
+    const now = processIdentity(pid, root);
+    if (now.gone || now.zombie || (now.start !== undefined && now.start !== start)) continue;
+    lineageLeft.push(now.error ? `process ${pid} (its identity cannot be checked)` : `process ${pid}`);
+  }
+  const survivors = [...unknownAlive.map((g) => `process group ${g} of unknown ownership`), ...(groupGone ? [] : [ownState === "unknown" ? `process group ${group} (its liveness cannot be checked)` : `process group ${group}`]), ...stillOwned.map((g) => `owned process group ${g}`), ...leaderless.map((g) => `owned process group ${g} (its leader is gone, live members remain)`), ...livenessUnknown.map((g) => `owned process group ${g} (its liveness cannot be checked)`), ...lineageLeft];
+  if (relayError) failures.push(`a report to this copy's owner failed after the spawn: ${relayError.code ?? relayError.message}`);
+  if (ownershipUnknown.size) failures.push(`ownership of owned process groups ${[...ownershipUnknown].join(", ")} cannot be checked; no signal is sent to them while it cannot be`);
+  if (ended.unknown.length) failures.push(`descendant discovery under scope ${scope} is unavailable: ${ended.unknown.join(", ")}`);
+  if (survivors.length) failures.push(`known live processes under scope ${scope} after SIGKILL: ${survivors.join(", ")}; restore and sweeps held back`);
+  const quiet = survivors.length === 0;
+  const held = new Set([...stillOwned, ...unknownAlive, ...leaderless, ...livenessUnknown]);
+  for (const pgid of descendants.keys()) if (!held.has(pgid)) pending.groups.delete(pgid);
+  const descendantsGone = quiet ? [...new Set([...reserved, ...[...descendants.values()].map((d) => d.scope), ...ended.scopes])].filter((s) => s !== scope) : [];
+  const mutatedAtEnd = [];
+  if (quiet) {
+    harnessFiles.forEach((f, i) => {
+      try {
+        if (!readFileSync(f).equals(originals[i])) { mutatedAtEnd.push(fileURLToPath(f)); writeFileSync(f, originals[i]); }
+      } catch (error) { failures.push(`restore of ${fileURLToPath(f)}: ${error.message}`); }
+    });
+  }
+  // What the copy left: suite databases and control templates under its scope, and nothing else (another worker's
+  // databases and templates never carry this scope).
+  const leftover = async () => (await harnessDatabases()).filter((n) => n.startsWith(`cdlt_${scope}`) || n.startsWith(`cdlt_inflight_template_${scope}`));
+  let leftAtEnd = [];
+  if (quiet) {
+    // The child is gone and the scope is known, so the inventory, the sweep and the verification each run on their own:
+    // a failed (or timed-out) inventory never skips the sweep, and a failed sweep never skips the verification. Each
+    // failure is named.
+    try {
+      if (inventoryFails) throw new Error("control: the first inventory fails");
+      leftAtEnd = await leftover();
+    } catch (error) { failures.push(`inventory of scope ${scope}: ${error.message}`); }
+    try { await dropRunDatabases(scope); } catch (error) { failures.push(`sweep of scope ${scope}: ${error.message}`); }
+    try {
+      const after = await leftover();
+      if (after.length) failures.push(`databases left under scope ${scope}: ${after.join(", ")}`);
+    } catch (error) { failures.push(`verification of scope ${scope}: ${error.message}`); }
+  }
+  // The scopes of the owned copies, each swept and verified on its own.
+  for (const owned of descendantsGone) {
+    try { await dropRunDatabases(owned); } catch (error) { failures.push(`sweep of owned scope ${owned}: ${error.message}`); }
+    try {
+      const after = (await harnessDatabases()).filter((n) => n.startsWith(`cdlt_${owned}`) || n.startsWith(`cdlt_inflight_template_${owned}`));
+      if (after.length) failures.push(`databases left under owned scope ${owned}: ${after.join(", ")}`);
+    } catch (error) { failures.push(`verification of owned scope ${owned}: ${error.message}`); }
+  }
+  if (failures.length) throw new CleanupError(observeError ? [`observation: ${observeError.message}`, ...failures] : failures);
+  if (observeError) throw observeError;
+  return { ...exit, pid: group, timedOut, killReason, stdout, stderr, scope, mutatedAtEnd, leftAtEnd, owned: everOwned, reserved: [...reserved] };
+}
+/**
+ * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point`, must exit 143 having put
+ * every built module back byte for byte and left no database or template of its own (checked before its owner's own
+ * restore and sweep).
+ */
+async function interruptionControl(point) {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: point });
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
+  assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
+  assert.equal(/^CHILD /m.test(child.stdout), point === "child", `interrupted at ${point}: ${point === "child" ? "the suite child had started" : "no suite child started after the signal"}`);
+  assert.deepEqual([child.mutatedAtEnd, child.leftAtEnd], [[], []], `interrupted at ${point}: the copy itself restored every module and dropped its databases`);
+  assert.deepEqual(harnessFiles.map(sha), before, `interrupted at ${point}: every built module is byte-identical to before`);
+  process.stdout.write(`CONTROL interrupted at ${point}: exit 143, built modules unchanged, no database left\n`);
+}
+/**
+ * Timeout-path control: an owned copy runs its first mutant with no signal, and its owner kills the whole process group
+ * as soon as the copy's suite child has a database of its own. The copy cannot clean up; its owner must.
+ */
+async function timeoutControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: "none" }, { killMidSuite: true });
+  assert.deepEqual([child.timedOut, child.signal, child.killReason], [true, "SIGKILL", "mid-suite"], `the timeout path: the copy was killed by its owner mid-suite\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^CHILD s[0-9a-f]{11} starts$/m, "the timeout path: the suite child had started");
+  assert.doesNotMatch(child.stdout, /^CLEANUP /m, "the timeout path: the copy never ran its own cleanup");
+  assert.deepEqual(child.mutatedAtEnd, [fileURLToPath(mutations[0][3])], "the timeout path: the copy left its mutant written, and the owner put it back");
+  assert.ok(child.leftAtEnd.length > 0, "the timeout path: the killed suite left databases, and the owner swept them");
+  assert.deepEqual(harnessFiles.map(sha), before, "the timeout path: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.startsWith(`cdlt_${child.scope}`)), [], "the timeout path: nothing is left under the copy's scope");
+  process.stdout.write(`CONTROL a copy killed mid-suite: process group gone, ${child.mutatedAtEnd.length} module restored, ${child.leftAtEnd.length} database(s) swept by its owner\n`);
+}
+
+/**
+ * Unrelated-names control: while an owned copy runs (stopped at its CREATE point), databases that another worker could
+ * own appear on the server: another copy's control template and suite database, and an unscoped run's template. The
+ * owner's cleanup must leave every one of them; this control then drops them itself, on every path.
+ */
+function unrelatedControl() { return track(unrelatedControlOnce()); }
+async function unrelatedControlOnce() {
+  checkpoint();
+  const seen = {};
+  const copy = ownedHarness({ CDLT_MUT_INTERRUPT: "create" }, {}, seen);
+  let other;
+  do other = `s${randomBytes(4).toString("hex")}`; while (other === seen.scope);
+  const foreign = [`cdlt_inflight_template_${other}${randomBytes(2).toString("hex").slice(0, 3)}`,
+    `cdlt_inflight_template_r${randomBytes(5).toString("hex")}`, `cdlt_${other}abc_1_foreign`];
+  for (const name of foreign) pending.templates.add(name);
+  const admin = boundedClient();
+  // Every name whose CREATE was sent, recorded before it is sent: a read timeout can fire although the server commits
+  // the CREATE. `made` holds the ones that answered, for the assertion.
+  const attempted = [];
+  const made = [];
+  const dropFailures = [];
+  let failure, setupIdentity;
+  try {
+    let child, copyError;
+    try {
+      await admin.connect();
+      // The setup backend's identity, so teardown terminates that backend and never another that reused its pid.
+      setupIdentity = (await admin.query("SELECT pid, backend_start::text AS started FROM pg_stat_activity WHERE pid = pg_backend_pid()")).rows[0];
+      for (const name of foreign) {
+        checkpoint();
+        attempted.push(name);
+        try { await admin.query(`CREATE DATABASE "${name}"`); } catch (error) {
+          // 42P04: the name already exists, so this run did not create it and its teardown must never drop it. Any other
+          // failure (a read timeout included) keeps the name: the server may have committed the CREATE.
+          if (error?.code === "42P04") attempted.splice(attempted.indexOf(name), 1);
+          throw error;
+        }
+        made.push(name);
+      }
+    } finally {
+      // The copy is always waited for, so its cleanup has run before anything is checked or dropped.
+      try { child = await copy; } catch (error) { copyError = error; }
+    }
+    if (copyError) throw copyError;
+    assert.equal(child.status, 143, `unrelated names: the copy was interrupted at create\n${child.stdout}${child.stderr}`);
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [foreign]);
+    assert.deepEqual(rows.map((r) => r.datname), [...made].sort(), "unrelated names: the owner's cleanup left every database it does not own");
+    assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "unrelated names: nothing is left under the copy's own scope");
+    process.stdout.write(`CONTROL another worker's ${made.length} databases and templates, made while a copy ran, are left by its owner's cleanup\n`);
+  } catch (error) { failure = error; } finally {
+    // Teardown: end the setup connection's backend first (a CREATE whose read timed out may still be running there),
+    // then drop every attempted name, each on its own, on a fresh connection. Every failure is named and raised below.
+    try { await closeClient(admin, "the control's admin connection"); } catch (error) { dropFailures.push(error.message); }
+    if (attempted.length) {
+      // Ending the setup backend runs on a connection of its own. If it fails or times out, the drops do not queue
+      // behind it: they run on a second connection, closed in a finally of its own.
+      let terminated = true;
+      if (setupIdentity) {
+        const ender = boundedClient(process.env.DATABASE_URL, { application_name: "cdlt_fixture_end" });
+        try {
+          await ender.connect();
+          let left = 1;
+          for (let i = 0; i < 200 && left > 0; i++) {
+            ({ rowCount: left } = await ender.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND backend_start::text = $2",
+              [setupIdentity.pid, setupIdentity.started]));
+            if (left > 0) await sleep(25);
+          }
+          if (left > 0) { terminated = false; dropFailures.push(`the setup backend ${setupIdentity.pid} did not end`); }
+        } catch (error) { terminated = false; dropFailures.push(`termination of the setup backend ${setupIdentity.pid}: ${error.message}`); } finally {
+          try { await closeClient(ender, "the setup-backend termination connection"); } catch (error) { dropFailures.push(error.message); }
+        }
+      }
+      const fresh = boundedClient(process.env.DATABASE_URL, { application_name: "cdlt_fixture_drop" });
+      try {
+        await fresh.connect();
+        for (const name of attempted) {
+          try { await fresh.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); } catch (error) { dropFailures.push(`drop of fixture ${name}: ${error.message}`); }
+        }
+      } catch (error) { dropFailures.push(`fixture drop connection${terminated ? "" : " (after a failed termination)"}: ${error.message}`); } finally {
+        try { await closeClient(fresh, "the fixture drop connection"); } catch (error) { dropFailures.push(error.message); }
+      }
+    }
+  }
+  // A drop failure is added to the control's own failure, never put in its place.
+  if (dropFailures.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...dropFailures]);
+  if (failure) throw failure;
+}
+/**
+ * Observation-failure control: the owner's wait on a copy fails once the copy's suite child has started. The owner must
+ * still end the copy's group, restore the modules and sweep the scope before it raises the failure.
+ */
+async function observeFailureControl() {
+  const before = harnessFiles.map(sha);
+  const seen = {};
+  await assert.rejects(ownedHarness({ CDLT_MUT_INTERRUPT: "none" }, { failObserve: true }, seen), (error) => /^Error: control: the observation of the copy fails$/.test(String(expectedRejection(error))),
+    "observation failure: the failure itself is raised, with no cleanup failure beside it");
+  assert.deepEqual(harnessFiles.map(sha), before, "observation failure: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "observation failure: nothing is left under the copy's scope");
+  process.stdout.write("CONTROL a failed observation of a copy still ends it, restores the modules and sweeps its scope\n");
+}
+
+/**
+ * Stalled-probe control: the owner's database probe never answers once the copy's suite child has started, and the copy
+ * lingers after its run (CDLT_MUT_LINGER), so only the deadline can end the wait. The deadline must kill the group and
+ * release the watch, so the cleanup runs: group gone, modules byte-identical, nothing left under the scope.
+ */
+async function stalledProbeControl() {
+  const before = harnessFiles.map(sha);
+  const started = Date.now();
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: "none", CDLT_MUT_LINGER: "1" }, { killMidSuite: true, probeStalls: true, timeoutMs: 8_000 });
+  assert.deepEqual([child.timedOut, child.signal, child.killReason], [true, "SIGKILL", "deadline"], `a stalled probe: the deadline killed the copy\n${child.stdout}${child.stderr}`);
+  assert.ok(Date.now() - started < 30_000, "a stalled probe: the owner's cleanup came soon after the deadline");
+  assert.equal(groupAlive(child.pid), false, "a stalled probe: the copy's whole process group is gone");
+  assert.deepEqual(harnessFiles.map(sha), before, "a stalled probe: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(child.scope)), [], "a stalled probe: nothing is left under the copy's scope");
+  process.stdout.write("CONTROL a probe that never answers: the deadline still reached the cleanup (group gone, modules unchanged, scope swept)\n");
+}
+
+/**
+ * Stalled-close control: a harness connection whose `end()` never finishes, as at a server that stalls during teardown.
+ * closeClient must give up within its 5 s bound, destroy the socket and throw a named teardown error.
+ */
+async function stalledCloseControl() {
+  checkpoint();
+  const client = boundedClient();
+  await client.connect();
+  const realEnd = client.end.bind(client);
+  client.end = () => new Promise(() => {});
+  const started = Date.now();
+  try {
+    await assert.rejects(closeClient(client, "the control's connection"), /^Error: teardown: the control's connection did not close within 5 s; its socket was destroyed$/,
+      "a stalled close: a named teardown error");
+    assert.ok(Date.now() - started < 8_000, "a stalled close: it gave up within its bound");
+    assert.equal(client.connection.stream.destroyed, true, "a stalled close: the socket was destroyed");
+  } finally { await Promise.race([realEnd().catch(() => {}), sleep(1_000)]); }
+  process.stdout.write("CONTROL a connection whose close stalls is given up after 5 s, its socket destroyed, with a named teardown error\n");
+}
+
+/**
+ * Failed-inventory control: a copy is killed mid-suite with a database of its own, and the owner's inventory before the
+ * sweep fails. The scoped sweep must still run and the verification must find nothing, so the only failure raised is
+ * the named inventory failure.
+ */
+async function failedInventoryControl() {
+  const before = harnessFiles.map(sha);
+  const seen = {};
+  await assert.rejects(ownedHarness({ CDLT_MUT_INTERRUPT: "none" }, { killMidSuite: true, inventoryFails: true }, seen),
+    (error) => {
+      expectedRejection(error);
+      assert.ok(error instanceof CleanupError, `a failed inventory: a cleanup failure is raised, not ${error}`);
+      assert.deepEqual(error.failures, [`inventory of scope ${seen.scope}: control: the first inventory fails`], "a failed inventory: the inventory failure is the only one; the sweep and the verification succeeded");
+      return true;
+    });
+  assert.deepEqual(harnessFiles.map(sha), before, "a failed inventory: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "a failed inventory: the scoped sweep still left nothing");
+  process.stdout.write("CONTROL a failed inventory before the sweep: the scoped sweep and its verification still ran, nothing left\n");
+}
+
+/**
+ * Stalled-close-on-stop control: a copy starts a nested copy whose close never comes, then gets SIGTERM. Its stop
+ * handler ends the nested group and must start the same 5 s post-kill bound as a local kill: the copy exits 1 within
+ * seconds (not at the nested run's 10-minute deadline), names the unclosed copy, and the nested scope is swept.
+ */
+async function stalledCloseOnStopControl() {
+  const before = harnessFiles.map(sha);
+  const started = Date.now();
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: "stopclose" }, { timeoutMs: 90_000 });
+  const nested = /^NESTED (s[0-9a-f]{8})$/m.exec(child.stdout)?.[1];
+  assert.ok(nested, `a stalled close on stop: the nested copy started\n${child.stdout}${child.stderr}`);
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 1], `a stalled close on stop: the copy stopped by itself and exits 1\n${child.stdout}${child.stderr}`);
+  assert.ok(Date.now() - started < 60_000, "a stalled close on stop: the stop reached the post-kill bound, not the run's deadline");
+  assert.match(child.stdout, /^CLEANUP FAILED after SIGTERM: .*did not close within 5 s of SIGKILL/m, "a stalled close on stop: the unclosed copy is a named failure");
+  assert.deepEqual(harnessFiles.map(sha), before, "a stalled close on stop: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(nested) || n.includes(child.scope)), [], "a stalled close on stop: nothing is left under either scope");
+  process.stdout.write(`CONTROL a stop while a copy never closes: the 5 s post-kill bound applied, failed shutdown named, exit 1 after ${Math.round((Date.now() - started) / 1000)} s\n`);
+}
+
+/**
+ * Nested-copy control: a copy owns a nested copy of its own (a detached group and scope of its own). Once the nested
+ * copy has a suite database, the owner kills only the copy's group, as a SIGKILL of the copy alone would. The owner's
+ * cleanup must still end the nested copy's group and sweep its scope, from the OWNED line the copy reported.
+ */
+async function nestedCopyControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: "nested" }, { killOnNested: true, timeoutMs: 90_000 });
+  assert.equal(child.owned.length, 1, `a nested copy: the copy reported the copy it owns\n${child.stdout}${child.stderr}`);
+  const [[pgid, { scope: owned }]] = child.owned;
+  assert.deepEqual([child.timedOut, child.signal, child.killReason], [true, "SIGKILL", "nested-database"], "a nested copy: the owner killed the copy's own group on seeing the nested database, not at the deadline");
+  assert.equal(groupAlive(pgid), false, "a nested copy: the owned copy's process group is gone too");
+  assert.deepEqual(harnessFiles.map(sha), before, "a nested copy: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(owned) || n.includes(child.scope)), [], "a nested copy: nothing is left under either scope");
+  process.stdout.write("CONTROL a copy killed while it owns a nested copy: the owner ended the nested group and swept its scope\n");
+}
+
+/**
+ * Spawn-window control: a copy spawns a nested copy (which runs a mutant and lingers) and is killed before it reports
+ * the nested group, as by a stop of its owner inside the old spawn-to-report window. The owner's cleanup must still end
+ * the nested copy and its suite child by lineage, put back the module the nested copy mutated, and sweep the reserved
+ * scope.
+ */
+async function spawnWindowControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: "spawnwindow" }, { killOnSpawned: true, timeoutMs: 90_000 });
+  assert.deepEqual([child.timedOut, child.signal, child.killReason], [true, "SIGKILL", "spawned"], `a spawn-window kill: the owner killed the copy on seeing the spawn, not at the deadline\n${child.stdout}${child.stderr}`);
+  assert.equal(child.owned.length, 0, "a spawn-window kill: the copy never reported the nested group");
+  assert.equal(child.reserved.length, 1, "a spawn-window kill: the copy had reserved the nested scope before the spawn");
+  const [nested] = child.reserved;
+  assert.deepEqual(lineageProcesses(nested), { found: [], unknown: [] }, "a spawn-window kill: nothing runs, or is unknown, under the nested scope");
+  assert.deepEqual(harnessFiles.map(sha), before, "a spawn-window kill: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(nested) || n.includes(child.scope)), [], "a spawn-window kill: nothing is left under either scope");
+  process.stdout.write("CONTROL a copy killed between spawning a nested copy and reporting it: the owner ended it by lineage and swept its scope\n");
+}
+
+/**
+ * Reservation-delivery control: a copy reserves a nested scope and SIGKILLs itself in the same turn, before any spawn.
+ * Its owner must still read the reservation (it was written into the pipe synchronously) and sweep that scope.
+ */
+async function reservationDeliveredControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: "reservekill" }, { timeoutMs: 60_000 });
+  assert.deepEqual([child.timedOut, child.signal], [false, "SIGKILL"], `reservation delivery: the copy killed itself\n${child.stdout}${child.stderr}`);
+  assert.equal(child.reserved.length, 1, "reservation delivery: the reservation reached the owner although the copy died right after it");
+  assert.deepEqual(harnessFiles.map(sha), before, "reservation delivery: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(child.reserved[0]) || n.includes(child.scope)), [], "reservation delivery: nothing is left under either scope");
+  process.stdout.write("CONTROL a copy killed right after reserving a nested scope: the reservation still reached its owner\n");
+}
+/**
+ * Discovery controls: descendant discovery fails closed. With no readable process table, or a process of this user
+ * whose environ cannot be read, endLineage never reports the scope as gone, and an owner whose discovery is unavailable
+ * raises a named failure instead of a clean shutdown (after restoring the modules and sweeping its own scope).
+ */
+async function discoveryFailsClosedControl() {
+  checkpoint();
+  const missing = await endLineage("s00000000", "/nonexistent-proc-root");
+  assert.equal(missing.gone, false, "discovery: no process table is never clean");
+  assert.match(missing.unknown.join("\n"), /\/nonexistent-proc-root cannot be listed \(ENOENT\): descendants cannot be found/, "discovery: the missing table is named");
+  const root = mkdtempSync(`${tmpdir()}/cdlt-proc-`);
+  try {
+    const uid = process.getuid?.() ?? 0;
+    mkdirSync(`${root}/424242/environ`, { recursive: true }); // a directory: reading it fails with EISDIR, not ENOENT
+    writeFileSync(`${root}/424242/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    // A start time after this process's own (taken from the real table), so it could be a descendant.
+    const own = readFileSync("/proc/self/stat", "utf8");
+    const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+    const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+    mkdirSync(`${root}/self`);
+    writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+    writeFileSync(`${root}/424242/stat`, statOf(424242, ownStart + 1n));
+    const unreadable = await endLineage("s00000000", root);
+    assert.equal(unreadable.gone, false, "discovery: a process whose environ cannot be read is never clean");
+    assert.deepEqual(unreadable.unknown, ["process 424242 cannot be checked (EISDIR)"], "discovery: the unreadable process is named");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+  const before = harnessFiles.map(sha);
+  const seen = {};
+  await assert.rejects(ownedHarness({ CDLT_MUT_INTERRUPT: "write" }, { procRoot: "/nonexistent-proc-root" }, seen), (error) => {
+    expectedRejection(error);
+    assert.ok(error instanceof CleanupError, `discovery: a cleanup failure is raised, not ${error}`);
+    assert.match(error.failures.join("\n"), /^descendant discovery under scope s[0-9a-f]{8} is unavailable: \/nonexistent-proc-root cannot be listed/m, "discovery: the owner names the unavailable discovery");
+    return true;
+  });
+  assert.deepEqual(harnessFiles.map(sha), before, "discovery: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.includes(seen.scope)), [], "discovery: the owner still swept its own scope");
+  process.stdout.write("CONTROL descendant discovery fails closed: no process table, or an unreadable environ, is never a clean shutdown\n");
+}
+
+/**
+ * Known-survivor control: a copy is killed mid-suite with its mutant still written and its suite database alive, and the
+ * owner's discovery then sees a process under the copy's scope that outlives every SIGKILL round. (It is a fake process
+ * table with one same-user, later-started process whose lineage names the scope; its pid does not exist, so no kill
+ * ends it.) The owner must name the survivor and hold back the restore and every sweep: the module stays mutated and
+ * the database stays. The control itself then puts the module back and sweeps the scope.
+ */
+function knownSurvivorControl() { return track(knownSurvivorControlOnce()); }
+async function knownSurvivorControlOnce() {
+  checkpoint();
+  const originals = harnessFiles.map((f) => readFileSync(f));
+  const before = harnessFiles.map(sha);
+  const roots = [];
+  const fakeTable = (scope) => {
+    const root = mkdtempSync(`${tmpdir()}/cdlt-proc-`);
+    roots.push(root);
+    const own = readFileSync("/proc/self/stat", "utf8");
+    const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+    const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+    const uid = process.getuid?.() ?? 0;
+    mkdirSync(`${root}/self`);
+    writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+    mkdirSync(`${root}/4999999`);
+    writeFileSync(`${root}/4999999/stat`, statOf(4999999, ownStart + 1n));
+    writeFileSync(`${root}/4999999/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    writeFileSync(`${root}/4999999/environ`, `CDLT_MUT_LINEAGE=${scope}\0CDLT_MUT_SCOPE=${scope}\0`);
+    return root;
+  };
+  const seen = {};
+  try {
+    // The fake survivor's pid is above any pid_max (at most 2^22), and its signals go to a recorder, never the kernel:
+    // nothing real can be hit. The real cleanup in the finally below uses real signals.
+    const signalled = new Set();
+    await assert.rejects(ownedHarness({ CDLT_MUT_INTERRUPT: "none" }, { killMidSuite: true, procRoot: fakeTable, signal: (pid) => { signalled.add(pid); } }, seen), (error) => {
+      expectedRejection(error);
+      assert.ok(error instanceof CleanupError, `known survivor: a cleanup failure is raised, not ${error}`);
+      assert.deepEqual(error.failures, [`known live processes under scope ${seen.scope} after SIGKILL: process 4999999; restore and sweeps held back`],
+        "known survivor: the survivor is the only failure, named, with the hold");
+      return true;
+    });
+    assert.deepEqual([...signalled], [4999999], "known survivor: the fake survivor was signalled through the recorder only");
+    assert.notDeepEqual(harnessFiles.map(sha), before, "known survivor: the copy's mutant was not restored while the survivor was live");
+    assert.ok((await harnessDatabases()).some((n) => n.startsWith(`cdlt_${seen.scope}`)), "known survivor: the copy's scope was not swept while the survivor was live");
+    process.stdout.write("CONTROL a known live process under a copy's scope: the restore and sweeps were held back, and the survivor is named\n");
+  } finally {
+    // The control's own cleanup. First the real process table must show nothing left under the copy's scope (the copy
+    // and its suite child carry its lineage); only then are the modules put back and the scope swept. If a real
+    // process survived, only the fake table is removed and the control fails with that survivor named.
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+    const real = seen.scope ? await endLineage(seen.scope) : { gone: true, left: [], unknown: [] };
+    if (!real.gone) throw new Error(`known survivor: a real process under scope ${seen.scope} is not shown gone (${[...real.left.map((p) => `process ${p}`), ...real.unknown].join(", ")}); modules and databases left in place`);
+    harnessFiles.forEach((f, i) => { if (!readFileSync(f).equals(originals[i])) writeFileSync(f, originals[i]); });
+    if (seen.scope) await dropRunDatabases(seen.scope);
+  }
+  assert.deepEqual(harnessFiles.map(sha), before, "known survivor: the control put every built module back");
+}
+
+/**
+ * Prerequisites, checked before any module is mutated or any database created: Linux with a readable procfs. Descendant
+ * discovery reads /proc (its listing and /proc/self/stat), and without it every cleanup would fail closed; so a host
+ * without it is refused at once, with a named error, instead of failing every control.
+ */
+function preflight() {
+  const missing = [];
+  if (process.platform !== "linux") missing.push(`Linux (this is ${process.platform})`);
+  try { if (!readdirSync("/proc").some((n) => /^\d+$/.test(n))) missing.push("a /proc listing with processes"); } catch (error) { missing.push(`a listable /proc (${error?.code ?? error?.message})`); }
+  try {
+    const stat = readFileSync("/proc/self/stat", "utf8");
+    if (!/^\d+$/.test(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? "")) missing.push("a /proc/self/stat with a start time");
+  } catch (error) { missing.push(`a readable /proc/self/stat (${error?.code ?? error?.message})`); }
+  if (missing.length) {
+    process.stderr.write(`PREREQUISITE missing for the organization snapshots mutation harness: ${missing.join("; ")}. Nothing was mutated or created.\n`);
+    process.exit(2);
+  }
+}
+
+/**
+ * Identity controls, on fake process tables with a signal recorder (no real signal is sent): a tracked descendant whose
+ * pid is reused by an unrelated process after the first signal is dropped and never signalled again; one whose identity
+ * becomes unreadable is unknown, so the scope is never reported gone.
+ */
+function identityControl() { return track(identityControlOnce()); }
+async function identityControlOnce() {
+  checkpoint();
+  const own = readFileSync("/proc/self/stat", "utf8");
+  const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+  const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+  const uid = process.getuid?.() ?? 0;
+  const table = (scope) => {
+    const root = mkdtempSync(`${tmpdir()}/cdlt-proc-`);
+    mkdirSync(`${root}/self`);
+    writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+    mkdirSync(`${root}/4999998`);
+    writeFileSync(`${root}/4999998/stat`, statOf(4999998, ownStart + 1n));
+    writeFileSync(`${root}/4999998/status`, `Name:\tx\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    writeFileSync(`${root}/4999998/environ`, `CDLT_MUT_LINEAGE=${scope}\0`);
+    return root;
+  };
+  const reusedRoot = table("s0000000a");
+  const unreadableRoot = table("s0000000b");
+  try {
+    const reusedSignals = [];
+    const reused = await endLineage("s0000000a", reusedRoot, (pid) => {
+      reusedSignals.push(pid);
+      // The descendant ends and an unrelated process (no lineage, a later start) takes its pid.
+      writeFileSync(`${reusedRoot}/4999998/stat`, statOf(4999998, ownStart + 99n));
+      writeFileSync(`${reusedRoot}/4999998/environ`, "PATH=/usr/bin\0");
+    });
+    assert.deepEqual([reused.gone, reusedSignals], [true, [4999998]], "identity: a reused pid is dropped and signalled only once, before the reuse");
+    const unreadable = await endLineage("s0000000b", unreadableRoot, () => {
+      // The identity can no longer be read (a directory where the stat was: EISDIR).
+      rmSync(`${unreadableRoot}/4999998/stat`, { force: true });
+      mkdirSync(`${unreadableRoot}/4999998/stat`, { recursive: true });
+    });
+    assert.equal(unreadable.gone, false, "identity: an unreadable identity is never gone");
+    assert.ok(unreadable.unknown.some((u) => /^process 4999998(: its identity)? cannot be checked/.test(u)), `identity: the unreadable process is named\n${unreadable.unknown.join("\n")}`);
+  } finally {
+    rmSync(reusedRoot, { recursive: true, force: true });
+    rmSync(unreadableRoot, { recursive: true, force: true });
+  }
+  process.stdout.write("CONTROL process identity: a reused pid is never signalled again, and an unreadable identity blocks the cleanup\n");
+}
+
+/**
+ * Forged-ownership controls: a copy relays an OWNED record for group 4999997 (above any pid_max) whose RETIRED never
+ * arrives, with the leader start time 12345. The owner reads a fake process table and signals through a recorder only.
+ * Where 4999997's leader now has another start time (the id was reused), the owner drops the group and never signals
+ * it; where its identity cannot be read, it never signals it either and fails closed with the group named.
+ */
+async function forgedOwnershipControl() {
+  checkpoint();
+  const own = readFileSync("/proc/self/stat", "utf8");
+  const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+  const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+  const roots = [];
+  const table = (unreadable) => () => {
+    const root = mkdtempSync(`${tmpdir()}/cdlt-proc-`);
+    roots.push(root);
+    mkdirSync(`${root}/self`);
+    writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+    if (unreadable) mkdirSync(`${root}/4999997/stat`, { recursive: true });
+    else { mkdirSync(`${root}/4999997`); writeFileSync(`${root}/4999997/stat`, statOf(4999997, 99999)); }
+    return root;
+  };
+  const forge = { CDLT_MUT_INTERRUPT: "forgeowned", CDLT_MUT_FORGE: "OWNED 4999997 s0000000c 12345" };
+  const before = harnessFiles.map(sha);
+  try {
+    const reusedSignals = [];
+    const reused = await ownedHarness(forge, { procRoot: table(false), groupSignal: (g) => reusedSignals.push(g) });
+    assert.ok(reused.owned.some(([g, { start }]) => g === 4999997 && start === "12345"), `forged ownership: the relayed record arrived\n${reused.stdout}${reused.stderr}`);
+    assert.deepEqual(reusedSignals, [], "forged ownership: a group whose leader is now another process is never signalled");
+    const unknownSignals = [];
+    await assert.rejects(ownedHarness(forge, { procRoot: table(true), groupSignal: (g) => unknownSignals.push(g) }), (error) => {
+      expectedRejection(error);
+      assert.ok(error instanceof CleanupError, `forged ownership: a cleanup failure is raised, not ${error}`);
+      // The same unreadable entry also makes the lineage scan unavailable: both are fail-closed failures, nothing else.
+      assert.deepEqual(error.failures.filter((f) => !/^descendant discovery under scope s[0-9a-f]{8} is unavailable: process 4999997 cannot be checked \(EISDIR\)$/.test(f)),
+        ["ownership of owned process groups 4999997 cannot be checked; no signal is sent to them while it cannot be"], "forged ownership: the unverifiable group is named, and nothing else fails");
+      return true;
+    });
+    assert.deepEqual(unknownSignals, [], "forged ownership: a group whose ownership cannot be checked is never signalled");
+    assert.deepEqual(harnessFiles.map(sha), before, "forged ownership: every built module is byte-identical to before");
+  } finally { for (const root of roots) rmSync(root, { recursive: true, force: true }); }
+  process.stdout.write("CONTROL a relayed group never retired: a reused id is never signalled, and an unverifiable one fails closed unsignalled\n");
+}
+
+/**
+ * Live-group controls on a real process: a detached Node timer (its own group G, signalled only by this control's own
+ * cleanup) is relayed by a copy as an OWNED group that never retires. The owner reads a fake process table and signals
+ * through a recorder, so the kernel never sees a harness signal for G. Where G's leader identity turns unreadable after
+ * the first signal, and where G's leader is gone from the table while G still has a live member, the owner keeps G as a
+ * known survivor: the failure names it, and restore and sweeps are held back.
+ */
+function liveGroupControl() { return track(liveGroupControlOnce()); }
+async function liveGroupControlOnce() {
+  checkpoint();
+  const originals = harnessFiles.map((f) => readFileSync(f));
+  const before = harnessFiles.map(sha);
+  const own = readFileSync("/proc/self/stat", "utf8");
+  const ownStart = BigInt(own.slice(own.lastIndexOf(")") + 2).split(" ")[19]);
+  const statOf = (pid, start) => `${pid} (x) S 1 ${pid} ${pid} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+  // The sleeper is this Node binary with a timer (no external `sleep` needed); its pid is used only once it has started.
+  const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { detached: true, stdio: "ignore" });
+  const started = await new Promise((resolve) => { sleeper.once("spawn", () => resolve(true)); sleeper.once("error", () => resolve(false)); });
+  const g = sleeper.pid;
+  const start = String(ownStart + 1n);
+  const roots = [];
+  // Both copies' seen objects outlive the try: the finally collects every scope a copy acquired, even when its
+  // assertion failed.
+  const unknownSeen = {};
+  const goneSeen = {};
+  const lateSeen = {};
+  let lateGroup;
+  const discovery = /^descendant discovery under scope s[0-9a-f]{8} is unavailable: process \d+(: its identity)? cannot be checked \(EISDIR\)(, process \d+(: its identity)? cannot be checked \(EISDIR\))*$/;
+  try {
+    assert.ok(started && Number.isInteger(g) && groupState(g) === "alive", "live group: the sleeper started and its group is running");
+    const forge = { CDLT_MUT_INTERRUPT: "forgeowned", CDLT_MUT_FORGE: `OWNED ${g} s0000000d ${start}` };
+    // Unreadable after the first signal: the recorder replaces the leader's stat with a directory (EISDIR).
+    const unknownSignals = [];
+    await assert.rejects(ownedHarness(forge, {
+      procRoot: () => {
+        const root = mkdtempSync(`${tmpdir()}/cdlt-proc-`);
+        roots.push(root);
+        mkdirSync(`${root}/self`);
+        writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+        mkdirSync(`${root}/${g}`);
+        writeFileSync(`${root}/${g}/stat`, statOf(g, start));
+        return root;
+      },
+      groupSignal: (pgid) => {
+        unknownSignals.push(pgid);
+        const root = roots.at(-1);
+        rmSync(`${root}/${pgid}/stat`, { force: true });
+        mkdirSync(`${root}/${pgid}/stat`, { recursive: true });
+      },
+    }, unknownSeen), (error) => {
+      expectedRejection(error);
+      assert.ok(error instanceof CleanupError, `live group, unreadable: a cleanup failure is raised, not ${error}`);
+      assert.deepEqual(error.failures.filter((f) => !discovery.test(f)), [
+        `ownership of owned process groups ${g} cannot be checked; no signal is sent to them while it cannot be`,
+        `known live processes under scope ${unknownSeen.scope} after SIGKILL: process group ${g} of unknown ownership; restore and sweeps held back`,
+      ], "live group, unreadable: the live group is kept as a survivor of unknown ownership, with the hold");
+      return true;
+    });
+    assert.deepEqual(unknownSignals, [g], "live group, unreadable: signalled once while its identity matched, never after");
+    assert.equal(groupState(g), "alive", "live group, unreadable: the sleeper was never really signalled");
+    // Leader gone, member live: the fake table has no entry for G, while the real G still runs.
+    const goneSignals = [];
+    await assert.rejects(ownedHarness(forge, {
+      procRoot: () => {
+        const root = mkdtempSync(`${tmpdir()}/cdlt-proc-`);
+        roots.push(root);
+        mkdirSync(`${root}/self`);
+        writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+        return root;
+      },
+      groupSignal: (pgid) => goneSignals.push(pgid),
+    }, goneSeen), (error) => {
+      expectedRejection(error);
+      assert.ok(error instanceof CleanupError, `live group, leader gone: a cleanup failure is raised, not ${error}`);
+      assert.deepEqual(error.failures, [
+        `known live processes under scope ${goneSeen.scope} after SIGKILL: owned process group ${g} (its leader is gone, live members remain); restore and sweeps held back`,
+      ], "live group, leader gone: the group with live members is kept as a survivor, with the hold, and nothing else fails");
+      return true;
+    });
+    assert.deepEqual(goneSignals, [], "live group, leader gone: the group is never signalled");
+    assert.equal(groupState(g), "alive", "live group, leader gone: the sleeper was never really signalled");
+    // Leader gone, members still exiting: the fake table has no leader, and the real group ends 300 ms after the owner
+    // starts judging it (as members killed by lineage are reaped late on a loaded runner). The bounded wait sees the group
+    // go, so nothing is named and nothing is held back.
+    const late = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { detached: true, stdio: "ignore" });
+    lateGroup = await new Promise((resolve) => { late.once("spawn", () => resolve(late.pid)); late.once("error", () => resolve(undefined)); });
+    assert.ok(Number.isInteger(lateGroup) && groupState(lateGroup) === "alive", "late exit: the second sleeper started");
+    const lateForge = Object.fromEntries(Object.entries(forge).map(([k, v]) => [k, v.replace(`OWNED ${g} `, `OWNED ${lateGroup} `)]));
+    const lateSignals = [];
+    let lateTimer;
+    try {
+      await ownedHarness(lateForge, {
+        procRoot: () => {
+          const root = mkdtempSync(`${tmpdir()}/cdlt-proc-`);
+          roots.push(root);
+          mkdirSync(`${root}/self`);
+          writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
+          lateTimer = setTimeout(() => { try { process.kill(-lateGroup, "SIGKILL"); } catch { /* already gone */ } }, 300);
+          return root;
+        },
+        groupSignal: (pgid) => lateSignals.push(pgid),
+      }, lateSeen);
+    } finally { clearTimeout(lateTimer); }
+    assert.deepEqual(lateSignals, [], "late exit: the group is never signalled by the owner");
+    assert.equal(groupState(lateGroup), "gone", "late exit: the group did end within the wait");
+    process.stdout.write("CONTROL a relayed group still live: an unreadable identity or a gone leader keeps it a survivor, and restore and sweeps are held back; members that end within the wait are not\n");
+  } finally {
+    // The control's own cleanup: end the sleeper (its own group, by the pid this control spawned), confirm each copy's
+    // lineage is gone on the real process table, and only then put modules back and sweep the copies' scopes.
+    const scopes = [unknownSeen.scope, goneSeen.scope, lateSeen.scope].filter(Boolean);
+    if (Number.isInteger(lateGroup)) {
+      try { process.kill(-lateGroup, "SIGKILL"); } catch { /* already gone */ }
+      for (let i = 0; i < 200 && groupAlive(lateGroup); i++) await sleep(25);
+    }
+    if (started && Number.isInteger(g)) {
+      try { process.kill(-g, "SIGKILL"); } catch { /* already gone */ }
+      for (let i = 0; i < 200 && groupAlive(g); i++) await sleep(25);
+    }
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+    const left = [];
+    if (started && Number.isInteger(g) && groupAlive(g)) left.push(`process group ${g} (${groupState(g)})`);
+    for (const scope of scopes) {
+      const real = await endLineage(scope);
+      if (!real.gone) left.push(...real.left.map((p) => `process ${p}`), ...real.unknown);
+    }
+    if (left.length) throw new Error(`live group: real processes are not shown gone (${left.join(", ")}); modules and databases left in place`);
+    harnessFiles.forEach((f, i) => { if (!readFileSync(f).equals(originals[i])) writeFileSync(f, originals[i]); });
+    for (const scope of scopes) await dropRunDatabases(scope);
+  }
+  assert.deepEqual(harnessFiles.map(sha), before, "live group: the control put every built module back");
+}
+
+async function main() {
+preflight();
+if (INTERRUPT) {
+  assert.ok(["write", "create", "child", "expected", "stopclose", "nested", "spawnwindow", "reservekill", "forgeowned", "none"].includes(INTERRUPT), `CDLT_MUT_INTERRUPT must be write, create, child, expected, stopclose, nested, spawnwindow, reservekill, forgeowned or none, not ${INTERRUPT}`);
+  if (INTERRUPT === "create") await inFlightControl({}, {});
+  else if (INTERRUPT === "forgeowned") {
+    // This copy relays an OWNED record for a group whose RETIRED never comes (CDLT_MUT_FORGE), beside a real nested
+    // copy, then ends cleanly.
+    await ownedHarness({ CDLT_MUT_INTERRUPT: "write" }, { forgeOwned: process.env.CDLT_MUT_FORGE }, {});
+    process.exit(0);
+  } else if (INTERRUPT === "reservekill") {
+    // This copy reserves a nested scope and is killed by SIGKILL at once, before anything is spawned under it.
+    await ownedHarness({ CDLT_MUT_INTERRUPT: "none" }, { killAfterReserve: true }, {});
+  } else if (INTERRUPT === "spawnwindow") {
+    // A nested copy that lingers, and this copy stops right after spawning it, before it reports the nested group.
+    await ownedHarness({ CDLT_MUT_INTERRUPT: "none", CDLT_MUT_LINGER: "1" }, { holdAfterSpawn: true }, {}).catch(() => {});
+    await sleep(60_000);
+  } else if (INTERRUPT === "nested") {
+    // A nested copy that runs its first mutant and lingers; this copy waits on it, until its owner kills this copy.
+    await ownedHarness({ CDLT_MUT_INTERRUPT: "none", CDLT_MUT_LINGER: "1" }, {}, {}).catch(() => {});
+    await sleep(60_000);
+  } else if (INTERRUPT === "stopclose") {
+    // A nested copy whose close never comes, then a stop: the stop must reach the 5 s post-kill bound, not the run's
+    // 10-minute deadline, and report the unclosed copy as a failed shutdown.
+    const seen = {};
+    const nested = ownedHarness({ CDLT_MUT_INTERRUPT: "none", CDLT_MUT_LINGER: "1" }, { closeStalls: true }, seen);
+    process.stdout.write(`NESTED ${seen.scope}\n`);
+    await sleep(1_500);
+    process.kill(process.pid, "SIGTERM");
+    await nested.catch(() => {});
+    await sleep(60_000);
+  } else if (INTERRUPT === "expected") {
+    // A control's expected, asserted rejection first; a signal after it must still find a clean stop (exit 143).
+    await assert.rejects(inFlightControl({ failAfterObserve: true }, {}), (error) => /control: injected failure after the CREATE was seen in flight/.test(String(expectedRejection(error))));
+    interruptAt("expected");
+    await sleep(60_000);
+  }
+  else {
+    const [, , pattern, file, from, to] = mutations[0];
+    await mutate(file, from, to, () => run(pattern));
+    // The stalled-probe control's copy outlives its owner's deadline.
+    if (process.env.CDLT_MUT_LINGER) await sleep(60_000);
+  }
+  throw new Error(`the run was not interrupted at ${INTERRUPT}`);
+}
+const passed = {};
+await inFlightControl({}, passed);
+await assertNothingLeft(passed, "control");
+process.stdout.write("CONTROL a child killed during its CREATE DATABASE leaves no database\n");
+// The failure path: the control first sees the real CREATE in flight, then fails on purpose. It must still confirm the
+// child's exit, sweep its run and drop its template.
+const failed = {};
+await assert.rejects(inFlightControl({ failAfterObserve: true }, failed), (error) => /control: injected failure after the CREATE was seen in flight/.test(String(expectedRejection(error))), "failed control: it fails where injected");
+assert.equal(failed.observed, true, "failed control: the real CREATE was in flight before the failure");
+await assertNothingLeft(failed, "failed control");
+process.stdout.write("CONTROL a control that fails after seeing the CREATE in flight leaves no child, database, connection or template\n");
+
+const baseline = await run();
+assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
+assert.match(baseline.stdout, new RegExp(`^# pass ${JOURNEYS.length}$`, "m"));
+// Each journey passes on its own, unmutated, so no mutant is counted as killed for state an earlier journey left behind.
+for (const journey of JOURNEYS) {
+  const alone = await run(journey);
+  assert.deepEqual([alone.error, alone.signal, alone.status], [undefined, null, 0], `${journey} passes alone\n${alone.stdout}${alone.stderr}`);
+  assert.match(alone.stdout, /^# pass 1$/m, `${journey} runs exactly one test alone`);
+  process.stdout.write(`ALONE ${journey} passes on its own\n`);
+}
+// Harness check: a suite whose setup fails (before() throws) fails the named test as a hook failure. That must not
+// count as a kill.
+const control = await mutate(suiteUrl, 'assert.ok(URL, "DATABASE_URL is required for the contact delta journeys");', 'throw new Error("control: setup fails");', () => run("CONTACT_DELTA_PROMOTED_CHANGED"));
+assert.notEqual(control.status, 0, "the broken setup fails the run");
+assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken setup is reported as a hook failure");
+assert.notEqual(verdict(control, "CONTACT_DELTA_PROMOTED_CHANGED", CHANGED), "killed", "a setup failure is never counted as a kill");
+process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control, "CONTACT_DELTA_PROMOTED_CHANGED", CHANGED).split("\n")[0]}\n`);
+
+// Interruption controls: a signal just before the mutant is written, just before the in-flight control's CREATE DATABASE,
+// and just before a suite child starts.
+for (const point of ["write", "create", "child", "expected"]) await interruptionControl(point);
+// Timeout-path control: a copy killed with its suite mid-journey is cleaned up by its owner.
+await timeoutControl();
+// Ownership controls: another worker's names survive an owner's cleanup, and a failed observation still cleans up.
+await unrelatedControl();
+await observeFailureControl();
+await stalledProbeControl();
+await stalledCloseControl();
+await stalledCloseOnStopControl();
+await nestedCopyControl();
+await spawnWindowControl();
+await reservationDeliveredControl();
+await discoveryFailsClosedControl();
+await knownSurvivorControl();
+await identityControl();
+await forgedOwnershipControl();
+await liveGroupControl();
+await failedInventoryControl();
+// Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
+// line naming the failed sweep), never as a clean interruption.
+{
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ CDLT_MUT_INTERRUPT: "child", CDLT_MUT_FAIL_SWEEP: "1" });
+  const started = /^CHILD (s[0-9a-f]{11}) starts$/m.exec(child.stdout)?.[1];
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 1], `a failed sweep: exits 1, not 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, "a failed sweep: the signal is acknowledged");
+  assert.doesNotMatch(child.stdout, /^CLEANUP verified/m, "a failed sweep: the cleanup is not reported as verified");
+  assert.match(child.stdout, new RegExp(`^CLEANUP FAILED after SIGTERM: sweep of run ${started}: control: the sweep fails$`, "m"),
+    "a failed sweep: the line names the run whose sweep failed");
+  assert.deepEqual(child.mutatedAtEnd, [], "a failed sweep: the copy itself restored the built modules");
+  assert.deepEqual(harnessFiles.map(sha), before, "a failed sweep: the built modules are byte-identical to before");
+  process.stdout.write("CONTROL a sweep that fails during an interruption is reported as failed (exit 1), not as clean\n");
+}
+
+for (const [name, expected, pattern, file, from, to] of mutations) {
+  const result = await mutate(file, from, to, () => run(pattern));
+  const outcome = verdict(result, pattern, expected);
+  assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
+  process.stdout.write(`KILLED ${name} -> ${pattern}: ${expected}\n`);
+}
+const restored = await run();
+assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
+process.stdout.write(`${mutations.length}/${mutations.length} contact delta mutations killed\n`);
+}
+main().catch((error) => {
+  // Once stopping, the handler owns the exit; any other failure is the harness's own.
+  if (pending.stopping) return;
+  console.error(error);
+  process.exit(1);
+});
