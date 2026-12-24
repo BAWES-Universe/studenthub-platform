@@ -58,6 +58,39 @@ const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls
 const { runDatabaseName, dropRunDatabase, databaseExists } = await import(pathToFileURL(path.join(root, "packages/db/test/helpers/owned-run-database.mjs")).href);
 process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bounded: 10 s to connect, 30 s a statement)
 
+// The database step's probes for a run without ownership evidence. The step waits at most SETTLE_MS for them in all
+// (ownedDatabaseStep), so each probe's own client waits fit well inside it: PROBE_MS to connect, PROBE_MS for the
+// query, and PROBE_MS to close before the socket is destroyed.
+// Both probes only read server-wide catalogs, so they connect to the maintenance database `postgres` on the same server,
+// as dropRunDatabase does: an unavailable run or base database cannot turn an answerable question into "unknown".
+const SETTLE_MS = 10_000, PROBE_MS = 2_000;
+const maintenanceUrl = (() => { const u = new URL(base); u.pathname = "/postgres"; return u.toString(); })();
+const probeQuery = async (text, values) => {
+  const client = new pg.Client({ connectionString: maintenanceUrl, connectionTimeoutMillis: PROBE_MS, query_timeout: PROBE_MS });
+  client.on("error", () => undefined);
+  try {
+    await client.connect();
+    return (await client.query(text, values)).rows;
+  } finally {
+    let timer;
+    const ended = await Promise.race([client.end().then(() => true, () => true), new Promise((resolve) => { timer = setTimeout(() => resolve(false), PROBE_MS); })]);
+    clearTimeout(timer);
+    if (!ended) client.connection?.stream?.destroy();
+  }
+};
+// Whether a backend is still running exactly `CREATE DATABASE "<name>"`, the statement isolatedImportDatabase sends.
+// Compared with strpos, never LIKE (where `_` is a wildcard), and only on active backends.
+// pg_stat_activity shows a backend's query only while track_activities is on. When it is off here, "no such backend"
+// would prove nothing, so the probe throws and the step reports the state as unknown and leaves the name alone.
+// (A backend that turned it off in its own session cannot be seen at all; isolatedImportDatabase does not do that.)
+const creatingBackend = async (database) => {
+  const statement = `CREATE DATABASE "${database}"`;
+  const rows = await probeQuery("SELECT current_setting('track_activities') AS tracking, (SELECT count(*)::int FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND strpos(query, $1) = 1 AND length(rtrim(query, ' ;')) = length($1)) AS n", [statement]);
+  if (rows[0].tracking !== "on") throw new Error(`track_activities is ${rows[0].tracking}, so a running CREATE cannot be seen`);
+  return rows[0].n > 0;
+};
+const catalogHas = async (database) => (await probeQuery("SELECT 1 FROM pg_database WHERE datname = $1", [database])).length === 1;
+
 const runProcesses = (database) => {
   const needle = `\0COMMS_BROWSER_RUN_DATABASE=${database}\0`;
   const found = [];
@@ -93,9 +126,10 @@ const cleanupFor = (database, marker) => onceCleanup({
   processes: () => reapRun(database),
   database: ownedDatabaseStep(database, {
     owned: () => { try { return readFileSync(marker, "utf8") === database; } catch { return false; } },
-    exists: () => databaseExists(database),
+    exists: () => catalogHas(database),
+    creating: () => creatingBackend(database),
     drop: () => dropRunDatabase(database),
-  }),
+  }, SETTLE_MS),
 }, CLEANUP_STEP_MS);
 
 // A SIGINT or SIGTERM to the supervisor stops the run it is running too, through that same cleanup, and exits 130 or
@@ -125,7 +159,7 @@ const control = async (name) => {
   current = cleanup;
   const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database, COMMS_BROWSER_RUN_DATABASE_OWNED: ownedMarker };
   delete env.DATABASE_URL; // set above for this process only; the runners read COMMS_BROWSER_DATABASE_URL
-  if (process.env.COMMS_BROWSER_DATABASE_URL === undefined) env.COMMS_BROWSER_DATABASE_URL = base;
+  env.COMMS_BROWSER_DATABASE_URL = base; // the URL checked above, also when the variable was set but empty
   const child = spawn(process.execPath, ["--import", preload, `tools/browser-acceptance/comms-${name}.mjs`], {
     cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true, env,
   });
