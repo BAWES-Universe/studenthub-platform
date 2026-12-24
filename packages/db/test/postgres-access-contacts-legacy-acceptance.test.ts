@@ -152,7 +152,7 @@ before(async () => {
   // A mutation harness names each child run (A3LEG_RUN), so its cleanup finds this run's database and no other.
   const run = process.env.A3LEG_RUN;
   if (run !== undefined && !/^(?:r[0-9a-f]{10}|s[0-9a-f]{11})$/.test(run)) throw Error("A3LEG_RUN is not a harness run token");
-  db = await ownDatabase(run ?? "a3leg", (drop) => { cleanups.push(drop); }, "a3leg_acceptance_");
+  db = await ownDatabase(run ?? "a3leg", (drop) => { cleanups.push(drop); }, "a3leg_");
   pool = db.pool;
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });

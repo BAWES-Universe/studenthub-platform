@@ -276,7 +276,7 @@ async function dropRunDatabases(token) {
       }
       if (left > 0) throw new Error(`a backend of run ${run} did not end`);
       const ledger = readLedger(run);
-      try { await dropRecordedDatabases(client, ledger); } catch (error) { problems.push(`run ${run}: ${error.message}`); }
+      try { await dropRecordedDatabases(client, ledger, `cdlt_${run}_`); } catch (error) { problems.push(`run ${run}: ${error.message}`); }
       // The drops are checked, not assumed: no database the ledger records as created is left.
       const { rows: remaining } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [ledger.created]);
       if (remaining.length) problems.push(`recorded databases left under run ${run}: ${remaining.map((r) => r.datname).join(", ")}`);
@@ -919,7 +919,8 @@ async function ownershipControlOnce() {
   checkpoint();
   const token = `r${randomBytes(5).toString("hex")}`, name = (n) => `cdlt_${token}_ctl_${n}_${randomBytes(6).toString("hex")}`;
   const own = name(1), unowned = name(2), uncommitted = name(3), orphan = name(5), neighbour = `cdlt_${token}0_1_other`;
-  const fixtures = [own, unowned, uncommitted, orphan, neighbour];
+  const validRun = `r${randomBytes(5).toString("hex")}`, validOwn = `cdlt_${validRun}_ctl_7_${randomBytes(6).toString("hex")}`, validStray = `cdlt_${validRun}_ctl_8_${randomBytes(6).toString("hex")}`;
+  const fixtures = [own, unowned, uncommitted, orphan, neighbour, validOwn, validStray];
   const bad = `CREATED ${name(4)}" WITH (FORCE); DROP DATABASE "${neighbour}`;
   for (const d of fixtures) pending.templates.add(d);
   let failure;
@@ -928,16 +929,27 @@ async function ownershipControlOnce() {
     const admin = boundedClient();
     await admin.connect();
     try {
-      for (const d of fixtures) { checkpoint(); await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`); }
-      const listed = async () => (await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
-      assert.deepEqual(await listed(), [...fixtures].sort(), "ownership: every fixture exists before the sweep");
+      for (const d of [own, unowned, uncommitted, orphan, neighbour]) { checkpoint(); await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`); }
+      const listed = async () => (await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, unowned, uncommitted, orphan, neighbour]])).rows.map((r) => r.datname);
+      assert.deepEqual(await listed(), [own, unowned, uncommitted, orphan, neighbour].sort(), "ownership: every fixture exists before the sweep");
       await assert.rejects(dropRunDatabases(token), (error) => {
         assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "ownership: the uncommitted intent is reported");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "ownership: the malformed line is reported");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "ownership: a record with no intent before it is reported");
+        assert.ok(error.message.includes(`${unowned} is under the run's prefix with no ledger record, so it is left untouched`), "ownership: the unrecorded database under the run's prefix is reported");
         return true;
       }, "ownership: a sweep with ambiguous entries fails, naming each");
       assert.deepEqual(await listed(), [unowned, uncommitted, orphan, neighbour].sort(), "ownership: the sweep dropped only its recorded database; the unrecorded one under its own prefix survives");
+      // An otherwise valid ledger: the run's own recorded database is dropped, and an unrecorded one under its exact
+      // prefix is still reported by name and left in place, so such a sweep never passes silently.
+      writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
+      for (const d of [validOwn, validStray]) { checkpoint(); await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`); }
+      await assert.rejects(dropRunDatabases(validRun), (error) => {
+        assert.equal(error.message, `run ${validRun}: ${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "ownership: a valid ledger's sweep names the unrecorded database, and only it");
+        return true;
+      }, "ownership: a sweep that finds an unrecorded database under its prefix fails");
+      const validLeft = (await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]])).rows.map((r) => r.datname);
+      assert.deepEqual(validLeft, [validStray], "ownership: with a valid ledger, the recorded database is dropped and the unrecorded one survives");
     } finally { await closeClient(admin, "the ownership control's connection"); }
   } catch (error) { failure = error; }
   // Teardown: every drop, the ledger's removal and the close are attempted, each failure named.
@@ -951,12 +963,12 @@ async function ownershipControlOnce() {
   } catch (error) { teardown.push(error.message); } finally {
     try { await closeClient(client, "the ownership control's teardown connection"); } catch (error) { teardown.push(error.message); }
   }
-  try { rmSync(ledgerOf(token), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); }
+  for (const r of [token, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
   if (!teardown.length) for (const d of fixtures) pending.templates.delete(d);
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown]);
   if (failure) throw failure;
-  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix, an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
+  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
 }
 /**
  * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point`, must exit 143 having put

@@ -64,29 +64,30 @@ assert.ok(base, "DATABASE_URL is required");
  * and ten hex digits) and a ledger file (RESTORE_DRILL_LEDGER) in a directory this harness made. The suite records
  * `INTENT <name>` before every database it creates or hands to the drill, and `CREATED <name>` once a CREATE of its own
  * has committed. After the child, the sweep drops exactly the recorded, well-formed names of that run (its own database
- * restore_drill_x4_<pid>_..., its fixtures x4drill_<label>_<pid>_..._restore_check), quoted as identifiers. A name with no
- * record, a malformed line, and an intent whose database exists with no record that its CREATE committed (a drill's
- * scratch copy in a killed child) are left untouched, and the run fails naming each. So does the spaced, quoted source of
+ * x4drill_<run>_<pid>_..., its fixtures x4drill_<run>_<label>_<pid>_..._restore_check), quoted as identifiers. A name with
+ * no record (any database under the run's prefix x4drill_<run>_ that the ledger does not account for), a malformed line,
+ * and an intent whose database exists with no record that its CREATE committed (a drill's scratch copy in a killed
+ * child) are left untouched, and the run fails naming each. So does the spaced, quoted source of
  * X4_DRILL_CONNECTION_EDGES (exactly "x4drill o'q <pid>"), which no ledger line can carry: it is checked by its exact
  * name, never dropped here.
  */
 const LEDGER_DIR = mkdtempSync(`${tmpdir()}/x4drill-ledger-`);
 process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
 const ledgerOf = (run) => `${LEDGER_DIR}/${run}.ledger`;
-const OWN = (pid) => new RegExp(`^(?:restore_drill_x4_${pid}_[0-9a-f]{12}|x4drill_[a-z]+_${pid}_[0-9a-f]{8}_restore_check)$`);
+const OWN = (run, pid) => new RegExp(`^x4drill_${run}_(?:${pid}_[0-9a-f]{12}|[a-z]+_${pid}_[0-9a-f]{8}_restore_check)$`);
 const adminClient = () => { const url = new URL(base); url.pathname = "/postgres"; return new pg.Client({ connectionString: url.toString() }); };
 /**
  * Drops what one run's ledger records as created and still exists, and returns how many that were. Throws naming every
  * ambiguous entry, and a spaced source the child left.
  */
 async function sweep(run, pid) {
-  const ledger = readRunLedger(ledgerOf(run), OWN(pid));
+  const ledger = readRunLedger(ledgerOf(run), OWN(run, pid));
   const admin = adminClient();
   await admin.connect();
   try {
     const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1)", [ledger.created]);
     const problems = [];
-    try { await dropRecordedDatabases(admin, ledger); } catch (error) { problems.push(error.message); }
+    try { await dropRecordedDatabases(admin, ledger, `x4drill_${run}_`); } catch (error) { problems.push(error.message); }
     const odd = `x4drill o'q ${pid}`;
     if ((await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [odd])).rowCount) problems.push(`${JSON.stringify(odd)} is left; no ledger records it, so it is left untouched`);
     if (problems.length) throw new Error(`sweep of run ${run}: ${problems.join("; ")}`);
@@ -111,31 +112,45 @@ async function run(pattern, module) {
 {
   const fake = 2147480000 + Math.floor(Math.random() * 3000);
   const runName = `r${randomBytes(5).toString("hex")}`;
-  const name = (label) => `x4drill_${label}_${fake}_${randomBytes(4).toString("hex")}_restore_check`;
-  const own = name("own"), unowned = name("unowned"), uncommitted = name("uncommitted"), orphan = name("orphan"), neighbour = `x4drill_other_${fake}1_${randomBytes(4).toString("hex")}_restore_check`;
+  const name = (label, run = runName, pid = fake) => `x4drill_${run}_${label}_${pid}_${randomBytes(4).toString("hex")}_restore_check`;
+  const own = name("own"), unowned = name("unrec"), uncommitted = name("uncom"), orphan = name("orph"), neighbour = `x4drill_${runName}0_other_${fake}_${randomBytes(4).toString("hex")}_restore_check`;
   const odd = `x4drill o'q ${fake}`;
-  const fixtures = [own, unowned, uncommitted, orphan, neighbour, odd];
+  const first = [own, unowned, uncommitted, orphan, neighbour, odd];
+  // The valid-ledger run has a pid of its own, so the spaced source above is not its business.
+  const validRun = `r${randomBytes(5).toString("hex")}`, validPid = fake + 3000, validOwn = name("own", validRun, validPid), validStray = name("stray", validRun, validPid);
+  const fixtures = [...first, validOwn, validStray];
   const bad = `CREATED ${name("bad")}" WITH (FORCE); DROP DATABASE "${neighbour}`;
   const admin = adminClient();
   await admin.connect();
   try {
     writeFileSync(ledgerOf(runName), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
-    for (const d of fixtures) await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`);
+    for (const d of first) await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`);
     await assert.rejects(sweep(runName, fake), (error) => {
-      assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "the uncommitted intent is reported");
+      assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), `the uncommitted intent is reported: ${error.message}`);
       assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
       assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "a record with no intent before it is reported");
       assert.ok(error.message.includes(`${JSON.stringify(odd)} is left; no ledger records it`), "the spaced source is reported");
+      assert.ok(error.message.includes(`${unowned} is under the run's prefix with no ledger record, so it is left untouched`), "the unrecorded database under the run's prefix is reported");
       return true;
     }, "a sweep with ambiguous entries fails, naming each");
-    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures]);
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [first]);
     assert.deepEqual(rows.map((r) => r.datname), [unowned, uncommitted, orphan, neighbour, odd].sort(), "the sweep dropped only its recorded database; the unrecorded one of the run's own shape survives");
+    // An otherwise valid ledger: the recorded database is dropped, and an unrecorded one under the run's exact prefix is
+    // still named and left in place, so such a sweep never passes silently.
+    writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
+    for (const d of [validOwn, validStray]) await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`);
+    await assert.rejects(sweep(validRun, validPid), (error) => {
+      assert.equal(error.message, `sweep of run ${validRun}: ${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
+      return true;
+    }, "a sweep that finds an unrecorded database under its prefix fails");
+    const { rows: validLeft } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]]);
+    assert.deepEqual(validLeft.map((r) => r.datname), [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
   } finally {
     for (const d of fixtures) await admin.query(`DROP DATABASE IF EXISTS ${admin.escapeIdentifier(d)} WITH (FORCE)`).catch(() => undefined);
-    rmSync(ledgerOf(runName), { force: true });
+    for (const r of [runName, validRun]) rmSync(ledgerOf(r), { force: true });
     await admin.end();
   }
-  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database of the run's shape, an uncommitted intent, a record with no intent, a malformed line and the spaced source are left untouched and reported\n");
+  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent, a record with no intent, a malformed line and the spaced source are left untouched and reported\n");
 }
 
 const baseline = await run();

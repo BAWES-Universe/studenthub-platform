@@ -12,7 +12,7 @@ import { PostgresAuthzStore } from "@studenthub/db";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // X-4 restore drill on a synthetic database of the suite's own (helpers/isolated-import-database, prefix
-// restore_drill_): every migration and a few synthetic people, organizations, grants and their audit rows. The drill
+// x4drill_<run>_, where <run> is RESTORE_DRILL_RUN or local): every migration and a few synthetic people, organizations, grants and their audit rows. The drill
 // dumps it with pg_dump, restores the archive into a fresh scratch database, and compares the copy. The journeys show
 // that an untouched copy passes; that a copy with a table dropped, a row deleted, or a row changed (same counts) fails,
 // each named; that refused targets and a failed dump create nothing; and that no report or error carries the password or
@@ -42,9 +42,12 @@ const scratches: string[] = [];
  * it and leaves it. Run directly, nothing is recorded.
  */
 const LEDGER = process.env.RESTORE_DRILL_LEDGER;
-if (LEDGER !== undefined && (!/^r[0-9a-f]{10}$/.test(process.env.RESTORE_DRILL_RUN ?? "") || path.basename(LEDGER) !== `${process.env.RESTORE_DRILL_RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RESTORE_DRILL_LEDGER is not this run's ledger");
+/** The run's name: the harness's (`r` and ten hex digits), or `local`. Every database the suite names starts `x4drill_<run>_`. */
+const RUN = process.env.RESTORE_DRILL_RUN ?? "local";
+if (!/^(?:r[0-9a-f]{10}|local)$/.test(RUN)) throw new Error("RESTORE_DRILL_RUN is not a harness run name");
+if (LEDGER !== undefined && (RUN === "local" || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RESTORE_DRILL_LEDGER is not this run's ledger");
 const record = (line: string) => { if (LEDGER) appendFileSync(LEDGER, `${line}\n`); };
-const scratch = (label: string) => { const name = `x4drill_${label}_${process.pid}_${randomBytes(4).toString("hex")}_restore_check`; record(`INTENT ${name}`); scratches.push(name); return name; };
+const scratch = (label: string) => { const name = `x4drill_${RUN}_${label}_${process.pid}_${randomBytes(4).toString("hex")}_restore_check`; record(`INTENT ${name}`); scratches.push(name); return name; };
 /** Creates a database whose name `scratch` recorded, and records that its CREATE committed. */
 async function createRecorded(name: string): Promise<void> {
   await admin.query(`CREATE DATABASE "${name}"`);
@@ -70,9 +73,9 @@ function resolveClient(serverMajor: number): DrillClient {
 before(async () => {
   if (!URL_) throw new Error("DATABASE_URL is required to run the db suite");
   // The drop is registered the moment the database exists, before anything else can fail.
-  const own = `restore_drill_x4_${process.pid}_${randomBytes(6).toString("hex")}`;
+  const own = `x4drill_${RUN}_${process.pid}_${randomBytes(6).toString("hex")}`;
   record(`INTENT ${own}`);
-  db = await isolatedImportDatabase(URL_, "x4", (drop) => { dropDb = drop; }, "restore_drill_", LEDGER ? own : undefined, (created) => record(`CREATED ${created}`));
+  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => record(`CREATED ${created}`));
   const adminUrl = new URL(URL_); adminUrl.pathname = "/postgres";
   admin = new pg.Pool({ connectionString: adminUrl.toString(), max: 1 });
   admin.on("error", () => undefined);

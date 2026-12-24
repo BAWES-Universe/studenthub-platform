@@ -96,10 +96,10 @@ if (process.env.ORGSNAP_MUT_LEDGER_DIR === undefined) {
 }
 const ledgerOf = (token) => `${LEDGER_DIR}/${token}.ledger`;
 /**
- * A run's ledger, checked against the run's exact naming: a suite database (`orgsnap_acceptance_<token>_[<label>_]<pid>_<12 hex>`),
- * the in-flight control child's (`orgsnap_acceptance_<token>_<pid>_inflight`) and the control template (`orgsnap_inflight_template_<token>`).
+ * A run's ledger, checked against the run's exact naming: a suite database (`orgsnap_<token>_[<label>_]<pid>_<12 hex>`),
+ * the in-flight control child's (`orgsnap_<token>_<pid>_inflight`) and the control template (`orgsnap_inflight_template_<token>`).
  */
-const readLedger = (token) => readRunLedger(ledgerOf(token), new RegExp(`^(?:orgsnap_acceptance_${token}_(?:[a-z0-9]{1,12}_)?[0-9]{1,10}_(?:[0-9a-f]{12}|inflight)|orgsnap_inflight_template_${token})$`));
+const readLedger = (token) => readRunLedger(ledgerOf(token), new RegExp(`^(?:orgsnap_${token}_(?:[a-z0-9]{1,12}_)?[0-9]{1,10}_(?:[0-9a-f]{12}|inflight)|orgsnap_inflight_template_${token})$`));
 /** The run tokens under a scope (`s` and eight hex digits) that have a ledger in this harness's ledger directory. */
 const ledgerTokens = (scope) => readdirSync(LEDGER_DIR).map((file) => new RegExp(`^(${scope}[0-9a-f]{3})\\.ledger$`).exec(file)?.[1]).filter(Boolean).sort();
 /** The names among `names` that a ledger of a run under `scope` records as created: positive evidence, never a prefix. */
@@ -173,7 +173,7 @@ async function stop(signal) {
   try {
     if (armed && readFileSync(armed.file, "utf8") !== armed.original) pending.failures.push(`${armed.file.pathname} is still mutated`);
     const names = await harnessDatabases();
-    const left = names.filter((name) => [...pending.runNames].some((run) => name.startsWith(`orgsnap_acceptance_${run}`)) || pending.templates.has(name));
+    const left = names.filter((name) => [...pending.runNames].some((run) => name.startsWith(`orgsnap_${run}`)) || pending.templates.has(name));
     if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
   } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
   const failures = allFailures();
@@ -190,7 +190,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop
  * One child run of the suite. The suite file runs as the child itself, not under `--test`: a `--test` runner runs it in a
  * grandchild, which outlives a runner killed by the timeout and could still make a database after the drop below. Its
  * tests run one at a time, in order. Each child gets a run token of its own (`ORGSNAP_RUN`, `r` and 10 random hex digits):
- * the suite names its database `orgsnap_acceptance_<token>_<pid>_<random>`, and every connection the child opens carries
+ * the suite names its database `orgsnap_<token>_<pid>_<random>`, and every connection the child opens carries
  * the application name `orgsnap_<token>` (PGAPPNAME). The suite drops its database in its after hook, which a child killed
  * by the timeout never runs; so whatever is left under this child's token afterwards is its own and is dropped here.
  * Nothing under any other token or name is touched, even from a run on another host whose child had the same pid.
@@ -257,7 +257,7 @@ async function dropRunDatabases(token) {
       }
       if (left > 0) throw new Error(`a backend of run ${run} did not end`);
       const ledger = readLedger(run);
-      try { await dropRecordedDatabases(client, ledger); } catch (error) { problems.push(`run ${run}: ${error.message}`); }
+      try { await dropRecordedDatabases(client, ledger, `orgsnap_${run}_`); } catch (error) { problems.push(`run ${run}: ${error.message}`); }
       // The drops are checked, not assumed: no database the ledger records as created is left.
       const { rows: remaining } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [ledger.created]);
       if (remaining.length) problems.push(`recorded databases left under run ${run}: ${remaining.map((r) => r.datname).join(", ")}`);
@@ -376,14 +376,14 @@ async function inFlightControlOnce({ failAfterObserve = false } = {}, seen = {})
       // It gives up on its own after 60 s, so even a child nothing kills does not run on.
       const script = 'const pg = require("pg"); const idle = new pg.Client({ connectionString: process.env.DATABASE_URL }); idle.on("error", () => {}); idle.connect().catch(() => {}); '
         + 'const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); c.on("error", () => {}); '
-        + 'require("fs").appendFileSync(process.env.ORGSNAP_LEDGER, `INTENT orgsnap_acceptance_${process.env.ORGSNAP_RUN}_${process.pid}_inflight\\n`); '
-        + 'c.connect().then(() => c.query(`CREATE DATABASE "orgsnap_acceptance_${process.env.ORGSNAP_RUN}_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setTimeout(() => process.exit(0), 60_000);';
+        + 'require("fs").appendFileSync(process.env.ORGSNAP_LEDGER, `INTENT orgsnap_${process.env.ORGSNAP_RUN}_${process.pid}_inflight\\n`); '
+        + 'c.connect().then(() => c.query(`CREATE DATABASE "orgsnap_${process.env.ORGSNAP_RUN}_${process.pid}_inflight" TEMPLATE "${process.env.TEMPLATE}"`)).catch(() => {}); setTimeout(() => process.exit(0), 60_000);';
       child = spawn(process.execPath, ["-e", script], { env: runEnv(token, { TEMPLATE: template }), stdio: "ignore" });
       // Only 'exit' confirms the child is gone; an 'error' (a failed spawn or a refused kill) is recorded, never taken as an exit.
       exited = new Promise((resolve) => { child.once("exit", resolve); });
       child.on("error", (error) => { seen.childError = error; });
       seen.pid = child.pid;
-      const name = `orgsnap_acceptance_${token}_${child.pid}_inflight`;
+      const name = `orgsnap_${token}_${child.pid}_inflight`;
       let waiting = 0;
       for (let i = 0; i < 200 && waiting === 0; i++) {
         await sleep(10);
@@ -426,10 +426,10 @@ async function assertNothingLeft(seen, label) {
   await client.connect();
   try {
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname = $2",
-      [`orgsnap\\_acceptance\\_${seen.token}\\_%`, seen.template]);
+      [`orgsnap\\_${seen.token}\\_%`, seen.template]);
     assert.deepEqual(rows, [], `${label}: no database or template is left`);
     const { rowCount } = await client.query("SELECT 1 FROM pg_stat_activity WHERE (application_name = $1 OR query LIKE $2) AND pid <> pg_backend_pid()",
-      [`orgsnap_${seen.token}`, `CREATE DATABASE "orgsnap\\_acceptance\\_${seen.token}\\_%`]);
+      [`orgsnap_${seen.token}`, `CREATE DATABASE "orgsnap\\_${seen.token}\\_%`]);
     assert.equal(rowCount, 0, `${label}: no connection or CREATE DATABASE of the run is left`);
   } finally { await closeClient(client); }
 }
@@ -439,7 +439,7 @@ async function harnessDatabases() {
   const client = boundedClient();
   await client.connect();
   try {
-    return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'orgsnap\\_acceptance\\_%' OR datname LIKE 'orgsnap\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
+    return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'orgsnap\\_%' OR datname LIKE 'orgsnap\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
   } finally { await closeClient(client); }
 }
 const harnessFiles = [page, store, mapping, suiteUrl];
@@ -852,7 +852,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   }
   // What the copy left: suite databases and control templates under its scope, and nothing else (another worker's
   // databases and templates never carry this scope).
-  const leftover = async () => (await harnessDatabases()).filter((n) => n.startsWith(`orgsnap_acceptance_${scope}`) || n.startsWith(`orgsnap_inflight_template_${scope}`));
+  const leftover = async () => (await harnessDatabases()).filter((n) => n.startsWith(`orgsnap_${scope}`) || n.startsWith(`orgsnap_inflight_template_${scope}`));
   let leftAtEnd = [];
   if (quiet) {
     // The child is gone and the scope is known, so the inventory, the sweep and the verification each run on their own:
@@ -872,7 +872,7 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   for (const owned of descendantsGone) {
     try { await dropRunDatabases(owned); } catch (error) { failures.push(`sweep of owned scope ${owned}: ${error.message}`); }
     try {
-      const after = (await harnessDatabases()).filter((n) => n.startsWith(`orgsnap_acceptance_${owned}`) || n.startsWith(`orgsnap_inflight_template_${owned}`));
+      const after = (await harnessDatabases()).filter((n) => n.startsWith(`orgsnap_${owned}`) || n.startsWith(`orgsnap_inflight_template_${owned}`));
       if (after.length) failures.push(`databases left under owned scope ${owned}: ${after.join(", ")}`);
     } catch (error) { failures.push(`verification of owned scope ${owned}: ${error.message}`); }
   }
@@ -891,9 +891,10 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
 function ownershipControl() { return track(ownershipControlOnce()); }
 async function ownershipControlOnce() {
   checkpoint();
-  const token = `r${randomBytes(5).toString("hex")}`, name = (n) => `orgsnap_acceptance_${token}_ctl_${n}_${randomBytes(6).toString("hex")}`;
-  const own = name(1), unowned = name(2), uncommitted = name(3), orphan = name(5), neighbour = `orgsnap_acceptance_${token}0_1_other`;
-  const fixtures = [own, unowned, uncommitted, orphan, neighbour];
+  const token = `r${randomBytes(5).toString("hex")}`, name = (n) => `orgsnap_${token}_ctl_${n}_${randomBytes(6).toString("hex")}`;
+  const own = name(1), unowned = name(2), uncommitted = name(3), orphan = name(5), neighbour = `orgsnap_${token}0_1_other`;
+  const validRun = `r${randomBytes(5).toString("hex")}`, validOwn = `orgsnap_${validRun}_ctl_7_${randomBytes(6).toString("hex")}`, validStray = `orgsnap_${validRun}_ctl_8_${randomBytes(6).toString("hex")}`;
+  const fixtures = [own, unowned, uncommitted, orphan, neighbour, validOwn, validStray];
   const bad = `CREATED ${name(4)}" WITH (FORCE); DROP DATABASE "${neighbour}`;
   for (const d of fixtures) pending.templates.add(d);
   let failure;
@@ -902,16 +903,27 @@ async function ownershipControlOnce() {
     const admin = boundedClient();
     await admin.connect();
     try {
-      for (const d of fixtures) { checkpoint(); await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`); }
-      const listed = async () => (await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
-      assert.deepEqual(await listed(), [...fixtures].sort(), "ownership: every fixture exists before the sweep");
+      for (const d of [own, unowned, uncommitted, orphan, neighbour]) { checkpoint(); await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`); }
+      const listed = async () => (await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[own, unowned, uncommitted, orphan, neighbour]])).rows.map((r) => r.datname);
+      assert.deepEqual(await listed(), [own, unowned, uncommitted, orphan, neighbour].sort(), "ownership: every fixture exists before the sweep");
       await assert.rejects(dropRunDatabases(token), (error) => {
         assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "ownership: the uncommitted intent is reported");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "ownership: the malformed line is reported");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "ownership: a record with no intent before it is reported");
+        assert.ok(error.message.includes(`${unowned} is under the run's prefix with no ledger record, so it is left untouched`), "ownership: the unrecorded database under the run's prefix is reported");
         return true;
       }, "ownership: a sweep with ambiguous entries fails, naming each");
       assert.deepEqual(await listed(), [unowned, uncommitted, orphan, neighbour].sort(), "ownership: the sweep dropped only its recorded database; the unrecorded one under its own prefix survives");
+      // An otherwise valid ledger: the run's own recorded database is dropped, and an unrecorded one under its exact
+      // prefix is still reported by name and left in place, so such a sweep never passes silently.
+      writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
+      for (const d of [validOwn, validStray]) { checkpoint(); await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`); }
+      await assert.rejects(dropRunDatabases(validRun), (error) => {
+        assert.equal(error.message, `run ${validRun}: ${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "ownership: a valid ledger's sweep names the unrecorded database, and only it");
+        return true;
+      }, "ownership: a sweep that finds an unrecorded database under its prefix fails");
+      const validLeft = (await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]])).rows.map((r) => r.datname);
+      assert.deepEqual(validLeft, [validStray], "ownership: with a valid ledger, the recorded database is dropped and the unrecorded one survives");
     } finally { await closeClient(admin, "the ownership control's connection"); }
   } catch (error) { failure = error; }
   // Teardown: every drop, the ledger's removal and the close are attempted, each failure named.
@@ -925,12 +937,12 @@ async function ownershipControlOnce() {
   } catch (error) { teardown.push(error.message); } finally {
     try { await closeClient(client, "the ownership control's teardown connection"); } catch (error) { teardown.push(error.message); }
   }
-  try { rmSync(ledgerOf(token), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); }
+  for (const r of [token, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
   if (!teardown.length) for (const d of fixtures) pending.templates.delete(d);
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown]);
   if (failure) throw failure;
-  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix, an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
+  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
 }
 /**
  * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point`, must exit 143 having put
@@ -961,7 +973,7 @@ async function timeoutControl() {
   assert.deepEqual(child.mutatedAtEnd, [fileURLToPath(mutations[0][3])], "the timeout path: the copy left its mutant written, and the owner put it back");
   assert.ok(child.leftAtEnd.length > 0, "the timeout path: the killed suite left databases, and the owner swept them");
   assert.deepEqual(harnessFiles.map(sha), before, "the timeout path: every built module is byte-identical to before");
-  assert.deepEqual((await harnessDatabases()).filter((n) => n.startsWith(`orgsnap_acceptance_${child.scope}`)), [], "the timeout path: nothing is left under the copy's scope");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.startsWith(`orgsnap_${child.scope}`)), [], "the timeout path: nothing is left under the copy's scope");
   process.stdout.write(`CONTROL a copy killed mid-suite: process group gone, ${child.mutatedAtEnd.length} module restored, ${child.leftAtEnd.length} database(s) swept by its owner\n`);
 }
 
@@ -978,7 +990,7 @@ async function unrelatedControlOnce() {
   let other;
   do other = `s${randomBytes(4).toString("hex")}`; while (other === seen.scope);
   const foreign = [`orgsnap_inflight_template_${other}${randomBytes(2).toString("hex").slice(0, 3)}`,
-    `orgsnap_inflight_template_r${randomBytes(5).toString("hex")}`, `orgsnap_acceptance_${other}abc_1_foreign`];
+    `orgsnap_inflight_template_r${randomBytes(5).toString("hex")}`, `orgsnap_${other}abc_1_foreign`];
   for (const name of foreign) pending.templates.add(name);
   const admin = boundedClient();
   // Every name whose CREATE was sent, recorded before it is sent: a read timeout can fire although the server commits
@@ -1272,7 +1284,7 @@ async function knownSurvivorControlOnce() {
     });
     assert.deepEqual([...signalled], [4999999], "known survivor: the fake survivor was signalled through the recorder only");
     assert.notDeepEqual(harnessFiles.map(sha), before, "known survivor: the copy's mutant was not restored while the survivor was live");
-    assert.ok((await harnessDatabases()).some((n) => n.startsWith(`orgsnap_acceptance_${seen.scope}`)), "known survivor: the copy's scope was not swept while the survivor was live");
+    assert.ok((await harnessDatabases()).some((n) => n.startsWith(`orgsnap_${seen.scope}`)), "known survivor: the copy's scope was not swept while the survivor was live");
     process.stdout.write("CONTROL a known live process under a copy's scope: the restore and sweeps were held back, and the survivor is named\n");
   } finally {
     // The control's own cleanup. First the real process table must show nothing left under the copy's scope (the copy
