@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import pg from "pg";
 import { main, postgresTarget, WRITER_LOCK_KEY, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
@@ -43,6 +43,20 @@ const URL = process.env.DATABASE_URL ?? "";
 const RUN = process.env.PROMOTE_RESTART_RUN;
 if (RUN !== undefined && !/^r[0-9a-f]{10}$/.test(RUN)) throw new Error("PROMOTE_RESTART_RUN is not a harness run name");
 const RUN_PREFIX = RUN ? `prrs_${RUN}_` : undefined;
+/**
+ * The harness's ownership ledger for this run (PROMOTE_RESTART_LEDGER, only with a run name): before each CREATE the suite appends
+ * `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops exactly the databases this
+ * run made, and nothing it merely finds under the run's prefix.
+ */
+const LEDGER = process.env.PROMOTE_RESTART_LEDGER;
+if (LEDGER !== undefined && (RUN === undefined || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("PROMOTE_RESTART_LEDGER is not this run's ledger");
+/** A database of the journey's own, recorded in the harness's ledger when there is one. */
+function ownDatabase(t: TestContext, label: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER || !RUN_PREFIX) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
+  const name = `${RUN_PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+}
 type Row = Record<string, unknown>;
 type Db = IsolatedImportDatabase;
 type Wrap = (target: WriteTarget) => WriteTarget;
@@ -220,7 +234,7 @@ type Cli = ReturnType<typeof cliOn>;
 
 /** A fresh database of its own: operator, staging marker, plan, keycheck and write, then four linked accounts. Returns the accepted write. */
 async function written(t: TestContext, label: string): Promise<{ db: Db; cli: Cli; accepted: Record<string, string> }> {
-  const db = await isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
+  const db = await ownDatabase(t, label);
   await db.pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [OPERATOR]);
   await db.pool.query("INSERT INTO legacy_import_target (environment, target_id) VALUES ('staging', $1)", [TARGET_ID]);
   const cli = cliOn(t, db);
