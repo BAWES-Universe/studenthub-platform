@@ -246,7 +246,7 @@ function readLedger(runName) {
 async function dropRunDatabases(runName) {
   if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
   const { created, uncommitted, rejected } = readLedger(runName);
-  const ambiguous = [];
+  const ambiguous = [], stray = [];
   await withClient(`the sweep of run ${runName}`, async (client) => {
     // A SIGKILL can land while the child's CREATE DATABASE is running on the server; that statement would still commit
     // after the check below. So first end every backend still running the exact CREATE of an uncommitted intent, and
@@ -263,9 +263,15 @@ async function dropRunDatabases(runName) {
     }
     for (const name of created) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`);
     if (uncommitted.length) ambiguous.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [uncommitted])).rows.map((r) => r.datname));
+    // Inventory of the run's exact prefix, for reporting only: a database there that the ledger does not account for is
+    // named in the error and left untouched (a prefix match never drops anything).
+    const known = new Set([...created, ...uncommitted]);
+    stray.push(...(await client.query("SELECT datname FROM pg_database WHERE starts_with(datname, $1) ORDER BY 1", [`lchn_${runName}_`])).rows
+      .map((r) => r.datname).filter((n) => !known.has(n)));
   });
   const problems = [...rejected.map((line) => `ledger line ${JSON.stringify(line)} rejected, nothing done for it`),
-    ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched`)];
+    ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched`),
+    ...stray.map((name) => `${name} is under the run's prefix with no ledger record, so it is left untouched`)];
   if (problems.length) throw new Error(problems.join("; "));
   return created;
 }
@@ -566,24 +572,37 @@ async function exactNameControlOnce() {
   // with no record of its CREATE committing, whose database exists. orphan: recorded as created with no intent before it.
   // neighbour: another run's prefix. A malformed line names a database the sweep must never touch.
   const own = name(1), unowned = name(2), uncommitted = name(3), orphan = name(5), neighbour = `lchn_${runName}0_other`;
-  const fixtures = [own, unowned, uncommitted, orphan, neighbour];
+  const validRun = `r${randomBytes(5).toString("hex")}`, validOwn = `lchn_${validRun}_ctl_7_${randomBytes(6).toString("hex")}`, validStray = `lchn_${validRun}_ctl_8_${randomBytes(6).toString("hex")}`;
+  const first = [own, unowned, uncommitted, orphan, neighbour], fixtures = [...first, validOwn, validStray];
   const bad = `CREATED ${name(4)}" WITH (FORCE); DROP DATABASE "${neighbour}`;
   for (const d of fixtures) pending.fixtures.add(d);
   let failure;
   try {
     writeFileSync(ledgerOf(runName), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
     await withClient("the ownership control", async (client) => {
-      for (const d of fixtures) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
-      const made = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
-      assert.deepEqual(made, [...fixtures].sort(), "every fixture exists before the sweep");
+      for (const d of first) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+      const made = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [first])).rows.map((r) => r.datname);
+      assert.deepEqual(made, [...first].sort(), "every fixture exists before the sweep");
       await assert.rejects(dropRunDatabases(runName), (error) => {
         assert.match(error.message, new RegExp(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "the uncommitted intent is reported");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "a record with no intent before it is reported");
+        assert.ok(error.message.includes(`${unowned} is under the run's prefix with no ledger record, so it is left untouched`), "the unrecorded database under the run's prefix is reported");
+        assert.ok(!error.message.includes(`${neighbour} is under`), "another run's database is not this run's to report");
         return true;
       }, "a sweep with ambiguous entries fails, naming each");
       const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
       assert.deepEqual(left, [unowned, uncommitted, orphan, neighbour].sort(), "the sweep dropped only its recorded database; the unrecorded one under its own prefix survives");
+      // An otherwise valid ledger: the run's own recorded database is dropped, and an unrecorded one under its exact
+      // prefix is still reported by name and left in place (the sweep does not pass silently).
+      writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
+      for (const d of [validOwn, validStray]) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+      await assert.rejects(dropRunDatabases(validRun), (error) => {
+        assert.equal(error.message, `${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
+        return true;
+      }, "a sweep that finds an unrecorded database under its prefix fails");
+      const validLeft = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]])).rows.map((r) => r.datname);
+      assert.deepEqual(validLeft, [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
     });
   } catch (error) { failure = error; }
   // Teardown: every drop, the ledger's removal and the close are attempted, each failure named.
@@ -595,12 +614,12 @@ async function exactNameControlOnce() {
       }
     });
   } catch (error) { teardown.push(error.message); }
-  try { rmSync(ledgerOf(runName), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); }
+  for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
   if (!teardown.length) for (const d of fixtures) pending.fixtures.delete(d);
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown], { failure });
   if (failure) throw failure;
-  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix, an uncommitted intent and malformed lines are left untouched and reported\n");
+  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent and malformed lines are left untouched and reported\n");
 }
 
 /**
