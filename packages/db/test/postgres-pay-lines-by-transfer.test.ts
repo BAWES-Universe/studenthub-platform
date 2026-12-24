@@ -16,8 +16,9 @@ import { PERSONAS, seedVolume } from "../../../tools/volume/src/seed.js";
 // on the store's own pool: every read of the lines must be an index scan on the new index, never a sequential scan.
 // PAY_TRANSFERS_PAGE_FIRST: the Finance transfers list picks its page of transfers before counting and totalling their
 // lines, so a later page reads the lines of that page's transfers only, not of every transfer it skips.
-// WRONG_HOURLY_SET_ASIDE: wrong hourly sets aside a line whose rate text is the current rate before it checks any
-// line's rate pattern, and lists exactly the lines the full check alone would.
+// WRONG_HOURLY_STORED_RATE: migration 0598 stores each line's recorded hourly rate (a generated column, by the rule the
+// list used to apply per line), the stored rate equals that rule on every line, edge cases included, and the wrong
+// hourly list and its lines never read a line's calculation JSON.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | undefined, pool: pg.Pool;
@@ -68,7 +69,7 @@ function literal(client: pg.PoolClient, value: unknown): string {
 }
 
 /** The statement's plan under a generic plan (parameters not folded in), executed; sequential scans priced out unless `seqscan`. */
-async function genericPlan(statement: Sent, i: number, seqscan = false): Promise<string> {
+async function genericPlan(statement: Sent, i: number, seqscan = false, verbose = false): Promise<string> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -76,7 +77,7 @@ async function genericPlan(statement: Sent, i: number, seqscan = false): Promise
     if (!seqscan) await client.query("SET LOCAL enable_seqscan = off");
     await client.query(`PREPARE lines_${i} AS ${statement.text}`);
     const plan = (await client.query<{ "QUERY PLAN": string }>(
-      `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE lines_${i}(${statement.values.map((v) => literal(client, v)).join(", ")})`))
+      `EXPLAIN (ANALYZE, ${verbose ? "VERBOSE, " : ""}COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE lines_${i}(${statement.values.map((v) => literal(client, v)).join(", ")})`))
       .rows.map((r) => r["QUERY PLAN"]).join("\n");
     await client.query(`DEALLOCATE lines_${i}`);
     return plan;
@@ -163,44 +164,56 @@ test("PAY_TRANSFERS_PAGE_FIRST a later page of Finance transfers counts and tota
   }
 });
 
-/** The cheap check that sets aside a line whose rate text is exactly the current rate, in the same currency. */
-const SET_ASIDE = "AND NOT (cur.currency_code = l.currency_code AND l.calculation #>> '{input,rate,candidateHourlyRate}' = cur.rate::text)";
+/** The rule the wrong hourly list applied to every line before 0598, kept here as the reference the stored rate must match. */
+const RULE = `CASE WHEN calculation #>> '{input,rate,payModel}' = 'hourly'
+  AND calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$'
+  THEN (calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END`;
 
-test("WRONG_HOURLY_SET_ASIDE wrong hourly sets aside lines at the current rate before reading any rate, and lists the same lines", async () => {
-  // Two lines at the current rate, written in ways the cheap check does not set aside: they must reach the full check
-  // and still not be listed ("1.25" equals 1.250; " 1.250" is not a well-formed rate, so it has none).
+const READS_CALCULATION = /\bcalculation\b\)?\s*(#>>|#>|->>|->|\?|@>)/;
+
+test("WRONG_HOURLY_STORED_RATE each line stores its recorded hourly rate, and wrong hourly never reads line calculations", async () => {
+  const { rows: [column] } = await pool.query<{ type: string; generated: string; expression: string | null }>(`SELECT format_type(a.atttypid, a.atttypmod) AS type,
+      a.attgenerated AS generated, pg_get_expr(d.adbin, d.adrelid) AS expression
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = 'pay_transfer_lines'::regclass AND a.attname = 'recorded_hourly_rate' AND NOT a.attisdropped`);
+  assert.deepEqual([column?.type, column?.generated], ["numeric(12,3)", "s"], "the rate is a stored generated numeric(12,3) column");
+  // Rates written in ways the rule treats differently, on lines at the usual rate (1.250): "1.25" is that rate, " 1.250"
+  // and "1.2500" are not well-formed (no rate), "1.255" keeps its third decimal, and a monthly line has no hourly rate.
+  const cases = [["1.25", "1.250"], [" 1.250", null], ["1.2500", null], ["1.255", "1.255"], ["monthly", null]] as const;
   const { rows: picked } = await pool.query<{ id: string }>(`SELECT l.id FROM pay_transfer_lines l
-      WHERE l.calculation #>> '{input,rate,candidateHourlyRate}' = '1.250' ORDER BY l.id LIMIT 2`);
-  assert.equal(picked.length, 2, "two lines at the usual rate");
+      WHERE l.calculation #>> '{input,rate,candidateHourlyRate}' = '1.250' ORDER BY l.id LIMIT ${cases.length}`);
+  assert.equal(picked.length, cases.length, "lines at the usual rate");
   const writer = await pool.connect();
   try {
     await writer.query("BEGIN");
     await writer.query("SET LOCAL session_replication_role = replica"); // past the draft-only guards, on this suite's own database
-    for (const [line, rate] of [[picked[0]!.id, "1.25"], [picked[1]!.id, " 1.250"]] as const)
-      await writer.query("UPDATE pay_transfer_lines SET calculation = jsonb_set(calculation, '{input,rate,candidateHourlyRate}', to_jsonb($2::text)) WHERE id = $1", [line, rate]);
+    for (const [k, [rate]] of cases.entries()) {
+      const set = rate === "monthly" ? "jsonb_set(calculation, '{input,rate,payModel}', '\"monthly\"')" : "jsonb_set(calculation, '{input,rate,candidateHourlyRate}', to_jsonb($2::text))";
+      await writer.query(`UPDATE pay_transfer_lines SET calculation = ${set} WHERE id = $1${rate === "monthly" ? " AND $2::text IS NOT NULL" : ""}`, [picked[k]!.id, rate]);
+    }
     await writer.query("COMMIT");
   } finally { writer.release(); }
+  const { rows: stored } = await pool.query<{ id: string; rate: string | null }>(
+    "SELECT id, recorded_hourly_rate::text AS rate FROM pay_transfer_lines WHERE id = ANY($1::text[])", [picked.map((p) => p.id)]);
+  assert.deepEqual(cases.map((_, k) => stored.find((r) => r.id === picked[k]!.id)?.rate ?? null), cases.map(([, want]) => want),
+    "the stored rate is the line's recorded rate, by the rule");
+  const { rows: [differ] } = await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM pay_transfer_lines WHERE recorded_hourly_rate IS DISTINCT FROM (${RULE})`);
+  assert.equal(differ!.n, 0, "the stored rate is the line's recorded rate, by the rule");
+
   let shown: Awaited<ReturnType<typeof finance.wrongHourly>> = null;
   const statements = (await captured(async () => { shown = await finance.wrongHourly(PERSONAS.operator, {}, 200); }))
     .filter((s) => /\bpay_contracts\b/.test(s.text));
   assert.ok(shown!.transfers.length > 0, "wrong hourly lists transfers");
   const listed = shown!.transfers.flatMap((t) => t.wrongLines.map((l) => l.lineId));
-  assert.ok(!listed.includes(picked[0]!.id) && !listed.includes(picked[1]!.id), "lines at the current rate are never listed, however the rate is written");
+  assert.ok(!listed.includes(picked[0]!.id), "a line at the current rate is never listed, however the rate is written");
+  assert.ok(listed.includes(picked[3]!.id), "a line whose rate differs in its third decimal is listed");
   assert.equal(statements.length, 2, "the list and its lines");
   let i = 300;
   for (const statement of statements) {
-    assert.equal(statement.text.split(SET_ASIDE).length - 1, 1, "the statement sets lines aside once");
-    // The same rows as the full check alone.
-    const full = { text: statement.text.replace(SET_ASIDE, ""), values: statement.values };
-    const [fast, slow] = await Promise.all([pool.query(statement.text, [...statement.values]), pool.query(full.text, [...full.values])]);
-    assert.deepEqual(fast.rows, slow.rows, "setting lines aside changes no row");
-    // The plan checks the rate text before the rate pattern, so the pattern runs only on lines not set aside.
-    const plan = await genericPlan(statement, i++, true);
-    const filters = plan.split("\n").filter((l) => /~ '\^\[0-9\]\{1,9\}/.test(l));
-    assert.ok(filters.length >= 1, `the plan checks the rate pattern\n${plan}`);
-    for (const filter of filters) {
-      const aside = filter.search(/candidateHourlyRate\}'::text\[\]\) <> \((cur\.rate|c\.candidate_hourly_rate)\)::text/);
-      assert.ok(aside >= 0 && aside < filter.indexOf("~ '^[0-9]{1,9}"), `the rate text is compared before the rate pattern runs\n${plan}`);
-    }
+    // A read is any JSON operator on the calculation (a scan's Output lists every column, which reads nothing).
+    assert.ok(!READS_CALCULATION.test(statement.text), "the statement never reads a line's calculation");
+    const plan = await genericPlan(statement, i++, true, true);
+    assert.ok(!READS_CALCULATION.test(plan), `the plan never reads a line's calculation\n${plan}`);
+    assert.match(plan, /recorded_hourly_rate/, `the plan reads the stored rate\n${plan}`);
   }
 });
