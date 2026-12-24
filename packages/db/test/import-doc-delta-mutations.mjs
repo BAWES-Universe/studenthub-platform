@@ -49,6 +49,8 @@ const store = built("packages/private-documents/src/legacy-promotion.js");
 const suiteUrl = built("packages/db/test/postgres-import-doc-delta.test.js");
 const suite = fileURLToPath(suiteUrl);
 const REPLACED = "DOC_DELTA_REPLACED", DELETED = "DOC_DELTA_DELETED", OWNER = "DOC_DELTA_OWNER", RERUN = "DOC_DELTA_RERUN";
+const RELINK = "DOC_DELTA_RELINK", HANDOFF = "DOC_DELTA_HANDOFF";
+const HELD_EARLY = "the CLI holds the pair before any staged read: it never reaches the promotion step";
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
   // What docpromote reports about documents an earlier run promoted.
@@ -57,9 +59,9 @@ const mutations = [
   ["a person-held slot is compared as if it were promoted", "the receipt counts the two replaced files", REPLACED, cli,
     [["FROM legacy_document_promotions WHERE outcome = 'promoted'\"", "FROM legacy_document_promotions\""]]],
   ["a document legacy no longer selects is not reported", "every promoted document of the archived and the removed person is counted gone", DELETED, cli,
-    [["            if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            if (!now) { }\n            else if"]]],
+    [["            else if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            else if (!now) { }\n            else if"]]],
   ["a run with changed or gone documents ends ok", "nothing is pending, nothing is promoted, and the run ends incomplete", REPLACED, cli,
-    [['const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
   // The walk takes up only the pairs no promotion holds, so a changed file is never handed to the promotion.
   ["pending lists pairs already promoted", "nothing is pending, nothing is promoted, and the run ends incomplete", REPLACED, cli,
     [["            AND NOT EXISTS (SELECT 1 FROM legacy_document_promotions p WHERE p.principal_id = l.principal_id AND p.kind = d.kind)\n", ""]]],
@@ -73,8 +75,30 @@ const mutations = [
     [['return await readsBack(ports, bounds, key, approved) ? "unchanged" : "objectMismatch";', 'return await readsBack(ports, bounds, key, approved) ? "staged" : "objectMismatch";']]],
   // Receipts carry counts only; the private report names the documents.
   ["the receipt names the gone documents' legacy ids", "carries no legacy id or person", DELETED, cli,
-    [['const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
-      'const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
+      'const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
+  // A file legacy moved to another person (CLI fix after DOC_DELTA_OWNER): never promoted twice, reported as moved.
+  // The promotion step holds these too (one file, one person), so the CLI's own hold shows as no staged read.
+  ["the CLI does not hold a file already promoted elsewhere", HELD_EARLY, RELINK, cli,
+    [["                if (elsewhere(pair.principalId, pair.legacyId, row.sha256)) {", "                if (false) {"]]],
+  ["the promoted files are not read before the walk", HELD_EARLY, RELINK, cli,
+    [["            promotedFor.set(p.sha256, people);", "            void people;"]]],
+  ["the CLI compares legacy ids only, not people", HELD_EARLY, RELINK, cli,
+    [["hasOther(promotedTo.get(sha256), legacyId) || hasOther(promotedFor.get(sha256), principalId) ||", "hasOther(promotedTo.get(sha256), legacyId) ||"]]],
+  ["a relinked candidate's earlier copy is not reported", "the relinked candidate's file is held for the new person and the earlier copy is counted moved", RELINK, cli,
+    [["else if (now && now.sha256 === p.sha256 && held.has(tuple(p.legacyId, p.kind)))", "else if (false)"]]],
+  ["the promotion step takes no digest lock", "the promotion waits on the digest's lock", HANDOFF, store,
+    [["    await sql.query(\"SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))\", [sha256]);\n", ""]]],
+  ["the promotion step promotes a file another person has", "one person gets the file; the other is answered promotedElsewhere", HANDOFF, store,
+    [["LIMIT 1`, [sha256, principalId])).rowCount === 1;", "LIMIT 1`, [sha256, principalId])).rowCount === -1;"]]],
+  ["the selection's own twins are not compared", "two objects with the same bytes pass doccheck, but the run promotes the file to neither person", "DOC_DELTA_TWIN", cli,
+    [["hasOther(promotedFor.get(sha256), principalId) || hasOther(selectedUnder.get(sha256), legacyId)", "hasOther(promotedFor.get(sha256), principalId)"]]],
+  ["a bucket holding this id and others counts as this id's own", "two objects with the same bytes pass doccheck, but the run promotes the file to neither person", "DOC_DELTA_TWIN", cli,
+    [["(ids.size > 1 || (ids.size === 1 && !ids.has(legacyId)))", "(ids.size === 1 && !ids.has(legacyId))"]]],
+  ["a moved copy is reported as gone", "the receipt counts one changed, one gone and two moved", OWNER, cli,
+    [["if (!now && hasOther(selectedUnder.get(p.sha256), p.legacyId))", "if (false)"]]],
+  ["a moved copy's destination group is empty", "the report names 6's resume as changed, 9's back as gone, and 4's front and 7's resume as moved, with the legacy id now holding each", OWNER, cli,
+    [["movedTo.push([...selectedUnder.get(sha256)].sort(byId));", "movedTo.push([]);"]]],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern of
@@ -625,7 +649,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 7$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -680,7 +704,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 7$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} document delta mutations killed\n`);
 }
 main().catch((error) => {
