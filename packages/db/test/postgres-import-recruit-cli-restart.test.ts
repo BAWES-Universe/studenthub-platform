@@ -57,7 +57,7 @@ function ownDatabase(t: TestContext, label: string): Promise<IsolatedImportDatab
   if (!LEDGER || !RUN_PREFIX) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
   const name = `${RUN_PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   appendFileSync(LEDGER, `INTENT ${name}\n`);
-  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`), `${RUN_PREFIX}admin`);
 }
 type Row = Record<string, unknown>;
 type Db = IsolatedImportDatabase;

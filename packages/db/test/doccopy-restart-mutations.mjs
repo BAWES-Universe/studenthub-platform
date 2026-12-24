@@ -36,7 +36,12 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const LEDGER_DIR = process.env.DOCCOPY_MUT_LEDGER_DIR ?? mkdtempSync(join(tmpdir(), "dcrs-ledger-"));
 if (process.env.DOCCOPY_MUT_LEDGER_DIR === undefined) {
   process.env.DOCCOPY_MUT_LEDGER_DIR = LEDGER_DIR;
-  process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+  // Removed only after a clean end (0, or 130/143 from a clean stop). On any other exit a cleanup may have failed, so the
+  // ledgers stay as the record of what the runs made, and their directory is named for whoever follows up.
+  process.on("exit", (code) => {
+    if ([0, 130, 143].includes(code)) rmSync(LEDGER_DIR, { recursive: true, force: true });
+    else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+  });
 }
 const ledgerOf = (runName) => join(LEDGER_DIR, `${runName}.ledger`);
 const cli = built("tools/legacy-import/src/m4-cli.js");
