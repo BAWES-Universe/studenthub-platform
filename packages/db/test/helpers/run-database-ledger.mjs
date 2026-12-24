@@ -29,7 +29,8 @@ export function readRunLedger(file, own) {
  * nothing else. Call it once the run's child is gone. A SIGKILL can land while the child's CREATE DATABASE is still
  * running on the server, and that statement would commit after any check; so first every backend still running the
  * exact CREATE of an uncommitted intent is ended, until none is left. Throws, naming each ambiguous entry (a rejected
- * line, an uncommitted intent whose database exists anyway), after the drops; returns the dropped names otherwise.
+ * line, an uncommitted intent whose database exists anyway), after the drops; otherwise returns the names it found
+ * and dropped (a recorded database its run already dropped is not among them).
  */
 export async function dropRecordedDatabases(client, { created, uncommitted, rejected }) {
   for (const name of uncommitted) {
@@ -42,12 +43,15 @@ export async function dropRecordedDatabases(client, { created, uncommitted, reje
     }
     if (left > 0) throw new Error(`the CREATE DATABASE of ${name} did not end`);
   }
-  for (const name of created) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`);
+  const there = created.length
+    ? (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [created])).rows.map((r) => r.datname)
+    : [];
+  for (const name of there) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`);
   const ambiguous = uncommitted.length
     ? (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [uncommitted])).rows.map((r) => r.datname)
     : [];
   const problems = [...rejected.map((line) => `ledger line ${JSON.stringify(line)} rejected, nothing done for it`),
     ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched`)];
   if (problems.length) throw new Error(problems.join("; "));
-  return created;
+  return there;
 }

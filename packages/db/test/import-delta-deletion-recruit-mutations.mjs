@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { reapGroup } from "./helpers/owned-run-database.mjs";
+import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // M-7 deltas and deletions for `m4 recruit` and `m4 staffwork` (a characterization of today's CLI): each mutation
 // rewrites one built module in place (the recruit import store, the recruit chain, the jobs planner, the staff
@@ -16,9 +17,13 @@ import { reapGroup } from "./helpers/owned-run-database.mjs";
 //
 // Every run of the suite is a child `node --test` in a process group of its own, killed with SIGKILL and reaped at its
 // timeout. Each run gets a fresh RDELTA_RUN token, so all of its databases are named rdlt_<token>_... and its temporary
-// directories rdlt-<token>-...; after the run, whatever happened, the harness ends any backend on those databases (or
-// still creating one), drops each WITH (FORCE), removes the directories and checks nothing is left. The prefix is compared
-// with starts_with, never LIKE (where `_` matches any character), so a neighbour is never swept.
+// directories rdlt-<token>-.... Cleanup takes positive ownership of each database, never a prefix: before each CREATE the
+// suite appends `INTENT <name>` to the run's ledger (RDELTA_LEDGER) and right after the commit `CREATED <name>`. After the
+// run, whatever happened, the harness ends any backend still running the exact CREATE of an uncommitted intent, drops
+// exactly the recorded names WITH (FORCE), quoted as identifiers, and removes the run's directories. A name with no
+// record (even one under the run's own prefix), a malformed line and an intent whose database exists with no record that
+// its CREATE committed are left untouched and reported (helpers/run-database-ledger.mjs). The harness runs only against a
+// disposable test target.
 //
 // An interrupted harness (SIGINT or SIGTERM) leaves no mutated module and nothing on the server. The handler first marks
 // the harness as stopping and puts the armed module's original bytes back (synchronously), then kills and reaps every
@@ -46,6 +51,33 @@ import { reapGroup } from "./helpers/owned-run-database.mjs";
 // CREATE, and the harness running it drops exactly those names in its cleanup, since they lie outside every scope.
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the recruit delta and deletion mutations");
 const built = (p) => new URL(`../../../dist/${p}`, import.meta.url);
+// The harness drops databases, so it runs only against a disposable test target: the loopback binding attested in
+// TEST_DISPOSABLE_DATABASE_URL, or the hosted Platform CI scratch service (the fixture reset's own rule).
+{
+  const { assertDisposableFixturePool } = await import(built("packages/db/test/helpers/pay-aware-fixture-reset.js"));
+  // The busy control runs a copy whose DATABASE_URL also carries an application_name (to show it never replaces the
+  // connection's tag); that one parameter is set aside for the check, and any other query string is still refused.
+  const bound = new URL(process.env.DATABASE_URL); bound.searchParams.delete("application_name");
+  const target = bound.toString();
+  try { assertDisposableFixturePool({ options: { connectionString: target } }, { ...process.env, DATABASE_URL: target }); } catch (error) {
+    throw new Error(`the recruit delta and deletion mutations drop databases, so they need a disposable test target: ${error.message}`);
+  }
+}
+// The ledger directory: made by the outermost harness, handed to every copy (RDELTA_MUT_LEDGER_DIR), and removed when the
+// outermost harness exits, so an owner reads the ledgers of a copy it killed, and of every copy below it.
+const LEDGER_DIR = process.env.RDELTA_MUT_LEDGER_DIR ?? mkdtempSync(path.join(tmpdir(), "rdlt-ledger-"));
+if (process.env.RDELTA_MUT_LEDGER_DIR === undefined) {
+  process.env.RDELTA_MUT_LEDGER_DIR = LEDGER_DIR;
+  process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+}
+/** A run token: r + 8 hex at the top, or a copy's scope + 3 hex. */
+const TOKEN = /^(r[0-9a-f]{8}|s[0-9a-f]{6}(n[0-9a-f]{3})*[0-9a-f]{3})$/;
+const ledgerOf = (token) => path.join(LEDGER_DIR, `${token}.ledger`);
+/** A run's ledger, checked against the run's own naming (`rdlt_<token>_<rc|sw>_<pid>_<12 hex>`). */
+const readLedger = (token) => readRunLedger(ledgerOf(token), new RegExp(`^rdlt_${token}_(rc|sw)_[0-9]{1,10}_[0-9a-f]{12}$`));
+/** Whether a run under `scope` has a database its ledger records as created: positive evidence, not a name seen by prefix. */
+const scopeCreated = (scope) => readdirSync(LEDGER_DIR).some((entry) => entry.startsWith(scope) && entry.endsWith(".ledger")
+  && TOKEN.test(entry.slice(0, -".ledger".length)) && readLedger(entry.slice(0, -".ledger".length)).created.length > 0);
 // @studenthub/db/recruit and @studenthub/db/work resolve to the db package's own build.
 const recruitStore = new URL("../dist/recruit/import-store.js", import.meta.url);
 const workStore = new URL("../dist/postgres-work-import.js", import.meta.url);
@@ -76,7 +108,7 @@ if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child", "copy
 // Nesting stops at a grandchild: its run tokens (18 characters) are the longest the suite takes (19).
 const childScope = () => SCOPE ? `${SCOPE}n${randomBytes(2).toString("hex").slice(0, 3)}` : `s${randomBytes(3).toString("hex")}`;
 const newToken = () => SCOPE ? `${SCOPE}${randomBytes(2).toString("hex").slice(0, 3)}` : `r${randomBytes(4).toString("hex")}`;
-const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false };
+const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false, fixtures: new Set() };
 class Stopped extends Error {}
 const checkpoint = () => { if (state.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => {
@@ -101,6 +133,14 @@ async function stop(signal) {
   }
   for (const group of [...state.groups]) { try { await reapGroup(group); } catch (error) { failures.push(`reap of group ${group}: ${error.message}`); } }
   for (const token of [...state.tokens]) { try { await sweep(token); } catch (error) { failures.push(`sweep of ${token}: ${error.message}`); } }
+  // The ownership control's fixtures, by their exact names (it created each one itself).
+  if (state.fixtures.size) {
+    try {
+      const client = admin(); await client.connect();
+      try { for (const name of [...state.fixtures]) { await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); state.fixtures.delete(name); } }
+      finally { await client.end().catch(() => undefined); }
+    } catch (error) { failures.push(`drop of the ownership control's fixtures: ${error.message}`); }
+  }
   // The neighbour control's own databases, by their exact names (never by prefix).
   if (state.neighbours.size || state.neighbourApps.size) {
     // A CREATE this harness already sent may not have reached the server yet: wait for it to settle (its error is ignored),
@@ -163,35 +203,39 @@ function admin(application_name) {
 }
 const databasesOf = async (client, prefix) => (await client.query("SELECT datname FROM pg_database WHERE starts_with(datname, $1) ORDER BY 1", [prefix])).rows.map((r) => r.datname);
 /**
- * Removes everything run `token` may have left: each database named rdlt_<token>_..., after ending every backend on it
- * or still running a CREATE DATABASE for such a name (one a killed child sent may still commit), and each temporary
- * directory rdlt-<token>-.... Returns what it dropped; throws if anything is left.
+ * Removes everything run `token` left: exactly the databases its ledger records as created (after ending any backend
+ * still running the exact CREATE of an uncommitted intent; one a killed child sent may still commit), and each temporary
+ * directory rdlt-<token>-.... Returns the databases it found and dropped. Throws, naming each ambiguous ledger entry, which
+ * it leaves untouched; the directories are removed either way. The ledger is removed once its sweep is clean.
  */
-const sweep = (token) => sweepUnder(`rdlt_${token}_`, `rdlt-${token}-`, `run ${token}`);
-/** Everything under a copy's scope: the databases and temporary directories of every run the copy started. */
-const sweepScope = (scope) => sweepUnder(`rdlt_${scope}`, `rdlt-${scope}`, `scope ${scope}`);
-async function sweepUnder(prefix, dir, what) {
-  const client = admin();
-  await client.connect();
-  const dropped = [];
+async function sweep(token) {
+  if (!TOKEN.test(token)) throw new Error(`not a harness run token: ${token}`);
+  const ledger = readLedger(token);
+  let dropped;
   try {
-    for (const deadline = Date.now() + 15_000; ;) {
-      const { rows } = await client.query(`SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()
-        AND (starts_with(datname, $1) OR (state = 'active' AND starts_with(query, $2)))`, [prefix, `CREATE DATABASE "${prefix}`]);
-      const names = await databasesOf(client, prefix);
-      if (!rows.length && !names.length) break;
-      if (Date.now() > deadline) throw new Error(`${what}: ${names.join(", ")} or backends ${rows.map((r) => r.pid).join(", ")} still there`);
-      if (rows.length) await client.query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid", [rows.map((r) => r.pid)]);
-      for (const name of names) {
-        assert.match(name, /^[a-z0-9_]{1,63}$/);
-        await client.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
-        dropped.push(name);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  } finally { await client.end(); }
+    const client = admin();
+    await client.connect();
+    try { dropped = await dropRecordedDatabases(client, ledger); } finally { await client.end().catch(() => undefined); }
+  } finally {
+    const dir = `rdlt-${token}-`;
+    for (const entry of readdirSync(tmpdir())) if (entry.startsWith(dir)) rmSync(path.join(tmpdir(), entry), { recursive: true, force: true });
+    assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(dir)), [], `run ${token}: no temporary directory is left`);
+  }
+  rmSync(ledgerOf(token), { force: true });
+  return dropped;
+}
+/** Everything under a copy's scope: what the ledgers of every run the copy (or a copy below it) started record, and their directories. */
+async function sweepScope(scope) {
+  const dropped = [], failures = [];
+  for (const entry of readdirSync(LEDGER_DIR)) {
+    const token = entry.endsWith(".ledger") ? entry.slice(0, -".ledger".length) : "";
+    if (!token.startsWith(scope) || !TOKEN.test(token)) continue;
+    try { dropped.push(...await sweep(token)); } catch (error) { failures.push(`run ${token}: ${error.message}`); }
+  }
+  const dir = `rdlt-${scope}`;
   for (const entry of readdirSync(tmpdir())) if (entry.startsWith(dir)) rmSync(path.join(tmpdir(), entry), { recursive: true, force: true });
-  assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(dir)), [], `${what}: no temporary directory is left`);
+  if (failures.length) throw new Error(`scope ${scope}: ${failures.join("; ")}`);
+  assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(dir)), [], `scope ${scope}: no temporary directory is left`);
   return dropped;
 }
 
@@ -356,12 +400,13 @@ async function run(pattern, timeoutMs = 300_000, onStart) {
   state.tokens.add(token);
   let result;
   try {
-    const running = runGroup(args(pattern), { ...process.env, RDELTA_RUN: token, RDELTA_MUT_SCOPE: "", RDELTA_MUT_INTERRUPT: "" }, timeoutMs);
+    const running = runGroup(args(pattern), { ...process.env, RDELTA_RUN: token, RDELTA_LEDGER: ledgerOf(token), RDELTA_MUT_SCOPE: "", RDELTA_MUT_INTERRUPT: "" }, timeoutMs);
     if (INTERRUPT === "child" && !state.interrupted) {
       // The copy signals itself once this child's database exists, so the stop handler has a live group and a database to clean.
       let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
       const client = admin(); await client.connect();
-      try { while (!ended && !(await databasesOf(client, `rdlt_${token}_`)).length) await new Promise((resolve) => setTimeout(resolve, 100)); } finally { await client.end(); }
+      // Positive evidence: the database exists and the run's ledger records its CREATE as committed.
+      try { while (!ended && !(readLedger(token).created.length && (await databasesOf(client, `rdlt_${token}_`)).length)) await new Promise((resolve) => setTimeout(resolve, 100)); } finally { await client.end(); }
       if (!ended) interruptAt("child");
     }
     if (onStart) await onStart(token, running);
@@ -437,8 +482,8 @@ async function checks() {
 
   // Harness check of the cleanup: a journey that hangs once its database exists is killed with SIGKILL at a short timeout.
   // Its database and temporary directory must have existed, and both must be gone after the sweep.
-  const hung = await mutate(suite, 'const db = await isolatedImportDatabase(URL, mode === "recruit" ? "rc" : "sw", (drop) => t.after(drop), PREFIX);',
-    'const db = await isolatedImportDatabase(URL, mode === "recruit" ? "rc" : "sw", (drop) => t.after(drop), PREFIX); mkdtempSync(path.join(tmpdir(), `rdlt-${RUN}-`)); await new Promise(() => { setInterval(() => undefined, 1_000); });',
+  const hung = await mutate(suite, 'const db = await ownDatabase(t, mode === "recruit" ? "rc" : "sw");',
+    'const db = await ownDatabase(t, mode === "recruit" ? "rc" : "sw"); mkdtempSync(path.join(tmpdir(), `rdlt-${RUN}-`)); await new Promise(() => { setInterval(() => undefined, 1_000); });',
     async () => {
       const seen = { database: false, directory: false };
       const result = await run("RDELTA_RC_NEW", 30_000, async (token, running) => {
@@ -448,7 +493,7 @@ async function checks() {
         const client = admin(); await client.connect();
         try {
           while (!ended && !(seen.database && seen.directory)) {
-            seen.database ||= (await databasesOf(client, `rdlt_${token}_`)).length > 0;
+            seen.database ||= readLedger(token).created.length > 0 && (await databasesOf(client, `rdlt_${token}_`)).length > 0;
             seen.directory ||= readdirSync(tmpdir()).some((entry) => entry.startsWith(`rdlt-${token}-`));
             if (!(seen.database && seen.directory)) await new Promise((resolve) => setTimeout(resolve, 200));
           }
@@ -466,6 +511,8 @@ async function checks() {
 
   await neighbourControl();
   process.stdout.write("CONTROL the sweep spares another run's database, LIKE look-alikes and their idle sessions\n");
+  await ownershipControl();
+  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's own prefix, an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
 
   // Interruption controls: a copy of this harness, under a scope of its own, signals itself at one point. It must exit 130
   // or 143 after a clean stop, every module it could mutate must hold its original bytes, and nothing under its scope may
@@ -738,6 +785,45 @@ async function neighbourControl() {
 }
 
 /**
+ * Ownership control: a sweep drops only what its run's ledger records as created. Fixtures, all under one fresh token:
+ * own (intended and recorded as created), unowned (the run's own prefix and shape, no record), uncommitted (an intent with
+ * no record that its CREATE committed, whose database exists), orphan (recorded as created with no intent before it), and
+ * a malformed, injection-shaped line naming another database. Only own is dropped; the sweep fails naming each ambiguous
+ * entry. Each fixture is registered by exact name before its CREATE, so a stop in the middle drops it too.
+ */
+async function ownershipControl() {
+  checkpoint();
+  const token = `r${randomBytes(4).toString("hex")}`, name = (n) => `rdlt_${token}_rc_${n}_${randomBytes(6).toString("hex")}`;
+  const own = name(1), unowned = name(2), uncommitted = name(3), orphan = name(5), target = name(6);
+  const fixtures = [own, unowned, uncommitted, orphan, target];
+  const bad = `CREATED ${name(4)}" WITH (FORCE); DROP DATABASE "${target}`;
+  writeFileSync(ledgerOf(token), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
+  const client = admin(); await client.connect();
+  let failure;
+  try {
+    for (const d of fixtures) { checkpoint(); state.fixtures.add(d); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+    await assert.rejects(sweep(token), (error) => {
+      assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "the uncommitted intent is reported");
+      assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
+      assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "a record with no intent before it is reported");
+      return true;
+    }, "a sweep with ambiguous entries fails, naming each");
+    const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
+    assert.deepEqual(left, [unowned, uncommitted, orphan, target].sort(), "the sweep dropped only its recorded database; the unrecorded one under its own prefix survives");
+  } catch (error) { failure = error; }
+  const teardown = [];
+  if (!state.stopping) {
+    for (const d of fixtures) {
+      try { await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(d)} WITH (FORCE)`); state.fixtures.delete(d); } catch (error) { teardown.push(`drop of ${d}: ${error.message}`); }
+    }
+  }
+  await client.end().catch(() => undefined);
+  rmSync(ledgerOf(token), { force: true });
+  if (failure) throw failure;
+  if (teardown.length) throw new Error(`the ownership control's teardown: ${teardown.join("; ")}`);
+}
+
+/**
  * The `copy` interruption point: run a child copy that itself runs a copy (RDELTA_MUT_NEST), and signal this harness once
  * that grandchild has written its first mutant and its suite child has a database. This harness never learns the
  * grandchild's pid or scope; only the child's scope, which the grandchild's starts with.
@@ -752,7 +838,7 @@ async function copyInterrupt() {
   let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
   const client = admin(); await client.connect();
   try {
-    const mid = async () => files.some((f, k) => readFileSync(f, "utf8") !== bytes[k]) && (await databasesOf(client, `rdlt_${scope}n`)).length > 0;
+    const mid = async () => files.some((f, k) => readFileSync(f, "utf8") !== bytes[k]) && scopeCreated(`${scope}n`) && (await databasesOf(client, `rdlt_${scope}n`)).length > 0;
     while (!ended && !(await mid())) await new Promise((resolve) => setTimeout(resolve, 100));
   } finally { await client.end(); }
   if (!ended) interruptAt("copy");
