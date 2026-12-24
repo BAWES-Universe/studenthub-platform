@@ -173,13 +173,23 @@ try {
     return { id, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
   };
   const noor = await persona("noor"), sara = await persona("sara"), lina = await persona("lina"), dana = await persona("dana"), maha = await persona("maha");
-  /** What a person's profile row and safe-write audit hold now. */
+  // Every column of person_profiles, read from the database, so a column added later is compared too.
+  const COLUMNS = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'person_profiles' AND column_name <> 'principal_id' ORDER BY ordinal_position")).rows.map((r) => r.column_name);
+  assert.ok(COLUMNS.includes("display_name_written_at") && COLUMNS.includes("birth_date"), "the profile columns are read");
+  /** A person's whole profile row, every column as stored (dates as text), or null when there is none. */
+  const wholeRow = async (who) => (await pool.query("SELECT to_jsonb(p) - 'principal_id' AS row FROM person_profiles p WHERE principal_id = $1", [who.id])).rows[0]?.row ?? null;
+  /**
+   * What a person's profile and safe-write audit hold now: every column's value, with each `*_written_at` column as
+   * whether it is set (its time is the server's), and the audit count.
+   */
   const stored = async (who) => {
-    const row = (await pool.query("SELECT display_name, gender, birth_date::text AS birth_date, phone, objective, introduction FROM person_profiles WHERE principal_id = $1", [who.id])).rows[0] ?? null;
+    const raw = await wholeRow(who);
+    const row = raw && Object.fromEntries(COLUMNS.map((c) => [c, c.endsWith("_written_at") ? raw[c] !== null : raw[c]]));
     const audits = (await pool.query("SELECT count(*)::int AS n FROM authorization_mutation_audit WHERE target_principal_ref = $1 AND operation = 'profile.safe_write'", [safeWritePrincipalRef(who.id)])).rows[0].n;
     return { row, audits };
   };
-  const EMPTY = { display_name: null, gender: null, birth_date: null, phone: null, objective: null, introduction: null };
+  /** The whole row expected after saving exactly `values`: those columns and their write times set, everything else empty. */
+  const only = (values) => Object.fromEntries(COLUMNS.map((c) => c.endsWith("_written_at") ? [c, Object.hasOwn(values, c.slice(0, -"_written_at".length))] : [c, values[c] ?? null]));
   const NOTICE = "A profile change was saved. Your current profile is shown below.";
   /** The value shown in a field's row on /profile. */
   const shown = (page, field) => page.locator(`#field-${field} .p-value`).innerText();
@@ -214,13 +224,13 @@ try {
     assert.equal(await page.locator("#profile-notice").count(), 0, "a reload shows no confirmation");
     assert.equal(await shown(page, "displayName"), name, "the name stays");
     assert.deepEqual(await page.context().cookies(), [noor.cookie].map((c) => ({ ...c, expires: -1 })), "only the session cookie is left");
-    assert.deepEqual(await stored(noor), { row: { ...EMPTY, display_name: name }, audits: 1 }, "one saved name, one audit row");
+    assert.deepEqual(await stored(noor), { row: only({ display_name: name }), audits: 1 }, "one saved name, one audit row");
     return { screenshot: `${form.screenshot}, ${profile.screenshot}` };
   });
 
   await run("refused-name-keeps-draft-1280", async () => {
     const { page } = await visit(await open(sara, 1280), "/profile/edit/displayName");
-    // Keyboard only: type a one-word name and press Enter in the field.
+    // Submitted by keyboard: type a one-word name and press Enter in the field.
     await page.getByLabel("Display name", { exact: true }).focus();
     await page.keyboard.type("Sara");
     assert.equal(await follow(page, () => page.keyboard.press("Enter")), 400, "a one-word name is refused");
@@ -245,8 +255,9 @@ try {
 
   await run("choice-and-date-keyboard-1280", async () => {
     const context = await open(lina, 1280);
-    // Gender, keyboard only: Tab to the first choice, arrow to Female, Enter saves.
+    // Gender, by keyboard: Tab to the first choice, arrow to Female, Enter saves.
     const { page } = await visit(context, "/profile/edit/gender");
+    const genderForm = await layout(page, "Edit Gender", "gender-form-1280");
     for (let i = 0; i < 30 && !(await page.evaluate(() => document.activeElement?.getAttribute("name") === "value")); i += 1) await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "field-gender", "Tab reaches the first choice");
     await page.keyboard.press("ArrowDown");
@@ -254,13 +265,15 @@ try {
     assert.equal(await follow(page, () => page.keyboard.press("Enter")), 200, "Enter saves the choice");
     assert.equal(where(page), "/profile", "back on the profile");
     assert.equal(await shown(page, "gender"), "Female", "the profile shows the choice");
+    assert.deepEqual(await stored(lina), { row: only({ gender: "female" }), audits: 1 }, "the choice alone is saved, with one audit row");
     // Birth date, through the browser's own date control.
     await editFrom(page, "Birth date", "birthDate");
+    const dateForm = await layout(page, "Edit Birth date", "birth-date-form-1280");
     await page.getByLabel("Birth date", { exact: true }).fill("1999-04-30");
     assert.equal(await follow(page, () => page.getByRole("button", { name: "Save", exact: true }).click()), 200, "the date saves");
     assert.equal(await page.locator("#profile-notice-heading").innerText(), "Save confirmed", "the confirmation");
-    const saved = { screenshot: await shot(page, "choice-and-date-profile-1280") };
-    assert.deepEqual(await stored(lina), { row: { ...EMPTY, gender: "female", birth_date: "1999-04-30" }, audits: 2 }, "both saved, two audit rows");
+    const saved = { screenshot: `${genderForm.screenshot}, ${dateForm.screenshot}, ${await shot(page, "choice-and-date-profile-1280")}` };
+    assert.deepEqual(await stored(lina), { row: only({ gender: "female", birth_date: "1999-04-30" }), audits: 2 }, "both saved, two audit rows");
     return saved;
   });
 
@@ -271,26 +284,29 @@ try {
     const name = `Dana ${WORD}`, draft = `Dana Other${WORD.toLowerCase()}`;
     await first.getByLabel("Display name", { exact: true }).fill(name);
     assert.equal(await follow(first, () => first.getByRole("button", { name: "Save", exact: true }).click()), 200, "the first tab saves");
+    const afterFirst = await wholeRow(dana);
     await second.getByLabel("Display name", { exact: true }).fill(draft);
     assert.equal(await follow(second, () => second.getByRole("button", { name: "Save", exact: true }).click()), 409, "the second tab's save is stopped");
     assert.equal(await second.locator("main p").filter({ hasText: "changed since you opened the form" }).innerText(), "This value changed since you opened the form. Review the current value and your draft before saving.", "the reason");
     assert.ok((await second.locator("main p").allInnerTexts()).some((t) => t.includes(name)), "the current value is shown");
     assert.equal(await second.getByLabel("Display name", { exact: true }).inputValue(), draft, "the draft is kept on a new form");
     const saved = await layout(second, "Edit Display name", "second-tab-stale-390");
-    assert.deepEqual(await stored(dana), { row: { ...EMPTY, display_name: name }, audits: 1 }, "only the first save is written");
+    assert.deepEqual(await wholeRow(dana), afterFirst, "the stopped save leaves the whole row as the first save left it, write times included");
+    assert.deepEqual(await stored(dana), { row: only({ display_name: name }), audits: 1 }, "only the first save is written");
     return saved;
   });
 
   await run("cancel-writes-nothing-1280", async () => {
     const { page } = await visit(await open(maha, 1280), "/profile");
     await editFrom(page, "Display name", "displayName");
+    const form = await layout(page, "Edit Display name", "cancel-form-1280");
     await page.getByLabel("Display name", { exact: true }).fill(`Maha ${WORD}`);
     assert.equal(await follow(page, () => page.getByRole("link", { name: "Cancel", exact: true }).click()), 200, "Cancel goes back");
     assert.equal(where(page), "/profile", "back on the profile");
     assert.equal(await page.locator("#profile-notice").count(), 0, "no confirmation");
     assert.notEqual(await shown(page, "displayName"), `Maha ${WORD}`, "the draft is not shown");
     assert.deepEqual(await stored(maha), { row: null, audits: 0 }, "nothing is written");
-    return { screenshot: await shot(page, "cancel-writes-nothing-1280") };
+    return { screenshot: `${form.screenshot}, ${await shot(page, "cancel-writes-nothing-1280")}` };
   });
 
   await run("signed-out-401", async () => {

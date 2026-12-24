@@ -15,10 +15,12 @@ This is synthetic evidence that a person's own profile edits work in a real brow
    - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, and the browser carries them as the `__Host-studenthub_session` cookie.
    - **Database scope:** the run gets a database of its own (`helpers/isolated-import-database`, prefix `comms_selfedit_browser_`). It is created on a loopback PostgreSQL server only (`tools/browser-acceptance/src/loopback-database.ts`, checked before the first connection), proven fresh, migrated, and dropped at the end. The drop is registered before the database is created.
    - **People:** five new people (Noor, Sara, Lina, Dana and Maha), one for each journey that writes or could write, so every journey starts from a person with no profile row, whether it runs alone or after the others.
-   - **What is compared:** after each journey, the person's whole `person_profiles` row (name, gender, birth date, phone, objective, introduction) and their count of `profile.safe_write` rows in `authorization_mutation_audit`.
+   - **What is compared:** after each save and each refusal, the person's whole `person_profiles` row and their count of `profile.safe_write` rows in `authorization_mutation_audit`.
+     - Every column is compared. The column list is read from the database, so a column added later is compared too.
+     - Each value column must hold the saved value or be empty. Each `*_written_at` column must be set exactly for the saved fields (its time is the server's).
    - **Browser:** Chromium from the Playwright pin. The runner refuses any other build unless `COMMS_BROWSER_EXECUTABLE` names one for a local run. The evidence then records `pinnedChromium: false`.
 5. **Cases** (`tools/browser-acceptance/comms-self-edit.mjs`, 6):
-   - **Layout,** on each form page and refusal page the cases reach (390 and 1280):
+   - **Layout,** on these pages: the name form (390, and 1280 in the Cancel journey), the gender and birth date forms (1280), the refused-name page (1280) and the stale-tab page (390):
      - the heading answers;
      - the page does not overflow sideways and keeps the shared page margin;
      - no word breaks across lines;
@@ -30,19 +32,20 @@ This is synthetic evidence that a person's own profile edits work in a real brow
      - "Save confirmed" and its exact words are shown, and the row shows the new name.
      - A reload shows no confirmation and keeps the name, and only the session cookie is left in the browser.
      - Stored: the name, and 1 audit row.
-   - **`refused-name-keeps-draft-1280`,** keyboard only:
+   - **`refused-name-keeps-draft-1280`,** submitted by keyboard:
      - Typing a one-word name and pressing Enter gives 400, with the form offered again.
      - Focus moves to the error summary, which links to the field and gives the reason.
      - The field keeps the draft and is marked `aria-invalid`.
-     - Following the summary's link puts focus in the field.
+     - Clicking the summary's link puts focus in the field.
      - Nothing is stored: no row and no audit.
    - **`choice-and-date-keyboard-1280`:**
-     - Gender, keyboard only: Tab reaches the first choice, ArrowDown chooses Female, and Enter saves. The profile shows "Female".
+     - Gender, by keyboard: Tab reaches the first choice, ArrowDown chooses Female, and Enter saves. The profile shows "Female". Stored right then: the gender alone, and 1 audit row.
      - Birth date, through the browser's own date control: 1999-04-30 saves with a confirmation.
      - Stored: gender `female` and birth date `1999-04-30`, and 2 audit rows.
    - **`second-tab-stale-390`:**
      - Two tabs open the name form, and the first saves.
      - The second tab's save gets 409 and the exact "This value changed since you opened the form…" reason. The current value is shown, and the draft is kept on a new form.
+     - The whole row after the 409 is the row the first save left, its write times included.
      - Stored: the first value only, and 1 audit row.
    - **`cancel-writes-nothing-1280`:** filling the form and pressing Cancel goes back to `/profile`, with no confirmation and without the draft. Nothing is stored.
    - **`signed-out-401`:** with no session the form path answers 401 with "Sign in again to continue safely." and no form.
@@ -70,7 +73,7 @@ This is synthetic evidence that a person's own profile edits work in a real brow
   - The close control gets a `self-edit` entry in `RUNNERS` and in the `comms-close-control` matrix (12 and 49 minutes, as for the others).
   - The workflow now also runs on changes to `apps/gateway/src/ui/profile-kit.ts`, `apps/gateway/src/profile-browser-edit-http.ts` and `packages/profile/**`.
 - **Local runs (author):**
-  - The runner passed 6/6 twice against PostgreSQL 17, with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build).
+  - The runner passed 6/6 twice against PostgreSQL 17, and again after review follow-ups (the whole-row comparison and the added layout pages). With the expected write times forced to empty, `save-name-390` and `choice-and-date-keyboard-1280` fail, so the write-time columns are really compared. It ran with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build).
   - `comms-close-control.mjs self-edit` passed: the run was invalid with "closing a browser context in save-name-390", exited 1, the browser closed and the run database was dropped.
   - No `comms_selfedit_browser_` database was left.
 - **Other suites run after the fix (author):**
