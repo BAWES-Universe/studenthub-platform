@@ -34,11 +34,19 @@ const PREFIX = `rdlt_${RUN}_`;
 const LEDGER = process.env.RDELTA_LEDGER;
 if (LEDGER !== undefined && (process.env.RDELTA_RUN === undefined || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RDELTA_LEDGER is not this run's ledger");
 /** A database of the journey's own, recorded in the harness's ledger when there is one. */
+/**
+ * RDELTA_RECORD_DELAY_MS (set only by the harness's record-window control) holds the suite, synchronously, between a
+ * CREATE's commit and its `CREATED` record, so the control can kill the run inside that window every time.
+ */
+const RECORD_DELAY_MS = Number(process.env.RDELTA_RECORD_DELAY_MS ?? 0);
+function holdBeforeRecord(): void {
+  if (RECORD_DELAY_MS > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORD_DELAY_MS);
+}
 function ownDatabase(t: TestContext, label: string): Promise<IsolatedImportDatabase> {
   if (!LEDGER) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX);
   const name = `${PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   appendFileSync(LEDGER, `INTENT ${name}\n`);
-  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`), `${PREFIX}admin`);
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX, name, (created) => { holdBeforeRecord(); appendFileSync(LEDGER, `CREATED ${created}\n`); }, `${PREFIX}admin`);
 }
 const MIRROR_ID = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
 type Row = Record<string, unknown>;
