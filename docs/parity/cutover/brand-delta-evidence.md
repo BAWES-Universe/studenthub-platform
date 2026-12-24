@@ -50,9 +50,9 @@ Since the harness ownership sweep, cleanup takes positive ownership, never a pre
 - Some entries are ambiguous: a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed. These are left untouched, and the sweep fails, naming each one. A new control shows this: under one run token, the recorded database is dropped, and an unrecorded `bdlt_<token>_…` database, an uncommitted intent, a record with no intent, a malformed line and a neighbouring run's database all survive and are reported. Then, with an otherwise valid ledger, the recorded database is dropped and an unrecorded one under the run's exact prefix is still named and left in place.
 - Temporary directories are still removed by the run's own name, as before.
 
-A local run (with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch server's URL) printed 24 CONTROL lines. They cover:
+A local run (with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch server's URL) printed 25 CONTROL lines. In the in-flight control, the run's backends are ended by their exact application name, and confirmed gone within 5 s, while the template hold is still open; only then is the hold closed and the ledger swept, on the normal path and in the cleanup path alike, and the control fails by name if the backends do not end in time (CodeRabbit 5049759927: the helper's exact-statement pass does not match a `CREATE ... TEMPLATE`). A 25th control stops a copy with SIGTERM while that CREATE is held (`INTERRUPT=inflight`): the copy exits 143 with its cleanup verified, and no database is left under its scope. The suite's admin connection carries the run's admin tag (`<prefix>admin`), which the helper ends first; the ownership control shows a busy tagged backend is ended by the sweep. Ledgers are kept, and their directory named, when the harness exits after a failed cleanup. They cover:
 - a child killed during its `CREATE DATABASE`;
-- interruptions at write, create, child and after an expected rejection;
+- interruptions at write, create, inflight (during the held CREATE), child and after an expected rejection;
 - a copy killed mid-suite;
 - another worker's databases being left alone;
 - a sweep dropping only what its run's ledger records;

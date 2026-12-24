@@ -72,7 +72,12 @@ assert.ok(base, "DATABASE_URL is required");
  * name, never dropped here.
  */
 const LEDGER_DIR = mkdtempSync(`${tmpdir()}/x4drill-ledger-`);
-process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+// Removed only after a clean end. On any other exit a cleanup may have failed, so the ledgers stay as the record of what
+// the runs made, and their directory is named for whoever follows up.
+process.on("exit", (code) => {
+  if (code === 0) rmSync(LEDGER_DIR, { recursive: true, force: true });
+  else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+});
 const ledgerOf = (run) => `${LEDGER_DIR}/${run}.ledger`;
 const OWN = (run, pid) => new RegExp(`^x4drill_${run}_(?:${pid}_[0-9a-f]{12}|[a-z]+_${pid}_[0-9a-f]{8}_restore_check)$`);
 const adminClient = () => { const url = new URL(base); url.pathname = "/postgres"; return new pg.Client({ connectionString: url.toString() }); };
@@ -101,8 +106,10 @@ async function run(pattern, module) {
       encoding: "utf8", env: { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, timeout: 180000, killSignal: "SIGKILL",
     });
     const left = result.pid ? await sweep(name, result.pid) : 0;
+    // The run's ledger is removed only once its cleanup is verified; after a failed sweep it stays, with the directory.
+    rmSync(ledgerOf(name), { force: true });
     return { ...result, left, output: result.stdout + result.stderr };
-  } finally { rmSync(ledgerOf(name), { force: true }); }
+  } catch (error) { process.stderr.write(`LEDGER KEPT ${ledgerOf(name)}\n`); throw error; }
 }
 
 // Ownership control: under one fake pid and run, a database recorded as created is dropped; one of the run's own shape
@@ -139,10 +146,19 @@ async function run(pattern, module) {
     // still named and left in place, so such a sweep never passes silently.
     writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
     for (const d of [validOwn, validStray]) await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`);
+    // A backend tagged with the run's admin tag (`<prefix>admin`), busy but showing no CREATE, stands in for one the server
+    // has been sent but does not show yet: the sweep must end it by its tag.
+    const tagged = new pg.Client({ connectionString: Object.assign(new URL(base), { pathname: "/postgres" }).toString(), application_name: `x4drill_${validRun}_admin` });
+    tagged.on("error", () => undefined);
+    await tagged.connect();
+    const { rows: [{ pid: taggedPid }] } = await tagged.query("SELECT pg_backend_pid() AS pid");
+    const busy = tagged.query("SELECT pg_sleep(30)").catch(() => undefined);
     await assert.rejects(sweep(validRun, validPid), (error) => {
       assert.equal(error.message, `sweep of run ${validRun}: ${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
       return true;
     }, "a sweep that finds an unrecorded database under its prefix fails");
+    await busy; await tagged.end().catch(() => undefined);
+    assert.equal((await admin.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [taggedPid])).rowCount, 0, "the sweep ended the backend carrying the run's admin tag");
     const { rows: validLeft } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]]);
     assert.deepEqual(validLeft.map((r) => r.datname), [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
   } finally {

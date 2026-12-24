@@ -36,7 +36,9 @@ function ownDatabase(label: string, cleanup: (drop: () => Promise<void>) => void
   if (!LEDGER) return isolatedImportDatabase(URL, label, cleanup, prefix);
   const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   appendFileSync(LEDGER, `INTENT ${name}\n`);
-  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+  // The admin connection carries the run's admin tag (`<run prefix>admin`), so the harness's sweep can end it by that tag
+  // even before its CREATE shows in pg_stat_activity (helpers/run-database-ledger).
+  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`), `${prefix}admin`);
 }
 const RUN = process.env.CONTACT_DELTA_RUN ?? "local";
 assert.match(RUN, /^[a-z0-9]{1,12}$/, "CONTACT_DELTA_RUN is a short lower-case token");

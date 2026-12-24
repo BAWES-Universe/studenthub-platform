@@ -79,4 +79,4 @@ A separate suite, `packages/db/test/postgres-access-contacts-legacy-acceptance.t
 - **Not shown here:** a link with access importing as a grant (that goes through M-3, the account link migration, and is not part of this suite); the import's reconciliation report; a real legacy copy.
 - **Commands** (local PostgreSQL 16, Node 22):
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-access-contacts-legacy-acceptance.test.js`: 3/3
-  - `DATABASE_URL=… TEST_DISPOSABLE_DATABASE_URL=… node packages/db/test/access-contacts-legacy-acceptance-mutations.mjs`: 9/9 killed, 24 controls, each journey passes alone
+  - `DATABASE_URL=… TEST_DISPOSABLE_DATABASE_URL=… node packages/db/test/access-contacts-legacy-acceptance-mutations.mjs`: 9/9 killed, 25 controls (the 25th stops a copy while the in-flight control holds its CREATE; the run's backends are ended and confirmed gone before the hold is released), each journey passes alone

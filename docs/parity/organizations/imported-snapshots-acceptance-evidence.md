@@ -74,5 +74,5 @@ This is synthetic acceptance evidence for a dormant opt-in, run against fixtures
   - `npm run build`
   - `node --test dist/apps/gateway/test/wiring-runtime.test.js`: 7/7
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-organization-snapshots-acceptance.test.js`: 4/4
-  - `DATABASE_URL=… TEST_DISPOSABLE_DATABASE_URL=… node packages/db/test/organization-snapshots-acceptance-mutations.mjs`: 7/7 killed, 24 controls, each journey passes alone
+  - `DATABASE_URL=… TEST_DISPOSABLE_DATABASE_URL=… node packages/db/test/organization-snapshots-acceptance-mutations.mjs`: 7/7 killed, 25 controls (the 25th stops a copy while the in-flight control holds its CREATE; the run's backends are ended and confirmed gone before the hold is released), each journey passes alone
   - `node apps/gateway/test/wiring-mutations.mjs`: unchanged, all killed

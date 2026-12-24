@@ -46,6 +46,7 @@ const LEDGER = process.env.RESTORE_DRILL_LEDGER;
 const RUN = process.env.RESTORE_DRILL_RUN ?? "local";
 if (!/^(?:r[0-9a-f]{10}|local)$/.test(RUN)) throw new Error("RESTORE_DRILL_RUN is not a harness run name");
 if (LEDGER !== undefined && (RUN === "local" || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RESTORE_DRILL_LEDGER is not this run's ledger");
+const ADMIN_TAG = `x4drill_${RUN}_admin`;
 const record = (line: string) => { if (LEDGER) appendFileSync(LEDGER, `${line}\n`); };
 const scratch = (label: string) => { const name = `x4drill_${RUN}_${label}_${process.pid}_${randomBytes(4).toString("hex")}_restore_check`; record(`INTENT ${name}`); scratches.push(name); return name; };
 /** Creates a database whose name `scratch` recorded, and records that its CREATE committed. */
@@ -75,9 +76,12 @@ before(async () => {
   // The drop is registered the moment the database exists, before anything else can fail.
   const own = `x4drill_${RUN}_${process.pid}_${randomBytes(6).toString("hex")}`;
   record(`INTENT ${own}`);
-  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => record(`CREATED ${created}`));
+  // The suite's admin connections carry the run's admin tag (`x4drill_<run>_admin`, under the harness only), so the
+  // harness's sweep can end them by that tag even before a CREATE shows in pg_stat_activity (helpers/run-database-ledger).
+  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => record(`CREATED ${created}`), LEDGER ? ADMIN_TAG : undefined);
   const adminUrl = new URL(URL_); adminUrl.pathname = "/postgres";
-  admin = new pg.Pool({ connectionString: adminUrl.toString(), max: 1 });
+  if (LEDGER) adminUrl.searchParams.delete("application_name");
+  admin = new pg.Pool({ connectionString: adminUrl.toString(), max: 1, ...(LEDGER ? { application_name: ADMIN_TAG } : {}) });
   admin.on("error", () => undefined);
   const { rows: [server] } = await admin.query<{ v: string }>("SELECT current_setting('server_version_num') AS v");
   client = resolveClient(Math.floor(Number(server!.v) / 10_000));

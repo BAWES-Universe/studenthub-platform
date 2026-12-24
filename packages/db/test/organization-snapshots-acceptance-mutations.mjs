@@ -92,7 +92,12 @@ if (process.env.ORGSNAP_MUT_LEDGER_DIR !== undefined && (!process.env.ORGSNAP_MU
 const LEDGER_DIR = process.env.ORGSNAP_MUT_LEDGER_DIR ?? mkdtempSync(`${tmpdir()}/orgsnap-ledger-`);
 if (process.env.ORGSNAP_MUT_LEDGER_DIR === undefined) {
   process.env.ORGSNAP_MUT_LEDGER_DIR = LEDGER_DIR;
-  process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+  // Removed only after a clean end (0, or 130/143 from a clean stop). On any other exit a cleanup may have failed, so the
+  // ledgers stay as the record of what the runs made, and their directory is named for whoever follows up.
+  process.on("exit", (code) => {
+    if ([0, 130, 143].includes(code)) rmSync(LEDGER_DIR, { recursive: true, force: true });
+    else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+  });
 }
 const ledgerOf = (token) => `${LEDGER_DIR}/${token}.ledger`;
 /**
@@ -333,6 +338,21 @@ async function reap(child, exited) {
   if (!gone) throw new Error(`control: child ${child.pid} did not exit within 5 s`);
 }
 /**
+ * Ends every backend that carries exactly this run's application name (`orgsnap_<token>`) and confirms that none is left,
+ * within 5 s; otherwise it throws, naming the run. The in-flight control calls it while its template hold is still open:
+ * the child's CREATE ... TEMPLATE is held back by that session, so it is ended before it could commit. (The ledger
+ * helper's exact-statement pass does not match a CREATE with a TEMPLATE clause.)
+ */
+async function endRunBackends(client, token) {
+  for (let i = 0; i < 200; i++) {
+    await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [`orgsnap_${token}`]);
+    const { rowCount } = await client.query("SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [`orgsnap_${token}`]);
+    if (rowCount === 0) return;
+    await sleep(25);
+  }
+  throw new Error(`control: the backends of run ${token} did not end within 5 s, so the template hold is not released by the control`);
+}
+/**
  * Harness check of the sweep on a disposable fixture: a child is killed while its CREATE DATABASE is still in flight on
  * the server, and the sweep must leave nothing of the child's run. The CREATE is held in flight by a session on its
  * template (PostgreSQL waits up to 5 s for a template's other sessions to leave). Once the child's exit is confirmed, the
@@ -397,8 +417,13 @@ async function inFlightControlOnce({ failAfterObserve = false } = {}, seen = {})
       }
       assert.equal(open, 2, "control: the child's idle connection and its CREATE are both open");
       seen.observed = true;
+      // The in-flight interruption control: a stop while the child's CREATE is held. The handler's turn comes in the pause,
+      // and the check then takes the cleanup path below with the hold still open.
+      if (INTERRUPT === "inflight") { process.stdout.write("INFLIGHT held\n"); interruptAt("inflight"); await sleep(200); checkpoint(); }
       if (failAfterObserve) throw new Error("control: injected failure after the CREATE was seen in flight");
       await reap(child, exited);
+      // The run's backends are ended, and confirmed gone, while the hold still keeps the CREATE back; only then is it released.
+      await endRunBackends(admin, token);
       await closeClient(holder, "the template hold"); holder = undefined; // nothing holds the CREATE back any more
       await dropRunDatabases(token);
       await sleep(500);
@@ -410,9 +435,14 @@ async function inFlightControlOnce({ failAfterObserve = false } = {}, seen = {})
       // Cleanup on every path. reap throws if the child's exit is not confirmed; then nothing below runs except
       // closing the admin connection, and the control fails with that error.
       if (child) await reap(child, exited);
+      // As on the normal path: the run's backends are ended and confirmed gone while the hold is still open. If that does
+      // not finish within its bound, the hold is still closed and the run swept, and the control then fails with that error.
+      let endError;
+      try { await endRunBackends(admin, token); } catch (error) { endError = error; }
       try { if (holder) await closeClient(holder, "the template hold"); } finally {
         try { await dropRunDatabases(token); } finally {
           await admin.query(`DROP DATABASE IF EXISTS "${template}" WITH (FORCE)`);
+          if (endError) throw endError;
         }
       }
     }
@@ -918,10 +948,18 @@ async function ownershipControlOnce() {
       // prefix is still reported by name and left in place, so such a sweep never passes silently.
       writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
       for (const d of [validOwn, validStray]) { checkpoint(); await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`); }
+      // A backend tagged with the run's admin tag (`<prefix>admin`), busy but showing no CREATE, stands in for one the server
+      // has been sent but does not show yet: the sweep must end it by its tag.
+      const tagged = boundedClient(Object.assign(new URL(process.env.DATABASE_URL), { pathname: "/postgres" }).toString(), { application_name: `orgsnap_${validRun}_admin`, query_timeout: 0 });
+      await tagged.connect();
+      const { rows: [{ pid: taggedPid }] } = await tagged.query("SELECT pg_backend_pid() AS pid");
+      const busy = tagged.query("SELECT pg_sleep(30)").catch(() => undefined);
       await assert.rejects(dropRunDatabases(validRun), (error) => {
         assert.equal(error.message, `run ${validRun}: ${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "ownership: a valid ledger's sweep names the unrecorded database, and only it");
         return true;
       }, "ownership: a sweep that finds an unrecorded database under its prefix fails");
+      await busy; await closeClient(tagged, "the tagged backend's connection").catch(() => undefined);
+      assert.equal((await admin.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [taggedPid])).rowCount, 0, "ownership: the sweep ended the backend carrying the run's admin tag");
       const validLeft = (await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]])).rows.map((r) => r.datname);
       assert.deepEqual(validLeft, [validStray], "ownership: with a valid ledger, the recorded database is dropped and the unrecorded one survives");
     } finally { await closeClient(admin, "the ownership control's connection"); }
@@ -955,6 +993,8 @@ async function interruptionControl(point) {
   assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
   assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
   assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
+  // At inflight the signal lands while the in-flight control holds the child's CREATE back (the copy says so first).
+  assert.equal(/^INFLIGHT held$/m.test(child.stdout), point === "inflight", `interrupted at ${point}: the signal came ${point === "inflight" ? "while the CREATE was held" : "outside the held CREATE"}`);
   assert.equal(/^CHILD /m.test(child.stdout), point === "child", `interrupted at ${point}: ${point === "child" ? "the suite child had started" : "no suite child started after the signal"}`);
   assert.deepEqual([child.mutatedAtEnd, child.leftAtEnd], [[], []], `interrupted at ${point}: the copy itself restored every module and dropped its databases`);
   assert.deepEqual(harnessFiles.map(sha), before, `interrupted at ${point}: every built module is byte-identical to before`);
@@ -1543,8 +1583,8 @@ async function liveGroupControlOnce() {
 async function main() {
 preflight();
 if (INTERRUPT) {
-  assert.ok(["write", "create", "child", "expected", "stopclose", "nested", "spawnwindow", "reservekill", "forgeowned", "none"].includes(INTERRUPT), `ORGSNAP_MUT_INTERRUPT must be write, create, child, expected, stopclose, nested, spawnwindow, reservekill, forgeowned or none, not ${INTERRUPT}`);
-  if (INTERRUPT === "create") await inFlightControl({}, {});
+  assert.ok(["write", "create", "inflight", "child", "expected", "stopclose", "nested", "spawnwindow", "reservekill", "forgeowned", "none"].includes(INTERRUPT), `ORGSNAP_MUT_INTERRUPT must be write, create, inflight, child, expected, stopclose, nested, spawnwindow, reservekill, forgeowned or none, not ${INTERRUPT}`);
+  if (INTERRUPT === "create" || INTERRUPT === "inflight") await inFlightControl({}, {});
   else if (INTERRUPT === "forgeowned") {
     // This copy relays an OWNED record for a group whose RETIRED never comes (ORGSNAP_MUT_FORGE), beside a real nested
     // copy, then ends cleanly.
@@ -1617,7 +1657,7 @@ process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control,
 
 // Interruption controls: a signal just before the mutant is written, just before the in-flight control's CREATE DATABASE,
 // and just before a suite child starts.
-for (const point of ["write", "create", "child", "expected"]) await interruptionControl(point);
+for (const point of ["write", "create", "inflight", "child", "expected"]) await interruptionControl(point);
 // Timeout-path control: a copy killed with its suite mid-journey is cleaned up by its owner.
 await timeoutControl();
 // Ownership controls: another worker's names survive an owner's cleanup, and a failed observation still cleans up.
