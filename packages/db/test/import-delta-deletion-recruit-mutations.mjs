@@ -215,7 +215,7 @@ async function sweep(token) {
   try {
     const client = admin();
     await client.connect();
-    try { dropped = await dropRecordedDatabases(client, ledger); } finally { await client.end().catch(() => undefined); }
+    try { dropped = await dropRecordedDatabases(client, ledger, `rdlt_${token}_`); } finally { await client.end().catch(() => undefined); }
   } finally {
     const dir = `rdlt-${token}-`;
     for (const entry of readdirSync(tmpdir())) if (entry.startsWith(dir)) rmSync(path.join(tmpdir(), entry), { recursive: true, force: true });
@@ -512,7 +512,7 @@ async function checks() {
   await neighbourControl();
   process.stdout.write("CONTROL the sweep spares another run's database, LIKE look-alikes and their idle sessions\n");
   await ownershipControl();
-  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's own prefix, an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
+  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's own prefix (with a valid ledger too), an uncommitted intent, a record with no intent and a malformed line are left untouched and reported\n");
 
   // Interruption controls: a copy of this harness, under a scope of its own, signals itself at one point. It must exit 130
   // or 143 after a clean stop, every module it could mutate must hold its original bytes, and nothing under its scope may
@@ -795,21 +795,33 @@ async function ownershipControl() {
   checkpoint();
   const token = `r${randomBytes(4).toString("hex")}`, name = (n) => `rdlt_${token}_rc_${n}_${randomBytes(6).toString("hex")}`;
   const own = name(1), unowned = name(2), uncommitted = name(3), orphan = name(5), target = name(6);
-  const fixtures = [own, unowned, uncommitted, orphan, target];
+  const validRun = `r${randomBytes(4).toString("hex")}`, vname = (t, n) => `rdlt_${t}_rc_${n}_${randomBytes(6).toString("hex")}`, validOwn = vname(validRun, 7), validStray = vname(validRun, 8);
+  const first = [own, unowned, uncommitted, orphan, target], fixtures = [...first, validOwn, validStray];
   const bad = `CREATED ${name(4)}" WITH (FORCE); DROP DATABASE "${target}`;
   writeFileSync(ledgerOf(token), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
   const client = admin(); await client.connect();
   let failure;
   try {
-    for (const d of fixtures) { checkpoint(); state.fixtures.add(d); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+    for (const d of first) { checkpoint(); state.fixtures.add(d); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
     await assert.rejects(sweep(token), (error) => {
       assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "the uncommitted intent is reported");
       assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
       assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "a record with no intent before it is reported");
+      assert.ok(error.message.includes(`${unowned} is under the run's prefix with no ledger record, so it is left untouched`), "the unrecorded database under the run's prefix is reported");
       return true;
     }, "a sweep with ambiguous entries fails, naming each");
-    const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
+    const left = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [first])).rows.map((r) => r.datname);
     assert.deepEqual(left, [unowned, uncommitted, orphan, target].sort(), "the sweep dropped only its recorded database; the unrecorded one under its own prefix survives");
+    // An otherwise valid ledger: the run's own recorded database is dropped, and an unrecorded one under its exact prefix
+    // is still reported by name and left in place (the sweep does not pass silently).
+    writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
+    for (const d of [validOwn, validStray]) { checkpoint(); state.fixtures.add(d); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+    await assert.rejects(sweep(validRun), (error) => {
+      assert.equal(error.message, `${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
+      return true;
+    }, "a sweep that finds an unrecorded database under its prefix fails");
+    const validLeft = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]])).rows.map((r) => r.datname);
+    assert.deepEqual(validLeft, [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
   } catch (error) { failure = error; }
   const teardown = [];
   if (!state.stopping) {
@@ -818,7 +830,7 @@ async function ownershipControl() {
     }
   }
   await client.end().catch(() => undefined);
-  rmSync(ledgerOf(token), { force: true });
+  for (const t of [token, validRun]) rmSync(ledgerOf(t), { force: true });
   if (failure) throw failure;
   if (teardown.length) throw new Error(`the ownership control's teardown: ${teardown.join("; ")}`);
 }
