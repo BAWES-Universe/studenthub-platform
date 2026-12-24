@@ -58,18 +58,31 @@ const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls
 const { runDatabaseName, dropRunDatabase, databaseExists } = await import(pathToFileURL(path.join(root, "packages/db/test/helpers/owned-run-database.mjs")).href);
 process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bounded: 10 s to connect, 30 s a statement)
 
-// Whether a backend is still running exactly `CREATE DATABASE "<name>"`, the statement isolatedImportDatabase sends.
-// Compared with strpos, never LIKE (where `_` is a wildcard), and only on active backends. Bounded on the client side.
-const creatingBackend = async (database) => {
-  const client = new pg.Client({ connectionString: base, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+// The database step's probes for a run without ownership evidence. The step waits at most SETTLE_MS for them in all
+// (ownedDatabaseStep), so each probe's own client waits fit well inside it: PROBE_MS to connect, PROBE_MS for the
+// query, and PROBE_MS to close before the socket is destroyed.
+const SETTLE_MS = 10_000, PROBE_MS = 2_000;
+const probeQuery = async (text, values) => {
+  const client = new pg.Client({ connectionString: base, connectionTimeoutMillis: PROBE_MS, query_timeout: PROBE_MS });
   client.on("error", () => undefined);
-  await client.connect();
   try {
-    const statement = `CREATE DATABASE "${database}"`;
-    const { rows } = await client.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND strpos(query, $1) = 1 AND length(rtrim(query, ' ;')) = length($1)", [statement]);
-    return rows[0].n > 0;
-  } finally { await Promise.race([client.end().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]); }
+    await client.connect();
+    return (await client.query(text, values)).rows;
+  } finally {
+    let timer;
+    const ended = await Promise.race([client.end().then(() => true, () => true), new Promise((resolve) => { timer = setTimeout(() => resolve(false), PROBE_MS); })]);
+    clearTimeout(timer);
+    if (!ended) client.connection?.stream?.destroy();
+  }
 };
+// Whether a backend is still running exactly `CREATE DATABASE "<name>"`, the statement isolatedImportDatabase sends.
+// Compared with strpos, never LIKE (where `_` is a wildcard), and only on active backends.
+const creatingBackend = async (database) => {
+  const statement = `CREATE DATABASE "${database}"`;
+  const rows = await probeQuery("SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND strpos(query, $1) = 1 AND length(rtrim(query, ' ;')) = length($1)", [statement]);
+  return rows[0].n > 0;
+};
+const catalogHas = async (database) => (await probeQuery("SELECT 1 FROM pg_database WHERE datname = $1", [database])).length === 1;
 
 const runProcesses = (database) => {
   const needle = `\0COMMS_BROWSER_RUN_DATABASE=${database}\0`;
@@ -106,10 +119,10 @@ const cleanupFor = (database, marker) => onceCleanup({
   processes: () => reapRun(database),
   database: ownedDatabaseStep(database, {
     owned: () => { try { return readFileSync(marker, "utf8") === database; } catch { return false; } },
-    exists: () => databaseExists(database),
+    exists: () => catalogHas(database),
     creating: () => creatingBackend(database),
     drop: () => dropRunDatabase(database),
-  }),
+  }, SETTLE_MS),
 }, CLEANUP_STEP_MS);
 
 // A SIGINT or SIGTERM to the supervisor stops the run it is running too, through that same cleanup, and exits 130 or

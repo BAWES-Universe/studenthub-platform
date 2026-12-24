@@ -89,12 +89,31 @@ export interface OwnedDatabase {
  * CREATE running and no such database is fine (the run never got that far).
  */
 export function ownedDatabaseStep(database: string, steps: OwnedDatabase, settleMs = 10_000): () => Promise<void> {
+  if (!Number.isSafeInteger(settleMs) || settleMs <= 0) throw new Error("settle bound must be a positive whole number of milliseconds");
   return async () => {
     if (steps.owned()) return steps.drop();
-    for (const deadline = Date.now() + settleMs; await steps.creating();) {
-      if (Date.now() >= deadline) throw new Error(`a CREATE of ${database} was still running after ${settleMs} ms; ownership was never established, so it was left alone`);
+    // Every probe, the CREATE check and the catalog look alike, is bounded by the time left of `settleMs`, so the step
+    // never runs past it. A probe that does not answer in time, or fails, leaves the state unknown: that is reported,
+    // and nothing is dropped.
+    const deadline = Date.now() + settleMs;
+    const probe = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error(`the ${what} for ${database} did not answer within ${settleMs} ms; ownership was never established, so it was left alone`);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const answer = await Promise.race([
+          Promise.resolve().then(run).then((value) => ({ value }), (error: unknown) => ({ error })),
+          new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), left); }),
+        ]);
+        if (answer === "timeout") throw new Error(`the ${what} for ${database} did not answer within ${settleMs} ms; ownership was never established, so it was left alone`);
+        if ("error" in answer) throw new Error(`the ${what} for ${database} failed (${reason(answer.error)}); ownership was never established, so it was left alone`);
+        return answer.value;
+      } finally { clearTimeout(timer); }
+    };
+    while (await probe("CREATE check", steps.creating)) {
+      if (Date.now() + 50 >= deadline) throw new Error(`a CREATE of ${database} was still running after ${settleMs} ms; ownership was never established, so it was left alone`);
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    if (await steps.exists()) throw new Error(`ownership of ${database} was never established, so it was left in place`);
+    if (await probe("catalog look", steps.exists)) throw new Error(`ownership of ${database} was never established, so it was left in place`);
   };
 }
