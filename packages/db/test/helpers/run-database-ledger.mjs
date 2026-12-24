@@ -82,3 +82,36 @@ export async function dropRecordedDatabases(client, { created, uncommitted, reje
   if (problems.length) throw new Error(problems.join("; "));
   return there;
 }
+
+/** Sends `signal` to process group `pid`; a group that is already gone is not an error. */
+function signalGroup(pid, signal) { try { process.kill(-pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; } }
+/**
+ * Brings a process group that its owner is about to SIGKILL to a point where nothing its runs made is left unrecorded,
+ * and leaves it stopped (SIGSTOP) for the kill. A kill that lands after a CREATE DATABASE committed but before the run
+ * appended `CREATED <name>` leaves a database the sweep must refuse (an uncommitted intent), so the owner of a deliberate
+ * kill closes that window first. Each round, with the group stopped: every backend tagged with one of the runs' admin
+ * tags (`<prefix>admin`) is ended, until none is left, so no CREATE is in flight; then, if a database exists for an
+ * intent its ledger does not yet record as created (its CREATE committed, its record not yet written), the group is let
+ * run for a moment (SIGCONT) to write it, and stopped again. `prefixes()` and `ledgers()` are read afresh each round,
+ * since the group may start a run or record a database while it runs. Throws if a round limit passes without that
+ * point; the group is left stopped either way, and the caller kills it.
+ */
+export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 200, runMs = 25 }) {
+  signalGroup(pid, "SIGSTOP");
+  for (let round = 0; round < rounds; round++) {
+    const tags = prefixes().map(adminApplicationName);
+    let tagged = 1;
+    for (let i = 0; i < 200 && tagged > 0; i++) {
+      ({ rowCount: tagged } = await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = ANY($1::text[]) AND datname = 'postgres' AND pid <> pg_backend_pid()", [tags]));
+      if (tagged > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (tagged > 0) throw new Error(`a backend tagged ${tags.join(" or ")} did not end`);
+    const intents = ledgers().flatMap((ledger) => ledger.uncommitted);
+    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents]);
+    if (!rows.length) return round;
+    signalGroup(pid, "SIGCONT");
+    await new Promise((resolve) => setTimeout(resolve, runMs));
+    signalGroup(pid, "SIGSTOP");
+  }
+  throw new Error(`process group ${pid} still had a committed CREATE with no record after ${rounds} rounds`);
+}
