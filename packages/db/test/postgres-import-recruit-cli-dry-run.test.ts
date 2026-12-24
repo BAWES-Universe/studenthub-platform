@@ -43,7 +43,7 @@ interface World {
   readonly operator: string;
   readonly org: string;
   readonly area: string;
-  /** Legacy candidate id to person, as the M-1 person map holds them. */
+  /** Legacy candidate id to person, as the sign-in links (`legacy_account_links`) hold them. */
   readonly people: ReadonlyMap<string, string>;
   /** The principal legacy staff 9 resolves to: issuer-verified address, staff grant on the operator. */
   readonly recruiter: { readonly id: string; readonly email: string };
@@ -74,7 +74,9 @@ async function world(t: TestContext, label: string): Promise<World> {
     const id = `rcli-person-${randomUUID()}`;
     await pool.query("INSERT INTO principals (id, email) VALUES ($1, $2)", [id, `${id}@example.invalid`]);
     await pool.query("INSERT INTO grants (principal_id, org_id, role, scope) VALUES ($1, $2, 'candidate', 'self')", [id, operator]);
-    await map("candidate", legacyId, "person", id);
+    // What M-1 writes for a candidate: a snapshot map naming the legacy id, never a person. Only the sign-in link resolves one.
+    await map("candidate", legacyId, "person_snapshot", legacyId);
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'legacy_login')", [id, legacyId, "e".repeat(64)]);
     people.set(legacyId, id);
   }
   const recruiter = { id: `rcli-staff-${randomUUID()}`, email: `recruiter-${randomUUID().slice(0, 8)}@Example.invalid` };
