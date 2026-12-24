@@ -10,6 +10,9 @@
 // - the verified legacy link (`legacy_account_links`) still names this legacy candidate, read FOR
 //   SHARE so an unlink waits;
 // - the staged row (`legacy_candidate_documents`) is still exactly the one handed over;
+// - no other person has this file promoted (migration 0666), read under a transaction advisory lock
+//   keyed by its digest, so two runs promoting the same bytes to two people (across a writer handoff,
+//   say) take turns and the second sees the first's commit: a file reaches at most one person;
 // - the slot has no history (`candidate_document_slots`: never held, active or cleared), no current
 //   or retired version in the person's state, and no upload in progress. A slot the person ever
 //   filled or cleared is theirs: it is recorded as `personHeld` and never refilled.
@@ -55,8 +58,10 @@ export interface StagedLegacyDocument {
  * candidate), stagedChanged (the staged row is not the one handed over), uploadInProgress.
  * ineligible: the principal id is outside the document store's owner format, so that person can
  * hold no candidate document at all (nothing recorded; reported on every run, never a stall).
+ * promotedElsewhere: another person already has this file promoted (nothing recorded; held for a
+ * disposition, reported on every run).
  */
-export type DocumentPromotionOutcome = 'promoted' | 'personHeld' | 'alreadyPromoted' | 'notLinked' | 'linkChanged' | 'stagedChanged' | 'uploadInProgress' | 'ineligible';
+export type DocumentPromotionOutcome = 'promoted' | 'personHeld' | 'alreadyPromoted' | 'notLinked' | 'linkChanged' | 'stagedChanged' | 'uploadInProgress' | 'ineligible' | 'promotedElsewhere';
 
 /** The only error this step throws: any other failure rolls the person back and carries nothing. */
 export class DocumentPromotionError extends Error {
@@ -148,6 +153,7 @@ export class LegacyDocumentPromotion {
         if (link.rowCount !== 1) return 'notLinked';
         if (link.rows[0]!.legacy_candidate_id !== staged.legacyId) return 'linkChanged';
         if (!await sameStaged(sql, staged)) return 'stagedChanged';
+        if (await promotedToOther(sql, principalId, staged.sha256)) return 'promotedElsewhere';
         const slot = await sql.query('SELECT 1 FROM candidate_document_slots WHERE person_id = $1 AND org_id = $2 AND type = $3', [principalId, orgId, staged.kind]);
         const mine = (d: { scope: { orgId: string; personId?: string }; type: string }) => d.scope.orgId === orgId && d.scope.personId === principalId && d.type === staged.kind;
         if (slot.rowCount !== 0 || state.documents.some(mine) || state.retired.some(mine)) {
@@ -165,6 +171,14 @@ export class LegacyDocumentPromotion {
       throw new DocumentPromotionError();
     }
   }
+}
+
+// One file, one person: under a lock keyed by the digest (held to this transaction's end), whether
+// the ledger already has these bytes promoted to anyone else. One index probe (0666).
+async function promotedToOther(sql: PartitionSql, principalId: string, sha256: string): Promise<boolean> {
+  await sql.query("SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))", [sha256]);
+  return (await sql.query(`SELECT 1 FROM legacy_document_promotions
+     WHERE sha256 = $1 AND outcome = 'promoted' AND principal_id <> $2 LIMIT 1`, [sha256, principalId])).rowCount === 1;
 }
 
 async function ledgered(sql: PartitionSql, principalId: string, kind: string): Promise<boolean> {
