@@ -358,6 +358,8 @@ test("DOC_DISP_GONE: archived and removed people stay reported gone on every run
   assert.deepEqual([dispose.exit, dispose.receipt.status, dispose.receipt.code], [2, "refused", "dispositionWrite"], "m4 dispose refuses a docpromote invocation as the write it covers");
   for (const entry of [
     { mode: "docpromote", bucket: "gone", step: "personal-photo", legacyId: id(1), kind: "personal-photo", decision: "retain_history", reason: "archived_in_legacy" },
+    // Fails only the mode guard: a write's bucket, step, id, kind, decision and reason, under a document mode.
+    { mode: "docpromote", bucket: "stale", step: "candidate_contact", legacyId: id(2), kind: null, decision: "exclude", reason: "deleted_in_legacy" },
     { mode: "write", bucket: "gone", step: "candidate_contact", legacyId: id(2), kind: null, decision: "exclude", reason: "deleted_in_legacy" },
     { mode: "write", bucket: "stale", step: "candidate_contact", legacyId: id(2), kind: "resume", decision: "exclude", reason: "deleted_in_legacy" },
   ]) assert.equal(parseDispositionInput({ entries: [entry] }), null, `the disposition input takes no document finding (${entry.mode}/${entry.bucket}/${entry.kind})`);
