@@ -13,6 +13,13 @@ import { existsSync, readFileSync } from "node:fs";
  * names were intended and recorded as created; `uncommitted` names were intended with no record of their CREATE
  * committing; `rejected` lines are malformed, longer than an identifier, outside `own`, or a record with no intent.
  */
+/** The application_name a run's suite gives its admin (CREATE DATABASE) connection: `<prefix>admin`, at most 63 characters. */
+export function adminApplicationName(prefix) {
+  const tag = `${prefix}admin`;
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(tag)) throw new Error(`not a run's admin tag: ${tag}`);
+  return tag;
+}
+
 export function readRunLedger(file, own) {
   if (!(own instanceof RegExp) || !own.source.startsWith("^") || !own.source.endsWith("$")) throw new Error("a run's naming must be an anchored RegExp");
   const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((line) => line !== "") : [];
@@ -37,6 +44,18 @@ export function readRunLedger(file, own) {
  */
 export async function dropRecordedDatabases(client, { created, uncommitted, rejected }, prefix) {
   if (typeof prefix !== "string" || !/^[a-z][a-z0-9]*_[a-z0-9]+_$/.test(prefix)) throw new Error(`a run's database prefix is required: ${prefix}`);
+  // The run's admin connections carry the tag `<prefix>admin` (adminApplicationName below) from the moment they connect,
+  // before any statement shows in pg_stat_activity. Every such backend on the maintenance database is ended first, until
+  // none is left, so a CREATE the server has been sent but does not show yet cannot commit after the checks below. The
+  // statement-text pass after it covers a run whose suite does not tag its admin connection.
+  const tag = adminApplicationName(prefix);
+  let tagged = 1;
+  for (let i = 0; i < 200 && tagged > 0; i++) {
+    const { rowCount } = await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND datname = 'postgres' AND pid <> pg_backend_pid()", [tag]);
+    tagged = rowCount;
+    if (tagged > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  if (tagged > 0) throw new Error(`a backend tagged ${tag} did not end`);
   for (const name of uncommitted) {
     const statement = `CREATE DATABASE ${client.escapeIdentifier(name)}`;
     let left = 1;

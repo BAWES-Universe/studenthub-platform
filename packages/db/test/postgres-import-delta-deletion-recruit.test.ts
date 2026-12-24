@@ -38,7 +38,7 @@ function ownDatabase(t: TestContext, label: string): Promise<IsolatedImportDatab
   if (!LEDGER) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX);
   const name = `${PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   appendFileSync(LEDGER, `INTENT ${name}\n`);
-  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`), `${PREFIX}admin`);
 }
 const MIRROR_ID = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
 type Row = Record<string, unknown>;

@@ -38,7 +38,12 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const LEDGER_DIR = process.env.DOCDELTA_MUT_LEDGER_DIR ?? mkdtempSync(join(tmpdir(), "ddlt-ledger-"));
 if (process.env.DOCDELTA_MUT_LEDGER_DIR === undefined) {
   process.env.DOCDELTA_MUT_LEDGER_DIR = LEDGER_DIR;
-  process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+  // Removed only after a clean end (0, or 130/143 from a clean stop). On any other exit a cleanup may have failed, so the
+  // ledgers stay as the record of what the runs made, and their directory is named for whoever follows up.
+  process.on("exit", (code) => {
+    if ([0, 130, 143].includes(code)) rmSync(LEDGER_DIR, { recursive: true, force: true });
+    else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+  });
 }
 const ledgerOf = (runName) => join(LEDGER_DIR, `${runName}.ledger`);
 const cli = built("tools/legacy-import/src/m4-cli.js");
@@ -573,10 +578,19 @@ async function exactNameControlOnce() {
       // prefix is still reported by name and left in place (the sweep does not pass silently).
       writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
       for (const d of [validOwn, validStray]) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+      // A backend tagged with the run's admin tag (`<prefix>admin`), busy but showing no CREATE, stands in for one the server
+      // has been sent but does not show yet: the sweep must end it by its tag.
+      const tagged = new pg.Client({ connectionString: (() => { const u = new URL(process.env.DATABASE_URL); u.pathname = "/postgres"; return u.toString(); })(), application_name: `ddlt_${validRun}_admin` });
+      tagged.on("error", () => undefined);
+      await tagged.connect();
+      const { rows: [{ pid: taggedPid }] } = await tagged.query("SELECT pg_backend_pid() AS pid");
+      const busy = tagged.query("SELECT pg_sleep(30)").catch(() => undefined);
       await assert.rejects(dropRunDatabases(validRun), (error) => {
         assert.equal(error.message, `${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
         return true;
       }, "a sweep that finds an unrecorded database under its prefix fails");
+      await busy; await tagged.end().catch(() => undefined);
+      assert.equal((await client.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [taggedPid])).rowCount, 0, "the sweep ended the backend carrying the run's admin tag");
       const validLeft = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]])).rows.map((r) => r.datname);
       assert.deepEqual(validLeft, [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
     });
