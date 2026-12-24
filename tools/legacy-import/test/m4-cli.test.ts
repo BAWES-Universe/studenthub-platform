@@ -1692,6 +1692,27 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 
+test("M-7: many promoted documents no longer selected are classified by one digest lookup each, in the report's sorted order", async () => {
+  const a = await acceptedCopy();
+  try {
+    // 50,000 earlier promotions legacy no longer selects (other bytes), and one whose file is now selected under 31.
+    const gone = Array.from({ length: 50_000 }, (_, i) => ({ legacyId: String(100_000 + ((i * 7919) % 50_000)), kind: "resume", sha256: (i % 16).toString(16).repeat(64) }));
+    a.db.promotedDocs = [...gone, { legacyId: "32", kind: "personal-photo", sha256: sha256(a.photo) }];
+    const h = promoteHarness(a);
+    const started = Date.now();
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    assert.ok(Date.now() - started < 10_000, "the post-walk classification does not rescan the selection per document");
+    const r = promoteReceipt(a, h);
+    assert.deepEqual(r.docPromotion!.sincePromoted, { changed: 0, gone: 50_000, moved: 1 });
+    const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
+    assert.deepEqual(report.sincePromoted.moved, [{ legacyId: "32", kind: "personal-photo", to: ["31"] }]);
+    const ids = report.sincePromoted.gone.map((g: { legacyId: string }) => g.legacyId);
+    assert.deepEqual(ids, [...ids].sort((x: string, y: string) => x.length - y.length || (x < y ? -1 : x > y ? 1 : 0)), "gone stays in legacy id order");
+    assert.equal(ids[0], "100000");
+    cleanup(h);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
 test("M-7: a staged file already promoted to another legacy candidate is held, never promoted to a second person, and the earlier copy is reported as moved", async () => {
   const a = await acceptedCopy();
   try {

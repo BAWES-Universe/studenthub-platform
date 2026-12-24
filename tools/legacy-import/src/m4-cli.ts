@@ -2469,7 +2469,8 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
     for (const p of promoted) {
       if (!/^[1-9][0-9]{0,17}$/.test(p.legacyId) || !DOC_KINDS.has(p.kind)) { bind(base, counts()); return fail("m4.report.unsafe"); }
       const now = selection.get(tuple(p.legacyId, p.kind));
-      const to = now ? [] : [...new Set([...selection.values()].filter((d) => d.sha256 === p.sha256 && d.legacyId !== p.legacyId).map((d) => d.legacyId))]
+      // The selection's own index by digest (built before the walk): one lookup per promoted document, never a rescan.
+      const to = now ? [] : [...(selectedUnder.get(p.sha256) ?? [])].filter((id) => id !== p.legacyId)
         .sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
       if (!now && to.length > 0) moved.push({ legacyId: p.legacyId, kind: p.kind, to });
       else if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
