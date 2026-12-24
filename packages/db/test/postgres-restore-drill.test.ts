@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,7 @@ import { PostgresAuthzStore } from "@studenthub/db";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // X-4 restore drill on a synthetic database of the suite's own (helpers/isolated-import-database, prefix
-// restore_drill_): every migration and a few synthetic people, organizations, grants and their audit rows. The drill
+// x4drill_<run>_, where <run> is RESTORE_DRILL_RUN or local): every migration and a few synthetic people, organizations, grants and their audit rows. The drill
 // dumps it with pg_dump, restores the archive into a fresh scratch database, and compares the copy. The journeys show
 // that an untouched copy passes; that a copy with a table dropped, a row deleted, or a row changed (same counts) fails,
 // each named; that refused targets and a failed dump create nothing; and that no report or error carries the password or
@@ -33,7 +33,26 @@ let db: IsolatedImportDatabase | undefined, dropDb: (() => Promise<void>) | unde
 let admin: pg.Pool;
 let client: DrillClient;
 const scratches: string[] = [];
-const scratch = (label: string) => { const name = `x4drill_${label}_${process.pid}_${randomBytes(4).toString("hex")}_restore_check`; scratches.push(name); return name; };
+/**
+ * The mutation harness's ownership ledger for this run (RESTORE_DRILL_LEDGER, set only by the harness, with
+ * RESTORE_DRILL_RUN): every database name the suite will create, or hands to the drill to create, is recorded as
+ * `INTENT <name>` before its CREATE, and every CREATE the suite itself sends is recorded as `CREATED <name>` once it has
+ * committed. The harness then drops exactly the recorded names of a killed child, and nothing it merely finds by a
+ * name pattern. A scratch database the drill makes stays an intent: if one outlives a killed child, the harness names
+ * it and leaves it. Run directly, nothing is recorded.
+ */
+const LEDGER = process.env.RESTORE_DRILL_LEDGER;
+/** The run's name: the harness's (`r` and ten hex digits), or `local`. Every database the suite names starts `x4drill_<run>_`. */
+const RUN = process.env.RESTORE_DRILL_RUN ?? "local";
+if (!/^(?:r[0-9a-f]{10}|local)$/.test(RUN)) throw new Error("RESTORE_DRILL_RUN is not a harness run name");
+if (LEDGER !== undefined && (RUN === "local" || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RESTORE_DRILL_LEDGER is not this run's ledger");
+const record = (line: string) => { if (LEDGER) appendFileSync(LEDGER, `${line}\n`); };
+const scratch = (label: string) => { const name = `x4drill_${RUN}_${label}_${process.pid}_${randomBytes(4).toString("hex")}_restore_check`; record(`INTENT ${name}`); scratches.push(name); return name; };
+/** Creates a database whose name `scratch` recorded, and records that its CREATE committed. */
+async function createRecorded(name: string): Promise<void> {
+  await admin.query(`CREATE DATABASE "${name}"`);
+  record(`CREATED ${name}`);
+}
 
 function major(binary: string): number | undefined {
   try { return Number(/(\d+)(?:\.\d+)+/.exec(execFileSync(binary, ["--version"], { encoding: "utf8" }))?.[1]); } catch { return undefined; }
@@ -54,7 +73,9 @@ function resolveClient(serverMajor: number): DrillClient {
 before(async () => {
   if (!URL_) throw new Error("DATABASE_URL is required to run the db suite");
   // The drop is registered the moment the database exists, before anything else can fail.
-  db = await isolatedImportDatabase(URL_, "x4", (drop) => { dropDb = drop; }, "restore_drill_");
+  const own = `x4drill_${RUN}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  record(`INTENT ${own}`);
+  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => record(`CREATED ${created}`));
   const adminUrl = new URL(URL_); adminUrl.pathname = "/postgres";
   admin = new pg.Pool({ connectionString: adminUrl.toString(), max: 1 });
   admin.on("error", () => undefined);
@@ -162,7 +183,7 @@ test("X4_DRILL_REFUSED bad scratch names, an existing scratch database and a mis
   ] as const) await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: name, client }), (error: Error) => error instanceof drill.RestoreDrillError && message.test(error.message), name);
   await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: source, client }), drill.RestoreDrillError, "the source itself is refused");
   const taken = scratch("taken");
-  await admin.query(`CREATE DATABASE "${taken}"`);
+  await createRecorded(taken);
   await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: taken, client }), /the scratch database already exists/, "an existing scratch database is refused");
   await admin.query(`DROP DATABASE "${taken}"`);
   // A source that does not exist, with the real password in the URL: refused before any tool runs against it.
@@ -227,7 +248,7 @@ test("X4_DRILL_TOOL_MISMATCH tools that reach another database than the one chec
     rmSync(path.join(dir, "dbname.log"));
     // A decoy database the tools are pointed at instead: empty, and it must stay empty.
     const decoy = scratch("decoy");
-    await admin.query(`CREATE DATABASE "${decoy}"`);
+    await createRecorded(decoy);
     const decoyUrl = new URL(db!.url); decoyUrl.pathname = `/${decoy}`;
     const decoyTables = async () => {
       const pool = new pg.Pool({ connectionString: decoyUrl.toString(), max: 1 });
@@ -320,10 +341,10 @@ test("X4_DRILL_RECONCILE recovery removes only what carries the run's own eviden
     const theirs = await session(`studenthub_restore_drill_${other}`);
     // A database another run marked, and one with this run's marker text not at the start: neither is this run's.
     const foreign = scratch("foreign");
-    await admin.query(`CREATE DATABASE "${foreign}"`);
+    await createRecorded(foreign);
     await admin.query(`COMMENT ON DATABASE "${foreign}" IS 'studenthub restore drill run ${other} 00'`);
     const embedded = scratch("embedded");
-    await admin.query(`CREATE DATABASE "${embedded}"`);
+    await createRecorded(embedded);
     await admin.query(`COMMENT ON DATABASE "${embedded}" IS 'copied: studenthub restore drill run ${runId} 00'`);
 
     const result = await drill.reconcileRestoreDrill({ sourceUrl: db!.url, runId, scratchName: kept, tmpRoot: root });
@@ -340,7 +361,7 @@ test("X4_DRILL_RECONCILE recovery removes only what carries the run's own eviden
 
     // A database that existed before the run: the drill refuses it, and its run id gives no claim to it.
     const preexisting = scratch("preexisting");
-    await admin.query(`CREATE DATABASE "${preexisting}"`);
+    await createRecorded(preexisting);
     let refusedRun = "";
     await assert.rejects(drill.runRestoreDrill({ sourceUrl: db!.url, scratchName: preexisting, client, tmpRoot: root }), (error: Error) => {
       assert.ok(error instanceof drill.RestoreDrillError && /the scratch database already exists/.test(error.message), `refused as existing, not ${error}`);
@@ -357,7 +378,7 @@ test("X4_DRILL_RECONCILE recovery removes only what carries the run's own eviden
     // A database this run marked but that another session is using: the drop is plain, so it is blocked, reported, and
     // the other session keeps working. Once that session leaves, the same reconcile drops it.
     const busy = scratch("busy");
-    await admin.query(`CREATE DATABASE "${busy}"`);
+    await createRecorded(busy);
     await admin.query(`COMMENT ON DATABASE "${busy}" IS 'studenthub restore drill run ${runId} 00'`);
     const user = new pg.Client({ connectionString: new URL(`/${busy}`, db!.url).toString(), application_name: "x4_someone_else" });
     user.on("error", () => undefined);
@@ -467,6 +488,8 @@ test("X4_DRILL_CONNECTION_EDGES a ?host= override reaches the same server for to
   } finally { await admin.query(`COMMENT ON DATABASE "${source}" IS NULL`); }
 
   const dir = mkdtempSync(path.join(tmpdir(), "restore-drill-edges-"));
+  // Not in the harness's ledger: a name with a space cannot be a ledger line (helpers/run-database-ledger), so if a killed
+  // child leaves this one behind, the harness names it and leaves it for an operator.
   const odd = `x4drill o'q ${process.pid}`;
   try {
     await admin.query(`CREATE DATABASE "${odd}" TEMPLATE template0`);
@@ -517,7 +540,7 @@ test("X4_DRILL_SCRATCH_LOCK the drill's create step and reconcile share a lock o
     // A database marked as this run's, with its name locked by another session: reconcile leaves it.
     const runId = randomBytes(8).toString("hex");
     const marked = scratch("lockmarked");
-    await admin.query(`CREATE DATABASE "${marked}"`);
+    await createRecorded(marked);
     await admin.query(`COMMENT ON DATABASE "${marked}" IS 'studenthub restore drill run ${runId} 00'`);
     await holder.query("SELECT pg_advisory_lock($1, hashtext($2))", [drill.SCRATCH_LOCK_CLASS, marked]);
     const root = mkdtempSync(path.join(tmpdir(), "x4lock-"));
@@ -552,7 +575,7 @@ test("X4_DRILL_SESSION_RESET a reset of the checked-out create-and-mark session,
   try {
     const runId = randomBytes(8).toString("hex");
     const marked = scratch("resetmarked");
-    await admin.query(`CREATE DATABASE "${marked}"`);
+    await createRecorded(marked);
     await admin.query(`COMMENT ON DATABASE "${marked}" IS 'studenthub restore drill run ${runId} 00'`);
     mkdirSync(path.join(root, `restore-drill-${runId}-left`));
     let resetDuringLock = 0;

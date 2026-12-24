@@ -43,11 +43,19 @@ On `main` before #1185, two cases were not fully reported. This suite found both
 - A stopping flag: the handler restores the armed module, waits for tracked work, and verifies the cleanup before it exits 130/143, or 1 if a failure is named.
 - The #934 classifier with pinned messages.
 
-A local run printed 23 CONTROL lines. They cover:
+Since the harness ownership sweep, cleanup takes positive ownership, never a prefix (`helpers/run-database-ledger.mjs`):
+- The harness runs only against a disposable test target: the loopback binding attested in `TEST_DISPOSABLE_DATABASE_URL`, or the hosted Platform CI scratch service. This is the fixture reset's rule (`helpers/pay-aware-fixture-reset`).
+- Before each CREATE, the suite appends `INTENT <name>` to its run's ledger (`BRAND_DELTA_LEDGER`, a file in a directory the outermost harness makes and hands to every copy as `BDLT_MUT_LEDGER_DIR`). Right after the commit, it appends `CREATED <name>`. The in-flight control's child records its intent the same way, and the control template (`bdlt_inflight_template_<token>`) is recorded by the harness around its own CREATE.
+- A run's sweep ends the backends that carry exactly the run's application name, then drops exactly the recorded, well-formed names of that run, quoted as identifiers, and checks that none of them is left. It passes the run's exact prefix (`<p>_<token>_`) to the helper, which lists it only to name every database under it that the ledger does not account for; nothing is dropped on a prefix match. A scope's sweep does this for each run under the scope that has a ledger. The owner's mid-suite kill waits for the same evidence: a database a ledger of the copy's runs records as created.
+- Some entries are ambiguous: a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed. These are left untouched, and the sweep fails, naming each one. A new control shows this: under one run token, the recorded database is dropped, and an unrecorded `bdlt_<token>_…` database, an uncommitted intent, a record with no intent, a malformed line and a neighbouring run's database all survive and are reported. Then, with an otherwise valid ledger, the recorded database is dropped and an unrecorded one under the run's exact prefix is still named and left in place.
+- Temporary directories are still removed by the run's own name, as before.
+
+A local run (with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch server's URL) printed 24 CONTROL lines. They cover:
 - a child killed during its `CREATE DATABASE`;
 - interruptions at write, create, child and after an expected rejection;
 - a copy killed mid-suite;
 - another worker's databases being left alone;
+- a sweep dropping only what its run's ledger records;
 - a failed observation;
 - stalled probes and stalled closes;
 - nested copies and the spawn window;

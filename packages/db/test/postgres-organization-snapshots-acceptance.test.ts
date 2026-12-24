@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -34,6 +34,21 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // company of its own), so each passes alone.
 
 const URL = process.env.DATABASE_URL ?? "";
+/**
+ * The mutation harness's ownership ledger for this run (ORGSNAP_LEDGER, set only by the harness, with ORGSNAP_RUN): before each
+ * CREATE the suite appends `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops
+ * exactly the databases this run made, and nothing it merely finds under the run's prefix. Run directly, nothing is
+ * recorded.
+ */
+const LEDGER = process.env.ORGSNAP_LEDGER;
+if (LEDGER !== undefined && (process.env.ORGSNAP_RUN === undefined || path.basename(LEDGER) !== `${process.env.ORGSNAP_RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("ORGSNAP_LEDGER is not this run's ledger");
+/** A database of the suite's own (helpers/isolated-import-database), recorded in the harness's ledger when there is one. */
+function ownDatabase(label: string, cleanup: (drop: () => Promise<void>) => void, prefix: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER) return isolatedImportDatabase(URL, label, cleanup, prefix);
+  const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+}
 const OPERATOR = DEFAULT_OPERATOR_ORG_IDS[0]!;
 const ORIGIN = "https://studenthub-org-snapshots.test.invalid";
 const ACTOR = createHash("sha256").update("legacy-import:organization-snapshots-acceptance").digest("hex");
@@ -112,7 +127,7 @@ before(async () => {
   // A mutation harness names each child run (ORGSNAP_RUN), so its cleanup finds this run's database and no other.
   const run = process.env.ORGSNAP_RUN;
   if (run !== undefined && !/^(?:r[0-9a-f]{10}|s[0-9a-f]{11})$/.test(run)) throw Error("ORGSNAP_RUN is not a harness run token");
-  db = await isolatedImportDatabase(URL, run ?? "orgsnap", (drop) => { cleanups.push(drop); }, "orgsnap_acceptance_");
+  db = await ownDatabase(run ?? "orgsnap", (drop) => { cleanups.push(drop); }, "orgsnap_");
   pool = db.pool;
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
