@@ -58,6 +58,19 @@ const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls
 const { runDatabaseName, dropRunDatabase, databaseExists } = await import(pathToFileURL(path.join(root, "packages/db/test/helpers/owned-run-database.mjs")).href);
 process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bounded: 10 s to connect, 30 s a statement)
 
+// Whether a backend is still running exactly `CREATE DATABASE "<name>"`, the statement isolatedImportDatabase sends.
+// Compared with strpos, never LIKE (where `_` is a wildcard), and only on active backends. Bounded on the client side.
+const creatingBackend = async (database) => {
+  const client = new pg.Client({ connectionString: base, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  client.on("error", () => undefined);
+  await client.connect();
+  try {
+    const statement = `CREATE DATABASE "${database}"`;
+    const { rows } = await client.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND strpos(query, $1) = 1 AND length(rtrim(query, ' ;')) = length($1)", [statement]);
+    return rows[0].n > 0;
+  } finally { await Promise.race([client.end().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]); }
+};
+
 const runProcesses = (database) => {
   const needle = `\0COMMS_BROWSER_RUN_DATABASE=${database}\0`;
   const found = [];
@@ -94,6 +107,7 @@ const cleanupFor = (database, marker) => onceCleanup({
   database: ownedDatabaseStep(database, {
     owned: () => { try { return readFileSync(marker, "utf8") === database; } catch { return false; } },
     exists: () => databaseExists(database),
+    creating: () => creatingBackend(database),
     drop: () => dropRunDatabase(database),
   }),
 }, CLEANUP_STEP_MS);
@@ -125,7 +139,7 @@ const control = async (name) => {
   current = cleanup;
   const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database, COMMS_BROWSER_RUN_DATABASE_OWNED: ownedMarker };
   delete env.DATABASE_URL; // set above for this process only; the runners read COMMS_BROWSER_DATABASE_URL
-  if (process.env.COMMS_BROWSER_DATABASE_URL === undefined) env.COMMS_BROWSER_DATABASE_URL = base;
+  env.COMMS_BROWSER_DATABASE_URL = base; // the URL checked above, also when the variable was set but empty
   const child = spawn(process.execPath, ["--import", preload, `tools/browser-acceptance/comms-${name}.mjs`], {
     cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true, env,
   });
