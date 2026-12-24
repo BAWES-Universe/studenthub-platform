@@ -55,7 +55,7 @@ const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls
 // the runner passes to isolatedImportDatabase. The same variable is in the environment of every process of the run,
 // Chromium included, which Playwright launches in a process group of its own. So the run's processes are found by that
 // exact name in /proc/<pid>/environ, whatever group they are in or whoever their parent now is.
-const { runDatabaseName, dropRunDatabase } = await import(pathToFileURL(path.join(root, "packages/db/test/helpers/owned-run-database.mjs")).href);
+const { runDatabaseName, dropRunDatabase, databaseExists } = await import(pathToFileURL(path.join(root, "packages/db/test/helpers/owned-run-database.mjs")).href);
 process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bounded: 10 s to connect, 30 s a statement)
 
 const runProcesses = (database) => {
@@ -86,7 +86,11 @@ const reapRun = async (database) => {
 // on its own; a failed step never skips the other, and the cleanup never rejects.
 const { onceCleanup, superviseRun, cleanupFailed, describeCleanup } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/supervised-run.js")).href);
 const CLEANUP_STEP_MS = 60_000;
-const cleanupFor = (database) => onceCleanup({ processes: () => reapRun(database), database: () => dropRunDatabase(database) }, CLEANUP_STEP_MS);
+// The database step drops the name only while `ours.value` holds: a database this run did not create is never dropped.
+const cleanupFor = (database, ours) => onceCleanup({
+  processes: () => reapRun(database),
+  database: () => (ours.value ? dropRunDatabase(database) : Promise.resolve()),
+}, CLEANUP_STEP_MS);
 
 // A SIGINT or SIGTERM to the supervisor stops the run it is running too, through that same cleanup, and exits 130 or
 // 143, or 1 if the cleanup failed. The control loop then starts nothing new and prints no verdict.
@@ -107,7 +111,12 @@ const control = async (name) => {
   const runnerOutput = path.join(run, name, "runner"), marker = path.join(run, name, "close-control.json");
   await mkdir(path.join(run, name)); // inside this run's own new directory
   const database = runDatabaseName(prefix, "run");
-  const cleanup = cleanupFor(database);
+  // The name is fresh (12 random hex digits), so it should not exist. If it does, that database is someone else's: the
+  // runner is not started and nothing is dropped.
+  if (await databaseExists(database)) throw new Error(`${name}: the run's database name ${database} already exists; it is not this run's, so it is left alone`);
+  // From here on the name is this run's, unless the runner reports that its CREATE found it already there (42P04).
+  const ours = { value: true };
+  const cleanup = cleanupFor(database, ours);
   current = cleanup;
   const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database };
   delete env.DATABASE_URL; // set above for this process only; the runners read COMMS_BROWSER_DATABASE_URL
@@ -130,6 +139,8 @@ const control = async (name) => {
     // alike) and drops its database, whether or not the child ever closes.
     const end = await superviseRun(closed, deadlineMs, cleanup);
     clearInterval(sampler);
+    // First of all, before any assertion can end this block: did the runner's CREATE find the name already taken?
+    if (await readFile(path.join(runnerOutput, "evidence.json"), "utf8").then((text) => String(JSON.parse(text).blocker ?? "").includes(`database "${database}" already exists`), () => false)) ours.value = false;
     assert.equal(end.kind, "exited", `${name}: the run finished within ${deadlineMs} ms (cleanup after the kill: ${end.kind === "deadline" ? describeCleanup(end.cleanup) : ""})`);
     const status = end.status;
     // A run that ended on its own leaves no process behind: anything still alive under its name is a finding.

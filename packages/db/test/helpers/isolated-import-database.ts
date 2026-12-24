@@ -50,6 +50,10 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   // pg-pool re-emits that on the pool, which is uncaught without a listener.
   pool.on("error", () => undefined);
   let dropped = false;
+  // Set when the CREATE failed because a database of this name already exists (42P04). That database is not this run's,
+  // so the drop handed over below must leave it alone. Any other outcome of the CREATE, success or an uncertain failure
+  // (a lost connection, a timeout), keeps the drop armed: the CREATE may have committed.
+  let notOurs = false;
   // Settles once the CREATE below has committed or failed; a drop called earlier waits for it, so it cannot run
   // DROP DATABASE IF EXISTS before a CREATE that then commits.
   let created!: () => void;
@@ -58,6 +62,7 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
     if (dropped) return;
     dropped = true;
     await creating;
+    if (notOurs) { await pool.end().catch(() => undefined); return; }
     await pool.end().catch(() => undefined);
     const a = new pg.Client({ connectionString: at("postgres") });
     await a.connect();
@@ -83,6 +88,9 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   try {
     await admin.connect();
     try { await admin.query(`CREATE DATABASE "${name}"`); } finally { await admin.end(); }
+  } catch (error) {
+    if ((error as { code?: unknown } | undefined)?.code === "42P04") notOurs = true;
+    throw error;
   } finally { created(); }
 
   // Before migrating: the pool reaches the database just created, and it holds no table yet.
