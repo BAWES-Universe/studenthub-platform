@@ -5,7 +5,8 @@ import { existsSync, readFileSync } from "node:fs";
 // appends `CREATED <name>` (helpers/isolated-import-database's `given` and `onCreated`). A sweep drops exactly the
 // recorded, well-formed names, quoted as identifiers. A name with no record (even one under the run's own prefix), a
 // malformed line, a record with no intent before it, and an intent whose CREATE may have committed without its record
-// are never acted on; the sweep reports each one instead.
+// are never acted on; the sweep reports each one instead. To find a name with no record, the sweep also lists the run's
+// exact prefix, but only to report what it finds: nothing is ever dropped on a prefix match.
 
 /**
  * A run's ledger, read and checked against `own`, the run's exact naming (a RegExp anchored at both ends): `created`
@@ -26,13 +27,16 @@ export function readRunLedger(file, own) {
 
 /**
  * Drops exactly the databases a ledger records as created, over `client` (a pg client on a maintenance database), and
- * nothing else. Call it once the run's child is gone. A SIGKILL can land while the child's CREATE DATABASE is still
+ * nothing else. `prefix` is the run's exact database prefix (`<p>_<run>_`): every database under it that the ledger does
+ * not account for is reported by name and left untouched, so a sweep with an otherwise valid ledger does not pass
+ * silently. Call it once the run's child is gone. A SIGKILL can land while the child's CREATE DATABASE is still
  * running on the server, and that statement would commit after any check; so first every backend still running the
  * exact CREATE of an uncommitted intent is ended, until none is left. Throws, naming each ambiguous entry (a rejected
- * line, an uncommitted intent whose database exists anyway), after the drops; otherwise returns the names it found
+ * line, an uncommitted intent whose database exists anyway, an unrecorded database under the prefix), after the drops; otherwise returns the names it found
  * and dropped (a recorded database its run already dropped is not among them).
  */
-export async function dropRecordedDatabases(client, { created, uncommitted, rejected }) {
+export async function dropRecordedDatabases(client, { created, uncommitted, rejected }, prefix) {
+  if (typeof prefix !== "string" || !/^[a-z][a-z0-9]*_[a-z0-9]+_$/.test(prefix)) throw new Error(`a run's database prefix is required: ${prefix}`);
   for (const name of uncommitted) {
     const statement = `CREATE DATABASE ${client.escapeIdentifier(name)}`;
     let left = 1;
@@ -50,8 +54,12 @@ export async function dropRecordedDatabases(client, { created, uncommitted, reje
   const ambiguous = uncommitted.length
     ? (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [uncommitted])).rows.map((r) => r.datname)
     : [];
+  const known = new Set([...created, ...uncommitted]);
+  const stray = (await client.query("SELECT datname FROM pg_database WHERE starts_with(datname, $1) ORDER BY 1", [prefix])).rows
+    .map((r) => r.datname).filter((name) => !known.has(name));
   const problems = [...rejected.map((line) => `ledger line ${JSON.stringify(line)} rejected, nothing done for it`),
-    ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched`)];
+    ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched`),
+    ...stray.map((name) => `${name} is under the run's prefix with no ledger record, so it is left untouched`)];
   if (problems.length) throw new Error(problems.join("; "));
   return there;
 }

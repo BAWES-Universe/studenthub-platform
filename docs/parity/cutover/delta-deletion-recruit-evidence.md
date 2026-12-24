@@ -74,7 +74,7 @@ Two things to note for the final sync, as observed, not decided here:
   - ends any backend still running the exact CREATE of an uncommitted intent;
   - drops exactly the recorded, well-formed names `WITH (FORCE)`, quoted as identifiers;
   - removes the run's `rdlt-<token>-` directories;
-  - leaves every ambiguous entry untouched and fails, naming it. Ambiguous means a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed.
+  - leaves every ambiguous entry untouched and fails, naming it. Ambiguous means a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed. To find a name with no record, the sweep also lists the run's exact prefix (`starts_with`), but only to report what it finds; nothing is ever dropped on a prefix match.
 
 It uses the strict classifier. A kill means exit 1 and exactly one failing test, the named one. Its TAP record must say `testCodeFailure` and `ERR_ASSERTION`, and carry the pinned message.
 
@@ -82,7 +82,7 @@ Before any mutant, each journey passes alone unmutated (exit 0, `# pass 1`, noth
 - a suite whose `before()` fails is a hook failure, never a kill;
 - a journey that hangs once its database and directory exist is killed with SIGKILL at 30 s, reaped, and swept. While it runs, the script records that it saw both the run's database (with its ledger's CREATED record) and an `rdlt-<token>-` directory, and the control fails unless both were seen, so the sweep is shown removing real leftovers;
 - the sweep spares databases a `LIKE` pattern would take, and an idle session on one of them: another run's database, `rdltx<token>_...` and `rdlt_<token>x_...`;
-- the ownership control: under one token, a recorded database, an unrecorded one under the run's own prefix, an uncommitted intent whose database exists, a record with no intent and an injection-shaped line. The sweep drops only the recorded database, and fails naming each ambiguous entry;
+- the ownership control: under one token, a recorded database, an unrecorded one under the run's own prefix, an uncommitted intent whose database exists, a record with no intent and an injection-shaped line. The sweep drops only the recorded database, and fails naming each ambiguous entry With an otherwise valid ledger, the recorded database is dropped, and an unrecorded one under the run's prefix is named in the error and survives;
 - two interruption controls (plus two more, below) run a copy of the script under a scope of its own. One is sent SIGTERM right after it writes a mutant; the other gets SIGINT while a mutant's child holds its database. Each copy must print that it stopped cleanly and exit 143 or 130. Afterwards every mutated module and the suite hold their original bytes, and no database or temporary directory is left under the scope.
 
 On SIGINT or SIGTERM the script stops starting work, restores the module it has mutated, kills and reaps every child's process group, and sweeps every run it started. It exits 130 or 143 when all of that worked, and 1 when anything was left behind.
