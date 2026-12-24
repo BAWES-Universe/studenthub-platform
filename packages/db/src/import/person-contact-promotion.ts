@@ -47,8 +47,11 @@ export interface ContactPromotionOutcomes {
 
 export type ContactPromotionResult =
   | { readonly kind: "promoted"; readonly legacyId: string; readonly outcomes: ContactPromotionOutcomes }
-  /** notLinked: no link row. notStaged: linked, nothing staged yet (nothing recorded; a later run retries). alreadyPromoted: done before. */
-  | { readonly kind: "skipped"; readonly reason: "notLinked" | "notStaged" | "alreadyPromoted" };
+  /**
+   * notLinked: no link row. notStaged: linked, nothing staged yet (nothing recorded; a later run retries). alreadyPromoted: done before.
+   * disposed: the linked candidate's staged row is under a confirmed M-7 disposition; nothing is promoted or recorded.
+   */
+  | { readonly kind: "skipped"; readonly reason: "notLinked" | "notStaged" | "alreadyPromoted" | "disposed" };
 
 /** What the step needs from CivilIdVault: open the staged binding, re-seal to the principal. */
 export interface CivilIdResealer extends CivilIdSealer {
@@ -103,33 +106,40 @@ export class PostgresContactPromotion {
   /**
    * Linked principals with a staged row and no promotion yet, in id order (COLLATE "C"), strictly
    * after `after` when given. A caller walks the whole set by passing the last id it was given, so
-   * a principal that stays pending (skipped, say) never stops the walk.
+   * a principal that stays pending (skipped, say) never stops the walk. Principals linked to a
+   * candidate in `exclude` (an M-7 disposition's legacy candidate ids) are left out.
    */
-  async pending(limit = 500, after?: string): Promise<readonly string[]> {
+  async pending(limit = 500, after?: string, exclude: readonly string[] = []): Promise<readonly string[]> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw new TypeError("limit must be 1 to 10000");
     if (after !== undefined && (typeof after !== "string" || !PRINCIPAL.test(after))) throw new TypeError("after must be a principal id");
+    if (!Array.isArray(exclude) || !exclude.every((id) => typeof id === "string")) throw new TypeError("exclude must be legacy candidate ids");
     try {
       const { rows } = await this.#pool.query<{ principal_id: string }>(
         `SELECT l.principal_id FROM legacy_account_links l
            JOIN legacy_candidate_contacts c ON c.legacy_candidate_id = l.legacy_candidate_id
           WHERE NOT EXISTS (SELECT 1 FROM legacy_contact_promotions p WHERE p.principal_id = l.principal_id)
             AND ($2::text IS NULL OR l.principal_id COLLATE "C" > $2::text COLLATE "C")
-          ORDER BY l.principal_id COLLATE "C" LIMIT $1`, [limit, after ?? null]);
+            AND NOT (l.legacy_candidate_id = ANY($3::text[]))
+          ORDER BY l.principal_id COLLATE "C" LIMIT $1`, [limit, after ?? null, [...exclude]]);
       return rows.map((r) => r.principal_id);
     } catch {
       throw new ContactPromotionError();
     }
   }
 
-  /** Promotes one linked principal, in one transaction. */
-  async promote(principalId: string): Promise<ContactPromotionResult> {
+  /**
+   * Promotes one linked principal, in one transaction. A principal linked to a candidate in
+   * `exclude` is skipped as `disposed` under the link's lock, with nothing written.
+   */
+  async promote(principalId: string, exclude: readonly string[] = []): Promise<ContactPromotionResult> {
     if (typeof principalId !== "string" || !PRINCIPAL.test(principalId)) throw new TypeError("principalId required");
+    if (!Array.isArray(exclude) || !exclude.every((id) => typeof id === "string")) throw new TypeError("exclude must be legacy candidate ids");
     let client: PoolClient | undefined;
     try {
       client = await this.#pool.connect();
       await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))", [principalId, PRINCIPAL_LOCK_KEY]);
-      const result = await this.#promote(client, principalId);
+      const result = await this.#promote(client, principalId, new Set(exclude));
       await client.query(result.kind === "promoted" ? "COMMIT" : "ROLLBACK");
       return result;
     } catch {
@@ -140,11 +150,12 @@ export class PostgresContactPromotion {
     }
   }
 
-  async #promote(client: PoolClient, principalId: string): Promise<ContactPromotionResult> {
+  async #promote(client: PoolClient, principalId: string, exclude: ReadonlySet<string>): Promise<ContactPromotionResult> {
     // FOR SHARE: an unlink waits for this transaction.
     const link = (await client.query<{ legacy_candidate_id: string }>(
       "SELECT legacy_candidate_id FROM legacy_account_links WHERE principal_id = $1 FOR SHARE", [principalId])).rows[0];
     if (!link) return { kind: "skipped", reason: "notLinked" };
+    if (exclude.has(link.legacy_candidate_id)) return { kind: "skipped", reason: "disposed" };
     const done = await client.query("SELECT 1 FROM legacy_contact_promotions WHERE principal_id = $1", [principalId]);
     if (done.rowCount) return { kind: "skipped", reason: "alreadyPromoted" };
     const staged = (await client.query<StagedRow>(
