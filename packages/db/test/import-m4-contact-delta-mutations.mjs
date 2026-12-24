@@ -36,9 +36,9 @@ const mutations = [
     "deps.log(`m4 write ${status} ok=${status === \"ok\"} invocation=${invocation} plan=${identity}`);\n        return status === \"ok\" ? 0 : 3;",
     "deps.log(`m4 write ${status} ok=${status === \"ok\"} invocation=${invocation} plan=${identity}`);\n        return 0;"],
   ["a promote ignores a later write", "a promote on the first write is refused: it is no longer the latest", "CONTACT_DELTA_PROMOTED_CHANGED", cli,
-    'if (last?.invocation !== accepted || last.status !== "ok")\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
+    'if (last?.invocation !== accepted || last.status !== wanted)\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
   ["a promote accepts a write that is not ok", "a promote on the incomplete write is refused", "CONTACT_DELTA_PROMOTED_CLEARED", cli,
-    'write.invocation !== accepted || write.status !== "ok" || write.plan !== expected', 'write.invocation !== accepted || write.plan !== expected'],
+    'write.invocation !== accepted || write.status !== wanted || write.plan !== expected', 'write.invocation !== accepted || write.plan !== expected'],
   ["a cleared candidate still maps a contact", CLEARED, "CONTACT_DELTA_PROMOTED_CLEARED", mapper,
     ".filter((d) => d.phone !== null || d.handle !== null || d.civilId !== null || d.verifiedEmail !== null)", ".filter((d) => d !== null)"],
   ["no staged contact is ever stale", CLEARED, "CONTACT_DELTA_PROMOTED_CLEARED", cli,
@@ -46,11 +46,11 @@ const mutations = [
   ["a stale contact does not hold the write", CLEARED, "CONTACT_DELTA_PROMOTED_CLEARED", cli,
     ': gone > 0 || left > 0 ? "incomplete" : "ok";', ': gone > 0 ? "incomplete" : "ok";'],
   ["a changed, never-promoted contact is promoted from a stale write", "once linked, a promote on the first write is refused: it is no longer the latest", "CONTACT_DELTA_UNPROMOTED_CHANGED", cli,
-    'if (last?.invocation !== accepted || last.status !== "ok")\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
+    'if (last?.invocation !== accepted || last.status !== wanted)\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
   ["a promoted person is pending again", "a re-run on the same accepted write finds nothing pending", "CONTACT_DELTA_PROMOTE_RERUN", promotion,
     "WHERE NOT EXISTS (SELECT 1 FROM legacy_contact_promotions p WHERE p.principal_id = l.principal_id)", "WHERE true"],
   ["a re-run after a changed write is let through", "a re-run after the changed write is refused", "CONTACT_DELTA_PROMOTE_RERUN", cli,
-    'if (last?.invocation !== accepted || last.status !== "ok")\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
+    'if (last?.invocation !== accepted || last.status !== wanted)\n        return refuse("notLatestWrite");', 'if (false)\n        return refuse("notLatestWrite");'],
 ];
 
 /**

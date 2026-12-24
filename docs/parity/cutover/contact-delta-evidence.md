@@ -39,7 +39,7 @@ The suspected gap (a later promote overwriting a promoted person's verified addr
 
 A local run printed 23 CONTROL lines, the same controls as the brand delta harness. It also checked that every journey passes alone, unmutated, that a failing `before()` is never counted as a kill, and that the whole suite passes again after the mutants.
 
-A local run killed 11 of 11 mutants, each in the build only:
+A local run killed 11 of 11 mutants, each in the build only. Since #1197 the promote guards compare a write's status with the status the run wants (`wanted`, which is `ok` unless the dispose gate applies), so the three promote-gate mutants target that text. The run was made on this suite merged with #1197:
 
 | Mutant | Module | Killed by |
 | --- | --- | --- |
