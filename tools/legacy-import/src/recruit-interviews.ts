@@ -76,7 +76,7 @@ export async function countRecruitEvaluations(reader: LegacyReader): Promise<num
 
 // --- Lookups -----------------------------------------------------------------------------------
 
-/** Legacy candidate id to the platform person (principal): the M-1 person map, as for applications. */
+/** Legacy candidate id to the platform person (principal): the sign-in link (`legacy_account_links`), as for applications. */
 export type InterviewPersonMap = ReadonlyMap<string, string>;
 /** The applications this run accepted (the R7b plan): legacy uuid to its digest, request and person. */
 export type InterviewParents = ReadonlyMap<string, { readonly digest: string; readonly requestUuid: string; readonly principalId: string }>;
@@ -102,7 +102,7 @@ export type InterviewIssueCode = "duplicate_ref"
   | "bad_subject"
   /** A full-timer with no candidate: no verified person, and none is made up. */
   | "fulltimer_subject"
-  /** A candidate the M-1 person map does not hold. */
+  /** A candidate with no sign-in link (`legacy_account_links`). */
   | "no_person"
   /** An application this run did not accept (absent, refused or held in the R7b plan). */
   | "no_application"
