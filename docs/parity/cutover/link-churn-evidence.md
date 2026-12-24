@@ -1,0 +1,91 @@
+# Account link churn across the import modes (M-7, synthetic characterization)
+
+This is synthetic evidence of what each import mode that finds its person through an account link does when staff change that link. The modes are `m4 promote` (contacts), `m4 docpromote`, `m4 candidatework`, `m4 payhistory` and `m4 recruit`. It characterizes the current CLI and its stores. It is **not a change to them, not a rehearsal on staging and not release verification**. No legacy copy or bucket is read.
+
+## What runs
+
+1. **Revision:** `main` at the time of writing. The run below is at the PR head on that base.
+2. **Named reviewer:** GPT Dot (#393).
+3. **Real code paths:**
+   - Every run is `main` from `tools/legacy-import/src/m4-cli.ts` with injected deps.
+   - A synthetic legacy reader answers only the CLI's own statements. The target is `postgresTarget(db.own(url), ...)`.
+   - promote and docpromote run after plan, keycheck and write (`M4_ACCEPTED_WRITE`, `M4_EXPECTED_PLAN`), and after doccheck and doccopy (`M4_ACCEPTED_DOCCOPY`, `M4_EXPECTED_STAGED`). The document promotion is `LegacyDocumentPromotion` over `PostgresDocumentPartitions`, with in-memory buckets.
+   - The history modes use the fixtures of `postgres-import-delta-deletion` (candidatework, payhistory) and `postgres-import-delta-deletion-recruit` (recruit).
+   - Staff change links with `PostgresLegacyLinkStore.unlink` and `.link`, the store the staff screen uses, so every change also writes its link event.
+   - The test changes no CLI code, no store and no migration.
+4. **Database scope:**
+   - Each case runs in a database of its own (`helpers/isolated-import-database`, prefix `lchn_<run>_`, where `<run>` is `LINK_CHURN_RUN` or `local`).
+   - The database is created on the `DATABASE_URL` server, migrated, and proven fresh before any write: it has no principal, link or import target.
+   - Every CLI connection goes only through `own(url)`, and the drop is registered as soon as the database exists.
+   - This makes no claim about the rest of the server.
+5. **Shape of every case:** legacy candidate C is linked to principal P; P2 is another principal with no link.
+   - **RELINK:** after a complete first run, staff unlink C from P and link it to P2. The mode then runs again.
+   - **UNLINK:** after a complete first run, staff unlink C and link no one. The mode then runs again.
+   - **MIDRUN:** inside the first run, staff move C from P to P2 after the mode's own link read and before its write. The wrapped read is `candidateLinks()` (candidatework, payhistory), `recruitMaps().people` (recruit), `promoter().pending` (promote) or `pendingDocPromotions` (docpromote). The mode then runs again.
+   - In every case, one more run follows the rerun. It must change no row in any public table, and a history mode must publish the same counts again.
+   - Each case pins: the exits of all three runs; the rerun's counts (non-zero numbers and false flags only); the refs the rerun's private report names (history modes); every person-bound row by principal after the first run and after the rerun; and the tables the rerun changed.
+   - No receipt carries a principal, a legacy candidate id or a legacy ref.
+
+## What each mode does today
+
+| Mode | RELINK (C moved from P to P2 after the import) | UNLINK (C unlinked after the import) | MIDRUN (C moved between the link read and the write) |
+| --- | --- | --- | --- |
+| candidatework | History stays on P; nothing is imported for P2. The placement is a conflict; sessions and decisions are held (`placement_not_accepted`). Exit 3 on every run. | History stays on P. The placement is `extra`; sessions and decisions are held `no_person`. Exit 3 on every run. | C's history is written to P. The same run's legacy totals read-back finds 2 unexplained keys, so **the run itself exits 3**. |
+| payhistory | History stays on P; nothing is imported for P2. All 3 transfers are conflicts and all 4 lines `changed`. Exit 3 on every run. | History stays on P. All 3 transfers and 4 lines are `extra`, and all lines are held `no_person`. Exit 3 on every run. | **GAP:** C's pay history is written to P and **the run ends 0 `ok`**. Only the next run reports it, as after a relink. |
+| recruit | History stays on P; nothing is imported for P2. The moved person's suggestion, invitation, application and interest are conflicts and `changed`; the story and interview below them are held. Exit 3 on every run. | History stays on P. The moved person's rows are held `no_person`. Exit 3 on every run. | **GAP:** the people map is read once. C's rows are written to P and **the run ends 0 `ok`**. Only the next run reports it, as after a relink. |
+| promote (contacts) | **EXPOSURE:** P keeps C's phone, handle and civil ID. The rerun records a promotion for P2 with every value `taken` (by P), so P2 gets nothing. Exit 0 `ok`; only the per-field `taken` counts show it. | **EXPOSURE:** P keeps C's phone, handle and civil ID. Nothing is reported; every run ends 0 `ok`. | Safe: the promotion rechecks the link `FOR SHARE` and skips P as `notLinked`. P2, linked meanwhile, is promoted later in the same walk. Exit 0. |
+| docpromote | **EXPOSURE:** the rerun promotes C's photo to P2 while P keeps its own promoted copy. Both slots are active and both people download C's file. Exit 0 `ok`, `sincePromoted {changed: 0, gone: 0}`. | **EXPOSURE:** P keeps C's photo. Nothing is reported; every run ends 0 `ok`. | Safe: the promotion rechecks the link and holds P as `notLinked` (exit 3). P2 is promoted later in the same walk, and the rerun ends 0 `ok`. |
+
+In every mode and case, the run after the rerun is a no-op row for row. No mode moves or removes anything already stored when a link changes.
+
+## Findings for the importer
+
+These were sent to the importer lane as gaps, not fixed here.
+
+1. **The promotions leave a person's contacts and documents with a principal that is no longer linked** (promote and docpromote, RELINK and UNLINK). If staff relink because P was the wrong person, P keeps C's civil ID, phone, handle and documents. After a relink, docpromote also gives P2 a second live copy of C's documents. No run reports this: exit 0, `ok`.
+   - Both pending walks exclude only the principal's own promotions.
+   - `sincePromoted` is keyed on the legacy candidate id, so it does not notice that the promotion now belongs to an unlinked principal.
+   - `m4 dispose` has no route for any of it.
+2. **payhistory and recruit can write a person's history to the wrong principal and still end `ok`** (MIDRUN). They read the link once, before the write, and nothing rechecks it at write time. This is CodeRabbit 6491847160's activation-gate concern for recruit's single people-map read, and the same holds for payhistory's `candidateLinks()`. candidatework does the same write, but its legacy totals read-back holds the run in the same invocation. The promotions are safe because they recheck the link under `FOR SHARE` inside their own transaction.
+3. **History modes report a link change, but never resolve it** (RELINK, UNLINK). Every rerun exits 3 with the same conflicts, extras and holds. History stays visible on P and nothing reaches P2.
+
+## Mutation script
+
+`packages/db/test/import-link-churn-mutations.mjs` is a renamed copy of the signal-safe harness in `import-doc-delta-mutations.mjs`: prefix `lchn`, run env `LINK_CHURN_RUN`, control env `LINKCHURN_MUT_*`. Its own parts are the built modules, the suite, the journeys, the setup control and the mutants. The contact promotion is mutated where the CLI loads it, `packages/db/dist/import/person-contact-promotion.js`, through `@studenthub/db/import`.
+
+A local run printed every CONTROL line:
+- a failing setup is not counted as a kill;
+- interruptions at write and at child exit 143, with modules restored and no database left;
+- a copy killed mid-suite, an observation that throws, and a probe that never answers are all cleaned up by the owner;
+- a sweep drops only its exact run's databases;
+- zombie-only process groups count as gone, and uncertain reads count as live;
+- a stuck `end()` is torn down, and a URL `query_timeout` does not override the cap;
+- a sweep that fails during an interruption is reported as failed (exit 1).
+
+Every targeted journey passed alone and unmutated, and the whole suite (15 journeys) passed again after the mutants.
+
+A local run killed 9 of 9 mutants, each in the build only:
+
+| Mutant | Module | Killed by | Assertion |
+| --- | --- | --- | --- |
+| the contact promotion reads the first recorded link, not the current one | contact promotion | `LINK_CHURN_PROMOTE_MIDRUN` | rows after the first run |
+| the document promotion does not recheck the link | document promotion | `LINK_CHURN_DOCPROMOTE_MIDRUN` | rows after the first run |
+| contact pending excludes a candidate promoted to anyone | contact promotion | `LINK_CHURN_PROMOTE_RELINK` | rows after the rerun |
+| document pending excludes a candidate's kind promoted to anyone | CLI | `LINK_CHURN_DOCPROMOTE_RELINK` | rows after the rerun |
+| a recruit application's digest leaves out its person | recruit applications planner | `LINK_CHURN_RECRUIT_RELINK` | report refs |
+| a pay history line's digest leaves out its person | pay history planner | `LINK_CHURN_PAYHISTORY_RELINK` | report refs |
+| an unlinked candidate still resolves to its last principal | candidate link read | `LINK_CHURN_PAYHISTORY_UNLINK` | report refs |
+| candidatework completes whatever its legacy totals say | CLI | `LINK_CHURN_CANDIDATEWORK_MIDRUN` | exits |
+| the candidatework receipt names the linked principals | CLI | `LINK_CHURN_CANDIDATEWORK_RELINK` | no receipt carries a person |
+
+The two "pending excludes" mutants are close to a possible fix for finding 1. They are killed because the suite pins today's behaviour, so a fix will change these expectations on purpose.
+
+## How to run
+
+```
+npm run build
+DATABASE_URL=postgres://... node --test dist/packages/db/test/postgres-import-link-churn.test.js
+DATABASE_URL=postgres://... node packages/db/test/import-link-churn-mutations.mjs
+```
+
+Both need a PostgreSQL server where the user can create and drop databases. The suite takes about 13 s.
