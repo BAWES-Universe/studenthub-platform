@@ -387,7 +387,7 @@ export interface StaffWorkCounts {
 
 /** Outcomes of one `docpromote` run. Terminal ones are recorded in legacy_document_promotions. */
 export type DocPromotionRule = DocumentPromotionOutcome | "stagingUnreadable"
-  /** The staged file is already promoted to another legacy candidate (its bytes moved in legacy): held, never promoted to a second person. */
+  /** The staged file is already promoted to another legacy candidate or another person (its bytes or its candidate's link moved): held, never promoted to a second person. */
   | "promotedElsewhere";
 export interface DocPromotionCounts {
   /** Documents in the accepted copy (the selected set). */
@@ -647,7 +647,7 @@ export interface WriteTarget {
    */
   pendingDocPromotions(generation: string, limit: number, after?: { readonly principalId: string; readonly kind: string }): Promise<readonly PendingDocPromotion[]>;
   /** Every document an earlier run promoted (outcome promoted): legacy id, kind and the promoted bytes' sha256; on the writer session. */
-  promotedDocuments(): Promise<readonly { readonly legacyId: string; readonly kind: string; readonly sha256: string }[]>;
+  promotedDocuments(): Promise<readonly { readonly principalId: string; readonly legacyId: string; readonly kind: string; readonly sha256: string }[]>;
   /** Re-checks, on the lock session itself, that it is alive and still holds the lock. */
   stillHeld(): Promise<boolean>;
   /** Whether the M-5 staff tables (0505, 0506, 0508, 0509) and the address key (0658) are migrated. */
@@ -734,8 +734,8 @@ export const LINK_REPORT_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrat
   AND to_regclass('public.legacy_account_links') IS NOT NULL
   AND to_regclass('public.legacy_account_link_events') IS NOT NULL
   AND to_regclass('public.legacy_contact_promotions') IS NOT NULL AS ready`;
-/** What `docpromote` needs: the promotion record (0662) on the per-owner document store (0661). */
-export const M4_DOCPROMOTE_REQUIRED_MIGRATION = "0662_legacy_document_promotions";
+/** What `docpromote` needs: the promotion record (0662) on the per-owner document store (0661), with its digest index (0666) for the one-person check. */
+export const M4_DOCPROMOTE_REQUIRED_MIGRATION = "0666_legacy_document_promotion_digest";
 /** The migrations `staffwork` needs: the work lane's staff tables and import digests, and the address key. */
 export const M5_STAFF_REQUIRED_MIGRATIONS = ["0505_work_staff_time", "0506_work_standup", "0508_work_staff_import", "0509_work_staff_hours_per_day", "0658_principal_email_ascii_key"] as const;
 export const STAFF_WORK_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${M5_STAFF_REQUIRED_MIGRATIONS.length}
@@ -1027,9 +1027,9 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     },
     promotedDocuments: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      const { rows } = await writer.query<{ legacy_candidate_id: string; kind: string; sha256: string }>(
-        "SELECT legacy_candidate_id, kind, sha256 FROM legacy_document_promotions WHERE outcome = 'promoted'");
-      return rows.map((r) => ({ legacyId: r.legacy_candidate_id, kind: r.kind, sha256: r.sha256 }));
+      const { rows } = await writer.query<{ principal_id: string; legacy_candidate_id: string; kind: string; sha256: string }>(
+        "SELECT principal_id, legacy_candidate_id, kind, sha256 FROM legacy_document_promotions WHERE outcome = 'promoted'");
+      return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, kind: r.kind, sha256: r.sha256 }));
     },
     stillHeld: async () => (writer ? writer.fence() : false),
     staffWorkReady: async () => {
@@ -2679,28 +2679,35 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   }
   if (documentSetDigest(rows) !== expected) return refuse("stagedInput");
 
-  // Under the writer lock, before any pair: the files earlier runs promoted, by digest, and the legacy ids this selection
-  // names each file under. A file belongs to one legacy candidate for the whole run: one already promoted to another
-  // legacy candidate, or one this selection also names under another legacy id (the same bytes in two objects; so nothing
-  // this run promotes can reach a second person either), is never promoted to a second person. Legacy moving a file may be a correction, which
-  // needs a disposition, not a copy.
+  // Under the writer lock, before any pair: the files earlier runs promoted, by digest, with the legacy ids and people they
+  // went to, and the legacy ids this selection names each file under. A file belongs to one legacy candidate and one person
+  // for the whole run: one already promoted to another legacy candidate or another person (legacy relinked its candidate),
+  // or one this selection also names under another legacy id (the same bytes in two objects; so nothing this run promotes
+  // can reach a second person either), is never promoted to a second person. Legacy moving a file or relinking a candidate
+  // may be a correction, which needs a disposition, not a copy. The promotion step enforces the same one-person rule at its
+  // own commit, under a lock keyed by the digest, so a run that lost the writer lock cannot race its successor past it.
   const selectedUnder = new Map<string, Set<string>>();
   for (const d of selection.values()) { const ids = selectedUnder.get(d.sha256) ?? new Set<string>(); ids.add(d.legacyId); selectedUnder.set(d.sha256, ids); }
-  const promotedTo = new Map<string, Set<string>>();
+  const promotedTo = new Map<string, Set<string>>(), promotedFor = new Map<string, Set<string>>();
   try {
     for (const p of await target.promotedDocuments()) {
       const ids = promotedTo.get(p.sha256) ?? new Set<string>();
       ids.add(p.legacyId); promotedTo.set(p.sha256, ids);
+      const people = promotedFor.get(p.sha256) ?? new Set<string>();
+      people.add(p.principalId); promotedFor.set(p.sha256, people);
     }
   } catch { return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
   // Whether a digest bucket holds any legacy id other than this one: membership and size only, never a copy of the bucket.
   const hasOther = (ids: ReadonlySet<string> | undefined, legacyId: string) => ids !== undefined && (ids.size > 1 || (ids.size === 1 && !ids.has(legacyId)));
-  const elsewhere = (legacyId: string, sha256: string) => hasOther(promotedTo.get(sha256), legacyId) || hasOther(selectedUnder.get(sha256), legacyId);
+  const elsewhere = (principalId: string, legacyId: string, sha256: string) =>
+    hasOther(promotedTo.get(sha256), legacyId) || hasOther(promotedFor.get(sha256), principalId) || hasOther(selectedUnder.get(sha256), legacyId);
+  // The (legacy id, kind) of every pair this run held as promotedElsewhere: at most one per selected pair.
+  const held = new Set<string>();
 
   let promoter: DocumentPromoter;
   try { promoter = (deps.promoter ?? envPromoter)(env); } catch { return refuse("promoterConfig"); }
   const rules = Object.fromEntries(DOC_PROMOTION_RULES.map((r) => [r, 0])) as Record<DocPromotionRule, number>;
-  let handled = 0, ended = false, bounded = false, open = 0;
+  let handled = 0, spent = 0, ended = false, bounded = false, open = 0;
   const counts = (): DocPromotionCounts => ({ selected: selection.size, handled, rules: { ...rules }, staged: expected,
     complete: ended && !bounded && open === 0, bounded });
   publish("started");
@@ -2716,12 +2723,15 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         after = { principalId: pair.principalId, kind: pair.kind };
         const row = staged.get(tuple(pair.legacyId, pair.kind));
         if (!row || !selection.has(tuple(pair.legacyId, pair.kind))) continue;
-        if (handled >= maxDocs || Date.now() - startedAt >= maxMs) { bounded = true; break walk; }
+        if (Date.now() - startedAt >= maxMs) { bounded = true; break walk; }
+        // A held pair reads nothing from staging and promotes nothing, so it spends no document budget: a bounded re-run
+        // still reaches the pairs after it, and the hold stays open.
+        if (elsewhere(pair.principalId, pair.legacyId, row.sha256)) { handled++; rules.promotedElsewhere++; open++; held.add(tuple(pair.legacyId, pair.kind)); continue; }
+        if (spent >= maxDocs) { bounded = true; break walk; }
         // The promotion commits on the document store's own sessions, not on the writer session, so the
         // writer lock is checked before each pair: once it is lost, no further pair is promoted.
         if (!await target.stillHeld()) throw new Error("m4.writerLost");
-        handled++;
-        if (elsewhere(pair.legacyId, row.sha256)) { rules.promotedElsewhere++; open++; continue; }
+        handled++; spent++;
         const bytes = await objects.read(row.objectKey, row.size, AbortSignal.timeout(60_000)).catch(() => null);
         if (!bytes || bytes.kind !== "found" || bytes.bytes.length !== row.size || createHash("sha256").update(bytes.bytes).digest("hex") !== row.sha256) {
           rules.stagingUnreadable++; open++; continue;
@@ -2734,6 +2744,7 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         if (!await target.stillHeld()) throw new Error("m4.writerLost");
         const outcome = await promoter.promote(pair.principalId, row as StagedLegacyDocument, bytes.bytes, binding);
         rules[outcome]++;
+        if (outcome === "promotedElsewhere") held.add(tuple(pair.legacyId, pair.kind));
         if (!SETTLED.has(outcome)) open++;
       }
     }
@@ -2758,6 +2769,8 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       const now = selection.get(tuple(p.legacyId, p.kind));
       // The selection's own index by digest (built before the walk): one lookup per promoted document, never a rescan.
       if (!now && hasOther(selectedUnder.get(p.sha256), p.legacyId)) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
+      // The same legacy id and file, held for another person: legacy relinked its candidate. One set lookup.
+      else if (now && now.sha256 === p.sha256 && held.has(tuple(p.legacyId, p.kind))) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
       else if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
       else if (now.sha256 !== p.sha256) changed.push({ legacyId: p.legacyId, kind: p.kind });
     }
