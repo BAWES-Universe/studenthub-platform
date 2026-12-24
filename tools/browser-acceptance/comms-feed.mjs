@@ -82,7 +82,9 @@ try {
   // The drop is registered the moment the helper hands it over (before CREATE DATABASE), so a failed migration or setup
   // still drops the database.
   let db;
-  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(drop), "comms_feed_browser_"); } finally { console.log = log; }
+  // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it.
+  const { supervisedRunDatabase } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(drop), "comms_feed_browser_", ...supervisedRunDatabase()); } finally { console.log = log; }
   const pool = db.pool, authz = new PostgresAuthzStore(pool);
   const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   cleanups.push(() => logins.close?.());
