@@ -24,7 +24,7 @@ const store = built("packages/private-documents/src/legacy-promotion.js");
 const suiteUrl = built("packages/db/test/postgres-import-doc-delta.test.js");
 const suite = fileURLToPath(suiteUrl);
 const REPLACED = "DOC_DELTA_REPLACED", DELETED = "DOC_DELTA_DELETED", OWNER = "DOC_DELTA_OWNER", RERUN = "DOC_DELTA_RERUN";
-const RELINK = "DOC_DELTA_RELINK", HANDOFF = "DOC_DELTA_HANDOFF", REFILL = "DOC_DELTA_REFILL", SWAP = "DOC_DELTA_SWAP";
+const RELINK = "DOC_DELTA_RELINK", HANDOFF = "DOC_DELTA_HANDOFF", REFILL = "DOC_DELTA_REFILL", SWAP = "DOC_DELTA_SWAP", INELIGIBLE = "DOC_DELTA_INELIGIBLE";
 const HELD_EARLY = "the CLI holds the pair before any staged read: it never reaches the promotion step";
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
@@ -81,6 +81,8 @@ const mutations = [
     [["l.principal_id AS linked_to", "p.principal_id AS linked_to"]]],
   ["a refilled slot's moved file is reported only as changed", "5's earlier photo is counted changed and moved", REFILL, cli,
     [["                if (selectedElsewhere)\n                    moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });\n", ""]]],
+  ["an unownable principal is held open instead of settled ineligible", "the pair is settled ineligible, not held; the run is incomplete only for the moved earlier copy", INELIGIBLE, cli,
+    [["                if (!ownablePrincipal(pair.principalId)) {", "                if (false) {"]]],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern of
@@ -613,7 +615,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 9$/m);
+assert.match(baseline.stdout, /^# pass 10$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -668,7 +670,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 9$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 10$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} document delta mutations killed\n`);
 }
 main().catch((error) => {

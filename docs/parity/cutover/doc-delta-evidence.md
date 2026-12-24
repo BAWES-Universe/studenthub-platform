@@ -25,6 +25,7 @@ This is synthetic evidence of what `m4 doccheck`, `m4 doccopy` and `m4 docpromot
 | `DOC_DELTA_RELINK` | Generation 1 promotes 4's photo to 4's person. Then 4 is relinked to another person (14's principal); the same accepted copy is promoted again. | docpromote holds the pair for the new person before any staged read (`promotedElsewhere 1`, `promoted 0`), exit 3 `incomplete`, `sincePromoted {changed: 0, gone: 0, moved: 1}`; the private report names 4's photo as moved, to the group `[4]` (the same legacy id, now linked to someone else). No second record; only the earlier person downloads it. |
 | `DOC_DELTA_REFILL` | Generation 1 promotes 5's photo to 5's person. In generation 2, 5's photo sits on 6's row and 5's row names a new photo. | 6's pair is held (`promotedElsewhere 1`), and 5's new photo is not promoted over 5's promoted one. Exit 3 `incomplete`, `sincePromoted {changed: 1, gone: 0, moved: 1}`. The private report names 5's photo as changed and as moved, to the group `[6]`. No second record. |
 | `DOC_DELTA_SWAP` | Generation 1 promotes 4's and 5's own photos. Then the platform swaps their links (4's candidate to 5's person and back); the same accepted copy is promoted again. | Both people already hold a photo, so nothing is pending or read (`handled 0`). Exit 3 `incomplete`, `sincePromoted {changed: 0, gone: 0, moved: 2}`. The private report names both earlier copies as moved, each to its own legacy id. No new record. |
+| `DOC_DELTA_INELIGIBLE` | Generation 1 promotes 4's photo to 4's person. Then 4 is relinked to a principal whose id the document store cannot own. | That pair is settled `ineligible` from the id alone, with no staged read (`ineligible 1`, `promotedElsewhere 0`, `complete: true`). The run is exit 3 only because the earlier copy is reported `moved`. No new record. |
 | `DOC_DELTA_HANDOFF` | The twin world of `DOC_DELTA_TWIN`, then the promotion step called directly for both people, as a run that lost the writer lock and its successor would call it past their CLI checks. Another session holds the digest's lock first. | The first promotion waits on the digest's lock. Once it is released, one person gets the file (`promoted`) and the other is answered `promotedElsewhere`, with nothing recorded for them; a retry is answered the same. |
 | `DOC_DELTA_RERUN` | After a replaced photo, an archived person and a moved front in one database, the whole cycle runs again on the same generation with fresh invocation names. | doccheck selects the same set; doccopy completes over the same staged set; docpromote promotes nothing, exits 3 and reports the same counts and the same documents. Every public table is unchanged row for row, clock columns included, **except `legacy_document_copy_checkpoints`**: it gains exactly one row, keyed by the new doccheck's invocation, whose entries are all `unchanged`, and it keeps every earlier row. Neither bucket gets a write. |
 
@@ -38,6 +39,7 @@ In every case docpromote never replaces or removes a promoted document, a slot o
    - A relink is now read from the candidate's current link, not only from a walked hold. `promotedDocuments` returns each promotion's current `legacy_account_links` person; a promoted file whose candidate is linked to someone else is reported `moved` even when that person's slot is already filled and nothing is pending (`DOC_DELTA_SWAP`). An unlinked candidate is not reported moved; unlink-only stays an open item.
    - A promoted file whose old slot was refilled with other bytes, while the file itself is now selected under another legacy id, is reported both `changed` and `moved` (`DOC_DELTA_REFILL`). Before this, it was only `changed`.
    - The promotion step's digest-lock probe only sees a promotion committed during its wait under READ COMMITTED. A successor whose promotion session defaults to REPEATABLE READ or SERIALIZABLE now fails closed: nothing is promoted or recorded. Covered by a PROMO-08 test in `legacy-promotion.test.mjs` and its mutant (11 of 11 promotion mutants).
+   - CodeRabbit review 6497314246 on #1204: a principal the store cannot own (the store's `ineligible`) was held as `promotedElsewhere` before it reached the store, so it stayed open on every run. The CLI now settles it `ineligible` from the id alone, before the ownership check, using the store's own `ownablePrincipal` (`DOC_DELTA_INELIGIBLE`).
 2. **Archived and removed people keep every promoted document live** (`DOC_DELTA_DELETED`). They are reported `gone` and left for disposition; nothing is withdrawn automatically.
 3. **A rerun of doccopy under a new doccheck writes one checkpoint row** (`DOC_DELTA_RERUN`). It stages nothing again and writes no object; the new row's entries are all `unchanged`. Otherwise the rerun is a no-op row for row.
 4. A person-held slot is never compared with legacy, so a replaced legacy file under it is not reported. That follows from `promotedDocuments` reading `outcome = 'promoted'` only.
@@ -48,7 +50,7 @@ In every case docpromote never replaces or removes a promoted document, a slot o
 
 A local run printed every CONTROL line: a failing setup is not counted as a kill; interruptions at write and at child exit 143 with modules restored and no database left; a copy killed mid-suite, an observation that throws and a probe that never answers are all cleaned up by the owner; a sweep drops only its exact run's databases; zombie-only process groups count as gone and uncertain reads as live; a stuck `end()` is torn down and a URL `query_timeout` does not override the cap; and a sweep that fails during an interruption is reported as failed (exit 1). Every journey passed alone, unmutated, and the whole suite passed again after the mutants.
 
-A local run killed 22 of 22 mutants, each in the build only:
+A local run killed 23 of 23 mutants, each in the build only:
 
 | Mutant | Module | Killed by |
 | --- | --- | --- |
@@ -61,6 +63,7 @@ A local run killed 22 of 22 mutants, each in the build only:
 | an object two rows claim is selected for both | document mapper | `DOC_DELTA_OWNER` |
 | a rerun copy counts its verified rows as staged | copy | `DOC_DELTA_RERUN` |
 | the receipt names the gone documents' legacy ids | CLI | `DOC_DELTA_DELETED` |
+| an unownable principal is held open instead of settled ineligible | CLI | `DOC_DELTA_INELIGIBLE` |
 | a relink with nothing held is not reported | CLI | `DOC_DELTA_SWAP` |
 | the candidates' current links are not read | CLI | `DOC_DELTA_SWAP` |
 | a refilled slot's moved file is reported only as changed | CLI | `DOC_DELTA_REFILL` |

@@ -2047,6 +2047,22 @@ test("docpromote leaves what it cannot settle for a later run: an upload in prog
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 
+test("M-7: a principal the store cannot own is counted ineligible (settled), never held as promotedElsewhere, even when its file is promoted to someone else", async () => {
+  const a = await acceptedCopy();
+  try {
+    a.db.docLinks.clear();
+    a.db.docLinks.set("admin@example.test", "31");
+    a.db.promotedDocs = [{ principalId: "earlier-person", legacyId: "32", kind: "personal-photo", sha256: sha256(a.photo) }];
+    const h = promoteHarness(a);
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h).docPromotion!;
+    assert.deepEqual([r.handled, r.rules.ineligible, r.rules.promotedElsewhere, r.complete], [1, 1, 0, true], "settled ineligible, no open hold");
+    assert.deepEqual(r.sincePromoted, { changed: 0, gone: 0, moved: 1 }, "the earlier copy is still reported moved");
+    assert.ok(!h.calls.includes("docpromote"), "decided from the id alone: no staged read, no promotion call");
+    cleanup(h);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
 test("docpromote walks principals in the database's byte order and counts an id the store cannot own without stalling", async () => {
   const a = await acceptedCopy();
   try {

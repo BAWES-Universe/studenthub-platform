@@ -136,7 +136,7 @@ import { REQUEST_COMPANY_MAP_SQL } from "./recruit-requests.js";
 import { APPLICATION_PERSON_MAP_SQL } from "./recruit-applications.js";
 import { COMPANY_MAP_SQL, M5_PAY_REVISION, M5PayInputError, payHistoryCounts, payLookupIds, planPayHistory, readM5PaySources, reconcilePayHistory,
   type HistoryReconciliation, type PayCompanyMap } from "./m5-pay.js";
-import { DocumentPromotionError, LegacyDocumentPromotion, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
+import { DocumentPromotionError, LegacyDocumentPromotion, ownablePrincipal, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
 import { PostgresDocumentPartitions, R2Objects } from "../../../packages/private-documents/src/r2-storage.js";
 import type { StagedDocument } from "./m2-copy.js";
 import { kuwaitDay, M4_ID_MAPPED, planIdentity, planM4, readM4Sources, receiptSafe, receiptStep, runM4, vanishedFromLegacy, type M4Report, type M4Step, type M4Writers, type MappedLegacyId, type ReceiptStep } from "./m4-run.js";
@@ -2738,6 +2738,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         // A held pair reads nothing from staging and promotes nothing, so it spends no document budget: a re-run stopped by
         // M4_DOCPROMOTE_MAX_DOCS still reaches the pairs after it, and the hold stays open. The M4_DOCPROMOTE_MAX_MS deadline
         // is checked first and still applies to held pairs.
+        // A principal the document store cannot own can receive no copy at all: that is the store's settled `ineligible`
+        // outcome, decided here from the id alone (no read), before any ownership hold could leave it open on every run.
+        if (!ownablePrincipal(pair.principalId)) { handled++; rules.ineligible++; continue; }
         if (elsewhere(pair.principalId, pair.legacyId, row.sha256)) { handled++; rules.promotedElsewhere++; open++; held.add(tuple(pair.legacyId, pair.kind)); continue; }
         if (spent >= maxDocs) { bounded = true; break walk; }
         // The promotion commits on the document store's own sessions, not on the writer session, so the
