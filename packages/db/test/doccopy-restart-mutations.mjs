@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // M-2 document staging restart safety through the operator CLI (`m4 doccopy`, postgres-import-doccopy-restart). Each
 // mutation rewrites one built module in place (the CLI or the copy it runs), the named journey must fail by its own
@@ -162,8 +162,8 @@ async function stop(signal) {
   process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
   const armed = pending.armed;
   try { pending.restore?.(); } catch (error) { pending.failures.push(`restore of ${armed?.file.pathname}: ${error.message}`); }
-  // An owned harness copy is ended with its whole process group; its owner then restores and sweeps (tracked work).
-  for (const group of pending.groups) killGroup(group);
+  // An owned harness copy is ended with its whole process group by its owner's stop hook (a release), which first brings it
+  // to a point where every database its runs made is recorded; its owner then restores and sweeps (tracked work).
   for (const release of pending.releases) release();
   while (pending.active.size) await Promise.allSettled([...pending.active]);
   // Verify, not assume: the module holds its original bytes, and nothing of this process's runs is left on the server.
@@ -330,8 +330,8 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  *   database those runs' ledgers record as created is dropped by its exact name (never by a prefix).
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what the sweep dropped.
  */
-function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, probeDeadlineMs } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, probeDeadlineMs)); }
-async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, probeDeadlineMs) {
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, probeDeadlineMs, killInWindow = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, probeDeadlineMs, killInWindow)); }
+async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, probeDeadlineMs, killInWindow) {
   checkpoint();
   const originals = harnessFiles.map((f) => readFileSync(f));
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
@@ -349,12 +349,29 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   pending.releases.add(releaseWatch);
   const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
   child.on("error", () => undefined); // a failed spawn still emits close, and its error is the exit below
+  // Every deliberate kill goes through one path: stop the group, bring it to a point where nothing its runs made is left
+  // unrecorded (quiesceGroup), then SIGKILL it. A kill that skipped this could land between a CREATE's commit and its
+  // CREATED record, leaving a database the sweep must refuse. A failure to get there is named, and the kill goes ahead.
+  let killing, quiesceFailure;
+  const killOwned = () => killing ??= (async () => {
+    if (child.pid === undefined) return;
+    // A copy that already exited has nothing in flight; there is nothing to stop.
+    if (closed || !groupAlive(child.pid)) return killGroup(child.pid);
+    try {
+      await withClient("the copy's quiesce", (client) => quiesceGroup(child.pid, client, {
+        prefixes: () => runs().map((r) => `dcrs_${r}_`),
+        ledgers: () => runs().map((r) => readLedger(r)),
+      }));
+    } catch (error) { quiesceFailure = `quiesce of process group ${child.pid} before its kill: ${error.message}`; }
+    finally { killGroup(child.pid); }
+  })();
   /** Kill and reap the whole group, put back changed modules, sweep its runs; each failure is named. */
   const ownedCleanup = async () => {
     const failures = [];
     let groupGone = true;
     if (child.pid !== undefined) {
-      killGroup(child.pid);
+      await killOwned();
+      if (quiesceFailure) failures.push(quiesceFailure);
       // Reap the copy (bounded), then require its whole group gone before any database is touched.
       await Promise.race([closing, new Promise((r) => setTimeout(r, 5_000))]);
       for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
@@ -394,7 +411,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     const postKill = new Promise((resolve) => { onKilled = () => setTimeout(() => resolve({ stuck: true }), 10_000); });
     const kill = (why = "owner") => {
       if (why !== "stop") timedOut = true;
-      if (child.pid !== undefined) killGroup(child.pid);
+      void killOwned();
       releaseWatch();
       if (!killedAt) { killedAt = Date.now(); onKilled(); }
     };
@@ -416,6 +433,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
         if (probeStalls && probeDeadlineMs !== undefined) { clearTimeout(deadline); deadline = setTimeout(kill, probeDeadlineMs); }
         const probe = probeStalls ? new Promise(() => {}) : harnessDatabases();
         const names = await Promise.race([probe, released.then(() => [])]);
+        // The record-window control kills inside the window: a database exists for an intent with no CREATED record yet.
+        if (killInWindow) { if (runs().some((r) => readLedger(r).uncommitted.some((n) => names.includes(n)))) kill(); else await new Promise((r) => setTimeout(r, 10)); continue; }
         // The kill waits for positive evidence too: a database of the copy's runs that its ledger records as created.
         if (names.some(ours) && runs().some((r) => readLedger(r).created.some((n) => names.includes(n)))) { kill(); continue; }
       }
@@ -489,6 +508,21 @@ async function observationControl() {
   assert.deepEqual(harnessFiles.map(sha), before, "the observation fails: every built module is byte-identical to before");
   assert.deepEqual((await harnessDatabases()).filter((n) => error.runs.some((r) => n.startsWith(`dcrs_${r}_`))), [], "the observation fails: nothing is left under the copy's runs");
   process.stdout.write("CONTROL an observation that throws mid-suite: process group gone, module restored, runs swept by the owner\n");
+}
+
+/**
+ * Record-window control: a kill that lands after a CREATE committed and before the run recorded it would leave
+ * a database the sweep must refuse. The copy's suite is held in that window (DOCCOPY_RESTART_RECORD_DELAY_MS), and its owner
+ * kills it there: the owner must first let it write the record (quiesceGroup), so its sweep is clean.
+ */
+async function recordWindowControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ DOCCOPY_MUT_INTERRUPT: "none", DOCCOPY_RESTART_RECORD_DELAY_MS: "1500" }, { killMidSuite: true, killInWindow: true });
+  assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `the record window: the copy was killed by its owner\n${child.stdout}${child.stderr}`);
+  assert.ok(child.leftAtEnd.length > 0, "the record window: the database whose record the kill would have cut off was recorded, and swept");
+  assert.deepEqual(harnessFiles.map(sha), before, "the record window: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => child.runs.some((r) => n.startsWith(`dcrs_${r}_`))), [], "the record window: nothing is left under the copy's runs");
+  process.stdout.write(`CONTROL a kill between a CREATE's commit and its record: the owner let the copy record it first, then swept ${child.leftAtEnd.length} database(s)\n`);
 }
 
 /**
@@ -666,6 +700,8 @@ for (const point of ["write", "child"]) await interruptionControl(point);
 await timeoutControl();
 // Observation-failure control: the owner's own watch throws while the copy's suite child is active.
 await observationControl();
+// Record-window control: a kill between a CREATE's commit and its record still ends with a clean sweep.
+await recordWindowControl();
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
