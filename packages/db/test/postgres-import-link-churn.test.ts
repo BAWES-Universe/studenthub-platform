@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { before, test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
@@ -30,7 +30,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //
 // Each case runs in a database of its own (helpers/isolated-import-database, prefix lchn_<run>_, where <run> is
 // LINK_CHURN_RUN or "local"), created, migrated and proven fresh before any write, used by every CLI connection, and
-// dropped afterwards; its temporary directory is named lchn-<run>-, so a harness can sweep what a killed run leaves.
+// dropped afterwards; its temporary directory is named lchn-<run>-. Under the mutation harness, each database is also
+// recorded in the run's ownership ledger, so the harness drops exactly what a killed run made.
 // Synthetic data only: no legacy copy is read and nothing here is a rehearsal on staging. Named postgres-* so test:db
 // runs it in the serial lane.
 
@@ -38,6 +39,22 @@ const URL = process.env.DATABASE_URL ?? "";
 const RUN = process.env.LINK_CHURN_RUN ?? "local";
 assert.match(RUN, /^[a-z0-9]{1,19}$/, "LINK_CHURN_RUN is a short lower-case token");
 const PREFIX = `lchn_${RUN}_`;
+/**
+ * The mutation harness's ownership ledger for this run (LINK_CHURN_LEDGER, set only by the harness, with a run name):
+ * before each CREATE the suite appends `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the
+ * harness drops exactly the databases this run made, and nothing it merely finds under the run's prefix.
+ */
+const LEDGER = process.env.LINK_CHURN_LEDGER;
+if (LEDGER !== undefined && (process.env.LINK_CHURN_RUN === undefined || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) {
+  throw new Error("LINK_CHURN_LEDGER is not this run's ledger");
+}
+/** A database of the case's own, recorded in the harness's ledger when there is one. */
+function ownDatabase(t: TestContext, label: string): Promise<Db> {
+  if (!LEDGER) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX);
+  const name = `${PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+}
 const NOW = "2026-12-10T06:00:00.000Z";
 const MIRROR_ID = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
 type Row = Record<string, unknown>;
@@ -229,7 +246,7 @@ const changed = (a: Record<string, string[]>, b: Record<string, string[]>) => Ob
 
 /** A fresh database with a world for `mode`: the linked person P for the churned legacy candidate, and the CLI over it. */
 async function world(t: TestContext, mode: Mode) {
-  const db = await isolatedImportDatabase(URL, mode === "candidatework" ? "cw" : mode === "payhistory" ? "pay" : "rc", (drop) => t.after(drop), PREFIX);
+  const db = await ownDatabase(t, mode === "candidatework" ? "cw" : mode === "payhistory" ? "pay" : "rc");
   assert.deepEqual((await db.pool.query("SELECT (SELECT count(*)::int FROM principals) AS p, (SELECT count(*)::int FROM legacy_account_links) AS l, (SELECT count(*)::int FROM legacy_import_target) AS t")).rows,
     [{ p: 0, l: 0, t: 0 }], "the case's own database starts with no person, link or import target");
   const { pool } = db;
@@ -371,7 +388,7 @@ type PersonMode = "promote" | "docpromote";
  * and the document cycle's buckets. `promote` and `docpromote` run with their accepted inputs, through an optional wrap.
  */
 async function personWorld(t: TestContext) {
-  const db = await isolatedImportDatabase(URL, "person", (drop) => t.after(drop), PREFIX);
+  const db = await ownDatabase(t, "person");
   assert.deepEqual((await db.pool.query("SELECT (SELECT count(*)::int FROM principals) AS p, (SELECT count(*)::int FROM legacy_account_links) AS l, (SELECT count(*)::int FROM legacy_import_target) AS t")).rows,
     [{ p: 0, l: 0, t: 0 }], "the case's own database starts with no person, link or import target");
   const operator = `import-operator-${randomUUID()}`;
