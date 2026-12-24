@@ -174,7 +174,10 @@ Execution Time: 76.652 ms
 
 The 800 ids are elided as `'{...800 company ids...}'`.
 
-## Proof in the test suite
+## Proof in the test suite (set-aside, since replaced)
+
+The set-aside check and its test below were replaced by the stored rate in the next section; they are kept as the record of that step.
+
 
 `packages/db/test/postgres-pay-lines-by-transfer.test.ts`, new test `WRONG_HOURLY_SET_ASIDE`, run on the suite's own database:
 - Two lines at the current rate are rewritten so the check cannot set them aside: one as `1.25`, one as ` 1.250`, which is not well-formed. Neither may be listed.
@@ -189,3 +192,50 @@ These existing suites and harnesses pass unchanged:
 - `postgres-finance-bank-files-acceptance` 2/2.
 
 This change is stacked on the Finance transfers page-first change, because both add tests to the same suite and harness.
+
+## Stored rate (migration 0598)
+
+After the set-aside, the list still read each line's rate text out of its calculation JSON (once per line, for all 72,000 lines) on every request. Migration `0598_pay_transfer_lines_recorded_hourly_rate.sql` stores that rate once per line in `pay_transfer_lines.recorded_hourly_rate`. It is a generated column (`numeric(12,3)`, `STORED`) computed by exactly the rule the list applied: the calculation's `candidateHourlyRate` when its `payModel` is `hourly` and the rate is a well-formed decimal (at most 9 digits, at most 3 decimals), otherwise NULL. No writer sets it, and every insert or update of a line recomputes it. The list now compares `l.recorded_hourly_rate` with the current contract rate, and the set-aside check is gone, because the stored rate already costs less than the text comparison did.
+
+The rewrite takes an ACCESS EXCLUSIVE lock on `pay_transfer_lines` and has no concurrent form (the migrator runs each migration in its own transaction), so it applies before pay writers start, as at cutover. At legacy volume it takes well under a second.
+
+Same setup as above: local PostgreSQL 17, X-5 seeder at scale 1, synthetic data only.
+
+**Whole page over the real gateway** (X-5 tool, `--scale 1 --iterations 30`): `/finance/wrong-hourly` p50 went from 107.8 ms to 91.1 ms and p95 from 117.3 ms to 95.6 ms ("ok" both times). Both runs were on the same machine, one after the other: main e4f37f33 before, and this change after.
+
+| Statement (mean of 30, same seeded database) | Before | After |
+|---|---|---|
+| the list, first page | 81.9 ms | 74.7 ms |
+| the listed transfers' lines | 27.7 ms | 27.8 ms |
+
+"Before" here is the store's own statement with the set-aside check and the JSON rule put back, run on the same database, so both columns see the same data and the same (slightly wider) table.
+
+**Identical rows.** On that database, the list and lines statements the store sent (first page, page 2, status `complete`, status `draft`: 8 statements) returned the same rows as the same statements with the set-aside and the JSON rule.
+
+**What is left.** The list's join filter is now two numeric comparisons. Most of the remaining list time is choosing the current contracts (DISTINCT ON over 24,000 contracts, about 25 ms) and probing the 72,000 lines into that hash on person and store (`l.store_id::text`). Neither reads JSON. An index on `pay_contracts` in DISTINCT ON order would be the next step, if the page ever needs it. It is not part of this change.
+
+The list's join, after:
+
+```
+->  Hash Join (actual time=28.504..66.224 rows=720 loops=1)
+      Hash Cond: ((l.person_id = cur.person_id) AND ((l.store_id)::text = cur.store_id))
+      Join Filter: ((l.recorded_hourly_rate <> cur.rate) OR ((l.recorded_hourly_rate IS NOT NULL) AND (cur.currency_code <> l.currency_code)))
+      Rows Removed by Join Filter: 71280
+      ->  Seq Scan on pay_transfer_lines l (actual time=0.003..6.962 rows=72000 loops=1)
+      ->  Hash (actual time=28.087..28.092 rows=24000 loops=1)
+            ->  Subquery Scan on cur (actual time=18.051..23.732 rows=24000 loops=1)
+```
+
+### Proof in the test suite
+
+`packages/db/test/postgres-pay-lines-by-transfer.test.ts`, test `WRONG_HOURLY_STORED_RATE` (it replaces `WRONG_HOURLY_SET_ASIDE`), run on the suite's own database:
+- The column is a stored generated `numeric(12,3)`.
+- Five lines at the usual rate are rewritten (past the draft-only guards, through `session_replication_role = replica`) to `1.25`, ` 1.250`, `1.2500`, `1.255` and a monthly pay model. They must store `1.250`, NULL, NULL, `1.255` and NULL. Every line's stored rate must equal the old rule computed in SQL.
+- Wrong hourly does not list the `1.25` line, and does list the `1.255` line.
+- The list and lines statements, and their generic plans under `EXPLAIN VERBOSE`, apply no JSON operator to `calculation`, and the plans read `recorded_hourly_rate`.
+
+Mutation harness `pay-lines-by-transfer-mutations.mjs`: 10 of 10 mutants are killed. The new ones read the rate from the JSON again, store it with two decimals, store a rate for lines that are not hourly, or accept a rate that is not well-formed.
+
+These pass unchanged on this change:
+- `billing-finance-transfers-mutations` 21/21 (every wrong-hourly mutant still binds once and is killed), `billing-finance-contracts-mutations` 11/11, `billing-finance-settled-mutations` 9/9 and `finance-transfers-acceptance-mutations` 12/12.
+- All 36 database and gateway suites that write or read `pay_transfer_lines`. Two of them (`postgres-pay-bank-results-acceptance`, `postgres-payroll-fixture-reset`) need a fresh database and the disposable-database setting, as on main.

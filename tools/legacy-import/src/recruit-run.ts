@@ -141,7 +141,7 @@ export function recruitLookupIds(sources: RecruitSources): RecruitLookupIds {
 export interface RecruitLookups {
   /** Legacy company id to the platform organization (M-4 organization map). */
   readonly companies: ReadonlyMap<string, string>;
-  /** Legacy candidate id to the platform person (M-1 person map). */
+  /** Legacy candidate id to the platform person (the sign-in link, `legacy_account_links`). */
   readonly people: ReadonlyMap<string, string>;
   /** `<table>:<legacy id>` to the platform catalogue item (M-4 catalogue map), for full-timers and job areas. */
   readonly catalogue: ReadonlyMap<string, string>;

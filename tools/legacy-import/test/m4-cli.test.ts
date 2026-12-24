@@ -104,6 +104,10 @@ interface FakeDb {
   promotedDocs?: { legacyId: string; kind: string; sha256: string }[];
   /** The legacy candidate ids of the staged contact rows, as `stagedContactIds` reads them (M-7). */
   stagedIds?: string[];
+  /** M-7 dispositions: `principal@org` pairs that are operator admins. */
+  admins?: Set<string>;
+  /** The staged set's digest with the given ids (joined by ",") removed; default "" (no match). */
+  stagedWithout?: Record<string, string>;
   /** The id map rows the fake target holds for `mappedLegacyIds` (M-7 deletions). */
   mappedIds?: { legacyTable: string; entity: string; legacyId: string }[];
   /** A work import table whose write throws (a database error mid-run). */
@@ -214,8 +218,9 @@ function harness(opts: HarnessOptions = {}): Harness {
       return { catalogue: fenced(writers.catalogue), companies: fenced(writers.companies), brandLinks: fenced(writers.brandLinks), stores: fenced(writers.stores), contacts: fenced(writers.contacts), people: fenced(writers.people), personContacts: fenced(writers.personContacts) };
     },
     promotionReady: async () => db.promotionReady,
-    promoter: () => {
+    promoter: (exclude) => {
       assert.equal(db.writer, me, "the promoter is used only by the lock holder");
+      if (exclude?.length) calls.push(`exclude:${exclude.join(",")}`);
       return {
         pending: async (limit, after) => {
           calls.push(`pending:${after ?? "-"}`);
@@ -244,7 +249,11 @@ function harness(opts: HarnessOptions = {}): Harness {
       calls.push("mappedLegacyIds");
       return (db.mappedIds ?? []).filter((m) => tables.includes(m.legacyTable));
     },
-    stagedContacts: async () => { assert.equal(db.writer, me, "the staged set is read under the writer lock"); return db.staged; },
+    stagedContacts: async (exclude) => {
+      assert.equal(db.writer, me, "the staged set is read under the writer lock");
+      return exclude?.length ? db.stagedWithout?.[exclude.join(",")] ?? "" : db.staged;
+    },
+    operatorAdmins: async (ids, org) => { calls.push(`operatorAdmins:${ids.join(",")}`); return ids.length > 0 && ids.every((id) => db.admins?.has(`${id}@${org}`)); },
     stagedContactIds: async () => {
       assert.equal(db.writer, me, "the staged ids are read under the writer lock");
       calls.push("stagedContactIds");
@@ -708,6 +717,49 @@ test("write reports brand links and staged contacts its plan no longer writes (l
     assert.ok(h.out.some((l) => l.startsWith("m4 write incomplete ok=false ")));
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "incomplete" });
   } finally { cleanup(h); }
+});
+
+test("M-7 dispose: a write with a stale brand link is not eligible, whether or not the entries list it, and nothing is recorded", async () => {
+  const expected = await planId();
+  const db = fakeDb();
+  db.stagedIds = ["31", "990002"];
+  db.mappedIds = [{ legacyTable: "brand_company", entity: "organization_brand", legacyId: "brand-unlinked-5" }];
+  db.admins = new Set([`op-a@${OPERATOR}`]);
+  const w = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    assert.equal(await main(["write"], w.deps), 3);
+    const entry = (bucket: string, step: string, legacyId: string) => ({ mode: "write", bucket, step, legacyId, kind: null, decision: "exclude", reason: "cleared_in_legacy" });
+    for (const [label, entries] of [
+      ["contact only", [entry("stale", "candidate_contact", "990002")]],
+      ["contact and brand link", [entry("stale", "candidate_contact", "990002"), entry("stale", "brand_company", "brand-unlinked-5")]],
+    ] as const) {
+      const input = path.join(w.dir, `input-${randomUUID()}.json`);
+      writeFileSync(input, JSON.stringify({ entries }));
+      const d = harness({ dir: w.dir, db, env: { M4_DISPOSE_WRITE: w.invocation, M4_EXPECTED_PLAN: expected, M4_DISPOSE_INPUT: input, M4_DISPOSE_OPERATOR: "op-a" } });
+      assert.equal(await main(["dispose"], d.deps), 2, label);
+      const r = JSON.parse(readFileSync(path.join(w.dir, "out", `${d.invocation}.dispose.receipt.json`), "utf8")) as M4Receipt;
+      assert.deepEqual([r.status, r.code, r.disposition], ["refused", "notEligible", undefined], label);
+      assert.ok(!existsSync(path.join(w.dir, "out", `${d.invocation}.dispose.report.json`)), `${label}: no record is written`);
+      assert.ok(!d.calls.some((c) => c.startsWith("operatorAdmins:")), `${label}: refused before the target is opened`);
+    }
+  } finally { cleanup(w); }
+});
+
+test("M-7 dispose: usage is exactly `dispose` or `dispose --confirm`, and the gate's three settings go together", async () => {
+  for (const argv of [["dispose", "--force"], ["dispose", "--confirm", "x"]]) {
+    const h = harness();
+    try {
+      assert.equal(await main(argv, h.deps), 2);
+      assert.deepEqual(h.err, ["m4: refused.usage"]);
+    } finally { cleanup(h); }
+  }
+  for (const env of [{ M4_DISPOSITION: randomUUID() }, { M4_K6_BINDING: "/tmp/k6.json" }, { M4_DISPOSITION: randomUUID(), M4_DISPOSITION_CONFIRM: randomUUID() }]) {
+    const h = harness({ env: { M4_ACCEPTED_WRITE: randomUUID(), M4_EXPECTED_PLAN: "a".repeat(64), ...env } });
+    try {
+      assert.equal(await main(["promote"], h.deps), 2);
+      assert.equal(h.receipt("promote").code, "dispositionConfig");
+    } finally { cleanup(h); }
+  }
 });
 
 test("write fails m4.report.unsafe, publishing no report, when a staged contact id is not a safe legacy id", async () => {

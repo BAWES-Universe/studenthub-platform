@@ -20,6 +20,12 @@ const mutations = [
   // Lookups: each through its own map, and staff only by the M-5 rule for this operator.
   ["the person map is asked for no one", "every lookup resolves through its map", FIRST, cli,
     [["pool.query(APPLICATION_PERSON_MAP_SQL, [[...ids]])", "pool.query(APPLICATION_PERSON_MAP_SQL, [[]])"]]],
+  ["people resolve through the old person map, which no import writes", "every lookup resolves through its map", FIRST, built("tools/legacy-import/src/recruit-applications.js"),
+    [["SELECT legacy_candidate_id AS legacy_id, principal_id FROM legacy_account_links\n  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id",
+      "SELECT legacy_id, platform_id AS principal_id FROM legacy_id_maps\n  WHERE legacy_table = 'candidate' AND entity = 'person' AND legacy_id = ANY($1::text[]) ORDER BY legacy_id"]]],
+  ["people resolve through M-1's snapshot map (a legacy id, not a principal)", "the run completes", FIRST, built("tools/legacy-import/src/recruit-applications.js"),
+    [["SELECT legacy_candidate_id AS legacy_id, principal_id FROM legacy_account_links\n  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id",
+      "SELECT legacy_id, platform_id AS principal_id FROM legacy_id_maps\n  WHERE legacy_table = 'candidate' AND entity = 'person_snapshot' AND legacy_id = ANY($1::text[]) ORDER BY legacy_id"]]],
   ["staff resolve against another organization", "every lookup resolves through its map", FIRST, cli,
     [["staff = await resolveStaff(staffRows, target.staffMatcher(), operator);", "staff = await resolveStaff(staffRows, target.staffMatcher(), `${operator}-other`);"]]],
   ["stories lose the resolved recruiter", "every slice planned whole, written whole and reconciled clean", FIRST, runner,

@@ -16,6 +16,7 @@
  *   tools/legacy-import/m4 candidatework  (M-5: legacy candidates' placements, hours and decisions, see `candidateWorkRun`)
  *   tools/legacy-import/m4 payhistory  (M-5: legacy pay transfers into the legacy pay history read model, see `payHistoryRun`)
  *   tools/legacy-import/m4 recruit  (M-5: the recruit import chain, requests to checklist ticks, see `recruitRun`; dormant until its activation gates)
+ *   tools/legacy-import/m4 dispose [--confirm]  (M-7: an operator disposition of an incomplete write's stale staged contacts, see `dispose`; dormant)
  * (a shell entry that clears the environment and starts Node on tools/legacy-import/m4-launch.mjs).
  * This module is not an entry point: run directly, it evaluates its imports but never calls `main`.
  *
@@ -127,6 +128,8 @@ import { compareLegacyHours, readLegacyHours, type LegacyHoursReport, type Store
 import { PostgresLegacyPayTotalsReads } from "@studenthub/db/billing";
 import { compareLegacyPayTotals, readLegacyPayTotals, type LegacyPayTotalsReport, type StoredPayTotals } from "@studenthub/billing";
 import { PostgresRecruitImportStore } from "@studenthub/db/recruit";
+import { bytesDigest, checkCoverage, k6Signed, K6_SIGNERS, decisionCounts, digestOf, disposedContactIds, findingsOfWriteReport, k6Binds, parseDispositionInput, PRINCIPAL_ID, readConfirmation, readRecord,
+  DISPOSITION_REVISION, type DispositionConfirmation, type DispositionDecision, type DispositionRecord } from "./m4-dispose.js";
 import { readRecruitSources, recruitLookupIds, RecruitRunInputError, RECRUIT_RUN_REVISIONS, RECRUIT_SLICES, runRecruitChain, type RecruitOutcome, type RecruitStore } from "./recruit-run.js";
 import { catalogueKey, CATALOGUE_MAP_SQL, type FulltimerCatalogueTable } from "./recruit-fulltimers.js";
 import { REQUEST_COMPANY_MAP_SQL } from "./recruit-requests.js";
@@ -204,7 +207,7 @@ export function receipt(report: M4Report): string[] {
 export interface M4Receipt {
   readonly schemaVersion: 2;
   readonly invocation: string;
-  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit";
+  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
   readonly at: string;
   /** Set once the run got as far as computing them. */
@@ -251,8 +254,14 @@ export interface M4Receipt {
    */
   readonly contacts?: string;
   readonly digestKey?: string;
-  /** For `promote`: the accepted write invocation it consumed. */
+  /** For `promote`: the accepted write invocation it consumed. For `dispose`: the incomplete write it covers. */
   readonly acceptedWrite?: string;
+  /**
+   * For `dispose` (record or confirm) and a gated `promote` (M-7): how many findings the disposition covers, its
+   * decisions as counts, and the record's digest; for `promote` also the K-6 binding's digest. Never an id.
+   */
+  readonly disposition?: { readonly step: "record" | "confirm" | "promote"; readonly findings: number;
+    readonly decisions: Readonly<Record<DispositionDecision, number>>; readonly digest: string; readonly k6?: string };
   /** For `linkreport`: totals and counts per rule only; the ids are in the private report. */
   readonly links?: ReturnType<typeof linkReportCounts>;
   /** For `doccheck`: counts only and the checked set's digest; ids, kinds and hashes are in the private report. */
@@ -587,10 +596,22 @@ export interface WriteTarget {
   writers(): M4Writers;
   /** Whether the promotion schema is migrated (M4_PROMOTE_REQUIRED_MIGRATION applied, its table present). */
   promotionReady(): Promise<boolean>;
-  /** The promotion step bound to the lock-holding session; only after claimWriter. */
-  promoter(): ContactPromoter;
-  /** contactSetDigest over every staged legacy_candidate_contacts row, read on the writer session. */
-  stagedContacts(): Promise<string>;
+  /**
+   * The promotion step bound to the lock-holding session; only after claimWriter. `exclude`: legacy candidate ids
+   * under a confirmed M-7 disposition, never promoted (left out of pending, and skipped as `disposed` if asked).
+   */
+  promoter(exclude?: readonly string[]): ContactPromoter;
+  /**
+   * contactSetDigest over every staged legacy_candidate_contacts row, read on the writer session; with `exclude`,
+   * over every row except those legacy candidate ids (the gated promotion's comparison).
+   */
+  stagedContacts(exclude?: readonly string[]): Promise<string>;
+  /**
+   * Whether every one of these distinct principals is an operator who may record or confirm an M-7 disposition: it
+   * exists, its current address is OIDC-verified, and it holds an admin grant on the operator organization. One
+   * statement, so all of them are judged on one snapshot. Read on the writer session once claimed, else on the pool.
+   */
+  operatorAdmins(principalIds: readonly string[], orgId: string): Promise<boolean>;
   /** The legacy candidate id of every staged legacy_candidate_contacts row, read on the writer session. */
   stagedContactIds(): Promise<readonly string[]>;
   /**
@@ -671,6 +692,16 @@ export interface WriteTarget {
  * steps after the others committed.
  */
 export const M4_REQUIRED_MIGRATION = "0656_legacy_import_civil_key_check";
+/**
+ * M-7 disposition operators, all judged in one statement (one snapshot): true only when every distinct id in $1 is a
+ * principal whose current address has an OIDC verification (the access lane's principal_email_verifications, keyed by
+ * principal_email_key) and that holds an admin grant on the operator organization $2.
+ */
+export const OPERATOR_ADMIN_SQL = `SELECT count(*) = cardinality($1::text[]) AS ok FROM principals p
+  WHERE p.id = ANY($1::text[])
+    AND EXISTS (SELECT 1 FROM principal_email_verifications v
+      WHERE v.principal_id = p.id AND v.email = principal_email_key(p.email) AND v.verified AND v.source = 'oidc')
+    AND EXISTS (SELECT 1 FROM grants g WHERE g.principal_id = p.id AND g.org_id = $2 AND g.role = 'admin')`;
 /** The latest-write stamp (0665) that `write` sets and `promote` checks. */
 export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
 export const SCHEMA_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_REQUIRED_MIGRATION}')
@@ -895,11 +926,12 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     promotionReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(PROMOTION_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
-    promoter: () => {
+    promoter: (exclude = []) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
       if (!keys?.civilId) throw new Error("m4.contactKeys");
       const promotion = new PostgresContactPromotion(writer, new CivilIdVault(keys.civilId), keys.digest);
-      return { pending: (limit, after) => promotion.pending(limit, after), promote: (id) => promotion.promote(id) };
+      const out = [...exclude];
+      return { pending: (limit, after) => promotion.pending(limit, after, out), promote: (id) => promotion.promote(id, out) };
     },
     recordWrite: async (invocation, status) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
@@ -923,10 +955,18 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
         `SELECT legacy_table AS "legacyTable", entity, legacy_id AS "legacyId" FROM legacy_id_maps WHERE legacy_table = ANY($1::text[])`, [tables]);
       return rows;
     },
-    stagedContacts: async () => {
+    stagedContacts: async (exclude = []) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      const { rows } = await writer.query<{ id: string; digest: string }>("SELECT legacy_candidate_id AS id, digest FROM legacy_candidate_contacts");
+      const { rows } = await writer.query<{ id: string; digest: string }>(
+        "SELECT legacy_candidate_id AS id, digest FROM legacy_candidate_contacts WHERE NOT (legacy_candidate_id = ANY($1::text[]))", [[...exclude]]);
       return contactSetDigest(rows.map((r) => [r.id, r.digest] as const));
+    },
+    operatorAdmins: async (principalIds, orgId) => {
+      if (principalIds.length === 0 || new Set(principalIds).size !== principalIds.length) return false;
+      try {
+        const { rows } = await (writer ?? pool).query<{ ok: boolean }>(OPERATOR_ADMIN_SQL, [[...principalIds], orgId]);
+        return rows[0]?.ok === true;
+      } catch { return false; }
     },
     stagedContactIds: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
@@ -1087,6 +1127,8 @@ export interface CliDeps {
    */
   readonly halt?: (code: number) => void;
   readonly provenance: () => Provenance;
+  /** The K-6 signers the promotion gate trusts (default K6_SIGNERS, pinned in code); tests inject their own. Not an env setting. */
+  readonly k6Signers?: readonly string[];
   readonly now: () => Date;
   readonly log: (line: string) => void;
   readonly error: (line: string) => void;
@@ -1145,7 +1187,9 @@ class Refusal extends Error {}
 export async function main(argv: readonly string[], deps: CliDeps): Promise<number> {
   const { env } = deps;
   const mode = argv[0];
-  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit") { deps.error("m4: refused.usage"); return 2; }
+  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose") { deps.error("m4: refused.usage"); return 2; }
+  // `dispose` takes one optional flag, --confirm, and nothing else.
+  if (mode === "dispose" && (argv.length > 2 || (argv.length === 2 && argv[1] !== "--confirm"))) { deps.error("m4: refused.usage"); return 2; }
   const invocation = env.M4_INVOCATION ?? "";
   // Without a fresh, unclaimed name there is nowhere this run's outcome could be published.
   if (!UUID.test(invocation)) { deps.error("m4: refused.invocation"); return 2; }
@@ -1168,11 +1212,12 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let recruit: M4Receipt["recruit"];
   let vanished: M4Receipt["vanished"];
   let stale: M4Receipt["stale"];
+  let disposition: M4Receipt["disposition"];
   const publish = (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => {
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -1206,7 +1251,10 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     if (mode === "recruit") {
       return await recruitRun(deps, revision, targetId, publish, reportPath, (b, c) => { bound = b; recruit = c; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
     }
-    if (mode === "promote") return await promote(deps, revision, targetId, publish, (b) => { bound = b; }, (t) => { target = t; });
+    if (mode === "promote") return await promote(deps, revision, targetId, publish, (b) => { bound = b; }, (t) => { target = t; }, (d) => { disposition = d; });
+    if (mode === "dispose") {
+      return await dispose(deps, argv[1] === "--confirm", revision, targetId, publish, reportPath, (b, d) => { bound = b; if (d) disposition = d; }, (t) => { target = t; });
+    }
     const operator = env.M4_OPERATOR_ORG_ID ?? "";
     if (!UUID.test(targetId) || !ORG_ID.test(operator)) refuse("destination");
     const expected = env.M4_EXPECTED_PLAN ?? "";
@@ -1371,10 +1419,21 @@ async function keycheck(deps: CliDeps, revision: string, targetId: string,
  * id order with a cursor, so repeats and skipped principals never end the walk early. The receipt
  * carries counts per outcome only. Exit 0 when the walk finished, 1 when it failed part way (a
  * re-run promotes only the rest), 2 when refused before any promotion.
+ *
+ * The M-7 gate (dormant; docs/lanes/cutover/M7-DISPOSITIONS.md). With M4_DISPOSITION, M4_DISPOSITION_CONFIRM and
+ * M4_K6_BINDING all set, and only then, it accepts an `incomplete` write instead of an `ok` one, for that exact
+ * invocation only: the write's receipt and report show nothing vanished, no stale brand link and exactly the
+ * disposed stale contacts; a recorded and a confirmed disposition (`dispose`) by two distinct operators cover those
+ * findings exactly; and the K-6 binding names the target, write, build, refresh, report digest, record, its digest,
+ * the confirmation and both operators. Under the writer lock it checks again that both are operators, that every
+ * disposed contact is still staged, that the staged set without them equals the write's contact digest, and that
+ * the write is still the latest and still incomplete. Disposed contacts are never promoted. Without any of the three
+ * the ordinary rule above applies unchanged; with only some of them, it refuses.
  */
 async function promote(deps: CliDeps, revision: string, targetId: string,
   publish: (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => void,
-  bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">) => void, track: (target: WriteTarget) => void): Promise<number> {
+  bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">) => void, track: (target: WriteTarget) => void,
+  setDisposition: (d: NonNullable<M4Receipt["disposition"]>) => void): Promise<number> {
   const { env } = deps;
   const refuse = (code: string): number => {
     deps.error(`m4: refused.${code}`);
@@ -1391,15 +1450,26 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   const built = deps.provenance();
   if (!HEX64.test(artifact) || built.head !== revision || !built.clean || built.artifact !== artifact) return refuse("provenance");
   bind({ revision, artifact, target: targetId });
-  // The accepted write, by its own terminal receipt: ok for the reviewed plan, same target and build.
+  const dir = env.M4_OUTPUT_DIR || DEFAULT_M4_OUTPUT_DIR;
+  const gated = [env.M4_DISPOSITION, env.M4_DISPOSITION_CONFIRM, env.M4_K6_BINDING].filter((v) => v !== undefined).length;
+  if (gated !== 0 && gated !== 3) return refuse("dispositionConfig");
+  // The accepted write, by its own terminal receipt: ok for the reviewed plan, same target and build (incomplete under the gate).
   let write: Partial<M4Receipt> | undefined;
   try {
-    write = JSON.parse(readFileSync(path.join(env.M4_OUTPUT_DIR || DEFAULT_M4_OUTPUT_DIR, `${accepted}.write.receipt.json`), "utf8")) as Partial<M4Receipt>;
+    write = JSON.parse(readFileSync(path.join(dir, `${accepted}.write.receipt.json`), "utf8")) as Partial<M4Receipt>;
   } catch { write = undefined; }
-  if (!write || write.schemaVersion !== 2 || write.kind !== "write" || write.invocation !== accepted || write.status !== "ok" || write.plan !== expected
+  const wanted = gated ? "incomplete" : "ok";
+  if (!write || write.schemaVersion !== 2 || write.kind !== "write" || write.invocation !== accepted || write.status !== wanted || write.plan !== expected
     || write.target !== targetId || write.revision !== revision || write.artifact !== artifact
     || typeof write.contacts !== "string" || !HEX64.test(write.contacts) || typeof write.digestKey !== "string") return refuse("acceptedWrite");
   bind({ revision, artifact, target: targetId, plan: expected, acceptedWrite: accepted });
+  let gate: DispositionGate | undefined;
+  if (gated) {
+    const g = readGate(dir, env, deps.k6Signers ?? K6_SIGNERS, write as M4Receipt & { contacts: string }, { targetId, revision, artifact, accepted, expected });
+    if (typeof g === "string") return refuse(g);
+    gate = g;
+    setDisposition({ step: "promote", findings: g.record.entries.length, decisions: decisionCounts(g.record.entries), digest: g.digest, k6: g.k6 });
+  }
   if (digestKeyFingerprint(keys.digest) !== write.digestKey) return refuse("digestKey");
   const target = deps.target(env);
   track(target);
@@ -1409,18 +1479,27 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   if (await target.civilKey(keys.civilId!) !== "ok") return refuse("civilKey");
   if (!await target.claimWriter()) return refuse("writerBusy");
   // Under the writer lock, so no write can change the staged set from here to the end.
+  if (gate) {
+    // Both approvals are still by distinct operators, judged together on one snapshot, and every disposed contact is still staged.
+    if (!await target.operatorAdmins([gate.record.recordedBy, gate.confirmation.confirmedBy], write.operator!)) return refuse("operatorRole");
+    let ids: readonly string[];
+    try { ids = await target.stagedContactIds(); } catch { ids = []; }
+    const present = new Set(ids);
+    if (!gate.excluded.every((id) => present.has(id))) return refuse("stagedInput");
+  }
+  // Under the gate, exactly the disposed ids are removed first; every other difference still refuses.
   let staged: string;
-  try { staged = await target.stagedContacts(); } catch { staged = ""; }
+  try { staged = await target.stagedContacts(gate?.excluded); } catch { staged = ""; }
   if (staged !== write.contacts) return refuse("stagedInput");
-  // Under the writer lock: the accepted write must still be the target's latest, and ok. A later write (whatever it
-  // found, and whoever ran it) or one that failed or was killed after it stops this promotion.
+  // Under the writer lock: the accepted write must still be the target's latest, and ok (incomplete under the gate). A
+  // later write (whatever it found, and whoever ran it) or one that failed or was killed after it stops this promotion.
   let last: { readonly invocation: string; readonly status: string } | null;
   try { last = await target.lastWrite(); } catch { last = null; }
-  if (last?.invocation !== accepted || last.status !== "ok") return refuse("notLatestWrite");
+  if (last?.invocation !== accepted || last.status !== wanted) return refuse("notLatestWrite");
   const counts: PromotionCounts = { promoted: 0, skipped: {}, phone: {}, handle: {}, civilId: {}, email: {} };
   publish("started", undefined, counts);
   try {
-    const promoter = target.promoter();
+    const promoter = target.promoter(gate?.excluded);
     let after: string | undefined;
     for (;;) {
       const batch = await promoter.pending(PROMOTE_BATCH, after);
@@ -1441,7 +1520,202 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   publish("ok", undefined, counts);
   const line = (name: string, m: Record<string, number>) => `${name} ${Object.entries(m).sort().map(([k, n]) => `${k}=${n}`).join(" ")}`.trimEnd();
   for (const l of [line("phone", counts.phone), line("handle", counts.handle), line("civilId", counts.civilId), line("email", counts.email), line("skipped", counts.skipped)]) deps.log(l);
+  if (gate) deps.log(`m4 promote disposition=${gate.digest} k6=${gate.k6} disposed=${gate.excluded.length}`);
   deps.log(`m4 promote ok invocation=${env.M4_INVOCATION} target=${targetId} revision=${revision} artifact=${artifact} write=${accepted} promoted=${counts.promoted}`);
+  return 0;
+}
+
+interface DispositionGate {
+  readonly record: DispositionRecord;
+  readonly confirmation: DispositionConfirmation;
+  /** The record's digest. */
+  readonly digest: string;
+  /** The K-6 binding file's sha256. */
+  readonly k6: string;
+  /** The disposed legacy candidate ids, sorted. */
+  readonly excluded: readonly string[];
+}
+
+const readJsonFile = (file: string): unknown => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; } };
+
+/**
+ * A recorded disposition and its own terminal receipt: ok, step record, and the receipt's digest is the record's.
+ * Returns the record and digest, or null.
+ */
+function loadRecord(dir: string, invocation: string): { record: DispositionRecord; digest: string } | null {
+  const record = readRecord(readJsonFile(path.join(dir, `${invocation}.dispose.report.json`)));
+  const receipt = readJsonFile(path.join(dir, `${invocation}.dispose.receipt.json`)) as Partial<M4Receipt> | undefined;
+  if (!record || record.invocation !== invocation) return null;
+  const digest = digestOf("m4-disposition", record);
+  if (receipt?.schemaVersion !== 2 || receipt.kind !== "dispose" || receipt.invocation !== invocation || receipt.status !== "ok"
+    || receipt.disposition?.step !== "record" || receipt.disposition.digest !== digest) return null;
+  return { record, digest };
+}
+
+/**
+ * The write's private report, read once: its bytes' digest and its findings. Refuses when it is unreadable, or when
+ * its findings disagree with the receipt's counts.
+ */
+function loadWriteReport(dir: string, write: Partial<M4Receipt>): { digest: string; findings: ReturnType<typeof findingsOfWriteReport> & object } | string {
+  let bytes: Buffer;
+  try { bytes = readFileSync(path.join(dir, `${write.invocation}.write.report.json`)); } catch { return "writeReport"; }
+  let findings: ReturnType<typeof findingsOfWriteReport>;
+  try { findings = findingsOfWriteReport(JSON.parse(bytes.toString("utf8")), write.invocation!); } catch { findings = null; }
+  if (!findings || !write.vanished || !write.stale) return "writeReport";
+  const counted = Object.values(write.vanished).reduce((n, v) => n + v, 0) + write.stale.brand_company + write.stale.candidate_contact;
+  const per = (bucket: "vanished" | "stale", step: string) => findings!.filter((f) => f.bucket === bucket && f.step === step).length;
+  if (counted !== findings.length || Object.entries(write.vanished).some(([step, n]) => per("vanished", step) !== n)
+    || per("stale", "brand_company") !== write.stale.brand_company || per("stale", "candidate_contact") !== write.stale.candidate_contact) return "writeReport";
+  return { digest: bytesDigest(bytes), findings };
+}
+
+/** The promotion gate's files, checked against each other and the accepted write; a refusal code or the gate. */
+function readGate(dir: string, env: NodeJS.ProcessEnv, signers: readonly string[], write: M4Receipt,
+  at: { targetId: string; revision: string; artifact: string; accepted: string; expected: string }): DispositionGate | string {
+  const disp = env.M4_DISPOSITION ?? "", conf = env.M4_DISPOSITION_CONFIRM ?? "", k6Path = env.M4_K6_BINDING ?? "";
+  if (!UUID.test(disp) || !UUID.test(conf) || disp === conf || !path.isAbsolute(k6Path)) return "dispositionConfig";
+  const loaded = loadRecord(dir, disp);
+  if (!loaded) return "disposition";
+  const { record, digest } = loaded;
+  if (record.target !== at.targetId || record.write !== at.accepted || record.plan !== at.expected || record.buildRevision !== at.revision
+    || record.artifact !== at.artifact || digestOf("refresh", record.refresh) !== digestOf("refresh", write.refresh ?? null)) return "disposition";
+  const confirmation = readConfirmation(readJsonFile(path.join(dir, `${conf}.dispose.report.json`)));
+  const confReceipt = readJsonFile(path.join(dir, `${conf}.dispose.receipt.json`)) as Partial<M4Receipt> | undefined;
+  if (!confirmation || confirmation.invocation !== conf || confirmation.disposition !== disp || confirmation.dispositionDigest !== digest
+    || confirmation.target !== at.targetId || confirmation.write !== at.accepted
+    || confReceipt?.schemaVersion !== 2 || confReceipt.kind !== "dispose" || confReceipt.invocation !== conf || confReceipt.status !== "ok"
+    || confReceipt.disposition?.step !== "confirm" || confReceipt.disposition.digest !== digest) return "dispositionConfirm";
+  if (confirmation.confirmedBy === record.recordedBy) return "sameOperator";
+  const report = loadWriteReport(dir, write);
+  if (typeof report === "string") return report;
+  if (report.digest !== record.reportDigest) return "reportChanged";
+  const coverage = checkCoverage(report.findings, record.entries);
+  if (coverage) return coverage;
+  // Only a binding signed by a pinned K-6 signer stands for the go/no-go; none is pinned until the cutover decision.
+  if (signers.length === 0) return "k6Unpinned";
+  let k6Bytes: Buffer;
+  try { k6Bytes = readFileSync(k6Path); } catch { return "k6Binding"; }
+  let k6: unknown;
+  try { k6 = JSON.parse(k6Bytes.toString("utf8")); } catch { return "k6Binding"; }
+  if (!k6Binds(k6, { target: at.targetId, write: at.accepted, buildRevision: at.revision, artifact: at.artifact, refresh: write.refresh ?? null,
+    reportDigest: record.reportDigest, disposition: disp, dispositionDigest: digest, confirmation: conf, recordedBy: record.recordedBy, confirmedBy: confirmation.confirmedBy })) return "k6Binding";
+  if (!k6Signed(k6, signers)) return "k6Signature";
+  return { record, confirmation, digest, k6: bytesDigest(k6Bytes), excluded: disposedContactIds(record.entries) };
+}
+
+/**
+ * `dispose` (M-7, dormant): an operator's disposition of one incomplete write's findings, recorded by one operator
+ * and confirmed by another. It reads no legacy data and changes nothing in the database: it takes the writer lock
+ * only so the write it covers stays the target's latest while it checks. See docs/lanes/cutover/M7-DISPOSITIONS.md.
+ *
+ *   dispose            M4_DISPOSE_WRITE names an incomplete write (its own terminal receipt, for M4_EXPECTED_PLAN, this
+ *                      target, revision and artifact), M4_DISPOSE_INPUT the operator's entries (one per finding: mode,
+ *                      bucket, step, legacyId, kind, decision, reason; optional SHU ticket), M4_DISPOSE_OPERATOR the
+ *                      operator's principal. The entries must cover the write report's findings exactly, and every
+ *                      finding must be eligible (only stale.candidate_contact in this version). The private report
+ *                      is the record, bound to the write report's bytes by digest.
+ *   dispose --confirm  M4_DISPOSITION names that record; M4_DISPOSE_OPERATOR a second, distinct operator. Everything
+ *                      is checked again (write, report bytes, coverage, latest write); the private report is the
+ *                      confirmation, bound to the record's digest.
+ *
+ * Each operator must exist, have an OIDC-verified current address and hold an admin grant on the write's operator
+ * organization (OPERATOR_ADMIN_SQL). Neither step promotes anything; promotion also needs a K-6 binding (see
+ * `promote`). The receipt carries counts and digests only. Exit 0 ok, 2 refused, 1 failed.
+ */
+async function dispose(deps: CliDeps, confirm: boolean, revision: string, targetId: string,
+  publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
+  bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, d?: NonNullable<M4Receipt["disposition"]>) => void,
+  track: (target: WriteTarget) => void): Promise<number> {
+  const { env } = deps;
+  const invocation = env.M4_INVOCATION!;
+  const refuse = (code: string): number => {
+    deps.error(`m4: refused.${code}`);
+    try { publish("refused", code); } catch { return 1; }
+    return 2;
+  };
+  if (!UUID.test(targetId)) return refuse("destination");
+  const operator = env.M4_DISPOSE_OPERATOR ?? "";
+  if (!env.M4_DATABASE_URL || !PRINCIPAL_ID.test(operator)) return refuse("disposeConfig");
+  const artifact = env.M4_ARTIFACT_DIGEST ?? "";
+  const built = deps.provenance();
+  if (!HEX64.test(artifact) || built.head !== revision || !built.clean || built.artifact !== artifact) return refuse("provenance");
+  let bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps"> = { revision, artifact, target: targetId };
+  bind(bound);
+  const dir = env.M4_OUTPUT_DIR || DEFAULT_M4_OUTPUT_DIR;
+
+  let recorded: { record: DispositionRecord; digest: string } | undefined;
+  let writeInvocation: string, expected: string;
+  if (!confirm) {
+    writeInvocation = env.M4_DISPOSE_WRITE ?? "";
+    expected = env.M4_EXPECTED_PLAN ?? "";
+    if (!UUID.test(writeInvocation) || writeInvocation === invocation || !HEX64.test(expected) || !env.M4_DISPOSE_INPUT || env.M4_DISPOSITION !== undefined) return refuse("disposeConfig");
+  } else {
+    const disp = env.M4_DISPOSITION ?? "";
+    if (!UUID.test(disp) || disp === invocation || env.M4_DISPOSE_WRITE !== undefined || env.M4_DISPOSE_INPUT !== undefined) return refuse("disposeConfig");
+    recorded = loadRecord(dir, disp) ?? undefined;
+    if (!recorded || recorded.record.target !== targetId || recorded.record.buildRevision !== revision || recorded.record.artifact !== artifact) return refuse("disposition");
+    if (recorded.record.recordedBy === operator) return refuse("sameOperator");
+    writeInvocation = recorded.record.write;
+    expected = recorded.record.plan;
+  }
+  // The write, by its own terminal receipt: incomplete for the reviewed plan, same target and build.
+  const write = readJsonFile(path.join(dir, `${writeInvocation}.write.receipt.json`)) as Partial<M4Receipt> | undefined;
+  if (!write || write.schemaVersion !== 2 || write.kind !== "write" || write.invocation !== writeInvocation || write.status !== "incomplete" || write.plan !== expected
+    || write.target !== targetId || write.revision !== revision || write.artifact !== artifact || typeof write.operator !== "string" || !ORG_ID.test(write.operator)) return refuse("dispositionWrite");
+  bound = { ...bound, plan: expected, acceptedWrite: writeInvocation };
+  bind(bound);
+  const report = loadWriteReport(dir, write);
+  if (typeof report === "string") return refuse(report);
+  if (recorded && (report.digest !== recorded.record.reportDigest)) return refuse("reportChanged");
+  if (recorded && digestOf("refresh", recorded.record.refresh) !== digestOf("refresh", write.refresh ?? null)) return refuse("disposition");
+  let entries: DispositionRecord["entries"], ticket: string | null;
+  if (recorded) {
+    ({ entries, ticket } = recorded.record);
+  } else {
+    let input: ReturnType<typeof parseDispositionInput>;
+    try { input = parseDispositionInput(JSON.parse(readFileSync(env.M4_DISPOSE_INPUT!, "utf8"))); } catch { input = null; }
+    if (!input) return refuse("dispositionInput");
+    ({ entries, ticket } = input);
+  }
+  const coverage = checkCoverage(report.findings, entries);
+  if (coverage) return refuse(coverage);
+
+  const target = deps.target(env);
+  track(target);
+  const marker = await target.marker();
+  if (marker?.environment !== "staging" || marker.targetId !== targetId) return refuse("target");
+  if (!await target.lastWriteReady()) return refuse("schema");
+  if (!await target.claimWriter()) return refuse("writerBusy");
+  // The recorder alone, or the recorder and the confirmer together on one snapshot.
+  if (!await target.operatorAdmins(recorded ? [recorded.record.recordedBy, operator] : [operator], write.operator)) return refuse("operatorRole");
+  let last: { readonly invocation: string; readonly status: string } | null;
+  try { last = await target.lastWrite(); } catch { last = null; }
+  if (last?.invocation !== writeInvocation || last.status !== "incomplete") return refuse("notLatestWrite");
+  let ids: readonly string[];
+  try { ids = await target.stagedContactIds(); } catch { ids = []; }
+  const present = new Set(ids);
+  if (!disposedContactIds(entries).every((id) => present.has(id))) return refuse("stagedInput");
+
+  const sorted = [...entries].sort((a, b) => (a.step < b.step ? -1 : a.step > b.step ? 1 : a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0));
+  const record: DispositionRecord = recorded?.record ?? { schemaVersion: 1, kind: "m4-disposition", revision: DISPOSITION_REVISION, invocation, target: targetId,
+    write: writeInvocation, plan: expected, buildRevision: revision, artifact, refresh: write.refresh ?? null, reportDigest: report.digest,
+    recordedBy: operator, ticket, entries: sorted };
+  const digest = recorded?.digest ?? digestOf("m4-disposition", record);
+  const file: DispositionRecord | DispositionConfirmation = recorded
+    ? { schemaVersion: 1, kind: "m4-disposition-confirmation", invocation, disposition: recorded.record.invocation, dispositionDigest: digest,
+      target: targetId, write: writeInvocation, confirmedBy: operator }
+    : record;
+  // The lock is checked once more immediately before the outcome is published.
+  if (!await target.stillHeld()) {
+    deps.error("m4: m4.writerLost");
+    try { publish("failed", "m4.writerLost"); } catch { /* the exit code still says failed */ }
+    return 1;
+  }
+  const step = recorded ? "confirm" : "record";
+  writeWhole(reportPath, file);
+  bind(bound, { step, findings: entries.length, decisions: decisionCounts(entries), digest });
+  publish("ok");
+  deps.log(`m4 dispose ${step} ok invocation=${invocation} target=${targetId} write=${writeInvocation} findings=${entries.length} disposition=${digest}`);
   return 0;
 }
 
