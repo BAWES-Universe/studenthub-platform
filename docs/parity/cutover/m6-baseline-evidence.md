@@ -35,25 +35,19 @@ Every mode exits 0 with status `ok`. Each receipt block is pinned whole (`FIRST`
 - **staffwork:** staff 9 resolved. Question, session, answer and hours each 1 inserted. `complete` and `clean`.
 - **candidatework:** 41 placed at store 10, with 1 session and 1 decision. The day total and legacy hour totals match. 42 is linked with no hours (`unplaced` 1). `complete` and `clean`.
 - **payhistory:** 1 transfer and 1 line written and reconciled. Legacy totals match. `complete` and `clean`.
-- **recruit:** the request, job, checklist item and tick are imported. `complete` but **`clean: false`**, for the reason below.
+- **recruit:** both candidates resolve through their sign-in links (#1200). The request and every child are imported: suggestion, story, invitation, application, interview, job, job interest, checklist item and tick. `complete` and `clean`.
 
 The first pass writes exactly the tables named in `WRITTEN`, with those row counts:
 - the import tables and the id map;
 - the people, profiles, civil IDs, verifications and promotions;
 - the document partition, slot, id, reservation and authority rows;
-- the work, pay history and recruit tables;
+- the work and pay history tables, and every recruit import table (requests, jobs, request and job applications, invitations, interviews, pipeline cards, legacy stories, checklist items and ticks);
 - `legacy_import_target`, which keycheck stamps with the civil key check once (migration 0656);
 - `legacy_import_last_write`.
 
-## Why recruit is not clean (finding for the importer)
+## Recruit and the person map (finding, fixed in #1200)
 
-`lookups.people` is `{ looked: 2, mapped: 0 }`. As a result:
-- the suggestion, invitation, application, interview and job interest are each issue `no_person`;
-- the story is `unresolved_card`.
-
-Recruit looks people up as `legacy_id_maps` rows with `legacy_table = 'candidate' AND entity = 'person'`. M-1 maps each imported candidate as `('candidate', id)` with entity `person_snapshot`, and the map's key is `(legacy_table, legacy_id)`. The suite pins those two rows. So on this path the two imported, linked candidates can never map to a person. The recruit dry runs seed `person` rows by hand.
-
-By contrast, candidatework, payhistory and docpromote resolve people through `legacy_account_links`, and they are clean here. The finding went to the importer lane. This suite pins today's behaviour and seeds no person map.
+This suite's first head found that recruit looked people up as `legacy_id_maps` rows with entity `person`. M-1 maps each imported candidate as `('candidate', id)` with entity `person_snapshot` under the same key, so nothing could ever write such a row, and recruit mapped no one (`no_person`). The importer lane fixed it in #1200: recruit now reads `legacy_account_links`, as candidatework, payhistory and docpromote do. This head pins the fixed behaviour. The candidates are linked by staff and no person map is seeded.
 
 ## What the second pass does today
 
