@@ -68,7 +68,12 @@ const built = (p) => new URL(`../../../dist/${p}`, import.meta.url);
 const LEDGER_DIR = process.env.RDELTA_MUT_LEDGER_DIR ?? mkdtempSync(path.join(tmpdir(), "rdlt-ledger-"));
 if (process.env.RDELTA_MUT_LEDGER_DIR === undefined) {
   process.env.RDELTA_MUT_LEDGER_DIR = LEDGER_DIR;
-  process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+  // Removed only after a clean end (0, or 130/143 from a clean stop). On any other exit a cleanup may have failed, so the
+  // ledgers stay as the record of what the runs made, and their directory is named for whoever follows up.
+  process.on("exit", (code) => {
+    if ([0, 130, 143].includes(code)) rmSync(LEDGER_DIR, { recursive: true, force: true });
+    else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+  });
 }
 /** A run token: r + 8 hex at the top, or a copy's scope + 3 hex. */
 const TOKEN = /^(r[0-9a-f]{8}|s[0-9a-f]{6}(n[0-9a-f]{3})*[0-9a-f]{3})$/;
@@ -108,7 +113,7 @@ if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child", "copy
 // Nesting stops at a grandchild: its run tokens (18 characters) are the longest the suite takes (19).
 const childScope = () => SCOPE ? `${SCOPE}n${randomBytes(2).toString("hex").slice(0, 3)}` : `s${randomBytes(3).toString("hex")}`;
 const newToken = () => SCOPE ? `${SCOPE}${randomBytes(2).toString("hex").slice(0, 3)}` : `r${randomBytes(4).toString("hex")}`;
-const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false, fixtures: new Set() };
+const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false, fixtures: new Set(), fixtureCreating: undefined };
 class Stopped extends Error {}
 const checkpoint = () => { if (state.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => {
@@ -135,9 +140,20 @@ async function stop(signal) {
   for (const token of [...state.tokens]) { try { await sweep(token); } catch (error) { failures.push(`sweep of ${token}: ${error.message}`); } }
   // The ownership control's fixtures, by their exact names (it created each one itself).
   if (state.fixtures.size) {
+    // A fixture CREATE may still be in flight: wait for it to settle (its error is ignored), within a bound, then end any
+    // backend still running the exact CREATE of a fixture name, so none can commit after its drop.
+    if (state.fixtureCreating) await Promise.race([state.fixtureCreating.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000))]);
     try {
       const client = admin(); await client.connect();
-      try { for (const name of [...state.fixtures]) { await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); state.fixtures.delete(name); } }
+      try {
+        const statements = [...state.fixtures].map((name) => `CREATE DATABASE ${client.escapeIdentifier(name)}`);
+        for (let left = 1, i = 0; left > 0; i++) {
+          if (i >= 200) throw new Error("a fixture CREATE did not end");
+          ({ rowCount: left } = await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = ANY($1::text[]) AND pid <> pg_backend_pid()", [statements]));
+          if (left > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        for (const name of [...state.fixtures]) { await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); state.fixtures.delete(name); }
+      }
       finally { await client.end().catch(() => undefined); }
     } catch (error) { failures.push(`drop of the ownership control's fixtures: ${error.message}`); }
   }
@@ -232,6 +248,13 @@ async function sweepScope(scope) {
     if (!token.startsWith(scope) || !TOKEN.test(token)) continue;
     try { dropped.push(...await sweep(token)); } catch (error) { failures.push(`run ${token}: ${error.message}`); }
   }
+  // Inventory of the scope's database prefix, for reporting only: a database under it that no surviving ledger accounted
+  // for (a ledger lost or never written) is named and left untouched, never dropped on the prefix match.
+  try {
+    const client = admin(); await client.connect();
+    try { for (const name of await databasesOf(client, `rdlt_${scope}`)) failures.push(`${name} is under the scope's prefix with no ledger record, so it is left untouched`); }
+    finally { await client.end().catch(() => undefined); }
+  } catch (error) { failures.push(`the scope's inventory: ${error.message}`); }
   const dir = `rdlt-${scope}`;
   for (const entry of readdirSync(tmpdir())) if (entry.startsWith(dir)) rmSync(path.join(tmpdir(), entry), { recursive: true, force: true });
   if (failures.length) throw new Error(`scope ${scope}: ${failures.join("; ")}`);
@@ -791,6 +814,11 @@ async function neighbourControl() {
  * a malformed, injection-shaped line naming another database. Only own is dropped; the sweep fails naming each ambiguous
  * entry. Each fixture is registered by exact name before its CREATE, so a stop in the middle drops it too.
  */
+/** Sends one fixture's CREATE with the promise kept in state, so a stop waits for it to settle before it drops the name. */
+async function createFixture(client, name) {
+  state.fixtureCreating = client.query(`CREATE DATABASE ${client.escapeIdentifier(name)}`);
+  try { await state.fixtureCreating; } finally { state.fixtureCreating = undefined; }
+}
 async function ownershipControl() {
   checkpoint();
   const token = `r${randomBytes(4).toString("hex")}`, name = (n) => `rdlt_${token}_rc_${n}_${randomBytes(6).toString("hex")}`;
@@ -802,7 +830,7 @@ async function ownershipControl() {
   const client = admin(); await client.connect();
   let failure;
   try {
-    for (const d of first) { checkpoint(); state.fixtures.add(d); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+    for (const d of first) { checkpoint(); state.fixtures.add(d); await createFixture(client, d); }
     await assert.rejects(sweep(token), (error) => {
       assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "the uncommitted intent is reported");
       assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
@@ -815,11 +843,20 @@ async function ownershipControl() {
     // An otherwise valid ledger: the run's own recorded database is dropped, and an unrecorded one under its exact prefix
     // is still reported by name and left in place (the sweep does not pass silently).
     writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
-    for (const d of [validOwn, validStray]) { checkpoint(); state.fixtures.add(d); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+    for (const d of [validOwn, validStray]) { checkpoint(); state.fixtures.add(d); await createFixture(client, d); }
+    // A backend tagged with the run's admin tag (`<prefix>admin`), busy but showing no CREATE, stands in for one the server
+    // has been sent but does not show yet: the sweep must end it by its tag.
+    const tagged = admin(`rdlt_${validRun}_admin`);
+    tagged.on("error", () => undefined);
+    await tagged.connect();
+    const { rows: [{ pid: taggedPid }] } = await tagged.query("SELECT pg_backend_pid() AS pid");
+    const busy = tagged.query("SELECT pg_sleep(30)").catch(() => undefined);
     await assert.rejects(sweep(validRun), (error) => {
       assert.equal(error.message, `${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
       return true;
     }, "a sweep that finds an unrecorded database under its prefix fails");
+    await busy; await tagged.end().catch(() => undefined);
+    assert.equal((await client.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [taggedPid])).rowCount, 0, "the sweep ended the backend carrying the run's admin tag");
     const validLeft = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]])).rows.map((r) => r.datname);
     assert.deepEqual(validLeft, [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
   } catch (error) { failure = error; }

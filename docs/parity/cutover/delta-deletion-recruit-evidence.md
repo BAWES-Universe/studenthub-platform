@@ -74,7 +74,7 @@ Two things to note for the final sync, as observed, not decided here:
   - ends any backend still running the exact CREATE of an uncommitted intent;
   - drops exactly the recorded, well-formed names `WITH (FORCE)`, quoted as identifiers;
   - removes the run's `rdlt-<token>-` directories;
-  - leaves every ambiguous entry untouched and fails, naming it. Ambiguous means a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed. To find a name with no record, the sweep also lists the run's exact prefix (`starts_with`), but only to report what it finds; nothing is ever dropped on a prefix match.
+  - leaves every ambiguous entry untouched and fails, naming it. Ambiguous means a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed. To find a name with no record, the sweep also lists the run's exact prefix (`starts_with`), but only to report what it finds; nothing is ever dropped on a prefix match. The suite's admin connection, which sends each CREATE, carries the tag `<prefix>admin` from the moment it connects, so the sweep first ends any backend with that tag, even one whose CREATE does not show in `pg_stat_activity` yet. The ledger directory is removed only after a clean end; otherwise it is kept and its path printed.
 
 It uses the strict classifier. A kill means exit 1 and exactly one failing test, the named one. Its TAP record must say `testCodeFailure` and `ERR_ASSERTION`, and carry the pinned message.
 
