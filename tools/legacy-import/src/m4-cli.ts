@@ -377,7 +377,9 @@ export interface StaffWorkCounts {
 }
 
 /** Outcomes of one `docpromote` run. Terminal ones are recorded in legacy_document_promotions. */
-export type DocPromotionRule = DocumentPromotionOutcome | "stagingUnreadable";
+export type DocPromotionRule = DocumentPromotionOutcome | "stagingUnreadable"
+  /** The staged file is already promoted to another legacy candidate (its bytes moved in legacy): held, never promoted to a second person. */
+  | "promotedElsewhere";
 export interface DocPromotionCounts {
   /** Documents in the accepted copy (the selected set). */
   readonly selected: number;
@@ -393,9 +395,11 @@ export interface DocPromotionCounts {
   /**
    * M-7: documents an earlier run promoted that this accepted selection no longer has as promoted. `changed`: legacy
    * now holds other bytes for that (legacy id, kind); `gone`: it is no longer selected (cleared, missing, refused or its
-   * person gone). Counts only, read once the walk ended; the private report names them. The promoted copy is kept.
+   * person gone). `moved`: no longer selected for that legacy id, and the same file is now selected under another legacy
+   * id (legacy moved it to someone else; that promotion is held as `promotedElsewhere`). Counts only, read once the walk
+   * ended; the private report names them. The promoted copy is kept.
    */
-  readonly sincePromoted?: { readonly changed: number; readonly gone: number };
+  readonly sincePromoted?: { readonly changed: number; readonly gone: number; readonly moved: number };
 }
 
 export interface DocCopyCounts {
@@ -1762,7 +1766,7 @@ async function docCopy(deps: CliDeps, revision: string,
   return done ? 0 : 3;
 }
 
-const DOC_PROMOTION_RULES: readonly DocPromotionRule[] = ["promoted", "personHeld", "alreadyPromoted", "notLinked", "linkChanged", "stagedChanged", "uploadInProgress", "ineligible", "stagingUnreadable"];
+const DOC_PROMOTION_RULES: readonly DocPromotionRule[] = ["promoted", "personHeld", "alreadyPromoted", "notLinked", "linkChanged", "stagedChanged", "uploadInProgress", "ineligible", "stagingUnreadable", "promotedElsewhere"];
 /**
  * Outcomes nothing later changes: recorded (promoted, personHeld, alreadyPromoted), or a principal
  * id the document store cannot own (ineligible, counted on every run, never a stall).
@@ -2391,6 +2395,18 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   }
   if (documentSetDigest(rows) !== expected) return refuse("stagedInput");
 
+  // Under the writer lock, before any pair: the files earlier runs promoted, by digest. A staged file already promoted to
+  // another legacy candidate is never promoted to a second person (a document belongs to one person; legacy moving it
+  // may be a correction, which needs a disposition, not a copy).
+  const promotedTo = new Map<string, Set<string>>();
+  try {
+    for (const p of await target.promotedDocuments()) {
+      const ids = promotedTo.get(p.sha256) ?? new Set<string>();
+      ids.add(p.legacyId); promotedTo.set(p.sha256, ids);
+    }
+  } catch { return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
+  const elsewhere = (legacyId: string, sha256: string) => [...(promotedTo.get(sha256) ?? [])].some((id) => id !== legacyId);
+
   let promoter: DocumentPromoter;
   try { promoter = (deps.promoter ?? envPromoter)(env); } catch { return refuse("promoterConfig"); }
   const rules = Object.fromEntries(DOC_PROMOTION_RULES.map((r) => [r, 0])) as Record<DocPromotionRule, number>;
@@ -2415,6 +2431,7 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         // writer lock is checked before each pair: once it is lost, no further pair is promoted.
         if (!await target.stillHeld()) throw new Error("m4.writerLost");
         handled++;
+        if (elsewhere(pair.legacyId, row.sha256)) { rules.promotedElsewhere++; open++; continue; }
         const bytes = await objects.read(row.objectKey, row.size, AbortSignal.timeout(60_000)).catch(() => null);
         if (!bytes || bytes.kind !== "found" || bytes.bytes.length !== row.size || createHash("sha256").update(bytes.bytes).digest("hex") !== row.sha256) {
           rules.stagingUnreadable++; open++; continue;
@@ -2440,27 +2457,31 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   // M-7: documents earlier runs promoted that this selection no longer has as promoted, read on the writer session once
   // the walk ended. Nothing promoted is replaced or removed; they are reported for disposition.
   const changed: { legacyId: string; kind: string }[] = [], gone: { legacyId: string; kind: string }[] = [];
+  const moved: { legacyId: string; kind: string; to: string[] }[] = [];
   if (ended && !bounded) {
     let promoted: Awaited<ReturnType<WriteTarget["promotedDocuments"]>>;
     try { promoted = await target.promotedDocuments(); } catch { bind(base, counts()); return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
     for (const p of promoted) {
       if (!/^[1-9][0-9]{0,17}$/.test(p.legacyId) || !DOC_KINDS.has(p.kind)) { bind(base, counts()); return fail("m4.report.unsafe"); }
       const now = selection.get(tuple(p.legacyId, p.kind));
-      if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
+      const to = now ? [] : [...new Set([...selection.values()].filter((d) => d.sha256 === p.sha256 && d.legacyId !== p.legacyId).map((d) => d.legacyId))]
+        .sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+      if (!now && to.length > 0) moved.push({ legacyId: p.legacyId, kind: p.kind, to });
+      else if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
       else if (now.sha256 !== p.sha256) changed.push({ legacyId: p.legacyId, kind: p.kind });
     }
     const order = (a: { legacyId: string; kind: string }, b: { legacyId: string; kind: string }) => (a.legacyId.length - b.legacyId.length || (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0)) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
-    changed.sort(order); gone.sort(order);
+    changed.sort(order); gone.sort(order); moved.sort(order);
   }
   if (!await target.stillHeld()) { bind(base, counts()); return fail("m4.writerLost"); }
   const walked = counts();
-  const result: DocPromotionCounts = ended && !bounded ? { ...walked, sincePromoted: { changed: changed.length, gone: gone.length } } : walked;
-  const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";
+  const result: DocPromotionCounts = ended && !bounded ? { ...walked, sincePromoted: { changed: changed.length, gone: gone.length, moved: moved.length } } : walked;
+  const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";
   bind(base, result);
-  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "docpromote", at: deps.now().toISOString(), ...base, ...result, sincePromoted: { changed, gone } });
+  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "docpromote", at: deps.now().toISOString(), ...base, ...result, sincePromoted: { changed, gone, moved } });
   publish(status);
   deps.log(`docpromote selected=${result.selected} handled=${result.handled} ${DOC_PROMOTION_RULES.map((r) => `${r}=${rules[r]}`).join(" ")} bounded=${bounded}`);
-  deps.log(`docpromote sincePromoted changed=${changed.length} gone=${gone.length}`);
+  deps.log(`docpromote sincePromoted changed=${changed.length} gone=${gone.length} moved=${moved.length}`);
   deps.log(`m4 docpromote ${status} invocation=${env.M4_INVOCATION} accepted=${accepted} generation=${generation} staged=${expected}`);
   return status === "ok" ? 0 : 3;
 }

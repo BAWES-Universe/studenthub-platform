@@ -1665,7 +1665,7 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
     assert.equal(await main(["docpromote"], h.deps), 0, h.err.join(" "));
     const r = promoteReceipt(a, h);
     assert.deepEqual([r.status, r.acceptedCopy, r.acceptedDoccheck, r.mirror, r.target], ["ok", a.accepted, a.doccheck, { generation: GENERATION_ID }, TARGET]);
-    assert.deepEqual({ ...r.docPromotion, rules: undefined }, { selected: 1, handled: 1, staged: a.staged, complete: true, bounded: false, rules: undefined, sincePromoted: { changed: 0, gone: 0 } });
+    assert.deepEqual({ ...r.docPromotion, rules: undefined }, { selected: 1, handled: 1, staged: a.staged, complete: true, bounded: false, rules: undefined, sincePromoted: { changed: 0, gone: 0, moved: 0 } });
     assert.equal(r.docPromotion!.rules.promoted, 1);
     assert.deepEqual(a.db.docPromoted, [[PERSON, "personal-photo", sha256(a.photo)]], "the staged bytes, read back from staging, reach the promotion");
     assert.equal(h.state.locked, false, "no refresh lock is taken");
@@ -1692,6 +1692,33 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 
+test("M-7: a staged file already promoted to another legacy candidate is held, never promoted to a second person, and the earlier copy is reported as moved", async () => {
+  const a = await acceptedCopy();
+  try {
+    // An earlier generation promoted this exact photo to legacy candidate 32; legacy now has it on 31's row only.
+    a.db.promotedDocs = [{ legacyId: "32", kind: "personal-photo", sha256: sha256(a.photo) }];
+    const h = promoteHarness(a);
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h);
+    assert.deepEqual([r.status, r.docPromotion!.complete, r.docPromotion!.handled, r.docPromotion!.rules.promoted, r.docPromotion!.rules.promotedElsewhere],
+      ["incomplete", false, 1, 0, 1], "held, not promoted; the walk is not complete");
+    assert.deepEqual(r.docPromotion!.sincePromoted, { changed: 0, gone: 0, moved: 1 });
+    assert.deepEqual(a.db.docPromoted, [], "nothing reaches the promotion: no second person gets the file");
+    const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
+    assert.deepEqual(report.sincePromoted, { changed: [], gone: [], moved: [{ legacyId: "32", kind: "personal-photo", to: ["31"] }] }, "the private report says where it went");
+    const everything = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
+    assert.ok(!everything.includes('"31"') && !everything.includes('"32"') && !everything.includes(sha256(a.photo)), "the receipt and log carry counts only");
+    assert.ok(h.out.includes("docpromote sincePromoted changed=0 gone=0 moved=1"));
+    cleanup(h);
+    // The same file promoted earlier to the same legacy candidate is not "elsewhere".
+    a.db.promotedDocs = [{ legacyId: "31", kind: "personal-photo", sha256: sha256(a.photo) }];
+    const same = promoteHarness(a);
+    assert.equal(await main(["docpromote"], same.deps), 0, same.err.join(" "));
+    assert.deepEqual([promoteReceipt(a, same).docPromotion!.rules.promoted, promoteReceipt(a, same).docPromotion!.rules.promotedElsewhere], [1, 0]);
+    cleanup(same);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
 test("M-7: docpromote reports documents an earlier run promoted that legacy has since changed or no longer has, counts only, keeps them, and ends incomplete", async () => {
   const a = await acceptedCopy();
   try {
@@ -1700,15 +1727,15 @@ test("M-7: docpromote reports documents an earlier run promoted that legacy has 
     const h = promoteHarness(a);
     assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
     const r = promoteReceipt(a, h);
-    assert.deepEqual([r.status, r.docPromotion!.complete, r.docPromotion!.sincePromoted], ["incomplete", true, { changed: 1, gone: 1 }]);
+    assert.deepEqual([r.status, r.docPromotion!.complete, r.docPromotion!.sincePromoted], ["incomplete", true, { changed: 1, gone: 1, moved: 0 }]);
     assert.equal(r.docPromotion!.rules.promoted, 1, "this run's own walk is unchanged");
-    assert.equal(h.calls.filter((c) => c === "promotedDocuments").length, 1, "read once, after the walk");
+    assert.equal(h.calls.filter((c) => c === "promotedDocuments").length, 2, "read before the walk (files promoted elsewhere) and once after it");
     const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
-    assert.deepEqual(report.sincePromoted, { changed: [{ legacyId: "31", kind: "personal-photo" }], gone: [{ legacyId: "32", kind: "resume" }] }, "the private report names them");
+    assert.deepEqual(report.sincePromoted, { changed: [{ legacyId: "31", kind: "personal-photo" }], gone: [{ legacyId: "32", kind: "resume" }], moved: [] }, "the private report names them");
     assert.ok(!JSON.stringify(report).includes("0a1b2c3d".repeat(8)), "the report carries no promoted digest");
     const everything = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
     assert.ok(!everything.includes('"31"') && !everything.includes('"32"') && !everything.includes("0a1b2c3d".repeat(8)), "the receipt and log carry counts only");
-    assert.ok(h.out.includes("docpromote sincePromoted changed=1 gone=1"));
+    assert.ok(h.out.includes("docpromote sincePromoted changed=1 gone=1 moved=0"));
     assert.ok(h.out.some((l) => l.startsWith("m4 docpromote incomplete ")));
     assert.equal(a.db.writer, null, "the writer lock is released");
     cleanup(h);

@@ -32,9 +32,9 @@ const mutations = [
   ["a person-held slot is compared as if it were promoted", "the receipt counts the two replaced files", REPLACED, cli,
     [["FROM legacy_document_promotions WHERE outcome = 'promoted'\"", "FROM legacy_document_promotions\""]]],
   ["a document legacy no longer selects is not reported", "every promoted document of the archived and the removed person is counted gone", DELETED, cli,
-    [["            if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            if (!now) { }\n            else if"]]],
+    [["            else if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            else if (!now) { }\n            else if"]]],
   ["a run with changed or gone documents ends ok", "nothing is pending, nothing is promoted, and the run ends incomplete", REPLACED, cli,
-    [['const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
   // The walk takes up only the pairs no promotion holds, so a changed file is never handed to the promotion.
   ["pending lists pairs already promoted", "nothing is pending, nothing is promoted, and the run ends incomplete", REPLACED, cli,
     [["            AND NOT EXISTS (SELECT 1 FROM legacy_document_promotions p WHERE p.principal_id = l.principal_id AND p.kind = d.kind)\n", ""]]],
@@ -48,8 +48,17 @@ const mutations = [
     [['return await readsBack(ports, bounds, key, approved) ? "unchanged" : "objectMismatch";', 'return await readsBack(ports, bounds, key, approved) ? "staged" : "objectMismatch";']]],
   // Receipts carry counts only; the private report names the documents.
   ["the receipt names the gone documents' legacy ids", "carries no legacy id or person", DELETED, cli,
-    [['const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
-      'const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
+      'const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
+  // A file legacy moved to another person (CLI fix after DOC_DELTA_OWNER): never promoted twice, reported as moved.
+  ["a file already promoted to another person is promoted again", "the moved civil ID front is held, not promoted into 5's empty slot, because it is already promoted to 4; the run ends incomplete", OWNER, cli,
+    [["                if (elsewhere(pair.legacyId, row.sha256)) {", "                if (false) {"]]],
+  ["the promoted files are not read before the walk", "the moved civil ID front is held, not promoted into 5's empty slot, because it is already promoted to 4; the run ends incomplete", OWNER, cli,
+    [["promotedTo.set(p.sha256, ids);", "void ids;"]]],
+  ["a moved copy is reported as gone", "the receipt counts one changed, one gone and two moved", OWNER, cli,
+    [["            if (!now && to.length > 0)\n                moved.push(", "            if (false)\n                moved.push("]]],
+  ["a moved copy does not name where it went", "the report names 6's resume as changed, 9's back as gone, and 4's front and 7's resume as moved, with the legacy id now holding each", OWNER, cli,
+    [["moved.push({ legacyId: p.legacyId, kind: p.kind, to });", "moved.push({ legacyId: p.legacyId, kind: p.kind, to: [] });"]]],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern of

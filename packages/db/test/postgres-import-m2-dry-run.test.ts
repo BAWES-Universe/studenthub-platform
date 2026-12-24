@@ -363,7 +363,7 @@ test("M-7 documents: after a complete doccheck, doccopy and docpromote, a later 
     for (const n of [0, 1, 7]) await linkAs(pool, principal(n), id(n));
     const first = await cycle();
     assert.deepEqual([first.check.exit, first.copy.exit, first.promote.exit, first.promote.receipt.status], [0, 0, 0, "ok"]);
-    assert.deepEqual([first.promote.receipt.docPromotion!.rules.promoted, first.promote.receipt.docPromotion!.sincePromoted], [5, { changed: 0, gone: 0 }]);
+    assert.deepEqual([first.promote.receipt.docPromotion!.rules.promoted, first.promote.receipt.docPromotion!.sincePromoted], [5, { changed: 0, gone: 0, moved: 0 }]);
     const liveBefore = new Map([...h.live.objects].map(([k, b]) => [k, Buffer.from(b)]));
     const recordsBefore = await promotions(pool);
 
@@ -386,10 +386,11 @@ test("M-7 documents: after a complete doccheck, doccopy and docpromote, a later 
     const p = second.promote.receipt.docPromotion!;
     assert.deepEqual([second.promote.exit, second.promote.receipt.status, p.complete, p.selected, p.handled, p.rules.promoted], [3, "incomplete", true, 4, 1, 1],
       "only 1's new photo is promoted; the run ends incomplete");
-    assert.deepEqual(p.sincePromoted, { changed: 1, gone: 2 });
+    assert.deepEqual(p.sincePromoted, { changed: 1, gone: 2, moved: 0 });
     assert.deepEqual(second.promote.report().sincePromoted, {
       changed: [{ legacyId: id(0), kind: "resume" }],
       gone: [{ legacyId: id(0), kind: "civil-id-back" }, { legacyId: id(7), kind: "personal-photo" }],
+      moved: [],
     }, "the private report names them by legacy id and kind");
     // Nothing promoted is replaced or removed: the records, the slots and every live object are kept as they were.
     const records = await promotions(pool);
@@ -404,7 +405,7 @@ test("M-7 documents: after a complete doccheck, doccopy and docpromote, a later 
     const rows = await promotionRows(pool), puts = h.live.log.puts.length;
     const third = await cycle();
     const q = third.promote.receipt.docPromotion!;
-    assert.deepEqual([third.promote.exit, q.handled, q.sincePromoted], [3, 0, { changed: 1, gone: 2 }]);
+    assert.deepEqual([third.promote.exit, q.handled, q.sincePromoted], [3, 0, { changed: 1, gone: 2, moved: 0 }]);
     assert.deepEqual(await promotionRows(pool), rows, "a third run changes no promotion, slot or document store row");
     assert.equal(h.live.log.puts.length, puts);
     for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) {
