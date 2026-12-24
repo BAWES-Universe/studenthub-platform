@@ -315,7 +315,8 @@ function harness(opts: HarnessOptions = {}): Harness {
     promotedDocuments: async () => {
       assert.equal(db.writer, me, "promoted documents are read under the writer lock");
       calls.push("promotedDocuments");
-      return (db.promotedDocs ?? []).map((d) => ({ principalId: d.principalId ?? PERSON, legacyId: d.legacyId, kind: d.kind, sha256: d.sha256 }));
+      const linkedTo = (legacyId: string) => [...db.docLinks].find(([, l]) => l === legacyId)?.[0] ?? null;
+      return (db.promotedDocs ?? []).map((d) => ({ principalId: d.principalId ?? PERSON, legacyId: d.legacyId, kind: d.kind, sha256: d.sha256, linkedTo: linkedTo(d.legacyId) }));
     },
     staffWorkReady: async () => db.staffWorkReady,
     staffMatcher: () => async (candidates, org) => {
@@ -509,6 +510,8 @@ function harness(opts: HarnessOptions = {}): Harness {
         if (out instanceof Error) throw out;
         db.docPromoted.push([principalId, staged.kind, createHash("sha256").update(bytes).digest("hex")]);
         if (out === "promoted" || out === "personHeld") db.docLedger.set(k, out);
+        // The ownership history sees what this journey promoted, as legacy_document_promotions would.
+        if (out === "promoted") (db.promotedDocs ??= []).push({ principalId, legacyId: staged.legacyId, kind: staged.kind, sha256: staged.sha256 });
         return out;
       },
       close: async () => { calls.push("docpromote.close"); },
@@ -1782,13 +1785,37 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
     assert.equal(await main(["docpromote"], again.deps), 0, again.err.join(" "));
     assert.deepEqual([promoteReceipt(a, again).docPromotion!.handled, a.db.docPromoted.length], [0, 1]);
     cleanup(again);
-    // A person who links later is picked up by the next run.
+    // The candidate relinked to another person later: the file already went to the first person, so the new person's
+    // pair is held, nothing is promoted a second time, and the earlier copy is reported moved.
     a.db.docLinks.set("principal-late", "31");
     a.db.docLinks.delete(PERSON);
     const late = promoteHarness(a);
-    assert.equal(await main(["docpromote"], late.deps), 0, late.err.join(" "));
-    assert.equal(promoteReceipt(a, late).docPromotion!.rules.promoted, 1);
+    assert.equal(await main(["docpromote"], late.deps), 3, late.err.join(" "));
+    const lr = promoteReceipt(a, late).docPromotion!;
+    assert.deepEqual([lr.rules.promoted, lr.rules.promotedElsewhere, lr.sincePromoted], [0, 1, { changed: 0, gone: 0, moved: 1 }]);
+    assert.equal(a.db.docPromoted.length, 1, "no second promotion");
     cleanup(late);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
+test("M-7: a promoted document whose candidate is now linked to another person, whose own slot is already filled, is reported moved though nothing is pending", async () => {
+  const a = await acceptedCopy();
+  try {
+    // 31's photo went to an earlier person; 31 is now linked to PERSON, who already holds a photo (nothing pending).
+    a.db.promotedDocs = [{ principalId: "earlier-person", legacyId: "31", kind: "personal-photo", sha256: sha256(a.photo) }];
+    a.db.docLedger.set(`${PERSON}/personal-photo`, "promoted");
+    const h = promoteHarness(a);
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h).docPromotion!;
+    assert.deepEqual([r.handled, r.rules.promoted, r.sincePromoted], [0, 0, { changed: 0, gone: 0, moved: 1 }]);
+    assert.deepEqual(a.db.docPromoted, [], "nothing is promoted");
+    cleanup(h);
+    // Unlinked, the same row is not reported moved (no one else holds the candidate).
+    a.db.docLinks.delete(PERSON);
+    const u = promoteHarness(a);
+    assert.equal(await main(["docpromote"], u.deps), 0, u.err.join(" "));
+    assert.deepEqual(promoteReceipt(a, u).docPromotion!.sincePromoted, { changed: 0, gone: 0, moved: 0 });
+    cleanup(u);
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 

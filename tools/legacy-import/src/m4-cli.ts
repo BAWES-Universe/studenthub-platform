@@ -647,7 +647,8 @@ export interface WriteTarget {
    */
   pendingDocPromotions(generation: string, limit: number, after?: { readonly principalId: string; readonly kind: string }): Promise<readonly PendingDocPromotion[]>;
   /** Every document an earlier run promoted (outcome promoted): legacy id, kind and the promoted bytes' sha256; on the writer session. */
-  promotedDocuments(): Promise<readonly { readonly principalId: string; readonly legacyId: string; readonly kind: string; readonly sha256: string }[]>;
+  /** Every promoted document, with the person its legacy candidate is linked to now (`linkedTo`, null when unlinked). */
+  promotedDocuments(): Promise<readonly { readonly principalId: string; readonly legacyId: string; readonly kind: string; readonly sha256: string; readonly linkedTo?: string | null }[]>;
   /** Re-checks, on the lock session itself, that it is alive and still holds the lock. */
   stillHeld(): Promise<boolean>;
   /** Whether the M-5 staff tables (0505, 0506, 0508, 0509) and the address key (0658) are migrated. */
@@ -1027,9 +1028,12 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     },
     promotedDocuments: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      const { rows } = await writer.query<{ principal_id: string; legacy_candidate_id: string; kind: string; sha256: string }>(
-        "SELECT principal_id, legacy_candidate_id, kind, sha256 FROM legacy_document_promotions WHERE outcome = 'promoted'");
-      return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, kind: r.kind, sha256: r.sha256 }));
+      // legacy_account_links is unique on legacy_candidate_id: at most one current person per promotion row.
+      const { rows } = await writer.query<{ principal_id: string; legacy_candidate_id: string; kind: string; sha256: string; linked_to: string | null }>(
+        `SELECT p.principal_id, p.legacy_candidate_id, p.kind, p.sha256, l.principal_id AS linked_to
+           FROM legacy_document_promotions p LEFT JOIN legacy_account_links l ON l.legacy_candidate_id = p.legacy_candidate_id
+          WHERE p.outcome = 'promoted'`);
+      return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, kind: r.kind, sha256: r.sha256, linkedTo: r.linked_to }));
     },
     stillHeld: async () => (writer ? writer.fence() : false),
     staffWorkReady: async () => {
@@ -2731,8 +2735,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         const row = staged.get(tuple(pair.legacyId, pair.kind));
         if (!row || !selection.has(tuple(pair.legacyId, pair.kind))) continue;
         if (Date.now() - startedAt >= maxMs) { bounded = true; break walk; }
-        // A held pair reads nothing from staging and promotes nothing, so it spends no document budget: a bounded re-run
-        // still reaches the pairs after it, and the hold stays open.
+        // A held pair reads nothing from staging and promotes nothing, so it spends no document budget: a re-run stopped by
+        // M4_DOCPROMOTE_MAX_DOCS still reaches the pairs after it, and the hold stays open. The M4_DOCPROMOTE_MAX_MS deadline
+        // is checked first and still applies to held pairs.
         if (elsewhere(pair.principalId, pair.legacyId, row.sha256)) { handled++; rules.promotedElsewhere++; open++; held.add(tuple(pair.legacyId, pair.kind)); continue; }
         if (spent >= maxDocs) { bounded = true; break walk; }
         // The promotion commits on the document store's own sessions, not on the writer session, so the
@@ -2778,11 +2783,19 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       if (!/^[1-9][0-9]{0,17}$/.test(p.legacyId) || !DOC_KINDS.has(p.kind)) { bind(base, counts()); return fail("m4.report.unsafe"); }
       const now = selection.get(tuple(p.legacyId, p.kind));
       // The selection's own index by digest (built before the walk): one lookup per promoted document, never a rescan.
-      if (!now && hasOther(selectedUnder.get(p.sha256), p.legacyId)) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
-      // The same legacy id and file, held for another person: legacy relinked its candidate. One set lookup.
-      else if (now && now.sha256 === p.sha256 && held.has(tuple(p.legacyId, p.kind))) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
+      const selectedElsewhere = hasOther(selectedUnder.get(p.sha256), p.legacyId);
+      // The candidate is linked to another person now. Their own slot may already be filled, so no pair of theirs is pending
+      // and nothing was held: the earlier copy is still reported (a swap of two candidates' links reports both).
+      const relinked = p.linkedTo != null && p.linkedTo !== p.principalId;
+      if (!now && selectedElsewhere) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
+      // The same legacy id and file, held for another person or linked to another person: legacy relinked its candidate.
+      else if (now && now.sha256 === p.sha256 && (held.has(tuple(p.legacyId, p.kind)) || relinked)) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
       else if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
-      else if (now.sha256 !== p.sha256) changed.push({ legacyId: p.legacyId, kind: p.kind });
+      else if (now.sha256 !== p.sha256) {
+        changed.push({ legacyId: p.legacyId, kind: p.kind });
+        // Other bytes now fill this slot and the earlier file is selected under another legacy id: changed and moved both.
+        if (selectedElsewhere) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
+      }
     }
     const order = (a: { legacyId: string; kind: string }, b: { legacyId: string; kind: string }) => (a.legacyId.length - b.legacyId.length || (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0)) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
     changed.sort(order); gone.sort(order); moved.sort(order);

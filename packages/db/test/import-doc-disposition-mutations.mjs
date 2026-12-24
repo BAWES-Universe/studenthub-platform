@@ -72,9 +72,9 @@ const mutations = [
     [["            AND NOT EXISTS (SELECT 1 FROM legacy_document_promotions p WHERE p.principal_id = l.principal_id AND p.kind = d.kind)\n", ""]]],
   // A person-held slot is never compared.
   ["a person-held slot is compared as if it were promoted", "only 8's promoted photo is counted changed; 3's held slot is not compared", HELD, cli,
-    [["FROM legacy_document_promotions WHERE outcome = 'promoted'\"", "FROM legacy_document_promotions\""]]],
+    [["          WHERE p.outcome = 'promoted'`);", "`);"]]],
   ["a replaced file is not compared by its bytes", "only 8's promoted photo is counted changed; 3's held slot is not compared", HELD, cli,
-    [["            else if (now.sha256 !== p.sha256)\n                changed.push({ legacyId: p.legacyId, kind: p.kind });\n", ""]]],
+    [["            else if (now.sha256 !== p.sha256) {\n                changed.push({ legacyId: p.legacyId, kind: p.kind });\n", "            else if (now.sha256 !== p.sha256) {\n"]]],
   // Receipts carry counts only.
   ["the receipt names the gone documents' legacy ids", "carries no legacy id or person", GONE, cli,
     [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
