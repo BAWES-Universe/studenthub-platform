@@ -204,6 +204,7 @@
     "dist/packages/db/test/postgres-import-m5-candidate-dry-run.test.js",
     "dist/packages/db/test/postgres-import-m5-pay-dry-run.test.js",
     "dist/packages/db/test/postgres-import-m5-staff-dry-run.test.js",
+    "dist/packages/db/test/postgres-import-m6-baseline.test.js",
     "dist/packages/db/test/postgres-import-promote-restart.test.js",
     "dist/packages/db/test/postgres-import-recruit-chain-dry-run.test.js",
     "dist/packages/db/test/postgres-import-recruit-chain-restart.test.js",
