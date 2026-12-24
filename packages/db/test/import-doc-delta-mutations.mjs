@@ -63,7 +63,7 @@ const mutations = [
   ["a relinked candidate's earlier copy is not reported", "the relinked candidate's file is held for the new person and the earlier copy is counted moved", RELINK, cli,
     [["else if (now && now.sha256 === p.sha256 && (held.has(tuple(p.legacyId, p.kind)) || relinked))", "else if (now && now.sha256 === p.sha256 && relinked && false)"]]],
   ["the promotion step takes no digest lock", "the promotion waits on the digest's lock", HANDOFF, store,
-    [["    await sql.query(\"SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))\", [sha256]);\n", ""]]],
+    [["FROM (SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))) AS locked", "FROM (SELECT $1::text) AS locked"]]],
   ["the promotion step promotes a file another person has", "one person gets the file; the other is answered promotedElsewhere", HANDOFF, store,
     [["LIMIT 1`, [sha256, principalId])).rowCount === 1;", "LIMIT 1`, [sha256, principalId])).rowCount === -1;"]]],
   ["the selection's own twins are not compared", "two objects with the same bytes pass doccheck, but the run promotes the file to neither person", "DOC_DELTA_TWIN", cli,

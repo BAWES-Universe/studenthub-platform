@@ -174,9 +174,14 @@ export class LegacyDocumentPromotion {
 }
 
 // One file, one person: under a lock keyed by the digest (held to this transaction's end), whether
-// the ledger already has these bytes promoted to anyone else. One index probe (0666).
+// the ledger already has these bytes promoted to anyone else. One index probe (0666). The probe must
+// see a promotion committed while this transaction waited on the lock, which only READ COMMITTED gives
+// (a REPEATABLE READ or SERIALIZABLE snapshot was taken at the transaction's first statement, before
+// the wait). A session configured otherwise fails closed: nothing is promoted or recorded.
 async function promotedToOther(sql: PartitionSql, principalId: string, sha256: string): Promise<boolean> {
-  await sql.query("SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))", [sha256]);
+  const { rows } = await sql.query(`SELECT current_setting('transaction_isolation') AS level
+     FROM (SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))) AS locked`, [sha256]);
+  if (rows[0]?.level !== 'read committed') throw new DocumentPromotionError();
   return (await sql.query(`SELECT 1 FROM legacy_document_promotions
      WHERE sha256 = $1 AND outcome = 'promoted' AND principal_id <> $2 LIMIT 1`, [sha256, principalId])).rowCount === 1;
 }
