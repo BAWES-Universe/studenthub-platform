@@ -292,7 +292,7 @@ async function seeded(t: TestContext, label: string): Promise<Db> {
   for (const [legacyId, id] of Object.entries(PEOPLE)) {
     await pool.query("INSERT INTO principals (id, email) VALUES ($1, $2)", [id, `${id}@example.invalid`]);
     await pool.query("INSERT INTO grants (principal_id, org_id, role, scope) VALUES ($1, $2, 'candidate', 'self')", [id, OPERATOR]);
-    await map("candidate", legacyId, "person", id);
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'legacy_login')", [id, legacyId, "e".repeat(64)]);
   }
   await pool.query("INSERT INTO principals (id, email) VALUES ($1, $2)", [RECRUITER.id, RECRUITER.email]);
   await pool.query("INSERT INTO principal_email_verifications (principal_id, email, verified, source) VALUES ($1, principal_email_key($2), true, 'oidc')", [RECRUITER.id, RECRUITER.email]);

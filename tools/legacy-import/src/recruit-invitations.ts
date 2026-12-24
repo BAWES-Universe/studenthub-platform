@@ -13,7 +13,7 @@
 // - Times are legacy's own, as Asia/Kuwait instants: created from `invitation_created_at` (required), seen from
 //   `invitation_app_seen_at` where set, and an answer (accepted or declined) from `invitation_updated_at`, the only
 //   answer time legacy has. A required time that is missing or malformed holds the row (`bad_timestamp`).
-// - The person comes through the M-1 person map; the request must be one this run accepted (the R1 plan), and its
+// - The person comes through the sign-in link (`legacy_account_links`); the request must be one this run accepted (the R1 plan), and its
 //   digest goes with the row so the store binds the invitation to that exact request.
 // - Every member of a group that would be one invitation (the same request and person) is held
 //   (`duplicate_invitation`), and no member wins by date; a row whose own ref is unusable or shared counts too.
@@ -71,9 +71,10 @@ export async function readRecruitInvitationSources(reader: LegacyReader): Promis
 
 /** Legacy candidate id to the platform person (principal). */
 export type InvitationPersonMap = ReadonlyMap<string, string>;
-/** The M-1 person map: one platform person per legacy candidate. */
-export const INVITATION_PERSON_MAP_SQL = `SELECT legacy_id, platform_id AS principal_id FROM legacy_id_maps
-  WHERE legacy_table = 'candidate' AND entity = 'person' AND legacy_id = ANY($1::text[]) ORDER BY legacy_id`;
+/** A legacy candidate maps to a principal only through `legacy_account_links`, the link the person made by signing in (or staff made),
+ * one per candidate and one per principal (0215), as M-5 does. M-1's `person_snapshot` map names the legacy id, not a person. */
+export const INVITATION_PERSON_MAP_SQL = `SELECT legacy_candidate_id AS legacy_id, principal_id FROM legacy_account_links
+  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id`;
 /** The requests this run accepted: legacy uuid to the digest the R1 plan wrote. */
 export type InvitationParents = ReadonlyMap<string, string>;
 
@@ -98,7 +99,7 @@ export type InvitationIssueCode = "duplicate_ref"
   | "bad_subject"
   /** A request this run did not accept (absent, refused or held in the R1 plan). */
   | "no_request"
-  /** A candidate the M-1 person map does not hold. */
+  /** A candidate with no sign-in link (`legacy_account_links`). */
   | "no_person"
   /** One of several invitations of the same person to the same request: all are held. */
   | "duplicate_invitation"
