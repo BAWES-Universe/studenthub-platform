@@ -87,10 +87,10 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   const admin = new pg.Client({ connectionString: at("postgres") });
   try {
     await admin.connect();
-    try { await admin.query(`CREATE DATABASE "${name}"`); } finally { await admin.end(); }
     // `onCreated`: positive evidence for a supervisor that this run's CREATE committed, so the database is the run's. It is
-    // called once, right after the commit, before anything else can fail.
-    onCreated?.(name);
+    // called once, as soon as the CREATE's answer arrives (before the admin connection's close, a round trip a kill could
+    // land in), and before anything else can fail.
+    try { await admin.query(`CREATE DATABASE "${name}"`); onCreated?.(name); } finally { await admin.end(); }
   } catch (error) {
     if ((error as { code?: unknown } | undefined)?.code === "42P04") notOurs = true;
     throw error;
