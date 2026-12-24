@@ -101,7 +101,8 @@ interface FakeDb {
   /** The target's latest-write stamp (0665), as `recordWrite` leaves it. */
   lastWrite?: { invocation: string; status: string } | null;
   /** Documents earlier runs promoted, as `promotedDocuments` reads them (M-7). */
-  promotedDocs?: { legacyId: string; kind: string; sha256: string }[];
+  /** Earlier promotions; principalId defaults to PERSON, the person the accepted copy's pairs are linked to. */
+  promotedDocs?: { principalId?: string; legacyId: string; kind: string; sha256: string }[];
   /** The legacy candidate ids of the staged contact rows, as `stagedContactIds` reads them (M-7). */
   stagedIds?: string[];
   /** M-7 dispositions: `principal@org` pairs that are operator admins. */
@@ -314,7 +315,7 @@ function harness(opts: HarnessOptions = {}): Harness {
     promotedDocuments: async () => {
       assert.equal(db.writer, me, "promoted documents are read under the writer lock");
       calls.push("promotedDocuments");
-      return db.promotedDocs ?? [];
+      return (db.promotedDocs ?? []).map((d) => ({ principalId: d.principalId ?? PERSON, legacyId: d.legacyId, kind: d.kind, sha256: d.sha256 }));
     },
     staffWorkReady: async () => db.staffWorkReady,
     staffMatcher: () => async (candidates, org) => {
@@ -1797,6 +1798,40 @@ test("M-7: a staged file already promoted to another legacy candidate is held, n
     assert.equal(await main(["docpromote"], same.deps), 0, same.err.join(" "));
     assert.deepEqual([promoteReceipt(a, same).docPromotion!.rules.promoted, promoteReceipt(a, same).docPromotion!.rules.promotedElsewhere], [1, 0]);
     cleanup(same);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
+test("M-7: a file already promoted to another person under the same legacy id (legacy relinked its candidate) is held and reported moved", async () => {
+  const a = await acceptedCopy();
+  try {
+    // An earlier generation promoted 31's exact photo to another person; legacy has since relinked 31 to PERSON.
+    a.db.promotedDocs = [{ principalId: "earlier-person", legacyId: "31", kind: "personal-photo", sha256: sha256(a.photo) }];
+    const h = promoteHarness(a);
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h);
+    assert.deepEqual([r.status, r.docPromotion!.rules.promoted, r.docPromotion!.rules.promotedElsewhere], ["incomplete", 0, 1], "held, not promoted");
+    assert.deepEqual(r.docPromotion!.sincePromoted, { changed: 0, gone: 0, moved: 1 });
+    assert.deepEqual(a.db.docPromoted, [], "no second person gets the file");
+    const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
+    assert.deepEqual(report.sincePromoted, { changed: [], gone: [], moved: [{ legacyId: "31", kind: "personal-photo", to: 0 }], movedTo: [["31"]] },
+      "the earlier copy is reported moved, to the same legacy id: its candidate now links to someone else");
+    assert.ok(![JSON.stringify(r), h.out.join("\n")].join("\n").includes("earlier-person"), "no person in the receipt or log");
+    cleanup(h);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
+test("M-7: a held pair spends no document budget, so a bounded run still reaches the pairs after it", async () => {
+  const a = await acceptedCopy(true);
+  try {
+    // The photo (first in C order) is held: its bytes were promoted to legacy candidate 32. The resume after it is clean.
+    a.db.promotedDocs = [{ legacyId: "32", kind: "personal-photo", sha256: sha256(a.photo) }];
+    const h = promoteHarness(a, { env: { M4_DOCPROMOTE_MAX_DOCS: "1" } });
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h);
+    assert.deepEqual([r.docPromotion!.bounded, r.docPromotion!.handled, r.docPromotion!.rules.promotedElsewhere, r.docPromotion!.rules.promoted, r.docPromotion!.complete],
+      [false, 2, 1, 1, false], "the resume is promoted within the bound of 1; the held photo keeps the run incomplete");
+    assert.deepEqual(a.db.docPromoted.map((x) => x[1]), ["resume"]);
+    cleanup(h);
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 

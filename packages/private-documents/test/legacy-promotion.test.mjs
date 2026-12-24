@@ -11,7 +11,7 @@ import {CandidateDocuments} from '../../../dist/packages/private-documents/src/c
 const {LegacyDocumentPromotion,DocumentPromotionError,promotionIds}=await import(process.env.PROMO_MODULE??'../../../dist/packages/private-documents/src/legacy-promotion.js');
 import {InMemoryAuthzStore} from '../../../dist/packages/contracts/src/index.js';
 import {createIdempotencyKey} from '../../../dist/packages/idempotency-contract/src/index.js';
-import {png} from './candidate-fixtures.mjs';
+import {png,uniquePng} from './candidate-fixtures.mjs';
 const url=process.env.DATABASE_URL;
 const unavailable={skip:!url?'requires configured scratch PostgreSQL':false};
 const ORG='org-a';
@@ -31,7 +31,8 @@ function liveBucket(){
  }};
 }
 /** A linked person with one staged document of `kind`. */
-async function rig({kind='personal-photo',bytes=png(Math.floor(Math.random()*200)),link=true}={}){
+// Each rig stages its own bytes: the promotion holds a file another person already has (0666), and this suite shares its database across runs.
+async function rig({kind='personal-photo',bytes=uniquePng(),link=true}={}){
  const principal=`p-${randomUUID()}`,legacyId=String(nextLegacy++),generation=randomUUID();
  await pool.query('INSERT INTO principals (id) VALUES ($1)',[principal]);
  if(link)await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1,$2,$3,'staff')",[principal,legacyId,'a'.repeat(64)]);
@@ -105,7 +106,7 @@ test('PROMO-02 a slot the person ever held is never refilled: active, cleared, o
  assert.equal(await promotion(bucket).promote(c.principal,c.staged,c.bytes,binding),'alreadyPromoted');
  assert.ok(mine.id);
  // Another kind of the same person is still empty and is promoted.
- const resumeBytes=(await import('./candidate-fixtures.mjs')).pdf();
+ const resumeBytes=(await import('./candidate-fixtures.mjs')).uniquePdf();
  const digest=sha(resumeBytes),gen=randomUUID();
  const resume={legacyId:c.legacyId,kind:'resume',generation:gen,mime:'application/pdf',size:resumeBytes.length,sha256:digest,objectKey:`legacy-import/${gen}/${c.legacyId}/resume/${digest}`};
  await pool.query(`INSERT INTO legacy_candidate_documents (legacy_candidate_id, kind, generation, mime, size, sha256, object_key, doccheck_invocation, copy_invocation)
@@ -134,8 +135,8 @@ test('PROMO-04 the link, the staged row and the bytes are rechecked; nothing is 
  const r=await rig(),other=png(251),od=sha(other);
  const forged={...r.staged,size:other.length,sha256:od,objectKey:`legacy-import/${r.staged.generation}/${r.legacyId}/personal-photo/${od}`};
  assert.equal(await promotion(bucket).promote(r.principal,forged,other,binding),'stagedChanged');
- // Bytes that are not the staged row's never reach a transaction.
- await assert.rejects(promotion(bucket).promote(r.principal,r.staged,png(252),binding),DocumentPromotionError);
+ // Bytes that are not the staged row's (the same size, other bytes) never reach a transaction.
+ await assert.rejects(promotion(bucket).promote(r.principal,r.staged,uniquePng(),binding),DocumentPromotionError);
  await assert.rejects(promotion(bucket).promote(r.principal,{...r.staged,objectKey:'legacy-import/elsewhere'},r.bytes,binding),DocumentPromotionError);
  // A principal id the document store cannot own is reported, not a failure that stops the walk.
  assert.equal(await promotion(bucket).promote('admin@example.test',r.staged,r.bytes,binding),'ineligible');
@@ -217,4 +218,15 @@ test('PROMO-08 the promotion destination is bound once on the staging marker, ap
   await fails('UPDATE legacy_import_target SET promotion_account=NULL, promotion_bucket=NULL, promotion_org=NULL',[],/set once/);
   await c.query('UPDATE legacy_import_target SET set_at=now()');
  }finally{await c.query('ROLLBACK').catch(()=>{});c.release();}
+});
+
+test('PROMO-08 a file another person already has promoted is answered promotedElsewhere: nothing recorded, no document, no object written',unavailable,async()=>{
+ const first=await rig(),bucket=liveBucket();
+ assert.equal(await promotion(bucket).promote(first.principal,first.staged,first.bytes,binding),'promoted');
+ const second=await rig({bytes:first.bytes}),puts=bucket.log.puts.length;
+ assert.equal(await promotion(bucket).promote(second.principal,second.staged,second.bytes,binding),'promotedElsewhere');
+ assert.deepEqual(await ledger(second.principal),[],'nothing recorded for the second person');
+ assert.deepEqual((await stateOf(second.principal))?.state?.documents??[],[],'no document');
+ assert.equal(bucket.log.puts.length,puts,'no object written');
+ assert.equal(await promotion(bucket).promote(first.principal,first.staged,first.bytes,binding),'alreadyPromoted','the first person is unchanged');
 });
