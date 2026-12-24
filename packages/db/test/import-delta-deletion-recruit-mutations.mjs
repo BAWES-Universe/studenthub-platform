@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { reapGroup } from "./helpers/owned-run-database.mjs";
-import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // M-7 deltas and deletions for `m4 recruit` and `m4 staffwork` (a characterization of today's CLI): each mutation
 // rewrites one built module in place (the recruit import store, the recruit chain, the jobs planner, the staff
@@ -136,6 +136,8 @@ async function stop(signal) {
       for (const file of found.restored) process.stdout.write(`RESTORED ${path.basename(file)} after copy ${copy.scope}\n`);
     } catch (error) { failures.push(`copy ${copy.scope}: ${error.message}`); }
   }
+  try { await quiesceRuns(() => [...state.groups].filter((group) => { try { process.kill(-group, 0); return true; } catch { return false; } }), () => [...state.tokens]); }
+  catch (error) { failures.push(`quiesce of this harness's run groups: ${error.message}`); }
   for (const group of [...state.groups]) { try { await reapGroup(group); } catch (error) { failures.push(`reap of group ${group}: ${error.message}`); } }
   for (const token of [...state.tokens]) { try { await sweep(token); } catch (error) { failures.push(`sweep of ${token}: ${error.message}`); } }
   // The ownership control's fixtures, by their exact names (it created each one itself). A fixture CREATE may still be in
@@ -335,6 +337,9 @@ async function dropNeighbours(names, conns) {
  * it ended. Throws if anything is left.
  */
 async function cleanupCopy(pid, copy) {
+  // Whatever ended the copy, groups may still run under its scope: stop them where nothing their runs made is unrecorded
+  // before any is killed (a kill between a CREATE's commit and its record leaves a database the sweep must refuse).
+  await quiesceRuns(() => [...scopeGroups(copy.scope)], () => tokensUnder(copy.scope));
   // A group id is killed only while a live member of it still carries the copy's scope (read from /proc): the copy's own
   // group may already be gone, and an announced group the copy reaped itself may have had its id reused by something else.
   if (scopeGroups(copy.scope).has(pid)) await reapGroup(pid);
@@ -391,10 +396,20 @@ function scopeGroups(scope) {
  * group is killed with SIGKILL; either way it is reaped before this resolves. A timeout sets `error`, so it never counts
  * as a kill.
  */
-function runGroup(args, env, timeoutMs, copy) {
+function runGroup(args, env, timeoutMs, copy, tokens) {
   checkpoint();
-  return new Promise((resolve, reject) => {
+  let killNow;
+  const running = new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    // The one deliberate kill (the timeout, or `running.kill()`): first bring the group, or every group under the copy's
+    // scope, to a point where nothing its runs made is left unrecorded (quiesceGroup), then SIGKILL it.
+    let killing;
+    killNow = () => killing ??= (async () => {
+      timedOut = true;
+      if (child.pid === undefined) return;
+      try { await quiesceRuns(copy ? () => [...scopeGroups(copy.scope)] : () => [child.pid], tokens); } catch { /* the sweep still refuses anything left unrecorded */ }
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+    })();
     if (child.pid !== undefined) {
       state.groups.add(child.pid);
       if (copy) state.copies.set(child.pid, { ...copy, groups: new Set(), neighbours: new Set(), conns: new Map(), fixtures: new Set(), fixtureConns: new Map() });
@@ -418,7 +433,7 @@ function runGroup(args, env, timeoutMs, copy) {
       for (const [, app, pid] of lines.matchAll(/^NEIGHBOURAPP ([a-z0-9_]+) ([0-9]+)$/gm)) if (NEIGHBOUR_APP.test(app)) registered?.conns.set(app, Number(pid));
     });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
-    const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ } }, timeoutMs);
+    const timer = setTimeout(() => { void killNow(); }, timeoutMs);
     child.on("error", (error) => { spawnError = error; });
     child.on("close", (status, signal) => {
       clearTimeout(timer);
@@ -431,6 +446,16 @@ function runGroup(args, env, timeoutMs, copy) {
       else reapGroup(child.pid).then(() => done(), reject);
     });
   });
+  running.kill = () => killNow?.();
+  return running;
+}
+/** The tokens of every run under a copy's scope, from the ledgers in the shared ledger directory. */
+const tokensUnder = (scope) => readdirSync(LEDGER_DIR).filter((e) => e.endsWith(".ledger")).map((e) => e.slice(0, -".ledger".length)).filter((t) => t.startsWith(scope) && TOKEN.test(t));
+/** quiesceGroup for `groups` (a function returning the live ones) and the runs `tokens()` names. */
+async function quiesceRuns(groups, tokens) {
+  const client = admin(); await client.connect();
+  try { return await quiesceGroup(groups, client, { prefixes: () => tokens().map((t) => `rdlt_${t}_`), ledgers: () => tokens().map((t) => readLedger(t)) }); }
+  finally { await client.end().catch(() => undefined); }
 }
 const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
 /** Every module a copy of this harness could mutate. */
@@ -440,7 +465,7 @@ function runCopy(scope, env, timeoutMs) {
   const files = copyFiles();
   const base = { ...process.env };
   delete base.RDELTA_MUT_INTERRUPT; delete base.RDELTA_MUT_SIGNAL; delete base.RDELTA_MUT_NEST; delete base.RDELTA_MUT_HOLD;
-  return runGroup([fileURLToPath(import.meta.url)], { ...base, RDELTA_MUT_SCOPE: scope, ...env }, timeoutMs, { scope, files, bytes: files.map((f) => readFileSync(f, "utf8")) });
+  return runGroup([fileURLToPath(import.meta.url)], { ...base, RDELTA_MUT_SCOPE: scope, ...env }, timeoutMs, { scope, files, bytes: files.map((f) => readFileSync(f, "utf8")) }, () => tokensUnder(scope));
 }
 /** One run of the suite, or of one journey, under a fresh token; swept in finally, whatever the run did. */
 async function run(pattern, timeoutMs = 300_000, onStart) {
@@ -449,7 +474,7 @@ async function run(pattern, timeoutMs = 300_000, onStart) {
   state.tokens.add(token);
   let result;
   try {
-    const running = runGroup(args(pattern), { ...process.env, RDELTA_RUN: token, RDELTA_LEDGER: ledgerOf(token), RDELTA_MUT_SCOPE: "", RDELTA_MUT_INTERRUPT: "" }, timeoutMs);
+    const running = runGroup(args(pattern), { ...process.env, RDELTA_RUN: token, RDELTA_LEDGER: ledgerOf(token), RDELTA_MUT_SCOPE: "", RDELTA_MUT_INTERRUPT: "" }, timeoutMs, undefined, () => [token]);
     if (INTERRUPT === "child" && !state.interrupted) {
       // The copy signals itself once this child's database exists, so the stop handler has a live group and a database to clean.
       let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
@@ -557,6 +582,35 @@ async function checks() {
   assert.equal(hung.dropped.length, 1, "the hanging run's own database was there, and the sweep dropped it");
   assert.ok(hung.dropped[0].startsWith(`rdlt_${hung.token}_rc_`), "the dropped database is the run's own");
   process.stdout.write(`CONTROL a hanging run is killed, reaped and swept: ${verdict(hung, "RDELTA_RC_NEW").split("\n")[0]}\n`);
+
+  // A kill between a CREATE's commit and its record: the suite is held in that window (RDELTA_RECORD_DELAY_MS) and the run
+  // is killed there. The kill must first let it write the record, so the sweep drops the database instead of refusing it.
+  {
+    process.env.RDELTA_RECORD_DELAY_MS = "1500";
+    let inWindow = false, held = [];
+    const result = await run("RDELTA_RC_NEW", 120_000, async (token, running) => {
+      let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
+      const client = admin(); await client.connect();
+      try {
+        while (!ended && !inWindow) {
+          const intents = readLedger(token).uncommitted;
+          held = intents.length ? (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname) : [];
+          inWindow = held.length > 0;
+          if (!inWindow) await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      } finally { await client.end(); }
+      if (inWindow) running.kill();
+    }).finally(() => { delete process.env.RDELTA_RECORD_DELAY_MS; });
+    assert.equal(inWindow, true, "the record window: the run was seen with a committed CREATE and no record yet");
+    assert.deepEqual([result.timedOut, result.signal], [true, "SIGKILL"], "the record window: the run was killed there");
+    // The sweep did not throw (run() would have): the held database was recorded before the kill. Whether the suite's own
+    // teardown dropped it in the moment it ran, or the sweep did, it is gone.
+    assert.ok(result.dropped.every((name) => held.includes(name)), "the record window: the sweep dropped only the held database, if anything");
+    const after = admin(); await after.connect();
+    try { assert.deepEqual((await after.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [held])).rows, [], "the record window: the held database is gone"); }
+    finally { await after.end(); }
+    process.stdout.write(`CONTROL a kill between a CREATE's commit and its record: the run recorded it first, and its sweep was clean (${result.dropped.length} dropped by the sweep)\n`);
+  }
 
   await neighbourControl();
   process.stdout.write("CONTROL the sweep spares another run's database, LIKE look-alikes and their idle sessions\n");
