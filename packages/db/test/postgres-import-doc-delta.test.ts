@@ -29,11 +29,18 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //   - DOC_DELTA_DELETED: a person is archived in legacy (`deleted = 1`) and another person's row is gone from legacy.
 //     Every document they had promoted is reported gone; every one stays live, in the person's slot, as promoted.
 //   - DOC_DELTA_OWNER: a document's file moves from one legacy candidate to another between generations. Moved into an
-//     empty slot of a linked person, it is promoted to that person while the earlier owner keeps their promoted copy, and
-//     both people's own document lists hold the same file; the earlier owner's copy is reported only as gone, which
-//     reads the same as a cleared column. Moved over the other person's promoted document, it is reported as changed for
-//     them and gone for the earlier owner, and promoted to no one. Claimed by both rows at once, it is held from both
-//     (`document.sharedObject`) and the earlier owner's copy is reported gone.
+//     empty slot of a linked person, it is held (`promotedElsewhere`), never promoted to that person, because the same
+//     file is already promoted to the earlier owner; the earlier owner's copy is reported as moved, with the legacy id
+//     that now holds it (private report only). Moved over the other person's promoted document, it is reported as
+//     changed for them and moved for the earlier owner, and promoted to no one. Claimed by both rows at once, it is held
+//     from both (`document.sharedObject`) and the earlier owner's copy is reported gone.
+//   - DOC_DELTA_TWIN: two legacy candidates name two objects holding identical bytes in one selection. Neither is promoted
+//     (`promotedElsewhere`); once one no longer names it, it is promoted to the other.
+//   - DOC_DELTA_RELINK: a legacy candidate whose document is promoted is relinked to another person. The same file under the
+//     same legacy id is held for the new person (`promotedElsewhere`) and the earlier copy is reported moved.
+//   - DOC_DELTA_HANDOFF: the promotion step itself, called as two runs past their CLI checks would (a run that lost the
+//     writer lock and its successor), promotes one file to at most one person: the second waits on the digest's lock and
+//     is answered `promotedElsewhere`.
 //   - DOC_DELTA_RERUN: after all of the above in one database, doccheck, doccopy and docpromote run again on the same
 //     generation with fresh invocation names: every row of every public table, the live bucket and the staging bucket are
 //     unchanged, and the report names the same documents.
@@ -316,7 +323,7 @@ test("DOC_DELTA_REPLACED: a promoted document whose file legacy replaces is repo
   // 3 uploaded a photo of their own on the new site before the first promotion: that slot is theirs.
   await asPerson(db, cli, 3, (own) => own.upload(B.own3));
   const first = await cli.cycle();
-  assert.deepEqual([first.promote.exit, first.p.rules.promoted, first.p.rules.personHeld, first.p.sincePromoted], [0, 4, 1, { changed: 0, gone: 0 }], "generation 1 promotes 0's three and 8's photo; 3's slot is held");
+  assert.deepEqual([first.promote.exit, first.p.rules.promoted, first.p.rules.personHeld, first.p.sincePromoted], [0, 4, 1, { changed: 0, gone: 0, moved: 0 }], "generation 1 promotes 0's three and 8's photo; 3's slot is held");
   const recordsBefore = await promotions(db.pool), slotsBefore = await slots(db.pool), liveBefore = cli.live.contents();
 
   // Generation 2: 0's photo object now holds other bytes under the same name; 0's resume column names a new object with
@@ -333,10 +340,10 @@ test("DOC_DELTA_REPLACED: a promoted document whose file legacy replaces is repo
     `${id(3)}|personal-photo|${sha256(B.photo3b)}`, `${id(8)}|personal-photo|${sha256(B.photo8)}`,
   ].sort(), "generation 2 stages legacy's new bytes in rows of its own");
   assert.deepEqual([second.copy.exit, second.copy.receipt.copy!.complete], [0, true], "the generation 2 copy completes");
-  assert.deepEqual(second.p.sincePromoted, { changed: 2, gone: 0 }, "the receipt counts the two replaced files");
+  assert.deepEqual(second.p.sincePromoted, { changed: 2, gone: 0, moved: 0 }, "the receipt counts the two replaced files");
   assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.complete, second.p.handled, second.p.rules.promoted],
     [3, "incomplete", true, 0, 0], "nothing is pending, nothing is promoted, and the run ends incomplete");
-  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(0, "personal-photo"), ref(0, "resume")], gone: [] },
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(0, "personal-photo"), ref(0, "resume")], gone: [], moved: [], movedTo: [] },
     "the private report names the replaced photo and resume; the renamed front with the same bytes and 3's held slot are not reported");
   assert.deepEqual(await promotions(db.pool), recordsBefore, "every promotion record is unchanged");
   assert.deepEqual(recordsBefore, [record(0, "civil-id-front", "promoted", B.front0), record(0, "personal-photo", "promoted", B.photo0), record(0, "resume", "promoted", B.cv0),
@@ -373,9 +380,9 @@ test("DOC_DELTA_DELETED: a person archived or removed in legacy after promotion 
   assert.deepEqual(cli.legacyReads.slice(readsBefore), [`candidate-profile-photos/${objectName("photo-8")}.png`, `candidate-profile-photos/${objectName("photo-8")}.png`],
     "only 8's object is read again, once by doccheck and once by doccopy");
   assert.deepEqual(await stagedRows(db.pool, g2), [`${id(8)}|personal-photo|${sha256(B.photo8)}`], "generation 2 stages 8's photo only");
-  assert.deepEqual(second.p.sincePromoted, { changed: 0, gone: 3 }, "every promoted document of the archived and the removed person is counted gone");
+  assert.deepEqual(second.p.sincePromoted, { changed: 0, gone: 3, moved: 0 }, "every promoted document of the archived and the removed person is counted gone");
   assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.handled], [3, "incomplete", 0], "nothing is promoted and the run ends incomplete");
-  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [], gone: [ref(1, "personal-photo"), ref(2, "personal-photo"), ref(2, "resume")] },
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [], gone: [ref(1, "personal-photo"), ref(2, "personal-photo"), ref(2, "resume")], moved: [], movedTo: [] },
     "the private report names all three documents of the archived and the removed person");
   assert.deepEqual(await promotions(db.pool), recordsBefore, "every promotion record is kept, as promoted");
   assert.deepEqual(await slots(db.pool), slotsBefore, "every slot stays active");
@@ -385,7 +392,7 @@ test("DOC_DELTA_DELETED: a person archived or removed in legacy after promotion 
   noLeaks(cli, [1, 2, 8]);
 });
 
-test("DOC_DELTA_OWNER: a document whose file moves to another legacy candidate is promoted to the new owner's empty slot while the earlier owner keeps their copy, reported only as gone; over a promoted document it is changed and gone; claimed twice it is held", async (t) => {
+test("DOC_DELTA_OWNER: a document whose file moves to another legacy candidate is never promoted to the new owner (held promotedElsewhere) and the earlier owner's copy is reported as moved, naming the new owner; over a promoted document it is changed and moved; claimed twice it is held", async (t) => {
   const world = legacyWorld();
   for (const n of [4, 5, 6, 7, 9, 10]) world.add(n);
   world.put(4, "civil-id-front", "front-4", B.front4);
@@ -414,29 +421,113 @@ test("DOC_DELTA_OWNER: a document whose file moves to another legacy candidate i
   assert.deepEqual(await stagedRows(db.pool, g2), [
     `${id(10)}|personal-photo|${sha256(B.photo10)}`, `${id(5)}|civil-id-front|${sha256(B.front4)}`, `${id(5)}|personal-photo|${sha256(B.photo5)}`, `${id(6)}|resume|${sha256(B.cv7)}`,
   ].sort(), "generation 2 stages the moved files under their new owners' legacy ids");
-  assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.handled, second.p.rules.promoted], [3, "incomplete", 1, 1],
-    "the moved civil ID front is promoted into 5's empty slot; the run ends incomplete");
-  assert.deepEqual(second.p.sincePromoted, { changed: 1, gone: 3 }, "the receipt counts one changed and three gone");
+  assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.handled, second.p.rules.promoted, second.p.rules.promotedElsewhere], [3, "incomplete", 1, 0, 1],
+    "the moved civil ID front is held, not promoted into 5's empty slot, because it is already promoted to 4; the run ends incomplete");
+  assert.deepEqual(second.p.sincePromoted, { changed: 1, gone: 1, moved: 2 }, "the receipt counts one changed, one gone and two moved");
   assert.deepEqual(second.promote.report()!.sincePromoted, {
     changed: [ref(6, "resume")],
-    gone: [ref(4, "civil-id-front"), ref(7, "resume"), ref(9, "civil-id-back")],
-  }, "the report names 6's resume as changed and the earlier owners' copies as gone, as it would a cleared column: it does not say where they went");
+    gone: [ref(9, "civil-id-back")],
+    moved: [{ ...ref(4, "civil-id-front"), to: 0 }, { ...ref(7, "resume"), to: 1 }],
+    movedTo: [[id(5)], [id(6)]],
+  }, "the report names 6's resume as changed, 9's back as gone, and 4's front and 7's resume as moved, with the legacy id now holding each");
   assert.deepEqual(await promotions(db.pool), [
     record(10, "personal-photo", "promoted", B.photo10),
-    record(4, "civil-id-front", "promoted", B.front4), record(5, "civil-id-front", "promoted", B.front4), record(5, "personal-photo", "promoted", B.photo5),
+    record(4, "civil-id-front", "promoted", B.front4), record(5, "personal-photo", "promoted", B.photo5),
     record(6, "resume", "promoted", B.cv6), record(7, "resume", "promoted", B.cv7), record(9, "civil-id-back", "promoted", B.back9),
-  ].sort(), "4 and 5 now both hold a promoted record of the same civil ID front; 6 keeps their own resume; 7 and 9 keep theirs");
+  ].sort(), "no second promotion record of the civil ID front; 6 keeps their own resume; 7 and 9 keep theirs");
   assert.deepEqual(await slots(db.pool), [
-    `${principalOf(10)}|personal-photo|active`, `${principalOf(4)}|civil-id-front|active`, `${principalOf(5)}|civil-id-front|active`, `${principalOf(5)}|personal-photo|active`,
+    `${principalOf(10)}|personal-photo|active`, `${principalOf(4)}|civil-id-front|active`, `${principalOf(5)}|personal-photo|active`,
     `${principalOf(6)}|resume|active`, `${principalOf(7)}|resume|active`, `${principalOf(9)}|civil-id-back|active`,
-  ].sort(), "every slot is active");
-  assert.deepEqual(liveDigests(cli), [...liveBefore, sha256(B.front4)].sort(), "the live bucket keeps every earlier object and gains one more copy of 4's civil ID front, for 5; 7's resume is not copied to 6");
+  ].sort(), "5 gets no civil ID front slot");
+  assert.deepEqual(liveDigests(cli), liveBefore, "the live bucket gains no copy of 4's civil ID front");
   const mine = (n: number) => asPerson(db, cli, n, (own) => own.list());
-  assert.deepEqual([await mine(4), await mine(5)], [[`civil-id-front=${sha256(B.front4)}`], [`civil-id-front=${sha256(B.front4)}`, `personal-photo=${sha256(B.photo5)}`]],
-    "the earlier owner and the new owner both download the same civil ID front from their own documents");
+  assert.deepEqual([await mine(4), await mine(5)], [[`civil-id-front=${sha256(B.front4)}`], [`personal-photo=${sha256(B.photo5)}`]],
+    "only the earlier owner can download the civil ID front; the new owner cannot until it is disposed of");
   assert.deepEqual([await mine(6), await mine(7)], [[`resume=${sha256(B.cv6)}`], [`resume=${sha256(B.cv7)}`]], "6 still downloads their own resume and 7 still downloads the moved one");
   assert.deepEqual([await mine(9), await mine(10)], [[`civil-id-back=${sha256(B.back9)}`], [`personal-photo=${sha256(B.photo10)}`]], "the twice-claimed back stays with 9 only");
   noLeaks(cli, [4, 5, 6, 7, 9, 10]);
+});
+
+test("DOC_DELTA_TWIN: the same file under two legacy candidates in one selection (two objects, identical bytes) is promoted to neither, and to the one left once the other no longer names it", async (t) => {
+  const world = legacyWorld();
+  for (const n of [4, 5]) world.add(n);
+  world.put(4, "personal-photo", "photo-4", B.photo5);
+  world.put(5, "personal-photo", "photo-5", B.photo5);
+  const { db, cli } = await fresh(t, "ddtwin", world);
+  for (const n of [4, 5]) await link(db, n);
+  const first = await cli.cycle();
+  assert.deepEqual([first.check.receipt.documents!.rules["document.sharedObject"], first.p.handled, first.p.rules.promoted, first.p.rules.promotedElsewhere, first.promote.exit, first.promote.receipt.status],
+    [0, 2, 0, 2, 3, "incomplete"], "two objects with the same bytes pass doccheck, but the run promotes the file to neither person");
+  assert.deepEqual([await promotions(db.pool), await slots(db.pool), liveDigests(cli)], [[], [], []], "no record, no slot, no live object");
+  world.clear(5, "personal-photo");
+  cli.refresh();
+  const second = await cli.cycle();
+  assert.deepEqual([second.p.rules.promoted, second.p.rules.promotedElsewhere, second.promote.exit, second.p.sincePromoted], [1, 0, 0, { changed: 0, gone: 0, moved: 0 }],
+    "once only 4 names it, it is promoted to 4");
+  assert.deepEqual(await promotions(db.pool), [record(4, "personal-photo", "promoted", B.photo5)], "promoted to 4 only");
+  noLeaks(cli, [4, 5]);
+});
+
+test("DOC_DELTA_RELINK: a promoted document whose legacy candidate is relinked to another person is held for the new person, never promoted to them, and reported moved", async (t) => {
+  const world = legacyWorld();
+  world.add(4);
+  world.put(4, "personal-photo", "photo-4", B.photo5);
+  const { db, cli } = await fresh(t, "ddrelink", world);
+  await link(db, 4);
+  const first = await cli.cycle();
+  assert.deepEqual([first.promote.exit, first.p.rules.promoted], [0, 1], "generation 1 promotes 4's photo to 4's person");
+  // The platform relinks legacy candidate 4 to another person (14's principal). Same generation, same accepted copy.
+  await db.pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [principalOf(4)]);
+  await db.pool.query("INSERT INTO principals (id) VALUES ($1)", [principalOf(14)]);
+  await db.pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [principalOf(14), id(4), "a".repeat(64)]);
+  const stagingReads = cli.staging.log.reads.length;
+  const again = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: first.copy.invocation, M4_EXPECTED_STAGED: first.check.receipt.documents!.set! });
+  assert.equal(cli.staging.log.reads.length, stagingReads, "the CLI holds the pair before any staged read: it never reaches the promotion step");
+  const p = again.receipt.docPromotion!;
+  assert.deepEqual([again.exit, again.receipt.status, p.handled, p.rules.promoted, p.rules.promotedElsewhere, p.sincePromoted], [3, "incomplete", 1, 0, 1, { changed: 0, gone: 0, moved: 1 }],
+    "the relinked candidate's file is held for the new person and the earlier copy is counted moved");
+  assert.deepEqual(again.report()!.sincePromoted, { changed: [], gone: [], moved: [{ ...ref(4, "personal-photo"), to: 0 }], movedTo: [[id(4)]] },
+    "the private report names the earlier copy as moved, to the same legacy id");
+  assert.deepEqual(await promotions(db.pool), [record(4, "personal-photo", "promoted", B.photo5)], "no second promotion record");
+  const mine = (n: number) => asPerson(db, cli, n, (own) => own.list());
+  assert.deepEqual([await mine(4), await mine(14)], [[`personal-photo=${sha256(B.photo5)}`], []], "only the earlier person has the file");
+  noLeaks(cli, [4, 14]);
+});
+
+test("DOC_DELTA_HANDOFF: two promotions of one file to two people, as a run that lost the writer lock and its successor would make them, take turns on the digest's lock and promote it to one person only", async (t) => {
+  const world = legacyWorld();
+  for (const n of [4, 5]) world.add(n);
+  world.put(4, "personal-photo", "photo-4", B.photo5);
+  world.put(5, "personal-photo", "photo-5", B.photo5);
+  const { db, cli } = await fresh(t, "ddhandoff", world);
+  for (const n of [4, 5]) await link(db, n);
+  const first = await cli.cycle();
+  assert.deepEqual([first.p.rules.promoted, first.p.rules.promotedElsewhere], [0, 2], "the CLI holds both");
+  const staged = (await db.pool.query<{ id: string; kind: "personal-photo"; mime: string; size: string; sha256: string; object_key: string }>(
+    "SELECT legacy_candidate_id AS id, kind, mime, size, sha256, object_key FROM legacy_candidate_documents WHERE generation = $1", [cli.generation])).rows;
+  const row = (n: number) => { const r = staged.find((x) => x.id === id(n))!; return { legacyId: r.id, kind: r.kind, generation: cli.generation, mime: r.mime, size: Number(r.size), sha256: r.sha256, objectKey: r.object_key }; };
+  // Closed and released in this journey, before the database's own teardown ends its pool.
+  const partitions = new PostgresDocumentPartitions(db.own(db.url));
+  const promotion = new LegacyDocumentPromotion({ partitions, objects: cli.live.live, orgId: LIVE.org, now: () => Date.parse(NOW) });
+  const binding = { acceptedCopy: first.copy.invocation, invocation: randomUUID() };
+  // Another session holds the digest's lock, as an in-flight promotion of the same file would.
+  const other = await db.pool.connect();
+  try {
+    await other.query("BEGIN");
+    await other.query("SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))", [sha256(B.photo5)]);
+    let settled = false;
+    const toFour = promotion.promote(principalOf(4), row(4), B.photo5, binding).finally(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(settled, false, "the promotion waits on the digest's lock");
+    await other.query("COMMIT");
+    const toFive = promotion.promote(principalOf(5), row(5), B.photo5, { ...binding, invocation: randomUUID() });
+    const outcomes = [await toFour, await toFive];
+    assert.deepEqual(outcomes.slice().sort(), ["promoted", "promotedElsewhere"], "one person gets the file; the other is answered promotedElsewhere");
+    const winner = outcomes[0] === "promoted" ? 4 : 5;
+    assert.deepEqual(await promotions(db.pool), [record(winner, "personal-photo", "promoted", B.photo5)], "one promotion record; nothing recorded for the other");
+    assert.equal(await promotion.promote(principalOf(9 - winner), row(9 - winner), B.photo5, { ...binding, invocation: randomUUID() }), "promotedElsewhere", "and again on a retry");
+  } finally { await other.query("ROLLBACK").catch(() => {}); other.release(); await partitions.close(); }
+  noLeaks(cli, [4, 5]);
 });
 
 test("DOC_DELTA_RERUN: after replaced, deleted and moved documents, doccheck, doccopy and docpromote again on the same generation change no row, no object and no report entry", async (t) => {
@@ -457,7 +548,8 @@ test("DOC_DELTA_RERUN: after replaced, deleted and moved documents, doccheck, do
   world.clear(4, "civil-id-front"); world.put(5, "civil-id-front", "front-4");
   cli.refresh();
   const second = await cli.cycle();
-  assert.deepEqual([second.promote.exit, second.p.rules.promoted, second.p.sincePromoted], [3, 1, { changed: 1, gone: 2 }], "generation 2 promotes the moved front and reports the rest");
+  assert.deepEqual([second.promote.exit, second.p.rules.promoted, second.p.rules.promotedElsewhere, second.p.sincePromoted], [3, 0, 1, { changed: 1, gone: 1, moved: 1 }],
+    "generation 2 holds the moved front (already promoted to 4) and reports the rest");
   const report = second.promote.report()!.sincePromoted;
   const before = { rows: await exact(db.pool), live: cli.live.contents(), staging: cli.staging.contents(), livePuts: cli.live.log.puts.length, stagingPuts: cli.staging.log.puts.length };
 
@@ -465,8 +557,8 @@ test("DOC_DELTA_RERUN: after replaced, deleted and moved documents, doccheck, do
   assert.equal(third.check.receipt.mirror?.generation, second.check.receipt.mirror?.generation, "the same generation");
   assert.equal(third.check.receipt.documents!.set, second.check.receipt.documents!.set, "doccheck selects the same documents");
   assert.deepEqual([third.copy.exit, third.copy.receipt.copy!.complete, third.copy.receipt.copy!.staged], [0, true, second.copy.receipt.copy!.staged], "the rerun copy completes over the same staged set");
-  assert.deepEqual([third.promote.exit, third.promote.receipt.status, third.p.handled, third.p.rules.promoted, third.p.sincePromoted], [3, "incomplete", 0, 0, { changed: 1, gone: 2 }],
-    "the rerun promotes nothing and reports the same counts");
+  assert.deepEqual([third.promote.exit, third.promote.receipt.status, third.p.handled, third.p.rules.promoted, third.p.rules.promotedElsewhere, third.p.sincePromoted],
+    [3, "incomplete", 1, 0, 1, { changed: 1, gone: 1, moved: 1 }], "the rerun holds the moved front again, promotes nothing and reports the same counts");
   assert.deepEqual(third.promote.report()!.sincePromoted, report, "and names the same documents");
   const after = await exact(db.pool);
   assert.deepEqual(Object.keys(after), Object.keys(before.rows), "the same tables");
