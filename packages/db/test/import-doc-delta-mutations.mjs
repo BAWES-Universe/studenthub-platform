@@ -49,15 +49,15 @@ const store = built("packages/private-documents/src/legacy-promotion.js");
 const suiteUrl = built("packages/db/test/postgres-import-doc-delta.test.js");
 const suite = fileURLToPath(suiteUrl);
 const REPLACED = "DOC_DELTA_REPLACED", DELETED = "DOC_DELTA_DELETED", OWNER = "DOC_DELTA_OWNER", RERUN = "DOC_DELTA_RERUN";
-const RELINK = "DOC_DELTA_RELINK", HANDOFF = "DOC_DELTA_HANDOFF";
+const RELINK = "DOC_DELTA_RELINK", HANDOFF = "DOC_DELTA_HANDOFF", REFILL = "DOC_DELTA_REFILL", SWAP = "DOC_DELTA_SWAP", INELIGIBLE = "DOC_DELTA_INELIGIBLE";
 const HELD_EARLY = "the CLI holds the pair before any staged read: it never reaches the promotion step";
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
   // What docpromote reports about documents an earlier run promoted.
   ["a replaced file is not compared by its bytes", "the receipt counts the two replaced files", REPLACED, cli,
-    [["            else if (now.sha256 !== p.sha256)\n                changed.push({ legacyId: p.legacyId, kind: p.kind });\n", ""]]],
+    [["            else if (now.sha256 !== p.sha256) {\n                changed.push({ legacyId: p.legacyId, kind: p.kind });\n", "            else if (now.sha256 !== p.sha256) {\n"]]],
   ["a person-held slot is compared as if it were promoted", "the receipt counts the two replaced files", REPLACED, cli,
-    [["FROM legacy_document_promotions WHERE outcome = 'promoted'\"", "FROM legacy_document_promotions\""]]],
+    [["          WHERE p.outcome = 'promoted'`);", "`);"]]],
   ["a document legacy no longer selects is not reported", "every promoted document of the archived and the removed person is counted gone", DELETED, cli,
     [["            else if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            else if (!now) { }\n            else if"]]],
   ["a run with changed or gone documents ends ok", "nothing is pending, nothing is promoted, and the run ends incomplete", REPLACED, cli,
@@ -86,9 +86,9 @@ const mutations = [
   ["the CLI compares legacy ids only, not people", HELD_EARLY, RELINK, cli,
     [["hasOther(promotedTo.get(sha256), legacyId) || hasOther(promotedFor.get(sha256), principalId) ||", "hasOther(promotedTo.get(sha256), legacyId) ||"]]],
   ["a relinked candidate's earlier copy is not reported", "the relinked candidate's file is held for the new person and the earlier copy is counted moved", RELINK, cli,
-    [["else if (now && now.sha256 === p.sha256 && held.has(tuple(p.legacyId, p.kind)))", "else if (false)"]]],
+    [["else if (now && now.sha256 === p.sha256 && (held.has(tuple(p.legacyId, p.kind)) || relinked))", "else if (now && now.sha256 === p.sha256 && relinked && false)"]]],
   ["the promotion step takes no digest lock", "the promotion waits on the digest's lock", HANDOFF, store,
-    [["    await sql.query(\"SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))\", [sha256]);\n", ""]]],
+    [["FROM (SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))) AS locked", "FROM (SELECT $1::text) AS locked"]]],
   ["the promotion step promotes a file another person has", "one person gets the file; the other is answered promotedElsewhere", HANDOFF, store,
     [["LIMIT 1`, [sha256, principalId])).rowCount === 1;", "LIMIT 1`, [sha256, principalId])).rowCount === -1;"]]],
   ["the selection's own twins are not compared", "two objects with the same bytes pass doccheck, but the run promotes the file to neither person", "DOC_DELTA_TWIN", cli,
@@ -96,9 +96,18 @@ const mutations = [
   ["a bucket holding this id and others counts as this id's own", "two objects with the same bytes pass doccheck, but the run promotes the file to neither person", "DOC_DELTA_TWIN", cli,
     [["(ids.size > 1 || (ids.size === 1 && !ids.has(legacyId)))", "(ids.size === 1 && !ids.has(legacyId))"]]],
   ["a moved copy is reported as gone", "the receipt counts one changed, one gone and two moved", OWNER, cli,
-    [["if (!now && hasOther(selectedUnder.get(p.sha256), p.legacyId))", "if (false)"]]],
+    [["if (!now && selectedElsewhere)", "if (false)"]]],
   ["a moved copy's destination group is empty", "the report names 6's resume as changed, 9's back as gone, and 4's front and 7's resume as moved, with the legacy id now holding each", OWNER, cli,
     [["movedTo.push([...selectedUnder.get(sha256)].sort(byId));", "movedTo.push([]);"]]],
+  // A relink whose new person already has the slot (nothing pending, nothing held), and a slot refilled while its file moved.
+  ["a relink with nothing held is not reported", "the run ends incomplete with both earlier copies counted moved", SWAP, cli,
+    [["(held.has(tuple(p.legacyId, p.kind)) || relinked))", "held.has(tuple(p.legacyId, p.kind)))"]]],
+  ["the candidates' current links are not read", "the run ends incomplete with both earlier copies counted moved", SWAP, cli,
+    [["l.principal_id AS linked_to", "p.principal_id AS linked_to"]]],
+  ["a refilled slot's moved file is reported only as changed", "5's earlier photo is counted changed and moved", REFILL, cli,
+    [["                if (selectedElsewhere)\n                    moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });\n", ""]]],
+  ["an unownable principal is held open instead of settled ineligible", "the pair is settled ineligible, not held; the run is incomplete only for the moved earlier copy", INELIGIBLE, cli,
+    [["                if (!ownablePrincipal(pair.principalId)) {", "                if (false) {"]]],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern of
@@ -649,7 +658,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 7$/m);
+assert.match(baseline.stdout, /^# pass 10$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -704,7 +713,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 7$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 10$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} document delta mutations killed\n`);
 }
 main().catch((error) => {

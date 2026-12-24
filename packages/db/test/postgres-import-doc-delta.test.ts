@@ -38,6 +38,12 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //     (`promotedElsewhere`); once one no longer names it, it is promoted to the other.
 //   - DOC_DELTA_RELINK: a legacy candidate whose document is promoted is relinked to another person. The same file under the
 //     same legacy id is held for the new person (`promotedElsewhere`) and the earlier copy is reported moved.
+//   - DOC_DELTA_REFILL: a promoted file moves to another legacy candidate and its old slot is refilled with other bytes:
+//     the earlier copy is reported changed and moved, naming the new owner.
+//   - DOC_DELTA_SWAP: two candidates with promoted documents in both slots swap their links: nothing is pending, and both
+//     earlier copies are reported moved.
+//   - DOC_DELTA_INELIGIBLE: a promoted document's candidate is relinked to a principal the store cannot own: that pair is
+//     settled `ineligible` (no read), not held open, and the earlier copy is reported moved.
 //   - DOC_DELTA_HANDOFF: the promotion step itself, called as two runs past their CLI checks would (a run that lost the
 //     writer lock and its successor), promotes one file to at most one person: the second waits on the digest's lock and
 //     is answered `promotedElsewhere`.
@@ -506,6 +512,76 @@ test("DOC_DELTA_RELINK: a promoted document whose legacy candidate is relinked t
   const mine = (n: number) => asPerson(db, cli, n, (own) => own.list());
   assert.deepEqual([await mine(4), await mine(14)], [[`personal-photo=${sha256(B.photo5)}`], []], "only the earlier person has the file");
   noLeaks(cli, [4, 14]);
+});
+
+test("DOC_DELTA_REFILL: a promoted file that moves to another legacy candidate while its old slot is refilled with other bytes is reported both changed and moved, naming the new owner", async (t) => {
+  const world = legacyWorld();
+  for (const n of [5, 6]) world.add(n);
+  world.put(5, "personal-photo", "photo-5", B.photo5);
+  const { db, cli } = await fresh(t, "ddrefill", world);
+  for (const n of [5, 6]) await link(db, n);
+  const first = await cli.cycle();
+  assert.deepEqual([first.promote.exit, first.p.rules.promoted], [0, 1], "generation 1 promotes 5's photo to 5's person");
+  // Generation 2: 5's photo now sits on 6's row, and 5's row names a new photo.
+  world.put(6, "personal-photo", "photo-5");
+  world.put(5, "personal-photo", "photo-3", B.photo3);
+  cli.refresh();
+  const second = await cli.cycle();
+  assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.handled, second.p.rules.promoted, second.p.rules.promotedElsewhere], [3, "incomplete", 1, 0, 1],
+    "the moved photo is held for 6's person, and 5's new photo is not promoted over 5's promoted one");
+  assert.deepEqual(second.p.sincePromoted, { changed: 1, gone: 0, moved: 1 }, "5's earlier photo is counted changed and moved");
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(5, "personal-photo")], gone: [], moved: [{ ...ref(5, "personal-photo"), to: 0 }], movedTo: [[id(6)]] },
+    "the report names the legacy id now holding 5's earlier photo");
+  assert.deepEqual(await promotions(db.pool), [record(5, "personal-photo", "promoted", B.photo5)], "no second promotion record");
+  noLeaks(cli, [5, 6]);
+});
+
+test("DOC_DELTA_SWAP: two candidates whose promoted documents fill both slots swap their account links; nothing is pending, and both earlier copies are reported moved", async (t) => {
+  const world = legacyWorld();
+  for (const n of [4, 5]) world.add(n);
+  world.put(4, "personal-photo", "photo-4", B.photo3);
+  world.put(5, "personal-photo", "photo-5", B.photo5);
+  const { db, cli } = await fresh(t, "ddswap", world);
+  for (const n of [4, 5]) await link(db, n);
+  const first = await cli.cycle();
+  assert.deepEqual([first.promote.exit, first.p.rules.promoted], [0, 2], "generation 1 promotes each person's own photo");
+  // The platform swaps the two links: 4's legacy candidate to 5's person and back. Same generation, same accepted copy.
+  await db.pool.query("DELETE FROM legacy_account_links WHERE principal_id = ANY($1)", [[principalOf(4), principalOf(5)]]);
+  for (const [who, cand] of [[5, 4], [4, 5]] as const)
+    await db.pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [principalOf(who), id(cand), "a".repeat(64)]);
+  const stagingReads = cli.staging.log.reads.length;
+  const again = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: first.copy.invocation, M4_EXPECTED_STAGED: first.check.receipt.documents!.set! });
+  assert.equal(cli.staging.log.reads.length, stagingReads, "both people already hold a photo: nothing is pending or read");
+  const p = again.receipt.docPromotion!;
+  assert.deepEqual([again.exit, again.receipt.status, p.handled, p.rules.promoted, p.sincePromoted], [3, "incomplete", 0, 0, { changed: 0, gone: 0, moved: 2 }],
+    "the run ends incomplete with both earlier copies counted moved");
+  assert.deepEqual(again.report()!.sincePromoted, { changed: [], gone: [], moved: [{ ...ref(4, "personal-photo"), to: 0 }, { ...ref(5, "personal-photo"), to: 1 }], movedTo: [[id(4)], [id(5)]] },
+    "the private report names both copies, each to its own legacy id");
+  assert.deepEqual(await promotions(db.pool), [record(4, "personal-photo", "promoted", B.photo3), record(5, "personal-photo", "promoted", B.photo5)].sort(), "no new promotion record");
+  noLeaks(cli, [4, 5]);
+});
+
+test("DOC_DELTA_INELIGIBLE: a promoted document whose candidate is relinked to a principal the store cannot own is settled ineligible for that principal, not left open as a hold, and the earlier copy is reported moved", async (t) => {
+  const world = legacyWorld();
+  world.add(4);
+  world.put(4, "personal-photo", "photo-4", B.photo5);
+  const { db, cli } = await fresh(t, "ddinelig", world);
+  await link(db, 4);
+  const first = await cli.cycle();
+  assert.deepEqual([first.promote.exit, first.p.rules.promoted], [0, 1], "generation 1 promotes 4's photo to 4's person");
+  // Legacy candidate 4 is relinked to a principal whose id the document store cannot own ('@' and '.').
+  const unownable = `ddl-${R}@unownable.test`;
+  await db.pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [principalOf(4)]);
+  await db.pool.query("INSERT INTO principals (id) VALUES ($1)", [unownable]);
+  await db.pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [unownable, id(4), "a".repeat(64)]);
+  const stagingReads = cli.staging.log.reads.length;
+  const again = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: first.copy.invocation, M4_EXPECTED_STAGED: first.check.receipt.documents!.set! });
+  assert.equal(cli.staging.log.reads.length, stagingReads, "decided from the id alone: no staged read");
+  const p = again.receipt.docPromotion!;
+  assert.deepEqual([again.exit, p.handled, p.rules.ineligible, p.rules.promotedElsewhere, p.complete, p.sincePromoted], [3, 1, 1, 0, true, { changed: 0, gone: 0, moved: 1 }],
+    "the pair is settled ineligible, not held; the run is incomplete only for the moved earlier copy");
+  assert.deepEqual(await promotions(db.pool), [record(4, "personal-photo", "promoted", B.photo5)], "no new promotion record");
+  noLeaks(cli, [4]);
 });
 
 test("DOC_DELTA_HANDOFF: two promotions of one file to two people, as a run that lost the writer lock and its successor would make them, take turns on the digest's lock and promote it to one person only", async (t) => {
