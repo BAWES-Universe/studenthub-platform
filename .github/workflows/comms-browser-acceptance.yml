@@ -11,6 +11,8 @@ on:
       - 'tools/browser-acceptance/comms-list-exports.mjs'
       - 'tools/browser-acceptance/comms-close-control.mjs'
       - 'tools/browser-acceptance/controls/**'
+      - 'packages/db/test/helpers/owned-run-database.mjs'
+      - 'packages/db/test/helpers/isolated-import-database.ts'
       - 'tools/browser-acceptance/src/**'
       - 'tools/browser-acceptance/prepare-tls.mjs'
       - '.github/workflows/comms-browser-acceptance.yml'
@@ -48,7 +50,9 @@ permissions:
 jobs:
   comms-browser-acceptance:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 5 x 5 + 16, upload 5), so no step can
+    # starve another.
+    timeout-minutes: 80
     services:
       postgres:
         image: postgres:17.11-alpine
@@ -72,18 +76,20 @@ jobs:
       COMMS_PLATFORM_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/platform
       COMMS_ID_CARDS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/id-cards
       COMMS_LIST_EXPORTS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/list-exports
-      COMMS_CLOSE_CONTROL_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/close-control
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 3
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
+        timeout-minutes: 3
         with:
           node-version: 22
           cache: npm
       - name: Initialize honest NOT_RUN evidence
+        timeout-minutes: 2
         run: |
           node tools/browser-acceptance/comms-admin.mjs --initialize-report
           node tools/browser-acceptance/comms-feed.mjs --initialize-report
@@ -92,46 +98,53 @@ jobs:
           node tools/browser-acceptance/comms-id-cards.mjs --initialize-report
           node tools/browser-acceptance/comms-list-exports.mjs --initialize-report
       - name: Install locked dependencies
+        timeout-minutes: 8
         run: npm ci --ignore-scripts
       - name: Install pinned Chromium and TLS tools
+        timeout-minutes: 8
         run: |
           npx --no-install playwright install --with-deps chromium
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libnss3-tools openssl
       - name: Build real gateway and stores
+        timeout-minutes: 8
         run: npm run build
       - name: Prepare a trusted disposable browser CA
         id: tls
+        timeout-minutes: 2
         run: node tools/browser-acceptance/prepare-tls.mjs
       - name: Execute comms admin browser checks
+        timeout-minutes: 5
         run: node tools/browser-acceptance/comms-admin.mjs
       # Runs even when the admin checks fail, so both sets of evidence are uploaded.
       - name: Execute staff messages and notifications feed browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        timeout-minutes: 5
         run: node tools/browser-acceptance/comms-feed.mjs
       # Runs even when the earlier checks fail, so every set of evidence is uploaded.
       - name: Execute reports pages browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        # Up to 10.5 minutes of it can be the wait for Kuwait midnight to pass.
+        timeout-minutes: 16
         run: node tools/browser-acceptance/comms-reports.mjs
       # Runs even when the earlier checks fail, so every set of evidence is uploaded.
       - name: Execute platform pages browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        timeout-minutes: 5
         run: node tools/browser-acceptance/comms-platform.mjs
       # Runs even when the earlier checks fail, so every set of evidence is uploaded.
       - name: Execute ID cards and certificates browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        timeout-minutes: 5
         run: node tools/browser-acceptance/comms-id-cards.mjs
       # Runs even when the earlier checks fail, so every set of evidence is uploaded.
       - name: Execute staff list exports browser checks
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        timeout-minutes: 5
         run: node tools/browser-acceptance/comms-list-exports.mjs
-      # Negative control: for each of the six runners, a browser context whose close rejects must make its run invalid
-      # and exit 1, while the browser still closes and the run's database is still dropped.
-      - name: Check a failed context close invalidates every comms browser run
-        if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
-        run: node tools/browser-acceptance/comms-close-control.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: comms-browser-acceptance-${{ github.event.pull_request.head.sha || github.sha }}
@@ -154,7 +167,84 @@ jobs:
             comms-browser-acceptance-artifacts/list-exports/*.png
             comms-browser-acceptance-artifacts/list-exports/evidence.json
             comms-browser-acceptance-artifacts/list-exports/evidence.md
-            comms-browser-acceptance-artifacts/close-control/run-*/*/close-control.json
-            comms-browser-acceptance-artifacts/close-control/run-*/*/runner/evidence.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Negative control, one job per runner, so a stalled control can starve neither another control nor the runs: a
+  # browser context whose close rejects must make that runner's run invalid and exit 1, while the browser still closes
+  # and the run's database is still dropped. The control kills a run at its deadline (10 minutes; reports 20.5, for its
+  # midnight wait) and then reaps the run's processes and drops its database itself. The step and job limits are the
+  # sums of those bounds.
+  comms-close-control:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: admin, control-minutes: 12, job-minutes: 49 }
+          - { runner: feed, control-minutes: 12, job-minutes: 49 }
+          - { runner: reports, control-minutes: 23, job-minutes: 60 }
+          - { runner: platform, control-minutes: 12, job-minutes: 49 }
+          - { runner: id-cards, control-minutes: 12, job-minutes: 49 }
+          - { runner: list-exports, control-minutes: 12, job-minutes: 49 }
+    # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.
+    timeout-minutes: ${{ matrix.job-minutes }}
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: comms-browser-acceptance-only
+          POSTGRES_DB: comms_browser_acceptance
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      COMMS_BROWSER_DATABASE_URL: postgresql://postgres:comms-browser-acceptance-only@127.0.0.1:55433/comms_browser_acceptance
+      BROWSER_ACCEPTANCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      COMMS_CLOSE_CONTROL_ARTIFACTS: ${{ github.workspace }}/comms-close-control-artifacts
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        timeout-minutes: 3
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install locked dependencies
+        timeout-minutes: 8
+        run: npm ci --ignore-scripts
+      - name: Install pinned Chromium and TLS tools
+        timeout-minutes: 8
+        run: |
+          npx --no-install playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libnss3-tools openssl
+      - name: Build real gateway and stores
+        timeout-minutes: 8
+        run: npm run build
+      - name: Prepare a trusted disposable browser CA
+        timeout-minutes: 2
+        run: node tools/browser-acceptance/prepare-tls.mjs
+      - name: Check a failed context close invalidates the ${{ matrix.runner }} run
+        timeout-minutes: ${{ matrix.control-minutes }}
+        run: node tools/browser-acceptance/comms-close-control.mjs ${{ matrix.runner }}
+      - name: Upload the close control evidence
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: comms-close-control-${{ matrix.runner }}-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            comms-close-control-artifacts/run-*/*/close-control.json
+            comms-close-control-artifacts/run-*/*/runner/evidence.json
           if-no-files-found: warn
           retention-days: 7

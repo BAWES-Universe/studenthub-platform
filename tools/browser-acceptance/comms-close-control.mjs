@@ -9,19 +9,23 @@
  * subfolder per runner; nothing already in the output folder is removed. Every runner is controlled even when an
  * earlier one fails, and the control exits 1 if any did. Synthetic control only, not release verification.
  *
- * Env: as the runners, plus COMMS_CLOSE_CONTROL_ARTIFACTS (default artifacts/comms-close-control).
+ * Env: as the runners, plus COMMS_CLOSE_CONTROL_ARTIFACTS (default artifacts/comms-close-control) and
+ * COMMS_CLOSE_CONTROL_DEADLINE_MS (a child's deadline; default 600000, and reports adds its 630 s midnight wait).
  * Usage: node tools/browser-acceptance/comms-close-control.mjs [admin|feed|reports|platform|id-cards|list-exports ...]
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
 
 // Each runner: its artifacts variable and the prefix of the databases it creates. A child that runs past its deadline
-// is killed. The default leaves room for a full run and its cleanup.
-const DEADLINE_MS = 600_000;
+// is killed with every process of its run, and its database is dropped. The default leaves room for a full run and its
+// cleanup. COMMS_CLOSE_CONTROL_DEADLINE_MS (a whole number of milliseconds) replaces it, to exercise the kill path.
+const DEADLINE_MS = process.env.COMMS_CLOSE_CONTROL_DEADLINE_MS ? Number(process.env.COMMS_CLOSE_CONTROL_DEADLINE_MS) : 600_000;
+assert.ok(Number.isSafeInteger(DEADLINE_MS) && DEADLINE_MS > 0, "COMMS_CLOSE_CONTROL_DEADLINE_MS is a whole number of milliseconds");
 const RUNNERS = {
   admin: { artifacts: "COMMS_BROWSER_ARTIFACTS", prefix: "comms_browser_" },
   feed: { artifacts: "COMMS_FEED_BROWSER_ARTIFACTS", prefix: "comms_feed_browser_" },
@@ -46,46 +50,130 @@ const { freshRunDirectory } = await import(pathToFileURL(path.join(root, "dist/t
 const run = await freshRunDirectory(output);
 const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls/context-close-rejects.mjs")).href;
 
+// The supervisor owns cleanup for whatever a child can strand. Before it spawns a child it picks that run's exact
+// database name (packages/db/test/helpers/owned-run-database.mjs) and hands it over in COMMS_BROWSER_RUN_DATABASE, which
+// the runner passes to isolatedImportDatabase. The same variable is in the environment of every process of the run,
+// Chromium included, which Playwright launches in a process group of its own. So the run's processes are found by that
+// exact name in /proc/<pid>/environ, whatever group they are in or whoever their parent now is.
+const { runDatabaseName, dropRunDatabase } = await import(pathToFileURL(path.join(root, "packages/db/test/helpers/owned-run-database.mjs")).href);
+process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bounded: 10 s to connect, 30 s a statement)
+
+const runProcesses = (database) => {
+  const needle = `\0COMMS_BROWSER_RUN_DATABASE=${database}\0`;
+  const found = [];
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    let environ, stat;
+    try { environ = readFileSync(`/proc/${entry}/environ`, "latin1"); stat = readFileSync(`/proc/${entry}/stat`, "utf8"); } catch { continue; } // gone, or not ours
+    const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+    if (state !== "Z" && state !== "X" && `\0${environ}`.includes(needle)) found.push(Number(entry));
+  }
+  return found;
+};
+// Kills every process of the run and waits until none is left; throws if one survives ten seconds.
+const reapRun = async (database) => {
+  for (const deadline = Date.now() + 10_000; ;) {
+    const left = runProcesses(database);
+    if (!left.length) return;
+    if (Date.now() > deadline) throw new Error(`processes of ${database} still alive after SIGKILL: ${left.join(", ")}`);
+    for (const pid of left) { try { process.kill(pid, "SIGKILL"); } catch (error) { if (error?.code !== "ESRCH") throw error; } }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+};
+// One bounded cleanup per run (tools/browser-acceptance/src/supervised-run.ts), the same for every way out of the run:
+// the run's processes, then its database by exact name (dropRunDatabase first ends any backend still running its CREATE
+// DATABASE, so a CREATE sent before a kill cannot commit after the check). Each step has its own bound and is reported
+// on its own; a failed step never skips the other, and the cleanup never rejects.
+const { onceCleanup, superviseRun, cleanupFailed, describeCleanup } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/supervised-run.js")).href);
+const CLEANUP_STEP_MS = 60_000;
+const cleanupFor = (database) => onceCleanup({ processes: () => reapRun(database), database: () => dropRunDatabase(database) }, CLEANUP_STEP_MS);
+
+// A SIGINT or SIGTERM to the supervisor stops the run it is running too, through that same cleanup, and exits 130 or
+// 143, or 1 if the cleanup failed. The control loop then starts nothing new and prints no verdict.
+let current, stopping = false;
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.once(signal, () => {
+    stopping = true;
+    process.stdout.write(`Comms close control: ${signal}, stopping\n`);
+    (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then((report) => {
+      process.stdout.write(`Comms close control: cleanup after ${signal}: ${describeCleanup(report)}\n`);
+      process.exit(cleanupFailed(report) ? 1 : code);
+    });
+  });
+}
+
 const control = async (name) => {
   const { artifacts, prefix, deadline: deadlineMs = DEADLINE_MS } = RUNNERS[name];
   const runnerOutput = path.join(run, name, "runner"), marker = path.join(run, name, "close-control.json");
   await mkdir(path.join(run, name)); // inside this run's own new directory
+  const database = runDatabaseName(prefix, "run");
+  const cleanup = cleanupFor(database);
+  current = cleanup;
+  const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database };
+  delete env.DATABASE_URL; // set above for this process only; the runners read COMMS_BROWSER_DATABASE_URL
+  if (process.env.COMMS_BROWSER_DATABASE_URL === undefined) env.COMMS_BROWSER_DATABASE_URL = base;
   const child = spawn(process.execPath, ["--import", preload, `tools/browser-acceptance/comms-${name}.mjs`], {
-    cwd: root, stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker },
+    cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true, env,
   });
   let log = "";
   child.stdout.on("data", (chunk) => { log += chunk; });
   child.stderr.on("data", (chunk) => { log += chunk; });
-  const deadline = setTimeout(() => child.kill("SIGKILL"), deadlineMs);
-  const status = await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
-  clearTimeout(deadline);
-
-  const evidence = JSON.parse(await readFile(path.join(runnerOutput, "evidence.json"), "utf8"));
-  const state = JSON.parse(await readFile(marker, "utf8"));
-  assert.equal(status, 1, `${name}: the run exits 1\n${log}`);
-  assert.equal(evidence.valid, false, `${name}: the run is invalid`);
-  assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
-  assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: synthetic context close failure$/, `${name}: the cleanup failure names the context close`);
-  assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
-  assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
-  assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
-  // The run's own database was dropped after the failure. isolatedImportDatabase names it
-  // `<prefix>run_<pid>_<random>` with the runner's pid, so the check looks for exactly this child's databases. A bare
-  // prefix would also match the base database itself on CI, where it is named comms_browser_acceptance.
-  const pool = new pg.Pool({ connectionString: base, max: 1 });
+  const closed = new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
+  // Positive control for the process scan: while the run is going, it must find a process of the run outside the
+  // child's own process group (Chromium, which Playwright starts detached). Otherwise "nothing left" would prove nothing.
+  let seenOutsideGroup = false;
+  const groupOf = (pid) => { try { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]); } catch { return undefined; } };
+  const sampler = setInterval(() => { if (runProcesses(database).some((pid) => { const g = groupOf(pid); return g !== undefined && g !== child.pid; })) seenOutsideGroup = true; }, 250);
+  let outcome, failure;
   try {
-    const pattern = `${prefix}run_${child.pid}_`.replaceAll("_", "\\_") + "%";
-    const left = (await pool.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [pattern])).rows.map((r) => r.datname);
-    assert.deepEqual(left, [], `${name}: the run's database was dropped`);
-  } finally { await pool.end(); }
-  return evidence.cleanupFailure;
+    // At the deadline the wait ends on its own: the cleanup kills every process of the run (the child and Chromium
+    // alike) and drops its database, whether or not the child ever closes.
+    const end = await superviseRun(closed, deadlineMs, cleanup);
+    clearInterval(sampler);
+    assert.equal(end.kind, "exited", `${name}: the run finished within ${deadlineMs} ms (cleanup after the kill: ${end.kind === "deadline" ? describeCleanup(end.cleanup) : ""})`);
+    const status = end.status;
+    // A run that ended on its own leaves no process behind: anything still alive under its name is a finding.
+    const leftRunning = runProcesses(database);
+    assert.deepEqual(leftRunning, [], `${name}: no process of the run is left once it exits`);
+    assert.ok(seenOutsideGroup, `${name}: the process scan found the run's browser outside the child's process group`);
+
+    const evidence = JSON.parse(await readFile(path.join(runnerOutput, "evidence.json"), "utf8"));
+    const state = JSON.parse(await readFile(marker, "utf8"));
+    assert.equal(status, 1, `${name}: the run exits 1\n${log}`);
+    assert.equal(evidence.valid, false, `${name}: the run is invalid`);
+    assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
+    assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: synthetic context close failure$/, `${name}: the cleanup failure names the context close`);
+    assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
+    assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
+    assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
+    // The runner itself dropped its database after the failure.
+    const pool = new pg.Pool({ connectionString: base, max: 1, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+    pool.on("error", () => undefined);
+    try {
+      const left = (await pool.query("SELECT count(*)::int AS n FROM pg_database WHERE datname = $1", [database])).rows[0].n;
+      assert.equal(left, 0, `${name}: the run's database was dropped`);
+    } finally { await Promise.race([pool.end(), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]); }
+    outcome = evidence.cleanupFailure;
+  } catch (error) { failure = error; }
+  clearInterval(sampler);
+  // Whatever happened above, including a kill at the deadline: the same cleanup, and its failure fails the runner too.
+  const report = await cleanup();
+  current = undefined;
+  if (cleanupFailed(report)) throw new Error(`${name}: the supervisor's cleanup failed (${describeCleanup(report)})${failure ? `; before it: ${String(failure?.message ?? failure).split("\n")[0]}` : ""}`);
+  if (failure) throw failure;
+  return outcome;
 };
 
 const failures = [];
+// Once a signal arrived, the loop starts no new run and prints no verdict: the handler cleans up and exits.
+const stopped = () => new Promise(() => {});
 for (const name of chosen) {
-  try { process.stdout.write(`PASS ${name}: run invalid with "${await control(name)}", exit 1; browser closed; run database dropped\n`); }
-  catch (error) { failures.push(name); process.stdout.write(`FAIL ${name}: ${String(error?.message ?? error).split("\n")[0]}\n`); }
+  if (stopping) await stopped();
+  let line;
+  try { line = `PASS ${name}: run invalid with "${await control(name)}", exit 1; browser closed; run database dropped\n`; }
+  catch (error) { failures.push(name); line = `FAIL ${name}: ${String(error?.message ?? error).split("\n")[0]}\n`; }
+  if (stopping) await stopped();
+  process.stdout.write(line);
 }
 if (failures.length) { process.stdout.write(`Comms close control: ${failures.length} of ${chosen.length} runners not controlled (${failures.join(", ")})\n`); process.exit(1); }
 process.stdout.write(`Comms close control: ${chosen.length}/${chosen.length} runners fail a run whose context close rejects\n`);
