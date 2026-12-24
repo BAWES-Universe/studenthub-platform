@@ -69,3 +69,24 @@ export async function superviseRun(closed: Promise<number | null>, deadlineMs: n
   } finally { clearTimeout(timer); }
   return { kind: "deadline", cleanup: await cleanup() };
 }
+
+export interface OwnedDatabase {
+  /** Positive evidence that this run created the database (for example, the marker its CREATE wrote). */
+  owned: () => boolean;
+  /** Whether a database of the name exists now. */
+  exists: () => Promise<boolean>;
+  /** Drops it by its exact name and checks it is gone. */
+  drop: () => Promise<void>;
+}
+
+/**
+ * The database step of a cleanup, failing closed: the database is dropped only with positive evidence that this run
+ * created it. Without that evidence nothing is dropped. A database of the name that exists anyway is left in place and
+ * reported as a failure; ownership that was never established and no such database is fine (the run never got there).
+ */
+export function ownedDatabaseStep(database: string, steps: OwnedDatabase): () => Promise<void> {
+  return async () => {
+    if (steps.owned()) return steps.drop();
+    if (await steps.exists()) throw new Error(`ownership of ${database} was never established, so it was left in place`);
+  };
+}

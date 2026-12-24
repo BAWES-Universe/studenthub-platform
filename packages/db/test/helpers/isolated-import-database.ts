@@ -33,7 +33,7 @@ export interface IsolatedImportDatabase {
  * pass their own `prefix`, so the name says which suite made it. `cleanup` registers the drop with the caller's test (for example
  * `(fn) => t.after(fn)`) before the database is created, so nothing after the CREATE can leave it behind.
  */
-export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX, given?: string): Promise<IsolatedImportDatabase> {
+export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX, given?: string, onCreated?: (name: string) => void): Promise<IsolatedImportDatabase> {
   if (!base) throw new Error("DATABASE_URL is required to run the db suite");
   if (!/^[a-z0-9]{1,12}$/.test(label)) throw new Error("isolation: bad label");
   if (!/^[a-z][a-z0-9_]{0,23}_$/.test(prefix)) throw new Error("isolation: bad prefix");
@@ -88,6 +88,9 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   try {
     await admin.connect();
     try { await admin.query(`CREATE DATABASE "${name}"`); } finally { await admin.end(); }
+    // `onCreated`: positive evidence for a supervisor that this run's CREATE committed, so the database is the run's. It is
+    // called once, right after the commit, before anything else can fail.
+    onCreated?.(name);
   } catch (error) {
     if ((error as { code?: unknown } | undefined)?.code === "42P04") notOurs = true;
     throw error;

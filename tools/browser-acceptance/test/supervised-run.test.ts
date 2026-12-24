@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cleanupFailed, describeCleanup, onceCleanup, superviseRun } from "../src/supervised-run.js";
+import { cleanupFailed, describeCleanup, onceCleanup, ownedDatabaseStep, superviseRun } from "../src/supervised-run.js";
 
 const never = <T>() => new Promise<T>(() => {});
 const elapsed = (started: number) => Date.now() - started;
@@ -71,4 +71,26 @@ test("SUPERVISED_RUN_PROCESS_EXITS_NONZERO a supervisor process with a child tha
   assert.equal(status, 1, out);
   assert.equal(out.trim(), "deadline processes: synthetic reap failure; database: ok");
   assert.ok(elapsed(started) < 8_000, `exited after ${elapsed(started)} ms`);
+});
+
+test("SUPERVISED_RUN_OWNERSHIP_FAILS_CLOSED an early cleanup (deadline before the run's CREATE was confirmed) never drops a database whose ownership was not established", async () => {
+  let dropped = 0;
+  let owned = false;
+  const database = ownedDatabaseStep("comms_x_run_h1_aaaaaaaaaaaa", { owned: () => owned, exists: async () => true, drop: async () => { dropped += 1; } });
+  const cleanup = onceCleanup({ processes: async () => {}, database }, 200);
+  const end = await superviseRun(never<number | null>(), 30, cleanup);
+  assert.deepEqual(end, { kind: "deadline", cleanup: { processes: "ok", database: "ownership of comms_x_run_h1_aaaaaaaaaaaa was never established, so it was left in place" } });
+  assert.equal(dropped, 0, "nothing was dropped");
+  owned = true; // evidence arriving after the shared cleanup has run changes nothing: the cleanup ran once
+  assert.equal((await cleanup()).database.startsWith("ownership of"), true);
+  assert.equal(dropped, 0);
+});
+
+test("SUPERVISED_RUN_OWNERSHIP_DROPS positive control: with ownership established the same step drops; with neither ownership nor a database it is ok and drops nothing", async () => {
+  let dropped = 0;
+  const drop = async () => { dropped += 1; };
+  await ownedDatabaseStep("d", { owned: () => true, exists: async () => true, drop })();
+  assert.equal(dropped, 1);
+  await ownedDatabaseStep("d", { owned: () => false, exists: async () => false, drop })();
+  assert.equal(dropped, 1);
 });

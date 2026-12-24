@@ -84,12 +84,18 @@ const reapRun = async (database) => {
 // the run's processes, then its database by exact name (dropRunDatabase first ends any backend still running its CREATE
 // DATABASE, so a CREATE sent before a kill cannot commit after the check). Each step has its own bound and is reported
 // on its own; a failed step never skips the other, and the cleanup never rejects.
-const { onceCleanup, superviseRun, cleanupFailed, describeCleanup } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/supervised-run.js")).href);
+const { onceCleanup, superviseRun, cleanupFailed, describeCleanup, ownedDatabaseStep } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/supervised-run.js")).href);
 const CLEANUP_STEP_MS = 60_000;
-// The database step drops the name only while `ours.value` holds: a database this run did not create is never dropped.
-const cleanupFor = (database, ours) => onceCleanup({
+// The database step fails closed: it drops the name only with positive evidence that this run created it, the marker
+// file its CREATE wrote (tools/browser-acceptance/src/run-database.ts). Without that evidence nothing is dropped, and a
+// database of the name that exists anyway is reported, not removed.
+const cleanupFor = (database, marker) => onceCleanup({
   processes: () => reapRun(database),
-  database: () => (ours.value ? dropRunDatabase(database) : Promise.resolve()),
+  database: ownedDatabaseStep(database, {
+    owned: () => { try { return readFileSync(marker, "utf8") === database; } catch { return false; } },
+    exists: () => databaseExists(database),
+    drop: () => dropRunDatabase(database),
+  }),
 }, CLEANUP_STEP_MS);
 
 // A SIGINT or SIGTERM to the supervisor stops the run it is running too, through that same cleanup, and exits 130 or
@@ -114,11 +120,10 @@ const control = async (name) => {
   // The name is fresh (12 random hex digits), so it should not exist. If it does, that database is someone else's: the
   // runner is not started and nothing is dropped.
   if (await databaseExists(database)) throw new Error(`${name}: the run's database name ${database} already exists; it is not this run's, so it is left alone`);
-  // From here on the name is this run's, unless the runner reports that its CREATE found it already there (42P04).
-  const ours = { value: true };
-  const cleanup = cleanupFor(database, ours);
+  const ownedMarker = path.join(run, name, "database-owned"); // new: written only by this run's CREATE
+  const cleanup = cleanupFor(database, ownedMarker);
   current = cleanup;
-  const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database };
+  const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database, COMMS_BROWSER_RUN_DATABASE_OWNED: ownedMarker };
   delete env.DATABASE_URL; // set above for this process only; the runners read COMMS_BROWSER_DATABASE_URL
   if (process.env.COMMS_BROWSER_DATABASE_URL === undefined) env.COMMS_BROWSER_DATABASE_URL = base;
   const child = spawn(process.execPath, ["--import", preload, `tools/browser-acceptance/comms-${name}.mjs`], {
@@ -139,8 +144,6 @@ const control = async (name) => {
     // alike) and drops its database, whether or not the child ever closes.
     const end = await superviseRun(closed, deadlineMs, cleanup);
     clearInterval(sampler);
-    // First of all, before any assertion can end this block: did the runner's CREATE find the name already taken?
-    if (await readFile(path.join(runnerOutput, "evidence.json"), "utf8").then((text) => String(JSON.parse(text).blocker ?? "").includes(`database "${database}" already exists`), () => false)) ours.value = false;
     assert.equal(end.kind, "exited", `${name}: the run finished within ${deadlineMs} ms (cleanup after the kill: ${end.kind === "deadline" ? describeCleanup(end.cleanup) : ""})`);
     const status = end.status;
     // A run that ended on its own leaves no process behind: anything still alive under its name is a finding.
