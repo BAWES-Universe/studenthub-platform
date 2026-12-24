@@ -1237,7 +1237,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       return await docCopy(deps, revision, publish, reportPath, (b, c) => { bound = b; copy = c; }, (l) => { lock = l; }, (t) => { target = t; }, () => { abandon = true; });
     }
     if (mode === "docpromote") {
-      return await docPromote(deps, revision, publish, reportPath, (b, c) => { bound = b; docPromotion = c; }, (t) => { target = t; });
+      return await docPromote(deps, revision, publish, reportPath, (b, c) => { bound = b; docPromotion = c; }, (l) => { lock = l; }, (t) => { target = t; });
     }
     if (mode === "staffwork") {
       return await staffWorkRun(deps, revision, targetId, publish, reportPath, (b, w) => { bound = b; staffWork = w; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
@@ -2574,7 +2574,7 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
  */
 async function docPromote(deps: CliDeps, revision: string, publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
   bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, counts?: DocPromotionCounts) => void,
-  trackTarget: (target: WriteTarget) => void): Promise<number> {
+  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void): Promise<number> {
   const { env } = deps;
   const refuse = (code: string): number => {
     deps.error(`m4: refused.${code}`);
@@ -2657,14 +2657,21 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   if (!await target.claimWriter()) return refuse("writerBusy");
 
   // Under the writer lock, before any staged read: the accepted copy must be of the mirror's current generation, as the
-  // last ok refresh recorded it. A copy of an earlier generation would promote bytes legacy has since replaced. The
-  // shared refresh lock is held only for this read (no refresh is mid-write), then released: the walk reads no mirror.
+  // last ok refresh recorded it, for the whole run. A copy of an earlier generation would promote bytes legacy has since
+  // replaced. The boundary is each promotion: the shared refresh lock is taken here and held until the terminal receipt
+  // (the refresh takes it exclusively, so no refresh can start or finish meanwhile), and the report is read again just
+  // before every pair goes to the promotion step, so a generation that changed anyway stops the walk.
   const refreshLock = await deps.lock(lockPathFrom(env));
+  trackLock(refreshLock);
   if (!refreshLock.held) return refuse("locked");
-  let last: unknown;
-  try { last = JSON.parse(readFileSync(env.LEGACY_REFRESH_REPORT || REFRESH_REPORT_PATH, "utf8")); } catch { last = undefined; } finally { refreshLock.release(); }
-  if (!refreshIdentity(last)) return refuse("refreshNotOk");
-  if (refreshProvenance(last)?.generation !== generation) return refuse("generationMismatch");
+  const current = (): { ok: boolean; generation?: string } => {
+    let last: unknown;
+    try { last = JSON.parse(readFileSync(env.LEGACY_REFRESH_REPORT || REFRESH_REPORT_PATH, "utf8")); } catch { last = undefined; }
+    return { ok: refreshIdentity(last) !== undefined, generation: refreshProvenance(last)?.generation };
+  };
+  const admitted = current();
+  if (!admitted.ok) return refuse("refreshNotOk");
+  if (admitted.generation !== generation) return refuse("generationMismatch");
 
   // Under the writer lock: every selected document is staged in this generation exactly as selected.
   const staged = new Map<string, StagedDocument>();
@@ -2742,6 +2749,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         // transaction, rechecked under the person's lock and recorded in legacy_document_promotions, so
         // it is never promoted twice and a re-run skips it; the run still ends m4.writerLost at the next pair.
         if (!await target.stillHeld()) throw new Error("m4.writerLost");
+        // At the write boundary: still the generation this run was admitted for (one small file read per pair).
+        const now = current();
+        if (!now.ok || now.generation !== generation) throw new Error("m4.generationChanged");
         const outcome = await promoter.promote(pair.principalId, row as StagedLegacyDocument, bytes.bytes, binding);
         rules[outcome]++;
         if (outcome === "promotedElsewhere") held.add(tuple(pair.legacyId, pair.kind));
@@ -2752,7 +2762,7 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
     bind(base, counts());
     await promoter.close().catch(() => {});
     const lost = target.lost() || (error instanceof Error && error.message === "m4.writerLost");
-    return fail(lost ? "m4.writerLost" : error instanceof DocumentPromotionError ? error.code : error instanceof Error && error.message === "m4.promoteOrder" ? "m4.promoteOrder" : "m2.promote");
+    return fail(lost ? "m4.writerLost" : error instanceof DocumentPromotionError ? error.code : error instanceof Error && (error.message === "m4.promoteOrder" || error.message === "m4.generationChanged") ? error.message : "m2.promote");
   }
   await promoter.close().catch(() => {});
   // M-7: documents earlier runs promoted that this selection no longer has as promoted, read on the writer session once

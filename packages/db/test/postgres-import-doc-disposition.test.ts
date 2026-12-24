@@ -33,6 +33,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //     adds none; no object is written. docpromote still takes an older copy of the same generation, and also a copy of
 //     an earlier generation: run against the generation 1 copy after legacy replaced a file in generation 2, it ends ok
 //     and promotes the generation 1 bytes to a person linked since.
+//   - DOC_DISP_MIDWALK (the importer's fix, continued): a refresh that records a new generation after docpromote's first
+//     promotion stops the walk before the next pair (`m4.generationChanged`); the old copy is then refused.
 //   - DOC_DISP_HELD (finding 4: a person-held slot is never compared). Legacy replacing or clearing the document
 //     under a slot the person filled first is never reported and never promoted, whatever the person uploads later.
 //     A person who replaces a promoted document with their own upload is still reported `changed` when legacy later
@@ -183,6 +185,8 @@ function cliOn(t: TestContext, db: Db, world: Legacy) {
     read: async (key, max) => { legacyReads.push(key); const o = world.objects.get(key); return !o ? { kind: "missing" } : o.length > max ? { kind: "tooLarge" } : { kind: "found", bytes: Buffer.from(o) }; },
   };
   let target: string | undefined;
+  /** Called after each promotion the CLI makes, for a journey that changes the world mid-walk. */
+  let afterPromote: (() => void) | undefined;
   const run = async (mode: string, extra: Record<string, string> = {}) => {
     target ??= (await db.pool.query<{ target_id: string }>("SELECT target_id::text FROM legacy_import_target")).rows[0]!.target_id;
     const invocation = randomUUID();
@@ -206,7 +210,7 @@ function cliOn(t: TestContext, db: Db, world: Legacy) {
       promoter: (e) => {
         const partitions = new PostgresDocumentPartitions(db.own(e.M4_DATABASE_URL));
         const promotion = new LegacyDocumentPromotion({ partitions, objects: live.live, orgId: LIVE.org, now: () => Date.parse(NOW) });
-        return { promote: (p, s, b, binding) => promotion.promote(p, s, b, binding), close: async () => { await partitions.close(); } };
+        return { promote: async (p, s, b, binding) => { const out = await promotion.promote(p, s, b, binding); afterPromote?.(); return out; }, close: async () => { await partitions.close(); } };
       },
       provenance: () => ({ head: REVISION, clean: true, artifact: ARTIFACT }),
       now: () => new Date(NOW),
@@ -228,7 +232,7 @@ function cliOn(t: TestContext, db: Db, world: Legacy) {
   /** A later legacy refresh: a new mirror generation, recorded in the refresh report and answered by the mirror. */
   const refresh = () => { generation = randomUUID(); writeRefresh(); return generation; };
   const files = () => readdirSync(path.join(dir, "out")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  return { run, cycle, refresh, files, staging, live, legacyReads, get generation() { return generation; } };
+  return { run, cycle, refresh, files, staging, live, legacyReads, get generation() { return generation; }, set afterPromote(f: (() => void) | undefined) { afterPromote = f; } };
 }
 type Cli = ReturnType<typeof cliOn>;
 
@@ -412,6 +416,30 @@ test("DOC_DISP_COPIES: each new doccheck of a generation adds one all-unchanged 
   assert.deepEqual([current.exit, current.receipt.docPromotion!.rules.promoted, current.receipt.docPromotion!.sincePromoted], [0, 1, { changed: 0, gone: 0, moved: 0 }],
     "the generation 2 copy promotes 9's current photo");
   assert.deepEqual(await asPerson(db, cli, 9, (own) => own.list()), [`personal-photo=${sha256(B.photo9b)}`], "and 9 downloads the current photo");
+  noLeaks(cli, [0, 9]);
+});
+
+test("DOC_DISP_MIDWALK: a new generation recorded after the first promotion stops docpromote before the next pair, and the old copy is then refused", async (t) => {
+  const world = legacyWorld();
+  for (const n of [0, 9]) world.add(n);
+  world.put(0, "personal-photo", "photo-0", B.photo0);
+  world.put(9, "personal-photo", "photo-9", B.photo9);
+  const { db, cli } = await fresh(t, "ddmidwalk", world);
+  for (const n of [0, 9]) await link(db, n);
+  const check = await cli.run("doccheck");
+  const copy = await cli.run("doccopy", { M4_ACCEPTED_DOCCHECK: check.invocation });
+  assert.deepEqual([check.exit, copy.exit], [0, 0], "generation 1 is checked and copied");
+  // Legacy replaces 9's photo and a refresh records generation 2 right after docpromote's first promotion.
+  let refreshed = false;
+  cli.afterPromote = () => { if (!refreshed) { refreshed = true; world.objects.set(`candidate-profile-photos/${objectName("photo-9")}.png`, B.photo9b); cli.refresh(); } };
+  const walk = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: copy.invocation, M4_EXPECTED_STAGED: check.receipt.documents!.set! });
+  cli.afterPromote = undefined;
+  assert.deepEqual([walk.exit, walk.receipt.status, walk.receipt.code, walk.receipt.docPromotion!.rules.promoted], [1, "failed", "m4.generationChanged", 1],
+    "the walk stops at the next pair's boundary once generation 2 is recorded");
+  assert.deepEqual(await promotions(db.pool), [record(0, "personal-photo", "promoted", B.photo0)], "only the pair before the change is promoted");
+  assert.deepEqual(await asPerson(db, cli, 9, (own) => own.list()), [], "9 gets nothing from generation 1");
+  const stale = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: copy.invocation, M4_EXPECTED_STAGED: check.receipt.documents!.set! });
+  assert.deepEqual([stale.exit, stale.receipt.code], [2, "generationMismatch"], "the generation 1 copy is refused from then on");
   noLeaks(cli, [0, 9]);
 });
 

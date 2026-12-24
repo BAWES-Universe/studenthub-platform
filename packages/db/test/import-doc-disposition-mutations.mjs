@@ -22,7 +22,7 @@ const copier = built("tools/legacy-import/src/m2-copy.js");
 const store = built("packages/private-documents/src/legacy-promotion.js");
 const suiteUrl = built("packages/db/test/postgres-import-doc-disposition.test.js");
 const suite = fileURLToPath(suiteUrl);
-const GONE = "DOC_DISP_GONE", COPIES = "DOC_DISP_COPIES", HELD = "DOC_DISP_HELD";
+const GONE = "DOC_DISP_GONE", COPIES = "DOC_DISP_COPIES", HELD = "DOC_DISP_HELD", MIDWALK = "DOC_DISP_MIDWALK";
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
   // Gone documents are reported on every run, and the run is left incomplete.
@@ -39,7 +39,9 @@ const mutations = [
   ["a later copy counts its verified rows as staged", "every later row's entries are unchanged: nothing is staged again", COPIES, copier,
     [['return await readsBack(ports, bounds, key, approved) ? "unchanged" : "objectMismatch";', 'return await readsBack(ports, bounds, key, approved) ? "staged" : "objectMismatch";']]],
   ["a copy of an earlier generation is promoted", "docpromote refuses generation 1's copy once the refresh recorded generation 2", COPIES, cli,
-    [["if (refreshProvenance(last)?.generation !== generation)\n        return refuse(\"generationMismatch\");\n    // Under the writer lock: every selected", "// Under the writer lock: every selected"]]],
+    [["if (admitted.generation !== generation)\n        return refuse(\"generationMismatch\");", ""]]],
+  ["the generation is checked only at admission", "the walk stops at the next pair's boundary once generation 2 is recorded", MIDWALK, cli,
+    [["if (!now.ok || now.generation !== generation)", "if (false)"]]],
   ["pending lists pairs already promoted", "docpromote takes the first copy of generation 2, a no-op", COPIES, cli,
     [["            AND NOT EXISTS (SELECT 1 FROM legacy_document_promotions p WHERE p.principal_id = l.principal_id AND p.kind = d.kind)\n", ""]]],
   // A person-held slot is never compared.
@@ -583,7 +585,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 3$/m);
+assert.match(baseline.stdout, /^# pass 4$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -638,7 +640,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} document disposition mutations killed\n`);
 }
 main().catch((error) => {

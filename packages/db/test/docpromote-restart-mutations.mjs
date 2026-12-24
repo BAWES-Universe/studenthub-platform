@@ -28,8 +28,8 @@ const mutations = [
   ["the walk goes on promoting after the writer is lost", "no pair is handed to the promotion after the writer is lost", KILLED, cli,
     [['                if (!await target.stillHeld())\n                    throw new Error("m4.writerLost");\n                handled++;', "                handled++;"]]],
   ["a pair whose staged read outlived the writer still goes to the promotion", "the pair whose read outlived the writer is never handed to the promotion", READLOST, cli,
-    [['                if (!await target.stillHeld())\n                    throw new Error("m4.writerLost");\n                const outcome = await promoter.promote(',
-      "                const outcome = await promoter.promote("]]],
+    [['                if (!await target.stillHeld())\n                    throw new Error("m4.writerLost");\n                // At the write boundary:',
+      "                // At the write boundary:"]]],
   ["a failed run counts nothing", "the failed receipt counts the pairs handled before it", PARTIAL, cli,
     [["    catch (error) {\n        bind(base, counts());", "    catch (error) {\n        bind(base, { ...counts(), handled: 0 });"]]],
   // Only one writer, and one receipt per invocation name.
