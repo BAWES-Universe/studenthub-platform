@@ -4,16 +4,18 @@ import { fileURLToPath } from "node:url";
 import { databaseExists, dropRunDatabase, runDatabaseName, ownedRun, runGroup } from "./helpers/owned-run-database.mjs";
 import { assertDropSparesNeighbours } from "./helpers/owned-run-database-control.mjs";
 
-// Synthetic evidence for migration 0597 (pay_transfer_lines indexed by transfer_id): each mutation rewrites the
+// Synthetic evidence for migrations 0597 (pay_transfer_lines indexed by transfer_id) and 0598 (each line's recorded
+// hourly rate stored): each mutation rewrites a
 // migration (read from packages/db/migrations by the built runner) or a built transfer reads store in place, the
 // named test must fail by its pinned assertion, and the file is restored before the next. This shows the suite would
 // notice each fault; it is not release verification.
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the pay lines index mutations");
 const migration = new URL("../migrations/0597_pay_transfer_lines_by_transfer.sql", import.meta.url);
+const rate = new URL("../migrations/0598_pay_transfer_lines_recorded_hourly_rate.sql", import.meta.url);
 const reads = new URL("../dist/billing/postgres-transfer-invoice-reads.js", import.meta.url);
 const finance = new URL("../dist/billing/postgres-finance-transfer-reads.js", import.meta.url);
 const suite = fileURLToPath(new URL("../../../dist/packages/db/test/postgres-pay-lines-by-transfer.test.js", import.meta.url));
-const I = "PAY_LINES_INDEX", P = "PAY_LINES_PLANS", W = "WRONG_HOURLY_ONE_PASS", F = "PAY_TRANSFERS_PAGE_FIRST", S = "WRONG_HOURLY_SET_ASIDE";
+const I = "PAY_LINES_INDEX", P = "PAY_LINES_PLANS", W = "WRONG_HOURLY_ONE_PASS", F = "PAY_TRANSFERS_PAGE_FIRST", S = "WRONG_HOURLY_STORED_RATE";
 const INDEX = "CREATE INDEX pay_transfer_lines_by_transfer ON pay_transfer_lines(transfer_id);";
 const mutations = [
   ["leave the index out", I, migration, INDEX, "SELECT 1;", "pay_transfer_lines_by_transfer"],
@@ -28,9 +30,16 @@ const mutations = [
   ["count every transfer up to the page, as LIMIT and OFFSET on the whole list did", F, finance,
     "${NEWEST_FIRST} LIMIT $3 OFFSET $4)\n        ${NEWEST_FIRST}`", "${NEWEST_FIRST})\n        ${NEWEST_FIRST} LIMIT $3 OFFSET $4`",
     "lines are read for the page's transfers only"],
-  ["check every line's rate pattern, setting none aside", S, finance,
-    "  WHERE l.transfer_id ${transfers} AND NOT (cur.currency_code = l.currency_code AND l.calculation #>> '{input,rate,candidateHourlyRate}' = cur.rate::text)\n    AND (",
-    "  WHERE l.transfer_id ${transfers} AND (", "the statement sets lines aside once"],
+  ["read every line's rate out of its calculation again", S, finance,
+    'const RECORDED_RATE = "l.recorded_hourly_rate";',
+    "const RECORDED_RATE = `CASE WHEN l.calculation #>> '{input,rate,payModel}' = 'hourly' AND l.calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$' THEN (l.calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END`;",
+    "the statement never reads a line's calculation"],
+  ["store the rate with two decimals", S, rate, "THEN (calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,3) END) STORED;",
+    "THEN (calculation #>> '{input,rate,candidateHourlyRate}')::numeric(12,2) END) STORED;", "the stored rate is the line's recorded rate, by the rule"],
+  ["store a rate for lines that are not hourly", S, rate, "CASE WHEN calculation #>> '{input,rate,payModel}' = 'hourly'\n    AND",
+    "CASE WHEN true\n    AND", "the stored rate is the line's recorded rate, by the rule"],
+  ["store a rate that is not well-formed", S, rate, "    AND calculation #>> '{input,rate,candidateHourlyRate}' ~ '^[0-9]{1,9}([.][0-9]{1,3})?$'\n",
+    "    AND calculation #>> '{input,rate,candidateHourlyRate}' ~ '^ ?[0-9]{1,9}([.][0-9]{1,4})?$'\n", "the stored rate is the line's recorded rate, by the rule"],
 ];
 const PREFIX = "pay_lines_index_", LABEL = "paylines";
 const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
