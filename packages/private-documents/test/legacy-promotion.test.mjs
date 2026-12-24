@@ -135,8 +135,10 @@ test('PROMO-04 the link, the staged row and the bytes are rechecked; nothing is 
  const r=await rig(),other=png(251),od=sha(other);
  const forged={...r.staged,size:other.length,sha256:od,objectKey:`legacy-import/${r.staged.generation}/${r.legacyId}/personal-photo/${od}`};
  assert.equal(await promotion(bucket).promote(r.principal,forged,other,binding),'stagedChanged');
- // Bytes that are not the staged row's (the same size, other bytes) never reach a transaction.
- await assert.rejects(promotion(bucket).promote(r.principal,r.staged,uniquePng(),binding),DocumentPromotionError);
+ // Bytes that are not the staged row's (the same size, other bytes: another valid PNG) never reach a transaction. A fresh
+ // uniquePng() is 78 or 79 bytes, so draw until the size matches: a size mismatch would let the size check mask the digest check.
+ let same=uniquePng();while(same.length!==r.staged.size||same.equals(r.bytes))same=uniquePng();
+ await assert.rejects(promotion(bucket).promote(r.principal,r.staged,same,binding),DocumentPromotionError);
  await assert.rejects(promotion(bucket).promote(r.principal,{...r.staged,objectKey:'legacy-import/elsewhere'},r.bytes,binding),DocumentPromotionError);
  // A principal id the document store cannot own is reported, not a failure that stops the walk.
  assert.equal(await promotion(bucket).promote('admin@example.test',r.staged,r.bytes,binding),'ineligible');
