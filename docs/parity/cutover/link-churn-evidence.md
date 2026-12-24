@@ -34,17 +34,21 @@ This is synthetic evidence of what each import mode that finds its person throug
 | payhistory | History stays on P; nothing is imported for P2. All 3 transfers are conflicts and all 4 lines `changed`. Exit 3 on every run. | History stays on P. All 3 transfers and 4 lines are `extra`, and all lines are held `no_person`. Exit 3 on every run. | **GAP:** C's pay history is written to P and **the run ends 0 `ok`**. Only the next run reports it, as after a relink. |
 | recruit | History stays on P; nothing is imported for P2. The moved person's suggestion, invitation, application and interest are conflicts and `changed`; the story and interview below them are held. Exit 3 on every run. | History stays on P. The moved person's rows are held `no_person`. Exit 3 on every run. | **GAP:** the people map is read once. C's rows are written to P and **the run ends 0 `ok`**. Only the next run reports it, as after a relink. |
 | promote (contacts) | **EXPOSURE:** P keeps C's phone, handle and civil ID. The rerun records a promotion for P2 with every value `taken` (by P), so P2 gets nothing. Exit 0 `ok`; only the per-field `taken` counts show it. | **EXPOSURE:** P keeps C's phone, handle and civil ID. Nothing is reported; every run ends 0 `ok`. | Safe: the promotion rechecks the link `FOR SHARE` and skips P as `notLinked`. P2, linked meanwhile, is promoted later in the same walk. Exit 0. |
-| docpromote | **EXPOSURE:** the rerun promotes C's photo to P2 while P keeps its own promoted copy. Both slots are active and both people download C's file. Exit 0 `ok`, `sincePromoted {changed: 0, gone: 0}`. | **EXPOSURE:** P keeps C's photo. Nothing is reported; every run ends 0 `ok`. | Safe: the promotion rechecks the link and holds P as `notLinked` (exit 3). P2 is promoted later in the same walk, and the rerun ends 0 `ok`. |
+| docpromote | P keeps its promoted copy of C's photo, and the rerun reports it as `moved` (`sincePromoted {moved: 1}`). P2's pair is held as `promotedElsewhere`, so P2 gets nothing and no second person gets the file. Exit 3 on every rerun. | **EXPOSURE:** P keeps C's photo. Nothing is reported; every run ends 0 `ok`. | Safe: the promotion rechecks the link and holds P as `notLinked` (exit 3). P2 is promoted later in the same walk, and the rerun ends 0 `ok`. |
 
 In every mode and case, the run after the rerun is a no-op row for row. No mode moves or removes anything already stored when a link changes.
+
+The docpromote RELINK row describes main after the importer's owner-move fix. Before that fix, the rerun promoted C's photo to P2 as well, ended 0 `ok`, and reported nothing.
 
 ## Findings for the importer
 
 These were sent to the importer lane as gaps, not fixed here.
 
-1. **The promotions leave a person's contacts and documents with a principal that is no longer linked** (promote and docpromote, RELINK and UNLINK). If staff relink because P was the wrong person, P keeps C's civil ID, phone, handle and documents. After a relink, docpromote also gives P2 a second live copy of C's documents. No run reports this: exit 0, `ok`.
-   - Both pending walks exclude only the principal's own promotions.
-   - `sincePromoted` is keyed on the legacy candidate id, so it does not notice that the promotion now belongs to an unlinked principal.
+1. **The promotions leave a person's contacts and documents with a principal that is no longer linked.** If staff relink because P was the wrong person, P keeps C's civil ID, phone, handle and documents.
+   - promote, RELINK and UNLINK: no run reports it; every run exits 0 `ok`.
+   - docpromote, UNLINK: no run reports it; every run exits 0 `ok`.
+   - docpromote, RELINK: P's copy is now reported as `moved` and held for disposition (exit 3), and P2 gets no second copy.
+   - The contact pending walk excludes only the principal's own promotions.
    - `m4 dispose` has no route for any of it.
 2. **payhistory and recruit can write a person's history to the wrong principal and still end `ok`** (MIDRUN). They read the link once, before the write, and nothing rechecks it at write time. This is CodeRabbit 6491847160's activation-gate concern for recruit's single people-map read, and the same holds for payhistory's `candidateLinks()`. candidatework does the same write, but its legacy totals read-back holds the run in the same invocation. The promotions are safe because they recheck the link under `FOR SHARE` inside their own transaction.
 3. **History modes report a link change, but never resolve it** (RELINK, UNLINK). Every rerun exits 3 with the same conflicts, extras and holds. History stays visible on P and nothing reaches P2.
@@ -77,14 +81,14 @@ A local run killed 9 of 9 mutants, each in the build only:
 | the contact promotion reads the first recorded link, not the current one | contact promotion | `LINK_CHURN_PROMOTE_MIDRUN` | rows after the first run |
 | the document promotion does not recheck the link | document promotion | `LINK_CHURN_DOCPROMOTE_MIDRUN` | rows after the first run |
 | contact pending excludes a candidate promoted to anyone | contact promotion | `LINK_CHURN_PROMOTE_RELINK` | rows after the rerun |
-| document pending excludes a candidate's kind promoted to anyone | CLI | `LINK_CHURN_DOCPROMOTE_RELINK` | rows after the rerun |
+| document pending excludes a candidate's kind promoted to anyone | CLI | `LINK_CHURN_DOCPROMOTE_RELINK` | the rerun's counts |
 | a recruit application's digest leaves out its person | recruit applications planner | `LINK_CHURN_RECRUIT_RELINK` | report refs |
 | a pay history line's digest leaves out its person | pay history planner | `LINK_CHURN_PAYHISTORY_RELINK` | report refs |
 | an unlinked candidate still resolves to its last principal | candidate link read | `LINK_CHURN_PAYHISTORY_UNLINK` | report refs |
 | candidatework completes whatever its legacy totals say | CLI | `LINK_CHURN_CANDIDATEWORK_MIDRUN` | exits |
 | the candidatework receipt names the linked principals | CLI | `LINK_CHURN_CANDIDATEWORK_RELINK` | no receipt carries a person |
 
-The two "pending excludes" mutants are close to a possible fix for finding 1. They are killed because the suite pins today's behaviour, so a fix will change these expectations on purpose.
+The "contact pending excludes" mutant is close to a possible fix for finding 1. It is killed because the suite pins today's behaviour, so a fix will change that expectation on purpose.
 
 ## How to run
 

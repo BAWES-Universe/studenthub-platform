@@ -61,10 +61,11 @@ const mutations = [
       `"SELECT legacy_candidate_id FROM legacy_account_link_events WHERE principal_id = $1 AND kind = 'linked' ORDER BY occurred_at LIMIT 1"`]]],
   ["the document promotion does not recheck the link", FIRST, J("DOCPROMOTE", "MIDRUN"), store,
     [["                if (link.rowCount !== 1)\n                    return 'notLinked';\n                if (link.rows[0].legacy_candidate_id !== staged.legacyId)\n                    return 'linkChanged';\n", ""]]],
-  // The pending walks exclude a principal's own promotions only, so the newly linked person is taken up.
+  // The pending walks exclude a principal's own promotions only, so the newly linked person is taken up (contacts) or
+  // held as promotedElsewhere (documents).
   ["contact pending excludes a candidate promoted to anyone", AFTER, J("PROMOTE", "RELINK"), contacts,
     [["WHERE p.principal_id = l.principal_id)", "WHERE p.legacy_candidate_id = l.legacy_candidate_id)"]]],
-  ["document pending excludes a candidate's kind promoted to anyone", AFTER, J("DOCPROMOTE", "RELINK"), cli,
+  ["document pending excludes a candidate's kind promoted to anyone", "the rerun's counts", J("DOCPROMOTE", "RELINK"), cli,
     [["WHERE p.principal_id = l.principal_id AND p.kind = d.kind)", "WHERE p.legacy_candidate_id = d.legacy_candidate_id AND p.kind = d.kind)"]]],
   // The history modes' digests name the person, so a stored row on the old principal is a conflict, not unchanged.
   ["a recruit application's digest leaves out its person", REFS, J("RECRUIT", "RELINK"), applications,
