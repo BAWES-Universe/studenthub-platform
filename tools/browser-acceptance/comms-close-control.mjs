@@ -61,9 +61,12 @@ process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bou
 // The database step's probes for a run without ownership evidence. The step waits at most SETTLE_MS for them in all
 // (ownedDatabaseStep), so each probe's own client waits fit well inside it: PROBE_MS to connect, PROBE_MS for the
 // query, and PROBE_MS to close before the socket is destroyed.
+// Both probes only read server-wide catalogs, so they connect to the maintenance database `postgres` on the same server,
+// as dropRunDatabase does: an unavailable run or base database cannot turn an answerable question into "unknown".
 const SETTLE_MS = 10_000, PROBE_MS = 2_000;
+const maintenanceUrl = (() => { const u = new URL(base); u.pathname = "/postgres"; return u.toString(); })();
 const probeQuery = async (text, values) => {
-  const client = new pg.Client({ connectionString: base, connectionTimeoutMillis: PROBE_MS, query_timeout: PROBE_MS });
+  const client = new pg.Client({ connectionString: maintenanceUrl, connectionTimeoutMillis: PROBE_MS, query_timeout: PROBE_MS });
   client.on("error", () => undefined);
   try {
     await client.connect();
@@ -77,9 +80,13 @@ const probeQuery = async (text, values) => {
 };
 // Whether a backend is still running exactly `CREATE DATABASE "<name>"`, the statement isolatedImportDatabase sends.
 // Compared with strpos, never LIKE (where `_` is a wildcard), and only on active backends.
+// pg_stat_activity shows a backend's query only while track_activities is on. When it is off here, "no such backend"
+// would prove nothing, so the probe throws and the step reports the state as unknown and leaves the name alone.
+// (A backend that turned it off in its own session cannot be seen at all; isolatedImportDatabase does not do that.)
 const creatingBackend = async (database) => {
   const statement = `CREATE DATABASE "${database}"`;
-  const rows = await probeQuery("SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND strpos(query, $1) = 1 AND length(rtrim(query, ' ;')) = length($1)", [statement]);
+  const rows = await probeQuery("SELECT current_setting('track_activities') AS tracking, (SELECT count(*)::int FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND strpos(query, $1) = 1 AND length(rtrim(query, ' ;')) = length($1)) AS n", [statement]);
+  if (rows[0].tracking !== "on") throw new Error(`track_activities is ${rows[0].tracking}, so a running CREATE cannot be seen`);
   return rows[0].n > 0;
 };
 const catalogHas = async (database) => (await probeQuery("SELECT 1 FROM pg_database WHERE datname = $1", [database])).length === 1;
