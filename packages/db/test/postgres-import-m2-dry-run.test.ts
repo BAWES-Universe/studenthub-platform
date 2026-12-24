@@ -391,6 +391,7 @@ test("M-7 documents: after a complete doccheck, doccopy and docpromote, a later 
       changed: [{ legacyId: id(0), kind: "resume" }],
       gone: [{ legacyId: id(0), kind: "civil-id-back" }, { legacyId: id(7), kind: "personal-photo" }],
       moved: [],
+      movedTo: [],
     }, "the private report names them by legacy id and kind");
     // Nothing promoted is replaced or removed: the records, the slots and every live object are kept as they were.
     const records = await promotions(pool);

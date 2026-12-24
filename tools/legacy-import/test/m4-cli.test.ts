@@ -1692,23 +1692,31 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 
-test("M-7: many promoted documents no longer selected are classified by one digest lookup each, in the report's sorted order", async () => {
+test("M-7: a shared-digest fan-out (many earlier owners of the staged file, many gone) is held with bounded work and a report that lists each destination once", async () => {
   const a = await acceptedCopy();
   try {
-    // 50,000 earlier promotions legacy no longer selects (other bytes), and one whose file is now selected under 31.
-    const gone = Array.from({ length: 50_000 }, (_, i) => ({ legacyId: String(100_000 + ((i * 7919) % 50_000)), kind: "resume", sha256: (i % 16).toString(16).repeat(64) }));
-    a.db.promotedDocs = [...gone, { legacyId: "32", kind: "personal-photo", sha256: sha256(a.photo) }];
+    // 25,000 earlier promotions of the exact staged photo under other legacy ids (one shared-digest bucket), and 25,000
+    // promotions of other bytes legacy no longer selects.
+    const ids = (from: number) => Array.from({ length: 25_000 }, (_, i) => String(from + ((i * 7919) % 25_000)));
+    a.db.promotedDocs = [
+      ...ids(100_000).map((legacyId) => ({ legacyId, kind: "personal-photo", sha256: sha256(a.photo) })),
+      ...ids(200_000).map((legacyId, i) => ({ legacyId, kind: "resume", sha256: (i % 16).toString(16).repeat(64) })),
+    ];
     const h = promoteHarness(a);
     const started = Date.now();
     assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
-    assert.ok(Date.now() - started < 10_000, "the post-walk classification does not rescan the selection per document");
+    assert.ok(Date.now() - started < 10_000, "no per-pair or per-row copy of a digest bucket");
     const r = promoteReceipt(a, h);
-    assert.deepEqual(r.docPromotion!.sincePromoted, { changed: 0, gone: 50_000, moved: 1 });
+    assert.deepEqual([r.docPromotion!.rules.promoted, r.docPromotion!.rules.promotedElsewhere, a.db.docPromoted.length], [0, 1, 0], "the hold is kept");
+    assert.deepEqual(r.docPromotion!.sincePromoted, { changed: 0, gone: 25_000, moved: 25_000 });
     const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
-    assert.deepEqual(report.sincePromoted.moved, [{ legacyId: "32", kind: "personal-photo", to: ["31"] }]);
-    const ids = report.sincePromoted.gone.map((g: { legacyId: string }) => g.legacyId);
-    assert.deepEqual(ids, [...ids].sort((x: string, y: string) => x.length - y.length || (x < y ? -1 : x > y ? 1 : 0)), "gone stays in legacy id order");
-    assert.equal(ids[0], "100000");
+    assert.deepEqual(report.sincePromoted.movedTo, [["31"]], "the destination group is listed once");
+    assert.ok(report.sincePromoted.moved.every((m: { to: unknown }) => m.to === 0), "every moved row names it by group, a constant-size reference");
+    for (const list of [report.sincePromoted.gone, report.sincePromoted.moved]) {
+      const order = list.map((g: { legacyId: string }) => g.legacyId);
+      assert.deepEqual(order, [...order].sort((x: string, y: string) => x.length - y.length || (x < y ? -1 : x > y ? 1 : 0)), "rows stay in legacy id order");
+    }
+    assert.ok(!readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8").includes(sha256(a.photo)), "the report carries no digest");
     cleanup(h);
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
@@ -1726,7 +1734,7 @@ test("M-7: a staged file already promoted to another legacy candidate is held, n
     assert.deepEqual(r.docPromotion!.sincePromoted, { changed: 0, gone: 0, moved: 1 });
     assert.deepEqual(a.db.docPromoted, [], "nothing reaches the promotion: no second person gets the file");
     const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
-    assert.deepEqual(report.sincePromoted, { changed: [], gone: [], moved: [{ legacyId: "32", kind: "personal-photo", to: ["31"] }] }, "the private report says where it went");
+    assert.deepEqual(report.sincePromoted, { changed: [], gone: [], moved: [{ legacyId: "32", kind: "personal-photo", to: 0 }], movedTo: [["31"]] }, "the private report says where it went, by group");
     const everything = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
     assert.ok(!everything.includes('"31"') && !everything.includes('"32"') && !everything.includes(sha256(a.photo)), "the receipt and log carry counts only");
     assert.ok(h.out.includes("docpromote sincePromoted changed=0 gone=0 moved=1"));
@@ -1752,7 +1760,7 @@ test("M-7: docpromote reports documents an earlier run promoted that legacy has 
     assert.equal(r.docPromotion!.rules.promoted, 1, "this run's own walk is unchanged");
     assert.equal(h.calls.filter((c) => c === "promotedDocuments").length, 2, "read before the walk (files promoted elsewhere) and once after it");
     const report = JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.report.json`), "utf8"));
-    assert.deepEqual(report.sincePromoted, { changed: [{ legacyId: "31", kind: "personal-photo" }], gone: [{ legacyId: "32", kind: "resume" }], moved: [] }, "the private report names them");
+    assert.deepEqual(report.sincePromoted, { changed: [{ legacyId: "31", kind: "personal-photo" }], gone: [{ legacyId: "32", kind: "resume" }], moved: [], movedTo: [] }, "the private report names them");
     assert.ok(!JSON.stringify(report).includes("0a1b2c3d".repeat(8)), "the report carries no promoted digest");
     const everything = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
     assert.ok(!everything.includes('"31"') && !everything.includes('"32"') && !everything.includes("0a1b2c3d".repeat(8)), "the receipt and log carry counts only");

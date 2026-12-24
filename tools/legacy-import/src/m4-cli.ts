@@ -2409,8 +2409,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       ids.add(p.legacyId); promotedTo.set(p.sha256, ids);
     }
   } catch { return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
-  const elsewhere = (legacyId: string, sha256: string) =>
-    [...(promotedTo.get(sha256) ?? []), ...(selectedUnder.get(sha256) ?? [])].some((id) => id !== legacyId);
+  // Whether a digest bucket holds any legacy id other than this one: membership and size only, never a copy of the bucket.
+  const hasOther = (ids: ReadonlySet<string> | undefined, legacyId: string) => ids !== undefined && (ids.size > 1 || (ids.size === 1 && !ids.has(legacyId)));
+  const elsewhere = (legacyId: string, sha256: string) => hasOther(promotedTo.get(sha256), legacyId) || hasOther(selectedUnder.get(sha256), legacyId);
 
   let promoter: DocumentPromoter;
   try { promoter = (deps.promoter ?? envPromoter)(env); } catch { return refuse("promoterConfig"); }
@@ -2462,7 +2463,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   // M-7: documents earlier runs promoted that this selection no longer has as promoted, read on the writer session once
   // the walk ended. Nothing promoted is replaced or removed; they are reported for disposition.
   const changed: { legacyId: string; kind: string }[] = [], gone: { legacyId: string; kind: string }[] = [];
-  const moved: { legacyId: string; kind: string; to: string[] }[] = [];
+  // A moved row names its destination by group: each digest's sorted legacy ids (those now selecting the file) are listed
+  // once in `movedTo`, however many earlier promotions point at them.
+  const moved: { legacyId: string; kind: string; sha256: string }[] = [];
   if (ended && !bounded) {
     let promoted: Awaited<ReturnType<WriteTarget["promotedDocuments"]>>;
     try { promoted = await target.promotedDocuments(); } catch { bind(base, counts()); return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
@@ -2470,21 +2473,26 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       if (!/^[1-9][0-9]{0,17}$/.test(p.legacyId) || !DOC_KINDS.has(p.kind)) { bind(base, counts()); return fail("m4.report.unsafe"); }
       const now = selection.get(tuple(p.legacyId, p.kind));
       // The selection's own index by digest (built before the walk): one lookup per promoted document, never a rescan.
-      const to = now ? [] : [...(selectedUnder.get(p.sha256) ?? [])].filter((id) => id !== p.legacyId)
-        .sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
-      if (!now && to.length > 0) moved.push({ legacyId: p.legacyId, kind: p.kind, to });
+      if (!now && hasOther(selectedUnder.get(p.sha256), p.legacyId)) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
       else if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
       else if (now.sha256 !== p.sha256) changed.push({ legacyId: p.legacyId, kind: p.kind });
     }
     const order = (a: { legacyId: string; kind: string }, b: { legacyId: string; kind: string }) => (a.legacyId.length - b.legacyId.length || (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0)) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
     changed.sort(order); gone.sort(order); moved.sort(order);
   }
+  const byId = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+  const groupOf = new Map<string, number>(), movedTo: string[][] = [];
+  const movedRows = moved.map(({ legacyId, kind, sha256 }) => {
+    let group = groupOf.get(sha256);
+    if (group === undefined) { group = movedTo.length; groupOf.set(sha256, group); movedTo.push([...selectedUnder.get(sha256)!].sort(byId)); }
+    return { legacyId, kind, to: group };
+  });
   if (!await target.stillHeld()) { bind(base, counts()); return fail("m4.writerLost"); }
   const walked = counts();
   const result: DocPromotionCounts = ended && !bounded ? { ...walked, sincePromoted: { changed: changed.length, gone: gone.length, moved: moved.length } } : walked;
   const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";
   bind(base, result);
-  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "docpromote", at: deps.now().toISOString(), ...base, ...result, sincePromoted: { changed, gone, moved } });
+  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "docpromote", at: deps.now().toISOString(), ...base, ...result, sincePromoted: { changed, gone, moved: movedRows, movedTo } });
   publish(status);
   deps.log(`docpromote selected=${result.selected} handled=${result.handled} ${DOC_PROMOTION_RULES.map((r) => `${r}=${rules[r]}`).join(" ")} bounded=${bounded}`);
   deps.log(`docpromote sincePromoted changed=${changed.length} gone=${gone.length} moved=${moved.length}`);

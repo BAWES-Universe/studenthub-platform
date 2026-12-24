@@ -338,7 +338,7 @@ test("DOC_DELTA_REPLACED: a promoted document whose file legacy replaces is repo
   assert.deepEqual(second.p.sincePromoted, { changed: 2, gone: 0, moved: 0 }, "the receipt counts the two replaced files");
   assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.complete, second.p.handled, second.p.rules.promoted],
     [3, "incomplete", true, 0, 0], "nothing is pending, nothing is promoted, and the run ends incomplete");
-  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(0, "personal-photo"), ref(0, "resume")], gone: [], moved: [] },
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(0, "personal-photo"), ref(0, "resume")], gone: [], moved: [], movedTo: [] },
     "the private report names the replaced photo and resume; the renamed front with the same bytes and 3's held slot are not reported");
   assert.deepEqual(await promotions(db.pool), recordsBefore, "every promotion record is unchanged");
   assert.deepEqual(recordsBefore, [record(0, "civil-id-front", "promoted", B.front0), record(0, "personal-photo", "promoted", B.photo0), record(0, "resume", "promoted", B.cv0),
@@ -377,7 +377,7 @@ test("DOC_DELTA_DELETED: a person archived or removed in legacy after promotion 
   assert.deepEqual(await stagedRows(db.pool, g2), [`${id(8)}|personal-photo|${sha256(B.photo8)}`], "generation 2 stages 8's photo only");
   assert.deepEqual(second.p.sincePromoted, { changed: 0, gone: 3, moved: 0 }, "every promoted document of the archived and the removed person is counted gone");
   assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.handled], [3, "incomplete", 0], "nothing is promoted and the run ends incomplete");
-  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [], gone: [ref(1, "personal-photo"), ref(2, "personal-photo"), ref(2, "resume")], moved: [] },
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [], gone: [ref(1, "personal-photo"), ref(2, "personal-photo"), ref(2, "resume")], moved: [], movedTo: [] },
     "the private report names all three documents of the archived and the removed person");
   assert.deepEqual(await promotions(db.pool), recordsBefore, "every promotion record is kept, as promoted");
   assert.deepEqual(await slots(db.pool), slotsBefore, "every slot stays active");
@@ -422,7 +422,8 @@ test("DOC_DELTA_OWNER: a document whose file moves to another legacy candidate i
   assert.deepEqual(second.promote.report()!.sincePromoted, {
     changed: [ref(6, "resume")],
     gone: [ref(9, "civil-id-back")],
-    moved: [{ ...ref(4, "civil-id-front"), to: [id(5)] }, { ...ref(7, "resume"), to: [id(6)] }],
+    moved: [{ ...ref(4, "civil-id-front"), to: 0 }, { ...ref(7, "resume"), to: 1 }],
+    movedTo: [[id(5)], [id(6)]],
   }, "the report names 6's resume as changed, 9's back as gone, and 4's front and 7's resume as moved, with the legacy id now holding each");
   assert.deepEqual(await promotions(db.pool), [
     record(10, "personal-photo", "promoted", B.photo10),
