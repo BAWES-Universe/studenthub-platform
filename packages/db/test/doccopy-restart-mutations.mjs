@@ -517,6 +517,17 @@ async function stalledProbeControl() {
  * teardown and then verifies that no fixture is left.
  */
 function exactNameControl() { return track(exactNameControlOnce()); }
+/**
+ * Sends one ownership fixture's CREATE. A copy announces the name first (`FIXTURE <name>`), and the `fixture1` and
+ * `fixture2` points signal with the CREATE sent but not yet answered. The control is tracked work, so a stop waits for the
+ * CREATE to settle and for the control's teardown, with no time bound, before it checks that no fixture is left.
+ */
+async function createFixture(client, name, point) {
+  if (INTERRUPT) process.stdout.write(`FIXTURE ${name}\n`);
+  const sent = client.query(`CREATE DATABASE ${client.escapeIdentifier(name)}`);
+  interruptAt(point);
+  await sent;
+}
 async function exactNameControlOnce() {
   checkpoint();
   const runName = `r${randomBytes(5).toString("hex")}`, name = (n) => `dcrs_${runName}_ctl_${n}_${randomBytes(6).toString("hex")}`;
@@ -532,7 +543,7 @@ async function exactNameControlOnce() {
   try {
     writeFileSync(ledgerOf(runName), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
     await withClient("the ownership control", async (client) => {
-      for (const d of first) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+      for (const d of first) { checkpoint(); await createFixture(client, d, "fixture1"); }
       const made = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [first])).rows.map((r) => r.datname);
       assert.deepEqual(made, [...first].sort(), "every fixture exists before the sweep");
       await assert.rejects(dropRunDatabases(runName), (error) => {
@@ -548,7 +559,7 @@ async function exactNameControlOnce() {
       // An otherwise valid ledger: the run's own recorded database is dropped, and an unrecorded one under its exact
       // prefix is still reported by name and left in place (the sweep does not pass silently).
       writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
-      for (const d of [validOwn, validStray]) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+      for (const d of [validOwn, validStray]) { checkpoint(); await createFixture(client, d, "fixture2"); }
       await assert.rejects(dropRunDatabases(validRun), (error) => {
         assert.equal(error.message, `${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
         return true;
@@ -567,7 +578,7 @@ async function exactNameControlOnce() {
     });
   } catch (error) { teardown.push(error.message); }
   for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
-  if (!teardown.length) for (const d of fixtures) pending.fixtures.delete(d);
+  // The names stay registered after a clean teardown: a later stop checks them too, as positive evidence that none is left.
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown], { failure });
   if (failure) throw failure;
@@ -613,7 +624,10 @@ async function boundControls() {
 
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "child", "none", "hold"].includes(INTERRUPT), `DOCCOPY_MUT_INTERRUPT must be write, child, none or hold, not ${INTERRUPT}`);
+  assert.ok(["write", "child", "none", "hold", "fixture1", "fixture2"].includes(INTERRUPT), `DOCCOPY_MUT_INTERRUPT must be write, child, none, hold, fixture1 or fixture2, not ${INTERRUPT}`);
+  // `fixture1` and `fixture2` run only the ownership control, and signal with a fixture CREATE sent but not yet answered,
+  // in its first or its second CREATE loop.
+  if (INTERRUPT === "fixture1" || INTERRUPT === "fixture2") { await exactNameControl(); throw new Error(`the run was not interrupted at ${INTERRUPT}`); }
   const [, , pattern, file, edits] = mutations[0];
   // `hold` runs the first mutant against its journey, then stays alive with the mutant written until its owner kills it,
   // so the stalled-probe control's deadline always finds it running, however quickly the suite ends.
@@ -656,6 +670,22 @@ await observationControl();
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
 await exactNameControl();
+// The ownership control interrupted inside each CREATE loop: the copy must report its cleanup verified only once every
+// fixture it announced is gone, with the in-flight CREATE settled first.
+for (const point of ["fixture1", "fixture2"]) {
+  const child = await ownedHarness({ DOCCOPY_MUT_INTERRUPT: point });
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
+  assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
+  const names = [...child.stdout.matchAll(/^FIXTURE (dcrs_[a-z0-9_]+)$/gm)].map((m) => m[1]);
+  assert.equal(names.length, point === "fixture1" ? 1 : 6, `interrupted at ${point}: the copy announced the fixtures up to its interrupted CREATE\n${child.stdout}`);
+  // Give any CREATE the copy's stop did not settle time to commit, then check: nothing may appear after a verified cleanup.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const left = await withClient("the fixture check", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names])).rows.map((r) => r.datname));
+  if (left.length) await withClient("the fixture cleanup", async (client) => { for (const name of left) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); });
+  assert.deepEqual(left, [], `interrupted at ${point}: no fixture database is left`);
+  process.stdout.write(`CONTROL interrupted during the ownership control's ${point === "fixture1" ? "first" : "second"} CREATE loop: the CREATE settled, every fixture dropped, exit 143\n`);
+}
 // Bound controls: a stuck close and a URL timeout override.
 await boundControls();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
