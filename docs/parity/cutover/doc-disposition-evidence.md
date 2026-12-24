@@ -29,11 +29,17 @@ This is synthetic evidence of what the operator CLI offers today for the three f
 
 `packages/db/test/import-doc-disposition-mutations.mjs` is a renamed copy of the signal-safe harness in `import-doc-delta-mutations.mjs`: prefix `ddsp`, run env `DOC_DISPOSITION_RUN`, control env `DOCDISP_MUT_*`. Only the built modules, the suite, the journeys, the setup control and the mutants are its own.
 
-A local run printed every CONTROL line:
+Cleanup takes positive ownership, never a prefix:
+- The harness runs only against a disposable test target: the loopback binding attested in `TEST_DISPOSABLE_DATABASE_URL`, or the hosted Platform CI scratch service. This is the fixture reset's rule (`helpers/pay-aware-fixture-reset`).
+- Before each CREATE, the suite appends `INTENT <name>` to its run's ledger (`DOC_DISPOSITION_LEDGER`, a file in a directory the outermost harness makes). Right after the commit, it appends `CREATED <name>`.
+- A sweep drops exactly the recorded, well-formed names of its own run, quoted as identifiers.
+- Some entries are ambiguous: a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed. These are left untouched, and the sweep fails, naming each one.
+
+Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch server's URL. A local run printed every CONTROL line:
 - a failing setup is not counted as a kill;
 - interruptions at write and at child exit 143, with the modules restored and no database left;
 - a copy killed mid-suite, an observation that throws and a probe that never answers are each cleaned up by the owner;
-- a sweep drops only its exact run's databases;
+- a sweep drops only what its run's ledger records as created; an unrecorded database under the run's own prefix, an uncommitted intent, a record with no intent, a malformed line and another run's database all survive, and each ambiguous entry is reported;
 - process-group state fails closed;
 - a stuck `end()` is torn down, and a URL `query_timeout` does not override the harness cap;
 - a sweep that fails during an interruption is reported as failed (exit 1).
@@ -59,7 +65,7 @@ A local run killed 9 of 9 mutants, each in the build only:
 ```
 npm run build
 DATABASE_URL=postgres://... node --test dist/packages/db/test/postgres-import-doc-disposition.test.js
-DATABASE_URL=postgres://... node packages/db/test/import-doc-disposition-mutations.mjs
+DATABASE_URL=postgres://... TEST_DISPOSABLE_DATABASE_URL="$DATABASE_URL" node packages/db/test/import-doc-disposition-mutations.mjs
 ```
 
 Synthetic data only. Never point `DATABASE_URL` at a shared or staging server: the harness creates and drops `ddsp_*` databases on it.
