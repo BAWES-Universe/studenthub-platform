@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { before, test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
@@ -16,7 +16,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //
 // Each journey runs in a database of its own (helpers/isolated-import-database, prefix rdlt_<run>_, where <run> is
 // RDELTA_RUN or "local"), created, migrated and proven fresh before any write, used by every CLI connection, and dropped
-// afterwards. Its temporary directory is named rdlt-<run>-, so a harness can sweep what a killed run leaves. The data is
+// afterwards; under the mutation harness each is also recorded in the run's ownership ledger (RDELTA_LEDGER). Its
+// temporary directory is named rdlt-<run>-, so a harness can sweep what a killed run leaves. The data is
 // synthetic only: no legacy copy is read, and nothing here is a rehearsal on staging. Receipts carry counts and codes only.
 
 const URL = process.env.DATABASE_URL ?? "";
@@ -25,6 +26,20 @@ const RUN = process.env.RDELTA_RUN ?? "local";
 // a copy has a token of 18).
 assert.match(RUN, /^[a-z0-9]{1,19}$/, "RDELTA_RUN is a short lower-case token");
 const PREFIX = `rdlt_${RUN}_`;
+/**
+ * The harness's ownership ledger for this run (RDELTA_LEDGER, set only by the mutation harness): before each CREATE the
+ * suite appends `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops exactly the
+ * databases this run made, and nothing it merely finds under the run's prefix.
+ */
+const LEDGER = process.env.RDELTA_LEDGER;
+if (LEDGER !== undefined && (process.env.RDELTA_RUN === undefined || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RDELTA_LEDGER is not this run's ledger");
+/** A database of the journey's own, recorded in the harness's ledger when there is one. */
+function ownDatabase(t: TestContext, label: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX);
+  const name = `${PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`));
+}
 const MIRROR_ID = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
 type Row = Record<string, unknown>;
 type Sources = Record<string, Row[]>;
@@ -231,7 +246,7 @@ function diff(before: Record<string, string[]>, after: Record<string, string[]>)
 
 /** A fresh database of the journey's own, its world, a complete first run, the change, a second run and a third on the same rows. */
 async function journey(t: TestContext, mode: Mode, change: (s: Sources) => Sources) {
-  const db = await isolatedImportDatabase(URL, mode === "recruit" ? "rc" : "sw", (drop) => t.after(drop), PREFIX);
+  const db = await ownDatabase(t, mode === "recruit" ? "rc" : "sw");
   assert.deepEqual((await db.pool.query("SELECT (SELECT count(*)::int FROM principals) AS p, (SELECT count(*)::int FROM recruit_requests) AS r, (SELECT count(*)::int FROM work_staff_sessions) AS s")).rows,
     [{ p: 0, r: 0, s: 0 }], "the journey's own database starts with no person, request or staff session");
   let sources: Sources, operator: string, privateValues: string[];

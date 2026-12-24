@@ -40,7 +40,13 @@ In every case docpromote never replaces or removes a promoted document, a slot o
 
 `packages/db/test/import-doc-delta-mutations.mjs` is a renamed copy of the signal-safe harness in `docpromote-restart-mutations.mjs` (itself the promote harness's): prefix `ddlt`, run env `DOC_DELTA_RUN`, control env `DOCDELTA_MUT_*`. Only the built modules, the suite, the journeys, the setup control and the mutants are its own. One change: the stalled-probe control's `full` mode runs the whole suite ten times over, because this suite takes a few seconds and one pass could end before the 8 s deadline on a fast host.
 
-A local run printed every CONTROL line: a failing setup is not counted as a kill; interruptions at write and at child exit 143 with modules restored and no database left; a copy killed mid-suite, an observation that throws and a probe that never answers are all cleaned up by the owner; a sweep drops only its exact run's databases; zombie-only process groups count as gone and uncertain reads as live; a stuck `end()` is torn down and a URL `query_timeout` does not override the cap; and a sweep that fails during an interruption is reported as failed (exit 1). Every journey passed alone, unmutated, and the whole suite passed again after the mutants.
+Cleanup takes positive ownership, never a prefix:
+- The harness runs only against a disposable test target: the loopback binding attested in `TEST_DISPOSABLE_DATABASE_URL`, or the hosted Platform CI scratch service. This is the fixture reset's rule (`helpers/pay-aware-fixture-reset`).
+- Before each CREATE, the suite appends `INTENT <name>` to its run's ledger (`DOC_DELTA_LEDGER`, a file in a directory the outermost harness makes). Right after the commit, it appends `CREATED <name>`.
+- A sweep drops exactly the recorded, well-formed names of its own run, quoted as identifiers (`helpers/run-database-ledger.mjs`).
+- Some entries are ambiguous: a name with no record, even under the run's own prefix; a malformed line; a record with no intent before it; or an intent whose database exists with no record that its CREATE committed. These are left untouched, and the sweep fails, naming each one. To find a name with no record, the sweep also lists the run's exact prefix (`starts_with`), but only to report what it finds; nothing is ever dropped on a prefix match.
+
+Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch server's URL. A local run printed every CONTROL line: a failing setup is not counted as a kill; interruptions at write and at child exit 143 with modules restored and no database left; a copy killed mid-suite, an observation that throws and a probe that never answers are all cleaned up by the owner; a sweep drops only what its run's ledger records as created (an unrecorded database under the run's own prefix, an uncommitted intent, a record with no intent, a malformed line and another run's database all survive, and each ambiguous entry is reported) With an otherwise valid ledger, the recorded database is dropped, and an unrecorded one under the run's prefix is named in the error and survives; zombie-only process groups count as gone and uncertain reads as live; a stuck `end()` is torn down and a URL `query_timeout` does not override the cap; and a sweep that fails during an interruption is reported as failed (exit 1). Every journey passed alone, unmutated, and the whole suite passed again after the mutants.
 
 A local run killed 19 of 19 mutants, each in the build only:
 
@@ -71,7 +77,7 @@ A local run killed 19 of 19 mutants, each in the build only:
 ```
 npm run build
 DATABASE_URL=postgres://... node --test dist/packages/db/test/postgres-import-doc-delta.test.js
-DATABASE_URL=postgres://... node packages/db/test/import-doc-delta-mutations.mjs
+DATABASE_URL=postgres://... TEST_DISPOSABLE_DATABASE_URL="$DATABASE_URL" node packages/db/test/import-doc-delta-mutations.mjs
 ```
 
 Synthetic data only. Never point `DATABASE_URL` at a shared or staging server: the harness creates and drops `ddlt_*` databases on it.
