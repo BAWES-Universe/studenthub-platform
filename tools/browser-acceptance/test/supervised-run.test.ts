@@ -76,7 +76,7 @@ test("SUPERVISED_RUN_PROCESS_EXITS_NONZERO a supervisor process with a child tha
 test("SUPERVISED_RUN_OWNERSHIP_FAILS_CLOSED an early cleanup (deadline before the run's CREATE was confirmed) never drops a database whose ownership was not established", async () => {
   let dropped = 0;
   let owned = false;
-  const database = ownedDatabaseStep("comms_x_run_h1_aaaaaaaaaaaa", { owned: () => owned, exists: async () => true, drop: async () => { dropped += 1; } });
+  const database = ownedDatabaseStep("comms_x_run_h1_aaaaaaaaaaaa", { owned: () => owned, exists: async () => true, creating: async () => false, drop: async () => { dropped += 1; } });
   const cleanup = onceCleanup({ processes: async () => {}, database }, 200);
   const end = await superviseRun(never<number | null>(), 30, cleanup);
   assert.deepEqual(end, { kind: "deadline", cleanup: { processes: "ok", database: "ownership of comms_x_run_h1_aaaaaaaaaaaa was never established, so it was left in place" } });
@@ -89,8 +89,60 @@ test("SUPERVISED_RUN_OWNERSHIP_FAILS_CLOSED an early cleanup (deadline before th
 test("SUPERVISED_RUN_OWNERSHIP_DROPS positive control: with ownership established the same step drops; with neither ownership nor a database it is ok and drops nothing", async () => {
   let dropped = 0;
   const drop = async () => { dropped += 1; };
-  await ownedDatabaseStep("d", { owned: () => true, exists: async () => true, drop })();
+  await ownedDatabaseStep("d", { owned: () => true, exists: async () => true, creating: async () => false, drop })();
   assert.equal(dropped, 1);
-  await ownedDatabaseStep("d", { owned: () => false, exists: async () => false, drop })();
+  await ownedDatabaseStep("d", { owned: () => false, exists: async () => false, creating: async () => false, drop })();
   assert.equal(dropped, 1);
+});
+
+test("SUPERVISED_RUN_UNSETTLED_CREATE a CREATE still running when the cleanup starts is waited for; if it then commits, the database is left in place and reported", async () => {
+  let polls = 0, dropped = 0;
+  const step = ownedDatabaseStep("d", {
+    owned: () => false,
+    creating: async () => { polls += 1; return polls < 4; }, // running for the first three looks, then committed
+    exists: async () => polls >= 4,
+    drop: async () => { dropped += 1; },
+  }, 2_000);
+  await assert.rejects(step(), /ownership of d was never established, so it was left in place/);
+  assert.equal(polls, 4, "the step waited until the CREATE settled before it looked at the catalog");
+  assert.equal(dropped, 0);
+});
+
+test("SUPERVISED_RUN_CREATE_NEVER_SETTLES a CREATE that keeps running past the settle bound is reported, not taken for 'never happened', and nothing is dropped", async () => {
+  let dropped = 0;
+  const started = Date.now();
+  const step = ownedDatabaseStep("d", { owned: () => false, creating: async () => true, exists: async () => false, drop: async () => { dropped += 1; } }, 200);
+  await assert.rejects(step(), /a CREATE of d was still running after 200 ms; ownership was never established, so it was left alone/);
+  assert.ok(elapsed(started) < 2_000, `reported after ${elapsed(started)} ms`);
+  assert.equal(dropped, 0);
+});
+
+test("SUPERVISED_RUN_STALLED_PROBE a CREATE check that never answers is cut at the settle bound and reported as unknown; nothing is dropped", async () => {
+  let dropped = 0, looked = 0;
+  const started = Date.now();
+  const step = ownedDatabaseStep("d", { owned: () => false, creating: () => never<boolean>(), exists: async () => { looked += 1; return false; }, drop: async () => { dropped += 1; } }, 200);
+  await assert.rejects(step(), /the CREATE check for d did not answer within 200 ms; ownership was never established, so it was left alone/);
+  assert.ok(elapsed(started) < 1_000, `reported after ${elapsed(started)} ms`);
+  assert.equal(looked, 0, "an unanswered CREATE check is not taken for 'no CREATE'");
+  assert.equal(dropped, 0);
+});
+
+test("SUPERVISED_RUN_SLOW_PROBE a CREATE check that answers 'no CREATE' only after the settle bound does not skip the bound", async () => {
+  let dropped = 0;
+  const started = Date.now();
+  const late = () => new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500));
+  const step = ownedDatabaseStep("d", { owned: () => false, creating: late, exists: async () => false, drop: async () => { dropped += 1; } }, 150);
+  await assert.rejects(step(), /the CREATE check for d did not answer within 150 ms/);
+  assert.ok(elapsed(started) < 450, `reported at the bound, after ${elapsed(started)} ms, not when the late answer came`);
+  assert.equal(dropped, 0);
+});
+
+test("SUPERVISED_RUN_STALLED_CATALOG a catalog look that never answers, or a probe that fails, is reported as unknown within the bound", async () => {
+  let dropped = 0;
+  const drop = async () => { dropped += 1; };
+  const started = Date.now();
+  await assert.rejects(ownedDatabaseStep("d", { owned: () => false, creating: async () => false, exists: () => never<boolean>(), drop }, 150)(), /the catalog look for d did not answer within 150 ms/);
+  assert.ok(elapsed(started) < 1_000);
+  await assert.rejects(ownedDatabaseStep("d", { owned: () => false, creating: async () => { throw new Error("connection refused"); }, exists: async () => false, drop }, 150)(), /the CREATE check for d failed \(connection refused\); ownership was never established/);
+  assert.equal(dropped, 0);
 });
