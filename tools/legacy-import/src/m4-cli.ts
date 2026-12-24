@@ -2656,6 +2656,16 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   bind(base);
   if (!await target.claimWriter()) return refuse("writerBusy");
 
+  // Under the writer lock, before any staged read: the accepted copy must be of the mirror's current generation, as the
+  // last ok refresh recorded it. A copy of an earlier generation would promote bytes legacy has since replaced. The
+  // shared refresh lock is held only for this read (no refresh is mid-write), then released: the walk reads no mirror.
+  const refreshLock = await deps.lock(lockPathFrom(env));
+  if (!refreshLock.held) return refuse("locked");
+  let last: unknown;
+  try { last = JSON.parse(readFileSync(env.LEGACY_REFRESH_REPORT || REFRESH_REPORT_PATH, "utf8")); } catch { last = undefined; } finally { refreshLock.release(); }
+  if (!refreshIdentity(last)) return refuse("refreshNotOk");
+  if (refreshProvenance(last)?.generation !== generation) return refuse("generationMismatch");
+
   // Under the writer lock: every selected document is staged in this generation exactly as selected.
   const staged = new Map<string, StagedDocument>();
   try {

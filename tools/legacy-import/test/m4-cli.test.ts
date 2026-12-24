@@ -1710,6 +1710,26 @@ const promoteHarness = (a: Awaited<ReturnType<typeof acceptedCopy>>, opts: Harne
   env: { ...copyEnv, M4_ACCEPTED_DOCCOPY: a.accepted, M4_EXPECTED_STAGED: a.staged, M4_OUTPUT_DIR: a.out, ...opts.env } });
 const promoteReceipt = (a: { out: string }, h: Harness) => JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.receipt.json`), "utf8")) as M4Receipt;
 
+test("docpromote refuses an accepted copy of an earlier mirror generation, or with no ok refresh, before any staged read", async () => {
+  const a = await acceptedCopy();
+  try {
+    const cases: [string, string, Record<string, unknown> | "notOk"][] = [
+      ["a later refresh recorded another generation", "generationMismatch", { mirror: { serverId: MIRROR_ID, schema: "legacy_mirror", generation: "0a1b2c3d-4e5f-4a60-8b7c-9d0e1f2a3b4c" } }],
+      ["the last refresh is not ok", "refreshNotOk", "notOk"],
+    ];
+    for (const [why, code, over] of cases) {
+      const dir = over === "notOk" ? withProvenance(mkdtempSync(path.join(tmpdir(), "m4-cli-")), { ok: false }) : provenancedDir(over);
+      const h = promoteHarness(a, { dir });
+      assert.equal(await main(["docpromote"], h.deps), 2, `${why}: ${h.err.join(" ")}`);
+      const r = promoteReceipt(a, h);
+      assert.deepEqual([r.status, r.code], ["refused", code], why);
+      assert.deepEqual(a.db.docPromoted, [], `${why}: nothing is promoted`);
+      assert.deepEqual([h.state.locked, a.db.writer], [false, null], `${why}: the refresh lock and the writer lock are released`);
+      cleanup(h);
+    }
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
 test("docpromote promotes the accepted copy's staged documents into linked people's slots, once, with counts only", async () => {
   const a = await acceptedCopy();
   try {
@@ -1720,7 +1740,7 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
     assert.deepEqual({ ...r.docPromotion, rules: undefined }, { selected: 1, handled: 1, staged: a.staged, complete: true, bounded: false, rules: undefined, sincePromoted: { changed: 0, gone: 0, moved: 0 } });
     assert.equal(r.docPromotion!.rules.promoted, 1);
     assert.deepEqual(a.db.docPromoted, [[PERSON, "personal-photo", sha256(a.photo)]], "the staged bytes, read back from staging, reach the promotion");
-    assert.equal(h.state.locked, false, "no refresh lock is taken");
+    assert.deepEqual([h.state.locked, h.state.released], [false, 1], "the refresh lock is taken only to read the current generation, and released");
     assert.equal(a.db.writer, null, "the writer lock is released");
     assert.ok(h.calls.includes("docpromote.close"));
     const everything = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");

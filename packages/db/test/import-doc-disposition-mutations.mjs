@@ -27,9 +27,9 @@ const GONE = "DOC_DISP_GONE", COPIES = "DOC_DISP_COPIES", HELD = "DOC_DISP_HELD"
 const mutations = [
   // Gone documents are reported on every run, and the run is left incomplete.
   ["a document legacy no longer selects is not reported", "generation 2: the three documents are counted gone", GONE, cli,
-    [["            if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            if (!now) { }\n            else if"]]],
+    [["            else if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            else if (!now) { }\n            else if"]]],
   ["a run with gone documents ends ok", "generation 2: docpromote ends incomplete", GONE, cli,
-    [['const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
   // The disposition input takes no document finding.
   ["the disposition input takes any bucket", "the disposition input takes no document finding (write/gone/null)", GONE, disposer,
     [['if (x.mode !== "write" || (x.bucket !== "vanished" && x.bucket !== "stale") ||', 'if (x.mode !== "write" ||']]],
@@ -38,6 +38,8 @@ const mutations = [
   // A copy under a new doccheck verifies its rows; the walk takes up only pairs no promotion holds.
   ["a later copy counts its verified rows as staged", "every later row's entries are unchanged: nothing is staged again", COPIES, copier,
     [['return await readsBack(ports, bounds, key, approved) ? "unchanged" : "objectMismatch";', 'return await readsBack(ports, bounds, key, approved) ? "staged" : "objectMismatch";']]],
+  ["a copy of an earlier generation is promoted", "docpromote refuses generation 1's copy once the refresh recorded generation 2", COPIES, cli,
+    [["if (refreshProvenance(last)?.generation !== generation)\n        return refuse(\"generationMismatch\");\n    // Under the writer lock: every selected", "// Under the writer lock: every selected"]]],
   ["pending lists pairs already promoted", "docpromote takes the first copy of generation 2, a no-op", COPIES, cli,
     [["            AND NOT EXISTS (SELECT 1 FROM legacy_document_promotions p WHERE p.principal_id = l.principal_id AND p.kind = d.kind)\n", ""]]],
   // A person-held slot is never compared.
@@ -47,8 +49,8 @@ const mutations = [
     [["            else if (now.sha256 !== p.sha256)\n                changed.push({ legacyId: p.legacyId, kind: p.kind });\n", ""]]],
   // Receipts carry counts only.
   ["the receipt names the gone documents' legacy ids", "carries no legacy id or person", GONE, cli,
-    [['const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
-      'const status = result.complete && changed.length + gone.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
+      'const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern of

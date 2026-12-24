@@ -27,7 +27,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //     one way back to an ok docpromote is legacy itself: once the person is unarchived and the removed row is back
 //     with the same file, the next generation's docpromote ends ok and promotes nothing twice. Back with another file,
 //     it is reported changed instead.
-//   - DOC_DISP_COPIES (finding 3: a doccopy under a new doccheck adds a checkpoint row). Each new doccheck of the same
+//   - DOC_DISP_COPIES (finding 3: a doccopy under a new doccheck adds a checkpoint row; since the importer's fix, an
+//     accepted copy of an earlier generation is refused `generationMismatch`). Each new doccheck of the same
 //     generation adds exactly one checkpoint row whose entries are all `unchanged`; a replay of a doccheck's own copy
 //     adds none; no object is written. docpromote still takes an older copy of the same generation, and also a copy of
 //     an earlier generation: run against the generation 1 copy after legacy replaced a file in generation 2, it ends ok
@@ -326,10 +327,10 @@ test("DOC_DISP_GONE: archived and removed people stay reported gone on every run
   cli.refresh();
   const second = await cli.cycle(), again = await cli.cycle();
   for (const [label, run] of [["generation 2", second], ["a rerun of generation 2", again]] as const) {
-    assert.deepEqual(run.p.sincePromoted, { changed: 0, gone: 3 }, `${label}: the three documents are counted gone`);
+    assert.deepEqual(run.p.sincePromoted, { changed: 0, gone: 3, moved: 0 }, `${label}: the three documents are counted gone`);
     assert.deepEqual([run.promote.exit, run.promote.receipt.status], [3, "incomplete"], `${label}: docpromote ends incomplete`);
   }
-  assert.deepEqual(again.promote.report()!.sincePromoted, { changed: [], gone: [ref(1, "personal-photo"), ref(2, "personal-photo"), ref(2, "resume")] });
+  assert.deepEqual(again.promote.report()!.sincePromoted, { changed: [], gone: [ref(1, "personal-photo"), ref(2, "personal-photo"), ref(2, "resume")], moved: [], movedTo: [] });
 
   // m4 dispose: a docpromote is not a write it can cover, and its input takes no docpromote finding.
   const before = await exact(db.pool);
@@ -349,7 +350,7 @@ test("DOC_DISP_GONE: archived and removed people stay reported gone on every run
   world.sources().candidate!.push(row2);
   cli.refresh();
   const restored = await cli.cycle();
-  assert.deepEqual([restored.p.sincePromoted, restored.promote.exit, restored.promote.receipt.status, restored.p.handled], [{ changed: 0, gone: 0 }, 0, "ok", 0],
+  assert.deepEqual([restored.p.sincePromoted, restored.promote.exit, restored.promote.receipt.status, restored.p.handled], [{ changed: 0, gone: 0, moved: 0 }, 0, "ok", 0],
     "once legacy has them again, nothing is reported, nothing is promoted and docpromote ends ok");
   assert.deepEqual(await promotions(db.pool), records, "the promotion records are the generation 1 ones");
 
@@ -357,12 +358,12 @@ test("DOC_DISP_GONE: archived and removed people stay reported gone on every run
   world.objects.set(`candidate-profile-photos/${objectName("photo-2")}.png`, B.photo2b);
   cli.refresh();
   const replaced = await cli.cycle();
-  assert.deepEqual([replaced.p.sincePromoted, replaced.promote.exit], [{ changed: 1, gone: 0 }, 3], "a person restored with another file is reported changed");
+  assert.deepEqual([replaced.p.sincePromoted, replaced.promote.exit], [{ changed: 1, gone: 0, moved: 0 }, 3], "a person restored with another file is reported changed");
   assert.deepEqual(await asPerson(db, cli, 2, (own) => own.list()), [`personal-photo=${sha256(B.photo2)}`, `resume=${sha256(B.cv2)}`], "and still downloads the generation 1 photo");
   noLeaks(cli, [1, 2, 8]);
 });
 
-test("DOC_DISP_COPIES: each new doccheck of a generation adds one all-unchanged checkpoint row, a replay adds none, and docpromote still takes an older copy, of this generation or of an earlier one", async (t) => {
+test("DOC_DISP_COPIES: each new doccheck of a generation adds one all-unchanged checkpoint row, a replay adds none, docpromote still takes an older copy of the current generation, and refuses a copy of an earlier one", async (t) => {
   const world = legacyWorld();
   for (const n of [0, 9]) world.add(n);
   world.put(0, "personal-photo", "photo-0", B.photo0);
@@ -378,7 +379,7 @@ test("DOC_DISP_COPIES: each new doccheck of a generation adds one all-unchanged 
   world.objects.set(`candidate-profile-photos/${objectName("photo-9")}.png`, B.photo9b);
   const g2 = cli.refresh();
   const second = await cli.cycle();
-  assert.deepEqual([second.promote.exit, second.p.sincePromoted], [0, { changed: 0, gone: 0 }], "generation 2 has nothing promoted that changed");
+  assert.deepEqual([second.promote.exit, second.p.sincePromoted], [0, { changed: 0, gone: 0, moved: 0 }], "generation 2 has nothing promoted that changed");
   const puts = { staging: cli.staging.log.puts.length, live: cli.live.log.puts.length };
   const checks: string[] = [second.check.invocation];
   for (let i = 0; i < 3; i++) {
@@ -398,18 +399,19 @@ test("DOC_DISP_COPIES: each new doccheck of a generation adds one all-unchanged 
   // An older copy of generation 2 is still taken.
   const older = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: second.copy.invocation, M4_EXPECTED_STAGED: second.check.receipt.documents!.set! });
   assert.deepEqual([older.exit, older.receipt.status, older.receipt.docPromotion!.handled], [0, "ok", 0], "docpromote takes the first copy of generation 2, a no-op");
-  // 9 links now. docpromote with generation 1's copy: it ends ok and promotes the generation 1 photo, which legacy has replaced.
+  // 9 links now. docpromote with generation 1's copy is refused before any staged read: legacy has replaced that photo.
   await link(db, 9);
+  const rowsBefore = await promotions(db.pool);
   const stale = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: first.copy.invocation, M4_EXPECTED_STAGED: first.check.receipt.documents!.set! });
-  assert.equal(stale.receipt.mirror?.generation, first.check.receipt.mirror?.generation, "the run is bound to generation 1");
-  assert.deepEqual([stale.exit, stale.receipt.status, stale.receipt.docPromotion!.rules.promoted, stale.receipt.docPromotion!.sincePromoted], [0, "ok", 1, { changed: 0, gone: 0 }],
-    "docpromote takes generation 1's copy after generation 2, ends ok and promotes 9's photo");
-  assert.deepEqual(await promotions(db.pool), [record(0, "personal-photo", "promoted", B.photo0), record(9, "personal-photo", "promoted", B.photo9)].sort(),
-    "9 gets the generation 1 photo legacy has since replaced");
-  assert.deepEqual(await asPerson(db, cli, 9, (own) => own.list()), [`personal-photo=${sha256(B.photo9)}`], "and downloads it");
-  // The current generation's copy then reports 9's promoted photo as changed.
+  assert.deepEqual([stale.exit, stale.receipt.status, stale.receipt.code], [2, "refused", "generationMismatch"],
+    "docpromote refuses generation 1's copy once the refresh recorded generation 2");
+  assert.deepEqual(await promotions(db.pool), rowsBefore, "nothing is promoted");
+  assert.deepEqual(await asPerson(db, cli, 9, (own) => own.list()), [], "9 has no document from the replaced generation");
+  // The current generation's copy promotes generation 2's photo to 9.
   const current = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: second.copy.invocation, M4_EXPECTED_STAGED: second.check.receipt.documents!.set! });
-  assert.deepEqual([current.exit, current.receipt.docPromotion!.sincePromoted], [3, { changed: 1, gone: 0 }], "the generation 2 copy then reports it changed");
+  assert.deepEqual([current.exit, current.receipt.docPromotion!.rules.promoted, current.receipt.docPromotion!.sincePromoted], [0, 1, { changed: 0, gone: 0, moved: 0 }],
+    "the generation 2 copy promotes 9's current photo");
+  assert.deepEqual(await asPerson(db, cli, 9, (own) => own.list()), [`personal-photo=${sha256(B.photo9b)}`], "and 9 downloads the current photo");
   noLeaks(cli, [0, 9]);
 });
 
@@ -432,14 +434,14 @@ test("DOC_DISP_HELD: legacy changes under a slot the person filled first are nev
   world.objects.set(`candidate-profile-photos/${objectName("photo-8")}.png`, B.photo8b);
   cli.refresh();
   const second = await cli.cycle();
-  assert.deepEqual(second.p.sincePromoted, { changed: 1, gone: 0 }, "only 8's promoted photo is counted changed; 3's held slot is not compared");
-  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(8, "personal-photo")], gone: [] });
+  assert.deepEqual(second.p.sincePromoted, { changed: 1, gone: 0, moved: 0 }, "only 8's promoted photo is counted changed; 3's held slot is not compared");
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(8, "personal-photo")], gone: [], moved: [], movedTo: [] });
   assert.deepEqual([second.promote.exit, second.p.handled, second.p.rules.promoted], [3, 0, 0], "nothing is promoted and the run ends incomplete");
   // Generation 3: legacy clears 3's photo too.
   world.clear(3, "personal-photo");
   cli.refresh();
   const third = await cli.cycle();
-  assert.deepEqual(third.p.sincePromoted, { changed: 1, gone: 0 }, "clearing 3's legacy photo is not reported either");
+  assert.deepEqual(third.p.sincePromoted, { changed: 1, gone: 0, moved: 0 }, "clearing 3's legacy photo is not reported either");
   assert.deepEqual(await promotions(db.pool), [record(3, "personal-photo", "personHeld", B.photo3), record(8, "personal-photo", "promoted", B.photo8)].sort(),
     "the records are generation 1's: 3 held, 8 promoted");
   assert.deepEqual([await asPerson(db, cli, 3, (own) => own.list()), await asPerson(db, cli, 8, (own) => own.list())],

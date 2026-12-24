@@ -34,8 +34,8 @@ const mutations = [
     [["    catch (error) {\n        bind(base, counts());", "    catch (error) {\n        bind(base, { ...counts(), handled: 0 });"]]],
   // Only one writer, and one receipt per invocation name.
   ["docpromote goes on when the writer lock is held elsewhere", "a held writer lock refuses before any promotion", STALE, cli,
-    [['    if (!await target.claimWriter())\n        return refuse("writerBusy");\n    // Under the writer lock: every selected document',
-      "    await target.claimWriter();\n    // Under the writer lock: every selected document"]]],
+    [['    if (!await target.claimWriter())\n        return refuse("writerBusy");\n    // Under the writer lock, before any staged read: the accepted copy',
+      "    await target.claimWriter();\n    // Under the writer lock, before any staged read: the accepted copy"]]],
   ["a used invocation name runs again", "a reused invocation name is refused", STALE, cli,
     [["if (!claimInvocation(dir, invocation)) {", "if (false && !claimInvocation(dir, invocation)) {"]]],
   // The re-run takes up only the pairs a promotion does not hold yet.
