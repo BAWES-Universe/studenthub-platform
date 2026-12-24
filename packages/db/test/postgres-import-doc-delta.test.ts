@@ -34,6 +34,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //     that now holds it (private report only). Moved over the other person's promoted document, it is reported as
 //     changed for them and moved for the earlier owner, and promoted to no one. Claimed by both rows at once, it is held
 //     from both (`document.sharedObject`) and the earlier owner's copy is reported gone.
+//   - DOC_DELTA_TWIN: two legacy candidates name two objects holding identical bytes in one selection. Neither is promoted
+//     (`promotedElsewhere`); once one no longer names it, it is promoted to the other.
 //   - DOC_DELTA_RERUN: after all of the above in one database, doccheck, doccopy and docpromote run again on the same
 //     generation with fresh invocation names: every row of every public table, the live bucket and the staging bucket are
 //     unchanged, and the report names the same documents.
@@ -438,6 +440,26 @@ test("DOC_DELTA_OWNER: a document whose file moves to another legacy candidate i
   assert.deepEqual([await mine(6), await mine(7)], [[`resume=${sha256(B.cv6)}`], [`resume=${sha256(B.cv7)}`]], "6 still downloads their own resume and 7 still downloads the moved one");
   assert.deepEqual([await mine(9), await mine(10)], [[`civil-id-back=${sha256(B.back9)}`], [`personal-photo=${sha256(B.photo10)}`]], "the twice-claimed back stays with 9 only");
   noLeaks(cli, [4, 5, 6, 7, 9, 10]);
+});
+
+test("DOC_DELTA_TWIN: the same file under two legacy candidates in one selection (two objects, identical bytes) is promoted to neither, and to the one left once the other no longer names it", async (t) => {
+  const world = legacyWorld();
+  for (const n of [4, 5]) world.add(n);
+  world.put(4, "personal-photo", "photo-4", B.photo5);
+  world.put(5, "personal-photo", "photo-5", B.photo5);
+  const { db, cli } = await fresh(t, "ddtwin", world);
+  for (const n of [4, 5]) await link(db, n);
+  const first = await cli.cycle();
+  assert.deepEqual([first.check.receipt.documents!.rules["document.sharedObject"], first.p.handled, first.p.rules.promoted, first.p.rules.promotedElsewhere, first.promote.exit, first.promote.receipt.status],
+    [0, 2, 0, 2, 3, "incomplete"], "two objects with the same bytes pass doccheck, but the run promotes the file to neither person");
+  assert.deepEqual([await promotions(db.pool), await slots(db.pool), liveDigests(cli)], [[], [], []], "no record, no slot, no live object");
+  world.clear(5, "personal-photo");
+  cli.refresh();
+  const second = await cli.cycle();
+  assert.deepEqual([second.p.rules.promoted, second.p.rules.promotedElsewhere, second.promote.exit, second.p.sincePromoted], [1, 0, 0, { changed: 0, gone: 0, moved: 0 }],
+    "once only 4 names it, it is promoted to 4");
+  assert.deepEqual(await promotions(db.pool), [record(4, "personal-photo", "promoted", B.photo5)], "promoted to 4 only");
+  noLeaks(cli, [4, 5]);
 });
 
 test("DOC_DELTA_RERUN: after replaced, deleted and moved documents, doccheck, doccopy and docpromote again on the same generation change no row, no object and no report entry", async (t) => {

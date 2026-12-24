@@ -55,6 +55,8 @@ const mutations = [
     [["                if (elsewhere(pair.legacyId, row.sha256)) {", "                if (false) {"]]],
   ["the promoted files are not read before the walk", "the moved civil ID front is held, not promoted into 5's empty slot, because it is already promoted to 4; the run ends incomplete", OWNER, cli,
     [["promotedTo.set(p.sha256, ids);", "void ids;"]]],
+  ["the selection's own twins are not compared", "two objects with the same bytes pass doccheck, but the run promotes the file to neither person", "DOC_DELTA_TWIN", cli,
+    [["[...(promotedTo.get(sha256) ?? []), ...(selectedUnder.get(sha256) ?? [])]", "[...(promotedTo.get(sha256) ?? [])]"]]],
   ["a moved copy is reported as gone", "the receipt counts one changed, one gone and two moved", OWNER, cli,
     [["            if (!now && to.length > 0)\n                moved.push(", "            if (false)\n                moved.push("]]],
   ["a moved copy does not name where it went", "the report names 6's resume as changed, 9's back as gone, and 4's front and 7's resume as moved, with the legacy id now holding each", OWNER, cli,
@@ -591,7 +593,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 5$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -646,7 +648,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 5$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} document delta mutations killed\n`);
 }
 main().catch((error) => {

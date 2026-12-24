@@ -2395,9 +2395,13 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   }
   if (documentSetDigest(rows) !== expected) return refuse("stagedInput");
 
-  // Under the writer lock, before any pair: the files earlier runs promoted, by digest. A staged file already promoted to
-  // another legacy candidate is never promoted to a second person (a document belongs to one person; legacy moving it
-  // may be a correction, which needs a disposition, not a copy).
+  // Under the writer lock, before any pair: the files earlier runs promoted, by digest, and the legacy ids this selection
+  // names each file under. A file belongs to one legacy candidate for the whole run: one already promoted to another
+  // legacy candidate, or one this selection also names under another legacy id (the same bytes in two objects; so nothing
+  // this run promotes can reach a second person either), is never promoted to a second person. Legacy moving a file may be a correction, which
+  // needs a disposition, not a copy.
+  const selectedUnder = new Map<string, Set<string>>();
+  for (const d of selection.values()) { const ids = selectedUnder.get(d.sha256) ?? new Set<string>(); ids.add(d.legacyId); selectedUnder.set(d.sha256, ids); }
   const promotedTo = new Map<string, Set<string>>();
   try {
     for (const p of await target.promotedDocuments()) {
@@ -2405,7 +2409,8 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       ids.add(p.legacyId); promotedTo.set(p.sha256, ids);
     }
   } catch { return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
-  const elsewhere = (legacyId: string, sha256: string) => [...(promotedTo.get(sha256) ?? [])].some((id) => id !== legacyId);
+  const elsewhere = (legacyId: string, sha256: string) =>
+    [...(promotedTo.get(sha256) ?? []), ...(selectedUnder.get(sha256) ?? [])].some((id) => id !== legacyId);
 
   let promoter: DocumentPromoter;
   try { promoter = (deps.promoter ?? envPromoter)(env); } catch { return refuse("promoterConfig"); }
