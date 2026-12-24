@@ -94,10 +94,15 @@ function signalGroup(pid, signal) { try { process.kill(-pid, signal); } catch (e
  * intent its ledger does not yet record as created (its CREATE committed, its record not yet written), the group is let
  * run for a moment (SIGCONT) to write it, and stopped again. `prefixes()` and `ledgers()` are read afresh each round,
  * since the group may start a run or record a database while it runs. Throws if a round limit passes without that
- * point; the group is left stopped either way, and the caller kills it.
+ * point; the group is left stopped either way, and the caller kills it. `pid` may also be a list of process groups, or a
+ * function that returns the live ones (read afresh each round, so a group started while they ran is stopped too); with
+ * none live, there is nothing in flight and it returns at once.
  */
 export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 200, runMs = 25 }) {
-  signalGroup(pid, "SIGSTOP");
+  const groups = typeof pid === "function" ? pid : () => [pid].flat();
+  const signalAll = (signal) => { for (const group of groups()) signalGroup(group, signal); };
+  if (typeof pid === "function" && !groups().length) return 0;
+  signalAll("SIGSTOP");
   for (let round = 0; round < rounds; round++) {
     const tags = prefixes().map(adminApplicationName);
     let tagged = 1;
@@ -109,9 +114,9 @@ export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 20
     const intents = ledgers().flatMap((ledger) => ledger.uncommitted);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents]);
     if (!rows.length) return round;
-    signalGroup(pid, "SIGCONT");
+    signalAll("SIGCONT");
     await new Promise((resolve) => setTimeout(resolve, runMs));
-    signalGroup(pid, "SIGSTOP");
+    signalAll("SIGSTOP");
   }
-  throw new Error(`process group ${pid} still had a committed CREATE with no record after ${rounds} rounds`);
+  throw new Error(`process group ${groups().join(", ")} still had a committed CREATE with no record after ${rounds} rounds`);
 }
