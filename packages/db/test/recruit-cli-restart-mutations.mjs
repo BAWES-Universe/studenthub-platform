@@ -32,7 +32,12 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
  * malformed line, and an intent whose CREATE may have committed without its record are left untouched and reported.
  */
 const LEDGER_DIR = mkdtempSync(join(tmpdir(), "rcrs-ledger-"));
-process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+// Removed only after a clean end (0, or 130/143 from a clean stop). On any other exit a cleanup may have failed, so the
+// ledgers stay as the record of what the runs made, and their directory is named for whoever follows up.
+process.on("exit", (code) => {
+  if ([0, 130, 143].includes(code)) rmSync(LEDGER_DIR, { recursive: true, force: true });
+  else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+});
 const ledgerOf = (runName) => join(LEDGER_DIR, `${runName}.ledger`);
 const cli = built("tools/legacy-import/src/m4-cli.js");
 // The CLI loads the store through the workspace package (@studenthub/db/recruit), built into packages/db/dist.
