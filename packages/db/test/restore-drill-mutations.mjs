@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // X-4 restore drill mutants. Each mutant is a copy of the compiled drill module with one safeguard removed; the named
 // journey is run alone against it (RESTORE_DRILL_TEST_MODULE) and must fail by an AssertionError in that journey. Every
@@ -30,6 +30,9 @@ const mutations = [
   ["the restore tool's view of the scratch database is not checked", "X4_DRILL_TOOL_MISMATCH", "if (!scratchIdentity || await toolIdentity(client, url, scratch, password, app) !== scratchIdentity) {", "if (false) {"],
   ["the dump tool's view of the source is not checked", "X4_DRILL_TOOL_MISMATCH", "if (await toolIdentity(client, url, source, password, app) !== sourceIdentity) {", "if (false) {"],
   ["scratch database kept after a passing drill", "X4_DRILL_PASS", "if (created && options.keepScratch && finished)\n", "if (created)\n"],
+  // The dump is left running (blocked on its full pipe) when the drill reports, and killed only 5 s later, so the suite
+  // child can still exit: the bounded session check must see its session after 2 s.
+  ["a dump whose archive write fails is left running", "X4_DRILL_ARCHIVE_WRITE_FAILS", "child.kill(\"SIGKILL\");\n                child.stdout.destroy();\n                child.stderr.destroy();\n                child.stdin?.destroy();\n                ok();", "setTimeout(() => child.kill(\"SIGKILL\"), 5_000);\n                ok();\n                done({ code: null, stdout, stderr: writeError });"],
   ["archive write error treated as success", "X4_DRILL_ARCHIVE_WRITE_FAILS", "writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr }", "{ code, stdout, stderr }"],
   ["every drill shares one run id", "X4_DRILL_SESSION_TERMINATED", "const runId = randomBytes(8).toString(\"hex\");", "const runId = \"0000000000000000\";"],
   ["the start is never recorded", "X4_DRILL_PASS", "options.onStart?.({", "void ({"],
@@ -99,13 +102,88 @@ async function sweep(run, pid) {
     return rows.length;
   } finally { await admin.end(); }
 }
-async function run(pattern, module) {
+/**
+ * One suite child, with the result shape of spawnSync plus `held` (the record-window control). Its one deliberate kill
+ * (the timeout, or the record-window control) first brings it to a point where every database the suite itself made is
+ * recorded (quiesceGroup, signalling the child alone), then SIGKILLs it; a quiesce that fails is raised after the
+ * sweep. A drill's own scratch copies stay INTENT only by design, so a child killed while one exists is still refused by
+ * the sweep, and named.
+ * The child is retired at `exit`, not at `close`: Node reaps it there, and `close` can come much later while a process
+ * that inherited its stdio holds the pipes open. From `exit` on its pid may be reused, so the timer is cleared, an
+ * in-flight quiesce reads no pid to signal, and no final SIGKILL is sent. `close` only collects the output; a close that
+ * does not come within CLOSE_AFTER_EXIT_MS of the exit is named (`unclosed`) and fails the run. `control` is for the
+ * exit-before-close control only: the quiesce's deadline and probe delay, and where its signals, the final kill and the
+ * exit are recorded.
+ */
+const CLOSE_AFTER_EXIT_MS = 30_000;
+function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
+  return new Promise((resolve) => {
+    const held = [];
+    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", spawnError, timedOut = false, exited = false, exitStatus, exitSignal, settled = false, killing, quiesceError, closeBound;
+    // Only a child that has not exited is ever signalled (an unreaped pid cannot be reused).
+    const live = () => !exited && child.pid !== undefined;
+    const kill = () => killing ??= (async () => {
+      try {
+        await quiesceGroup(() => (live() ? [child.pid] : []), async () => { const client = adminClient(); client.on("error", () => undefined); await client.connect(); return client; }, {
+          processes: true,
+          deadlineMs: control?.deadlineMs ?? 45_000,
+          probeDelayMs: control?.probeDelayMs,
+          onSignal: control ? (signal) => control.signals.push({ signal, at: Date.now() }) : undefined,
+          prefixes: () => [`x4drill_${name}_`],
+          ledgers: () => [readRunLedger(ledgerOf(name), OWN(name, child.pid))],
+        });
+      } catch (error) { quiesceError = error; }
+      finally {
+        if (control) control.killedAt ??= Date.now();
+        if (live()) { control?.kills.push({ pid: child.pid, at: Date.now() }); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+      }
+    })();
+    if (control) control.pid = child.pid;
+    child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
+    child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
+    // The record-window control: kill once a database exists for an intent with no CREATED record yet.
+    if (killInWindow) void (async () => {
+      const client = adminClient(); client.on("error", () => undefined);
+      await client.connect();
+      try {
+        while (!killing && !exited) {
+          const intents = readRunLedger(ledgerOf(name), OWN(name, child.pid)).uncommitted;
+          if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
+          if (held.length) { timedOut = true; void kill(); break; }
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      } finally { await client.end(); }
+    })().catch((error) => { held.push(`the record-window watch failed: ${error.message}`); });
+    child.on("error", (error) => { spawnError = error; });
+    // A kill under way is waited for, so its quiesce error (if any) is part of the result.
+    const finish = (unclosed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(closeBound);
+      void Promise.resolve(killing).then(() => resolve({ pid: child.pid, status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, quiesceError, unclosed,
+        error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
+    };
+    child.on("exit", (status, signal) => {
+      exited = true;
+      exitStatus = status; exitSignal = signal;
+      clearTimeout(timer);
+      if (control) control.exitAt = Date.now();
+      closeBound = setTimeout(() => finish(true), CLOSE_AFTER_EXIT_MS);
+    });
+    // A failed spawn has no exit; its close still settles the run.
+    child.on("close", (status, signal) => { if (!exited) { exitStatus = status; exitSignal = signal; clearTimeout(timer); } finish(false); });
+  });
+}
+async function run(pattern, module, { killInWindow = false } = {}) {
   const name = `r${randomBytes(5).toString("hex")}`;
   try {
-    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {
-      encoding: "utf8", env: { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, timeout: 180000, killSignal: "SIGKILL",
-    });
+    const result = await suiteChild(name, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+      { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, 180_000, killInWindow);
     const left = result.pid ? await sweep(name, result.pid) : 0;
+    if (result.quiesceError) throw new Error(`quiesce of the suite child of run ${name} before its kill: ${result.quiesceError.message}`);
+    if (result.unclosed) throw new Error(`the suite child of run ${name} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
     // The run's ledger is removed only once its cleanup is verified; after a failed sweep it stays, with the directory.
     rmSync(ledgerOf(name), { force: true });
     return { ...result, left, output: result.stdout + result.stderr };
@@ -177,6 +255,65 @@ async function run(pattern, module) {
   if (teardown.length) throw new Error(`the ownership control's teardown failed: ${[...(failure ? [failure.message] : []), ...teardown].join("; ")}`);
   if (failure) throw failure;
   process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent, a record with no intent, a malformed line and the spaced source are left untouched and reported\n");
+}
+
+// Record-window control: a kill between a CREATE's commit and its record (the suite is held there by
+// RESTORE_DRILL_RECORD_DELAY_MS) must first let the suite write the record, so the sweep drops it instead of refusing it.
+{
+  process.env.RESTORE_DRILL_RECORD_DELAY_MS = "1500";
+  let result;
+  try { result = await run(JOURNEYS[0], undefined, { killInWindow: true }); } finally { delete process.env.RESTORE_DRILL_RECORD_DELAY_MS; }
+  // run() did not throw, so its sweep was clean and its quiesce succeeded: the held database was recorded before the kill.
+  assert.ok(result.held.length > 0 && result.held.every((n) => n.startsWith("x4drill_")), `the record window: the child was killed with a committed CREATE not yet recorded (${result.held.join(", ")})`);
+  assert.equal(result.signal, "SIGKILL", "the record window: the child was killed");
+  const check = adminClient(); await check.connect();
+  try { assert.deepEqual((await check.query("SELECT datname FROM pg_database WHERE datname = ANY($1)", [result.held])).rows, [], "the record window: the held database is gone"); }
+  finally { await check.end(); }
+  process.stdout.write("CONTROL a suite child killed between a CREATE's commit and its record: it recorded it first, and its sweep was clean\n");
+}
+// Exit-before-close controls: a suite child that starts a detached grandchild sharing its stdout and stderr, then ends,
+// so Node reports its `exit` long before its `close`. The child is retired at the exit: from then on nothing may signal
+// its pid. Two ways in: the timer (the child exits before its timeout, which would fire while the pipes are still open),
+// and an in-flight quiesce (the timeout starts a quiesce whose probes answer only after 1.5 s, and the child is killed
+// from outside, as the kernel's OOM killer would, while a probe is pending). In both, no signal (the quiesce's or the
+// final SIGKILL) may reach the pid after its exit, and the close, when it comes, still collects the output.
+{
+  const child = (holdMs, exitMs) => ["-e", `const { spawn } = require("node:child_process"); const g = spawn(process.execPath, ["-e", "setTimeout(() => {}, ${holdMs})"], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); g.unref(); process.stdout.write("GRANDCHILD " + g.pid + "\\n"); setTimeout(() => process.exit(0), ${exitMs});`];
+  const fresh = () => `r${randomBytes(5).toString("hex")}`;
+  // The timer: the child exits at 100 ms, its 400 ms timeout would fire while the grandchild holds the pipes (2.5 s).
+  {
+    const control = { signals: [], kills: [] };
+    const result = await suiteChild(fresh(), child(2_500, 100), process.env, 400, false, control);
+    assert.ok(control.exitAt !== undefined, "exit before close, timer: the child's exit was seen");
+    assert.match(result.stdout, /^GRANDCHILD \d+$/m, "exit before close, timer: the close still collected the output");
+    assert.deepEqual([result.error, result.status, result.unclosed], [undefined, 0, false], "exit before close, timer: the timeout never fired after the exit");
+    assert.deepEqual([control.signals, control.kills], [[], []], "exit before close, timer: nothing was sent to the child's pid");
+  }
+  // An in-flight quiesce: the 500 ms timeout starts it (SIGSTOP, after the grandchild has started), the child is killed
+  // from outside at 800 ms while the quiesce's probe is pending, and the grandchild holds the pipes for 12 s.
+  {
+    const control = { deadlineMs: 10_000, probeDelayMs: 1_500, signals: [], kills: [] };
+    const running = suiteChild(fresh(), child(12_000, 60_000), process.env, 500, false, control);
+    // The child is still unreaped (stopped by the quiesce), so its pid is still its own.
+    const outside = setTimeout(() => { try { process.kill(control.pid, "SIGKILL"); } catch { /* gone */ } }, 800);
+    let result;
+    try { result = await running; } finally { clearTimeout(outside); }
+    assert.ok(control.exitAt !== undefined, "exit before close, in-flight quiesce: the child's exit was seen");
+    assert.ok(control.killedAt !== undefined && control.killedAt > control.exitAt + 1_000, "exit before close, in-flight quiesce: the quiesce was still running well after the exit");
+    assert.deepEqual(control.signals.filter((x) => x.at >= control.exitAt), [], "exit before close, in-flight quiesce: the quiesce sent nothing after the exit");
+    assert.deepEqual(control.kills, [], "exit before close, in-flight quiesce: no final SIGKILL went to the released pid");
+    assert.deepEqual([result.signal, result.unclosed], ["SIGKILL", false], "exit before close, in-flight quiesce: the outside kill ended the child, and the close still came");
+    assert.match(result.stdout, /^GRANDCHILD \d+$/m, "exit before close, in-flight quiesce: the close still collected the output");
+  }
+  process.stdout.write("CONTROL a suite child that exits long before its pipes close: retired at the exit, so neither its timer nor an in-flight quiesce signalled its pid afterwards\n");
+}
+// The quiesce's own deadline, on a real sleeping process group with a probe that answers late.
+{
+  const sleeper = () => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });
+  const seen = await checkQuiesceDeadline(sleeper);
+  process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
+  const near = await checkQuiesceResumeNearDeadline(sleeper);
+  process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
 }
 
 const baseline = await run();

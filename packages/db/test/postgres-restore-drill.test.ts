@@ -48,11 +48,17 @@ if (!/^(?:r[0-9a-f]{10}|local)$/.test(RUN)) throw new Error("RESTORE_DRILL_RUN i
 if (LEDGER !== undefined && (RUN === "local" || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RESTORE_DRILL_LEDGER is not this run's ledger");
 const ADMIN_TAG = `x4drill_${RUN}_admin`;
 const record = (line: string) => { if (LEDGER) appendFileSync(LEDGER, `${line}\n`); };
+/**
+ * RESTORE_DRILL_RECORD_DELAY_MS (set only by the harness's record-window control) holds the suite, synchronously, between
+ * a CREATE's commit and its `CREATED` record, so the control can kill the run inside that window every time.
+ */
+const RECORD_DELAY_MS = Number(process.env.RESTORE_DRILL_RECORD_DELAY_MS ?? 0);
+const recordCreated = (name: string) => { if (RECORD_DELAY_MS > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORD_DELAY_MS); record(`CREATED ${name}`); };
 const scratch = (label: string) => { const name = `x4drill_${RUN}_${label}_${process.pid}_${randomBytes(4).toString("hex")}_restore_check`; record(`INTENT ${name}`); scratches.push(name); return name; };
 /** Creates a database whose name `scratch` recorded, and records that its CREATE committed. */
 async function createRecorded(name: string): Promise<void> {
   await admin.query(`CREATE DATABASE "${name}"`);
-  record(`CREATED ${name}`);
+  recordCreated(name);
 }
 
 function major(binary: string): number | undefined {
@@ -78,7 +84,7 @@ before(async () => {
   record(`INTENT ${own}`);
   // The suite's admin connections carry the run's admin tag (`x4drill_<run>_admin`, under the harness only), so the
   // harness's sweep can end them by that tag even before a CREATE shows in pg_stat_activity (helpers/run-database-ledger).
-  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => record(`CREATED ${created}`), LEDGER ? ADMIN_TAG : undefined);
+  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => recordCreated(created), LEDGER ? ADMIN_TAG : undefined);
   const adminUrl = new URL(URL_); adminUrl.pathname = "/postgres";
   if (LEDGER) adminUrl.searchParams.delete("application_name");
   admin = new pg.Pool({ connectionString: adminUrl.toString(), max: 1, ...(LEDGER ? { application_name: ADMIN_TAG } : {}) });
@@ -317,10 +323,43 @@ test("X4_DRILL_ARCHIVE_WRITE_FAILS an archive that cannot be written (ENOSPC) fa
   assert.equal(outcome.message, "pg_dump failed: writing the archive failed (ENOSPC)", "the write failure is the error, not the dump's exit");
   assert.deepEqual(outcome.cleanup, { scratch: "not_created", archive: "removed" }, "the cleanup is reported: no scratch database was made, the temporary directory is removed");
   assert.equal(await exists(name), false, "no scratch database");
-  const { rows: [left] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [outcome.applicationName]);
-  assert.equal(left!.n, 0, "no session of the run is left (the dump was killed)");
+  const app = outcome.applicationName;
+  assert.ok(app, "the error names the run's application name");
+  try {
+    // The dump was SIGKILLed, but its backend can still be exiting when the drill settles: the server ends it only once it
+    // sees the connection close. So the run's sessions get a 2 s bound to go; one that lives past it is a dump left running.
+    assert.equal(await sessionsLeftAfter(app), 0, "no session of the run is left (the dump was killed)");
+  } finally {
+    // A dump left running (a mutant) would hold the source database; its session is ended so the teardown can drop it.
+    await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", [app]);
+  }
   assert.equal(recorded, "/dev/full", "the exact archive path was recorded before the work");
+  // The bound still fails on a session that lives on: one held open under a name of its own is still counted after it.
+  const heldName = `x4drill_held_${randomBytes(4).toString("hex")}`;
+  const held = new pg.Client({ connectionString: new URL("/postgres", db!.url).toString(), application_name: heldName });
+  held.on("error", () => undefined);
+  await held.connect();
+  try {
+    const started = Date.now();
+    assert.equal(await sessionsLeftAfter(heldName), 1, "the bound still counts a session that does not end");
+    assert.ok(Date.now() - started >= SESSION_EXIT_BOUND_MS, "the bound was waited out in full before counting it");
+  } finally { await held.end().catch(() => undefined); }
 });
+
+const SESSION_EXIT_BOUND_MS = 2_000;
+/**
+ * The sessions under application name `app` that are still listed after a bound: polled every 50 ms for up to
+ * SESSION_EXIT_BOUND_MS. A backend whose client was just killed is still exiting for a moment after the kill, so it is
+ * not counted, while a session that lives on is.
+ */
+async function sessionsLeftAfter(app: string): Promise<number> {
+  const until = Date.now() + SESSION_EXIT_BOUND_MS;
+  for (;;) {
+    const { rows: [left] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [app]);
+    if (left!.n === 0 || Date.now() >= until) return left!.n;
+    await new Promise((ok) => setTimeout(ok, 50));
+  }
+}
 
 test("X4_DRILL_RECONCILE recovery removes only what carries the run's own evidence (its marked scratch database, its archive folders, its sessions); a database that existed before the run, another run's database and an unproved one are left alone", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "x4reconcile-"));
@@ -410,17 +449,36 @@ test("X4_DRILL_RECONCILE recovery removes only what carries the run's own eviden
   }
 });
 
+/**
+ * One sampled session for X4_DRILL_RUN_NAMED, as `<where>|<application name>`, or undefined for a backend that has not
+ * finished its startup. PostgreSQL publishes a new backend in pg_stat_activity (pgstat_bestart) with its database set and
+ * an empty application_name, and reports the startup packet's application_name in a second write right after; its
+ * state stays NULL until it first reports activity, at the end of its startup. A sample that lands between those writes
+ * sees a session the drill named as unnamed, so such a row says nothing about its name and is left out. Every session
+ * that has started (any state) is judged strictly: an unnamed one that runs anything is seen with a state.
+ */
+function sampledSession(row: { datname: string; app: string; state: string | null }, names: { scratch: string; source: string }): string | undefined {
+  if (row.state === null) return undefined;
+  return `${row.datname === names.scratch ? "scratch" : row.datname === names.source ? "source" : "server"}|${row.app}`;
+}
+
 test("X4_DRILL_RUN_NAMED every session of a run carries the run's name, even when the source URL names another application, and the reused restore check is named too", async () => {
   const name = scratch("named");
   const source = decodeURIComponent(new URL(db!.url).pathname.slice(1));
+  // The classification itself: a backend still in its startup (state NULL, its name not yet reported) is left out, and
+  // a started session with no name is kept, so the check below stays strict for everything that has started.
+  assert.equal(sampledSession({ datname: name, app: "", state: null }, { scratch: name, source }), undefined, "a backend still in its startup is not judged by its name");
+  for (const state of ["idle", "active", "idle in transaction"]) {
+    assert.equal(sampledSession({ datname: name, app: "", state }, { scratch: name, source }), "scratch|", `an unnamed session that has started (${state}) is kept`);
+  }
   const foreign = new URL(db!.url); foreign.searchParams.set("application_name", "x4_foreign_name");
   const seen = new Set<string>();
   let sampling = true;
   const sampler = (async () => {
     while (sampling) {
-      const { rows } = await admin.query<{ datname: string; app: string }>(
-        "SELECT datname, application_name AS app FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname = ANY($1::text[])", [[source, name, "postgres"]]);
-      for (const row of rows) seen.add(`${row.datname === name ? "scratch" : row.datname === source ? "source" : "server"}|${row.app}`);
+      const { rows } = await admin.query<{ datname: string; app: string; state: string | null }>(
+        "SELECT datname, application_name AS app, state FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname = ANY($1::text[])", [[source, name, "postgres"]]);
+      for (const row of rows) { const session = sampledSession(row, { scratch: name, source }); if (session !== undefined) seen.add(session); }
       await new Promise((resolve) => setTimeout(resolve, 2));
     }
   })();

@@ -62,7 +62,7 @@ An owner that kills a copy on purpose (its deadline, the mid-suite watch, a stop
 
 **Operator handoff.** Some cases are still left to a person: a CREATE that committed while its run never received the acknowledgement (its connection was lost, or the run died outside any owner's control), and a deliberate kill that followed a quiesce that failed or passed its deadline. The sweep cannot prove that database is the run's, so it leaves it untouched. The sweep fails with `<name> has no record that its CREATE committed, so it is left untouched (operator: …)`, and the harness keeps the ledger directory and prints its path (`LEDGERS KEPT <dir>`). To clear it, check that no run is still creating that name (its harness has exited and no session runs its CREATE), then drop it by that exact name. Never drop by prefix.
 
-Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch server's URL. A local run printed every CONTROL line: a failing setup is not counted as a kill; interruptions at write and at child exit 143 with modules restored and no database left; a copy killed mid-suite, an observation that throws and a probe that never answers are all cleaned up by the owner; a sweep drops only what its run's ledger records as created (an unrecorded database under the run's own prefix, an uncommitted intent, a record with no intent, a malformed line and another run's database all survive, and each ambiguous entry is reported) With an otherwise valid ledger, the recorded database is dropped, and an unrecorded one under the run's prefix is named in the error and survives; zombie-only process groups count as gone and uncertain reads as live; a stuck `end()` is torn down and a URL `query_timeout` does not override the cap; and a sweep that fails during an interruption is reported as failed (exit 1). Every journey passed alone, unmutated, and the whole suite passed again after the mutants.
+Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch server's URL. A local run printed every CONTROL line: a failing setup is not counted as a kill; interruptions at write and at child exit 143 with modules restored and no database left; a copy killed mid-suite, an observation that throws and a probe that never answers are all cleaned up by the owner; a sweep drops only what its run's ledger records as created (an unrecorded database under the run's own prefix, an uncommitted intent, a record with no intent, a malformed line and another run's database all survive, and each ambiguous entry is reported) With an otherwise valid ledger, the recorded database is dropped, and an unrecorded one under the run's prefix is named in the error and survives; zombie-only process groups, and tasks the kernel is releasing (state `X`), count as gone and uncertain reads as live; a stuck `end()` is torn down and a URL `query_timeout` does not override the cap; and a sweep that fails during an interruption is reported as failed (exit 1). Every journey passed alone, unmutated, and the whole suite passed again after the mutants.
 
 A local run killed 25 of 25 mutants, each in the build only:
 
@@ -103,3 +103,17 @@ DATABASE_URL=postgres://... TEST_DISPOSABLE_DATABASE_URL="$DATABASE_URL" node pa
 ```
 
 Synthetic data only. Never point `DATABASE_URL` at a shared or staging server: the harness creates and drops `ddlt_*` databases on it.
+
+## Process ownership (carried from the recruit CLI restart harness)
+
+The harness's owner and stop handler follow the recruit CLI restart harness (`recruit-cli-restart-mutations.mjs`):
+
+- **Retirement and identity.** A suite child is retired at its `exit`, and its `close` only collects output, bounded to 30 s. A copy carries an owner token in its environment (`DOCDELTA_MUT_OWNER`). Once its leader has exited, its group is signalled only while every live member carries that token.
+- **Quiesce before every kill.** Every kill is preceded by a quiesce that really paused the group. A quiesce that could pause nothing is followed by a fresh one before any kill. The quiesce ends as soon as the group is gone (`until`), and a failed quiesce fails the run.
+- **Self-check sleepers.** They are owned. A copy announces them (`SLEEPER`), and its owner adopts and ends them.
+- **Fixtures.** Ownership fixtures are announced (`FIXTURE`, `FIXTUREAPP`). Every drop waits until no backend carries the fixtures' tag, and a drain that cannot be verified names the tag and every fixture.
+- **Run registration.** A copy waits until its owner acknowledges each run (`ACK <run>` on its stdin, bounded) before the run starts, so no CREATE starts before the owner's quiesce and sweep know the run.
+- **Bounded waits.** The owner's close watch, its readiness waits and its fixture waits are all bounded. A `beforeExit` guard fails a run that ends with work unsettled.
+- **Expected failures.** Controls take their own expected failures off the stop record, and never once a stop is under way.
+
+Each rule has a control. A full local run printed 32 CONTROL lines with every mutant killed.
