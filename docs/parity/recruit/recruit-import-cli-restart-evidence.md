@@ -52,7 +52,22 @@ Every journey runs a twin first: the same command once, without interruption, on
 
 `packages/db/test/recruit-cli-restart-mutations.mjs` rewrites one built module at a time (the CLI, or the recruit import store as the CLI loads it from `packages/db/dist`). It uses the #934 classifier with the expected message pinned. Before scoring it checks that each journey passes alone, unmutated, as exactly one passing test, and that a failing setup is never counted as a kill.
 
-Each child run gets a name of its own (`RECRUIT_RESTART_RUN`), and the suite names every database it makes `rcrs_<run name>_...`. The child is the suite file itself, not a `--test` runner, so killing it at the 300 s timeout (SIGKILL) leaves no grandchild that could still create a database. After every child, the harness first ends any backend still running a `CREATE DATABASE` under that run name (a SIGKILL can land while one is running, and it would otherwise commit after the sweep) and waits until none is left, then drops exactly the databases that run's ledger records as created, and nothing else. Checked by hand: a `CREATE DATABASE` held waiting on the server was ended by the sweep, and no database was left. Checked by hand with the timeout cut to 6 s: the killed run left no database, and a database under another name was untouched.
+Each child run gets a name of its own (`RECRUIT_RESTART_RUN`), and the suite names every database it makes `rcrs_<run name>_...`. The child is the suite file itself, not a `--test` runner, so killing it leaves no grandchild that could still create a database. After every child, the harness drops exactly the databases that run's ledger records as created, and nothing else.
+
+**Stops and kills.** The harness has the same owner as the promote, doccopy and document delta harnesses (see `docs/parity/cutover/promote-restart-safety-evidence.md` for the full design):
+- On SIGINT or SIGTERM it stops starting new steps and puts any mutated module back. It ends each running suite child, waits for the run under way to sweep, and checks that no module is still mutated and no database is left under its run names. It then exits 130 or 143, or 1 when a cleanup step failed. A stop also waits for a fixture CREATE of the ownership control that is still in flight.
+- Every deliberate kill goes through `quiesceGroup` first (`helpers/run-database-ledger.mjs`). This covers a suite child at its 300 s timeout or during a stop, and a copy of the harness killed by its owner. The helper pauses the target and waits for the run's tagged admin connection (`rcrs_<run>_admin`) to go idle. It then lets the target run in 25 ms steps until every committed CREATE has its record, and only then is SIGKILL sent. That guarantee holds only when the quiesce succeeds. The quiesce has its own deadline: it lets the target run only when it can stop it again before that deadline, and sends nothing after it. A kill after a quiesce that failed or expired can land between a CREATE's commit and its record. That database is left untouched and named, and the ledger directory is kept for an operator, who drops it by that exact name once no run can still be creating it.
+- `RECRUIT_RESTART_RECORD_DELAY_MS` (set only by the record-window controls) holds the suite between a CREATE's commit and its `CREATED` record. This lets a control kill inside that window every time.
+
+Controls, each printed as a CONTROL line:
+- interruptions at write and at child exit 143, with modules restored and no database left;
+- a copy killed mid-suite, and an observation that throws mid-suite, are cleaned up by their owner;
+- a copy killed by its owner, and a suite child killed by its run, each inside the record window, record the CREATE first, and the cleanup is clean;
+- quiesceGroup self-checks: it sends nothing after its deadline, and near the deadline it never starts a resume it could not stop again in time;
+- a probe that answers after the deadline, and a probe that never answers, still reach the cleanup;
+- the ownership control, interrupted during its first or second fixture CREATE, settles that CREATE, drops every fixture and exits 143;
+- group-state and bounded-client checks pass;
+- a sweep that fails during an interruption exits 1, not 143.
 
 Cleanup takes positive ownership, never a prefix (review rule from the document disposition and link churn PRs). The harness runs only against a disposable test target: the loopback binding attested in `TEST_DISPOSABLE_DATABASE_URL` (locally, `TEST_DISPOSABLE_DATABASE_URL="$DATABASE_URL"`), or the hosted Platform CI scratch service. Before each CREATE the suite appends `INTENT <name>` to its run's ledger (`RECRUIT_RESTART_LEDGER`), and right after the commit `CREATED <name>`. A sweep drops exactly the recorded, well-formed names, quoted as identifiers (`helpers/run-database-ledger.mjs`). A name with no record (even under the run's own prefix), a malformed line, a record with no intent and an intent whose database exists with no record that its CREATE committed are left untouched, and the sweep fails naming each one. To find a name with no record, the sweep also lists the run's exact prefix (`starts_with`), but only to report what it finds; nothing is ever dropped on a prefix match. An ownership control checks exactly that, with a recorded database, an unrecorded one under the run's prefix, an uncommitted intent, a record with no intent and an injection-shaped line. A second case, with an otherwise valid ledger, shows the unrecorded database named in the error and surviving.
 
@@ -74,8 +89,8 @@ Checked by hand and left out of the table: an invitation that takes the database
   - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
 - Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
   - The whole file passed three times in a row: 3 of 3.
-  - The mutation harness killed 6 of 6.
-  - No `import_dry_run_` database was left on the server afterwards.
+  - The mutation harness killed 6 of 6, with all 17 CONTROL lines.
+  - No `import_dry_run_` or `rcrs_` database was left on the server afterwards.
 - Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
 
 ## Still needed
