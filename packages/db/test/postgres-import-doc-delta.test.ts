@@ -38,6 +38,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //     (`promotedElsewhere`); once one no longer names it, it is promoted to the other.
 //   - DOC_DELTA_RELINK: a legacy candidate whose document is promoted is relinked to another person. The same file under the
 //     same legacy id is held for the new person (`promotedElsewhere`) and the earlier copy is reported moved.
+//   - DOC_DELTA_RELINK_TWIN: the same relink while an unrelated candidate now selects the same bytes: the earlier copy is
+//     reported moved to the relinked candidate alone, never to the other selection of that digest.
 //   - DOC_DELTA_REFILL: a promoted file moves to another legacy candidate and its old slot is refilled with other bytes:
 //     the earlier copy is reported changed and moved, naming the new owner.
 //   - DOC_DELTA_SWAP: two candidates with promoted documents in both slots swap their links: nothing is pending, and both
@@ -520,6 +522,32 @@ test("DOC_DELTA_RELINK: a promoted document whose legacy candidate is relinked t
   const mine = (n: number) => asPerson(db, cli, n, (own) => own.list());
   assert.deepEqual([await mine(4), await mine(14)], [[`personal-photo=${sha256(B.photo5)}`], []], "only the earlier person has the file");
   noLeaks(cli, [4, 14]);
+});
+
+test("DOC_DELTA_RELINK_TWIN: a relinked candidate's unchanged file, when another legacy candidate now selects the same bytes, is reported moved to the relinked candidate alone", async (t) => {
+  const world = legacyWorld();
+  world.add(4);
+  world.put(4, "personal-photo", "photo-4", B.photo5);
+  const { db, cli } = await fresh(t, "ddrelinktwin", world);
+  await link(db, 4);
+  const first = await cli.cycle();
+  assert.deepEqual([first.promote.exit, first.p.rules.promoted], [0, 1], "generation 1 promotes 4's photo to 4's person");
+  // The platform relinks legacy candidate 4 to 14's principal, and generation 2 has an unrelated candidate 5 naming a second
+  // object with the same bytes.
+  await db.pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [principalOf(4)]);
+  await db.pool.query("INSERT INTO principals (id) VALUES ($1)", [principalOf(14)]);
+  await db.pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [principalOf(14), id(4), "a".repeat(64)]);
+  world.add(5);
+  world.put(5, "personal-photo", "photo-5", B.photo5);
+  await link(db, 5);
+  cli.refresh();
+  const second = await cli.cycle();
+  assert.deepEqual([second.promote.exit, second.p.rules.promoted, second.p.sincePromoted], [3, 0, { changed: 0, gone: 0, moved: 1 }],
+    "neither the relinked candidate nor the twin is promoted, and the earlier copy is counted moved once");
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [], gone: [], moved: [{ ...ref(4, "personal-photo"), to: 0 }], movedTo: [[id(4)]] },
+    "the destination is the relinked candidate only: 5's selection of the same digest is not named");
+  assert.deepEqual(await promotions(db.pool), [record(4, "personal-photo", "promoted", B.photo5)], "no second promotion record");
+  noLeaks(cli, [4, 5, 14]);
 });
 
 test("DOC_DELTA_RELINK_REPLACED: a promoted document whose legacy candidate is relinked to another person while legacy replaces its file is reported both changed and moved, to its own legacy id", async (t) => {

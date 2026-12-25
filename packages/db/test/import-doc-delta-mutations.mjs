@@ -54,7 +54,7 @@ const store = built("packages/private-documents/src/legacy-promotion.js");
 const suiteUrl = built("packages/db/test/postgres-import-doc-delta.test.js");
 const suite = fileURLToPath(suiteUrl);
 const REPLACED = "DOC_DELTA_REPLACED", DELETED = "DOC_DELTA_DELETED", OWNER = "DOC_DELTA_OWNER", RERUN = "DOC_DELTA_RERUN";
-const RELINK = "DOC_DELTA_RELINK", HANDOFF = "DOC_DELTA_HANDOFF", REFILL = "DOC_DELTA_REFILL", RELINK_REPLACED = "DOC_DELTA_RELINK_REPLACED", SWAP = "DOC_DELTA_SWAP", INELIGIBLE = "DOC_DELTA_INELIGIBLE";
+const RELINK = "DOC_DELTA_RELINK", HANDOFF = "DOC_DELTA_HANDOFF", REFILL = "DOC_DELTA_REFILL", RELINK_REPLACED = "DOC_DELTA_RELINK_REPLACED", RELINK_TWIN = "DOC_DELTA_RELINK_TWIN", SWAP = "DOC_DELTA_SWAP", INELIGIBLE = "DOC_DELTA_INELIGIBLE";
 const HELD_EARLY = "the CLI holds the pair before any staged read: it never reaches the promotion step";
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
@@ -113,6 +113,8 @@ const mutations = [
     [["                if (selectedElsewhere)\n                    moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });\n", "                if (false)\n                    ;\n"]]],
   ["a relinked candidate's replaced file is reported only as changed", "the earlier copy is counted changed (other bytes) and moved (another person), not only changed", RELINK_REPLACED, cli,
     [["                else if (relinked)\n                    moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256, own: true });\n", ""]]],
+  ["a relinked candidate's unchanged file is reported to every selection of its digest", "the destination is the relinked candidate only: 5's selection of the same digest is not named", RELINK_TWIN, cli,
+    [["moved.push(relinked ? { legacyId: p.legacyId, kind: p.kind, sha256: p.sha256, own: true } :", "moved.push(false ? { legacyId: p.legacyId, kind: p.kind, sha256: p.sha256, own: true } :"]]],
   ["an unownable principal is held open instead of settled ineligible", "the pair is settled ineligible, not held; the run is incomplete only for the moved earlier copy", INELIGIBLE, cli,
     [["                if (!ownablePrincipal(pair.principalId)) {", "                if (false) {"]]],
 ];
@@ -807,7 +809,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 11$/m);
+assert.match(baseline.stdout, /^# pass 12$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -876,7 +878,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 11$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 12$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} document delta mutations killed\n`);
 }
 main().catch((error) => {

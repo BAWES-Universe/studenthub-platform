@@ -52,6 +52,7 @@ Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch
 - `quiesceGroup` past its deadline and near it, and a quiesce whose probe answers after its deadline: it settles at the deadline and sends nothing after the reap begins.
 - a child that exits during a delayed quiesce probe: the quiesce ends at the exit (`until`) and sends nothing after it, and a run reports its child closed only once the kill path has settled;
 - signals go only to this harness's own groups: every process it starts carries its token (`DOCDISP_MUT_OWNER_TOKENS`), every member of a group is checked for it before any signal, and a foreign, a gone and an unknown group get nothing (GPT FAIL 6506068745).
+- cleanup is exit-aware: a control's child or group is signalled only while it is live and ours, never after it exited (its pid may be reused); the quiesce self-checks and the early-exit and foreign-group controls are tracked, so a stop waits for their sleepers to end, and none starts once the harness is stopping; the tagged admin backend is asserted gone while its client is still open, so the sweep is what ended it (CodeRabbit review 6506287121 on train 69 #1229).
 
 Every journey passed alone, unmutated, and the whole suite passed again after the mutants.
 
