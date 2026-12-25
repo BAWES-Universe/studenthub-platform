@@ -114,6 +114,7 @@ export async function quiesceGroup(pid, connect, { prefixes, ledgers, deadlineMs
   const groups = typeof pid === "function" ? pid : () => [pid].flat();
   if (typeof pid === "function" && !groups().length) return 0;
   let expired = false, client;
+  const deadlineAt = Date.now() + deadlineMs;
   const send = (signal) => {
     if (expired) return;
     for (const group of groups()) { signalGroup(processes ? -group : group, signal); onSignal?.(signal, group); }
@@ -141,8 +142,14 @@ export async function quiesceGroup(pid, connect, { prefixes, ledgers, deadlineMs
       const intents = ledgers().flatMap((ledger) => ledger.uncommitted);
       const { rows } = await probe("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents]);
       if (!rows.length) return round;
+      // The group is let run only when it can be stopped again well before the deadline: a SIGCONT whose SIGSTOP the
+      // deadline would suppress would leave it running until the caller's SIGKILL. Otherwise it expires here, stopped.
+      if (Date.now() + runMs + RESUME_MARGIN_MS >= deadlineAt) throw Object.assign(new Error(`it did not finish within its ${deadlineMs} ms deadline (no time left to let the group run and stop it again)`), { expired: true });
       send("SIGCONT");
       await pause(runMs);
+      // A resume starts only with time to spare, so this stop comes before the deadline. Should the host stall past it
+      // anyway, the stop is suppressed like any other signal, and the caller's SIGKILL, which follows the deadline at
+      // once, ends the group.
       send("SIGSTOP");
     }
     throw new Error(`process group ${groups().join(", ")} still had a committed CREATE with no record after ${rounds} rounds`);
@@ -158,6 +165,8 @@ export async function quiesceGroup(pid, connect, { prefixes, ledgers, deadlineMs
     if (client) await closeProbe(client);
   }
 }
+/** The time a resume must leave before the deadline, beyond its own `runMs`. */
+const RESUME_MARGIN_MS = 50;
 /** Ends a probe client within a second, destroying its socket if the end does not settle (a probe may still be pending). */
 async function closeProbe(client) {
   let bound;
@@ -204,4 +213,43 @@ export async function checkQuiesceDeadline(spawnSleeper) {
   if (signals.map((s) => s.signal).join() !== "SIGSTOP") problems.push(`it sent ${signals.map((s) => s.signal).join(", ")}, not only the first SIGSTOP`);
   if (problems.length) throw new Error(`quiesceGroup's deadline: ${problems.join("; ")}`);
   return { settledMs: settledAt - started, signals: signals.length };
+}
+
+/** A process's state letter from /proc (`T` when stopped), or undefined when it cannot be read. */
+function processState(pid) {
+  try { return /^\d+ \(.*\) (\S)/.exec(readFileSync(`/proc/${pid}/stat`, "utf8"))?.[1]; } catch { return undefined; }
+}
+/**
+ * Self-check of the resume near the deadline (a control, run by each harness with checkQuiesceDeadline). The stand-in
+ * database probe answers at about 150 ms with a committed CREATE still unrecorded, so the next step would be to let the
+ * group run; with a 210 ms deadline that resume could not be stopped again in time. The call must expire without
+ * sending SIGCONT, leaving the group stopped (its state `T`) when it settles and after; a SIGCONT whose SIGSTOP the
+ * deadline then suppressed would leave it running until the caller's kill. Throws with the reason if that does not hold.
+ */
+export async function checkQuiesceResumeNearDeadline(spawnSleeper) {
+  const sleeper = spawnSleeper();
+  const signals = [];
+  const stand = {
+    query: async (text) => {
+      if (!text.includes("pg_database")) return { rows: [] };
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return { rows: [{ datname: "x" }] };
+    },
+    end: async () => undefined,
+  };
+  let error;
+  const states = [];
+  try {
+    await quiesceGroup(sleeper.pid, async () => stand, { prefixes: () => ["chk_r0_"], ledgers: () => [{ uncommitted: ["x"] }], deadlineMs: 210, onSignal: (signal) => signals.push(signal) });
+  } catch (e) { error = e; }
+  states.push(processState(sleeper.pid));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  states.push(processState(sleeper.pid));
+  try { process.kill(-sleeper.pid, "SIGKILL"); } catch { /* already gone */ }
+  const problems = [];
+  if (!error?.expired) problems.push(`it did not expire (${error?.message ?? "it resolved"})`);
+  if (signals.includes("SIGCONT")) problems.push(`it let the group run with no time to stop it again (${signals.join(", ")})`);
+  if (states.some((state) => state !== "T")) problems.push(`the group was not left stopped (states ${states.join(", ")})`);
+  if (problems.length) throw new Error(`quiesceGroup's resume near the deadline: ${problems.join("; ")}`);
+  return { signals: signals.length, states };
 }
