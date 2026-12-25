@@ -315,7 +315,8 @@ function harness(opts: HarnessOptions = {}): Harness {
     promotedDocuments: async () => {
       assert.equal(db.writer, me, "promoted documents are read under the writer lock");
       calls.push("promotedDocuments");
-      return (db.promotedDocs ?? []).map((d) => ({ principalId: d.principalId ?? PERSON, legacyId: d.legacyId, kind: d.kind, sha256: d.sha256 }));
+      const linkedTo = (legacyId: string) => [...db.docLinks].find(([, l]) => l === legacyId)?.[0] ?? null;
+      return (db.promotedDocs ?? []).map((d) => ({ principalId: d.principalId ?? PERSON, legacyId: d.legacyId, kind: d.kind, sha256: d.sha256, linkedTo: linkedTo(d.legacyId) }));
     },
     staffWorkReady: async () => db.staffWorkReady,
     staffMatcher: () => async (candidates, org) => {
@@ -509,6 +510,8 @@ function harness(opts: HarnessOptions = {}): Harness {
         if (out instanceof Error) throw out;
         db.docPromoted.push([principalId, staged.kind, createHash("sha256").update(bytes).digest("hex")]);
         if (out === "promoted" || out === "personHeld") db.docLedger.set(k, out);
+        // The ownership history sees what this journey promoted, as legacy_document_promotions would.
+        if (out === "promoted") (db.promotedDocs ??= []).push({ principalId, legacyId: staged.legacyId, kind: staged.kind, sha256: staged.sha256 });
         return out;
       },
       close: async () => { calls.push("docpromote.close"); },
@@ -1711,6 +1714,53 @@ const promoteHarness = (a: Awaited<ReturnType<typeof acceptedCopy>>, opts: Harne
   env: { ...copyEnv, M4_ACCEPTED_DOCCOPY: a.accepted, M4_EXPECTED_STAGED: a.staged, M4_OUTPUT_DIR: a.out, ...opts.env } });
 const promoteReceipt = (a: { out: string }, h: Harness) => JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.receipt.json`), "utf8")) as M4Receipt;
 
+test("docpromote refuses an accepted copy of an earlier mirror generation, or with no ok refresh, before any staged read", async () => {
+  const a = await acceptedCopy();
+  try {
+    const cases: [string, string, Record<string, unknown> | "notOk"][] = [
+      ["a later refresh recorded another generation", "generationMismatch", { mirror: { serverId: MIRROR_ID, schema: "legacy_mirror", generation: "0a1b2c3d-4e5f-4a60-8b7c-9d0e1f2a3b4c" } }],
+      ["the last refresh is not ok", "refreshNotOk", "notOk"],
+    ];
+    for (const [why, code, over] of cases) {
+      const dir = over === "notOk" ? withProvenance(mkdtempSync(path.join(tmpdir(), "m4-cli-")), { ok: false }) : provenancedDir(over);
+      const h = promoteHarness(a, { dir });
+      assert.equal(await main(["docpromote"], h.deps), 2, `${why}: ${h.err.join(" ")}`);
+      const r = promoteReceipt(a, h);
+      assert.deepEqual([r.status, r.code], ["refused", code], why);
+      assert.deepEqual(a.db.docPromoted, [], `${why}: nothing is promoted`);
+      assert.deepEqual([h.state.locked, a.db.writer], [false, null], `${why}: the refresh lock and the writer lock are released`);
+      cleanup(h);
+    }
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
+test("docpromote keeps the generation for the whole walk: the refresh lock is held at every promotion, and a generation that changes mid-walk stops it before the next pair", async () => {
+  const a = await acceptedCopy(true);
+  try {
+    const dir = provenancedDir();
+    let h!: Harness;
+    const seen: boolean[] = [];
+    h = promoteHarness(a, { dir, promoter: () => ({
+      promote: async (principalId, staged, bytes) => {
+        seen.push(h.state.locked);
+        a.db.docPromoted.push([principalId, staged.kind, sha256(bytes)]);
+        a.db.docLedger.set(`${principalId}/${staged.kind}`, "promoted");
+        // A refresh that ignored the lock records a new generation after the first promotion.
+        withProvenance(dir, { mirror: { serverId: MIRROR_ID, schema: "legacy_mirror", generation: "0a1b2c3d-4e5f-4a60-8b7c-9d0e1f2a3b4c" } });
+        return "promoted";
+      },
+      close: async () => {},
+    }) });
+    assert.equal(await main(["docpromote"], h.deps), 1, h.err.join(" "));
+    const r = promoteReceipt(a, h);
+    assert.deepEqual([r.status, r.code, r.docPromotion!.rules.promoted], ["failed", "m4.generationChanged", 1], "the walk stops at the next pair's boundary");
+    assert.deepEqual(a.db.docPromoted.map((x) => x[1]), ["personal-photo"], "the resume after the change is not promoted");
+    assert.deepEqual(seen, [true], "the refresh lock is held when the pair is promoted");
+    assert.deepEqual([h.state.locked, h.state.released, a.db.writer], [false, 1, null], "both locks are released at the end");
+    cleanup(h);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
 test("docpromote promotes the accepted copy's staged documents into linked people's slots, once, with counts only", async () => {
   const a = await acceptedCopy();
   try {
@@ -1721,7 +1771,7 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
     assert.deepEqual({ ...r.docPromotion, rules: undefined }, { selected: 1, handled: 1, staged: a.staged, complete: true, bounded: false, rules: undefined, sincePromoted: { changed: 0, gone: 0, moved: 0 } });
     assert.equal(r.docPromotion!.rules.promoted, 1);
     assert.deepEqual(a.db.docPromoted, [[PERSON, "personal-photo", sha256(a.photo)]], "the staged bytes, read back from staging, reach the promotion");
-    assert.equal(h.state.locked, false, "no refresh lock is taken");
+    assert.deepEqual([h.state.locked, h.state.released], [false, 1], "the refresh lock is held for the run and released once, after the receipt");
     assert.equal(a.db.writer, null, "the writer lock is released");
     assert.ok(h.calls.includes("docpromote.close"));
     const everything = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
@@ -1735,13 +1785,37 @@ test("docpromote promotes the accepted copy's staged documents into linked peopl
     assert.equal(await main(["docpromote"], again.deps), 0, again.err.join(" "));
     assert.deepEqual([promoteReceipt(a, again).docPromotion!.handled, a.db.docPromoted.length], [0, 1]);
     cleanup(again);
-    // A person who links later is picked up by the next run.
+    // The candidate relinked to another person later: the file already went to the first person, so the new person's
+    // pair is held, nothing is promoted a second time, and the earlier copy is reported moved.
     a.db.docLinks.set("principal-late", "31");
     a.db.docLinks.delete(PERSON);
     const late = promoteHarness(a);
-    assert.equal(await main(["docpromote"], late.deps), 0, late.err.join(" "));
-    assert.equal(promoteReceipt(a, late).docPromotion!.rules.promoted, 1);
+    assert.equal(await main(["docpromote"], late.deps), 3, late.err.join(" "));
+    const lr = promoteReceipt(a, late).docPromotion!;
+    assert.deepEqual([lr.rules.promoted, lr.rules.promotedElsewhere, lr.sincePromoted], [0, 1, { changed: 0, gone: 0, moved: 1 }]);
+    assert.equal(a.db.docPromoted.length, 1, "no second promotion");
     cleanup(late);
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
+test("M-7: a promoted document whose candidate is now linked to another person, whose own slot is already filled, is reported moved though nothing is pending", async () => {
+  const a = await acceptedCopy();
+  try {
+    // 31's photo went to an earlier person; 31 is now linked to PERSON, who already holds a photo (nothing pending).
+    a.db.promotedDocs = [{ principalId: "earlier-person", legacyId: "31", kind: "personal-photo", sha256: sha256(a.photo) }];
+    a.db.docLedger.set(`${PERSON}/personal-photo`, "promoted");
+    const h = promoteHarness(a);
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h).docPromotion!;
+    assert.deepEqual([r.handled, r.rules.promoted, r.sincePromoted], [0, 0, { changed: 0, gone: 0, moved: 1 }]);
+    assert.deepEqual(a.db.docPromoted, [], "nothing is promoted");
+    cleanup(h);
+    // Unlinked, the same row is not reported moved (no one else holds the candidate).
+    a.db.docLinks.delete(PERSON);
+    const u = promoteHarness(a);
+    assert.equal(await main(["docpromote"], u.deps), 0, u.err.join(" "));
+    assert.deepEqual(promoteReceipt(a, u).docPromotion!.sincePromoted, { changed: 0, gone: 0, moved: 0 });
+    cleanup(u);
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 
@@ -1970,6 +2044,22 @@ test("docpromote leaves what it cannot settle for a later run: an upload in prog
     assert.deepEqual([f.status, f.code, f.docPromotion!.handled], ["failed", "m2.promote.failed", 1]);
     assert.equal(d.db.writer, null);
     cleanup(failing); rmSync(d.dir, { recursive: true, force: true });
+  } finally { rmSync(a.dir, { recursive: true, force: true }); }
+});
+
+test("M-7: a principal the store cannot own is counted ineligible (settled), never held as promotedElsewhere, even when its file is promoted to someone else", async () => {
+  const a = await acceptedCopy();
+  try {
+    a.db.docLinks.clear();
+    a.db.docLinks.set("admin@example.test", "31");
+    a.db.promotedDocs = [{ principalId: "earlier-person", legacyId: "32", kind: "personal-photo", sha256: sha256(a.photo) }];
+    const h = promoteHarness(a);
+    assert.equal(await main(["docpromote"], h.deps), 3, h.err.join(" "));
+    const r = promoteReceipt(a, h).docPromotion!;
+    assert.deepEqual([r.handled, r.rules.ineligible, r.rules.promotedElsewhere, r.complete], [1, 1, 0, true], "settled ineligible, no open hold");
+    assert.deepEqual(r.sincePromoted, { changed: 0, gone: 0, moved: 1 }, "the earlier copy is still reported moved");
+    assert.ok(!h.calls.includes("docpromote"), "decided from the id alone: no staged read, no promotion call");
+    cleanup(h);
   } finally { rmSync(a.dir, { recursive: true, force: true }); }
 });
 
