@@ -1,0 +1,332 @@
+/**
+ * A person's own profile edits in a real browser: C-02 /profile, its Edit links, the field forms at /profile/edit/<field>
+ * and their Save buttons (POST /profile/edit/<field>/save, carrying the form's own signed token), and the confirmation
+ * back on /profile. Every save is checked against the person's person_profiles row and profile.safe_write audit rows;
+ * every refusal, a cancel and a stale second tab are checked to write nothing.
+ *
+ * Real Chromium (the Playwright pin) drives the real gateway (createRuntimeLoginFromEnv -> createGatewayServer) over
+ * HTTPS with a disposable CA (prepare-tls.mjs), backed by a database of its own on a loopback PostgreSQL server
+ * (helpers/isolated-import-database: created fresh, migrated, dropped afterwards; assertLoopbackDatabase before the
+ * first connection). The signing key is random for each run. Screenshots and evidence.json are written; no cookies, session values, HTML, traces or HAR are recorded.
+ * TLS verification stays on. This is synthetic evidence for the pages in a browser, not release verification.
+ *
+ * Env: COMMS_BROWSER_DATABASE_URL (or DATABASE_URL), BROWSER_ACCEPTANCE_TLS_CERT and _KEY (and HOME with the CA trusted,
+ * as prepare-tls.mjs sets), COMMS_SELF_EDIT_BROWSER_ARTIFACTS (default artifacts/comms-self-edit-browser-acceptance).
+ * The pinned Chromium is required; only COMMS_BROWSER_EXECUTABLE (a local run with another Chromium build) lifts the
+ * pin, and the evidence says so.
+ */
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const root = process.cwd();
+const output = path.resolve(process.env.COMMS_SELF_EDIT_BROWSER_ARTIFACTS || "artifacts/comms-self-edit-browser-acceptance");
+const TAG = `se${randomUUID().slice(0, 8)}`;
+// Names take letters only, so the run's word is the tag spelled in letters.
+const WORD = `W${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
+const names = [
+  "save-name-390", "refused-name-keeps-draft-1280", "choice-and-date-keyboard-1280", "second-tab-stale-390", "cancel-writes-nothing-1280", "signed-out-401",
+];
+const evidence = {
+  schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
+  pinnedChromium: null, startedAt: new Date().toISOString(), cases: names.map((name) => ({ name, status: "NOT_RUN" })),
+  policy: "Synthetic data only. No cookies, session values, HTML dumps, traces or HAR recorded. TLS verification enabled.",
+};
+const cleanups = [];
+let browser;
+const report = async () => {
+  await mkdir(output, { recursive: true });
+  evidence.finishedAt = new Date().toISOString();
+  // A blocker or a cleanup failure makes the whole run invalid, whatever the cases say: evidence.json records it as
+  // valid: false, and the Markdown says so first.
+  const invalid = [evidence.blocker && `Blocker: ${evidence.blocker}`, evidence.cleanupFailure && `Cleanup failure: ${evidence.cleanupFailure}`].filter(Boolean);
+  evidence.valid = invalid.length === 0;
+  await writeFile(path.join(output, "evidence.json"), JSON.stringify(evidence, null, 2) + "\n");
+  const lines = evidence.cases.map((c) => `- ${c.status} ${c.name}${c.screenshot ? ` (${c.screenshot})` : ""}${c.error ? `: ${c.error}` : ""}`);
+  const verdict = invalid.length ? `**Run invalid.** ${invalid.join(" ")}\n\n` : "";
+  await writeFile(path.join(output, "evidence.md"), `# Profile self edits browser acceptance\n\n${verdict}Candidate ${evidence.candidateSha}, Chromium ${evidence.chromiumVersion} (pinned: ${evidence.pinnedChromium}).\n\n${lines.join("\n")}\n`);
+};
+
+
+try {
+  evidence.candidateSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  if (process.env.BROWSER_ACCEPTANCE_SHA) assert.equal(evidence.candidateSha, process.env.BROWSER_ACCEPTANCE_SHA, "the checkout is the requested candidate");
+  if (process.argv.includes("--initialize-report")) { evidence.blocker = "Browser execution has not started; see the workflow steps."; await report(); process.exit(0); }
+
+  const require = createRequire(import.meta.url);
+  evidence.playwrightVersion = JSON.parse(await readFile(require.resolve("playwright/package.json"), "utf8")).version;
+  const manifest = JSON.parse(await readFile(path.join(path.dirname(require.resolve("playwright-core/package.json")), "browsers.json"), "utf8"));
+  evidence.expectedChromiumVersion = manifest.browsers.find((b) => b.name === "chromium").browserVersion;
+  const { chromium } = await import("playwright");
+  const { createOrganization, createPrincipal } = await import("@studenthub/contracts");
+  const { PostgresAuthzStore, PostgresLoginStore, safeWritePrincipalRef } = await import("@studenthub/db");
+  const { createRuntimeLoginFromEnv } = await import("../../dist/apps/gateway/src/login-runtime.js");
+  const { createGatewayServer } = await import("../../dist/apps/gateway/src/index.js");
+  const { isolatedImportDatabase } = await import("../../dist/packages/db/test/helpers/isolated-import-database.js");
+
+  // The database: a fresh one of this run's own, on a loopback server only.
+  const base = process.env.COMMS_BROWSER_DATABASE_URL || process.env.DATABASE_URL;
+  assert.ok(base, "COMMS_BROWSER_DATABASE_URL (a disposable loopback PostgreSQL) is required");
+  // The effective endpoint, not only the authority: no ?host=/?hostaddr=/service override, no PGHOST elsewhere.
+  const { assertLoopbackDatabase } = await import("../../dist/tools/browser-acceptance/src/loopback-database.js");
+  assertLoopbackDatabase(base);
+  const log = console.log; console.log = () => {};
+  // The drop is registered the moment the helper hands it over (before CREATE DATABASE), so a failed migration or setup
+  // still drops the database.
+  let db;
+  // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it.
+  const { supervisedRunDatabase } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(drop), "comms_selfedit_browser_", ...supervisedRunDatabase()); } finally { console.log = log; }
+  const pool = db.pool, authz = new PostgresAuthzStore(pool);
+  const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
+  cleanups.push(() => logins.close?.());
+  await authz.upsertOrganization(createOrganization({ id: "root", name: "StudentHub" }));
+
+  // The gateway over HTTPS on localhost, with the disposable certificate.
+  const certPath = process.env.BROWSER_ACCEPTANCE_TLS_CERT, keyPath = process.env.BROWSER_ACCEPTANCE_TLS_KEY;
+  assert.ok(certPath && keyPath, "BROWSER_ACCEPTANCE_TLS_CERT and BROWSER_ACCEPTANCE_TLS_KEY are required (prepare-tls.mjs)");
+  let gateway;
+  const server = createServer({ cert: await readFile(certPath), key: await readFile(keyPath) }, (req, res) => gateway.emit("request", req, res));
+  cleanups.push(async () => { server.closeAllConnections(); if (server.listening) await new Promise((resolve) => server.close(resolve)); });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "localhost", resolve); });
+  const baseURL = `https://localhost:${server.address().port}`;
+  const runtime = createRuntimeLoginFromEnv({
+    DATABASE_URL: db.own(db.url), OIDC_ISSUER: "https://synthetic-provider.invalid", OIDC_CLIENT_ID: "synthetic-self-edit-browser",
+    OIDC_CLIENT_SECRET: "synthetic-unused-not-a-provider-credential", OIDC_CALLBACK_URL: `${baseURL}/login/callback`,
+    OIDC_AUTHORIZATION_URL: "https://synthetic-provider.invalid/authorize", OIDC_TOKEN_URL: "https://synthetic-provider.invalid/token",
+    OIDC_JWKS_URL: "https://synthetic-provider.invalid/jwks", LOGIN_ALLOWED_RETURN_URLS: `${baseURL}/profile`, SAFE_WRITE_SIGNING_KEY: randomBytes(32).toString("base64"),
+  });
+  assert.ok(runtime, "the complete runtime is constructed");
+  cleanups.push(() => runtime.close());
+  gateway = createGatewayServer(undefined, undefined, undefined, runtime.application);
+
+
+  const executablePath = process.env.COMMS_BROWSER_EXECUTABLE;
+  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : { channel: "chromium" }) });
+  cleanups.push(() => browser.close());
+  evidence.chromiumVersion = browser.version();
+  evidence.pinnedChromium = !executablePath;
+  if (!executablePath) assert.equal(evidence.chromiumVersion, evidence.expectedChromiumVersion, "the installed Chromium is the pinned one");
+
+  const contexts = new Set();
+  const open = async (who, width = 1280) => {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: "block", });
+    contexts.add(context);
+    if (who) await context.addCookies([who.cookie]);
+    return context;
+  };
+  const visit = async (context, route) => {
+    const page = await context.newPage();
+    const response = await page.goto(baseURL + route);
+    return { page, status: response.status() };
+  };
+  /** Follows `trigger` (a click or a key press) and returns the status of the document it lands on. */
+  const follow = async (page, trigger) => { const [response] = await Promise.all([page.waitForNavigation(), trigger()]); return response.status(); };
+  const where = (page) => { const url = new URL(page.url()); return decodeURIComponent(url.pathname + url.search); };
+  const noOverflow = async (page) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "no horizontal overflow of the document");
+  const shot = async (page, name) => { await page.screenshot({ path: path.join(output, `${name}.png`), fullPage: true, animations: "disabled" }); return `${name}.png`; };
+  const run = async (name, work) => {
+    const entry = evidence.cases.find((c) => c.name === name);
+    try { Object.assign(entry, (await work()) ?? {}); entry.status = "PASS"; }
+    catch (error) { entry.status = "FAIL"; entry.error = String(error?.message ?? error).split("\n")[0].slice(0, 300); }
+    // A context that will not close is a cleanup failure: it makes the whole run invalid, as any other cleanup step does.
+    finally {
+      for (const context of contexts) await context.close().catch((error) => { evidence.cleanupFailure ??= `closing a browser context in ${name}: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; });
+      contexts.clear();
+    }
+  };
+  await mkdir(output, { recursive: true });
+
+  const layout = async (page, heading, label) => {
+    await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
+    await noOverflow(page);
+    // The shared page margin: the heading does not touch the screen's left edge.
+    assert.ok(await page.getByRole("heading", { level: 1 }).evaluate((h) => h.getBoundingClientRect().left >= 16), "the page keeps its margin");
+    // No word is broken mid-word in the page's text. A break after a hyphen is a normal break.
+    const broken = await page.evaluate(() => [...document.querySelectorAll("main h1, main h2, main p, main button, main a")].flatMap((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), words = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (const match of node.data.matchAll(/[^\s-]+-?/g)) {
+          const range = document.createRange(); range.setStart(node, match.index); range.setEnd(node, match.index + match[0].length);
+          if (new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size > 1) words.push(match[0]);
+        }
+      }
+      return words;
+    }));
+    assert.deepEqual(broken, [], `no word breaks across lines (broken: ${broken.slice(0, 5).join(", ")})`);
+    // Every button and link on the page is at least 24 px square, so it can be tapped.
+    const small = await page.evaluate(() => [...document.querySelectorAll("main button, main a")].map((el) => [el.textContent.trim(), el.getBoundingClientRect()]).filter(([, r]) => r.width < 24 || r.height < 24).map(([t, r]) => `${t} ${Math.round(r.width)}x${Math.round(r.height)}`));
+    assert.deepEqual(small, [], `every control can be tapped (too small: ${small.join(", ")})`);
+    return { screenshot: await shot(page, label) };
+  };
+  // People: one per journey, so each journey starts from its own fresh person whether it runs alone or after the others.
+  // None has a profile row yet.
+  const persona = async (prefix) => {
+    const id = `${TAG}-${prefix}-${randomUUID()}`;
+    await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` }));
+    const session = (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
+    await logins.sessions.put({ id: session, personId: id });
+    return { id, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
+  };
+  const noor = await persona("noor"), sara = await persona("sara"), lina = await persona("lina"), dana = await persona("dana"), maha = await persona("maha");
+  // Every column of person_profiles, read from the database, so a column added later is compared too.
+  const COLUMNS = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'person_profiles' AND column_name <> 'principal_id' ORDER BY ordinal_position")).rows.map((r) => r.column_name);
+  assert.ok(COLUMNS.includes("display_name_written_at") && COLUMNS.includes("birth_date"), "the profile columns are read");
+  /** A person's whole profile row, every column as stored (dates as text), or null when there is none. */
+  const wholeRow = async (who) => (await pool.query("SELECT to_jsonb(p) - 'principal_id' AS row FROM person_profiles p WHERE principal_id = $1", [who.id])).rows[0]?.row ?? null;
+  /**
+   * What a person's profile and safe-write audit hold now: every column's value, with each `*_written_at` column as
+   * whether it is set (its time is the server's), and the audit count.
+   */
+  const stored = async (who) => {
+    const raw = await wholeRow(who);
+    const row = raw && Object.fromEntries(COLUMNS.map((c) => [c, c.endsWith("_written_at") ? raw[c] !== null : raw[c]]));
+    const audits = (await pool.query("SELECT count(*)::int AS n FROM authorization_mutation_audit WHERE target_principal_ref = $1 AND operation = 'profile.safe_write'", [safeWritePrincipalRef(who.id)])).rows[0].n;
+    return { row, audits };
+  };
+  /** The whole row expected after saving exactly `values`: those columns and their write times set, everything else empty. */
+  const only = (values) => Object.fromEntries(COLUMNS.map((c) => c.endsWith("_written_at") ? [c, Object.hasOwn(values, c.slice(0, -"_written_at".length))] : [c, values[c] ?? null]));
+  const NOTICE = "A profile change was saved. Your current profile is shown below.";
+  /** The value shown in a field's row on /profile. */
+  const shown = (page, field) => page.locator(`#field-${field} .p-value`).innerText();
+  /** Opens a field's form from the Edit link on /profile, as a person would. */
+  const editFrom = async (page, label, field) => {
+    assert.equal(await follow(page, () => page.getByRole("link", { name: `Edit ${label}`, exact: true }).click()), 200, `the ${field} form opens`);
+    assert.equal(where(page), `/profile/edit/${field}`, "on the field's form");
+    await page.getByRole("heading", { level: 1, name: `Edit ${label}`, exact: true }).waitFor();
+  };
+
+  await run("save-name-390", async () => {
+    const name = `Noor ${WORD}`;
+    const { page, status } = await visit(await open(noor, 390), "/profile");
+    assert.equal(status, 200, "the profile loads");
+    await editFrom(page, "Display name", "displayName");
+    const form = await layout(page, "Edit Display name", "save-name-form-390");
+    // The browser fills the real input and presses the real Save button; it sends the form's own token, Origin and
+    // Sec-Fetch-Site, and follows the 303 to the field on the profile.
+    await page.getByLabel("Display name", { exact: true }).fill(name);
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "Save", exact: true }).click()), 200, "the save lands on the profile");
+    assert.equal(new URL(page.url()).pathname + new URL(page.url()).hash, "/profile#field-displayName", "back on the profile, at the saved field");
+    assert.equal(await page.evaluate(() => document.querySelector(":target")?.id), "field-displayName", "the saved field is the page's target");
+    assert.equal(await page.locator("#profile-notice-heading").innerText(), "Save confirmed", "the confirmation");
+    assert.equal(await page.locator("#profile-notice .p-value").innerText(), NOTICE, "the confirmation's words");
+    assert.equal(await shown(page, "displayName"), name, "the profile shows the new name");
+    // The field is in view, at either width, where the browser put it.
+    assert.ok(await page.locator("#field-displayName").evaluate((el) => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.top < innerHeight; }), "the saved field is in view");
+    await noOverflow(page);
+    const profile = { screenshot: await shot(page, "save-name-profile-390") };
+    // The confirmation is shown once: the cookie was cleared, so a reload shows the profile without it.
+    await page.reload();
+    assert.equal(await page.locator("#profile-notice").count(), 0, "a reload shows no confirmation");
+    assert.equal(await shown(page, "displayName"), name, "the name stays");
+    assert.deepEqual(await page.context().cookies(), [noor.cookie].map((c) => ({ ...c, expires: -1 })), "only the session cookie is left");
+    assert.deepEqual(await stored(noor), { row: only({ display_name: name }), audits: 1 }, "one saved name, one audit row");
+    return { screenshot: `${form.screenshot}, ${profile.screenshot}` };
+  });
+
+  await run("refused-name-keeps-draft-1280", async () => {
+    const { page } = await visit(await open(sara, 1280), "/profile/edit/displayName");
+    // Submitted by keyboard: type a one-word name and press Enter in the field.
+    await page.getByLabel("Display name", { exact: true }).focus();
+    await page.keyboard.type("Sara");
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 400, "a one-word name is refused");
+    assert.equal(where(page), "/profile/edit/displayName/save", "the refusal is the form, offered again");
+    // The browser moves focus to the error summary (autofocus), which links to the field; the field keeps the draft and
+    // is marked invalid.
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "profile-error-summary", "focus is on the error summary");
+    const link = page.locator("#profile-error-summary a");
+    assert.equal(await link.getAttribute("href"), "#field-displayName", "the summary links to the field");
+    const reason = await link.innerText();
+    assert.match(reason, /\S/, "the summary gives the reason");
+    const input = page.getByLabel("Display name", { exact: true });
+    assert.equal(await input.inputValue(), "Sara", "the draft is kept");
+    assert.equal(await input.getAttribute("aria-invalid"), "true", "the field is marked invalid");
+    const saved = await layout(page, "Edit Display name", "refused-name-1280");
+    // Following the summary's link puts focus in the field, to fix the draft.
+    await link.click();
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "field-displayName", "the summary's link reaches the field");
+    assert.deepEqual(await stored(sara), { row: null, audits: 0 }, "nothing is written");
+    return { ...saved, reason };
+  });
+
+  await run("choice-and-date-keyboard-1280", async () => {
+    const context = await open(lina, 1280);
+    // Gender, by keyboard: Tab to the first choice, arrow to Female, Enter saves.
+    const { page } = await visit(context, "/profile/edit/gender");
+    const genderForm = await layout(page, "Edit Gender", "gender-form-1280");
+    for (let i = 0; i < 30 && !(await page.evaluate(() => document.activeElement?.getAttribute("name") === "value")); i += 1) await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "field-gender", "Tab reaches the first choice");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.getByRole("radio", { name: "Female", exact: true }).isChecked(), true, "the arrow chooses Female");
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 200, "Enter saves the choice");
+    assert.equal(where(page), "/profile", "back on the profile");
+    assert.equal(await shown(page, "gender"), "Female", "the profile shows the choice");
+    assert.deepEqual(await stored(lina), { row: only({ gender: "female" }), audits: 1 }, "the choice alone is saved, with one audit row");
+    // Birth date, through the browser's own date control.
+    await editFrom(page, "Birth date", "birthDate");
+    const dateForm = await layout(page, "Edit Birth date", "birth-date-form-1280");
+    await page.getByLabel("Birth date", { exact: true }).fill("1999-04-30");
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "Save", exact: true }).click()), 200, "the date saves");
+    assert.equal(await page.locator("#profile-notice-heading").innerText(), "Save confirmed", "the confirmation");
+    const saved = { screenshot: `${genderForm.screenshot}, ${dateForm.screenshot}, ${await shot(page, "choice-and-date-profile-1280")}` };
+    assert.deepEqual(await stored(lina), { row: only({ gender: "female", birth_date: "1999-04-30" }), audits: 2 }, "both saved, two audit rows");
+    return saved;
+  });
+
+  await run("second-tab-stale-390", async () => {
+    // Two tabs open the same form; the first saves, then the second's save meets the changed value.
+    const context = await open(dana, 390);
+    const first = (await visit(context, "/profile/edit/displayName")).page, second = (await visit(context, "/profile/edit/displayName")).page;
+    const name = `Dana ${WORD}`, draft = `Dana Other${WORD.toLowerCase()}`;
+    await first.getByLabel("Display name", { exact: true }).fill(name);
+    assert.equal(await follow(first, () => first.getByRole("button", { name: "Save", exact: true }).click()), 200, "the first tab saves");
+    const afterFirst = await wholeRow(dana);
+    await second.getByLabel("Display name", { exact: true }).fill(draft);
+    assert.equal(await follow(second, () => second.getByRole("button", { name: "Save", exact: true }).click()), 409, "the second tab's save is stopped");
+    assert.equal(await second.locator("main p").filter({ hasText: "changed since you opened the form" }).innerText(), "This value changed since you opened the form. Review the current value and your draft before saving.", "the reason");
+    assert.ok((await second.locator("main p").allInnerTexts()).some((t) => t.includes(name)), "the current value is shown");
+    assert.equal(await second.getByLabel("Display name", { exact: true }).inputValue(), draft, "the draft is kept on a new form");
+    const saved = await layout(second, "Edit Display name", "second-tab-stale-390");
+    assert.deepEqual(await wholeRow(dana), afterFirst, "the stopped save leaves the whole row as the first save left it, write times included");
+    assert.deepEqual(await stored(dana), { row: only({ display_name: name }), audits: 1 }, "only the first save is written");
+    return saved;
+  });
+
+  await run("cancel-writes-nothing-1280", async () => {
+    const { page } = await visit(await open(maha, 1280), "/profile");
+    await editFrom(page, "Display name", "displayName");
+    const form = await layout(page, "Edit Display name", "cancel-form-1280");
+    await page.getByLabel("Display name", { exact: true }).fill(`Maha ${WORD}`);
+    assert.equal(await follow(page, () => page.getByRole("link", { name: "Cancel", exact: true }).click()), 200, "Cancel goes back");
+    assert.equal(where(page), "/profile", "back on the profile");
+    assert.equal(await page.locator("#profile-notice").count(), 0, "no confirmation");
+    assert.notEqual(await shown(page, "displayName"), `Maha ${WORD}`, "the draft is not shown");
+    assert.deepEqual(await stored(maha), { row: null, audits: 0 }, "nothing is written");
+    return { screenshot: `${form.screenshot}, ${await shot(page, "cancel-writes-nothing-1280")}` };
+  });
+
+  await run("signed-out-401", async () => {
+    // Signed out, the form is not offered: the same sign-in page as the gateway's other self pages.
+    const { page, status } = await visit(await open(null, 390), "/profile/edit/displayName");
+    assert.equal(status, 401, "signed out gets 401");
+    assert.ok((await page.locator("body").innerText()).includes("Sign in again to continue safely."), "the sign-in page");
+    assert.equal(await page.locator("#profile-edit-form").count(), 0, "no form");
+    return { screenshot: await shot(page, "signed-out-401") };
+  });
+} catch (error) {
+  evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);
+} finally {
+  for (const step of cleanups.reverse()) { try { await step(); } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); } }
+  await report();
+}
+const failed = evidence.cases.filter((c) => c.status !== "PASS");
+process.stdout.write(evidence.cases.map((c) => `${c.status} ${c.name}${c.error ? `: ${c.error}` : ""}`).join("\n") + "\n");
+if (evidence.blocker || evidence.cleanupFailure || failed.length) {
+  process.stdout.write(`Profile self edits browser acceptance: ${failed.length} of ${evidence.cases.length} not passed${evidence.blocker ? `; blocker: ${evidence.blocker}` : ""}${evidence.cleanupFailure ? `; cleanup: ${evidence.cleanupFailure}` : ""}\n`);
+  process.exit(1);
+}
+process.stdout.write(`Profile self edits browser acceptance: ${evidence.cases.length}/${evidence.cases.length} passed\n`);

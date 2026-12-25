@@ -69,7 +69,7 @@ The plan was proposed on #393 (comment 7594074822), in the same shape as the C-1
    - the nationality, university and Kuwaiti-mother choices against the live catalogue;
    - fields with imported legacy values;
    - recovery after a dropped commit, which is covered only by the store tests;
-   - a real browser check;
+   - a real browser check, now in `comms-self-edit-browser-evidence.md` (synthetic; the phone and catalogue choice forms are not yet covered there);
    - the operator's sign-off for the release row.
 
 ## Output and run
