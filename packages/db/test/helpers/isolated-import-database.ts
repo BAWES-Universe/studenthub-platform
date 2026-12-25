@@ -33,7 +33,7 @@ export interface IsolatedImportDatabase {
  * pass their own `prefix`, so the name says which suite made it. `cleanup` registers the drop with the caller's test (for example
  * `(fn) => t.after(fn)`) before the database is created, so nothing after the CREATE can leave it behind.
  */
-export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX, given?: string, onCreated?: (name: string) => void): Promise<IsolatedImportDatabase> {
+export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX, given?: string, onCreated?: (name: string) => void, adminApplicationName?: string): Promise<IsolatedImportDatabase> {
   if (!base) throw new Error("DATABASE_URL is required to run the db suite");
   if (!/^[a-z0-9]{1,12}$/.test(label)) throw new Error("isolation: bad label");
   if (!/^[a-z][a-z0-9_]{0,23}_$/.test(prefix)) throw new Error("isolation: bad prefix");
@@ -41,6 +41,10 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   // can drop exactly it even when this process never reaches its after hook. It must be this prefix and label's own
   // name; a CREATE of a name that already exists fails, so an existing database is never reused.
   if (given !== undefined && (!given.startsWith(`${prefix}${label}_`) || !/^[a-z0-9_]{1,63}$/.test(given))) throw new Error("isolation: bad given name");
+  // `adminApplicationName`: a tag for the connection that sends the CREATE, so a supervisor can end that backend by its
+  // tag even before the statement shows in pg_stat_activity (helpers/run-database-ledger.mjs). It is set on the client
+  // config, and any application_name in the base URL is taken off the admin URL, since the URL's would win.
+  if (adminApplicationName !== undefined && !/^[a-z][a-z0-9_]{0,62}$/.test(adminApplicationName)) throw new Error("isolation: bad admin tag");
   const name = given ?? `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
   const at = (database: string) => { const u = new URL(base); u.pathname = `/${database}`; return u.toString(); };
   const url = at(name);
@@ -84,7 +88,9 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   // this function returns still leaves the caller a drop for it. Dropping by name with IF EXISTS is a no-op when the
   // CREATE never committed.
   cleanup(drop);
-  const admin = new pg.Client({ connectionString: at("postgres") });
+  const adminUrl = new URL(at("postgres"));
+  if (adminApplicationName) adminUrl.searchParams.delete("application_name");
+  const admin = new pg.Client({ connectionString: adminUrl.toString(), ...(adminApplicationName ? { application_name: adminApplicationName } : {}) });
   try {
     await admin.connect();
     try {
