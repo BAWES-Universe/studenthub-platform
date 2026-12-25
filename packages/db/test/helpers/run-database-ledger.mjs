@@ -97,31 +97,111 @@ function signalGroup(pid, signal) { try { process.kill(-pid, signal); } catch (e
  *   ending a CREATE in its commit could cut off the very acknowledgement the run needs to write its record;
  * - if a database then exists for an intent its ledger does not yet record as created (its CREATE committed, its record
  *   not yet written), the group is let run for a moment (SIGCONT) to write it, and stopped again.
+ *
  * `pid` is a process group, a list of them, or a function that returns the live ones; it, `prefixes()` and `ledgers()`
  * are read afresh each round, since the group may start a run or record a database while it runs. With no live group
- * there is nothing in flight, and it returns at once. Throws if `rounds` pass, or a tagged statement is still running
- * after `busyMs`; the group is left stopped either way, and the caller kills it. `processes: true` signals each pid as one
- * process rather than as a group (for a child that shares its parent's group).
+ * there is nothing in flight, and it returns at once. `processes: true` signals each pid as one process rather than as a
+ * group (for a child that shares its parent's group).
+ *
+ * It owns its probe client (`connect()` returns a connected pg client) and its deadline (`deadlineMs`). It settles by
+ * that deadline whatever its probes do: once the deadline passes it sends no signal, ever, even when a probe it already
+ * sent answers later; it ends its client (destroying the socket if the end does not settle within a second) and
+ * rejects with an error whose `expired` is true. It also rejects, sending nothing more, if `rounds` pass or a tagged
+ * statement still runs after `busyMs`. The group is left stopped either way, and the caller kills it.
+ * `onSignal(signal, target)` is told of every signal it sends; `probeDelayMs` delays each probe (both for controls only).
  */
-export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 200, runMs = 25, busyMs = 30_000, processes = false }) {
+export async function quiesceGroup(pid, connect, { prefixes, ledgers, deadlineMs = 45_000, rounds = 200, runMs = 25, busyMs = 30_000, processes = false, onSignal, probeDelayMs = 0 }) {
   const groups = typeof pid === "function" ? pid : () => [pid].flat();
-  const signalAll = (signal) => { for (const group of groups()) signalGroup(processes ? -group : group, signal); };
   if (typeof pid === "function" && !groups().length) return 0;
-  signalAll("SIGSTOP");
-  for (let round = 0; round < rounds; round++) {
-    const tags = prefixes().map(adminApplicationName);
-    for (let quiet = 0, deadline = Date.now() + busyMs; quiet < 3;) {
-      const { rows } = await client.query("SELECT pid FROM pg_stat_activity WHERE application_name = ANY($1::text[]) AND state <> 'idle' AND pid <> pg_backend_pid()", [tags]);
-      quiet = rows.length ? 0 : quiet + 1;
-      if (rows.length && Date.now() > deadline) throw new Error(`a backend tagged ${tags.join(" or ")} was still running a statement after ${busyMs} ms (${rows.map((r) => r.pid).join(", ")})`);
-      await new Promise((resolve) => setTimeout(resolve, 15));
+  let expired = false, client;
+  const send = (signal) => {
+    if (expired) return;
+    for (const group of groups()) { signalGroup(processes ? -group : group, signal); onSignal?.(signal, group); }
+  };
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const probe = async (text, values) => {
+    if (probeDelayMs) await pause(probeDelayMs);
+    if (expired) throw new Error("the quiesce has expired");
+    return client.query(text, values);
+  };
+  const work = (async () => {
+    send("SIGSTOP");
+    const connected = await connect();
+    // A connect that answers only after the deadline is ended here; the finally below has already run without it.
+    if (expired) { await closeProbe(connected); throw new Error("the quiesce has expired"); }
+    client = connected;
+    for (let round = 0; round < rounds && !expired; round++) {
+      const tags = prefixes().map(adminApplicationName);
+      for (let quiet = 0, busyUntil = Date.now() + busyMs; quiet < 3;) {
+        const { rows } = await probe("SELECT pid FROM pg_stat_activity WHERE application_name = ANY($1::text[]) AND state <> 'idle' AND pid <> pg_backend_pid()", [tags]);
+        quiet = rows.length ? 0 : quiet + 1;
+        if (rows.length && Date.now() > busyUntil) throw new Error(`a backend tagged ${tags.join(" or ")} was still running a statement after ${busyMs} ms (${rows.map((r) => r.pid).join(", ")})`);
+        await pause(15);
+      }
+      const intents = ledgers().flatMap((ledger) => ledger.uncommitted);
+      const { rows } = await probe("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents]);
+      if (!rows.length) return round;
+      send("SIGCONT");
+      await pause(runMs);
+      send("SIGSTOP");
     }
-    const intents = ledgers().flatMap((ledger) => ledger.uncommitted);
-    const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents]);
-    if (!rows.length) return round;
-    signalAll("SIGCONT");
-    await new Promise((resolve) => setTimeout(resolve, runMs));
-    signalAll("SIGSTOP");
+    throw new Error(`process group ${groups().join(", ")} still had a committed CREATE with no record after ${rounds} rounds`);
+  })();
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(`it did not finish within its ${deadlineMs} ms deadline`), { expired: true })), deadlineMs); });
+  try { return await Promise.race([work, deadline]); }
+  finally {
+    // From here on nothing is sent, whatever the work still awaiting a probe does; its rejection is not lost, only not waited for.
+    expired = true;
+    clearTimeout(timer);
+    work.catch(() => undefined);
+    if (client) await closeProbe(client);
   }
-  throw new Error(`process group ${groups().join(", ")} still had a committed CREATE with no record after ${rounds} rounds`);
+}
+/** Ends a probe client within a second, destroying its socket if the end does not settle (a probe may still be pending). */
+async function closeProbe(client) {
+  let bound;
+  const ended = client.end().then(() => true, () => true);
+  const settled = await Promise.race([ended, new Promise((resolve) => { bound = setTimeout(() => resolve(false), 1_000); })]);
+  clearTimeout(bound);
+  if (!settled) client.connection?.stream?.destroy();
+}
+
+/**
+ * Self-check of quiesceGroup's deadline, for each harness that uses it (a control). A real process group (a sleeping
+ * child of its own) is quiesced through a stand-in probe client: its activity probes answer at once (no tagged statement
+ * running), and its database probe answers only after 600 ms, always showing a committed CREATE with no record, so the
+ * work, once that probe answers, would let the group run (SIGCONT) and stop it again. With a 200 ms deadline the call must reject as expired at the deadline, its client must be ended, and
+ * no signal may be sent after it settles, though the probe answers later. The group is killed afterwards. Returns what
+ * it saw; throws with the reason if any of it does not hold.
+ */
+export async function checkQuiesceDeadline(spawnSleeper) {
+  const sleeper = spawnSleeper();
+  const signals = [];
+  let ended = false;
+  const stand = {
+    query: async (text) => {
+      if (!text.includes("pg_database")) return { rows: [] };
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return { rows: [{ datname: "x" }] };
+    },
+    end: async () => { ended = true; },
+  };
+  const started = Date.now();
+  let error, settledAt;
+  try {
+    await quiesceGroup(sleeper.pid, async () => stand, { prefixes: () => ["chk_r0_"], ledgers: () => [{ uncommitted: ["x"] }], deadlineMs: 200, onSignal: (signal) => signals.push({ signal, at: Date.now() }) });
+  } catch (e) { error = e; } finally { settledAt = Date.now(); }
+  // The database probe answers at about 650 ms; the SIGCONT and SIGSTOP would follow it.
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  try { process.kill(-sleeper.pid, "SIGKILL"); } catch { /* already gone */ }
+  const problems = [];
+  if (!error?.expired) problems.push(`it did not reject as expired (${error?.message ?? "it resolved"})`);
+  if (settledAt - started > 1_500) problems.push(`it settled after ${settledAt - started} ms, not at its 200 ms deadline`);
+  if (!ended) problems.push("its probe client was not ended");
+  const late = signals.filter((s) => s.at >= settledAt);
+  if (late.length) problems.push(`it sent ${late.map((s) => s.signal).join(", ")} after it settled`);
+  if (signals.map((s) => s.signal).join() !== "SIGSTOP") problems.push(`it sent ${signals.map((s) => s.signal).join(", ")}, not only the first SIGSTOP`);
+  if (problems.length) throw new Error(`quiesceGroup's deadline: ${problems.join("; ")}`);
+  return { settledMs: settledAt - started, signals: signals.length };
 }
