@@ -57,7 +57,7 @@ Each child run gets a name of its own (`RECRUIT_RESTART_RUN`), and the suite nam
 **Stops and kills.** The harness has the same owner as the promote, doccopy and document delta harnesses (see `docs/parity/cutover/promote-restart-safety-evidence.md` for the full design):
 - On SIGINT or SIGTERM it stops starting new steps and puts any mutated module back. It ends each running suite child, waits for the run under way to sweep, and checks that no module is still mutated and no database is left under its run names. It then exits 130 or 143, or 1 when a cleanup step failed. A stop also waits for a fixture CREATE of the ownership control that is still in flight.
 - Every deliberate kill goes through `quiesceGroup` first (`helpers/run-database-ledger.mjs`). This covers a suite child at its 300 s timeout or during a stop, and a copy of the harness killed by its owner. The helper pauses the target and waits for the run's tagged admin connection (`rcrs_<run>_admin`) to go idle. It then lets the target run in 25 ms steps until every committed CREATE has its record, and only then is SIGKILL sent. That guarantee holds only when the quiesce succeeds. The quiesce has its own deadline: it lets the target run only when it can stop it again before that deadline, and sends nothing after it. A kill after a quiesce that failed or expired can land between a CREATE's commit and its record. That database is left untouched and named, and the ledger directory is kept for an operator, who drops it by that exact name once no run can still be creating it.
-- A quiesce that fails before a suite child's kill fails that run, after its sweep, so a run killed that way never passes. Once a child or a copy has closed and its group is gone, nothing more is sent to its pid: the quiesce ends at once (`until` in the helper) and the kill is skipped.
+- A quiesce that fails before a suite child's kill fails that run, after its sweep, so a run killed that way never passes. Once a child or a copy has closed and its group is gone, nothing more is sent to its pid: the quiesce ends at once (`until` in the helper) and the kill is skipped. The watch that waits for a closed copy's group to be gone stops once the owner's cleanup is over, whatever the process inventory says. A copy whose group cannot be read after its close is not signalled, nothing is swept, and the cleanup reports the group as not known to be gone.
 - The quiesce self-checks' sleepers are registered with the stop handler, which ends them and requires them gone. No sleeper starts once a stop has begun.
 - The ownership control's fixtures are announced by name (`FIXTURE <name>`) before each CREATE, and its connection's tag is announced too (`FIXTUREAPP <tag>`). An owner that kills such a copy, or stops while one runs, waits until no backend with that tag is left, then drops the announced names and checks that none is left. If the wait times out, the names are left untouched, the stop fails, and the ledgers are kept.
 - `RECRUIT_RESTART_RECORD_DELAY_MS` (set only by the record-window controls) holds the suite between a CREATE's commit and its `CREATED` record. This lets a control kill inside that window every time.
@@ -71,6 +71,7 @@ Controls, each printed as a CONTROL line:
 - a suite child whose quiesce fails before its kill: the run sweeps, then fails, naming the quiesce;
 - a suite child that closes while its quiesce is under way: the kill ends at the close, and nothing more is sent to its pid;
 - a copy killed with a committed fixture and no teardown: its owner drops the fixture by its announced name;
+- a copy whose group cannot be read after its leader closes: the owner reports it, sweeps nothing, and its close watch stops;
 - a probe that answers after the deadline, and a probe that never answers, still reach the cleanup;
 - the ownership control, interrupted during its first or second fixture CREATE, settles that CREATE, drops every fixture and exits 143;
 - group-state and bounded-client checks pass;
@@ -96,7 +97,7 @@ Checked by hand and left out of the table: an invitation that takes the database
   - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
 - Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
   - The whole file passed three times in a row: 3 of 3.
-  - The mutation harness killed 6 of 6, with all 21 CONTROL lines.
+  - The mutation harness killed 6 of 6, with all 22 CONTROL lines.
   - No `import_dry_run_` or `rcrs_` database was left on the server afterwards.
 - Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
 

@@ -435,8 +435,8 @@ async function quiesceSelfChecks() {
  *   database those runs' ledgers record as created is dropped by its exact name (never by a prefix).
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what the sweep dropped.
  */
-function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, killInWindow = false, killOnFixture = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnFixture)); }
-async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnFixture) {
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, killInWindow = false, killOnFixture = false, inventoryUnknownAfterClose = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnFixture, inventoryUnknownAfterClose)); }
+async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnFixture, inventoryUnknownAfterClose) {
   checkpoint();
   const originals = harnessFiles.map((f) => readFileSync(f));
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
@@ -453,9 +453,14 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   const released = new Promise((resolve) => { releaseWatch = resolve; });
   pending.releases.add(releaseWatch);
   const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
+  // The copy's group, read from /proc. The unknown-inventory control makes every read after the close uncertain.
+  const state = (pid) => groupState(pid, inventoryUnknownAfterClose && closed ? () => { throw new Error("control: the process inventory cannot be read"); } : procStats);
+  const alive = (pid) => state(pid) !== "gone";
   // Reaped, and no member of its group left: from then on the group id may be reused, so nothing is sent to it.
-  const reaped = () => closed && !groupAlive(child.pid);
-  const groupGoneAfterClose = closing.then(async () => { while (groupAlive(child.pid)) await new Promise((r) => setTimeout(r, 25)); });
+  const reaped = () => closed && !alive(child.pid);
+  // Bounded by the owner's own end: once its cleanup is over the watch stops, whatever the inventory says, and settles.
+  let ownerDone = false, watchPolls = 0;
+  const groupGoneAfterClose = closing.then(async () => { while (!ownerDone && alive(child.pid)) { watchPolls++; await new Promise((r) => setTimeout(r, 25)); } });
   child.on("error", () => undefined); // a failed spawn still emits close, and its error is the exit below
   // Every deliberate kill goes through one path: stop the group, bring it to a point where nothing its runs made is left
   // unrecorded (quiesceGroup), then SIGKILL it. A kill that skipped this could land between a CREATE's commit and its
@@ -464,9 +469,11 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   const killOwned = () => killing ??= (async () => {
     if (child.pid === undefined) return;
     // A group that is gone has nothing in flight, and its id may be reused: nothing is sent to it.
-    if (!groupAlive(child.pid)) return;
-    // A copy that exited, with members of its group still live (the group id is still theirs): kill them outright.
-    if (closed) return killGroup(child.pid);
+    const now = state(child.pid);
+    if (now === "gone") return;
+    // A copy that exited, with members of its group read as live (the group id is still theirs): kill them outright.
+    // One whose group cannot be read for certain is not signalled at all (its id may be reused); the reap reports it.
+    if (closed) { if (now === "live") killGroup(child.pid); return; }
     // The quiesce settles by its own deadline (QUIESCE_MS), after which it sends nothing more and its probe client is
     // closed; the post-kill deadline starts only at the SIGKILL. The late-probe control sets `pending.quiesceControl`.
     const control = pending.quiesceControl;
@@ -491,8 +498,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
       if (quiesceFailure) failures.push(quiesceFailure);
       // Reap the copy (bounded), then require its whole group gone before any database is touched.
       await Promise.race([closing, new Promise((r) => setTimeout(r, 5_000))]);
-      for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
-      groupGone = !groupAlive(child.pid);
+      for (let i = 0; i < 200 && alive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
+      groupGone = !alive(child.pid);
       if (!groupGone) failures.push(`process group ${child.pid} is still live after SIGKILL, or its state could not be read for certain`);
       pending.groups.delete(child.pid);
     }
@@ -537,7 +544,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
         });
       } catch (error) { failures.push(`fixtures of the copy: ${error.message}`); }
     }
-    return { failures, mutatedAtEnd, leftAtEnd, fixturesLeft };
+    return { failures, mutatedAtEnd, leftAtEnd, fixturesLeft, swept: groupGone };
   };
   // Ownership starts at the spawn: whatever happens from here (an observation that throws included) is caught, and the
   // cleanup above runs before this function returns or throws.
@@ -582,18 +589,23 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
       await new Promise((r) => setTimeout(r, 50));
     }
     const settled = await Promise.race([closing, postKill]);
-    if (settled.stuck) throw new Error(`the copy did not exit within 10 s of SIGKILL (process group ${child.pid} ${groupAlive(child.pid) ? "still live" : "gone, but never reported its exit"})`);
+    if (settled.stuck) throw new Error(`the copy did not exit within 10 s of SIGKILL (process group ${child.pid} ${alive(child.pid) ? "still live" : "gone, but never reported its exit"})`);
     exit = settled;
   } catch (error) { failure = error; } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(releaseWatch); pending.releases.delete(stopKill); }
   const cleaned = await ownedCleanup();
+  // The owner is done: its close watch stops and settles, so nothing of this copy keeps the process alive.
+  ownerDone = true;
+  await groupGoneAfterClose;
   // A cleanup failure is added to the observation's own error, never put in its place.
   if (failure || cleaned.failures.length) {
-    const error = new CleanupError([...(failure ? [`${failure.message}`] : []), ...cleaned.failures], { cleaned, failure, runs: runs(), pid: child.pid, stdout, probes });
+    const error = new CleanupError([...(failure ? [`${failure.message}`] : []), ...cleaned.failures], { cleaned, failure, runs: runs(), pid: child.pid, stdout, probes, watchPolls: () => watchPolls });
     // Only the observation-failure control's own expected error, with a clean cleanup, is left for the control to check;
     // any real cleanup failure stays visible to track and the stop handler.
     if (probeFails && failure?.message === "control: the observation fails" && cleaned.failures.length === 0) recorded.add(error);
     // Likewise the late-probe control's own expected failure, when it is the only one.
     if (pending.quiesceControl && !failure && cleaned.failures.length === 1 && cleaned.failures[0].endsWith("before its kill: it did not finish within its 300 ms deadline")) recorded.add(error);
+    // Likewise the unknown-inventory control's own expected failure: the leader closed, and its group could not be read.
+    if (inventoryUnknownAfterClose && !failure && cleaned.failures.length === 1 && cleaned.failures[0] === `process group ${child.pid} is still live after SIGKILL, or its state could not be read for certain`) recorded.add(error);
     throw error;
   }
   return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd, fixturesLeft: cleaned.fixturesLeft, windowHeld };
@@ -924,6 +936,22 @@ async function heldFixtureControl() {
   process.stdout.write("CONTROL a copy killed with a committed fixture and no teardown: its owner dropped it by its announced name\n");
 }
 
+/**
+ * A copy whose leader closes while its process group cannot be read for certain (every /proc read after the close
+ * fails): the owner must not signal it, must report the group as not known to be gone, must sweep nothing, and its
+ * close watch must stop once the owner is done, so nothing keeps this process polling.
+ */
+async function unknownInventoryControl() {
+  const error = await ownedHarness({ RECRUIT_MUT_INTERRUPT: "selfcheck" }, { inventoryUnknownAfterClose: true }).then(() => undefined, (e) => e);
+  assert.ok(error instanceof CleanupError, `an unknown inventory: the owner reported a failure (${error?.message ?? "it passed"})`);
+  assert.deepEqual(error.cleaned.failures, [`process group ${error.pid} is still live after SIGKILL, or its state could not be read for certain`], "an unknown inventory: the only failure is the group it could not read");
+  assert.equal(error.cleaned.swept, false, "an unknown inventory: no database was swept");
+  const polls = error.watchPolls();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(error.watchPolls(), polls, "an unknown inventory: the close watch stopped when the owner was done");
+  process.stdout.write(`CONTROL a copy whose group cannot be read after its close: the owner reported it, swept nothing, and its close watch stopped (${polls} polls)\n`);
+}
+
 async function main() {
 if (INTERRUPT) {
   assert.ok(["write", "child", "none", "full", "fixture1", "fixture2", "selfcheck"].includes(INTERRUPT), `RECRUIT_MUT_INTERRUPT must be write, child, none, full, fixture1, fixture2 or selfcheck, not ${INTERRUPT}`);
@@ -1007,6 +1035,8 @@ for (const point of ["fixture1", "fixture2"]) {
 }
 // A copy killed by its owner with a committed fixture and no teardown: the owner drops it by its announced name.
 await heldFixtureControl();
+// A copy whose leader closed while its group cannot be read: the owner reports it, sweeps nothing, and stops watching.
+await unknownInventoryControl();
 // Bound controls: a stuck close and a URL timeout override.
 await boundControls();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
