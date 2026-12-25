@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { reapGroup } from "./helpers/owned-run-database.mjs";
-import { dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { checkQuiesceDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // M-7 deltas and deletions for `m4 recruit` and `m4 staffwork` (a characterization of today's CLI): each mutation
 // rewrites one built module in place (the recruit import store, the recruit chain, the jobs planner, the staff
@@ -113,7 +113,7 @@ if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child", "copy
 // Nesting stops at a grandchild: its run tokens (18 characters) are the longest the suite takes (19).
 const childScope = () => SCOPE ? `${SCOPE}n${randomBytes(2).toString("hex").slice(0, 3)}` : `s${randomBytes(3).toString("hex")}`;
 const newToken = () => SCOPE ? `${SCOPE}${randomBytes(2).toString("hex").slice(0, 3)}` : `r${randomBytes(4).toString("hex")}`;
-const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false, fixtures: new Set(), fixtureCreating: undefined, fixturesSeen: new Set(), fixtureConn: undefined, failCleanupQuiesce: false };
+const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false, fixtures: new Set(), fixtureCreating: undefined, fixturesSeen: new Set(), fixtureConn: undefined, failCleanupQuiesce: false, quiesceControl: undefined };
 class Stopped extends Error {}
 const checkpoint = () => { if (state.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => {
@@ -415,6 +415,7 @@ function runGroup(args, env, timeoutMs, copy, tokens) {
       timedOut = true;
       if (child.pid === undefined) return;
       try { await quiesceRuns(copy ? () => [...scopeGroups(copy.scope)] : () => [child.pid], tokens); } catch { /* the sweep still refuses anything left unrecorded */ }
+      if (state.quiesceControl) state.quiesceControl.killedAt ??= Date.now();
       try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
     })();
     if (child.pid !== undefined) {
@@ -460,9 +461,16 @@ function runGroup(args, env, timeoutMs, copy, tokens) {
 const tokensUnder = (scope) => readdirSync(LEDGER_DIR).filter((e) => e.endsWith(".ledger")).map((e) => e.slice(0, -".ledger".length)).filter((t) => t.startsWith(scope) && TOKEN.test(t));
 /** quiesceGroup for `groups` (a function returning the live ones) and the runs `tokens()` names. */
 async function quiesceRuns(groups, tokens) {
-  const client = admin(); await client.connect();
-  try { return await quiesceGroup(groups, client, { prefixes: () => tokens().map((t) => `rdlt_${t}_`), ledgers: () => tokens().map((t) => readLedger(t)) }); }
-  finally { await client.end().catch(() => undefined); }
+  // The quiesce owns its probe client and settles by its deadline, sending nothing after it. The late-probe control
+  // sets `state.quiesceControl` (a short deadline, a slow probe, and a record of every signal sent).
+  const control = state.quiesceControl;
+  return quiesceGroup(groups, async () => { const client = admin(); await client.connect(); return client; }, {
+    deadlineMs: control?.deadlineMs ?? 45_000,
+    probeDelayMs: control?.probeDelayMs,
+    onSignal: control ? (signal) => control.signals.push({ signal, at: Date.now() }) : undefined,
+    prefixes: () => tokens().map((t) => `rdlt_${t}_`),
+    ledgers: () => tokens().map((t) => readLedger(t)),
+  });
 }
 const args = (pattern) => ["--test", "--test-reporter=tap", "--test-concurrency=1", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite];
 /** Every module a copy of this harness could mutate. */
@@ -589,6 +597,35 @@ async function checks() {
   assert.equal(hung.dropped.length, 1, "the hanging run's own database was there, and the sweep dropped it");
   assert.ok(hung.dropped[0].startsWith(`rdlt_${hung.token}_rc_`), "the dropped database is the run's own");
   process.stdout.write(`CONTROL a hanging run is killed, reaped and swept: ${verdict(hung, "RDELTA_RC_NEW").split("\n")[0]}\n`);
+
+  // The quiesce's deadline itself, on a real process group with a probe that answers late: it settles at the deadline
+  // and sends nothing after it.
+  {
+    const seen = await checkQuiesceDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
+    process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
+  }
+  // A quiesce whose probe answers after its deadline: a run killed once its database is recorded, with the quiesce given
+  // 300 ms and each probe 1.5 s. The quiesce must settle at its deadline and send no signal from the kill on, even when
+  // the pending probe answers later; the run is still killed and swept clean.
+  {
+    const control = { deadlineMs: 300, probeDelayMs: 1_500, signals: [] };
+    let result;
+    try {
+      result = await run("RDELTA_RC_NEW", 120_000, async (token, running) => {
+        let ended = false; running.finally(() => { ended = true; }).catch(() => undefined);
+        const client = admin(); await client.connect();
+        try { while (!ended && !readLedger(token).created.length) await new Promise((resolve) => setTimeout(resolve, 20)); } finally { await client.end(); }
+        state.quiesceControl = control;
+        running.kill();
+      });
+    } finally { state.quiesceControl = undefined; }
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    assert.deepEqual([result.timedOut, result.signal], [true, "SIGKILL"], "the late probe: the run was killed");
+    assert.ok(control.killedAt !== undefined, "the late probe: the kill went ahead after the quiesce");
+    assert.deepEqual(control.signals.filter((s) => s.at >= control.killedAt), [], "the late probe: no signal is sent once the kill starts");
+    assert.deepEqual(control.signals.map((s) => s.signal), ["SIGSTOP"], "the late probe: the only signal is the stop before the first probe");
+    process.stdout.write("CONTROL a quiesce whose probe answers after its deadline: it settled at the deadline, sent nothing after the kill, and the run was swept clean\n");
+  }
 
   // A kill between a CREATE's commit and its record: the suite is held in that window (RDELTA_RECORD_DELAY_MS) and the run
   // is killed there. The kill must first let it write the record, so the sweep drops the database instead of refusing it.
