@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test, type TestContext } from "node:test";
@@ -33,6 +33,23 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // own), so each passes alone.
 
 const URL = process.env.DATABASE_URL ?? "";
+/**
+ * The mutation harness's ownership ledger for this run (A3LEG_LEDGER, set only by the harness, with A3LEG_RUN): before each
+ * CREATE the suite appends `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops
+ * exactly the databases this run made, and nothing it merely finds under the run's prefix. Run directly, nothing is
+ * recorded.
+ */
+const LEDGER = process.env.A3LEG_LEDGER;
+if (LEDGER !== undefined && (process.env.A3LEG_RUN === undefined || path.basename(LEDGER) !== `${process.env.A3LEG_RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("A3LEG_LEDGER is not this run's ledger");
+/** A database of the suite's own (helpers/isolated-import-database), recorded in the harness's ledger when there is one. */
+function ownDatabase(label: string, cleanup: (drop: () => Promise<void>) => void, prefix: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER) return isolatedImportDatabase(URL, label, cleanup, prefix);
+  const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  // The admin connection carries the run's admin tag (`<run prefix>admin`), so the harness's sweep can end it by that tag
+  // even before its CREATE shows in pg_stat_activity (helpers/run-database-ledger).
+  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`), `${prefix}${label}_admin`);
+}
 const OPERATOR = DEFAULT_OPERATOR_ORG_IDS[0]!;
 const ORIGIN = "https://studenthub-contacts-legacy.test.invalid";
 const ACTOR = createHash("sha256").update("legacy-import:contacts-acceptance").digest("hex");
@@ -137,7 +154,7 @@ before(async () => {
   // A mutation harness names each child run (A3LEG_RUN), so its cleanup finds this run's database and no other.
   const run = process.env.A3LEG_RUN;
   if (run !== undefined && !/^(?:r[0-9a-f]{10}|s[0-9a-f]{11})$/.test(run)) throw Error("A3LEG_RUN is not a harness run token");
-  db = await isolatedImportDatabase(URL, run ?? "a3leg", (drop) => { cleanups.push(drop); }, "a3leg_acceptance_");
+  db = await ownDatabase(run ?? "a3leg", (drop) => { cleanups.push(drop); }, "a3leg_");
   pool = db.pool;
   authz = new PostgresAuthzStore(pool);
   logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
