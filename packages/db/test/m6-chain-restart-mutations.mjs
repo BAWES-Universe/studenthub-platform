@@ -658,7 +658,7 @@ async function endLineage(scope, root = "/proc", signal = (pid) => process.kill(
 /**
  * Signals a relayed process group only while its leader is the reported process and every live member of the group
  * carries the owned copy's token (its scope in M6CR_MUT_LINEAGE, which everything a copy starts inherits): `signalled`,
- * or `gone` (the leader has ended), `reused` (another process holds the id now), `foreign` (a live member does not carry
+ * or `gone` (the leader, or every live member, has ended), `reused` (another process holds the id now), `foreign` (a live member does not carry
  * the token) or `unknown` (the identity or a member cannot be read, or the start was not reported), none of which is
  * signalled. `scope` is the owned copy's; `signal` is for the forged-ownership controls only.
  */
@@ -669,7 +669,8 @@ function signalOwnedGroup(pgid, start, root = "/proc", signal = (g) => process.k
   if (now.error) return "unknown";
   if (now.start !== start) return "reused";
   const members = groupMembers(pgid, scope, root);
-  if (members !== "ours") return members === "gone" ? "unknown" : members;
+  // No live member left (only zombies, say): nothing to signal, and the group's end is judged at the decision.
+  if (members !== "ours") return members;
   try { signal(pgid); } catch { /* ended meanwhile */ }
   return "signalled";
 }
