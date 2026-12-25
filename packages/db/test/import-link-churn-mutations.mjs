@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { checkQuiesceDeadline, quiesceGroup } from "./helpers/run-database-ledger.mjs";
+import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, quiesceGroup } from "./helpers/run-database-ledger.mjs";
 
 // M-7 account link churn through the operator CLI (postgres-import-link-churn): staff relink or unlink a legacy
 // candidate after a complete import or inside one run, and each person-bound mode runs again. Each mutation rewrites one
@@ -839,6 +839,8 @@ await recordWindowControl();
 {
   const seen = await checkQuiesceDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
   process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
+  const near = await checkQuiesceResumeNearDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
+  process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
 }
 // Late-probe control: a quiesce past its deadline sends nothing once the reap starts.
 await lateProbeControl();
