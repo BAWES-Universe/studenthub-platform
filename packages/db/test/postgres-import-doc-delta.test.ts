@@ -522,6 +522,30 @@ test("DOC_DELTA_RELINK: a promoted document whose legacy candidate is relinked t
   noLeaks(cli, [4, 14]);
 });
 
+test("DOC_DELTA_RELINK_REPLACED: a promoted document whose legacy candidate is relinked to another person while legacy replaces its file is reported both changed and moved, to its own legacy id", async (t) => {
+  const world = legacyWorld();
+  world.add(4);
+  world.put(4, "personal-photo", "photo-4", B.photo5);
+  const { db, cli } = await fresh(t, "ddrelinkrepl", world);
+  await link(db, 4);
+  const first = await cli.cycle();
+  assert.deepEqual([first.promote.exit, first.p.rules.promoted], [0, 1], "generation 1 promotes 4's photo to 4's person");
+  // The platform relinks legacy candidate 4 to 14's principal, and generation 2 names a new photo on 4's row.
+  await db.pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [principalOf(4)]);
+  await db.pool.query("INSERT INTO principals (id) VALUES ($1)", [principalOf(14)]);
+  await db.pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [principalOf(14), id(4), "a".repeat(64)]);
+  world.put(4, "personal-photo", "photo-3", B.photo3);
+  cli.refresh();
+  const second = await cli.cycle();
+  assert.deepEqual([second.promote.exit, second.promote.receipt.status, second.p.sincePromoted], [3, "incomplete", { changed: 1, gone: 0, moved: 1 }],
+    "the earlier copy is counted changed (other bytes) and moved (another person), not only changed");
+  assert.deepEqual(second.promote.report()!.sincePromoted, { changed: [ref(4, "personal-photo")], gone: [], moved: [{ ...ref(4, "personal-photo"), to: 0 }], movedTo: [[id(4)]] },
+    "the report names the ownership change apart from the content change, to the same legacy id");
+  const mine = (n: number) => asPerson(db, cli, n, (own) => own.list());
+  assert.deepEqual(await mine(4), [`personal-photo=${sha256(B.photo5)}`], "the earlier person keeps the earlier file");
+  noLeaks(cli, [4, 14]);
+});
+
 test("DOC_DELTA_REFILL: a promoted file that moves to another legacy candidate while its old slot is refilled with other bytes is reported both changed and moved, naming the new owner", async (t) => {
   const world = legacyWorld();
   for (const n of [5, 6]) world.add(n);

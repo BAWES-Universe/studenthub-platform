@@ -1714,12 +1714,13 @@ const promoteHarness = (a: Awaited<ReturnType<typeof acceptedCopy>>, opts: Harne
   env: { ...copyEnv, M4_ACCEPTED_DOCCOPY: a.accepted, M4_EXPECTED_STAGED: a.staged, M4_OUTPUT_DIR: a.out, ...opts.env } });
 const promoteReceipt = (a: { out: string }, h: Harness) => JSON.parse(readFileSync(path.join(a.out, `${h.invocation}.docpromote.receipt.json`), "utf8")) as M4Receipt;
 
-test("docpromote refuses an accepted copy of an earlier mirror generation, or with no ok refresh, before any staged read", async () => {
+test("docpromote refuses an accepted copy of an earlier mirror generation, with no ok refresh, or under another refresh lock, before any staged read", async () => {
   const a = await acceptedCopy();
   try {
     const cases: [string, string, Record<string, unknown> | "notOk"][] = [
       ["a later refresh recorded another generation", "generationMismatch", { mirror: { serverId: MIRROR_ID, schema: "legacy_mirror", generation: "0a1b2c3d-4e5f-4a60-8b7c-9d0e1f2a3b4c" } }],
       ["the last refresh is not ok", "refreshNotOk", "notOk"],
+      ["the last ok refresh took another lock file", "lockMismatch", { lock: "/var/lock/other-refresh.lock" }],
     ];
     for (const [why, code, over] of cases) {
       const dir = over === "notOk" ? withProvenance(mkdtempSync(path.join(tmpdir(), "m4-cli-")), { ok: false }) : provenancedDir(over);

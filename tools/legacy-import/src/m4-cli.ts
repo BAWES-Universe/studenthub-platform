@@ -2668,13 +2668,17 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   const refreshLock = await deps.lock(lockPathFrom(env));
   trackLock(refreshLock);
   if (!refreshLock.held) return refuse("locked");
-  const current = (): { ok: boolean; generation?: string } => {
+  const current = (): { ok: boolean; generation?: string; lock?: string } => {
     let last: unknown;
     try { last = JSON.parse(readFileSync(env.LEGACY_REFRESH_REPORT || REFRESH_REPORT_PATH, "utf8")); } catch { last = undefined; }
-    return { ok: refreshIdentity(last) !== undefined, generation: refreshProvenance(last)?.generation };
+    const provenance = refreshProvenance(last);
+    return { ok: refreshIdentity(last) !== undefined, generation: provenance?.generation, lock: provenance?.lock };
   };
   const admitted = current();
   if (!admitted.ok) return refuse("refreshNotOk");
+  // The lock held must be the one that last ok refresh took (as doccopy's mirrorBinding checks): another lock file would
+  // not keep that refresh's successor out for the walk.
+  if (admitted.lock !== path.resolve(lockPathFrom(env))) return refuse("lockMismatch");
   if (admitted.generation !== generation) return refuse("generationMismatch");
 
   // Under the writer lock: every selected document is staged in this generation exactly as selected.
@@ -2778,7 +2782,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   const changed: { legacyId: string; kind: string }[] = [], gone: { legacyId: string; kind: string }[] = [];
   // A moved row names its destination by group: each digest's sorted legacy ids (those now selecting the file) are listed
   // once in `movedTo`, however many earlier promotions point at them.
-  const moved: { legacyId: string; kind: string; sha256: string }[] = [];
+  // `own` marks a copy whose candidate was relinked while its slot now holds other bytes: the earlier file is selected
+  // nowhere, so its destination is its own legacy id.
+  const moved: { legacyId: string; kind: string; sha256: string; own?: true }[] = [];
   if (ended && !bounded) {
     let promoted: Awaited<ReturnType<WriteTarget["promotedDocuments"]>>;
     try { promoted = await target.promotedDocuments(); } catch { bind(base, counts()); return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
@@ -2798,6 +2804,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
         changed.push({ legacyId: p.legacyId, kind: p.kind });
         // Other bytes now fill this slot and the earlier file is selected under another legacy id: changed and moved both.
         if (selectedElsewhere) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
+        // Other bytes, and the candidate is linked to another person now: the ownership change is reported apart from the
+        // content change, to its own legacy id.
+        else if (relinked) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256, own: true });
       }
     }
     const order = (a: { legacyId: string; kind: string }, b: { legacyId: string; kind: string }) => (a.legacyId.length - b.legacyId.length || (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0)) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
@@ -2805,9 +2814,10 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   }
   const byId = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
   const groupOf = new Map<string, number>(), movedTo: string[][] = [];
-  const movedRows = moved.map(({ legacyId, kind, sha256 }) => {
-    let group = groupOf.get(sha256);
-    if (group === undefined) { group = movedTo.length; groupOf.set(sha256, group); movedTo.push([...selectedUnder.get(sha256)!].sort(byId)); }
+  const movedRows = moved.map(({ legacyId, kind, sha256, own }) => {
+    const key = own ? `own:${legacyId}` : sha256;
+    let group = groupOf.get(key);
+    if (group === undefined) { group = movedTo.length; groupOf.set(key, group); movedTo.push(own ? [legacyId] : [...selectedUnder.get(sha256)!].sort(byId)); }
     return { legacyId, kind, to: group };
   });
   if (!await target.stillHeld()) { bind(base, counts()); return fail("m4.writerLost"); }
