@@ -976,7 +976,10 @@ async function ownershipControlOnce() {
   } catch (error) { teardown.push(error.message); } finally {
     try { await closeClient(client, "the ownership control's teardown connection"); } catch (error) { teardown.push(error.message); }
   }
-  for (const r of [token, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
+  // The control's ledgers are removed only once every fixture drop and the teardown connection succeeded; after a failed
+  // teardown they stay as the record of what the control made (the harness then keeps its ledger directory and names it).
+  if (!teardown.length) for (const r of [token, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
+  else teardown.push(`the control's ledgers are kept: ${[token, validRun].map(ledgerOf).join(", ")}`);
   if (!teardown.length) for (const d of fixtures) pending.templates.delete(d);
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown]);
