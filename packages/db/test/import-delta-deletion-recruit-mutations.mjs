@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { reapGroup } from "./helpers/owned-run-database.mjs";
-import { checkQuiesceDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // M-7 deltas and deletions for `m4 recruit` and `m4 staffwork` (a characterization of today's CLI): each mutation
 // rewrites one built module in place (the recruit import store, the recruit chain, the jobs planner, the staff
@@ -603,6 +603,8 @@ async function checks() {
   {
     const seen = await checkQuiesceDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
     process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
+    const near = await checkQuiesceResumeNearDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
+    process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
   }
   // A quiesce whose probe answers after its deadline: a run killed once its database is recorded, with the quiesce given
   // 300 ms and each probe 1.5 s. The quiesce must settle at its deadline and send no signal from the kill on, even when
