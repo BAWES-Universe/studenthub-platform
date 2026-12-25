@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // X-4 restore drill mutants. Each mutant is a copy of the compiled drill module with one safeguard removed; the named
 // journey is run alone against it (RESTORE_DRILL_TEST_MODULE) and must fail by an AssertionError in that journey. Every
 // journey first runs alone unmutated and must pass, so a mutant is never counted as killed by a journey that fails on
-// its own. The suite file is the child itself (not under --test), so any database a killed or timed-out child leaves
-// behind carries its pid and is dropped after the run.
+// its own. The suite file is the child itself (not under --test), and each child records in a ledger of its run every
+// database it makes, so what a killed or timed-out child leaves behind is dropped after the run by its exact name.
 
 const source = new URL("../../../dist/packages/db/src/restore-drill.js", import.meta.url);
 const original = await readFile(source, "utf8");
@@ -47,44 +51,132 @@ const mutations = [
 
 const base = process.env.DATABASE_URL;
 assert.ok(base, "DATABASE_URL is required");
+// The harness drops databases, so it runs only against a disposable test target: the loopback binding attested in
+// TEST_DISPOSABLE_DATABASE_URL, or the hosted Platform CI scratch service (the fixture reset's own rule).
+{
+  const { assertDisposableFixturePool } = await import(new URL("../../../dist/packages/db/test/helpers/pay-aware-fixture-reset.js", import.meta.url).href);
+  try { assertDisposableFixturePool({ options: { connectionString: base } }); } catch (error) {
+    throw new Error(`the restore drill mutations drop databases, so they need a disposable test target: ${error.message}`);
+  }
+}
 /**
- * Drops the databases a child left behind: the suite's own (restore_drill_*_<pid>_*), its scratch copies
- * (x4drill_*_<pid>_*) and the spaced, quoted source of X4_DRILL_CONNECTION_EDGES (exactly "x4drill o'q <pid>").
+ * Positive ownership (helpers/run-database-ledger): each child run gets a run name of its own (RESTORE_DRILL_RUN, `r`
+ * and ten hex digits) and a ledger file (RESTORE_DRILL_LEDGER) in a directory this harness made. The suite records
+ * `INTENT <name>` before every database it creates or hands to the drill, and `CREATED <name>` once a CREATE of its own
+ * has committed. After the child, the sweep drops exactly the recorded, well-formed names of that run (its own database
+ * x4drill_<run>_<pid>_..., its fixtures x4drill_<run>_<label>_<pid>_..._restore_check), quoted as identifiers. A name with
+ * no record (any database under the run's prefix x4drill_<run>_ that the ledger does not account for), a malformed line,
+ * and an intent whose database exists with no record that its CREATE committed (a drill's scratch copy in a killed
+ * child) are left untouched, and the run fails naming each. So does the spaced, quoted source of
+ * X4_DRILL_CONNECTION_EDGES (exactly "x4drill o'q <pid>"), which no ledger line can carry: it is checked by its exact
+ * name, never dropped here.
  */
-const SWEEP = (pid) => `^((restore_drill_x4|x4drill_[a-z]+)_${pid}_|x4drill o'q ${pid}$)`;
-async function sweep(pid) {
-  const url = new URL(base); url.pathname = "/postgres";
-  const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
+const LEDGER_DIR = mkdtempSync(`${tmpdir()}/x4drill-ledger-`);
+// Removed only after a clean end. On any other exit a cleanup may have failed, so the ledgers stay as the record of what
+// the runs made, and their directory is named for whoever follows up.
+process.on("exit", (code) => {
+  if (code === 0) rmSync(LEDGER_DIR, { recursive: true, force: true });
+  else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+});
+const ledgerOf = (run) => `${LEDGER_DIR}/${run}.ledger`;
+const OWN = (run, pid) => new RegExp(`^x4drill_${run}_(?:${pid}_[0-9a-f]{12}|[a-z]+_${pid}_[0-9a-f]{8}_restore_check)$`);
+const adminClient = () => { const url = new URL(base); url.pathname = "/postgres"; return new pg.Client({ connectionString: url.toString() }); };
+/**
+ * Drops what one run's ledger records as created and still exists, and returns how many that were. Throws naming every
+ * ambiguous entry, and a spaced source the child left.
+ */
+async function sweep(run, pid) {
+  const ledger = readRunLedger(ledgerOf(run), OWN(run, pid));
+  const admin = adminClient();
+  await admin.connect();
   try {
-    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname ~ $1", [SWEEP(pid)]);
-    for (const { datname } of rows) await admin.query(`DROP DATABASE IF EXISTS "${datname.replaceAll('"', '""')}" WITH (FORCE)`);
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1)", [ledger.created]);
+    const problems = [];
+    try { await dropRecordedDatabases(admin, ledger, `x4drill_${run}_`); } catch (error) { problems.push(error.message); }
+    const odd = `x4drill o'q ${pid}`;
+    if ((await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [odd])).rowCount) problems.push(`${JSON.stringify(odd)} is left; no ledger records it, so it is left untouched`);
+    if (problems.length) throw new Error(`sweep of run ${run}: ${problems.join("; ")}`);
     return rows.length;
   } finally { await admin.end(); }
 }
 async function run(pattern, module) {
-  const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {
-    encoding: "utf8", env: { ...process.env, ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, timeout: 180000, killSignal: "SIGKILL",
-  });
-  const left = result.pid ? await sweep(result.pid) : 0;
-  return { ...result, left, output: result.stdout + result.stderr };
+  const name = `r${randomBytes(5).toString("hex")}`;
+  try {
+    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {
+      encoding: "utf8", env: { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, timeout: 180000, killSignal: "SIGKILL",
+    });
+    const left = result.pid ? await sweep(name, result.pid) : 0;
+    // The run's ledger is removed only once its cleanup is verified; after a failed sweep it stays, with the directory.
+    rmSync(ledgerOf(name), { force: true });
+    return { ...result, left, output: result.stdout + result.stderr };
+  } catch (error) { process.stderr.write(`LEDGER KEPT ${ledgerOf(name)}\n`); throw error; }
 }
 
-// Sweep control: the spaced, quoted name is matched only for its own pid, and dropped.
+// Ownership control: under one fake pid and run, a database recorded as created is dropped; one of the run's own shape
+// with no record, an intent with no record that its CREATE committed (its database exists), a record with no intent
+// before it, a malformed line naming a database, another pid's database and the pid's spaced source all survive, and the
+// sweep fails naming each ambiguous entry and the spaced source. The control drops every fixture itself.
 {
   const fake = 2147480000 + Math.floor(Math.random() * 3000);
-  const url = new URL(base); url.pathname = "/postgres";
-  const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
+  const runName = `r${randomBytes(5).toString("hex")}`;
+  const name = (label, run = runName, pid = fake) => `x4drill_${run}_${label}_${pid}_${randomBytes(4).toString("hex")}_restore_check`;
+  const own = name("own"), unowned = name("unrec"), uncommitted = name("uncom"), orphan = name("orph"), neighbour = `x4drill_${runName}0_other_${fake}_${randomBytes(4).toString("hex")}_restore_check`;
+  const odd = `x4drill o'q ${fake}`;
+  const first = [own, unowned, uncommitted, orphan, neighbour, odd];
+  // The valid-ledger run has a pid of its own, so the spaced source above is not its business.
+  const validRun = `r${randomBytes(5).toString("hex")}`, validPid = fake + 3000, validOwn = name("own", validRun, validPid), validStray = name("stray", validRun, validPid);
+  const fixtures = [...first, validOwn, validStray];
+  const bad = `CREATED ${name("bad")}" WITH (FORCE); DROP DATABASE "${neighbour}`;
+  const admin = adminClient();
+  await admin.connect();
+  let failure;
   try {
-    await admin.query(`CREATE DATABASE "x4drill o'q ${fake}"`);
-    await admin.query(`CREATE DATABASE "x4drill o'q ${fake}1"`);
-    assert.equal(await sweep(fake), 1, "the sweep drops exactly the pid's own spaced, quoted source");
-    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname LIKE $1 ORDER BY 1", [`x4drill o'q ${fake}%`]);
-    assert.deepEqual(rows.map((r) => r.datname), [`x4drill o'q ${fake}1`], "another pid's name (a longer number) is left");
-  } finally {
-    await admin.query(`DROP DATABASE IF EXISTS "x4drill o'q ${fake}" WITH (FORCE)`).catch(() => undefined);
-    await admin.query(`DROP DATABASE IF EXISTS "x4drill o'q ${fake}1" WITH (FORCE)`).catch(() => undefined);
-    await admin.end();
+    writeFileSync(ledgerOf(runName), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
+    for (const d of first) await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`);
+    await assert.rejects(sweep(runName, fake), (error) => {
+      assert.ok(error.message.includes(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), `the uncommitted intent is reported: ${error.message}`);
+      assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
+      assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "a record with no intent before it is reported");
+      assert.ok(error.message.includes(`${JSON.stringify(odd)} is left; no ledger records it`), "the spaced source is reported");
+      assert.ok(error.message.includes(`${unowned} is under the run's prefix with no ledger record, so it is left untouched`), "the unrecorded database under the run's prefix is reported");
+      return true;
+    }, "a sweep with ambiguous entries fails, naming each");
+    const { rows } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [first]);
+    assert.deepEqual(rows.map((r) => r.datname), [unowned, uncommitted, orphan, neighbour, odd].sort(), "the sweep dropped only its recorded database; the unrecorded one of the run's own shape survives");
+    // An otherwise valid ledger: the recorded database is dropped, and an unrecorded one under the run's exact prefix is
+    // still named and left in place, so such a sweep never passes silently.
+    writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
+    for (const d of [validOwn, validStray]) await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`);
+    // A backend tagged with the run's admin tag (`<prefix>admin`), busy but showing no CREATE, stands in for one the server
+    // has been sent but does not show yet: the sweep must end it by its tag.
+    const tagged = new pg.Client({ connectionString: Object.assign(new URL(base), { pathname: "/postgres" }).toString(), application_name: `x4drill_${validRun}_admin` });
+    tagged.on("error", () => undefined);
+    await tagged.connect();
+    const { rows: [{ pid: taggedPid }] } = await tagged.query("SELECT pg_backend_pid() AS pid");
+    const busy = tagged.query("SELECT pg_sleep(30)").catch(() => undefined);
+    await assert.rejects(sweep(validRun, validPid), (error) => {
+      assert.equal(error.message, `sweep of run ${validRun}: ${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
+      return true;
+    }, "a sweep that finds an unrecorded database under its prefix fails");
+    await busy; await tagged.end().catch(() => undefined);
+    assert.equal((await admin.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [taggedPid])).rowCount, 0, "the sweep ended the backend carrying the run's admin tag");
+    const { rows: validLeft } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]]);
+    assert.deepEqual(validLeft.map((r) => r.datname), [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
+  } catch (error) { failure = error; }
+  // Teardown: every drop and the close are attempted, each failure named. The control's ledgers are removed only once
+  // every fixture is dropped; after a failed teardown they stay as the record of what the control made (and the script,
+  // exiting non-zero, keeps its ledger directory and names it).
+  const teardown = [];
+  for (const d of fixtures) {
+    try { await admin.query(`DROP DATABASE IF EXISTS ${admin.escapeIdentifier(d)} WITH (FORCE)`); } catch (error) { teardown.push(`drop of ${d}: ${error.message}`); }
   }
+  try { await admin.end(); } catch (error) { teardown.push(`close of the control's connection: ${error.message}`); }
+  if (!teardown.length) for (const r of [runName, validRun]) rmSync(ledgerOf(r), { force: true });
+  else teardown.push(`the control's ledgers are kept: ${[runName, validRun].map(ledgerOf).join(", ")}`);
+  // The control's own failure stays first; a teardown failure is added to it, never put in its place.
+  if (teardown.length) throw new Error(`the ownership control's teardown failed: ${[...(failure ? [failure.message] : []), ...teardown].join("; ")}`);
+  if (failure) throw failure;
+  process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent, a record with no intent, a malformed line and the spaced source are left untouched and reported\n");
 }
 
 const baseline = await run();
