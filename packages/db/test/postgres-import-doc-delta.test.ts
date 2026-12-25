@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
 import pg from "pg";
@@ -53,12 +53,34 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 const URL = process.env.DATABASE_URL ?? "";
 /**
  * The mutation harness gives each child run a name of its own (DOC_DELTA_RUN, `r` and ten hex digits), and every database
- * of that child is named under it, so the harness can drop what a child killed by its timeout left behind without
- * touching anything else. Run directly, the suite uses the helper's usual prefix.
+ * of that child is named under it and recorded in the run's ledger (below), so the harness can drop what a child killed by
+ * its timeout left behind without touching anything else. Run directly, the suite uses the helper's usual prefix.
  */
 const RUN = process.env.DOC_DELTA_RUN;
 if (RUN !== undefined && !/^r[0-9a-f]{10}$/.test(RUN)) throw new Error("DOC_DELTA_RUN is not a harness run name");
 const RUN_PREFIX = RUN ? `ddlt_${RUN}_` : undefined;
+/**
+ * The harness's ownership ledger for this run (DOC_DELTA_LEDGER, only with a run name): before each CREATE the
+ * suite appends `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops exactly the
+ * databases this run made, and nothing it merely finds under the run's prefix.
+ */
+const LEDGER = process.env.DOC_DELTA_LEDGER;
+if (LEDGER !== undefined && (RUN === undefined || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("DOC_DELTA_LEDGER is not this run's ledger");
+/** A database of the journey's own, recorded in the harness's ledger when there is one. */
+/**
+ * DOC_DELTA_RECORD_DELAY_MS (set only by the harness's record-window control) holds the suite, synchronously, between a
+ * CREATE's commit and its `CREATED` record, so the control can kill the run inside that window every time.
+ */
+const RECORD_DELAY_MS = Number(process.env.DOC_DELTA_RECORD_DELAY_MS ?? 0);
+function holdBeforeRecord(): void {
+  if (RECORD_DELAY_MS > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORD_DELAY_MS);
+}
+function ownDatabase(t: TestContext, label: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER || !RUN_PREFIX) return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
+  const name = `${RUN_PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX, name, (created) => { holdBeforeRecord(); appendFileSync(LEDGER, `CREATED ${created}\n`); }, `${RUN_PREFIX}admin`);
+}
 type Row = Record<string, unknown>;
 type Db = IsolatedImportDatabase;
 const NOW = "2026-12-24T06:00:00.000Z";
@@ -241,7 +263,7 @@ type Cli = ReturnType<typeof cliOn>;
 
 /** A fresh database of its own with the staging marker and both document destinations, and the CLI over `world`. */
 async function fresh(t: TestContext, label: string, world: Legacy): Promise<{ db: Db; cli: Cli }> {
-  const db = await isolatedImportDatabase(URL, label, (drop) => t.after(drop), RUN_PREFIX);
+  const db = await ownDatabase(t, label);
   await db.pool.query(`INSERT INTO legacy_import_target (environment, document_account, document_bucket, promotion_account, promotion_bucket, promotion_org)
     VALUES ('staging', $1, $2, $3, $4, $5)`, [STAGING.account, STAGING.bucket, LIVE.account, LIVE.bucket, LIVE.org]);
   return { db, cli: cliOn(t, db, world) };
