@@ -50,6 +50,8 @@ Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch
 - a sweep that fails during an interruption is reported as failed (exit 1).
 - a kill between a CREATE's commit and its record, by the owner of a copy and by a run's own timeout path (`DOC_DISPOSITION_RECORD_DELAY_MS` holds the suite in that window): the record is written first and the sweep is clean;
 - `quiesceGroup` past its deadline and near it, and a quiesce whose probe answers after its deadline: it settles at the deadline and sends nothing after the reap begins.
+- a child that exits during a delayed quiesce probe: the quiesce ends at the exit (`until`) and sends nothing after it, and a run reports its child closed only once the kill path has settled;
+- signals go only to this harness's own groups: every process it starts carries its token (`DOCDISP_MUT_OWNER_TOKENS`), every member of a group is checked for it before any signal, and a foreign, a gone and an unknown group get nothing (GPT FAIL 6506068745).
 
 Every journey passed alone, unmutated, and the whole suite passed again after the mutants.
 
