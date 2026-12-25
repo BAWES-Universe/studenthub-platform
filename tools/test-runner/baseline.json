@@ -81,6 +81,7 @@
     "dist/packages/search/test/typesense-indexer.test.js",
     "dist/packages/source-connection-contract/test/source-connection-contract.test.js",
     "dist/tools/browser-acceptance/test/loopback-database.test.js",
+    "dist/tools/browser-acceptance/test/run-database.test.js",
     "dist/tools/browser-acceptance/test/run-directory.test.js",
     "dist/tools/browser-acceptance/test/supervised-run.test.js",
     "dist/tools/fixtures/test/fixtures.test.js",
