@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -30,7 +30,11 @@ export interface RunDatabaseRecord { readonly database: string; readonly created
  * run's own drop succeeded, and `finish` (a cleanup step that runs after the drop) rewrites the record with
  * `dropped: true` or `false`. A record not marked dropped is the evidence that a database of exactly that name is the
  * run's; a database without one is not provably the run's and is reported, never dropped by its prefix. Nothing is
- * ever removed. Use:
+ * ever removed.
+ *
+ * The record belongs to this run only once its own exclusive write succeeded: if a file of that name already exists,
+ * onCreated throws and `finish` leaves that file alone. `finish` writes a new temporary file and renames it over the
+ * record, so an interruption leaves the last readable record, never a truncated one. Use:
  *
  *   const record = recordedRunDatabase(output, TAG);
  *   cleanups.push(() => record.finish());
@@ -46,11 +50,17 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
     file,
     onCreated(name: string): void {
       supervisedCreated?.(name);
-      record = { database: name, createdAt: new Date().toISOString() };
+      const candidate: RunDatabaseRecord = { database: name, createdAt: new Date().toISOString() };
       mkdirSync(output, { recursive: true });
-      writeFileSync(file, JSON.stringify(record) + "\n", { flag: "wx" });
+      writeFileSync(file, JSON.stringify(candidate) + "\n", { flag: "wx" });
+      record = candidate; // only once the exclusive write succeeded is the file this run's
     },
     markDropped(): void { dropped = true; },
-    finish(): void { if (record) writeFileSync(file, JSON.stringify({ ...record, dropped }) + "\n"); },
+    finish(): void {
+      if (!record) return;
+      const temporary = `${file}.${process.pid}.tmp`;
+      writeFileSync(temporary, JSON.stringify({ ...record, dropped }) + "\n", { flag: "wx" });
+      renameSync(temporary, file);
+    },
   };
 }
