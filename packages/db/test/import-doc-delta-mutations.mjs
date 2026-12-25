@@ -352,6 +352,8 @@ function procStats() {
   });
 }
 const groupAlive = (pid) => groupState(pid) !== "gone";
+/** The bound on an owner's quiesce of a copy before its kill, apart from the 10 s the copy then has to exit. */
+const QUIESCE_MS = 45_000;
 function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
 /**
  * Runs a copy of this harness that this process owns whole:
@@ -390,13 +392,15 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     if (child.pid === undefined) return;
     // A copy that already exited has nothing in flight; there is nothing to stop.
     if (closed || !groupAlive(child.pid)) return killGroup(child.pid);
+    // The quiesce has its own bound (QUIESCE_MS), apart from the post-kill deadline, which starts only at the SIGKILL.
+    let bound;
     try {
-      await withClient("the copy's quiesce", (client) => quiesceGroup(child.pid, client, {
+      await Promise.race([new Promise((_, reject) => { bound = setTimeout(() => reject(new Error(`it did not finish within ${QUIESCE_MS} ms`)), QUIESCE_MS); }), withClient("the copy's quiesce", (client) => quiesceGroup(child.pid, client, {
         prefixes: () => runs().map((r) => `ddlt_${r}_`),
         ledgers: () => runs().map((r) => readLedger(r)),
-      }));
+      }))]);
     } catch (error) { quiesceFailure = `quiesce of process group ${child.pid} before its kill: ${error.message}`; }
-    finally { killGroup(child.pid); }
+    finally { clearTimeout(bound); killGroup(child.pid); }
   })();
   /** Kill and reap the whole group, put back changed modules, sweep its runs; each failure is named. */
   const ownedCleanup = async () => {
@@ -446,9 +450,9 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     const postKill = new Promise((resolve) => { onKilled = () => setTimeout(() => resolve({ stuck: true }), 10_000); });
     const kill = (why = "owner") => {
       if (why !== "stop") timedOut = true;
-      void killOwned();
       releaseWatch();
-      if (!killedAt) { killedAt = Date.now(); onKilled(); }
+      // The 10 s post-kill deadline counts from the SIGKILL itself, after the quiesce that comes before it.
+      void killOwned().then(() => { if (!killedAt) { killedAt = Date.now(); onKilled(); } });
     };
     stopKill = () => kill("stop");
     pending.releases.add(stopKill);
@@ -643,7 +647,8 @@ async function exactNameControlOnce() {
       }
     });
   } catch (error) { teardown.push(error.message); }
-  for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
+  // The control's ledgers are its record of what it made, so they go only once every drop succeeded.
+  if (!teardown.length) for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
   if (!teardown.length) for (const d of fixtures) pending.fixtures.delete(d);
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown], { failure });

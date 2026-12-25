@@ -113,7 +113,7 @@ if (INTERRUPT !== undefined && (SCOPE === undefined || !["write", "child", "copy
 // Nesting stops at a grandchild: its run tokens (18 characters) are the longest the suite takes (19).
 const childScope = () => SCOPE ? `${SCOPE}n${randomBytes(2).toString("hex").slice(0, 3)}` : `s${randomBytes(3).toString("hex")}`;
 const newToken = () => SCOPE ? `${SCOPE}${randomBytes(2).toString("hex").slice(0, 3)}` : `r${randomBytes(4).toString("hex")}`;
-const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false, fixtures: new Set(), fixtureCreating: undefined, fixturesSeen: new Set(), fixtureConn: undefined };
+const state = { stopping: false, armed: undefined, groups: new Set(), tokens: new Set(), copies: new Map(), neighbours: new Set(), neighbourApps: new Map(), creating: undefined, interrupted: false, fixtures: new Set(), fixtureCreating: undefined, fixturesSeen: new Set(), fixtureConn: undefined, failCleanupQuiesce: false };
 class Stopped extends Error {}
 const checkpoint = () => { if (state.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => {
@@ -338,8 +338,14 @@ async function dropNeighbours(names, conns) {
  */
 async function cleanupCopy(pid, copy) {
   // Whatever ended the copy, groups may still run under its scope: stop them where nothing their runs made is unrecorded
-  // before any is killed (a kill between a CREATE's commit and its record leaves a database the sweep must refuse).
-  await quiesceRuns(() => [...scopeGroups(copy.scope)], () => tokensUnder(copy.scope));
+  // before any is killed (a kill between a CREATE's commit and its record leaves a database the sweep must refuse). If
+  // that fails, the failure is kept and everything below still runs (reap, confirm, restore, drops and sweep); the copy's
+  // cleanup then fails naming it, never skipping a step.
+  let quiesceError;
+  try {
+    if (state.failCleanupQuiesce) throw new Error("control: the quiesce fails");
+    await quiesceRuns(() => [...scopeGroups(copy.scope)], () => tokensUnder(copy.scope));
+  } catch (error) { quiesceError = error; }
   // A group id is killed only while a live member of it still carries the copy's scope (read from /proc): the copy's own
   // group may already be gone, and an announced group the copy reaped itself may have had its id reused by something else.
   if (scopeGroups(copy.scope).has(pid)) await reapGroup(pid);
@@ -362,6 +368,7 @@ async function cleanupCopy(pid, copy) {
   const fixtures = (await dropFixtures([...copy.fixtures], [...copy.fixtureConns])).dropped;
   const dropped = [...await sweepScope(copy.scope), ...neighbours.dropped];
   copy.files.forEach((file, k) => { if (readFileSync(file, "utf8") !== copy.bytes[k]) throw new Error(`${file} does not hold the bytes it had before copy ${copy.scope}`); });
+  if (quiesceError) throw Object.assign(new Error(`copy ${copy.scope}: quiesce before the reap: ${quiesceError.message}`), { left: { groups: reaped.size, restored, dropped: [...dropped, ...fixtures] } });
   return { groups: reaped.size, restored, dropped: [...dropped, ...fixtures], ended: neighbours.ended };
 }
 
@@ -442,7 +449,7 @@ function runGroup(args, env, timeoutMs, copy, tokens) {
       if (child.pid === undefined) return done();
       // A copy gets the same cleanup however it ended (unless a stop owns it); `left` is what that cleanup found.
       const registered = state.copies.get(child.pid);
-      if (registered && !state.stopping) cleanupCopy(child.pid, registered).then(done, reject);
+      if (registered && !state.stopping) cleanupCopy(child.pid, registered).then(done, (error) => { state.groups.delete(child.pid); state.copies.delete(child.pid); reject(error); });
       else reapGroup(child.pid).then(() => done(), reject);
     });
   });
@@ -664,6 +671,25 @@ async function checks() {
     try { assert.deepEqual(await databasesOf(client, `rdlt_${scope}`), [], `copy/SIGTERM: no database is left under scope ${scope} or below it`); } finally { await client.end(); }
     assert.deepEqual(readdirSync(tmpdir()).filter((entry) => entry.startsWith(`rdlt-${scope}`)), [], `copy/SIGTERM: no temporary directory is left under scope ${scope} or below it`);
     process.stdout.write("CONTROL interrupted while its copy ran a copy mid-mutant: every descendant reaped, the module restored and the scope swept, exit 143\n");
+  }
+
+  // The same copy past its timeout, with the cleanup's quiesce failing: the failure is reported, and the cleanup still
+  // reaps every group under the scope, confirms none is left, restores every module and sweeps the scope.
+  {
+    checkpoint();
+    const scope = childScope();
+    const files = copyFiles();
+    const bytes = files.map((f) => readFileSync(f, "utf8"));
+    state.failCleanupQuiesce = true;
+    const error = await runCopy(scope, { RDELTA_MUT_NEST: "1" }, 8_000).then(() => undefined, (e) => e).finally(() => { state.failCleanupQuiesce = false; });
+    assert.ok(error instanceof Error && error.message === `copy ${scope}: quiesce before the reap: control: the quiesce fails`, `quiesce fails: the cleanup reports the failed quiesce, and only it (${error?.message})`);
+    assert.ok(error.left.groups >= 1, `quiesce fails: the cleanup still reaped what the copy's copy left running (${error.left.groups} groups)`);
+    assert.ok(error.left.restored.length >= 1, `quiesce fails: the cleanup still restored the module the copy's copy had mutated (${error.left.restored.length})`);
+    files.forEach((f, k) => assert.equal(readFileSync(f, "utf8"), bytes[k], `quiesce fails: ${f} holds its original bytes`));
+    assert.deepEqual([...scopeGroups(scope)], [], `quiesce fails: no process runs under scope ${scope} or below it`);
+    const client = admin(); await client.connect();
+    try { assert.deepEqual(await databasesOf(client, `rdlt_${scope}`), [], `quiesce fails: no database is left under scope ${scope} or below it`); } finally { await client.end(); }
+    process.stdout.write(`CONTROL a failed quiesce in a copy's cleanup: reported, and still ${error.left.groups} groups reaped, ${error.left.restored.length} module(s) restored, the scope swept\n`);
   }
 
   // A copy that runs past its timeout gets the same cleanup: copy B runs copy C (RDELTA_MUT_NEST) and is killed at 8 s,
@@ -1035,7 +1061,8 @@ async function ownershipControl() {
   }
   await client.end().catch(() => undefined);
   if (!state.stopping) state.fixtureConn = undefined;
-  for (const t of [token, validRun]) rmSync(ledgerOf(t), { force: true });
+  // The control's ledgers are its record of what it made, so they go only once its teardown is clean.
+  if (!teardown.length && !state.stopping) for (const t of [token, validRun]) rmSync(ledgerOf(t), { force: true });
   if (failure) throw failure;
   if (teardown.length) throw new Error(`the ownership control's teardown: ${teardown.join("; ")}`);
 }
