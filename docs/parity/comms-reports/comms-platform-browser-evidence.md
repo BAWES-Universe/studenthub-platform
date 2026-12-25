@@ -77,7 +77,10 @@ This is synthetic evidence that the Integrations, Operations and Events pages wo
   - `postgres-platform-{integrations,operations,events}-acceptance`: 7/7.
   - The mutation harnesses: integration detail 5/5, operations job 5/5, operations acceptance 25/25, integrations acceptance 20/20, events acceptance 20/20.
 - **Commands:** as in `comms-feed-browser-evidence.md`, with `node tools/browser-acceptance/comms-platform.mjs` as the runner and `COMMS_PLATFORM_BROWSER_ARTIFACTS` for the output folder.
-  - **After an interrupted run:** the runner only ever creates databases named `comms_platform_browser_…`. On the same disposable server, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'comms_platform_browser_%'`, and drop each with `DROP DATABASE "<name>" WITH (FORCE)` once no run is going.
+  - **After an interrupted run** (this only matters locally: CI's PostgreSQL service is thrown away with the job): the moment its `CREATE DATABASE` commits, every run writes its database's exact name to a new file of its own, `run-database-<tag>.json`, in its output folder. It adds `"dropped": true` once its own drop has succeeded, or `"dropped": false` if the drop failed (`tools/browser-acceptance/src/run-database.ts`, `recordedRunDatabase`).
+    - Use the supervised route when you can: `comms-close-control.mjs` drops a run's database only with its own ownership evidence, and reports anything else.
+    - By hand, first check that the server is the disposable loopback one the run used (`assertLoopbackDatabase` on the same `COMMS_BROWSER_DATABASE_URL`). Then, only for a record without `"dropped": true`, drop exactly the name it gives with `DROP DATABASE "<name>" WITH (FORCE)`, once no run is going.
+    - Never drop by prefix. A `comms_platform_browser_…` database with no record, or with a record that is missing or unreadable, is not provably this runner's: report it and leave it in place.
 - **Scope:**
   - The product change is limited to the table markup above.
   - No routes, migrations or matrix rows changed.

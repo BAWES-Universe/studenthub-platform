@@ -19,7 +19,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { createRequire } from "node:module";
@@ -83,21 +82,12 @@ try {
   // still drops the database.
   let db;
   // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it.
-  const { supervisedRunDatabase } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
+  const { recordedRunDatabase } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
   // The run records its database's exact name in a new file of its own in the output folder the moment its CREATE
-  // commits, and marks the record dropped once its own drop succeeds. After an interrupted run, a record not marked
-  // dropped is the evidence that a database of that exact name is this run's (see the evidence note); nothing else is.
-  const [given, supervisedCreated] = supervisedRunDatabase();
-  await mkdir(output, { recursive: true });
-  const record = path.join(output, `run-database-${TAG}.json`);
-  let recorded = null, dropped = false;
-  const onCreated = (name) => {
-    supervisedCreated?.(name);
-    recorded = { database: name, createdAt: new Date().toISOString() };
-    writeFileSync(record, JSON.stringify(recorded) + "\n", { flag: "wx" });
-  };
-  cleanups.push(() => { if (recorded) writeFileSync(record, JSON.stringify({ ...recorded, dropped }) + "\n"); });
-  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(async () => { await drop(); dropped = true; }), "comms_errpages_browser_", given, onCreated); } finally { console.log = log; }
+  // commits, and marks it dropped once its own drop succeeds (tools/browser-acceptance/src/run-database.ts).
+  const record = recordedRunDatabase(output, TAG);
+  cleanups.push(() => record.finish());
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(async () => { await drop(); record.markDropped(); }), "comms_errpages_browser_", record.given, record.onCreated); } finally { console.log = log; }
   const pool = db.pool, authz = new PostgresAuthzStore(pool);
   const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   cleanups.push(() => logins.close?.());
