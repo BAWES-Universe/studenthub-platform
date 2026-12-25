@@ -85,3 +85,16 @@ DATABASE_URL=postgres://... TEST_DISPOSABLE_DATABASE_URL="$DATABASE_URL" node pa
 ```
 
 Synthetic data only. Never point `DATABASE_URL` at a shared or staging server: the harness creates and drops `ddlt_*` databases on it.
+
+## Process ownership (carried from the recruit CLI restart harness)
+
+The harness's owner and stop handler follow the recruit CLI restart harness (`recruit-cli-restart-mutations.mjs`):
+
+- **Retirement and identity.** A suite child is retired at its `exit`, and its `close` only collects output, bounded to 30 s. A copy carries an owner token in its environment (`DOCDELTA_MUT_OWNER`). Once its leader has exited, its group is signalled only while every live member carries that token.
+- **Quiesce before every kill.** Every kill is preceded by a quiesce that really paused the group. A quiesce that could pause nothing is followed by a fresh one before any kill. The quiesce ends as soon as the group is gone (`until`), and a failed quiesce fails the run.
+- **Self-check sleepers.** They are owned. A copy announces them (`SLEEPER`), and its owner adopts and ends them.
+- **Fixtures.** Ownership fixtures are announced (`FIXTURE`, `FIXTUREAPP`). Every drop waits until no backend carries the fixtures' tag, and a drain that cannot be verified names the tag and every fixture.
+- **Bounded waits.** The owner's close watch, its readiness waits and its fixture waits are all bounded. A `beforeExit` guard fails a run that ends with work unsettled.
+- **Expected failures.** Controls take their own expected failures off the stop record, and never once a stop is under way.
+
+Each rule has a control. A full local run printed 31 CONTROL lines with every mutant killed.
