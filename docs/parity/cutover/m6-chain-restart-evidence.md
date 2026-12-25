@@ -56,7 +56,7 @@ The lifecycle is a renamed copy of `import-m4-contact-delta-mutations.mjs` (pref
 - a sweep drops only the recorded databases that exist, after ending the run's backends and its `<prefix>admin` tag;
 - `assertDisposableFixturePool` gates the target.
 
-Its 30 controls cover interruption at five points, a copy killed mid-suite, another worker's databases, the ownership ledger, stalled probes and closes, nested copies, process identity, a failed sweep, and the kill window below.
+Its 32 controls cover interruption at five points, a copy killed mid-suite, another worker's databases, the ownership ledger, stalled probes and closes, nested copies, process identity, a failed sweep, and the kill window below.
 
 Every deliberate kill goes through `quiesceGroup` from the same helper, as in the doc delta, doccopy and promote harnesses. That covers a suite child's timeout or stop, an owner's kill of a copy, and whatever still runs under the copy's scope, found by lineage. The kill first stops what it kills and waits until no `<prefix>admin` statement is running. While a database exists for an intent with no `CREATED` record, it lets the run go on for 25 ms so it can write the record. Without this, a kill between a CREATE's commit and its record leaves a database the sweep must refuse. A first CI run of this PR hit exactly that.
 
@@ -65,10 +65,16 @@ Five controls cover it:
 - A late-probe control: the quiesce has a 300 ms deadline and a 1.5 s probe. It must settle at the deadline, send nothing once the kill starts, and the owner must still clean up.
 - The helper's two deadline self-checks.
 
+A suite child is retired at its `exit`, not its `close`. Node reaps it at `exit`, and `close` can come much later while a process that inherited its stdio holds the pipes open. From `exit` on, its timer is cleared, a stop no longer reaches it, an in-flight quiesce finds no pid to signal, and no final SIGKILL is sent. A close that never comes is named and fails the run. A relayed nested copy's group is signalled only while its leader is the reported process and every live member carries that copy's token (its scope in `M6CR_MUT_LINEAGE`).
+
+Two more controls cover this:
+- Exit before close: a suite child whose detached grandchild keeps its pipes open is checked twice. In one case it exits before its timer would fire. In the other, an outside SIGKILL ends it while a quiesce's delayed probe is pending. Nothing may reach its pid after the exit. Against the earlier close-based retirement, each case fails by its own assertion.
+- Owner token: on a fake process table, the group is signalled only when every member carries the token. A foreign member, an unreadable one, or no known scope sends nothing.
+
 ## Results (local, PostgreSQL 16)
 
 - Suite: 3 of 3 pass, about 11 s.
-- Mutation harness: 30 CONTROL lines, every journey alone `# pass 1`, 6/6 mutants killed, about 2 min. Afterwards no `m6cr` database and no ledger directory is left.
+- Mutation harness: 32 CONTROL lines, every journey alone `# pass 1`, 6/6 mutants killed, about 2 min. Afterwards no `m6cr` database and no ledger directory is left.
 
 ## What this does not cover
 
