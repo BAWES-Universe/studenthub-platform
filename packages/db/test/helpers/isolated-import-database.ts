@@ -91,6 +91,9 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   const adminUrl = new URL(at("postgres"));
   if (adminApplicationName) adminUrl.searchParams.delete("application_name");
   const admin = new pg.Client({ connectionString: adminUrl.toString(), ...(adminApplicationName ? { application_name: adminApplicationName } : {}) });
+  // A session ended while idle (by a supervisor's sweep) reports on the client as an error event; with no listener that
+  // throws from the socket's data handler, possibly before `onCreated` below has run. A failed query still rejects.
+  admin.on("error", () => undefined);
   try {
     await admin.connect();
     try {
