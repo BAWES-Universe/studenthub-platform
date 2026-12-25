@@ -199,6 +199,12 @@ class Stopped extends Error {}
 class CleanupError extends Error { constructor(failures, detail = {}) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; Object.assign(this, detail); } }
 const checkpoint = () => { if (pending.stopping) throw new Stopped("the harness is stopping (interrupted)"); };
 const interruptAt = (point) => { if (INTERRUPT === point) process.kill(process.pid, "SIGTERM"); };
+/** The `ack` point: signal this process and wait (bounded) until its stop handler runs, so the stop lands before the owner's acknowledgement. */
+async function stopHere() {
+  process.kill(process.pid, "SIGTERM");
+  for (let i = 0; i < 200 && !pending.stopping; i++) await new Promise((r) => setTimeout(r, 10));
+  if (!pending.stopping) throw new Error("the stop handler did not run within 2 s of its signal");
+}
 const recorded = new WeakSet();
 /** Tracks work so the handler can wait for it; any failure but the stop itself is recorded for the handler's verdict. */
 const track = (promise) => {
@@ -331,7 +337,13 @@ async function runOnce(pattern, { killInWindow = false, timeoutMs = 300_000, exp
   pending.runNames.add(runName);
   let result;
   try {
-    if (REPORT_RUNS) { process.stdout.write(`RUN ${runName}\n`); await registered(runName); }
+    if (REPORT_RUNS) {
+      process.stdout.write(`RUN ${runName}\n`);
+      if (INTERRUPT === "ack") await stopHere();
+      await registered(runName);
+      // A stop that came while the acknowledgement was awaited ends the run here: no suite child starts after it.
+      checkpoint();
+    }
     interruptAt("child");
     if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
@@ -506,22 +518,49 @@ function spawnSleeper() {
   checkpoint();
   const sleeper = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });
   sleeper.on("error", () => undefined);
-  if (sleeper.pid !== undefined) pending.sleepers.add(sleeper.pid);
+  if (sleeper.pid !== undefined) {
+    pending.sleepers.add(sleeper.pid);
+    // Reaped: from here on its pid may be another process's, so nothing may signal it.
+    const pid = sleeper.pid;
+    sleeper.on("exit", () => pending.sleepers.delete(pid));
+  }
   if (INTERRUPT) process.stdout.write(`SLEEPER ${sleeper.pid}\n`);
   if (INTERRUPT === "selfcheck") setTimeout(() => process.kill(process.pid, "SIGTERM"), 100);
   return sleeper;
 }
-/** Ends every registered sleeper still live (only a live group is signalled: a gone one's id may be reused) and waits, bounded, until each is gone. Returns the failures. */
-async function endSleepers() {
+/**
+ * Ends every registered sleeper still live and waits, bounded, until each is gone. Only a group read as live is signalled:
+ * a gone one's id may be reused, and one whose state cannot be read is not signalled either (fail closed) and is named.
+ * `state` is for the sleeper-state control only. Returns the failures.
+ */
+async function endSleepers(state = groupState) {
   const failures = [];
-  for (const pid of pending.sleepers) {
-    let seen = groupState(pid);
-    if (seen !== "gone") killGroup(pid);
-    for (let i = 0; i < 200 && seen !== "gone"; i++) { await new Promise((r) => setTimeout(r, 25)); seen = groupState(pid); }
-    if (seen !== "gone") failures.push(`the self-check sleeper ${pid} is still live after SIGKILL, or its state could not be read for certain`);
+  for (const pid of [...pending.sleepers]) {
+    let seen = state(pid);
+    if (seen === "unknown") { failures.push(`the self-check sleeper ${pid}'s state could not be read, so it was not signalled and may still be live`); continue; }
+    if (seen === "live") killGroup(pid);
+    for (let i = 0; i < 200 && seen === "live"; i++) { await new Promise((r) => setTimeout(r, 25)); seen = state(pid); }
+    if (seen !== "gone") failures.push(`the self-check sleeper ${pid} is still live after SIGKILL, or its state could not be read for certain (${seen})`);
     else pending.sleepers.delete(pid);
   }
   return failures;
+}
+/**
+ * The sleeper registry: a sleeper whose state reads unknown is not signalled and is named, and stays registered; a
+ * sleeper that exits (here killed from outside) leaves the registry at its exit, so no later end can signal its pid.
+ */
+async function sleeperStateControl() {
+  const sleeper = spawnSleeper();
+  const exited = new Promise((r) => sleeper.once("exit", r));
+  const unknown = await endSleepers(() => "unknown");
+  assert.deepEqual(unknown, [`the self-check sleeper ${sleeper.pid}'s state could not be read, so it was not signalled and may still be live`], "the sleeper registry: an unknown state is named and not signalled");
+  assert.equal(groupState(sleeper.pid), "live", "the sleeper registry: the unknown sleeper was not signalled");
+  assert.ok(pending.sleepers.has(sleeper.pid), "the sleeper registry: the unknown sleeper is still registered");
+  killGroup(sleeper.pid);
+  await exited;
+  assert.ok(!pending.sleepers.has(sleeper.pid), "the sleeper registry: the exited sleeper left the registry at its exit");
+  assert.deepEqual(await endSleepers(), [], "the sleeper registry: nothing is left to end");
+  process.stdout.write("CONTROL a self-check sleeper: an unknown state is named and never signalled, and an exited one leaves the registry at its exit\n");
 }
 /** The quiesce self-checks, each on a registered sleeper that must be gone afterwards. */
 async function quiesceSelfChecks() {
@@ -1419,7 +1458,7 @@ function takeOwnFailures(error, label) {
 
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "child", "none", "full", "fixture1", "fixture2", "selfcheck", "hold", "takeown", "holdgroup"].includes(INTERRUPT), `PROMOTE_MUT_INTERRUPT must be write, child, none, full, fixture1, fixture2, selfcheck, hold, takeown or holdgroup, not ${INTERRUPT}`);
+  assert.ok(["write", "child", "ack", "none", "full", "fixture1", "fixture2", "selfcheck", "hold", "takeown", "holdgroup"].includes(INTERRUPT), `PROMOTE_MUT_INTERRUPT must be write, child, ack, none, full, fixture1, fixture2, selfcheck, hold, takeown or holdgroup, not ${INTERRUPT}`);
   // `selfcheck` runs only the quiesce self-checks, and signals while one holds its sleeper.
   if (INTERRUPT === "selfcheck") { await quiesceSelfChecks(); throw new Error("the run was not interrupted at selfcheck"); }
   // `hold` starts one self-check sleeper, says so, and holds until its owner kills it.
@@ -1470,7 +1509,7 @@ assert.notEqual(verdict(control, PARTIAL, "run 1 ends failed"), "killed", "a set
 process.stdout.write(`CONTROL a failing setup is not counted: ${verdict(control, PARTIAL, "run 1 ends failed").split("\n")[0]}\n`);
 
 // Interruption controls: a signal while the mutant is written, and while a suite child runs.
-for (const point of ["write", "child"]) await interruptionControl(point);
+for (const point of ["write", "child", "ack"]) await interruptionControl(point);
 // Timeout-path control: a copy killed with its suite mid-journey is cleaned up by its owner.
 await timeoutControl();
 // Observation-failure control: the owner's own watch throws while the copy's suite child is active.
@@ -1482,6 +1521,7 @@ await runRecordWindowControl();
 // The quiesce's deadline itself, on a real process group with a probe that answers late: it settles at the deadline
 // and sends nothing after it.
 await quiesceSelfChecks();
+await sleeperStateControl();
 // The same self-checks interrupted while a sleeper is held: the stop ends it, and it must be gone.
 await selfCheckInterruptControl();
 // A suite child whose quiesce fails before its kill: the run fails after its sweep, never passes.
