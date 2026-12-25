@@ -30,6 +30,14 @@ const URL = process.env.DATABASE_URL ?? "";
  */
 const LEDGER = process.env.BRAND_DELTA_LEDGER;
 if (LEDGER !== undefined && (process.env.BRAND_DELTA_RUN === undefined || path.basename(LEDGER) !== `${process.env.BRAND_DELTA_RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("BRAND_DELTA_LEDGER is not this run's ledger");
+/**
+ * BRAND_DELTA_RECORD_DELAY_MS (set only by the harness's record-window controls) holds the suite, synchronously, between a
+ * CREATE's commit and its `CREATED` record, so a control can kill the run inside that window every time.
+ */
+const RECORD_DELAY_MS = Number(process.env.BRAND_DELTA_RECORD_DELAY_MS ?? 0);
+function holdBeforeRecord(): void {
+  if (RECORD_DELAY_MS > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORD_DELAY_MS);
+}
 /** A database of the suite's own (helpers/isolated-import-database), recorded in the harness's ledger when there is one. */
 function ownDatabase(label: string, cleanup: (drop: () => Promise<void>) => void, prefix: string): Promise<IsolatedImportDatabase> {
   if (!LEDGER) return isolatedImportDatabase(URL, label, cleanup, prefix);
@@ -37,7 +45,7 @@ function ownDatabase(label: string, cleanup: (drop: () => Promise<void>) => void
   appendFileSync(LEDGER, `INTENT ${name}\n`);
   // The admin connection carries the run's admin tag (`<run prefix>admin`), so the harness's sweep can end it by that tag
   // even before its CREATE shows in pg_stat_activity (helpers/run-database-ledger).
-  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`), `${prefix}admin`);
+  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => { holdBeforeRecord(); appendFileSync(LEDGER, `CREATED ${created}\n`); }, `${prefix}admin`);
 }
 const RUN = process.env.BRAND_DELTA_RUN ?? "local";
 assert.match(RUN, /^[a-z0-9]{1,12}$/, "BRAND_DELTA_RUN is a short lower-case token");

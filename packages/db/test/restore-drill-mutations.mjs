@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // X-4 restore drill mutants. Each mutant is a copy of the compiled drill module with one safeguard removed; the named
 // journey is run alone against it (RESTORE_DRILL_TEST_MODULE) and must fail by an AssertionError in that journey. Every
@@ -99,13 +99,61 @@ async function sweep(run, pid) {
     return rows.length;
   } finally { await admin.end(); }
 }
-async function run(pattern, module) {
+/**
+ * One suite child, with the result shape of spawnSync plus `held` (the record-window control). Its one deliberate kill
+ * (the timeout, or the record-window control) first brings it to a point where every database the suite itself made is
+ * recorded (quiesceGroup, signalling the child alone), then SIGKILLs it; a quiesce that fails is raised after the
+ * sweep. Once the child has closed it is never signalled again (its pid may be reused). A drill's own scratch copies
+ * stay INTENT only by design, so a child killed while one exists is still refused by the sweep, and named.
+ */
+function suiteChild(name, args, env, timeoutMs, killInWindow) {
+  return new Promise((resolve) => {
+    const held = [];
+    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", spawnError, timedOut = false, closed = false, killing, quiesceError;
+    const kill = () => killing ??= (async () => {
+      try {
+        await quiesceGroup(() => (closed || child.pid === undefined ? [] : [child.pid]), async () => { const client = adminClient(); client.on("error", () => undefined); await client.connect(); return client; }, {
+          processes: true,
+          deadlineMs: 45_000,
+          prefixes: () => [`x4drill_${name}_`],
+          ledgers: () => [readRunLedger(ledgerOf(name), OWN(name, child.pid))],
+        });
+      } catch (error) { quiesceError = error; }
+      finally { if (!closed && child.pid !== undefined) { try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } } }
+    })();
+    child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
+    child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
+    // The record-window control: kill once a database exists for an intent with no CREATED record yet.
+    if (killInWindow) void (async () => {
+      const client = adminClient(); client.on("error", () => undefined);
+      await client.connect();
+      try {
+        while (!killing && !closed) {
+          const intents = readRunLedger(ledgerOf(name), OWN(name, child.pid)).uncommitted;
+          if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
+          if (held.length) { timedOut = true; void kill(); break; }
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      } finally { await client.end(); }
+    })().catch((error) => { held.push(`the record-window watch failed: ${error.message}`); });
+    child.on("error", (error) => { spawnError = error; });
+    child.on("close", (status, signal) => {
+      closed = true;
+      clearTimeout(timer);
+      Promise.resolve(killing).then(() => resolve({ pid: child.pid, status, signal, stdout, stderr, held, quiesceError,
+        error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
+    });
+  });
+}
+async function run(pattern, module, { killInWindow = false } = {}) {
   const name = `r${randomBytes(5).toString("hex")}`;
   try {
-    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], {
-      encoding: "utf8", env: { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, timeout: 180000, killSignal: "SIGKILL",
-    });
+    const result = await suiteChild(name, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite],
+      { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, 180_000, killInWindow);
     const left = result.pid ? await sweep(name, result.pid) : 0;
+    if (result.quiesceError) throw new Error(`quiesce of the suite child of run ${name} before its kill: ${result.quiesceError.message}`);
     // The run's ledger is removed only once its cleanup is verified; after a failed sweep it stays, with the directory.
     rmSync(ledgerOf(name), { force: true });
     return { ...result, left, output: result.stdout + result.stderr };
@@ -177,6 +225,29 @@ async function run(pattern, module) {
   if (teardown.length) throw new Error(`the ownership control's teardown failed: ${[...(failure ? [failure.message] : []), ...teardown].join("; ")}`);
   if (failure) throw failure;
   process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent, a record with no intent, a malformed line and the spaced source are left untouched and reported\n");
+}
+
+// Record-window control: a kill between a CREATE's commit and its record (the suite is held there by
+// RESTORE_DRILL_RECORD_DELAY_MS) must first let the suite write the record, so the sweep drops it instead of refusing it.
+{
+  process.env.RESTORE_DRILL_RECORD_DELAY_MS = "1500";
+  let result;
+  try { result = await run(JOURNEYS[0], undefined, { killInWindow: true }); } finally { delete process.env.RESTORE_DRILL_RECORD_DELAY_MS; }
+  // run() did not throw, so its sweep was clean and its quiesce succeeded: the held database was recorded before the kill.
+  assert.ok(result.held.length > 0 && result.held.every((n) => n.startsWith("x4drill_")), `the record window: the child was killed with a committed CREATE not yet recorded (${result.held.join(", ")})`);
+  assert.equal(result.signal, "SIGKILL", "the record window: the child was killed");
+  const check = adminClient(); await check.connect();
+  try { assert.deepEqual((await check.query("SELECT datname FROM pg_database WHERE datname = ANY($1)", [result.held])).rows, [], "the record window: the held database is gone"); }
+  finally { await check.end(); }
+  process.stdout.write("CONTROL a suite child killed between a CREATE's commit and its record: it recorded it first, and its sweep was clean\n");
+}
+// The quiesce's own deadline, on a real sleeping process group with a probe that answers late.
+{
+  const sleeper = () => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });
+  const seen = await checkQuiesceDeadline(sleeper);
+  process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
+  const near = await checkQuiesceResumeNearDeadline(sleeper);
+  process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
 }
 
 const baseline = await run();

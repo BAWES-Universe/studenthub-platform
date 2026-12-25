@@ -48,11 +48,17 @@ if (!/^(?:r[0-9a-f]{10}|local)$/.test(RUN)) throw new Error("RESTORE_DRILL_RUN i
 if (LEDGER !== undefined && (RUN === "local" || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("RESTORE_DRILL_LEDGER is not this run's ledger");
 const ADMIN_TAG = `x4drill_${RUN}_admin`;
 const record = (line: string) => { if (LEDGER) appendFileSync(LEDGER, `${line}\n`); };
+/**
+ * RESTORE_DRILL_RECORD_DELAY_MS (set only by the harness's record-window control) holds the suite, synchronously, between
+ * a CREATE's commit and its `CREATED` record, so the control can kill the run inside that window every time.
+ */
+const RECORD_DELAY_MS = Number(process.env.RESTORE_DRILL_RECORD_DELAY_MS ?? 0);
+const recordCreated = (name: string) => { if (RECORD_DELAY_MS > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORD_DELAY_MS); record(`CREATED ${name}`); };
 const scratch = (label: string) => { const name = `x4drill_${RUN}_${label}_${process.pid}_${randomBytes(4).toString("hex")}_restore_check`; record(`INTENT ${name}`); scratches.push(name); return name; };
 /** Creates a database whose name `scratch` recorded, and records that its CREATE committed. */
 async function createRecorded(name: string): Promise<void> {
   await admin.query(`CREATE DATABASE "${name}"`);
-  record(`CREATED ${name}`);
+  recordCreated(name);
 }
 
 function major(binary: string): number | undefined {
@@ -78,7 +84,7 @@ before(async () => {
   record(`INTENT ${own}`);
   // The suite's admin connections carry the run's admin tag (`x4drill_<run>_admin`, under the harness only), so the
   // harness's sweep can end them by that tag even before a CREATE shows in pg_stat_activity (helpers/run-database-ledger).
-  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => record(`CREATED ${created}`), LEDGER ? ADMIN_TAG : undefined);
+  db = await isolatedImportDatabase(URL_, RUN, (drop) => { dropDb = drop; }, "x4drill_", own, (created) => recordCreated(created), LEDGER ? ADMIN_TAG : undefined);
   const adminUrl = new URL(URL_); adminUrl.pathname = "/postgres";
   if (LEDGER) adminUrl.searchParams.delete("application_name");
   admin = new pg.Pool({ connectionString: adminUrl.toString(), max: 1, ...(LEDGER ? { application_name: ADMIN_TAG } : {}) });
