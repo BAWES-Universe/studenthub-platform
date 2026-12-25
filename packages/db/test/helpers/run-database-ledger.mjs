@@ -108,9 +108,9 @@ function signalGroup(pid, signal) { try { process.kill(-pid, signal); } catch (e
  * sent answers later; it ends its client (destroying the socket if the end does not settle within a second) and
  * rejects with an error whose `expired` is true. It also rejects, sending nothing more, if `rounds` pass or a tagged
  * statement still runs after `busyMs`. The group is left stopped either way, and the caller kills it.
- * `until`, a promise its caller settles once the target is gone (reaped, so its pid may be reused), ends the call at
- * once: it resolves with -1 and sends nothing more, however far its probes got.
  * `onSignal(signal, target)` is told of every signal it sends; `probeDelayMs` delays each probe (both for controls only).
+ * `until`, a promise (the caller's child has exited), ends it early: from then on it sends nothing and probes nothing
+ * more, ends its client, and resolves "cancelled".
  */
 export async function quiesceGroup(pid, connect, { prefixes, ledgers, deadlineMs = 45_000, rounds = 200, runMs = 25, busyMs = 30_000, processes = false, onSignal, probeDelayMs = 0, until }) {
   const groups = typeof pid === "function" ? pid : () => [pid].flat();
@@ -158,8 +158,7 @@ export async function quiesceGroup(pid, connect, { prefixes, ledgers, deadlineMs
   })();
   let timer;
   const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(`it did not finish within its ${deadlineMs} ms deadline`), { expired: true })), deadlineMs); });
-  const gone = until ? Promise.resolve(until).then(() => -1) : new Promise(() => undefined);
-  try { return await Promise.race([work, deadline, gone]); }
+  try { return await Promise.race([work, deadline, ...(until ? [Promise.resolve(until).then(() => "cancelled")] : [])]); }
   finally {
     // From here on nothing is sent, whatever the work still awaiting a probe does; its rejection is not lost, only not waited for.
     expired = true;
