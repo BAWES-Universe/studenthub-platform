@@ -129,6 +129,7 @@ async function run(pattern, module) {
   const bad = `CREATED ${name("bad")}" WITH (FORCE); DROP DATABASE "${neighbour}`;
   const admin = adminClient();
   await admin.connect();
+  let failure;
   try {
     writeFileSync(ledgerOf(runName), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
     for (const d of first) await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(d)}`);
@@ -161,11 +162,20 @@ async function run(pattern, module) {
     assert.equal((await admin.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [taggedPid])).rowCount, 0, "the sweep ended the backend carrying the run's admin tag");
     const { rows: validLeft } = await admin.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [[validOwn, validStray]]);
     assert.deepEqual(validLeft.map((r) => r.datname), [validStray], "with a valid ledger, the recorded database is dropped and the unrecorded one survives");
-  } finally {
-    for (const d of fixtures) await admin.query(`DROP DATABASE IF EXISTS ${admin.escapeIdentifier(d)} WITH (FORCE)`).catch(() => undefined);
-    for (const r of [runName, validRun]) rmSync(ledgerOf(r), { force: true });
-    await admin.end();
+  } catch (error) { failure = error; }
+  // Teardown: every drop and the close are attempted, each failure named. The control's ledgers are removed only once
+  // every fixture is dropped; after a failed teardown they stay as the record of what the control made (and the script,
+  // exiting non-zero, keeps its ledger directory and names it).
+  const teardown = [];
+  for (const d of fixtures) {
+    try { await admin.query(`DROP DATABASE IF EXISTS ${admin.escapeIdentifier(d)} WITH (FORCE)`); } catch (error) { teardown.push(`drop of ${d}: ${error.message}`); }
   }
+  try { await admin.end(); } catch (error) { teardown.push(`close of the control's connection: ${error.message}`); }
+  if (!teardown.length) for (const r of [runName, validRun]) rmSync(ledgerOf(r), { force: true });
+  else teardown.push(`the control's ledgers are kept: ${[runName, validRun].map(ledgerOf).join(", ")}`);
+  // The control's own failure stays first; a teardown failure is added to it, never put in its place.
+  if (teardown.length) throw new Error(`the ownership control's teardown failed: ${[...(failure ? [failure.message] : []), ...teardown].join("; ")}`);
+  if (failure) throw failure;
   process.stdout.write("CONTROL a sweep drops only what its run's ledger records as created: an unrecorded database under the run's prefix (with a valid ledger too), an uncommitted intent, a record with no intent, a malformed line and the spaced source are left untouched and reported\n");
 }
 
