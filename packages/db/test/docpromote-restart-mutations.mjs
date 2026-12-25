@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { dropRecordedDatabases, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // M-2 document promotion restart safety through the operator CLI (`m4 docpromote`, postgres-import-docpromote-restart).
 // Each mutation rewrites one built module in place (the CLI), the named journey must fail by its own assertion with the
@@ -36,7 +36,12 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const LEDGER_DIR = process.env.DOCPROMOTE_MUT_LEDGER_DIR ?? mkdtempSync(join(tmpdir(), "dprs-ledger-"));
 if (process.env.DOCPROMOTE_MUT_LEDGER_DIR === undefined) {
   process.env.DOCPROMOTE_MUT_LEDGER_DIR = LEDGER_DIR;
-  process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+  // Removed only after a clean end (0, or 130/143 from a clean stop). On any other exit a cleanup may have failed, so the
+  // ledgers stay as the record of what the runs made, and their directory is named for whoever follows up.
+  process.on("exit", (code) => {
+    if ([0, 130, 143].includes(code)) rmSync(LEDGER_DIR, { recursive: true, force: true });
+    else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+  });
 }
 const ledgerOf = (runName) => join(LEDGER_DIR, `${runName}.ledger`);
 const cli = built("tools/legacy-import/src/m4-cli.js");
@@ -84,8 +89,8 @@ const mutations = [
  * - Acknowledging the signal is not the same as a clean stop. Before it reports clean, the handler verifies the cleanup:
  *   no cleanup failed, the armed module holds its original bytes again, and the server has no database left under any
  *   of this process's run names. Then it exits 130 (SIGINT) or 143 (SIGTERM). Otherwise it prints what failed and exits 1.
- * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the
- *   latest).
+ * - A suite child still running is ended the way its timeout ends it: brought to a point where every database its run
+ *   made is recorded (quiesceGroup), then killed.
  * A copy of this harness that the outer controls start is owned whole (see `ownedHarness`): its process group, the built
  * modules' original bytes and its exact run names. So a copy the outer timeout kills, mid-suite and unable to clean up after
  * itself, still leaves no process, no mutated module and no database behind.
@@ -138,7 +143,7 @@ async function withClient(label, work) {
   if (closeFailure) throw closeFailure;
   return result;
 }
-const pending = { stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set(), fixtures: new Set() };
+const pending = { quiesceControl: undefined, children: new Map(), stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set(), fixtures: new Set() };
 class Stopped extends Error {}
 /** One or more cleanup steps that failed, each named. */
 class CleanupError extends Error { constructor(failures, detail = {}) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; Object.assign(this, detail); } }
@@ -161,9 +166,11 @@ async function stop(signal) {
   process.stdout.write(`SIGNAL ${signal} acknowledged: stopping\n`);
   const armed = pending.armed;
   try { pending.restore?.(); } catch (error) { pending.failures.push(`restore of ${armed?.file.pathname}: ${error.message}`); }
-  // An owned harness copy is ended with its whole process group; its owner then restores and sweeps (tracked work).
-  for (const group of pending.groups) killGroup(group);
+  // An owned harness copy is ended with its whole process group by its owner's stop hook (a release), which first brings it
+  // to a point where every database its runs made is recorded; its owner then restores and sweeps (tracked work).
   for (const release of pending.releases) release();
+  // This harness's own suite children are ended the same way, quiesced first.
+  for (const kill of pending.children.values()) void kill();
   while (pending.active.size) await Promise.allSettled([...pending.active]);
   // Verify, not assume: the module holds its original bytes, and nothing of this process's runs is left on the server.
   try {
@@ -187,8 +194,53 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop
  * records each in the run's ledger, and drops each in its after hook, which a child killed by the timeout never runs; so
  * what the ledger records as created is dropped here, by its exact name. Nothing else is ever touched.
  */
-function run(pattern) { return track(runOnce(pattern)); }
-async function runOnce(pattern) {
+function run(pattern, options) { return track(runOnce(pattern, options)); }
+/**
+ * One suite child, in this process's own group (so an owner that kills this harness's group kills it too), with the
+ * result shape of spawnSync. Its one deliberate kill (the timeout, or a stop of this harness) first brings it to a point
+ * where every database its run made is recorded (quiesceGroup, signalling the child alone), then SIGKILLs it.
+ */
+function suiteChild(runName, args, env, timeoutMs, killInWindow) {
+  return new Promise((resolve) => {
+    const held = [];
+    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", spawnError, timedOut = false, killing;
+    const kill = () => killing ??= (async () => {
+      try {
+        const control = pending.quiesceControl;
+        await quiesceGroup(child.pid, async () => { const client = boundedClient(); await client.connect(); return client; }, {
+          processes: true,
+          deadlineMs: control?.deadlineMs ?? QUIESCE_MS,
+          probeDelayMs: control?.probeDelayMs,
+          onSignal: control ? (signal) => control.signals.push({ signal, at: Date.now() }) : undefined,
+          prefixes: () => [`dprs_${runName}_`],
+          ledgers: () => [readLedger(runName)],
+        });
+      } catch (error) { pending.failures.push(`quiesce of the suite child of run ${runName} before its kill: ${error.message}`); }
+      finally { if (pending.quiesceControl) pending.quiesceControl.killedAt ??= Date.now(); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+    })();
+    if (child.pid !== undefined) pending.children.set(child.pid, kill);
+    child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
+    child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
+    // The record-window control: kill once a database exists for an intent with no CREATED record yet.
+    if (killInWindow) void (async () => {
+      while (!killing && child.exitCode === null && child.signalCode === null) {
+        const intents = readLedger(runName).uncommitted;
+        if (intents.length) held.push(...await withClient("the record-window watch", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname)));
+        if (held.length) { timedOut = true; void kill(); break; }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    })().catch((error) => { pending.failures.push(`the record-window watch of run ${runName}: ${error.message}`); });
+    child.on("error", (error) => { spawnError = error; });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      pending.children.delete(child.pid);
+      resolve({ status, signal, stdout, stderr, held, error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) });
+    });
+  });
+}
+async function runOnce(pattern, { killInWindow = false } = {}) {
   checkpoint();
   const runName = `r${randomBytes(5).toString("hex")}`;
   pending.runNames.add(runName);
@@ -198,8 +250,8 @@ async function runOnce(pattern) {
     if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
     // killed runner and could still make a database after the drop below). Its tests run one at a time, in order.
-    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
-      { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, DOCPROMOTE_RESTART_RUN: runName, DOCPROMOTE_RESTART_LEDGER: ledgerOf(runName) } });
+    const result = await suiteChild(runName, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
+      { ...process.env, DOCPROMOTE_RESTART_RUN: runName, DOCPROMOTE_RESTART_LEDGER: ledgerOf(runName) }, 300_000, killInWindow);
     checkpoint();
     return result;
   } finally {
@@ -318,19 +370,21 @@ function procStats() {
   });
 }
 const groupAlive = (pid) => groupState(pid) !== "gone";
+/** The bound on an owner's quiesce of a copy before its kill, apart from the 10 s the copy then has to exit. */
+const QUIESCE_MS = 45_000;
 function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
 /**
  * Runs a copy of this harness that this process owns whole:
  * - its process group: the copy is started detached, as the leader of a group of its own, and the suite child it starts
- *   with spawnSync stays in that group; at the timeout (or, with `killMidSuite`, as soon as the copy's suite child has a
+ *   stays in that group; at the timeout (or, with `killMidSuite`, as soon as the copy's suite child has a
  *   database of its own, or when this harness is stopping) the whole group gets SIGKILL, and afterwards it must be gone;
  * - the built modules' original bytes, read before it starts: any module that differs afterwards is put back and named;
  * - its run names: the copy reports each exact run name before that run can make a database, and afterwards every
  *   database those runs' ledgers record as created is dropped by its exact name (never by a prefix).
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what the sweep dropped.
  */
-function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls)); }
-async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls) {
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, killInWindow = false } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow)); }
+async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow) {
   checkpoint();
   const originals = harnessFiles.map((f) => readFileSync(f));
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
@@ -348,12 +402,35 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   pending.releases.add(releaseWatch);
   const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
   child.on("error", () => undefined); // a failed spawn still emits close, and its error is the exit below
+  // Every deliberate kill goes through one path: stop the group, bring it to a point where nothing its runs made is left
+  // unrecorded (quiesceGroup), then SIGKILL it. A kill that skipped this could land between a CREATE's commit and its
+  // CREATED record, leaving a database the sweep must refuse. A failure to get there is named, and the kill goes ahead.
+  let killing, quiesceFailure;
+  const killOwned = () => killing ??= (async () => {
+    if (child.pid === undefined) return;
+    // A copy that already exited has nothing in flight; there is nothing to stop.
+    if (closed || !groupAlive(child.pid)) return killGroup(child.pid);
+    // The quiesce settles by its own deadline (QUIESCE_MS), after which it sends nothing more and its probe client is
+    // closed; the post-kill deadline starts only at the SIGKILL. The late-probe control sets `pending.quiesceControl`.
+    const control = pending.quiesceControl;
+    try {
+      await quiesceGroup(child.pid, async () => { const client = boundedClient(); await client.connect(); return client; }, {
+        deadlineMs: control?.deadlineMs ?? QUIESCE_MS,
+        probeDelayMs: control?.probeDelayMs,
+        onSignal: control ? (signal) => control.signals.push({ signal, at: Date.now() }) : undefined,
+        prefixes: () => runs().map((r) => `dprs_${r}_`),
+        ledgers: () => runs().map((r) => readLedger(r)),
+      });
+    } catch (error) { quiesceFailure = `quiesce of process group ${child.pid} before its kill: ${error.message}`; }
+    finally { if (control) control.killedAt = Date.now(); killGroup(child.pid); }
+  })();
   /** Kill and reap the whole group, put back changed modules, sweep its runs; each failure is named. */
   const ownedCleanup = async () => {
     const failures = [];
     let groupGone = true;
     if (child.pid !== undefined) {
-      killGroup(child.pid);
+      await killOwned();
+      if (quiesceFailure) failures.push(quiesceFailure);
       // Reap the copy (bounded), then require its whole group gone before any database is touched.
       await Promise.race([closing, new Promise((r) => setTimeout(r, 5_000))]);
       for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
@@ -385,6 +462,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   // Ownership starts at the spawn: whatever happens from here (an observation that throws included) is caught, and the
   // cleanup above runs before this function returns or throws.
   let exit, failure, stopKill;
+  /** The record-window control's databases: committed, with no record yet, when the owner decided to kill. */
+  const windowHeld = [];
   try {
     if (child.pid !== undefined) pending.groups.add(child.pid);
     // Every kill (the deadline, the mid-suite watch, or this harness stopping) also arms a post-kill deadline: a copy that
@@ -393,9 +472,9 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     const postKill = new Promise((resolve) => { onKilled = () => setTimeout(() => resolve({ stuck: true }), 10_000); });
     const kill = (why = "owner") => {
       if (why !== "stop") timedOut = true;
-      if (child.pid !== undefined) killGroup(child.pid);
       releaseWatch();
-      if (!killedAt) { killedAt = Date.now(); onKilled(); }
+      // The 10 s post-kill deadline counts from the SIGKILL itself, after the quiesce that comes before it.
+      void killOwned().then(() => { if (!killedAt) { killedAt = Date.now(); onKilled(); } });
     };
     stopKill = () => kill("stop");
     pending.releases.add(stopKill);
@@ -413,6 +492,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
         probes++;
         const probe = probeStalls ? new Promise(() => {}) : harnessDatabases();
         const names = await Promise.race([probe, released.then(() => [])]);
+        // The record-window control kills inside the window: a database exists for an intent with no CREATED record yet.
+        if (killInWindow) { const held = runs().flatMap((r) => readLedger(r).uncommitted.filter((n) => names.includes(n))); if (held.length) { windowHeld.push(...held); kill(); } else await new Promise((r) => setTimeout(r, 10)); continue; }
         // The kill waits for positive evidence too: a database of the copy's runs that its ledger records as created.
         if (names.some(ours) && runs().some((r) => readLedger(r).created.some((n) => names.includes(n)))) { kill(); continue; }
       }
@@ -429,9 +510,11 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     // Only the observation-failure control's own expected error, with a clean cleanup, is left for the control to check;
     // any real cleanup failure stays visible to track and the stop handler.
     if (probeFails && failure?.message === "control: the observation fails" && cleaned.failures.length === 0) recorded.add(error);
+    // Likewise the late-probe control's own expected failure, when it is the only one.
+    if (pending.quiesceControl && !failure && cleaned.failures.length === 1 && cleaned.failures[0].endsWith("before its kill: it did not finish within its 300 ms deadline")) recorded.add(error);
     throw error;
   }
-  return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd };
+  return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd, windowHeld };
 }
 /**
  * Interruption control: an owned copy of this harness, told to send itself SIGTERM at `point` during its first mutant,
@@ -489,6 +572,60 @@ async function observationControl() {
 }
 
 /**
+ * Late-probe control: the owner's quiesce of a copy it kills mid-suite has a short deadline (300 ms), and each of its
+ * probes answers only after 1.5 s, so the deadline passes with a probe pending. The quiesce must settle at its deadline,
+ * reported as a cleanup failure, and send no signal from the moment the reap starts, even when that probe answers later.
+ * The owner still kills, reaps, restores and sweeps.
+ */
+async function lateProbeControl() {
+  const before = harnessFiles.map(sha);
+  const control = { deadlineMs: 300, probeDelayMs: 1_500, signals: [] };
+  pending.quiesceControl = control;
+  let error;
+  try { error = await ownedHarness({ DOCPROMOTE_MUT_INTERRUPT: "none" }, { killMidSuite: true }).then(() => undefined, (e) => e); }
+  finally { pending.quiesceControl = undefined; }
+  // Long enough for the pending probe to answer, and for any round after it to have sent its signals.
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.ok(error instanceof CleanupError, `the late probe: the owner reports the quiesce that passed its deadline (${error})`);
+  assert.ok(error.failures.some((f) => f.endsWith("before its kill: it did not finish within its 300 ms deadline")), `the late probe: the failure names the deadline\n${error.failures.join("\n")}`);
+  assert.ok(control.killedAt !== undefined, "the late probe: the owner went on to the kill");
+  assert.deepEqual(control.signals.filter((s) => s.at >= control.killedAt), [], "the late probe: no signal is sent once the reap starts");
+  assert.deepEqual(control.signals.map((s) => s.signal), ["SIGSTOP"], "the late probe: the only signal is the stop before the first probe");
+  assert.equal(groupAlive(error.pid), false, "the late probe: the copy's whole process group is gone");
+  assert.deepEqual(harnessFiles.map(sha), before, "the late probe: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => error.runs.some((r) => n.startsWith(`dprs_${r}_`))), [], "the late probe: nothing is left under the copy's runs");
+  process.stdout.write("CONTROL a quiesce whose probe answers after its deadline: it settled at the deadline, sent nothing after the reap began, and the owner still cleaned up\n");
+}
+/**
+ * Record-window control: a kill that lands after a CREATE committed and before the run recorded it would leave
+ * a database the sweep must refuse. The copy's suite is held in that window (DOCPROMOTE_RESTART_RECORD_DELAY_MS), and its owner
+ * kills it there: the owner must first let it write the record (quiesceGroup), so its sweep is clean.
+ */
+/** The record window for this harness's own suite child, killed by its run (its timeout path): it must record first. */
+async function runRecordWindowControl() {
+  process.env.DOCPROMOTE_RESTART_RECORD_DELAY_MS = "1500";
+  let result;
+  try { result = await run(undefined, { killInWindow: true }); } finally { delete process.env.DOCPROMOTE_RESTART_RECORD_DELAY_MS; }
+  // run() did not throw, so its sweep was clean: the held database was recorded before the kill.
+  assert.ok(result.held.length > 0, "a suite child's record window: it was killed with a committed CREATE not yet recorded");
+  assert.equal(result.signal, "SIGKILL", "a suite child's record window: the child was killed");
+  assert.deepEqual((await harnessDatabases()).filter((n) => result.held.includes(n)), [], "a suite child's record window: the held database is gone");
+  process.stdout.write("CONTROL a suite child killed between a CREATE's commit and its record: it recorded it first, and its sweep was clean\n");
+}
+async function recordWindowControl() {
+  const before = harnessFiles.map(sha);
+  const child = await ownedHarness({ DOCPROMOTE_MUT_INTERRUPT: "none", DOCPROMOTE_RESTART_RECORD_DELAY_MS: "1500" }, { killMidSuite: true, killInWindow: true });
+  assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `the record window: the copy was killed by its owner\n${child.stdout}${child.stderr}`);
+  // The cleanup did not fail (ownedHarness would have thrown): each held database was recorded before the kill. Whether the
+  // suite's own teardown dropped it in the moment the copy ran, or the owner's sweep did, it is gone.
+  assert.ok(child.windowHeld.length > 0, "the record window: the owner killed with a committed CREATE not yet recorded");
+  assert.deepEqual((await harnessDatabases()).filter((n) => child.windowHeld.includes(n)), [], "the record window: the held database is gone");
+  assert.deepEqual(harnessFiles.map(sha), before, "the record window: every built module is byte-identical to before");
+  assert.deepEqual((await harnessDatabases()).filter((n) => child.runs.some((r) => n.startsWith(`dprs_${r}_`))), [], "the record window: nothing is left under the copy's runs");
+  process.stdout.write(`CONTROL a kill between a CREATE's commit and its record: the owner let the copy record it first, and the cleanup was clean (${child.leftAtEnd.length} swept by the owner)\n`);
+}
+
+/**
  * Stalled-probe control: the owner's database probe never answers once the copy's suite child is active. The deadline
  * must still kill the group and release the watch, so the cleanup runs: group gone, module put back, runs swept.
  */
@@ -512,6 +649,17 @@ async function stalledProbeControl() {
  * teardown and then verifies that no fixture is left.
  */
 function exactNameControl() { return track(exactNameControlOnce()); }
+/**
+ * Sends one ownership fixture's CREATE. A copy announces the name first (`FIXTURE <name>`), and the `fixture1` and
+ * `fixture2` points signal with the CREATE sent but not yet answered. The control is tracked work, so a stop waits for the
+ * CREATE to settle and for the control's teardown, with no time bound, before it checks that no fixture is left.
+ */
+async function createFixture(client, name, point) {
+  if (INTERRUPT) process.stdout.write(`FIXTURE ${name}\n`);
+  const sent = client.query(`CREATE DATABASE ${client.escapeIdentifier(name)}`);
+  interruptAt(point);
+  await sent;
+}
 async function exactNameControlOnce() {
   checkpoint();
   const runName = `r${randomBytes(5).toString("hex")}`, name = (n) => `dprs_${runName}_ctl_${n}_${randomBytes(6).toString("hex")}`;
@@ -527,7 +675,7 @@ async function exactNameControlOnce() {
   try {
     writeFileSync(ledgerOf(runName), [`INTENT ${own}`, `CREATED ${own}`, `INTENT ${uncommitted}`, bad, `CREATED ${orphan}`, ""].join("\n"));
     await withClient("the ownership control", async (client) => {
-      for (const d of first) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+      for (const d of first) { checkpoint(); await createFixture(client, d, "fixture1"); }
       const made = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1) ORDER BY 1", [first])).rows.map((r) => r.datname);
       assert.deepEqual(made, [...first].sort(), "every fixture exists before the sweep");
       await assert.rejects(dropRunDatabases(runName), (error) => {
@@ -543,7 +691,7 @@ async function exactNameControlOnce() {
       // An otherwise valid ledger: the run's own recorded database is dropped, and an unrecorded one under its exact
       // prefix is still reported by name and left in place (the sweep does not pass silently).
       writeFileSync(ledgerOf(validRun), [`INTENT ${validOwn}`, `CREATED ${validOwn}`, ""].join("\n"));
-      for (const d of [validOwn, validStray]) { checkpoint(); await client.query(`CREATE DATABASE ${client.escapeIdentifier(d)}`); }
+      for (const d of [validOwn, validStray]) { checkpoint(); await createFixture(client, d, "fixture2"); }
       await assert.rejects(dropRunDatabases(validRun), (error) => {
         assert.equal(error.message, `${validStray} is under the run's prefix with no ledger record, so it is left untouched`, "a valid ledger's sweep names the unrecorded database, and only it");
         return true;
@@ -561,8 +709,9 @@ async function exactNameControlOnce() {
       }
     });
   } catch (error) { teardown.push(error.message); }
-  for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
-  if (!teardown.length) for (const d of fixtures) pending.fixtures.delete(d);
+  // The control's ledgers are its record of what it made, so they go only once every drop succeeded.
+  if (!teardown.length) for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
+  // The names stay registered after a clean teardown: a later stop checks them too, as positive evidence that none is left.
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown], { failure });
   if (failure) throw failure;
@@ -608,7 +757,10 @@ async function boundControls() {
 
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "child", "none", "full"].includes(INTERRUPT), `DOCPROMOTE_MUT_INTERRUPT must be write, child, none or full, not ${INTERRUPT}`);
+  assert.ok(["write", "child", "none", "full", "fixture1", "fixture2"].includes(INTERRUPT), `DOCPROMOTE_MUT_INTERRUPT must be write, child, none, full, fixture1 or fixture2, not ${INTERRUPT}`);
+  // `fixture1` and `fixture2` run only the ownership control, and signal with a fixture CREATE sent but not yet answered,
+  // in its first or its second CREATE loop.
+  if (INTERRUPT === "fixture1" || INTERRUPT === "fixture2") { await exactNameControl(); throw new Error(`the run was not interrupted at ${INTERRUPT}`); }
   const [, , pattern, file, edits] = mutations[0];
   // `full` runs the first mutant against the whole suite (the longest child), for the stalled-probe control's deadline.
   await mutate(file, edits, () => run(INTERRUPT === "full" ? undefined : pattern));
@@ -641,10 +793,40 @@ for (const point of ["write", "child"]) await interruptionControl(point);
 await timeoutControl();
 // Observation-failure control: the owner's own watch throws while the copy's suite child is active.
 await observationControl();
+// Record-window control: a kill between a CREATE's commit and its record still ends with a clean sweep.
+await recordWindowControl();
+// The same window for this harness's own suite child, killed by the run itself (its timeout path).
+await runRecordWindowControl();
+// The quiesce's deadline itself, on a real process group with a probe that answers late: it settles at the deadline
+// and sends nothing after it.
+{
+  const seen = await checkQuiesceDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
+  process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
+  const near = await checkQuiesceResumeNearDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
+  process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
+}
+// Late-probe control: a quiesce past its deadline sends nothing once the reap starts.
+await lateProbeControl();
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
 await exactNameControl();
+// The ownership control interrupted inside each CREATE loop: the copy must report its cleanup verified only once every
+// fixture it announced is gone, with the in-flight CREATE settled first.
+for (const point of ["fixture1", "fixture2"]) {
+  const child = await ownedHarness({ DOCPROMOTE_MUT_INTERRUPT: point });
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 143], `interrupted at ${point}: exits 143\n${child.stdout}${child.stderr}`);
+  assert.match(child.stdout, /^SIGNAL SIGTERM acknowledged: stopping$/m, `interrupted at ${point}: the handler acknowledged the signal`);
+  assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, `interrupted at ${point}: the cleanup was verified`);
+  const names = [...child.stdout.matchAll(/^FIXTURE (dprs_[a-z0-9_]+)$/gm)].map((m) => m[1]);
+  assert.equal(names.length, point === "fixture1" ? 1 : 6, `interrupted at ${point}: the copy announced the fixtures up to its interrupted CREATE\n${child.stdout}`);
+  // Give any CREATE the copy's stop did not settle time to commit, then check: nothing may appear after a verified cleanup.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const left = await withClient("the fixture check", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names])).rows.map((r) => r.datname));
+  if (left.length) await withClient("the fixture cleanup", async (client) => { for (const name of left) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); });
+  assert.deepEqual(left, [], `interrupted at ${point}: no fixture database is left`);
+  process.stdout.write(`CONTROL interrupted during the ownership control's ${point === "fixture1" ? "first" : "second"} CREATE loop: the CREATE settled, every fixture dropped, exit 143\n`);
+}
 // Bound controls: a stuck close and a URL timeout override.
 await boundControls();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
