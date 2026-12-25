@@ -593,6 +593,11 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
           return there;
         });
       } catch (error) { failures.push(`fixtures of the copy: ${error.message}`); }
+    } else if (fixtures.length) {
+      // The group is not known to be gone, so a CREATE may still be running: nothing is dropped, and the exact names are
+      // handed to an operator, who drops them once no process of the copy can still be creating them.
+      for (const name of fixtures) pending.fixtures.add(name);
+      failures.push(`fixtures of the copy left untouched, since its group is not known to be gone (operator: drop by these exact names once nothing of the copy runs): ${fixtures.join(", ")}`);
     }
     // The copy's self-check sleepers are groups of their own, outside its group's kill: the owner adopts each one it
     // announced, ends it only when it carries the copy's token, and requires it gone.
@@ -668,6 +673,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     // Likewise the unknown-inventory control's own expected failure: the leader closed, and its group could not be read.
     // And the never-closed control's: the copy was killed, never reported its close, and nothing was swept for it.
     if (ignoreClose && failure?.message.startsWith("the copy did not exit within 10 s of SIGKILL") && cleaned.failures.length === 1 && cleaned.failures[0].includes("never reported its close")) recorded.add(error);
+    // And the unreadable-fixture-copy control's: the group it could not read, and the fixture names handed off.
+    if (inventoryUnknownAfterClose && killOnLine?.source === "^FIXTURE HELD$" && cleaned.failures.length === 2 && cleaned.failures[1].startsWith("fixtures of the copy left untouched")) recorded.add(error);
     if (inventoryUnknownAfterClose && !failure && cleaned.failures.length === 1 && cleaned.failures[0] === `process group ${child.pid} is still live after SIGKILL, or its state could not be read for certain`) recorded.add(error);
     throw error;
   }
@@ -1067,6 +1074,25 @@ async function neverClosedControl() {
   process.stdout.write(`CONTROL a copy that never reported its close: its owner finished in ${Math.round((Date.now() - started) / 1000)} s, swept nothing, and its watch settled\n`);
 }
 
+/**
+ * A copy killed with a committed fixture, its group unreadable after the leader's exit: the owner must not drop the
+ * fixture (a CREATE may still be running), and its failure must name the exact fixture names for an operator. The
+ * control then acts as that operator and drops them by those names.
+ */
+async function heldFixtureUnknownControl() {
+  const error = await ownedHarness({ RECRUIT_MUT_INTERRUPT: "fixture1", RECRUIT_MUT_FIXTURE_HOLD: "1" }, { killOnLine: /^FIXTURE HELD$/m, inventoryUnknownAfterClose: true }).then(() => undefined, (e) => e);
+  assert.ok(error instanceof CleanupError, `an unreadable fixture copy: the owner reported a failure (${error?.message ?? "it passed"})`);
+  const names = [...error.stdout.matchAll(/^FIXTURE (rcrs_[a-z0-9_]+)$/gm)].map((m) => m[1]);
+  assert.equal(names.length, 1, "an unreadable fixture copy: the copy announced its one fixture");
+  const handoff = error.cleaned.failures.find((f) => f.startsWith("fixtures of the copy left untouched"));
+  assert.ok(handoff?.endsWith(`: ${names.join(", ")}`), `an unreadable fixture copy: the failure names the exact fixtures (${handoff})`);
+  assert.equal(error.cleaned.swept, false, "an unreadable fixture copy: nothing was swept");
+  const there = await withClient("the operator's fixture check", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names])).rows.map((r) => r.datname));
+  assert.deepEqual(there, names, "an unreadable fixture copy: the owner left the fixture untouched");
+  await withClient("the operator's fixture drop", async (client) => { for (const name of names) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); });
+  process.stdout.write("CONTROL a fixture copy whose group cannot be read after its kill: nothing dropped, the exact fixture names handed to the operator\n");
+}
+
 async function main() {
 if (INTERRUPT) {
   assert.ok(["write", "child", "none", "full", "fixture1", "fixture2", "selfcheck", "hold"].includes(INTERRUPT), `RECRUIT_MUT_INTERRUPT must be write, child, none, full, fixture1, fixture2, selfcheck or hold, not ${INTERRUPT}`);
@@ -1154,6 +1180,8 @@ for (const point of ["fixture1", "fixture2"]) {
 await heldFixtureControl();
 // A copy whose leader closed while its group cannot be read: the owner reports it, sweeps nothing, and stops watching.
 await unknownInventoryControl();
+// The same with its group unreadable after the kill: the owner sweeps nothing and hands the fixture names to an operator.
+await heldFixtureUnknownControl();
 // A copy killed by its owner while it holds a self-check sleeper: the owner adopts the sleeper and ends it.
 await heldSleeperControl();
 // A copy whose leader exits while its quiesce is under way, its group then unreadable: nothing is sent to it after.

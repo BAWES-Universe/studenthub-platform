@@ -59,7 +59,7 @@ Each child run gets a name of its own (`RECRUIT_RESTART_RUN`), and the suite nam
 - Every deliberate kill goes through `quiesceGroup` first (`helpers/run-database-ledger.mjs`). This covers a suite child at its 300 s timeout or during a stop, and a copy of the harness killed by its owner. The helper pauses the target and waits for the run's tagged admin connection (`rcrs_<run>_admin`) to go idle. It then lets the target run in 25 ms steps until every committed CREATE has its record, and only then is SIGKILL sent. That guarantee holds only when the quiesce succeeds. The quiesce has its own deadline: it lets the target run only when it can stop it again before that deadline, and sends nothing after it. A kill after a quiesce that failed or expired can land between a CREATE's commit and its record. That database is left untouched and named, and the ledger directory is kept for an operator, who drops it by that exact name once no run can still be creating it.
 - A quiesce that fails before a suite child's kill fails that run, after its sweep, so a run killed that way never passes. Once a child or a copy has closed and its group is gone, nothing more is sent to its pid: the quiesce ends at once (`until` in the helper) and the kill is skipped. The watch that waits for a closed copy's group to be gone stops once the owner's cleanup is over, whatever the process inventory says. Each copy carries an owner token in its environment (`RECRUIT_MUT_OWNER`), inherited by everything it starts. Once the copy's leader has exited, its group is signalled only while every live member carries that token. A group that cannot be read for certain, or that holds any other process, is never signalled, even when the leader exits during a quiesce. Nothing is swept for it, and the cleanup reports it. A copy that never reports its close has an uncertain end: nothing is swept for it, and the owner's watch settles once the cleanup is over.
 - The quiesce self-checks' sleepers are registered with the stop handler, which ends them and requires them gone. No sleeper starts once a stop has begun. A copy announces each sleeper (`SLEEPER <pid>`), and its owner adopts them: it ends each one that carries the copy's token and requires it gone.
-- The ownership control's fixtures are announced by name (`FIXTURE <name>`) before each CREATE, and its connection's tag is announced too (`FIXTUREAPP <tag>`). An owner that kills such a copy, or stops while one runs, waits, within one absolute 30 s bound that each query shares, until no backend with that tag is left, then drops the announced names and checks that none is left. If the wait times out, the names are left untouched, the stop fails, and the ledgers are kept.
+- The ownership control's fixtures are announced by name (`FIXTURE <name>`) before each CREATE, and its connection's tag is announced too (`FIXTUREAPP <tag>`). An owner that kills such a copy, or stops while one runs, waits, within one absolute 30 s bound that each query shares, until no backend with that tag is left, then drops the announced names and checks that none is left. If the wait times out, the names are left untouched, the stop fails, and the ledgers are kept. If the copy's group is not known to be gone, nothing is dropped, and the failure names the exact fixtures for the operator.
 - `RECRUIT_RESTART_RECORD_DELAY_MS` (set only by the record-window controls) holds the suite between a CREATE's commit and its `CREATED` record. This lets a control kill inside that window every time.
 
 Controls, each printed as a CONTROL line:
@@ -72,6 +72,7 @@ Controls, each printed as a CONTROL line:
 - a suite child that closes while its quiesce is under way: the kill ends at the close, and nothing more is sent to its pid;
 - a copy killed with a committed fixture and no teardown: its owner drops the fixture by its announced name;
 - a copy whose group cannot be read after its leader closes: the owner reports it, sweeps nothing, and its close watch stops;
+- a fixture copy whose group cannot be read after its kill: nothing is dropped, and the failure names the exact fixtures;
 - a copy killed while it holds a self-check sleeper: its owner adopts the sleeper and ends it;
 - a copy whose leader exits during its quiesce, with its group unreadable afterwards: nothing is sent to the group after the close, and nothing is swept;
 - a copy that never reports its close: its owner still finishes, sweeps nothing, and its watch settles;
@@ -100,7 +101,7 @@ Checked by hand and left out of the table: an invitation that takes the database
   - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
 - Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
   - The whole file passed three times in a row: 3 of 3.
-  - The mutation harness killed 6 of 6, with all 25 CONTROL lines.
+  - The mutation harness killed 6 of 6, with all 26 CONTROL lines.
   - No `import_dry_run_` or `rcrs_` database was left on the server afterwards.
 - Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
 
