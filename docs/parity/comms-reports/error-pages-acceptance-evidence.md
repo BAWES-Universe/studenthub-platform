@@ -55,7 +55,7 @@ The plan was proposed on #393 (comment 7594636461), in the same shape as the C-0
    - **Afterwards:** Noor is still signed in. Her session count, display name and the audit row count are unchanged.
 8. **Existing paths, run unchanged:** `apps/gateway/test/error-pages.test.ts` (6/6).
 9. **Still needed:**
-   - a real browser check, including an app sending a person to `/error/offline`;
+   - a real browser check, including an app sending a person to `/error/offline`, now in `comms-error-pages-browser-evidence.md` (synthetic);
    - legacy apps' own offline fallbacks, which need a service worker or the app bundle and are outside this page;
    - the operator's sign-off for the release row.
 
