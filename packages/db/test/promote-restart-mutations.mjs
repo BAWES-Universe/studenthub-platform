@@ -351,6 +351,8 @@ function groupState(pgid, stats = procStats) {
     // `pid (comm) state ppid pgrp ...`: comm can hold spaces and parentheses, so fields are counted after the last ')'.
     const close = stat.lastIndexOf(")");
     const fields = close < 0 ? [] : stat.slice(close + 2).split(" ");
+    // A dead task the kernel is releasing (state X) reads ppid 0 and pgrp -1: it has ended, like an entry already gone.
+    if (fields[0] === "X") continue;
     if (fields.length < 3 || !/^[A-Za-z]$/.test(fields[0]) || !/^\d+$/.test(fields[2])) return "unknown";
     if (Number(fields[2]) === pgid && fields[0] !== "Z") live = true;
   }
@@ -426,9 +428,12 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
       if (quiesceFailure) failures.push(quiesceFailure);
       // Reap the copy (bounded), then require its whole group gone before any database is touched.
       await Promise.race([closing, new Promise((r) => setTimeout(r, 5_000))]);
-      for (let i = 0; i < 200 && groupAlive(child.pid); i++) await new Promise((r) => setTimeout(r, 25));
-      groupGone = !groupAlive(child.pid);
-      if (!groupGone) failures.push(`process group ${child.pid} is still live after SIGKILL, or its state could not be read for certain`);
+      // The group is judged by the wait's own last reading. Once a reading finds no live member the group cannot get one
+      // back (only a reused id could, and that is not this group), so a later, uncertain reading never undoes it.
+      let state = groupState(child.pid);
+      for (let i = 0; i < 200 && state !== "gone"; i++) { await new Promise((r) => setTimeout(r, 25)); state = groupState(child.pid); }
+      groupGone = state === "gone";
+      if (!groupGone) failures.push(`process group ${child.pid} is still live after SIGKILL, or its state could not be read for certain (${state})`);
       pending.groups.delete(child.pid);
     }
     const mutatedAtEnd = [];
@@ -740,11 +745,13 @@ async function boundControls() {
   // /proc entry is uncertain and counts as live (fail closed); a member of another group does not count.
   const stat = (pid, comm, state, pgrp) => `${pid} (${comm}) ${state} 1 ${pgrp} ${pgrp} 0 -1 4194560`;
   assert.equal(groupState(4242, () => [stat(4242, "node", "Z", 4242), stat(4243, "node (x) y", "Z", 4242)]), "gone", "a zombie-only group is gone");
+  // What a reaped task reads while the kernel releases it (as seen during a group's teardown): it has ended.
+  assert.equal(groupState(4242, () => [stat(4242, "node", "Z", 4242), "4243 (node) X 0 -1 -1 0 -1 4227084 98 0 0"]), "gone", "a dead task being released (state X, pgrp -1) has ended");
   assert.equal(groupState(4242, () => [stat(4242, "node", "Z", 4242), stat(4243, "sh", "S", 4242)]), "live", "a live member beside zombies keeps the group live");
   assert.equal(groupState(4242, () => [stat(4243, "sh", "R", 4241), undefined]), "gone", "members of another group, and ended processes, do not count");
   assert.equal(groupState(4242, () => ["garbled"]), "unknown", "a garbled entry is uncertain");
   assert.equal(groupState(4242, () => { throw new Error("EACCES"); }), "unknown", "an unreadable /proc is uncertain");
-  process.stdout.write("CONTROL group state: zombie-only groups are gone, uncertain reads count as live\n");
+  process.stdout.write("CONTROL group state: zombie-only groups and released tasks are gone, uncertain reads count as live\n");
   process.stdout.write("CONTROL a stuck end() is torn down by name, and a URL query_timeout does not override the harness cap\n");
 }
 

@@ -70,7 +70,7 @@ Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch
 - interruptions at write and at child exit 143, with modules restored and no database left;
 - a copy killed mid-suite, an observation that throws, and a probe that never answers are all cleaned up by the owner;
 - a sweep drops only what its run's ledger records as created; an unrecorded database under the run's own prefix, an uncommitted intent, a record with no intent, a malformed line and another run's database all survive, and each ambiguous entry is reported. With an otherwise valid ledger, the recorded database is dropped, and an unrecorded one under the run's prefix is named in the error and survives;
-- zombie-only process groups count as gone, and uncertain reads count as live;
+- zombie-only process groups, and tasks the kernel is releasing (state `X`), count as gone, and uncertain reads count as live;
 - a stuck `end()` is torn down, and a URL `query_timeout` does not override the cap;
 - a sweep that fails during an interruption is reported as failed (exit 1).
 
