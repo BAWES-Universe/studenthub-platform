@@ -78,6 +78,7 @@ Controls, each printed as a CONTROL line:
 - a control's expected failure taken off its record while a stop is under way (the stop's database check held): the stop keeps it and exits 1, never reporting a verified cleanup;
 - a first quiesce that paused nothing (the group's identity read inconclusive after its leader's exit): the owner quiesces again once the group reads as the copy's, so a SIGSTOP comes before its SIGKILL;
 - the ownership control's teardown waits until no backend carries its fixtures' tag before any drop; a backend still running holds every drop, and the failure names the tag and each fixture;
+- run registration: a copy waits for its owner to acknowledge each run (`ACK <run>` on its stdin, bounded) before the run starts, so no CREATE starts before the owner's quiesce and sweep know the run; a run never acknowledged never starts, and the copy fails naming it;
 - a copy that never reaches its owner's first stop: the readiness deadline kills it through its owner's path, and the failure is raised only after the owner has settled, with the copy's group gone;
 - a copy killed while it holds a self-check sleeper: its owner adopts the sleeper and ends it; the owner keeps reading an adopted sleeper that reads foreign or unknown while it exits, up to the bound, and sends it nothing more;
 - a copy whose leader exits during its quiesce, with its group unreadable afterwards: nothing is sent to the group after the close, and nothing is swept;
@@ -107,7 +108,7 @@ Checked by hand and left out of the table: an invitation that takes the database
   - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
 - Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
   - The whole file passed three times in a row: 3 of 3.
-  - The mutation harness killed 6 of 6, with all 31 CONTROL lines.
+  - The mutation harness killed 6 of 6, with all 32 CONTROL lines.
   - No `import_dry_run_` or `rcrs_` database was left on the server afterwards.
 - Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
 
