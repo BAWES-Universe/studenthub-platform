@@ -157,7 +157,9 @@ async function drainTagged(client, apps, names, boundMs = 30_000) {
   try {
     while ((rows = await open()) !== undefined && rows.length) await new Promise((r) => setTimeout(r, Math.max(0, Math.min(50, waitUntil - Date.now()))));
   } catch (error) {
-    throw new Error(`the wait for the fixture connection (${apps.join(", ")}) failed (${error.message}), so these fixtures are left untouched: ${names.join(", ")}`);
+    // A query cut off by the bound itself (it got only the time left) means the bound is spent, not that the wait failed.
+    if (Date.now() < waitUntil) throw new Error(`the wait for the fixture connection (${apps.join(", ")}) failed (${error.message}), so these fixtures are left untouched: ${names.join(", ")}`);
+    rows = undefined;
   }
   if (rows === undefined) throw new Error(`a fixture connection (${apps.join(", ")}) is still open after ${boundMs / 1000} s, so these fixtures are left untouched: ${names.join(", ")}`);
 }
