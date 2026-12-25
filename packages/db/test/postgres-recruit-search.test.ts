@@ -59,7 +59,7 @@ async function person(p: Person) {
 test("REC3_SCOPE only people looking for work with complete profiles are found, by any word of their names; companies cannot search", async () => {
   const t = token(), kw = await catalogue("country", `Kuwait ${t}`, "KW"), area = await catalogue("area", `Salmiya ${t}`);
   const base = { nationality: kw, area };
-  const active = await person({ ...base, name: `Noor ${t}` });
+  const active = await person({ ...base, name: `Nour ${t}` });
   const open = await person({ ...base, name: `Sara ${t}`, status: "open_to_offers" });
   await person({ ...base, name: `Lina ${t}`, status: "not_looking" });
   await person({ ...base, name: `Huda ${t}`, status: null });
@@ -73,7 +73,7 @@ test("REC3_SCOPE only people looking for work with complete profiles are found, 
   assert.deepEqual(all.rows.map((x) => [x.principal_id, x.complete]).slice(0, 2).every(([, c]) => c === true), true, "complete profiles come first");
   const pageTwo = (await store.search(staff, query(t, { includeIncomplete: true, page: 2 })))!;
   assert.deepEqual(pageTwo.rows.map((x) => x.principal_id).sort(), [incomplete, noArea].sort());
-  assert.deepEqual((await store.search(staff, query(`noo ${t.slice(0, 6)}`)))!.rows.map((x) => x.principal_id), [active], "prefixes of every word match");
+  assert.deepEqual((await store.search(staff, query(`nou ${t.slice(0, 6)}`)))!.rows.map((x) => x.principal_id), [active], "prefixes of every word match");
   const company = `rec3-co-${randomUUID()}`;
   await authz.upsertOrganization(createOrganization({ id: company, name: "Company", parentOrgId: OPS_ORG }));
   assert.equal(await store.search(await principal([{ orgId: company, role: "org-owner", scope: "subtree" }]), query(t)), null);
