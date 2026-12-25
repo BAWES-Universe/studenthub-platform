@@ -427,6 +427,12 @@ test("DOC_DISP_COPIES: each new doccheck of a generation adds one all-unchanged 
     "docpromote refuses generation 1's copy once the refresh recorded generation 2");
   assert.deepEqual(await promotions(db.pool), rowsBefore, "nothing is promoted");
   assert.deepEqual(await asPerson(db, cli, 9, (own) => own.list()), [], "9 has no document from the replaced generation");
+  // Under another refresh lock than the one the last ok refresh took, the current copy is refused before any staged read.
+  const otherLock = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: second.copy.invocation, M4_EXPECTED_STAGED: second.check.receipt.documents!.set!,
+    LEGACY_REFRESH_LOCK: path.join(tmpdir(), "other-refresh.lock") });
+  assert.deepEqual([otherLock.exit, otherLock.receipt.status, otherLock.receipt.code], [2, "refused", "lockMismatch"],
+    "docpromote refuses a refresh lock other than the one the last ok refresh took");
+  assert.deepEqual(await promotions(db.pool), rowsBefore, "nothing is promoted under another lock");
   // The current generation's copy promotes generation 2's photo to 9.
   const current = await cli.run("docpromote", { M4_ACCEPTED_DOCCOPY: second.copy.invocation, M4_EXPECTED_STAGED: second.check.receipt.documents!.set! });
   assert.deepEqual([current.exit, current.receipt.docPromotion!.rules.promoted, current.receipt.docPromotion!.sincePromoted], [0, 1, { changed: 0, gone: 0, moved: 0 }],

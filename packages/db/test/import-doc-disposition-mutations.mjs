@@ -36,7 +36,12 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const LEDGER_DIR = process.env.DOCDISP_MUT_LEDGER_DIR ?? mkdtempSync(join(tmpdir(), "ddsp-ledger-"));
 if (process.env.DOCDISP_MUT_LEDGER_DIR === undefined) {
   process.env.DOCDISP_MUT_LEDGER_DIR = LEDGER_DIR;
-  process.on("exit", () => rmSync(LEDGER_DIR, { recursive: true, force: true }));
+  // Removed only after a clean end (0, or 130/143 from a clean stop). On any other exit a cleanup may have failed, so the
+  // ledgers stay as the record of what the runs made, and their directory is named for whoever follows up.
+  process.on("exit", (code) => {
+    if ([0, 130, 143].includes(code)) rmSync(LEDGER_DIR, { recursive: true, force: true });
+    else process.stderr.write(`LEDGERS KEPT ${LEDGER_DIR}\n`);
+  });
 }
 const ledgerOf = (runName) => join(LEDGER_DIR, `${runName}.ledger`);
 const cli = built("tools/legacy-import/src/m4-cli.js");
@@ -66,6 +71,8 @@ const mutations = [
     [['return await readsBack(ports, bounds, key, approved) ? "unchanged" : "objectMismatch";', 'return await readsBack(ports, bounds, key, approved) ? "staged" : "objectMismatch";']]],
   ["a copy of an earlier generation is promoted", "docpromote refuses generation 1's copy once the refresh recorded generation 2", COPIES, cli,
     [["if (admitted.generation !== generation)\n        return refuse(\"generationMismatch\");", ""]]],
+  ["docpromote holds any refresh lock", "docpromote refuses a refresh lock other than the one the last ok refresh took", COPIES, cli,
+    [["if (admitted.lock !== path.resolve(lockPathFrom(env)))\n        return refuse(\"lockMismatch\");", ""]]],
   ["the generation is checked only at admission", "the walk stops at the next pair's boundary once generation 2 is recorded", MIDWALK, cli,
     [["if (!now.ok || now.generation !== generation)", "if (false)"]]],
   ["pending lists pairs already promoted", "docpromote takes the first copy of generation 2, a no-op", COPIES, cli,
@@ -612,7 +619,8 @@ async function exactNameControlOnce() {
       }
     });
   } catch (error) { teardown.push(error.message); }
-  for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
+  // The control's ledgers are its record of what it made, so they go only once every drop succeeded.
+  if (!teardown.length) for (const r of [runName, validRun]) { try { rmSync(ledgerOf(r), { force: true }); } catch (error) { teardown.push(`removal of the control's ledger: ${error.message}`); } }
   if (!teardown.length) for (const d of fixtures) pending.fixtures.delete(d);
   // The control's own failure stays first; a teardown failure is added to it, never put in its place.
   if (teardown.length) throw new CleanupError([...(failure ? [`${failure.message}`] : []), ...teardown], { failure });
