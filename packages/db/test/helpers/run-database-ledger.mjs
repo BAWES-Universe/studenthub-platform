@@ -77,7 +77,9 @@ export async function dropRecordedDatabases(client, { created, uncommitted, reje
   const stray = (await client.query("SELECT datname FROM pg_database WHERE starts_with(datname, $1) ORDER BY 1", [prefix])).rows
     .map((r) => r.datname).filter((name) => !known.has(name));
   const problems = [...rejected.map((line) => `ledger line ${JSON.stringify(line)} rejected, nothing done for it`),
-    ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched`),
+    // Handoff: nothing here can prove the run made it (its CREATE may have committed with the acknowledgement lost, or
+    // another session may be making it), so it is never dropped by a sweep. The harness keeps the ledger as the record.
+    ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched (operator: keep the run's ledger, and once no run can still be creating it, drop it by this exact name)`),
     ...stray.map((name) => `${name} is under the run's prefix with no ledger record, so it is left untouched`)];
   if (problems.length) throw new Error(problems.join("; "));
   return there;
@@ -89,28 +91,31 @@ function signalGroup(pid, signal) { try { process.kill(-pid, signal); } catch (e
  * Brings a process group that its owner is about to SIGKILL to a point where nothing its runs made is left unrecorded,
  * and leaves it stopped (SIGSTOP) for the kill. A kill that lands after a CREATE DATABASE committed but before the run
  * appended `CREATED <name>` leaves a database the sweep must refuse (an uncommitted intent), so the owner of a deliberate
- * kill closes that window first. Each round, with the group stopped: every backend tagged with one of the runs' admin
- * tags (`<prefix>admin`) is ended, until none is left, so no CREATE is in flight; then, if a database exists for an
- * intent its ledger does not yet record as created (its CREATE committed, its record not yet written), the group is let
- * run for a moment (SIGCONT) to write it, and stopped again. `prefixes()` and `ledgers()` are read afresh each round,
- * since the group may start a run or record a database while it runs. Throws if a round limit passes without that
- * point; the group is left stopped either way, and the caller kills it. `pid` may also be a list of process groups, or a
- * function that returns the live ones (read afresh each round, so a group started while they ran is stopped too); with
- * none live, there is nothing in flight and it returns at once.
+ * kill closes that window first. Each round, with the group stopped:
+ * - it waits until no backend tagged with one of the runs' admin tags (`<prefix>admin`) is running a statement, the same
+ *   three polls in a row. It never ends one: a statement the group already sent finishes on the server by itself, and
+ *   ending a CREATE in its commit could cut off the very acknowledgement the run needs to write its record;
+ * - if a database then exists for an intent its ledger does not yet record as created (its CREATE committed, its record
+ *   not yet written), the group is let run for a moment (SIGCONT) to write it, and stopped again.
+ * `pid` is a process group, a list of them, or a function that returns the live ones; it, `prefixes()` and `ledgers()`
+ * are read afresh each round, since the group may start a run or record a database while it runs. With no live group
+ * there is nothing in flight, and it returns at once. Throws if `rounds` pass, or a tagged statement is still running
+ * after `busyMs`; the group is left stopped either way, and the caller kills it. `processes: true` signals each pid as one
+ * process rather than as a group (for a child that shares its parent's group).
  */
-export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 200, runMs = 25 }) {
+export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 200, runMs = 25, busyMs = 30_000, processes = false }) {
   const groups = typeof pid === "function" ? pid : () => [pid].flat();
-  const signalAll = (signal) => { for (const group of groups()) signalGroup(group, signal); };
+  const signalAll = (signal) => { for (const group of groups()) signalGroup(processes ? -group : group, signal); };
   if (typeof pid === "function" && !groups().length) return 0;
   signalAll("SIGSTOP");
   for (let round = 0; round < rounds; round++) {
     const tags = prefixes().map(adminApplicationName);
-    let tagged = 1;
-    for (let i = 0; i < 200 && tagged > 0; i++) {
-      ({ rowCount: tagged } = await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = ANY($1::text[]) AND datname = 'postgres' AND pid <> pg_backend_pid()", [tags]));
-      if (tagged > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+    for (let quiet = 0, deadline = Date.now() + busyMs; quiet < 3;) {
+      const { rows } = await client.query("SELECT pid FROM pg_stat_activity WHERE application_name = ANY($1::text[]) AND state <> 'idle' AND pid <> pg_backend_pid()", [tags]);
+      quiet = rows.length ? 0 : quiet + 1;
+      if (rows.length && Date.now() > deadline) throw new Error(`a backend tagged ${tags.join(" or ")} was still running a statement after ${busyMs} ms (${rows.map((r) => r.pid).join(", ")})`);
+      await new Promise((resolve) => setTimeout(resolve, 15));
     }
-    if (tagged > 0) throw new Error(`a backend tagged ${tags.join(" or ")} did not end`);
     const intents = ledgers().flatMap((ledger) => ledger.uncommitted);
     const { rows } = await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents]);
     if (!rows.length) return round;
