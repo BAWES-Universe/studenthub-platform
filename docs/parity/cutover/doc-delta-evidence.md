@@ -112,7 +112,8 @@ The harness's owner and stop handler follow the recruit CLI restart harness (`re
 - **Quiesce before every kill.** Every kill is preceded by a quiesce that really paused the group. A quiesce that could pause nothing is followed by a fresh one before any kill. The quiesce ends as soon as the group is gone (`until`), and a failed quiesce fails the run.
 - **Self-check sleepers.** They are owned. A copy announces them (`SLEEPER`), and its owner adopts and ends them.
 - **Fixtures.** Ownership fixtures are announced (`FIXTURE`, `FIXTUREAPP`). Every drop waits until no backend carries the fixtures' tag, and a drain that cannot be verified names the tag and every fixture.
+- **Run registration.** A copy waits until its owner acknowledges each run (`ACK <run>` on its stdin, bounded) before the run starts, so no CREATE starts before the owner's quiesce and sweep know the run.
 - **Bounded waits.** The owner's close watch, its readiness waits and its fixture waits are all bounded. A `beforeExit` guard fails a run that ends with work unsettled.
 - **Expected failures.** Controls take their own expected failures off the stop record, and never once a stop is under way.
 
-Each rule has a control. A full local run printed 31 CONTROL lines with every mutant killed.
+Each rule has a control. A full local run printed 32 CONTROL lines with every mutant killed.

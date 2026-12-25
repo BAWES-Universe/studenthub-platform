@@ -149,6 +149,36 @@ const INTERRUPT = process.env.DOCDELTA_MUT_INTERRUPT;
 /** DOCDELTA_MUT_STOP_CHECK_DELAY_MS (the stop-race control only, with `takeown`) delays the stop handler's database check. */
 const STOP_CHECK_DELAY_MS = Number(process.env.DOCDELTA_MUT_STOP_CHECK_DELAY_MS ?? 0);
 const REPORT_RUNS = process.env.DOCDELTA_MUT_REPORT_RUNS === "1";
+// The ownership checks read /proc (group members, their state and the owner token), so the harness runs on Linux only.
+if (process.platform !== "linux") throw new Error(`this harness reads /proc to own its processes, so it runs on Linux only, not on ${process.platform}`);
+/**
+ * Run registration (the copy's side): after `RUN <name>` the copy waits until its owner acknowledges the name on the
+ * copy's stdin (`ACK <name>`), so no CREATE of that run can start before the owner's quiesce and sweep know the run.
+ * Bounded (30 s); stdin holds the process open only while an acknowledgement is awaited.
+ */
+const acks = new Set(), ackWaiters = new Map();
+if (REPORT_RUNS) {
+  let buffered = "";
+  process.stdin.setEncoding("utf8").on("data", (d) => {
+    buffered += d;
+    for (const m of buffered.matchAll(/^ACK (r[0-9a-f]{10})$/gm)) { acks.add(m[1]); ackWaiters.get(m[1])?.(); }
+  });
+  process.stdin.on("error", () => undefined);
+  process.stdin.unref?.();
+}
+async function registered(runName) {
+  if (acks.has(runName)) return;
+  process.stdin.ref?.();
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      ackWaiters.set(runName, resolve);
+      // DOCDELTA_MUT_ACK_MS (the registration control only) shortens the bound.
+      const boundMs = Number(process.env.DOCDELTA_MUT_ACK_MS ?? 30_000);
+      timer = setTimeout(() => reject(new Error(`the owner did not acknowledge run ${runName} within ${boundMs / 1000} s, so the run never started`)), boundMs);
+    });
+  } finally { clearTimeout(timer); ackWaiters.delete(runName); if (!ackWaiters.size) process.stdin.unref?.(); }
+}
 /**
  * Every database check and sweep of the harness is bounded (pg has no connection or query timeout by default), so a
  * stalled server makes a cleanup or a verification report failure instead of waiting for ever.
@@ -350,7 +380,7 @@ async function runOnce(pattern, { killInWindow = false, timeoutMs = 300_000, exp
   pending.runNames.add(runName);
   let result;
   try {
-    if (REPORT_RUNS) process.stdout.write(`RUN ${runName}\n`);
+    if (REPORT_RUNS) { process.stdout.write(`RUN ${runName}\n`); await registered(runName); }
     interruptAt("child");
     if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
@@ -561,15 +591,19 @@ async function quiesceSelfChecks() {
  *   database those runs' ledgers record as created is dropped by its exact name (never by a prefix).
  * Returns the copy's exit, its output, the modules it left mutated (already restored) and what the sweep dropped.
  */
-function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, killInWindow = false, killOnLine, inventoryUnknownAfterClose = false, ignoreClose = false, handle, leaderExitOnLine, identityUnknownReads = 0 } = {}) { return track(ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnLine, inventoryUnknownAfterClose, ignoreClose, handle, leaderExitOnLine, identityUnknownReads)); }
-async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnLine, inventoryUnknownAfterClose, ignoreClose, handle, leaderExitOnLine, identityUnknownReads) {
+function ownedHarness(env, { timeoutMs = 600_000, killMidSuite = false, probeFails = false, probeStalls = false, killInWindow = false, killOnLine, inventoryUnknownAfterClose = false, ignoreClose = false, handle, leaderExitOnLine, identityUnknownReads = 0, armOnLine, readyMs = 60_000, ackHeld = false } = {}) { return track(ownedHarnessOnce({ armOnLine, readyMs, ackHeld }, env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnLine, inventoryUnknownAfterClose, ignoreClose, handle, leaderExitOnLine, identityUnknownReads)); }
+async function ownedHarnessOnce({ armOnLine, readyMs, ackHeld }, env, timeoutMs, killMidSuite, probeFails, probeStalls, killInWindow, killOnLine, inventoryUnknownAfterClose, ignoreClose, handle, leaderExitOnLine, identityUnknownReads) {
   checkpoint();
   const originals = harnessFiles.map((f) => readFileSync(f));
   // The copy's identity: a token in its environment, inherited by every process it starts (its suite children and
   // self-check sleepers), so its group and sleepers can be told from a process that reused their ids.
   const token = randomBytes(8).toString("hex");
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url)],
-    { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env, DOCDELTA_MUT_REPORT_RUNS: "1", DOCDELTA_MUT_OWNER: token } });
+    { detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...env, DOCDELTA_MUT_REPORT_RUNS: "1", DOCDELTA_MUT_OWNER: token } });
+  // Run registration (the owner's side): each run name the copy reports is registered (runs()) and only then
+  // acknowledged on the copy's stdin, so the copy cannot start that run's CREATEs before this owner knows the run.
+  const acked = new Set();
+  child.stdin.on("error", () => undefined);
   let stdout = "", stderr = "", timedOut = false, closed = false, deadline, releaseWatch, probes = 0;
   /** The exact run names the copy has reported so far; each is also known to the stop handler's check. */
   const runs = () => {
@@ -647,7 +681,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
         await quiesceOnce();
         if (!paused) await new Promise((r) => setTimeout(r, 25));
       }
-      if (!paused && !untilSettled && signallable()) throw new Error("the group could not be paused before its deadline");
+      // Judged on the pause alone: a group that reads foreign or unknown now was not paused either, and is named too.
+      if (!paused && !untilSettled) throw new Error(`the group could not be paused before its kill (its identity reads ${exited ? identity() : "ours: the leader is unreaped"})`);
     } catch (error) { quiesceFailure = `quiesce of process group ${child.pid} before its kill: ${error.message}`; }
     finally { if (control) control.killedAt = Date.now(); if (signallable()) sendKill(); }
   })();
@@ -732,7 +767,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   };
   // Ownership starts at the spawn: whatever happens from here (an observation that throws included) is caught, and the
   // cleanup above runs before this function returns or throws.
-  let exit, failure, stopKill;
+  let exit, failure, stopKill, notReady = false;
   /** The record-window control's databases: committed, with no record yet, when the owner decided to kill. */
   const windowHeld = [];
   try {
@@ -752,8 +787,14 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     // A control that gives up waiting on the copy kills it through this same path (quiesce, then SIGKILL, then cleanup).
     if (handle) handle.kill = () => kill();
     closing.then(() => releaseWatch());
-    deadline = setTimeout(kill, timeoutMs);
-    child.stdout.on("data", (d) => { stdout += d; });
+    let armed = false;
+    deadline = armOnLine ? setTimeout(() => { notReady = true; kill(); }, readyMs) : setTimeout(kill, timeoutMs);
+    child.stdout.on("data", (d) => {
+      stdout += d;
+      for (const name of runs()) if (!acked.has(name)) { acked.add(name); if (!ackHeld) child.stdin.write(`ACK ${name}\n`); }
+      // A deadline armed by a line starts only once that line appears; until then the readiness bound runs.
+      if (armOnLine && !armed && armOnLine.test(stdout)) { armed = true; clearTimeout(deadline); deadline = setTimeout(kill, timeoutMs); }
+    });
     child.stderr.on("data", (d) => { stderr += d; });
     // Mid-suite: the copy has started its suite child and that child has made a database under one of its run names.
     // Each probe is bounded and raced against the release, so a stalled probe never keeps the watch from the cleanup.
@@ -783,6 +824,7 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
       await new Promise((r) => setTimeout(r, 50));
     }
     const settled = await Promise.race([closing, postKill]);
+    if (notReady) throw new Error(`the copy did not reach ${armOnLine} within ${readyMs / 1000} s, so its deadline was never armed`);
     if (settled.stuck) throw new Error(`the copy did not exit within 10 s of SIGKILL (process group ${child.pid} ${alive(child.pid) ? "still live" : "gone, but never reported its exit"})`);
     exit = settled;
   } catch (error) { failure = error; } finally { clearTimeout(deadline); releaseWatch(); pending.releases.delete(releaseWatch); pending.releases.delete(stopKill); }
@@ -923,7 +965,7 @@ async function recordWindowControl() {
  */
 async function stalledProbeControl() {
   const before = harnessFiles.map(sha);
-  const child = await ownedHarness({ DOCDELTA_MUT_INTERRUPT: "full" }, { killMidSuite: true, probeStalls: true, timeoutMs: 8_000 });
+  const child = await ownedHarness({ DOCDELTA_MUT_INTERRUPT: "full" }, { killMidSuite: true, probeStalls: true, timeoutMs: 8_000, armOnLine: /^CHILD r[0-9a-f]{10} starts$/m, readyMs: 60_000 });
   // The failure point was reached: the copy's suite child had started and the owner was inside a probe that never answered.
   assert.match(child.stdout, /^CHILD r[0-9a-f]{10} starts$/m, "a stalled probe: the copy's suite child had started");
   assert.equal(child.probes, 1, "a stalled probe: the owner entered exactly one probe, which never answered");
@@ -976,24 +1018,37 @@ async function teardownFixtures(fixtures, app, boundMs = 30_000) {
  * that outlived its client's timeout) is not dropped within a 500 ms bound, and the failure names the tag and the
  * fixture; once the backend has gone, the same teardown drops it.
  */
-async function teardownDrainControl() {
+function teardownDrainControl() { return track(teardownDrainControlOnce()); }
+async function teardownDrainControlOnce() {
   checkpoint();
   const app = `ddlt_fix_${randomBytes(4).toString("hex")}`, fixture = `ddlt_r${randomBytes(5).toString("hex")}_ctl_9_${randomBytes(6).toString("hex")}`;
   pending.fixtures.add(fixture);
-  await withClient("the teardown drain control", (client) => client.query(`CREATE DATABASE ${client.escapeIdentifier(fixture)}`));
-  const url = new URL(process.env.DATABASE_URL);
-  url.searchParams.set("application_name", app);
-  const busy = boundedClient(url.toString());
-  await busy.connect();
-  const sleeping = busy.query("SELECT pg_sleep(2)");
+  const exists = () => withClient("the teardown drain control", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = $1", [fixture])).rows.map((r) => r.datname));
+  let failure;
   try {
-    await new Promise((r) => setTimeout(r, 200));
-    const held = await teardownFixtures([fixture], app, 500);
-    assert.deepEqual(held, [`a fixture connection (${app}) is still open after 0.5 s, so these fixtures are left untouched: ${fixture}`], "the teardown drain: a tagged backend still running holds every drop, named");
-    assert.deepEqual(await withClient("the teardown drain control", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = $1", [fixture])).rows.map((r) => r.datname)), [fixture], "the teardown drain: the held fixture was not dropped");
-  } finally { await sleeping.catch(() => undefined); await closeBounded(busy, "the teardown drain control's busy client"); }
-  assert.deepEqual(await teardownFixtures([fixture], app), [], "the teardown drain: once the backend is gone, the fixture is dropped");
-  assert.deepEqual(await withClient("the teardown drain control", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = $1", [fixture])).rows.map((r) => r.datname)), [], "the teardown drain: nothing is left");
+    await withClient("the teardown drain control", (client) => client.query(`CREATE DATABASE ${client.escapeIdentifier(fixture)}`));
+    const url = new URL(process.env.DATABASE_URL);
+    url.searchParams.set("application_name", app);
+    const busy = boundedClient(url.toString());
+    let sleeping;
+    try {
+      await busy.connect();
+      sleeping = busy.query("SELECT pg_sleep(2)");
+      await new Promise((r) => setTimeout(r, 200));
+      const held = await teardownFixtures([fixture], app, 500);
+      assert.deepEqual(held, [`a fixture connection (${app}) is still open after 0.5 s, so these fixtures are left untouched: ${fixture}`], "the teardown drain: a tagged backend still running holds every drop, named");
+      assert.deepEqual(await exists(), [fixture], "the teardown drain: the held fixture was not dropped");
+    } finally { await sleeping?.catch(() => undefined); await closeBounded(busy, "the teardown drain control's busy client"); }
+  } catch (error) { failure = error; }
+  // The teardown runs whatever happened above, after the busy client's own cleanup; the control's failure stays first.
+  const teardown = await teardownFixtures([fixture], app);
+  let left = [];
+  try { left = await exists(); } catch (error) { teardown.push(`check of the drain control's fixture: ${error.message}`); }
+  if (left.length && !teardown.length) teardown.push(`the drain control's fixture is left after its drop: ${left.join(", ")}`);
+  if (failure && teardown.length) throw new CleanupError([`${failure.message}`, ...teardown], { failure });
+  if (failure) throw failure;
+  assert.deepEqual(teardown, [], "the teardown drain: once the backend is gone, the fixture is dropped");
+  assert.deepEqual(left, [], "the teardown drain: nothing is left");
   process.stdout.write("CONTROL a fixture whose tagged backend still runs is not dropped, and the failure names the tag and the fixture; once it is gone the fixture is dropped\n");
 }
 async function exactNameControlOnce() {
@@ -1110,7 +1165,8 @@ async function selfCheckInterruptControl() {
   process.stdout.write("CONTROL a quiesce self-check interrupted while it held a sleeper: the stop ended the sleeper, exit 143\n");
 }
 /**
- * A suite child whose quiesce before its kill fails: its timeout (2 s) starts the kill, the quiesce expires (300 ms
+ * A suite child whose quiesce before its kill fails: it runs the whole suite (well over 2 s, so no journey can finish
+ * first), its timeout (2 s) starts the kill, the quiesce expires (300 ms
  * deadline, every probe 1.5 s late), and the kill follows. The run must still sweep, then reject naming the quiesce.
  */
 async function childQuiesceFailureControl() {
@@ -1185,7 +1241,8 @@ async function heldFixtureControl() {
 async function unknownInventoryControl() {
   const error = await ownedHarness({ DOCDELTA_MUT_INTERRUPT: "selfcheck" }, { inventoryUnknownAfterClose: true }).then(() => undefined, (e) => e);
   assert.ok(error instanceof CleanupError, `an unknown inventory: the owner reported a failure (${error?.message ?? "it passed"})`);
-  assert.deepEqual(error.cleaned.failures, [`process group ${error.pid} is still live after SIGKILL, or its state could not be read for certain (unknown)`], "an unknown inventory: the only failure is the group it could not read");
+  // The quiesce could pause nothing (the group was unreadable), and that is named too, before the group it could not read.
+  assert.deepEqual(error.cleaned.failures, [`quiesce of process group ${error.pid} before its kill: the group could not be paused before its kill (its identity reads unknown)`, `process group ${error.pid} is still live after SIGKILL, or its state could not be read for certain (unknown)`], "an unknown inventory: the failures are the pause it could not make and the group it could not read");
   assert.equal(error.cleaned.swept, false, "an unknown inventory: no database was swept");
   const polls = error.watchPolls();
   await new Promise((r) => setTimeout(r, 300));
@@ -1240,6 +1297,19 @@ async function requiesceControl() {
   assert.ok(firstStop && control.kills.length > 0 && firstStop.at <= control.kills[0].at, "the re-quiesce: a SIGSTOP came before the owner's SIGKILL");
   assert.ok(!groupAlive(child.pid), "the re-quiesce: the copy's group is gone");
   process.stdout.write("CONTROL a quiesce that paused nothing (identity inconclusive after the leader's exit): the owner quiesced again before its kill, and cleaned up\n");
+}
+/**
+ * Run registration: an owner that never acknowledges a copy's run (the acknowledgement held back) must keep the copy
+ * from starting it. The copy fails, naming the run, with no suite child started and nothing made under the run.
+ */
+async function registrationControl() {
+  const child = await ownedHarness({ DOCDELTA_MUT_INTERRUPT: "none", DOCDELTA_MUT_ACK_MS: "1000" }, { ackHeld: true });
+  assert.equal(child.status, 1, `run registration: the copy failed\n${child.stdout}${child.stderr}`);
+  assert.equal(child.runs.length, 1, "run registration: the copy reported one run");
+  assert.match(child.stderr, new RegExp(`the owner did not acknowledge run ${child.runs[0]} within 1 s, so the run never started`), "run registration: the copy named the unacknowledged run");
+  assert.doesNotMatch(child.stdout, /^CHILD /m, "run registration: no suite child started");
+  assert.deepEqual((await harnessDatabases()).filter((n) => n.startsWith(`ddlt_${child.runs[0]}_`)), [], "run registration: nothing was made under the run");
+  process.stdout.write("CONTROL a run its owner never acknowledged: the copy never started it, and failed naming it\n");
 }
 /**
  * The readiness deadline: a copy that never reaches its first stop (it holds no line the owner waits for, and nothing
@@ -1499,6 +1569,8 @@ await heldFixtureUnknownControl();
 await stopRaceControl();
 // A copy that never reaches its owner's first stop: the readiness deadline kills it through its owner first.
 await readinessDeadlineControl();
+// A run its owner has not registered never starts.
+await registrationControl();
 // A first quiesce that paused nothing is followed by a fresh one before any kill.
 await requiesceControl();
 // A copy killed by its owner while it holds a self-check sleeper: the owner adopts the sleeper and ends it.
