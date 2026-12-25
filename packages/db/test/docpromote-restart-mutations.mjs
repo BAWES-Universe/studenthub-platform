@@ -193,6 +193,11 @@ const track = (promise) => {
   });
   return promise;
 };
+/**
+ * A control or self-check run from the top level: none starts once the harness is stopping, and each is tracked, so a stop
+ * waits for its own cleanup (the end of any sleeper it started) before it verifies and exits.
+ */
+const tracked = (fn) => { checkpoint(); return track(Promise.resolve().then(fn)); };
 async function stop(signal) {
   if (pending.stopping) return;
   pending.stopping = true;
@@ -649,7 +654,12 @@ async function earlyExitControl() {
     assert.ok(tookMs < 1_400, `early exit: it ended before its delayed probe answered (${tookMs} ms)`);
     assert.deepEqual(control.signals.filter((x) => x.at >= exitedAt), [], "early exit: no signal is sent once the child has exited");
     assert.equal(ownProcess(child.pid), false, "early exit: the exited child is no longer a process of ours to signal");
-  } finally { pending.quiesceControl = undefined; try { process.kill(child.pid, "SIGKILL"); } catch { /* gone */ } }
+  } finally {
+    pending.quiesceControl = undefined;
+    // Exit-aware: once the child has exited its pid may be reused, so only a live child of ours is signalled.
+    if (exitedAt === undefined && child.exitCode === null && child.signalCode === null && ownProcess(child.pid)) { try { process.kill(child.pid, "SIGKILL"); } catch { /* gone */ } }
+    await exited;
+  }
   process.stdout.write("CONTROL a child that exits during a delayed quiesce probe: the quiesce ended at the exit and sent nothing after it\n");
 }
 /**
@@ -659,19 +669,26 @@ async function earlyExitControl() {
 async function foreignGroupControl() {
   const foreign = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH ?? "" } });
   const own = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });
+  const live = (c) => c.exitCode === null && c.signalCode === null;
+  const foreignExit = new Promise((resolve) => foreign.once("exit", resolve)), ownExit = new Promise((resolve) => own.once("exit", resolve));
   try {
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(ownGroup(foreign.pid), false, "a foreign group is not this harness's");
     assert.equal(killGroup(foreign.pid), false, "a foreign group gets no signal");
     assert.equal(groupState(foreign.pid), "live", "the foreign group is still running");
     assert.equal(ownGroup(own.pid), true, "this harness's own detached child is its own group");
-    const ownExit = new Promise((resolve) => own.once("exit", resolve));
     assert.equal(killGroup(own.pid), true, "its own group is killed");
     await ownExit;
     for (let i = 0; i < 40 && groupAlive(own.pid); i++) await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(killGroup(own.pid), false, "a group that is gone gets no signal");
     assert.equal(ownGroup(4_194_000 + Math.floor(Math.random() * 1_000)), false, "an unknown group is not this harness's");
-  } finally { try { process.kill(-foreign.pid, "SIGKILL"); } catch { /* gone */ } try { process.kill(-own.pid, "SIGKILL"); } catch { /* gone */ } }
+  } finally {
+    // Exit-aware: a group whose leader has exited is never signalled (its id may be reused). The foreign stand-in carries
+    // no token by design, so its spawn handle, still live, is what makes it ours to end; our own group keeps the token check.
+    if (live(foreign)) { try { process.kill(-foreign.pid, "SIGKILL"); } catch { /* gone */ } }
+    if (live(own) && ownGroup(own.pid)) { try { process.kill(-own.pid, "SIGKILL"); } catch { /* gone */ } }
+    await Promise.all([foreignExit, ownExit]);
+  }
   process.stdout.write("CONTROL signals go only to this harness's own groups: a foreign, a gone and an unknown group get nothing\n");
 }
 /**
@@ -902,17 +919,17 @@ await recordWindowControl();
 await runRecordWindowControl();
 // The quiesce's deadline itself, on a real process group with a probe that answers late: it settles at the deadline
 // and sends nothing after it.
-{
+await tracked(async () => {
   const seen = await checkQuiesceDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
   process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
   const near = await checkQuiesceResumeNearDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
   process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
-}
+});
 // Late-probe control: a quiesce past its deadline sends nothing once the reap starts.
 await lateProbeControl();
 // A quiesce that its child's exit ends early, and groups this harness does not own.
-await earlyExitControl();
-await foreignGroupControl();
+await tracked(earlyExitControl);
+await tracked(foreignGroupControl);
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
