@@ -529,9 +529,9 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     if (child.pid === undefined) return;
     // A group that is gone has nothing in flight, and its id may be reused: nothing is sent to it.
     if (state(child.pid) === "gone") return;
-    // A copy whose leader exited, with live members that carry its token: kill them outright. One whose group cannot be
-    // read for certain, or holds a process that is not the copy's, is not signalled at all; the reap reports it.
-    if (exited) { if (signallable()) sendKill(); return; }
+    // A copy whose leader exited goes through the same quiesce and kill: its group is signalled only while every live
+    // member carries the copy's token (signallable). One whose group cannot be read for certain, or holds a process that
+    // is not the copy's, gets nothing from either; the reap reports it.
     // The quiesce settles by its own deadline (QUIESCE_MS), after which it sends nothing more and its probe client is
     // closed; the post-kill deadline starts only at the SIGKILL. The late-probe control sets `pending.quiesceControl`.
     const control = pending.quiesceControl;
@@ -604,7 +604,11 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
             return (await client.query({ text: "SELECT pid FROM pg_stat_activity WHERE application_name = ANY($1::text[])", values: [fixtureApps], query_timeout: left })).rows;
           };
           let rows;
-          while ((rows = await open()) !== undefined && rows.length) await new Promise((r) => setTimeout(r, Math.max(0, Math.min(50, waitUntil - Date.now()))));
+          try {
+            while ((rows = await open()) !== undefined && rows.length) await new Promise((r) => setTimeout(r, Math.max(0, Math.min(50, waitUntil - Date.now()))));
+          } catch (error) {
+            throw new Error(`the wait for the copy's fixture connection (${fixtureApps.join(", ")}) failed (${error.message}), so its fixtures are left untouched: ${fixtures.join(", ")}`);
+          }
           if (rows === undefined) throw new Error(`a fixture connection of the copy (${fixtureApps.join(", ")}) is still open after 30 s, so its fixtures are left untouched: ${fixtures.join(", ")}`);
           const there = (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[]) ORDER BY 1", [fixtures])).rows.map((r) => r.datname);
           for (const name of there) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`);
@@ -693,9 +697,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
     // Likewise the unknown-inventory control's own expected failure: the leader closed, and its group could not be read.
     // And the never-closed control's: the copy was killed, never reported its close, and nothing was swept for it.
     if (ignoreClose && failure?.message.startsWith("the copy did not exit within 10 s of SIGKILL") && cleaned.failures.length === 1 && cleaned.failures[0].includes("never reported its close")) recorded.add(error);
-    // And the unreadable-fixture-copy control's: the group it could not read, and the fixture names handed off.
-    if (inventoryUnknownAfterClose && killOnLine?.source === "^FIXTURE HELD$" && cleaned.failures.length === 2 && cleaned.failures[1].startsWith("fixtures of the copy left untouched")) recorded.add(error);
-    if (inventoryUnknownAfterClose && !failure && cleaned.failures.length === 1 && cleaned.failures[0] === `process group ${child.pid} is still live after SIGKILL, or its state could not be read for certain`) recorded.add(error);
+    // The unreadable-group controls' failures are not exempted here: they reach the stop handler's record like any
+    // other, and each control takes its own expected entries off it once it has checked them (takeOwnFailures).
     throw error;
   }
   return { ...exit, timedOut, stdout, stderr, runs: runs(), pid: child.pid, probes, mutatedAtEnd: cleaned.mutatedAtEnd, leftAtEnd: cleaned.leftAtEnd, fixturesLeft: cleaned.fixturesLeft, sleepers: cleaned.sleepers, windowHeld };
@@ -954,12 +957,13 @@ async function boundControls() {
 async function selfCheckInterruptControl() {
   const child = await ownedHarness({ RECRUIT_MUT_INTERRUPT: "selfcheck" });
   const sleepers = [...child.stdout.matchAll(/^SLEEPER (\d+)$/gm)].map((m) => Number(m[1]));
-  try {
+  {
     assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 143], `a self-check interrupted: exits 143\n${child.stdout}${child.stderr}`);
     assert.match(child.stdout, /^CLEANUP verified after SIGTERM: /m, "a self-check interrupted: the cleanup was verified");
     assert.equal(sleepers.length, 1, `a self-check interrupted: the copy announced the one sleeper it held\n${child.stdout}`);
-    assert.deepEqual(sleepers.filter(groupAlive), [], "a self-check interrupted: its sleeper is gone");
-  } finally { for (const pid of sleepers) if (groupAlive(pid)) killGroup(pid); }
+    // No fallback kill here: a sleeper still live is not known to be the copy's any more, so it is only named.
+    assert.deepEqual(sleepers.filter(groupAlive), [], `a self-check interrupted: its sleeper is gone (left: ${sleepers.filter(groupAlive).join(", ")})`);
+  }
   process.stdout.write("CONTROL a quiesce self-check interrupted while it held a sleeper: the stop ended the sleeper, exit 143\n");
 }
 /**
@@ -998,7 +1002,7 @@ async function childClosedControl() {
   const runName = `r${randomBytes(5).toString("hex")}`;
   let result;
   try {
-    const settled = suiteChild(runName, ["-e", "setInterval(() => undefined, 1000)"], process.env, 100, false);
+    const settled = track(suiteChild(runName, ["-e", "setInterval(() => undefined, 1000)"], process.env, 100, false));
     await new Promise((r) => setTimeout(r, 400));
     const pid = [...pending.children.keys()].at(-1);
     assert.ok(pid !== undefined, "a closed suite child: the stand-in is running");
@@ -1043,17 +1047,19 @@ async function unknownInventoryControl() {
   const polls = error.watchPolls();
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(error.watchPolls(), polls, "an unknown inventory: the close watch stopped when the owner was done");
+  takeOwnFailures(error, "an unknown inventory");
   process.stdout.write(`CONTROL a copy whose group cannot be read after its close: the owner reported it, swept nothing, and its close watch stopped (${polls} polls)\n`);
 }
 
 /** A copy killed while it holds a self-check sleeper (a group of its own): its owner must adopt the sleeper and end it. */
 async function heldSleeperControl() {
   const child = await ownedHarness({ RECRUIT_MUT_INTERRUPT: "hold" }, { killOnLine: /^HELD$/m });
-  try {
+  {
     assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `a held sleeper: the copy was killed by its owner\n${child.stdout}${child.stderr}`);
     assert.equal(child.sleepers.length, 1, "a held sleeper: the owner adopted the one sleeper the copy announced");
+    // No fallback kill: the owner's adoption is the only kill, and it requires the copy's token.
     assert.deepEqual(child.sleepers.filter(groupAlive), [], "a held sleeper: the sleeper is gone");
-  } finally { for (const pid of child.sleepers ?? []) if (groupAlive(pid)) killGroup(pid); }
+  }
   process.stdout.write("CONTROL a copy killed while it held a self-check sleeper: its owner adopted the sleeper and ended it\n");
 }
 /**
@@ -1066,8 +1072,16 @@ async function closedDuringQuiesceControl() {
   pending.quiesceControl = control;
   let error;
   try {
-    const owned = ownedHarness({ RECRUIT_MUT_INTERRUPT: "hold" }, { killOnLine: /^HELD$/m, inventoryUnknownAfterClose: true }).then(() => undefined, (e) => e);
-    while (!control.signals.some((s) => s.signal === "SIGSTOP")) await new Promise((r) => setTimeout(r, 10));
+    let ownerSettled = false;
+    const owned = ownedHarness({ RECRUIT_MUT_INTERRUPT: "hold" }, { killOnLine: /^HELD$/m, inventoryUnknownAfterClose: true }).then(() => undefined, (e) => e).finally(() => { ownerSettled = true; });
+    // The first stop is waited for, bounded: an owner that settles first (a copy that failed to spawn, or exited before
+    // HELD) or a 60 s deadline ends the wait with a named failure, never a poll without end.
+    const readyBy = Date.now() + 60_000;
+    while (!control.signals.some((s) => s.signal === "SIGSTOP")) {
+      if (ownerSettled) throw new Error(`a close during the quiesce: the owner settled before its first stop (${(await owned)?.message ?? "it passed"})`);
+      if (Date.now() > readyBy) throw new Error("a close during the quiesce: no first stop within 60 s");
+      await new Promise((r) => setTimeout(r, 10));
+    }
     await new Promise((r) => setTimeout(r, 300));
     process.kill(control.signals.find((s) => s.signal === "SIGSTOP").target, "SIGKILL");
     error = await owned;
@@ -1078,6 +1092,7 @@ async function closedDuringQuiesceControl() {
   assert.deepEqual(control.kills, [], "a close during the quiesce: the owner sent no SIGKILL to a group it could not confirm");
   assert.equal(error.cleaned.swept, false, "a close during the quiesce: nothing was swept");
   assert.deepEqual(error.cleaned.sleepers.filter(groupAlive), [], "a close during the quiesce: the copy's sleeper was adopted and ended");
+  takeOwnFailures(error, "a close during the quiesce");
   process.stdout.write("CONTROL a copy whose leader exited during its quiesce, its group then unreadable: nothing sent after the close, nothing swept\n");
 }
 /** A copy that never reports its close (the event is dropped): its owner must still finish, report it, sweep nothing, and settle its watch. */
@@ -1111,6 +1126,7 @@ async function heldFixtureUnknownControl() {
   const there = await withClient("the operator's fixture check", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [names])).rows.map((r) => r.datname));
   assert.deepEqual(there, names, "an unreadable fixture copy: the owner left the fixture untouched");
   await withClient("the operator's fixture drop", async (client) => { for (const name of names) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); });
+  takeOwnFailures(error, "an unreadable fixture copy");
   process.stdout.write("CONTROL a fixture copy whose group cannot be read after its kill: nothing dropped, the exact fixture names handed to the operator\n");
 }
 
@@ -1131,7 +1147,7 @@ async function exitBeforeCloseControl() {
     const control = { signals: [], kills: [] };
     pending.quiesceControl = control;
     let exitAt, result;
-    try { result = await suiteChild(newRun(), args(2_500, 100), process.env, 400, false, (at) => { exitAt = at; }); }
+    try { result = await track(suiteChild(newRun(), args(2_500, 100), process.env, 400, false, (at) => { exitAt = at; })); }
     finally { pending.quiesceControl = undefined; }
     assert.ok(exitAt !== undefined, "exit before close, timer: the child's exit was seen");
     assert.ok(result.closedAt - exitAt > 1_000, "exit before close, timer: the close came well after the exit");
@@ -1144,7 +1160,7 @@ async function exitBeforeCloseControl() {
     pending.quiesceControl = control;
     let exitAt, result, outside;
     try {
-      const running = suiteChild(newRun(), args(12_000, 60_000), process.env, 500, false, (at) => { exitAt = at; });
+      const running = track(suiteChild(newRun(), args(12_000, 60_000), process.env, 500, false, (at) => { exitAt = at; }));
       // The child is still unreaped (stopped by the quiesce), so its pid is still its own.
       outside = setTimeout(() => { for (const pid of pending.children.keys()) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } } }, 800);
       result = await running;
@@ -1159,6 +1175,15 @@ async function exitBeforeCloseControl() {
     assert.match(result.stdout, /^GRANDCHILD \d+$/m, "exit before close, in-flight quiesce: the close still collected the output");
   }
   process.stdout.write("CONTROL a suite child that exits long before its pipes close: retired at the exit, so neither its timer nor an in-flight quiesce signalled its pid afterwards\n");
+}
+
+/** Takes a control's own expected failures off the stop handler's record, requiring each to be there. */
+function takeOwnFailures(error, label) {
+  for (const entry of error.failures) {
+    const at = pending.failures.indexOf(entry);
+    assert.ok(at >= 0, `${label}: its expected failure reached the stop handler's record (${entry})`);
+    pending.failures.splice(at, 1);
+  }
 }
 
 async function main() {
@@ -1287,7 +1312,16 @@ assert.deepEqual([restored.error, restored.signal, restored.status], [undefined,
 assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} recruit CLI restart mutations killed\n`);
 }
-main().catch((error) => {
+let mainSettled = false;
+// An event loop that drains while main() is still pending (an owner or a wait that can never settle) is a failure,
+// never a silent exit 0.
+process.on("beforeExit", () => {
+  if (mainSettled || pending.stopping) return;
+  process.stderr.write("HARNESS UNSETTLED: the event loop drained with the harness's work still pending\n");
+  process.exitCode = 1;
+});
+main().then(() => { mainSettled = true; }, (error) => {
+  mainSettled = true;
   // Once stopping, the handler owns the exit; any other failure is the harness's own.
   if (pending.stopping) return;
   console.error(error);
