@@ -100,6 +100,19 @@ async function call(service: BankDetailsService | undefined, path: string, form:
 
 const hiddenFields = (html: string) => Object.fromEntries([...html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)]
   .map(([, name, value]) => [name!, value!.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")]));
+/** Raw values a review page must never carry: the IBAN in any form, its middle digits, and the server-side token's parts. */
+const REVIEW_RAW = [IBAN, "1234", "kw81 cbku", "CBKU", "mac", "Digest", "token"];
+/**
+ * The raw values a review page carries, checked with its one review reference cut out. The reference is 64 random hex
+ * digits, so a check on the whole page would fail whenever the reference happens to contain one of them (about one run
+ * in a thousand for "1234"). The reference must appear exactly once, as the hidden field's value.
+ */
+function reviewLeaks(html: string, ref: string): string[] {
+  const parts = html.split(`<input type="hidden" name="review" value="${ref}">`);
+  assert.equal(parts.length, 2, "the review reference appears exactly once, as the hidden field");
+  const rest = parts.join("");
+  return REVIEW_RAW.filter((raw) => rest.includes(raw));
+}
 const stored = (iban = IBAN) => bankDetailsValue({ bankId: BANK, iban, beneficiaryName: "Synthetic Person" });
 const MASKED = "KW81••••••••••••••••••••••0101";
 
@@ -139,7 +152,13 @@ test("C15_BANK_PAGE_FLOW review shows before and after masked, confirm saves thr
   // The page carries only an opaque review reference: the typed values and the token stay on the server.
   assert.deepEqual(Object.keys(hidden), ["review"]);
   assert.match(hidden.review!, /^[0-9a-f]{64}$/);
-  for (const raw of [IBAN, "1234", "kw81 cbku", "CBKU", "mac", "Digest", "token"]) assert.equal(review.html.includes(raw), false, `C15_BANK_PAGE_FLOW review body carries no ${raw}`);
+  assert.deepEqual(reviewLeaks(review.html, hidden.review!), [], "C15_BANK_PAGE_FLOW review body carries no raw value");
+  // Controls for that check: a reference that happens to contain "1234" still passes, and a page that leaks the IBAN's
+  // digits outside the reference still fails.
+  const forced = `1234${"a".repeat(60)}`;
+  const forcedPage = review.html.replace(`value="${hidden.review!}"`, `value="${forced}"`);
+  assert.deepEqual(reviewLeaks(forcedPage, forced), [], "C15_BANK_PAGE_FLOW a reference containing 1234 is not a leak");
+  assert.deepEqual(reviewLeaks(forcedPage.replace("</main>", "<p>0000000000001234560101</p></main>"), forced), ["1234"], "C15_BANK_PAGE_FLOW IBAN digits outside the reference are a leak");
 
   const confirm = await call(x.service, "/profile/bank/confirm", hidden);
   assert.equal(confirm.status, 303);
