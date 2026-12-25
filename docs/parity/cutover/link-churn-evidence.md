@@ -58,6 +58,8 @@ These were sent to the importer lane as gaps, not fixed here.
 `packages/db/test/import-link-churn-mutations.mjs` is a renamed copy of the signal-safe harness in `import-doc-delta-mutations.mjs`: prefix `lchn`, run env `LINK_CHURN_RUN`, control env `LINKCHURN_MUT_*`. Its own parts are the built modules, the suite, the journeys, the setup control and the mutants. The contact promotion is mutated where the CLI loads it, `packages/db/dist/import/person-contact-promotion.js`, through `@studenthub/db/import`.
 
 Cleanup takes positive ownership, never a prefix:
+
+- A deliberate kill (an owner's kill of a copy, a suite child's timeout, a stop) first pauses the target and waits for its runs' tagged admin connection (`<prefix>admin`) to finish any statement. It lets the target run for 25 ms at a time until every committed CREATE has its record, and only then sends SIGKILL (`quiesceGroup` in `helpers/run-database-ledger.mjs`). If a CREATE committed while its run never got the acknowledgement, its database is left untouched and named, and the ledger directory is kept for an operator, who drops it by that exact name once no run can still be creating it.
 - The harness runs only against a disposable test target: the loopback binding attested in `TEST_DISPOSABLE_DATABASE_URL`, or the hosted Platform CI scratch service. This is the fixture reset's rule (`helpers/pay-aware-fixture-reset`).
 - Before each CREATE, the suite appends `INTENT <name>` to its run's ledger (`LINK_CHURN_LEDGER`, a file in a directory the outermost harness makes). Right after the commit, it appends `CREATED <name>`.
 - A sweep drops exactly the recorded, well-formed names of its own run, quoted as identifiers.
