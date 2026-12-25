@@ -269,7 +269,7 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow, { closeAfterExi
       } catch (error) { pending.failures.push(`quiesce of the suite child of run ${runName} before its kill: ${error.message}`); }
       finally {
         if (pending.quiesceControl) pending.quiesceControl.killedAt ??= Date.now();
-        if (ours()) { try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+        if (ours()) { pending.quiesceControl?.kills?.push({ pid: child.pid, at: Date.now() }); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
       }
     })();
     if (child.pid !== undefined) pending.children.set(child.pid, kill);
@@ -710,6 +710,30 @@ async function delayedCloseControl() {
   assert.ok(tookMs < 2_000, `delayed close: the result settled at its close bound, not at the pipes' close (${tookMs} ms)`);
   assert.deepEqual([control.signals, control.killedAt], [[], undefined], "delayed close: nothing was sent to the exited child's pid");
   process.stdout.write(`CONTROL a suite child whose output stays open after its exit: settled unclosed at its close bound in ${tookMs} ms, nothing signalled\n`);
+  // An in-flight quiesce: the 500 ms timeout starts it (its probes answer only after 1.5 s), the child is killed from
+  // outside at 800 ms while a probe is pending (as the OOM killer would), and a grandchild holds the pipes for 3 s. The
+  // quiesce ends at the exit, nothing (its signals or the final SIGKILL) reaches the pid after it, and the close, when it
+  // comes, still collects the output.
+  {
+    const held = ["-e", `const { spawn } = require("node:child_process"); const g = spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); g.unref(); process.stdout.write("GRANDCHILD " + g.pid + "\\n"); setInterval(() => undefined, 1000);`];
+    const inflight = { deadlineMs: 10_000, probeDelayMs: 1_500, signals: [], kills: [] };
+    pending.quiesceControl = inflight;
+    let exitAt, outside, closed;
+    try {
+      const running = suiteChild("rclose00001", held, { ...process.env }, 500, false, { onExit: (at) => { exitAt = at; } });
+      outside = setTimeout(() => { for (const pid of pending.children.keys()) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } } }, 800);
+      closed = await running;
+    } finally { clearTimeout(outside); pending.quiesceControl = undefined; }
+    const g = Number(/^GRANDCHILD (\d+)$/m.exec(closed.stdout)?.[1]);
+    for (let i = 0; i < 60 && g && groupAlive(g); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(exitAt !== undefined, "in-flight quiesce: the child's exit was seen");
+    assert.ok(inflight.signals.some((x) => x.signal === "SIGSTOP" && x.at < exitAt), "in-flight quiesce: the quiesce had stopped the child before its exit");
+    assert.deepEqual(inflight.signals.filter((x) => x.at >= exitAt), [], "in-flight quiesce: the quiesce sent nothing after the exit");
+    assert.deepEqual(inflight.kills, [], "in-flight quiesce: no final SIGKILL went to the released pid");
+    assert.deepEqual([closed.signal, closed.unclosed], ["SIGKILL", false], "in-flight quiesce: the outside kill ended the child, and the close still came");
+    assert.match(closed.stdout, /^GRANDCHILD \d+$/m, "in-flight quiesce: the close still collected the output");
+    process.stdout.write("CONTROL a suite child killed from outside during an in-flight quiesce, its pipes held: retired at the exit, nothing signalled after it, output collected\n");
+  }
 }
 /**
  * Foreign-group control: a process group this harness did not start (no token: a detached process with a bare
