@@ -416,17 +416,36 @@ test("X4_DRILL_RECONCILE recovery removes only what carries the run's own eviden
   }
 });
 
+/**
+ * One sampled session for X4_DRILL_RUN_NAMED, as `<where>|<application name>`, or undefined for a backend that has not
+ * finished its startup. PostgreSQL publishes a new backend in pg_stat_activity (pgstat_bestart) with its database set and
+ * an empty application_name, and reports the startup packet's application_name in a second write right after; its
+ * state stays NULL until it first reports activity, at the end of its startup. A sample that lands between those writes
+ * sees a session the drill named as unnamed, so such a row says nothing about its name and is left out. Every session
+ * that has started (any state) is judged strictly: an unnamed one that runs anything is seen with a state.
+ */
+function sampledSession(row: { datname: string; app: string; state: string | null }, names: { scratch: string; source: string }): string | undefined {
+  if (row.state === null) return undefined;
+  return `${row.datname === names.scratch ? "scratch" : row.datname === names.source ? "source" : "server"}|${row.app}`;
+}
+
 test("X4_DRILL_RUN_NAMED every session of a run carries the run's name, even when the source URL names another application, and the reused restore check is named too", async () => {
   const name = scratch("named");
   const source = decodeURIComponent(new URL(db!.url).pathname.slice(1));
+  // The classification itself: a backend still in its startup (state NULL, its name not yet reported) is left out, and
+  // a started session with no name is kept, so the check below stays strict for everything that has started.
+  assert.equal(sampledSession({ datname: name, app: "", state: null }, { scratch: name, source }), undefined, "a backend still in its startup is not judged by its name");
+  for (const state of ["idle", "active", "idle in transaction"]) {
+    assert.equal(sampledSession({ datname: name, app: "", state }, { scratch: name, source }), "scratch|", `an unnamed session that has started (${state}) is kept`);
+  }
   const foreign = new URL(db!.url); foreign.searchParams.set("application_name", "x4_foreign_name");
   const seen = new Set<string>();
   let sampling = true;
   const sampler = (async () => {
     while (sampling) {
-      const { rows } = await admin.query<{ datname: string; app: string }>(
-        "SELECT datname, application_name AS app FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname = ANY($1::text[])", [[source, name, "postgres"]]);
-      for (const row of rows) seen.add(`${row.datname === name ? "scratch" : row.datname === source ? "source" : "server"}|${row.app}`);
+      const { rows } = await admin.query<{ datname: string; app: string; state: string | null }>(
+        "SELECT datname, application_name AS app, state FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname = ANY($1::text[])", [[source, name, "postgres"]]);
+      for (const row of rows) { const session = sampledSession(row, { scratch: name, source }); if (session !== undefined) seen.add(session); }
       await new Promise((resolve) => setTimeout(resolve, 2));
     }
   })();
