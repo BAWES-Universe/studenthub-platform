@@ -100,11 +100,12 @@ function signalGroup(pid, signal) { try { process.kill(-pid, signal); } catch (e
  * `pid` is a process group, a list of them, or a function that returns the live ones; it, `prefixes()` and `ledgers()`
  * are read afresh each round, since the group may start a run or record a database while it runs. With no live group
  * there is nothing in flight, and it returns at once. Throws if `rounds` pass, or a tagged statement is still running
- * after `busyMs`; the group is left stopped either way, and the caller kills it.
+ * after `busyMs`; the group is left stopped either way, and the caller kills it. `processes: true` signals each pid as one
+ * process rather than as a group (for a child that shares its parent's group).
  */
-export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 200, runMs = 25, busyMs = 30_000 }) {
+export async function quiesceGroup(pid, client, { prefixes, ledgers, rounds = 200, runMs = 25, busyMs = 30_000, processes = false }) {
   const groups = typeof pid === "function" ? pid : () => [pid].flat();
-  const signalAll = (signal) => { for (const group of groups()) signalGroup(group, signal); };
+  const signalAll = (signal) => { for (const group of groups()) signalGroup(processes ? -group : group, signal); };
   if (typeof pid === "function" && !groups().length) return 0;
   signalAll("SIGSTOP");
   for (let round = 0; round < rounds; round++) {
