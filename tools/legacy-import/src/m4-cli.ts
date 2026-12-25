@@ -2782,8 +2782,8 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   const changed: { legacyId: string; kind: string }[] = [], gone: { legacyId: string; kind: string }[] = [];
   // A moved row names its destination by group: each digest's sorted legacy ids (those now selecting the file) are listed
   // once in `movedTo`, however many earlier promotions point at them.
-  // `own` marks a copy whose candidate was relinked while its slot now holds other bytes: the earlier file is selected
-  // nowhere, so its destination is its own legacy id.
+  // `own` marks a copy whose candidate was relinked (its bytes unchanged, or its slot now holding other bytes): its
+  // destination is its own legacy id alone, never the digest's other selections.
   const moved: { legacyId: string; kind: string; sha256: string; own?: true }[] = [];
   if (ended && !bounded) {
     let promoted: Awaited<ReturnType<WriteTarget["promotedDocuments"]>>;
@@ -2798,7 +2798,8 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       const relinked = p.linkedTo != null && p.linkedTo !== p.principalId;
       if (!now && selectedElsewhere) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
       // The same legacy id and file, held for another person or linked to another person: legacy relinked its candidate.
-      else if (now && now.sha256 === p.sha256 && (held.has(tuple(p.legacyId, p.kind)) || relinked)) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
+      // A relink's destination is that candidate alone, kept apart from any other legacy id that selects the same digest.
+      else if (now && now.sha256 === p.sha256 && (held.has(tuple(p.legacyId, p.kind)) || relinked)) moved.push(relinked ? { legacyId: p.legacyId, kind: p.kind, sha256: p.sha256, own: true } : { legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
       else if (!now) gone.push({ legacyId: p.legacyId, kind: p.kind });
       else if (now.sha256 !== p.sha256) {
         changed.push({ legacyId: p.legacyId, kind: p.kind });
