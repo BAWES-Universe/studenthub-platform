@@ -72,6 +72,8 @@ export class DocumentPromotionError extends Error {
 const LEGACY_ID = /^[1-9][0-9]{0,17}$/;
 /** The per-owner store's owner id format (r2-storage checkOwner): only such a person can hold candidate documents. */
 const PRINCIPAL = /^[A-Za-z0-9_-]{1,128}$/;
+/** Whether the document store can own documents for this principal id (otherwise a promotion answers `ineligible`). */
+export const ownablePrincipal = (principalId: string): boolean => PRINCIPAL.test(principalId);
 const ORG = /^[A-Za-z0-9_-]{1,128}$/;
 const GENERATION = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -138,7 +140,7 @@ export class LegacyDocumentPromotion {
     if (typeof principalId !== 'string' || !UUID.test(binding.acceptedCopy) || !UUID.test(binding.invocation)) throw new DocumentPromotionError();
     // A real principal whose id the document store cannot own (for example one with '@' or '.') is
     // reported, not a failure: the walk goes on past it.
-    if (!PRINCIPAL.test(principalId)) return 'ineligible';
+    if (!ownablePrincipal(principalId)) return 'ineligible';
     checkStaged(staged);
     if (!Buffer.isBuffer(bytes) || bytes.length !== staged.size || sha(bytes) !== staged.sha256) throw new DocumentPromotionError();
     try { validateCandidateContent(staged.kind, staged.mime, bytes); } catch { throw new DocumentPromotionError(); }
@@ -174,9 +176,14 @@ export class LegacyDocumentPromotion {
 }
 
 // One file, one person: under a lock keyed by the digest (held to this transaction's end), whether
-// the ledger already has these bytes promoted to anyone else. One index probe (0666).
+// the ledger already has these bytes promoted to anyone else. One index probe (0666). The probe must
+// see a promotion committed while this transaction waited on the lock, which only READ COMMITTED gives
+// (a REPEATABLE READ or SERIALIZABLE snapshot was taken at the transaction's first statement, before
+// the wait). A session configured otherwise fails closed: nothing is promoted or recorded.
 async function promotedToOther(sql: PartitionSql, principalId: string, sha256: string): Promise<boolean> {
-  await sql.query("SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))", [sha256]);
+  const { rows } = await sql.query(`SELECT current_setting('transaction_isolation') AS level
+     FROM (SELECT pg_advisory_xact_lock(hashtextextended('legacy-document-digest:' || $1, 0))) AS locked`, [sha256]);
+  if (rows[0]?.level !== 'read committed') throw new DocumentPromotionError();
   return (await sql.query(`SELECT 1 FROM legacy_document_promotions
      WHERE sha256 = $1 AND outcome = 'promoted' AND principal_id <> $2 LIMIT 1`, [sha256, principalId])).rowCount === 1;
 }
