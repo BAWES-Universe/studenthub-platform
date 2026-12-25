@@ -196,19 +196,26 @@ function run(pattern, options) { return track(runOnce(pattern, options)); }
  * One suite child, in this process's own group (so an owner that kills this harness's group kills it too), with the
  * result shape of spawnSync. Its one deliberate kill (the timeout, or a stop of this harness) first brings it to a point
  * where every database its run made is recorded (quiesceGroup, signalling the child alone), then SIGKILLs it.
+ * The child is retired at `exit`, not at `close`: Node reaps it there, and `close` can come much later while a process
+ * that inherited its stdio holds the pipes open. From `exit` on its pid may be reused, so the timer is cleared, a stop no
+ * longer reaches it, an in-flight quiesce reads no pid and ends at once (`until`), and no final SIGKILL is sent. `close`
+ * only collects the output; one that does not come within CLOSE_AFTER_EXIT_MS of the exit is named (`unclosed`) and
+ * fails the run. A failed spawn has no `exit`, so its `close` still settles the run. `onExit` is for the controls only.
  */
-function suiteChild(runName, args, env, timeoutMs, killInWindow) {
+const CLOSE_AFTER_EXIT_MS = 30_000;
+function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
   return new Promise((resolve) => {
     const held = [];
     const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", spawnError, timedOut = false, killing, closed = false, quiesceFailure, onClosed;
-    // Settled at the child's close: from then on its pid may belong to another process, so nothing is sent to it.
-    const gone = new Promise((r) => { onClosed = r; });
+    let stdout = "", stderr = "", spawnError, timedOut = false, killing, exited = false, exitStatus, exitSignal, exitAt, settled = false, closeBound, quiesceFailure, onExited;
+    // Settled at the child's exit: from then on its pid may belong to another process, so nothing is sent to it.
+    const gone = new Promise((r) => { onExited = r; });
+    const live = () => !exited && child.pid !== undefined;
     const kill = () => killing ??= (async () => {
-      if (closed) return;
+      if (!live()) return;
       const control = pending.quiesceControl;
       try {
-        await quiesceGroup(() => (closed ? [] : [child.pid]), async () => { const client = boundedClient(); await client.connect(); return client; }, {
+        await quiesceGroup(() => (live() ? [child.pid] : []), async () => { const client = boundedClient(); await client.connect(); return client; }, {
           processes: true,
           until: gone,
           deadlineMs: control?.deadlineMs ?? QUIESCE_MS,
@@ -220,8 +227,8 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow) {
       } catch (error) { quiesceFailure = `quiesce of the suite child of run ${runName} before its kill: ${error.message}`; }
       finally {
         if (control) control.killedAt ??= Date.now();
-        // A child that closed meanwhile was already reaped: its pid is not ours to signal any more.
-        if (!closed) { control?.signals.push({ signal: "SIGKILL", at: Date.now() }); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+        // A child that exited meanwhile was already reaped: its pid is not ours to signal any more.
+        if (live()) { control?.kills?.push({ signal: "SIGKILL", at: Date.now() }); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
       }
     })();
     if (child.pid !== undefined) pending.children.set(child.pid, kill);
@@ -230,7 +237,7 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow) {
     const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
     // The record-window control: kill once a database exists for an intent with no CREATED record yet.
     if (killInWindow) void (async () => {
-      while (!killing && child.exitCode === null && child.signalCode === null) {
+      while (!killing && !exited) {
         const intents = readLedger(runName).uncommitted;
         if (intents.length) held.push(...await withClient("the record-window watch", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname)));
         if (held.length) { timedOut = true; void kill(); break; }
@@ -238,14 +245,26 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow) {
       }
     })().catch((error) => { pending.failures.push(`the record-window watch of run ${runName}: ${error.message}`); });
     child.on("error", (error) => { spawnError = error; });
-    child.on("close", (status, signal) => {
-      closed = true;
-      onClosed();
+    // A kill under way settles first (it ends at the exit), so a quiesce failure is part of the result, never lost.
+    const finish = (unclosed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(closeBound);
+      void Promise.resolve(killing).then(() => resolve({ status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, exitAt, closedAt: Date.now(), quiesceFailure, unclosed,
+        error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
+    };
+    child.on("exit", (status, signal) => {
+      exited = true;
+      exitStatus = status; exitSignal = signal; exitAt = Date.now();
+      onExited();
       clearTimeout(timer);
       pending.children.delete(child.pid);
-      // A kill under way settles first (it ends at once now), so a quiesce failure is part of the result, never lost.
-      void Promise.resolve(killing).then(() => resolve({ status, signal, stdout, stderr, held, closedAt: Date.now(), quiesceFailure,
-        error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
+      onExit?.(exitAt);
+      closeBound = setTimeout(() => finish(true), CLOSE_AFTER_EXIT_MS);
+    });
+    child.on("close", (status, signal) => {
+      if (!exited) { exitStatus = status; exitSignal = signal; clearTimeout(timer); pending.children.delete(child.pid); onExited(); }
+      finish(false);
     });
   });
 }
@@ -267,6 +286,7 @@ async function runOnce(pattern, { killInWindow = false, timeoutMs = 300_000, exp
     // The sweep always runs; its failure is named and raised (and recorded by track), never swallowed. A failed quiesce
     // before the suite child's kill fails the run too, after the sweep: the kill may have landed in a record window.
     const failures = result?.quiesceFailure ? [result.quiesceFailure] : [];
+    if (result?.unclosed) failures.push(`the suite child of run ${runName} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
     try {
       await dropRunDatabases(runName);
       // The control's failure comes after the sweep's own awaits, as a real failure would, so a pending signal has had its turn.
@@ -973,7 +993,7 @@ async function childQuiesceFailureControl() {
  */
 async function childClosedControl() {
   checkpoint();
-  const control = { deadlineMs: 10_000, probeDelayMs: 2_000, signals: [] };
+  const control = { deadlineMs: 10_000, probeDelayMs: 2_000, signals: [], kills: [] };
   pending.quiesceControl = control;
   const runName = `r${randomBytes(5).toString("hex")}`;
   let result;
@@ -990,7 +1010,8 @@ async function childClosedControl() {
   await new Promise((r) => setTimeout(r, 2_500));
   assert.equal(result.quiesceFailure, undefined, `a closed suite child: its quiesce ended without a failure (${result.quiesceFailure})`);
   assert.deepEqual(control.signals.map((s) => s.signal), ["SIGSTOP"], `a closed suite child: only the first stop was sent (${control.signals.map((s) => s.signal).join(", ")})`);
-  assert.deepEqual(control.signals.filter((s) => s.at > result.closedAt), [], "a closed suite child: nothing was sent after the close");
+  assert.deepEqual(control.signals.filter((s) => s.at > result.exitAt), [], "a closed suite child: nothing was sent after the exit");
+  assert.deepEqual(control.kills, [], "a closed suite child: no final SIGKILL went to its pid");
   process.stdout.write("CONTROL a suite child that closed while its quiesce was under way: the kill ended at the close, nothing sent to its pid after\n");
 }
 /**
@@ -1093,6 +1114,53 @@ async function heldFixtureUnknownControl() {
   process.stdout.write("CONTROL a fixture copy whose group cannot be read after its kill: nothing dropped, the exact fixture names handed to the operator\n");
 }
 
+/**
+ * Exit-before-close controls: a suite child starts a detached grandchild that shares its stdout and stderr, then ends,
+ * so Node reports its `exit` long before its `close`. The child is retired at the exit: from then on nothing may signal
+ * its pid. Two ways in:
+ * - the timer: the child exits at 100 ms, before its 400 ms timeout, while the grandchild holds the pipes for 2.5 s;
+ * - an in-flight quiesce: a 500 ms timeout starts it (probes 1.5 s late), the child is killed from outside at 800 ms
+ *   while a probe is pending, and the grandchild holds the pipes for 12 s.
+ * In both, no quiesce signal and no final SIGKILL may follow the exit, and the close, when it comes, collects the output.
+ */
+async function exitBeforeCloseControl() {
+  checkpoint();
+  const args = (holdMs, exitMs) => ["-e", `const { spawn } = require("node:child_process"); const g = spawn(process.execPath, ["-e", "setTimeout(() => {}, ${holdMs})"], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); g.unref(); process.stdout.write("GRANDCHILD " + g.pid + "\\n"); setTimeout(() => process.exit(0), ${exitMs});`];
+  const newRun = () => `r${randomBytes(5).toString("hex")}`;
+  {
+    const control = { signals: [], kills: [] };
+    pending.quiesceControl = control;
+    let exitAt, result;
+    try { result = await suiteChild(newRun(), args(2_500, 100), process.env, 400, false, (at) => { exitAt = at; }); }
+    finally { pending.quiesceControl = undefined; }
+    assert.ok(exitAt !== undefined, "exit before close, timer: the child's exit was seen");
+    assert.ok(result.closedAt - exitAt > 1_000, "exit before close, timer: the close came well after the exit");
+    assert.match(result.stdout, /^GRANDCHILD \d+$/m, "exit before close, timer: the close still collected the output");
+    assert.deepEqual([result.error, result.status, result.unclosed], [undefined, 0, false], "exit before close, timer: the timeout never fired after the exit");
+    assert.deepEqual([control.signals, control.kills], [[], []], "exit before close, timer: nothing was sent to the child's pid");
+  }
+  {
+    const control = { deadlineMs: 10_000, probeDelayMs: 1_500, signals: [], kills: [] };
+    pending.quiesceControl = control;
+    let exitAt, result, outside;
+    try {
+      const running = suiteChild(newRun(), args(12_000, 60_000), process.env, 500, false, (at) => { exitAt = at; });
+      // The child is still unreaped (stopped by the quiesce), so its pid is still its own.
+      outside = setTimeout(() => { for (const pid of pending.children.keys()) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } } }, 800);
+      result = await running;
+    } finally { clearTimeout(outside); pending.quiesceControl = undefined; }
+    assert.ok(exitAt !== undefined, "exit before close, in-flight quiesce: the child's exit was seen");
+    assert.ok(control.signals.some((x) => x.signal === "SIGSTOP"), "exit before close, in-flight quiesce: the quiesce had started");
+    assert.ok(control.killedAt !== undefined && control.killedAt - exitAt < 500, "exit before close, in-flight quiesce: the quiesce ended at the exit");
+    assert.deepEqual(control.signals.filter((x) => x.at >= exitAt), [], "exit before close, in-flight quiesce: the quiesce sent nothing after the exit");
+    assert.deepEqual(control.kills, [], "exit before close, in-flight quiesce: no final SIGKILL went to the released pid");
+    assert.deepEqual([result.signal, result.unclosed], ["SIGKILL", false], "exit before close, in-flight quiesce: the outside kill ended the child, and the close still came");
+    assert.ok(result.closedAt - exitAt > 5_000, "exit before close, in-flight quiesce: the close came long after the exit");
+    assert.match(result.stdout, /^GRANDCHILD \d+$/m, "exit before close, in-flight quiesce: the close still collected the output");
+  }
+  process.stdout.write("CONTROL a suite child that exits long before its pipes close: retired at the exit, so neither its timer nor an in-flight quiesce signalled its pid afterwards\n");
+}
+
 async function main() {
 if (INTERRUPT) {
   assert.ok(["write", "child", "none", "full", "fixture1", "fixture2", "selfcheck", "hold"].includes(INTERRUPT), `RECRUIT_MUT_INTERRUPT must be write, child, none, full, fixture1, fixture2, selfcheck or hold, not ${INTERRUPT}`);
@@ -1152,6 +1220,8 @@ await selfCheckInterruptControl();
 await childQuiesceFailureControl();
 // A suite child that closes while its quiesce is under way: no signal reaches its pid after the close.
 await childClosedControl();
+// A suite child that exits long before its pipes close: retired at the exit, by its timer and in an in-flight quiesce.
+await exitBeforeCloseControl();
 // Late-probe control: a quiesce past its deadline sends nothing once the reap starts.
 await lateProbeControl();
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
