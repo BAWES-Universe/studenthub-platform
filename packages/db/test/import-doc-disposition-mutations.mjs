@@ -156,6 +156,39 @@ async function withClient(label, work) {
   return result;
 }
 const pending = { quiesceControl: undefined, children: new Map(), stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set(), fixtures: new Set() };
+/**
+ * Process identity, so that no signal reaches a process this harness did not start (a pid or pgid reused after its
+ * child exited): every process this harness starts carries its token in DOCDISP_MUT_OWNER_TOKENS (inherited by descendants, and
+ * extended by each nested copy with its own), and every signal is sent only after its target is checked against it.
+ */
+const OWNER_TOKEN = randomBytes(8).toString("hex");
+process.env.DOCDISP_MUT_OWNER_TOKENS = [process.env.DOCDISP_MUT_OWNER_TOKENS, OWNER_TOKEN].filter(Boolean).join(",");
+/** Whether a process carries this harness's token (an unreadable environment does not). */
+function carriesToken(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/environ`, "latin1").split("\0").some((kv) => kv.startsWith("DOCDISP_MUT_OWNER_TOKENS=") && kv.slice(25).split(",").includes(OWNER_TOKEN));
+  } catch { return false; }
+}
+/** A process's state and process group from /proc, or undefined once it is gone or unreadable. */
+function procInfo(text) {
+  const close = text?.lastIndexOf(")");
+  if (!text || close === undefined || close < 0) return undefined;
+  const [state, , pgrp] = text.slice(close + 2).split(" ");
+  return { pid: Number(text.slice(0, text.indexOf(" "))), state, pgrp: Number(pgrp) };
+}
+/** A live (not zombie) process this harness started. */
+function ownProcess(pid) {
+  let text;
+  try { text = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { return false; }
+  const info = procInfo(text);
+  return info !== undefined && info.state !== "Z" && carriesToken(pid);
+}
+/** Whether a process group may be signalled: it has live members, and every one carries this harness's token. */
+function ownGroup(pgid, stats = procStats) {
+  let members;
+  try { members = stats().map(procInfo).filter((m) => m && m.pgrp === pgid && m.state !== "Z"); } catch { return false; }
+  return members.length > 0 && members.every((m) => carriesToken(m.pid));
+}
 class Stopped extends Error {}
 /** One or more cleanup steps that failed, each named. */
 class CleanupError extends Error { constructor(failures, detail = {}) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; Object.assign(this, detail); } }
@@ -216,12 +249,17 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow) {
   return new Promise((resolve) => {
     const held = [];
     const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", spawnError, timedOut = false, killing;
+    let stdout = "", stderr = "", spawnError, timedOut = false, killing, exited = false;
+    // The child's exit ends any quiesce at once: nothing is signalled or probed for it after that (its pid may be reused).
+    const exit = new Promise((resolve) => child.once("exit", () => { exited = true; resolve(); }));
+    const ours = () => !exited && child.pid !== undefined && ownProcess(child.pid);
     const kill = () => killing ??= (async () => {
+      if (!ours()) return;
       try {
         const control = pending.quiesceControl;
-        await quiesceGroup(child.pid, async () => { const client = boundedClient(); await client.connect(); return client; }, {
+        await quiesceGroup(() => (ours() ? [child.pid] : []), async () => { const client = boundedClient(); await client.connect(); return client; }, {
           processes: true,
+          until: exit,
           deadlineMs: control?.deadlineMs ?? QUIESCE_MS,
           probeDelayMs: control?.probeDelayMs,
           onSignal: control ? (signal) => control.signals.push({ signal, at: Date.now() }) : undefined,
@@ -229,7 +267,10 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow) {
           ledgers: () => [readLedger(runName)],
         });
       } catch (error) { pending.failures.push(`quiesce of the suite child of run ${runName} before its kill: ${error.message}`); }
-      finally { if (pending.quiesceControl) pending.quiesceControl.killedAt ??= Date.now(); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+      finally {
+        if (pending.quiesceControl) pending.quiesceControl.killedAt ??= Date.now();
+        if (ours()) { try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+      }
     })();
     if (child.pid !== undefined) pending.children.set(child.pid, kill);
     child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
@@ -245,11 +286,13 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow) {
       }
     })().catch((error) => { pending.failures.push(`the record-window watch of run ${runName}: ${error.message}`); });
     child.on("error", (error) => { spawnError = error; });
-    child.on("close", (status, signal) => {
+    child.on("close", (status, signal) => void (async () => {
       clearTimeout(timer);
+      // A kill in flight settles before the run reports its child closed, so no sweep starts beside it.
+      await killing;
       pending.children.delete(child.pid);
       resolve({ status, signal, stdout, stderr, held, error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) });
-    });
+    })());
   });
 }
 async function runOnce(pattern, { killInWindow = false } = {}) {
@@ -384,7 +427,12 @@ function procStats() {
 const groupAlive = (pid) => groupState(pid) !== "gone";
 /** The bound on an owner's quiesce of a copy before its kill, apart from the 10 s the copy then has to exit. */
 const QUIESCE_MS = 45_000;
-function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+/** SIGKILLs a process group only when it is this harness's own (`ownGroup`): a gone, unknown or foreign group gets nothing. */
+function killGroup(pid) {
+  if (!ownGroup(pid)) return false;
+  try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+  return true;
+}
 /**
  * Runs a copy of this harness that this process owns whole:
  * - its process group: the copy is started detached, as the leader of a group of its own, and the suite child it starts
@@ -413,6 +461,8 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   const released = new Promise((resolve) => { releaseWatch = resolve; });
   pending.releases.add(releaseWatch);
   const closing = new Promise((resolve) => child.on("close", (status, signal) => { closed = true; resolve({ status, signal }); }));
+  // The copy's own exit ends any quiesce at once; its group is signalled after that only if `ownGroup` still holds.
+  const copyExit = new Promise((resolve) => child.once("exit", resolve));
   child.on("error", () => undefined); // a failed spawn still emits close, and its error is the exit below
   // Every deliberate kill goes through one path: stop the group, bring it to a point where nothing its runs made is left
   // unrecorded (quiesceGroup), then SIGKILL it. A kill that skipped this could land between a CREATE's commit and its
@@ -420,13 +470,15 @@ async function ownedHarnessOnce(env, timeoutMs, killMidSuite, probeFails, probeS
   let killing, quiesceFailure;
   const killOwned = () => killing ??= (async () => {
     if (child.pid === undefined) return;
-    // A copy that already exited has nothing in flight; there is nothing to stop.
-    if (closed || !groupAlive(child.pid)) return killGroup(child.pid);
+    // A copy that already exited, or a group with no member of ours, is not quiesced; any member of ours left is killed,
+    // and nothing is sent to a group that is gone, unknown or foreign (killGroup checks).
+    if (closed || !ownGroup(child.pid)) return void killGroup(child.pid);
     // The quiesce settles by its own deadline (QUIESCE_MS), after which it sends nothing more and its probe client is
     // closed; the post-kill deadline starts only at the SIGKILL. The late-probe control sets `pending.quiesceControl`.
     const control = pending.quiesceControl;
     try {
-      await quiesceGroup(child.pid, async () => { const client = boundedClient(); await client.connect(); return client; }, {
+      await quiesceGroup(() => (ownGroup(child.pid) ? [child.pid] : []), async () => { const client = boundedClient(); await client.connect(); return client; }, {
+        until: copyExit,
         deadlineMs: control?.deadlineMs ?? QUIESCE_MS,
         probeDelayMs: control?.probeDelayMs,
         onSignal: control ? (signal) => control.signals.push({ signal, at: Date.now() }) : undefined,
@@ -583,6 +635,57 @@ async function observationControl() {
   process.stdout.write("CONTROL an observation that throws mid-suite: process group gone, module restored, runs swept by the owner\n");
 }
 
+/**
+ * Early-exit control: a suite child's quiesce whose probes answer only after 1.5 s, while the child exits (killed from
+ * outside) 300 ms in. The quiesce must end at the exit, send nothing after it, and the run must not report the child
+ * closed before that kill path has settled.
+ */
+async function earlyExitControl() {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: "ignore" });
+  const control = { deadlineMs: 10_000, probeDelayMs: 1_500, signals: [] };
+  pending.quiesceControl = control;
+  let exitedAt;
+  const exited = new Promise((resolve) => child.once("exit", () => { exitedAt = Date.now(); resolve(); }));
+  try {
+    const started = Date.now();
+    const settled = quiesceGroup(() => (exitedAt === undefined && ownProcess(child.pid) ? [child.pid] : []), async () => { const client = boundedClient(); await client.connect(); return client; }, {
+      processes: true, until: exited, deadlineMs: control.deadlineMs, probeDelayMs: control.probeDelayMs,
+      onSignal: (signal) => control.signals.push({ signal, at: Date.now() }),
+      prefixes: () => [`ddsp_rnone0000000_`], ledgers: () => [],
+    });
+    setTimeout(() => process.kill(child.pid, "SIGKILL"), 300);
+    const outcome = await settled;
+    const tookMs = Date.now() - started;
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.equal(outcome, "cancelled", "early exit: the quiesce ends at the child's exit");
+    assert.ok(tookMs < 1_400, `early exit: it ended before its delayed probe answered (${tookMs} ms)`);
+    assert.deepEqual(control.signals.filter((x) => x.at >= exitedAt), [], "early exit: no signal is sent once the child has exited");
+    assert.equal(ownProcess(child.pid), false, "early exit: the exited child is no longer a process of ours to signal");
+  } finally { pending.quiesceControl = undefined; try { process.kill(child.pid, "SIGKILL"); } catch { /* gone */ } }
+  process.stdout.write("CONTROL a child that exits during a delayed quiesce probe: the quiesce ended at the exit and sent nothing after it\n");
+}
+/**
+ * Foreign-group control: a process group this harness did not start (no token: a detached process with a bare
+ * environment), and a group that is gone, are never signalled; this harness's own group is.
+ */
+async function foreignGroupControl() {
+  const foreign = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH ?? "" } });
+  const own = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(ownGroup(foreign.pid), false, "a foreign group is not this harness's");
+    assert.equal(killGroup(foreign.pid), false, "a foreign group gets no signal");
+    assert.equal(groupState(foreign.pid), "live", "the foreign group is still running");
+    assert.equal(ownGroup(own.pid), true, "this harness's own detached child is its own group");
+    const ownExit = new Promise((resolve) => own.once("exit", resolve));
+    assert.equal(killGroup(own.pid), true, "its own group is killed");
+    await ownExit;
+    for (let i = 0; i < 40 && groupAlive(own.pid); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(killGroup(own.pid), false, "a group that is gone gets no signal");
+    assert.equal(ownGroup(4_194_000 + Math.floor(Math.random() * 1_000)), false, "an unknown group is not this harness's");
+  } finally { try { process.kill(-foreign.pid, "SIGKILL"); } catch { /* gone */ } try { process.kill(-own.pid, "SIGKILL"); } catch { /* gone */ } }
+  process.stdout.write("CONTROL signals go only to this harness's own groups: a foreign, a gone and an unknown group get nothing\n");
+}
 /**
  * Late-probe control: the owner's quiesce of a copy it kills mid-suite has a short deadline (300 ms), and each of its
  * probes answers only after 1.5 s, so the deadline passes with a probe pending. The quiesce must settle at its deadline,
@@ -818,6 +921,9 @@ await runRecordWindowControl();
 }
 // Late-probe control: a quiesce past its deadline sends nothing once the reap starts.
 await lateProbeControl();
+// A quiesce that its child's exit ends early, and groups this harness does not own.
+await earlyExitControl();
+await foreignGroupControl();
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
