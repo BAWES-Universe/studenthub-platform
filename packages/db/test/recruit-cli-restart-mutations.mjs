@@ -97,6 +97,8 @@ const mutations = [
  * fixture CREATE commits, with no teardown, until its owner kills it.
  */
 const INTERRUPT = process.env.RECRUIT_MUT_INTERRUPT;
+/** RECRUIT_MUT_STOP_CHECK_DELAY_MS (the stop-race control only, with `takeown`) delays the stop handler's database check. */
+const STOP_CHECK_DELAY_MS = Number(process.env.RECRUIT_MUT_STOP_CHECK_DELAY_MS ?? 0);
 const REPORT_RUNS = process.env.RECRUIT_MUT_REPORT_RUNS === "1";
 /**
  * Every database check and sweep of the harness is bounded (pg has no connection or query timeout by default), so a
@@ -174,6 +176,8 @@ async function stop(signal) {
     if (armed && readFileSync(armed.file, "utf8") !== armed.original) pending.failures.push(`${armed.file.pathname} is still mutated`);
     // Every built module, including those a harness copy changed and its owner put back.
     harnessFiles.forEach((f, i) => { if (!readFileSync(f).equals(startBytes[i])) pending.failures.push(`${fileURLToPath(f)} differs from its bytes at start`); });
+    // The stop-race control holds the check here, so a control's removal of its own entries can land mid-stop.
+    if (STOP_CHECK_DELAY_MS) await new Promise((r) => setTimeout(r, STOP_CHECK_DELAY_MS));
     const left = (await harnessDatabases()).filter((name) => [...pending.runNames].some((run) => name.startsWith(`rcrs_${run}_`)) || pending.fixtures.has(name));
     if (left.length) pending.failures.push(`databases left: ${left.join(", ")}`);
   } catch (error) { pending.failures.push(`cleanup check: ${error.message}`); }
@@ -986,7 +990,7 @@ async function childQuiesceFailureControl() {
   if (named.length) await withClient("the operator's drop", async (client) => { for (const name of named) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); });
   // Those handoffs reached the stop handler's record (only the quiesce failure is the control's own); once the operator
   // has dropped them, they are taken off it again.
-  for (const entry of extra) { const at = pending.failures.indexOf(entry); assert.ok(at >= 0, "a failed suite-child quiesce: a sweep failure reached the stop handler's record"); pending.failures.splice(at, 1); }
+  if (!pending.stopping) for (const entry of extra) { const at = pending.failures.indexOf(entry); assert.ok(at >= 0, "a failed suite-child quiesce: a sweep failure reached the stop handler's record"); pending.failures.splice(at, 1); }
   assert.deepEqual((await harnessDatabases()).filter((n) => n.startsWith(`rcrs_${error.runName}_`)), [], "a failed suite-child quiesce: nothing is left under the run");
   process.stdout.write(`CONTROL a suite child whose quiesce failed before its kill: the run swept, then failed naming the quiesce${named.length ? ` (${named.length} handed off)` : ""}\n`);
 }
@@ -1177,8 +1181,24 @@ async function exitBeforeCloseControl() {
   process.stdout.write("CONTROL a suite child that exits long before its pipes close: retired at the exit, so neither its timer nor an in-flight quiesce signalled its pid afterwards\n");
 }
 
-/** Takes a control's own expected failures off the stop handler's record, requiring each to be there. */
+/**
+ * The stop race: a copy records an expected control failure, signals itself, and takes the failure off the record while
+ * its stop handler's database check is held (2 s). The stop must report that failure and exit 1, never "verified".
+ */
+async function stopRaceControl() {
+  const child = await ownedHarness({ RECRUIT_MUT_INTERRUPT: "takeown", RECRUIT_MUT_STOP_CHECK_DELAY_MS: "2000" });
+  assert.deepEqual([child.timedOut, child.signal, child.status], [false, null, 1], `the stop race: the stop failed (exit 1)\n${child.stdout}${child.stderr}`);
+  assert.doesNotMatch(child.stdout, /^CLEANUP verified/m, "the stop race: the stop did not report a verified cleanup");
+  assert.match(child.stdout, /^CLEANUP FAILED after SIGTERM: control: an expected failure, taken off mid-stop$/m, "the stop race: the stop kept the entry it saw");
+  process.stdout.write("CONTROL a control's expected failure taken off while a stop is under way: the stop kept it and failed, never verified\n");
+}
+/**
+ * Takes a control's own expected failures off the stop handler's record, requiring each to be there. Never while a stop
+ * is under way: its verdict may still be pending (its database check), and an entry taken off then would let it report
+ * a verified cleanup; a stop keeps every entry it saw.
+ */
 function takeOwnFailures(error, label) {
+  if (pending.stopping) return;
   for (const entry of error.failures) {
     const at = pending.failures.indexOf(entry);
     assert.ok(at >= 0, `${label}: its expected failure reached the stop handler's record (${entry})`);
@@ -1188,10 +1208,20 @@ function takeOwnFailures(error, label) {
 
 async function main() {
 if (INTERRUPT) {
-  assert.ok(["write", "child", "none", "full", "fixture1", "fixture2", "selfcheck", "hold"].includes(INTERRUPT), `RECRUIT_MUT_INTERRUPT must be write, child, none, full, fixture1, fixture2, selfcheck or hold, not ${INTERRUPT}`);
+  assert.ok(["write", "child", "none", "full", "fixture1", "fixture2", "selfcheck", "hold", "takeown"].includes(INTERRUPT), `RECRUIT_MUT_INTERRUPT must be write, child, none, full, fixture1, fixture2, selfcheck, hold or takeown, not ${INTERRUPT}`);
   // `selfcheck` runs only the quiesce self-checks, and signals while one holds its sleeper.
   if (INTERRUPT === "selfcheck") { await quiesceSelfChecks(); throw new Error("the run was not interrupted at selfcheck"); }
   // `hold` starts one self-check sleeper, says so, and holds until its owner kills it.
+  // `takeown` records an expected control failure through track, signals itself, and then (with the stop's database
+  // check held) takes that failure off the record as a control would: the stop must still report it.
+  if (INTERRUPT === "takeown") {
+    const expected = new CleanupError(["control: an expected failure, taken off mid-stop"]);
+    await track(Promise.reject(expected)).catch(() => undefined);
+    process.kill(process.pid, "SIGTERM");
+    await new Promise((r) => setTimeout(r, 200));
+    takeOwnFailures(expected, "the stop race");
+    await new Promise(() => undefined);
+  }
   if (INTERRUPT === "hold") { spawnSleeper(); process.stdout.write("HELD\n"); await new Promise(() => undefined); }
   // `fixture1` and `fixture2` run only the ownership control, and signal with a fixture CREATE sent but not yet answered,
   // in its first or its second CREATE loop.
@@ -1277,6 +1307,8 @@ await heldFixtureControl();
 await unknownInventoryControl();
 // The same with its group unreadable after the kill: the owner sweeps nothing and hands the fixture names to an operator.
 await heldFixtureUnknownControl();
+// A control's own expected failure taken off while a stop is under way: the stop still reports it.
+await stopRaceControl();
 // A copy killed by its owner while it holds a self-check sleeper: the owner adopts the sleeper and ends it.
 await heldSleeperControl();
 // A copy whose leader exits while its quiesce is under way, its group then unreadable: nothing is sent to it after.

@@ -75,6 +75,7 @@ Controls, each printed as a CONTROL line:
 - a copy killed with a committed fixture and no teardown: its owner drops the fixture by its announced name;
 - a copy whose group cannot be read after its leader closes: the owner reports it, sweeps nothing, and its close watch stops;
 - a fixture copy whose group cannot be read after its kill: nothing is dropped, and the failure names the exact fixtures;
+- a control's expected failure taken off its record while a stop is under way (the stop's database check held): the stop keeps it and exits 1, never reporting a verified cleanup;
 - a copy killed while it holds a self-check sleeper: its owner adopts the sleeper and ends it;
 - a copy whose leader exits during its quiesce, with its group unreadable afterwards: nothing is sent to the group after the close, and nothing is swept;
 - a copy that never reports its close: its owner still finishes, sweeps nothing, and its watch settles;
@@ -103,7 +104,7 @@ Checked by hand and left out of the table: an invitation that takes the database
   - Each journey stands alone: each one, filtered by name, exits 0 with `# pass 1`.
 - Author-run results, locally (PostgreSQL 16 with the PG17 collation shim):
   - The whole file passed three times in a row: 3 of 3.
-  - The mutation harness killed 6 of 6, with all 27 CONTROL lines.
+  - The mutation harness killed 6 of 6, with all 28 CONTROL lines.
   - No `import_dry_run_` or `rcrs_` database was left on the server afterwards.
 - Baseline: one `dbTests` and one `dbMutationTests` entry in `tools/test-runner/baseline.json`.
 
