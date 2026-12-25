@@ -984,7 +984,7 @@ async function teardownDrainControlOnce() {
   const app = `dcrs_fix_${randomBytes(4).toString("hex")}`, fixture = `dcrs_r${randomBytes(5).toString("hex")}_ctl_9_${randomBytes(6).toString("hex")}`;
   pending.fixtures.add(fixture);
   const exists = () => withClient("the teardown drain control", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = $1", [fixture])).rows.map((r) => r.datname));
-  let failure;
+  let failure, closeFailure;
   try {
     await withClient("the teardown drain control", (client) => client.query(`CREATE DATABASE ${client.escapeIdentifier(fixture)}`));
     const url = new URL(process.env.DATABASE_URL);
@@ -998,15 +998,21 @@ async function teardownDrainControlOnce() {
       const held = await teardownFixtures([fixture], app, 500);
       assert.deepEqual(held, [`a fixture connection (${app}) is still open after 0.5 s, so these fixtures are left untouched: ${fixture}`], "the teardown drain: a tagged backend still running holds every drop, named");
       assert.deepEqual(await exists(), [fixture], "the teardown drain: the held fixture was not dropped");
-    } finally { await sleeping?.catch(() => undefined); await closeBounded(busy, "the teardown drain control's busy client"); }
-  } catch (error) { failure = error; }
-  // The teardown runs whatever happened above, after the busy client's own cleanup; the control's failure stays first.
+    } catch (error) { failure = error; }
+    // The busy client is closed whatever happened; a failed close is kept apart and never takes the control's place.
+    await sleeping?.catch(() => undefined);
+    try { await closeBounded(busy, "the teardown drain control's busy client"); } catch (error) { closeFailure = error; }
+  } catch (error) { failure ??= error; }
+  // The teardown runs whatever happened above, after the busy client's own cleanup; the control's failure stays first,
+  // then the close failure, then the teardown's.
   const teardown = await teardownFixtures([fixture], app);
   let left = [];
   try { left = await exists(); } catch (error) { teardown.push(`check of the drain control's fixture: ${error.message}`); }
   if (left.length && !teardown.length) teardown.push(`the drain control's fixture is left after its drop: ${left.join(", ")}`);
-  if (failure && teardown.length) throw new CleanupError([`${failure.message}`, ...teardown], { failure });
+  const after = [...(closeFailure ? [`${closeFailure.message}`] : []), ...teardown];
+  if (failure && after.length) throw new CleanupError([`${failure.message}`, ...after], { failure });
   if (failure) throw failure;
+  if (closeFailure) throw new CleanupError(after, { failure: closeFailure });
   assert.deepEqual(teardown, [], "the teardown drain: once the backend is gone, the fixture is dropped");
   assert.deepEqual(left, [], "the teardown drain: nothing is left");
   process.stdout.write("CONTROL a fixture whose tagged backend still runs is not dropped, and the failure names the tag and the fixture; once it is gone the fixture is dropped\n");
