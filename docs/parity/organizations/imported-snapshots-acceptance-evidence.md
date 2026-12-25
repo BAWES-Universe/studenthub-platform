@@ -31,7 +31,7 @@ This is synthetic acceptance evidence for a dormant opt-in, run against fixtures
    - its sub-company with no terms of its own;
    - one more override of 9, for the status change journey.
    The rows are synthetic and no legacy copy is read.
-6. **Database scope:** the suite runs in a database of its own (`helpers/isolated-import-database`, prefix `orgsnap_acceptance_`). The database is created on the `DATABASE_URL` server, proven new and empty, migrated, and dropped afterwards. Every write the suite causes lands in that database; this is not a claim about anything else on the server. The M-4 output directory is a temp directory named after the run token, removed by the suite's after hook or, for a child killed first, by the harness's sweep.
+6. **Database scope:** the suite runs in a database of its own (`helpers/isolated-import-database`, named `orgsnap_<run>_<pid>_<random>`, where `<run>` is the harness's `ORGSNAP_RUN` or `orgsnap`; it was `orgsnap_acceptance_<run>_…` before the ownership sweep, renamed so that each run has one exact prefix for the ledger helper). The database is created on the `DATABASE_URL` server, proven new and empty, migrated, and dropped afterwards. Every write the suite causes lands in that database; this is not a claim about anything else on the server. The M-4 output directory is a temp directory named after the run token, removed by the suite's after hook or, for a child killed first, by the harness's sweep.
 
 ## What the journeys assert
 
@@ -62,7 +62,7 @@ This is synthetic acceptance evidence for a dormant opt-in, run against fixtures
 ## Output and run
 
 - **Test:** `packages/db/test/postgres-organization-snapshots-acceptance.test.ts` (tokens `ORGSNAP_ACCEPT_*`), in the existing `npm run test:db` group. Each test stands alone.
-- **Mutations:** `packages/db/test/organization-snapshots-acceptance-mutations.mjs`. It is a renamed copy of the A-07 legacy harness, through its copy for A3 (`access-contacts-legacy-acceptance-mutations.mjs`). It keeps that harness's mechanisms: the #934 classifier, the failing-setup control, each journey run alone first, the signal-safe stop, owned copies, and the cleanup and process controls. They are described under "Legacy catalogue rows on the pages" in `docs/parity/access/reference-data-acceptance-evidence.md`. Its sweep also removes the suite's M-4 temp directory for the swept run token. Like that harness, it needs Linux with a readable procfs. Seven mutants, all killed (author-run, locally):
+- **Mutations:** `packages/db/test/organization-snapshots-acceptance-mutations.mjs`. It is a renamed copy of the A-07 legacy harness, through its copy for A3 (`access-contacts-legacy-acceptance-mutations.mjs`). It keeps that harness's mechanisms: the #934 classifier, the failing-setup control, each journey run alone first, the signal-safe stop, owned copies, and the cleanup and process controls. They are described under "Legacy catalogue rows on the pages" in `docs/parity/access/reference-data-acceptance-evidence.md`. Its sweep also removes the suite's M-4 temp directory for the swept run token. Its cleanup now takes positive ownership: the suite records each database in its run's ledger (`ORGSNAP_LEDGER`, `INTENT` before the CREATE, `CREATED` after the commit), the sweep drops only those exact names, and an ambiguous entry is left and named (see "Harness ownership" in `docs/parity/cutover/delta-deletion-evidence.md`, the same lifecycle). It runs only against a disposable target (`TEST_DISPOSABLE_DATABASE_URL`, or the hosted CI scratch service). A 24th control shows that an unrecorded `orgsnap_<token>_…` database survives a sweep and is named, also when the rest of the ledger is valid. Like that harness, it needs Linux with a readable procfs. Seven mutants, all killed (author-run, locally):
   - the opt-in is ignored (wiring);
   - an unset variable reads the imported snapshots (wiring);
   - the imported override is ignored (organizations package);
@@ -74,5 +74,5 @@ This is synthetic acceptance evidence for a dormant opt-in, run against fixtures
   - `npm run build`
   - `node --test dist/apps/gateway/test/wiring-runtime.test.js`: 7/7
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-organization-snapshots-acceptance.test.js`: 4/4
-  - `DATABASE_URL=… node packages/db/test/organization-snapshots-acceptance-mutations.mjs`: 7/7 killed, 23 controls, each journey passes alone
+  - `DATABASE_URL=… TEST_DISPOSABLE_DATABASE_URL=… node packages/db/test/organization-snapshots-acceptance-mutations.mjs`: 7/7 killed, 25 controls (the 25th stops a copy while the in-flight control holds its CREATE; the run's backends are ended and confirmed gone before the hold is released), each journey passes alone
   - `node apps/gateway/test/wiring-mutations.mjs`: unchanged, all killed
