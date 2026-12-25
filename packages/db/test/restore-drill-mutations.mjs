@@ -30,6 +30,9 @@ const mutations = [
   ["the restore tool's view of the scratch database is not checked", "X4_DRILL_TOOL_MISMATCH", "if (!scratchIdentity || await toolIdentity(client, url, scratch, password, app) !== scratchIdentity) {", "if (false) {"],
   ["the dump tool's view of the source is not checked", "X4_DRILL_TOOL_MISMATCH", "if (await toolIdentity(client, url, source, password, app) !== sourceIdentity) {", "if (false) {"],
   ["scratch database kept after a passing drill", "X4_DRILL_PASS", "if (created && options.keepScratch && finished)\n", "if (created)\n"],
+  // The dump is left running (blocked on its full pipe) when the drill reports, and killed only 5 s later, so the suite
+  // child can still exit: the bounded session check must see its session after 2 s.
+  ["a dump whose archive write fails is left running", "X4_DRILL_ARCHIVE_WRITE_FAILS", "child.kill(\"SIGKILL\");\n                child.stdout.destroy();\n                child.stderr.destroy();\n                child.stdin?.destroy();\n                ok();", "setTimeout(() => child.kill(\"SIGKILL\"), 5_000);\n                ok();\n                done({ code: null, stdout, stderr: writeError });"],
   ["archive write error treated as success", "X4_DRILL_ARCHIVE_WRITE_FAILS", "writeError ? { code: null, stdout, stderr: writeError } : { code, stdout, stderr }", "{ code, stdout, stderr }"],
   ["every drill shares one run id", "X4_DRILL_SESSION_TERMINATED", "const runId = randomBytes(8).toString(\"hex\");", "const runId = \"0000000000000000\";"],
   ["the start is never recorded", "X4_DRILL_PASS", "options.onStart?.({", "void ({"],

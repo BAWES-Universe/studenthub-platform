@@ -323,10 +323,43 @@ test("X4_DRILL_ARCHIVE_WRITE_FAILS an archive that cannot be written (ENOSPC) fa
   assert.equal(outcome.message, "pg_dump failed: writing the archive failed (ENOSPC)", "the write failure is the error, not the dump's exit");
   assert.deepEqual(outcome.cleanup, { scratch: "not_created", archive: "removed" }, "the cleanup is reported: no scratch database was made, the temporary directory is removed");
   assert.equal(await exists(name), false, "no scratch database");
-  const { rows: [left] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [outcome.applicationName]);
-  assert.equal(left!.n, 0, "no session of the run is left (the dump was killed)");
+  const app = outcome.applicationName;
+  assert.ok(app, "the error names the run's application name");
+  try {
+    // The dump was SIGKILLed, but its backend can still be exiting when the drill settles: the server ends it only once it
+    // sees the connection close. So the run's sessions get a 2 s bound to go; one that lives past it is a dump left running.
+    assert.equal(await sessionsLeftAfter(app), 0, "no session of the run is left (the dump was killed)");
+  } finally {
+    // A dump left running (a mutant) would hold the source database; its session is ended so the teardown can drop it.
+    await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", [app]);
+  }
   assert.equal(recorded, "/dev/full", "the exact archive path was recorded before the work");
+  // The bound still fails on a session that lives on: one held open under a name of its own is still counted after it.
+  const heldName = `x4drill_held_${randomBytes(4).toString("hex")}`;
+  const held = new pg.Client({ connectionString: new URL("/postgres", db!.url).toString(), application_name: heldName });
+  held.on("error", () => undefined);
+  await held.connect();
+  try {
+    const started = Date.now();
+    assert.equal(await sessionsLeftAfter(heldName), 1, "the bound still counts a session that does not end");
+    assert.ok(Date.now() - started >= SESSION_EXIT_BOUND_MS, "the bound was waited out in full before counting it");
+  } finally { await held.end().catch(() => undefined); }
 });
+
+const SESSION_EXIT_BOUND_MS = 2_000;
+/**
+ * The sessions under application name `app` that are still listed after a bound: polled every 50 ms for up to
+ * SESSION_EXIT_BOUND_MS. A backend whose client was just killed is still exiting for a moment after the kill, so it is
+ * not counted, while a session that lives on is.
+ */
+async function sessionsLeftAfter(app: string): Promise<number> {
+  const until = Date.now() + SESSION_EXIT_BOUND_MS;
+  for (;;) {
+    const { rows: [left] } = await admin.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1", [app]);
+    if (left!.n === 0 || Date.now() >= until) return left!.n;
+    await new Promise((ok) => setTimeout(ok, 50));
+  }
+}
 
 test("X4_DRILL_RECONCILE recovery removes only what carries the run's own evidence (its marked scratch database, its archive folders, its sessions); a database that existed before the run, another run's database and an unproved one are left alone", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "x4reconcile-"));
