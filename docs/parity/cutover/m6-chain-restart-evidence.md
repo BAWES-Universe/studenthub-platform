@@ -56,12 +56,19 @@ The lifecycle is a renamed copy of `import-m4-contact-delta-mutations.mjs` (pref
 - a sweep drops only the recorded databases that exist, after ending the run's backends and its `<prefix>admin` tag;
 - `assertDisposableFixturePool` gates the target.
 
-Its 25 controls cover interruption at five points, a copy killed mid-suite, another worker's databases, the ownership ledger, stalled probes and closes, nested copies, process identity and a failed sweep.
+Its 30 controls cover interruption at five points, a copy killed mid-suite, another worker's databases, the ownership ledger, stalled probes and closes, nested copies, process identity, a failed sweep, and the kill window below.
+
+Every deliberate kill goes through `quiesceGroup` from the same helper, as in the doc delta, doccopy and promote harnesses. That covers a suite child's timeout or stop, an owner's kill of a copy, and whatever still runs under the copy's scope, found by lineage. The kill first stops what it kills and waits until no `<prefix>admin` statement is running. While a database exists for an intent with no `CREATED` record, it lets the run go on for 25 ms so it can write the record. Without this, a kill between a CREATE's commit and its record leaves a database the sweep must refuse. A first CI run of this PR hit exactly that.
+
+Five controls cover it:
+- Two record-window controls hold the suite between commit and record with `M6_CHAIN_RESTART_RECORD_DELAY_MS`. One kills the harness's own suite child there, the other an owned copy. Both sweeps must end clean.
+- A late-probe control: the quiesce has a 300 ms deadline and a 1.5 s probe. It must settle at the deadline, send nothing once the kill starts, and the owner must still clean up.
+- The helper's two deadline self-checks.
 
 ## Results (local, PostgreSQL 16)
 
 - Suite: 3 of 3 pass, about 11 s.
-- Mutation harness: 25 CONTROL lines, every journey alone `# pass 1`, 6/6 mutants killed, about 2 min. Afterwards no `m6cr` database and no ledger directory is left.
+- Mutation harness: 30 CONTROL lines, every journey alone `# pass 1`, 6/6 mutants killed, about 2 min. Afterwards no `m6cr` database and no ledger directory is left.
 
 ## What this does not cover
 
