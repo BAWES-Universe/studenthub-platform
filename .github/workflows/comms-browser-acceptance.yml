@@ -10,6 +10,7 @@ on:
       - 'tools/browser-acceptance/comms-id-cards.mjs'
       - 'tools/browser-acceptance/comms-list-exports.mjs'
       - 'tools/browser-acceptance/comms-self-edit.mjs'
+      - 'tools/browser-acceptance/comms-error-pages.mjs'
       - 'tools/browser-acceptance/comms-close-control.mjs'
       - 'tools/browser-acceptance/controls/**'
       - 'packages/db/test/helpers/owned-run-database.mjs'
@@ -42,6 +43,7 @@ on:
       - 'apps/gateway/src/ui/profile-kit.ts'
       - 'apps/gateway/src/profile-browser-edit-http.ts'
       - 'packages/profile/**'
+      - 'apps/gateway/src/shell/**'
   workflow_dispatch:
 
 concurrency:
@@ -54,9 +56,9 @@ permissions:
 jobs:
   comms-browser-acceptance:
     runs-on: ubuntu-24.04
-    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 6 x 5 + 16, upload 5), so no step can
+    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 7 x 5 + 16, upload 5), so no step can
     # starve another.
-    timeout-minutes: 85
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:17.11-alpine
@@ -81,6 +83,7 @@ jobs:
       COMMS_ID_CARDS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/id-cards
       COMMS_LIST_EXPORTS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/list-exports
       COMMS_SELF_EDIT_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/self-edit
+      COMMS_ERROR_PAGES_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/error-pages
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -103,6 +106,7 @@ jobs:
           node tools/browser-acceptance/comms-id-cards.mjs --initialize-report
           node tools/browser-acceptance/comms-list-exports.mjs --initialize-report
           node tools/browser-acceptance/comms-self-edit.mjs --initialize-report
+          node tools/browser-acceptance/comms-error-pages.mjs --initialize-report
       - name: Install locked dependencies
         timeout-minutes: 8
         run: npm ci --ignore-scripts
@@ -153,6 +157,11 @@ jobs:
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
         timeout-minutes: 5
         run: node tools/browser-acceptance/comms-self-edit.mjs
+      # Runs even when the earlier checks fail, so every set of evidence is uploaded.
+      - name: Execute shared failure pages browser checks
+        if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        timeout-minutes: 5
+        run: node tools/browser-acceptance/comms-error-pages.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
         timeout-minutes: 5
@@ -181,12 +190,16 @@ jobs:
             comms-browser-acceptance-artifacts/self-edit/*.png
             comms-browser-acceptance-artifacts/self-edit/evidence.json
             comms-browser-acceptance-artifacts/self-edit/evidence.md
+            comms-browser-acceptance-artifacts/error-pages/*.png
+            comms-browser-acceptance-artifacts/error-pages/evidence.json
+            comms-browser-acceptance-artifacts/error-pages/evidence.md
           if-no-files-found: warn
           retention-days: 7
 
-  # Negative control, one job per runner, so a stalled control can starve neither another control nor the runs: a
-  # browser context whose close rejects must make that runner's run invalid and exit 1, while the browser still closes
-  # and the run's database is still dropped. The control kills a run at its deadline (10 minutes; reports 20.5, for its
+  # Negative controls, one job per runner and control, so a stalled control can starve neither another control nor the
+  # runs: a browser context whose close rejects must make that runner's run invalid and exit 1, while the browser still
+  # closes and the run's database is still dropped. For the error pages runner, a failure page that sends the session
+  # cookie back must fail every case. The control kills a run at its deadline (10 minutes; reports 20.5, for its
   # midnight wait) and then reaps the run's processes and drops its database itself. The step and job limits are the
   # sums of those bounds.
   comms-close-control:
@@ -202,6 +215,9 @@ jobs:
           - { runner: id-cards, control-minutes: 12, job-minutes: 49 }
           - { runner: list-exports, control-minutes: 12, job-minutes: 49 }
           - { runner: self-edit, control-minutes: 12, job-minutes: 49 }
+          - { runner: error-pages, control-minutes: 12, job-minutes: 49 }
+          # The second control: a failure page that sends the session cookie back must fail every error pages case.
+          - { runner: error-pages, control: failure-sets-cookie, control-minutes: 12, job-minutes: 49 }
     # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.
     timeout-minutes: ${{ matrix.job-minutes }}
     services:
@@ -249,15 +265,15 @@ jobs:
       - name: Prepare a trusted disposable browser CA
         timeout-minutes: 2
         run: node tools/browser-acceptance/prepare-tls.mjs
-      - name: Check a failed context close invalidates the ${{ matrix.runner }} run
+      - name: Check the ${{ matrix.control || 'context-close' }} control fails the ${{ matrix.runner }} run
         timeout-minutes: ${{ matrix.control-minutes }}
-        run: node tools/browser-acceptance/comms-close-control.mjs ${{ matrix.runner }}
+        run: node tools/browser-acceptance/comms-close-control.mjs --control ${{ matrix.control || 'context-close' }} ${{ matrix.runner }}
       - name: Upload the close control evidence
         if: always()
         timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
-          name: comms-close-control-${{ matrix.runner }}-${{ github.event.pull_request.head.sha || github.sha }}
+          name: comms-close-control-${{ matrix.control || 'context-close' }}-${{ matrix.runner }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             comms-close-control-artifacts/run-*/*/close-control.json
             comms-close-control-artifacts/run-*/*/runner/evidence.json
