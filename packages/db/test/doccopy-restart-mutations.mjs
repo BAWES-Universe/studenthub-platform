@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { checkQuiesceDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
+import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, dropRecordedDatabases, quiesceGroup, readRunLedger } from "./helpers/run-database-ledger.mjs";
 
 // M-2 document staging restart safety through the operator CLI (`m4 doccopy`, postgres-import-doccopy-restart). Each
 // mutation rewrites one built module in place (the CLI or the copy it runs), the named journey must fail by its own
@@ -85,8 +85,8 @@ const mutations = [
  * - Acknowledging the signal is not the same as a clean stop. Before it reports clean, the handler verifies the cleanup:
  *   no cleanup failed, the armed module holds its original bytes again, and the server has no database left under any
  *   of this process's run names. Then it exits 130 (SIGINT) or 143 (SIGTERM). Otherwise it prints what failed and exits 1.
- * - A signal that arrives while spawnSync blocks is handled as soon as the child has ended (killed at its timeout at the
- *   latest).
+ * - A suite child still running is ended the way its timeout ends it: brought to a point where every database its run
+ *   made is recorded (quiesceGroup), then killed.
  * A copy of this harness that the outer controls start is owned whole (see `ownedHarness`): its process group, the built
  * modules' original bytes and its exact run names. So a copy the outer timeout kills, mid-suite and unable to clean up after
  * itself, still leaves no process, no mutated module and no database behind.
@@ -139,7 +139,7 @@ async function withClient(label, work) {
   if (closeFailure) throw closeFailure;
   return result;
 }
-const pending = { quiesceControl: undefined, stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set(), fixtures: new Set() };
+const pending = { quiesceControl: undefined, children: new Map(), stopping: false, restore: undefined, armed: undefined, active: new Set(), failures: [], runNames: new Set(), groups: new Set(), releases: new Set(), fixtures: new Set() };
 class Stopped extends Error {}
 /** One or more cleanup steps that failed, each named. */
 class CleanupError extends Error { constructor(failures, detail = {}) { super(`cleanup failed: ${failures.join("; ")}`); this.failures = failures; Object.assign(this, detail); } }
@@ -165,6 +165,8 @@ async function stop(signal) {
   // An owned harness copy is ended with its whole process group by its owner's stop hook (a release), which first brings it
   // to a point where every database its runs made is recorded; its owner then restores and sweeps (tracked work).
   for (const release of pending.releases) release();
+  // This harness's own suite children are ended the same way, quiesced first.
+  for (const kill of pending.children.values()) void kill();
   while (pending.active.size) await Promise.allSettled([...pending.active]);
   // Verify, not assume: the module holds its original bytes, and nothing of this process's runs is left on the server.
   try {
@@ -188,8 +190,53 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void stop
  * records each in the run's ledger, and drops each in its after hook, which a child killed by the timeout never runs; so
  * what the ledger records as created is dropped here, by its exact name. Nothing else is ever touched.
  */
-function run(pattern) { return track(runOnce(pattern)); }
-async function runOnce(pattern) {
+function run(pattern, options) { return track(runOnce(pattern, options)); }
+/**
+ * One suite child, in this process's own group (so an owner that kills this harness's group kills it too), with the
+ * result shape of spawnSync. Its one deliberate kill (the timeout, or a stop of this harness) first brings it to a point
+ * where every database its run made is recorded (quiesceGroup, signalling the child alone), then SIGKILLs it.
+ */
+function suiteChild(runName, args, env, timeoutMs, killInWindow) {
+  return new Promise((resolve) => {
+    const held = [];
+    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", spawnError, timedOut = false, killing;
+    const kill = () => killing ??= (async () => {
+      try {
+        const control = pending.quiesceControl;
+        await quiesceGroup(child.pid, async () => { const client = boundedClient(); await client.connect(); return client; }, {
+          processes: true,
+          deadlineMs: control?.deadlineMs ?? QUIESCE_MS,
+          probeDelayMs: control?.probeDelayMs,
+          onSignal: control ? (signal) => control.signals.push({ signal, at: Date.now() }) : undefined,
+          prefixes: () => [`dcrs_${runName}_`],
+          ledgers: () => [readLedger(runName)],
+        });
+      } catch (error) { pending.failures.push(`quiesce of the suite child of run ${runName} before its kill: ${error.message}`); }
+      finally { if (pending.quiesceControl) pending.quiesceControl.killedAt ??= Date.now(); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+    })();
+    if (child.pid !== undefined) pending.children.set(child.pid, kill);
+    child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
+    child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
+    // The record-window control: kill once a database exists for an intent with no CREATED record yet.
+    if (killInWindow) void (async () => {
+      while (!killing && child.exitCode === null && child.signalCode === null) {
+        const intents = readLedger(runName).uncommitted;
+        if (intents.length) held.push(...await withClient("the record-window watch", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname)));
+        if (held.length) { timedOut = true; void kill(); break; }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    })().catch((error) => { pending.failures.push(`the record-window watch of run ${runName}: ${error.message}`); });
+    child.on("error", (error) => { spawnError = error; });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      pending.children.delete(child.pid);
+      resolve({ status, signal, stdout, stderr, held, error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) });
+    });
+  });
+}
+async function runOnce(pattern, { killInWindow = false } = {}) {
   checkpoint();
   const runName = `r${randomBytes(5).toString("hex")}`;
   pending.runNames.add(runName);
@@ -199,8 +246,8 @@ async function runOnce(pattern) {
     if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
     // killed runner and could still make a database after the drop below). Its tests run one at a time, in order.
-    const result = spawnSync(process.execPath, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
-      { encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", env: { ...process.env, DOCCOPY_RESTART_RUN: runName, DOCCOPY_RESTART_LEDGER: ledgerOf(runName) } });
+    const result = await suiteChild(runName, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
+      { ...process.env, DOCCOPY_RESTART_RUN: runName, DOCCOPY_RESTART_LEDGER: ledgerOf(runName) }, 300_000, killInWindow);
     checkpoint();
     return result;
   } finally {
@@ -325,7 +372,7 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
 /**
  * Runs a copy of this harness that this process owns whole:
  * - its process group: the copy is started detached, as the leader of a group of its own, and the suite child it starts
- *   with spawnSync stays in that group; at the timeout (or, with `killMidSuite`, as soon as the copy's suite child has a
+ *   stays in that group; at the timeout (or, with `killMidSuite`, as soon as the copy's suite child has a
  *   database of its own, or when this harness is stopping) the whole group gets SIGKILL, and afterwards it must be gone;
  * - the built modules' original bytes, read before it starts: any module that differs afterwards is put back and named;
  * - its run names: the copy reports each exact run name before that run can make a database, and afterwards every
@@ -552,6 +599,17 @@ async function lateProbeControl() {
  * a database the sweep must refuse. The copy's suite is held in that window (DOCCOPY_RESTART_RECORD_DELAY_MS), and its owner
  * kills it there: the owner must first let it write the record (quiesceGroup), so its sweep is clean.
  */
+/** The record window for this harness's own suite child, killed by its run (its timeout path): it must record first. */
+async function runRecordWindowControl() {
+  process.env.DOCCOPY_RESTART_RECORD_DELAY_MS = "1500";
+  let result;
+  try { result = await run(undefined, { killInWindow: true }); } finally { delete process.env.DOCCOPY_RESTART_RECORD_DELAY_MS; }
+  // run() did not throw, so its sweep was clean: the held database was recorded before the kill.
+  assert.ok(result.held.length > 0, "a suite child's record window: it was killed with a committed CREATE not yet recorded");
+  assert.equal(result.signal, "SIGKILL", "a suite child's record window: the child was killed");
+  assert.deepEqual((await harnessDatabases()).filter((n) => result.held.includes(n)), [], "a suite child's record window: the held database is gone");
+  process.stdout.write("CONTROL a suite child killed between a CREATE's commit and its record: it recorded it first, and its sweep was clean\n");
+}
 async function recordWindowControl() {
   const before = harnessFiles.map(sha);
   const child = await ownedHarness({ DOCCOPY_MUT_INTERRUPT: "none", DOCCOPY_RESTART_RECORD_DELAY_MS: "1500" }, { killMidSuite: true, killInWindow: true });
@@ -743,11 +801,15 @@ await timeoutControl();
 await observationControl();
 // Record-window control: a kill between a CREATE's commit and its record still ends with a clean sweep.
 await recordWindowControl();
+// The same window for this harness's own suite child, killed by the run itself (its timeout path).
+await runRecordWindowControl();
 // The quiesce's deadline itself, on a real process group with a probe that answers late: it settles at the deadline
 // and sends nothing after it.
 {
   const seen = await checkQuiesceDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
   process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
+  const near = await checkQuiesceResumeNearDeadline(() => spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" }));
+  process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
 }
 // Late-probe control: a quiesce past its deadline sends nothing once the reap starts.
 await lateProbeControl();
