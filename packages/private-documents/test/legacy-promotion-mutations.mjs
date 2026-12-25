@@ -18,6 +18,7 @@ const mutations = [
   ['bytes not checked against the staged digest', 'PROMO-04', ' || sha(bytes) !== staged.sha256)', ')'],
   ['promoted civil ID photo left for OCR', 'PROMO-07', "'noted', clock_timestamp()", "'pending', clock_timestamp()"],
   ['a file another person has is promoted again', 'PROMO-08', "if (await promotedToOther(sql, principalId, staged.sha256))\n                    return 'promotedElsewhere';", ''],
+  ['the isolation of the promotion session is not checked', 'PROMO-08', "if (rows[0]?.level !== 'read committed')\n        throw new DocumentPromotionError();", ''],
   ['ids not derived (a retry names another object)', 'PROMO-05', "version: derivedUuid('legacy-document-version-v1', parts)", "version: derivedUuid('legacy-document-version-v1', [...parts, String(Math.random())])"],
 ];
 if (!process.env.DATABASE_URL) {

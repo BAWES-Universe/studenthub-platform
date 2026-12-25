@@ -222,6 +222,17 @@ test('PROMO-08 the promotion destination is bound once on the staging marker, ap
  }finally{await c.query('ROLLBACK').catch(()=>{});c.release();}
 });
 
+test('PROMO-08 a promotion session that is not READ COMMITTED fails closed: its snapshot predates the digest lock, so nothing is promoted or recorded',unavailable,async()=>{
+ const u=new URL(url);u.searchParams.set('options','-c default_transaction_isolation=serializable');
+ const strict=new PostgresDocumentPartitions(u.toString()),bucket=liveBucket();
+ try{
+  const r=await rig();
+  await assert.rejects(new LegacyDocumentPromotion({partitions:strict,objects:bucket.port,orgId:ORG}).promote(r.principal,r.staged,r.bytes,binding),DocumentPromotionError);
+  assert.deepEqual(await ledger(r.principal),[],'nothing recorded');
+  assert.deepEqual(bucket.log.puts,[],'no object written');
+  assert.equal(await promotion(bucket).promote(r.principal,r.staged,r.bytes,binding),'promoted','a READ COMMITTED session promotes the same pair');
+ }finally{await strict.close();}
+});
 test('PROMO-08 a file another person already has promoted is answered promotedElsewhere: nothing recorded, no document, no object written',unavailable,async()=>{
  const first=await rig(),bucket=liveBucket();
  assert.equal(await promotion(bucket).promote(first.principal,first.staged,first.bytes,binding),'promoted');
