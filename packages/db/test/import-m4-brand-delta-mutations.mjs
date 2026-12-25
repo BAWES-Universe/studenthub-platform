@@ -258,20 +258,27 @@ function run(pattern, options) { return track(runOnce(pattern, options)); }
  * One suite child, in this process's own group (so an owner that kills this harness's group kills it too), with the
  * result shape of spawnSync plus `held` (the record-window control) and `quiesceError`. Its one deliberate kill (the
  * timeout, the record-window control, or a stop of this harness) first brings it to a point where every database its
- * run made is recorded (quiesceGroup, signalling the child alone), then SIGKILLs it. Once the child has closed it is
- * never signalled again (its pid may be reused).
+ * run made is recorded (quiesceGroup, signalling the child alone), then SIGKILLs it.
+ * The child is retired at `exit`, not at `close`: Node reaps it there, and `close` can come much later while a process
+ * that inherited its stdio holds the pipes open. From `exit` on its pid may be reused, so the timer is cleared, a stop no
+ * longer reaches it, an in-flight quiesce reads no pid to signal, and no final SIGKILL is sent. `close` only collects
+ * the output; a close that does not come within CLOSE_AFTER_EXIT_MS of the exit is named (`unclosed`) and fails the run.
+ * `onExit` is for the exit-before-close control only.
  */
-function suiteChild(token, args, env, timeoutMs, killInWindow) {
+const CLOSE_AFTER_EXIT_MS = 30_000;
+function suiteChild(token, args, env, timeoutMs, killInWindow, onExit) {
   return new Promise((resolve) => {
     const held = [];
     const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", spawnError, timedOut = false, closed = false, killing, quiesceError;
+    let stdout = "", stderr = "", spawnError, timedOut = false, exited = false, exitStatus, exitSignal, settled = false, killing, quiesceError, closeBound;
+    // Only a child that has not exited is ever signalled (an unreaped pid cannot be reused).
+    const live = () => !exited && child.pid !== undefined;
     const kill = () => killing ??= (async () => {
-      try { await quiesceRuns(() => (closed || child.pid === undefined ? [] : [child.pid]), () => [token]); }
+      try { await quiesceRuns(() => (live() ? [child.pid] : []), () => [token]); }
       catch (error) { quiesceError = error; }
       finally {
         if (pending.quiesceControl) pending.quiesceControl.killedAt ??= Date.now();
-        if (!closed && child.pid !== undefined) { try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
+        if (live()) { pending.quiesceControl?.kills?.push({ pid: child.pid, at: Date.now() }); try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } }
       }
     })();
     if (child.pid !== undefined) pending.children.set(child.pid, kill);
@@ -283,7 +290,7 @@ function suiteChild(token, args, env, timeoutMs, killInWindow) {
       const client = boundedClient();
       await client.connect();
       try {
-        while (!killing && !closed) {
+        while (!killing && !exited) {
           const intents = readLedger(token).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
           if (held.length) { timedOut = true; void kill(); break; }
@@ -292,14 +299,24 @@ function suiteChild(token, args, env, timeoutMs, killInWindow) {
       } finally { await closeClient(client, "the record-window watch"); }
     })().catch((error) => { pending.failures.push(`the record-window watch of run ${token}: ${error.message}`); });
     child.on("error", (error) => { spawnError = error; });
-    child.on("close", (status, signal) => {
-      closed = true;
+    // A kill under way is waited for, so its quiesce error (if any) is part of the result.
+    const finish = (unclosed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(closeBound);
+      void Promise.resolve(killing).then(() => resolve({ status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, quiesceError, unclosed,
+        error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
+    };
+    child.on("exit", (status, signal) => {
+      exited = true;
+      exitStatus = status; exitSignal = signal;
       clearTimeout(timer);
       pending.children.delete(child.pid);
-      // A kill under way is waited for, so its quiesce error (if any) is part of the result.
-      Promise.resolve(killing).then(() => resolve({ status, signal, stdout, stderr, held, quiesceError,
-        error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
+      onExit?.(Date.now());
+      closeBound = setTimeout(() => finish(true), CLOSE_AFTER_EXIT_MS);
     });
+    // A failed spawn has no exit; its close still settles the run.
+    child.on("close", (status, signal) => { if (!exited) { exitStatus = status; exitSignal = signal; clearTimeout(timer); } finish(false); });
   });
 }
 async function runOnce(pattern, { killInWindow = false } = {}) {
@@ -323,6 +340,7 @@ async function runOnce(pattern, { killInWindow = false } = {}) {
       if (process.env.BDLT_MUT_FAIL_SWEEP) throw new Error("control: the sweep fails");
     } catch (error) { failures.push(`sweep of run ${token}: ${error.message}`); }
     if (result?.quiesceError) failures.push(`quiesce of the suite child of run ${token} before its kill: ${result.quiesceError.message}`);
+    if (result?.unclosed) failures.push(`the suite child of run ${token} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
     if (failures.length) throw new CleanupError(failures);
   }
 }
@@ -650,17 +668,63 @@ async function endLineage(scope, root = "/proc", signal = (pid) => process.kill(
   return { gone: false, scopes: [...scopes], left: [...tracked.keys()], leftIdentities: [...tracked], unknown };
 }
 /**
- * Signals a relayed process group only while its leader is the reported process: `signalled`, or `gone` (the leader
- * has ended), `reused` (another process holds the id now) or `unknown` (the identity cannot be read, or was not
- * reported), none of which is signalled. `signal` is for the forged-ownership control only.
+ * Signals a relayed process group only while its leader is the reported process and every live member of the group
+ * carries the owned copy's token (its scope in BDLT_MUT_LINEAGE, which everything a copy starts inherits): `signalled`,
+ * or `gone` (the leader, or every live member, has ended), `reused` (another process holds the id now), `foreign` (a live member does not carry
+ * the token) or `unknown` (the identity or a member cannot be read, or the start was not reported), none of which is
+ * signalled. `scope` is the owned copy's; `signal` is for the forged-ownership controls only.
  */
-function signalOwnedGroup(pgid, start, root = "/proc", signal = (g) => process.kill(-g, "SIGKILL")) {
+function signalOwnedGroup(pgid, start, root = "/proc", signal = (g) => process.kill(-g, "SIGKILL"), scope) {
   if (start === undefined || start === "?") return "unknown";
   const now = processIdentity(pgid, root);
   if (now.gone) return "gone";
   if (now.error) return "unknown";
   if (now.start !== start) return "reused";
+  const members = groupMembers(pgid, scope, root);
+  // No live member left (only zombies, say): nothing to signal, and the group's end is judged at the decision.
+  if (members !== "ours") return members;
   try { signal(pgid); } catch { /* ended meanwhile */ }
+  return "signalled";
+}
+/**
+ * Whether every live member of process group `pgid` in `root` carries `scope` in its BDLT_MUT_LINEAGE: `ours`, `gone`
+ * (no live member), `foreign` (one does not) or `unknown` (no scope given, or a listing, stat or environ that cannot be
+ * read for any reason but its process having ended).
+ */
+function groupMembers(pgid, scope, root = "/proc") {
+  if (!scope) return "unknown";
+  let pids;
+  try { pids = readdirSync(root).filter((name) => /^\d+$/.test(name)); } catch { return "unknown"; }
+  const ended = (error) => error?.code === "ENOENT" || error?.code === "ESRCH";
+  let members = 0;
+  for (const pid of pids) {
+    let stat;
+    try { stat = readFileSync(`${root}/${pid}/stat`, "utf8"); } catch (error) { if (ended(error)) continue; return "unknown"; }
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (fields.length < 3 || !/^\d+$/.test(fields[2])) return "unknown";
+    if (Number(fields[2]) !== pgid || fields[0] === "Z") continue;
+    let env;
+    try { env = readFileSync(`${root}/${pid}/environ`, "utf8"); } catch (error) { if (ended(error)) continue; return "unknown"; }
+    const line = env.split("\0").find((e) => e.startsWith("BDLT_MUT_LINEAGE="));
+    if (!line || !line.slice("BDLT_MUT_LINEAGE=".length).split(" ").includes(scope)) return "foreign";
+    members++;
+  }
+  return members ? "ours" : "gone";
+}
+/**
+ * Ends a copy's own (saved) process group. While the copy, its leader, is unreaped the group id is still its own and is
+ * signalled as before. Once the leader has exited the id may be handed out again when the last member ends, so the
+ * group is signalled only when every live member carries the copy's token (its scope in BDLT_MUT_LINEAGE); otherwise
+ * nothing is sent (its members carry the lineage and are ended by it). Returns `signalled`, or what held it back:
+ * `gone`, `foreign` or `unknown`. `root` and `signal` are for the owner-token control only.
+ */
+function endSavedGroup(group, leaderExited, scope, root = "/proc", signal = killGroup) {
+  if (group === undefined) return "gone";
+  if (leaderExited) {
+    const members = groupMembers(group, scope, root);
+    if (members !== "ours") return members;
+  }
+  signal(group);
   return "signalled";
 }
 /** A process's identity in `root`: its start time and whether it is a zombie, or `gone`, or the read `error`. */
@@ -759,9 +823,10 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // The copy's own group is signalled only while its leader is unreaped: until 'exit' its pid (the group id) cannot be
   // reused. Once 'exit' is seen the group record has no identity left, so it is dropped and never signalled again
   // (here or by stop()); anything still running under the copy's scope is ended by lineage below (endLineage).
+  // After the copy (the group's leader) has exited, its group is signalled only when every live member carries its token.
   let leaderExited = false;
   child.once("exit", () => { leaderExited = true; pending.groups.delete(group); });
-  const endOwnGroup = () => { if (group !== undefined && !leaderExited) killGroup(group); };
+  const endOwnGroup = () => endSavedGroup(group, leaderExited, scope);
   /** Every scope at or under this copy's: its own, each one reserved or owned under it, and each a process under it carries. */
   const scopesUnder = (found = []) => [...new Set([scope, ...reserved, ...[...descendants.values()].map((d) => d.scope), ...found.map((p) => p.own).filter(Boolean)])];
   /**
@@ -939,25 +1004,25 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
   // carry the lineage and are ended below), and is judged again at the decision.
   const ownershipUnknown = new Set();
   const watched = [];
-  for (const [pgid, { start }] of [...descendants]) {
-    const result = signalOwnedGroup(pgid, start, root, groupSignal);
+  for (const [pgid, { start, scope: owned }] of [...descendants]) {
+    const result = signalOwnedGroup(pgid, start, root, groupSignal, owned);
     if (result === "reused") { descendants.delete(pgid); pending.groups.delete(pgid); continue; }
-    if (result === "unknown") ownershipUnknown.add(pgid);
+    if (result === "unknown" || result === "foreign") ownershipUnknown.add(pgid);
     watched.push(pgid);
   }
   const ended = await endLineage(scope, root, signal);
   // Each kept group gets a bounded liveness check of its own, re-checking ownership before every signal; it is signalled
   // only while that check says `signalled`.
   for (const pgid of watched) {
-    const { start } = descendants.get(pgid);
+    const { start, scope: owned } = descendants.get(pgid);
     // A leader that is gone, or an identity that cannot be read, stops the signals but not the wait: the group's members
     // were already sent SIGKILL by lineage and may still be exiting (a loaded runner reaps them late), so the group gets
     // the same bounded wait before the decision judges it. Only a reused leader (another process's group now) ends it.
     let signalling = true;
     for (let i = 0; i < 200 && groupAlive(pgid); i++) {
       if (signalling) {
-        const result = signalOwnedGroup(pgid, start, root, groupSignal);
-        if (result === "unknown") ownershipUnknown.add(pgid);
+        const result = signalOwnedGroup(pgid, start, root, groupSignal, owned);
+        if (result === "unknown" || result === "foreign") ownershipUnknown.add(pgid);
         if (result === "reused") break;
         if (result !== "signalled") signalling = false;
       }
@@ -1630,6 +1695,8 @@ async function liveGroupControlOnce() {
         writeFileSync(`${root}/self/stat`, statOf(process.pid, ownStart));
         mkdirSync(`${root}/${g}`);
         writeFileSync(`${root}/${g}/stat`, statOf(g, start));
+        // The relayed group's one member carries the owned copy's token (its scope in the lineage).
+        writeFileSync(`${root}/${g}/environ`, "BDLT_MUT_LINEAGE=s0000000d\0");
         return root;
       },
       groupSignal: (pgid) => {
@@ -1796,6 +1863,95 @@ async function quiesceSelfChecks() {
   assert.equal(pending.sleepers.size, 0, "the quiesce self-checks: every sleeper is gone");
 }
 
+/**
+ * Exit-before-close controls: a suite child that starts a detached grandchild sharing its stdout and stderr, then ends,
+ * so Node reports its `exit` long before its `close`. The child is retired at the exit: from then on nothing may signal
+ * its pid. Two ways in:
+ * - the timer: the child exits before its timeout, and the timeout would fire while the pipes are still open;
+ * - an in-flight quiesce: the timeout starts a quiesce whose probes answer only after 1.5 s, the child then dies (an
+ *   outside SIGKILL, as the kernel's OOM killer would) while a probe is pending, and the quiesce ends long before the
+ *   pipes close.
+ * In both, no signal (the quiesce's or the final SIGKILL) may reach the pid after its exit, and the close, when it
+ * comes, still collects the output.
+ */
+async function exitBeforeCloseControl() {
+  checkpoint();
+  const child = (holdMs, exitMs) => ["-e", `const { spawn } = require("node:child_process"); const g = spawn(process.execPath, ["-e", "setTimeout(() => {}, ${holdMs})"], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); g.unref(); process.stdout.write("GRANDCHILD " + g.pid + "\\n"); setTimeout(() => process.exit(0), ${exitMs});`];
+  const env = { ...process.env };
+  // The timer: the child exits at 100 ms, its 400 ms timeout would fire while the grandchild holds the pipes (2.5 s).
+  {
+    const control = { signals: [], kills: [] };
+    pending.quiesceControl = control;
+    let exitAt, result;
+    try { result = await suiteChild(newRun(), child(2_500, 100), env, 400, false, (at) => { exitAt = at; }); }
+    finally { pending.quiesceControl = undefined; }
+    assert.ok(exitAt !== undefined, "exit before close, timer: the child's exit was seen");
+    assert.match(result.stdout, /^GRANDCHILD \d+$/m, "exit before close, timer: the close still collected the output");
+    assert.deepEqual([result.error, result.status, result.unclosed], [undefined, 0, false], "exit before close, timer: the timeout never fired after the exit");
+    assert.deepEqual([control.signals, control.kills], [[], []], "exit before close, timer: nothing was sent to the child's pid");
+  }
+  // An in-flight quiesce: the 500 ms timeout starts it (SIGSTOP, after the grandchild has started), the child is killed
+  // from outside at 800 ms while the
+  // quiesce's probe is pending, and the grandchild holds the pipes for 12 s, past the quiesce's end.
+  {
+    const control = { deadlineMs: 10_000, probeDelayMs: 1_500, signals: [], kills: [] };
+    pending.quiesceControl = control;
+    let exitAt, result, outside;
+    try {
+      const running = suiteChild(newRun(), child(12_000, 60_000), env, 500, false, (at) => { exitAt = at; });
+      // The child is still unreaped (stopped by the quiesce), so its pid is still its own.
+      outside = setTimeout(() => { for (const pid of pending.children.keys()) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } } }, 800);
+      result = await running;
+    } finally { clearTimeout(outside); pending.quiesceControl = undefined; }
+    assert.ok(exitAt !== undefined, "exit before close, in-flight quiesce: the child's exit was seen");
+    assert.ok(control.killedAt !== undefined && control.killedAt > exitAt + 1_000, "exit before close, in-flight quiesce: the quiesce was still running well after the exit");
+    assert.deepEqual(control.signals.filter((x) => x.at >= exitAt), [], "exit before close, in-flight quiesce: the quiesce sent nothing after the exit");
+    assert.deepEqual(control.kills, [], "exit before close, in-flight quiesce: no final SIGKILL went to the released pid");
+    assert.deepEqual([result.signal, result.unclosed], ["SIGKILL", false], "exit before close, in-flight quiesce: the outside kill ended the child, and the close still came");
+    assert.match(result.stdout, /^GRANDCHILD \d+$/m, "exit before close, in-flight quiesce: the close still collected the output");
+  }
+  process.stdout.write("CONTROL a suite child that exits long before its pipes close: retired at the exit, so neither its timer nor an in-flight quiesce signalled its pid afterwards\n");
+}
+/**
+ * Owner-token control: a relayed group is signalled only when every live member carries the owned copy's token (its
+ * scope in BDLT_MUT_LINEAGE). On a fake process table, with the leader's identity matching each time: all members carry
+ * it (signalled), one member does not (foreign, not signalled), a member's environment cannot be read (unknown, not
+ * signalled), and no scope is known (unknown, not signalled).
+ */
+function memberTokenControl() {
+  const statOf = (pid, pgrp, start) => `${pid} (x) S 1 ${pgrp} ${pgrp} ${Array.from({ length: 15 }, () => "0").join(" ")} ${start} 0\n`;
+  const root = mkdtempSync(`${tmpdir()}/bdlt-proc-`);
+  try {
+    const leader = 4999990, member = 4999991, other = 4999992, scope = "s0000000f";
+    const proc = (pid, pgrp, environ) => { mkdirSync(`${root}/${pid}`, { recursive: true }); writeFileSync(`${root}/${pid}/stat`, statOf(pid, pgrp, 777)); if (environ !== undefined) writeFileSync(`${root}/${pid}/environ`, environ); };
+    proc(leader, leader, `BDLT_MUT_LINEAGE=s00000001 ${scope}\0`);
+    proc(member, leader, `BDLT_MUT_LINEAGE=s00000001 ${scope}\0`);
+    proc(other, other, "PATH=/usr/bin\0"); // another group's process, not a member
+    const signals = [];
+    const record = (g) => signals.push(g);
+    assert.equal(signalOwnedGroup(leader, "777", root, record, scope), "signalled", "owner token: every member carries it, so the group is signalled");
+    writeFileSync(`${root}/${member}/environ`, "BDLT_MUT_LINEAGE=s00000001\0");
+    assert.equal(signalOwnedGroup(leader, "777", root, record, scope), "foreign", "owner token: a member without it makes the group foreign");
+    rmSync(`${root}/${member}/environ`); mkdirSync(`${root}/${member}/environ`);
+    assert.equal(signalOwnedGroup(leader, "777", root, record, scope), "unknown", "owner token: a member whose environment cannot be read makes the group unknown");
+    assert.equal(signalOwnedGroup(leader, "777", root, record, undefined), "unknown", "owner token: with no scope known, nothing is signalled");
+    assert.deepEqual(signals, [leader], "owner token: only the group whose every member carries the token was signalled, once");
+    // A copy's own group after its leader has exited: signalled only when every live member carries the copy's token.
+    const saved = [];
+    const save = (g) => saved.push(g);
+    rmSync(`${root}/${leader}`, { recursive: true }); // the leader has exited and been reaped; one member lives on
+    rmSync(`${root}/${member}/environ`, { recursive: true }); writeFileSync(`${root}/${member}/environ`, "BDLT_MUT_LINEAGE=s00000001 ");
+    assert.equal(endSavedGroup(leader, true, scope, root, save), "foreign", "owner token: after the leader's exit, a member without the token holds the saved group's kill");
+    writeFileSync(`${root}/${member}/environ`, `BDLT_MUT_LINEAGE=s00000001 ${scope} `);
+    assert.equal(endSavedGroup(leader, true, scope, root, save), "signalled", "owner token: after the leader's exit, the saved group is signalled when every member carries the token");
+    rmSync(`${root}/${member}`, { recursive: true });
+    assert.equal(endSavedGroup(leader, true, scope, root, save), "gone", "owner token: after the leader's exit, an empty saved group is not signalled");
+    assert.equal(endSavedGroup(leader, false, undefined, root, save), "signalled", "owner token: an unreaped leader's own group is signalled as before");
+    assert.deepEqual(saved, [leader, leader], "owner token: the saved group was signalled only with every member's token or a live leader");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+  process.stdout.write("CONTROL a relayed group is signalled only when every live member carries the owned copy's token: a foreign or unreadable member, or no known scope, sends nothing, and so does a saved group whose leader has exited unless every member carries it\n");
+}
+
 async function main() {
 preflight();
 if (INTERRUPT) {
@@ -1902,6 +2058,11 @@ await recordWindowControl();
 await track(quiesceSelfChecks());
 // Late-probe control: a quiesce past its deadline sends nothing once the kill starts.
 await lateProbeControl();
+// Exit-before-close control: a suite child retired at its exit is never signalled while its pipes stay open.
+await track(exitBeforeCloseControl());
+// Owner-token control: a relayed group, and a copy's saved group after its leader's exit, are signalled only when every
+// live member carries the copy's token.
+memberTokenControl();
 // Cleanup-failure control: the run's sweep fails during an interruption. The stop must be reported as failed (exit 1, a
 // line naming the failed sweep), never as a clean interruption.
 {
