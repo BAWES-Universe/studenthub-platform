@@ -250,11 +250,18 @@ function run(pattern, options) { return track(runOnce(pattern, options)); }
  * result shape of spawnSync. Its one deliberate kill (the timeout, or a stop of this harness) first brings it to a point
  * where every database its run made is recorded (quiesceGroup, signalling the child alone), then SIGKILLs it.
  */
-function suiteChild(runName, args, env, timeoutMs, killInWindow) {
+/**
+ * The child is retired at `exit`, not at `close`: Node reaps it there, and `close` can come much later while a process
+ * that inherited its stdio holds the pipes open. From `exit` on its timer is cleared and nothing signals its pid, so
+ * `close` only collects the output, within its own bound: a close that does not come within CLOSE_AFTER_EXIT_MS of the
+ * exit settles the result anyway, named `unclosed` (the run then fails), and the pipes are let go.
+ */
+const CLOSE_AFTER_EXIT_MS = 30_000;
+function suiteChild(runName, args, env, timeoutMs, killInWindow, { closeAfterExitMs = CLOSE_AFTER_EXIT_MS, onExit } = {}) {
   return new Promise((resolve) => {
     const held = [];
     const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", spawnError, timedOut = false, killing, exited = false;
+    let stdout = "", stderr = "", spawnError, timedOut = false, killing, exited = false, settled = false, closeBound, exitStatus, exitSignal;
     // The child's exit ends any quiesce at once: nothing is signalled or probed for it after that (its pid may be reused).
     const exit = new Promise((resolve) => child.once("exit", () => { exited = true; resolve(); }));
     const ours = () => !exited && child.pid !== undefined && ownProcess(child.pid);
@@ -291,36 +298,55 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow) {
       }
     })().catch((error) => { pending.failures.push(`the record-window watch of run ${runName}: ${error.message}`); });
     child.on("error", (error) => { spawnError = error; });
-    child.on("close", (status, signal) => void (async () => {
+    // A kill in flight settles before the run reports its child done, so no sweep starts beside it.
+    const finish = (unclosed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); clearTimeout(closeBound);
+      if (unclosed) { child.stdout.destroy(); child.stderr.destroy(); }
+      void Promise.resolve(killing).then(() => {
+        pending.children.delete(child.pid);
+        resolve({ status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, unclosed,
+          error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) });
+      });
+    };
+    child.on("exit", (status, signal) => {
+      exitStatus = status; exitSignal = signal;
       clearTimeout(timer);
-      // A kill in flight settles before the run reports its child closed, so no sweep starts beside it.
-      await killing;
       pending.children.delete(child.pid);
-      resolve({ status, signal, stdout, stderr, held, error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) });
-    })());
+      onExit?.(Date.now());
+      closeBound = setTimeout(() => finish(true), closeAfterExitMs);
+    });
+    // A failed spawn has no exit; its close still settles the run.
+    child.on("close", (status, signal) => { if (!exited) { exitStatus = status; exitSignal = signal; } finish(false); });
   });
 }
 async function runOnce(pattern, { killInWindow = false } = {}) {
   checkpoint();
   const runName = `r${randomBytes(5).toString("hex")}`;
   pending.runNames.add(runName);
+  let result;
   try {
     if (REPORT_RUNS) process.stdout.write(`RUN ${runName}\n`);
     interruptAt("child");
     if (INTERRUPT) process.stdout.write(`CHILD ${runName} starts\n`);
     // The suite file runs as the child itself (not under `--test`, which would run it in a grandchild that outlives a
     // killed runner and could still make a database after the drop below). Its tests run one at a time, in order.
-    const result = await suiteChild(runName, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
+    result = await suiteChild(runName, ["--test-reporter=tap", ...(pattern ? [`--test-name-pattern=^${pattern}:`] : []), suite],
       { ...process.env, DOC_DISPOSITION_RUN: runName, DOC_DISPOSITION_LEDGER: ledgerOf(runName) }, 300_000, killInWindow);
     checkpoint();
     return result;
   } finally {
-    // The sweep always runs; its failure is named and raised (and recorded by track), never swallowed.
+    // The sweep always runs; its failure is named and raised (and recorded by track), never swallowed. Output that did not
+    // close within its bound after the child's exit fails the run too, after the sweep.
+    const failures = [];
     try {
       await dropRunDatabases(runName);
       // The control's failure comes after the sweep's own awaits, as a real failure would, so a pending signal has had its turn.
       if (process.env.DOCDISP_MUT_FAIL_SWEEP) throw new Error("control: the sweep fails");
-    } catch (error) { throw new CleanupError([`sweep of run ${runName}: ${error.message}`]); }
+    } catch (error) { failures.push(`sweep of run ${runName}: ${error.message}`); }
+    if (result?.unclosed) failures.push(`the suite child of run ${runName} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
+    if (failures.length) throw new CleanupError(failures);
   }
 }
 /** A run's ledger, checked against the run's own naming (`ddsp_<run>_<label>_<pid>_<12 hex>`, at most 63 characters). */
@@ -675,6 +701,29 @@ async function earlyExitControl() {
   process.stdout.write("CONTROL a child that exits during a delayed quiesce probe: the quiesce ended at the exit and sent nothing after it\n");
 }
 /**
+ * Delayed-close control: a suite child that starts a detached grandchild sharing its stdout and stderr, then exits at
+ * 100 ms, so its pipes stay open for 3 s. Its 400 ms timeout must not fire after the exit (no signal to its pid), and
+ * with a 500 ms close bound the result must settle at that bound, named `unclosed`, not wait for the close.
+ */
+async function delayedCloseControl() {
+  const script = ["-e", `const { spawn } = require("node:child_process"); const g = spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); g.unref(); process.stdout.write("GRANDCHILD " + g.pid + "\\n"); setTimeout(() => process.exit(0), 100);`];
+  const control = { signals: [] };
+  pending.quiesceControl = control;
+  let exitAt, result;
+  const started = Date.now();
+  try { result = await suiteChild("rclose00000", script, { ...process.env }, 400, false, { closeAfterExitMs: 500, onExit: (at) => { exitAt = at; } }); }
+  finally { pending.quiesceControl = undefined; }
+  const tookMs = Date.now() - started;
+  // The grandchild ends by itself at 3 s; wait for it, so nothing of this control outlives it.
+  const grandchild = Number(/^GRANDCHILD (\d+)$/m.exec(result.stdout)?.[1]);
+  for (let i = 0; i < 60 && grandchild && groupAlive(grandchild); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(exitAt !== undefined, "delayed close: the child's exit was seen");
+  assert.deepEqual([result.status, result.error, result.unclosed], [0, undefined, true], "delayed close: the exit is kept, the timeout never fired after it, and the held output is named unclosed");
+  assert.ok(tookMs < 2_000, `delayed close: the result settled at its close bound, not at the pipes' close (${tookMs} ms)`);
+  assert.deepEqual([control.signals, control.killedAt], [[], undefined], "delayed close: nothing was sent to the exited child's pid");
+  process.stdout.write(`CONTROL a suite child whose output stays open after its exit: settled unclosed at its close bound in ${tookMs} ms, nothing signalled\n`);
+}
+/**
  * Foreign-group control: a process group this harness did not start (no token: a detached process with a bare
  * environment), and a group that is gone, are never signalled; this harness's own group is.
  */
@@ -952,6 +1001,7 @@ await lateProbeControl();
 // A quiesce that its child's exit ends early, and groups this harness does not own.
 await tracked(earlyExitControl);
 await tracked(foreignGroupControl);
+await tracked(delayedCloseControl);
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
