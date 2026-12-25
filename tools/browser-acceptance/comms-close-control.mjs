@@ -12,6 +12,11 @@
  * Env: as the runners, plus COMMS_CLOSE_CONTROL_ARTIFACTS (default artifacts/comms-close-control) and
  * COMMS_CLOSE_CONTROL_DEADLINE_MS (a child's deadline; default 600000, and reports adds its 630 s midnight wait).
  * Usage: node tools/browser-acceptance/comms-close-control.mjs [admin|feed|reports|platform|id-cards|list-exports|self-edit|error-pages ...]
+ *
+ * `--control failure-sets-cookie error-pages` runs the second control instead, for the error pages runner only, under
+ * the same supervision: with the preload controls/failure-page-sets-cookie.mjs, every failure response sends the
+ * request's own session cookie back unchanged. The run must exit 1 with every case failed on its Set-Cookie check,
+ * while the run stays valid (no blocker, no cleanup failure) and its database is dropped.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -38,8 +43,44 @@ const RUNNERS = {
   "self-edit": { artifacts: "COMMS_SELF_EDIT_BROWSER_ARTIFACTS", prefix: "comms_selfedit_browser_" },
   "error-pages": { artifacts: "COMMS_ERROR_PAGES_BROWSER_ARTIFACTS", prefix: "comms_errpages_browser_" },
 };
-const chosen = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(RUNNERS);
-for (const name of chosen) assert.ok(Object.hasOwn(RUNNERS, name), `unknown runner ${name}`);
+// The controls: the preload each loads and what it requires of the run's evidence. The context close control applies to
+// every runner; the failure-page cookie control only to the error pages runner.
+const CONTROLS = {
+  "context-close": {
+    preload: "context-close-rejects.mjs",
+    runners: Object.keys(RUNNERS),
+    verdict: (name, evidence) => `run invalid with "${evidence.cleanupFailure}"; browser closed`,
+    summary: "fail a run whose context close rejects",
+    check: (name, evidence, state) => {
+      assert.equal(evidence.valid, false, `${name}: the run is invalid`);
+      assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
+      assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: synthetic context close failure$/, `${name}: the cleanup failure names the context close`);
+      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
+      assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
+      assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
+    },
+  },
+  "failure-sets-cookie": {
+    preload: "failure-page-sets-cookie.mjs",
+    runners: ["error-pages"],
+    verdict: (name, evidence) => `${evidence.cases.length} of ${evidence.cases.length} cases failed on Set-Cookie`,
+    summary: "fail every case when a failure page sends the session cookie back",
+    check: (name, evidence, state) => {
+      assert.equal(evidence.valid, true, `${name}: the run stays valid: the cases fail, not the setup or the cleanup`);
+      assert.equal(evidence.blocker, undefined, `${name}: no blocker`);
+      assert.equal(evidence.cleanupFailure, undefined, `${name}: no cleanup failure`);
+      for (const c of evidence.cases) assert.match(`${c.status} ${c.error ?? ""}`, /^FAIL .* sends no Set-Cookie$/, `${name}: ${c.name} fails on its Set-Cookie check`);
+      assert.ok(state.refreshedCookies >= evidence.cases.length, `${name}: the preload refreshed the session cookie on failure responses`);
+    },
+  },
+};
+const args = process.argv.slice(2);
+const controlName = args[0] === "--control" ? args[1] : "context-close";
+assert.ok(Object.hasOwn(CONTROLS, controlName ?? ""), `unknown control ${controlName}`);
+const CONTROL = CONTROLS[controlName];
+const named = args[0] === "--control" ? args.slice(2) : args;
+const chosen = named.length ? named : CONTROL.runners;
+for (const name of chosen) assert.ok(Object.hasOwn(RUNNERS, name) && CONTROL.runners.includes(name), `unknown runner ${name} for the ${controlName} control`);
 
 const root = process.cwd();
 const output = path.resolve(process.env.COMMS_CLOSE_CONTROL_ARTIFACTS || "artifacts/comms-close-control");
@@ -50,7 +91,7 @@ assertLoopbackDatabase(base);
 // overwritten (tools/browser-acceptance/src/run-directory.ts).
 const { freshRunDirectory } = await import(pathToFileURL(path.join(root, "dist/tools/browser-acceptance/src/run-directory.js")).href);
 const run = await freshRunDirectory(output);
-const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls/context-close-rejects.mjs")).href;
+const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls", CONTROL.preload)).href;
 
 // The supervisor owns cleanup for whatever a child can strand. Before it spawns a child it picks that run's exact
 // database name (packages/db/test/helpers/owned-run-database.mjs) and hands it over in COMMS_BROWSER_RUN_DATABASE, which
@@ -190,12 +231,7 @@ const control = async (name) => {
     const evidence = JSON.parse(await readFile(path.join(runnerOutput, "evidence.json"), "utf8"));
     const state = JSON.parse(await readFile(marker, "utf8"));
     assert.equal(status, 1, `${name}: the run exits 1\n${log}`);
-    assert.equal(evidence.valid, false, `${name}: the run is invalid`);
-    assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
-    assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: synthetic context close failure$/, `${name}: the cleanup failure names the context close`);
-    assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
-    assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
-    assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
+    CONTROL.check(name, evidence, state);
     // The runner itself dropped its database after the failure.
     const pool = new pg.Pool({ connectionString: base, max: 1, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
     pool.on("error", () => undefined);
@@ -203,7 +239,7 @@ const control = async (name) => {
       const left = (await pool.query("SELECT count(*)::int AS n FROM pg_database WHERE datname = $1", [database])).rows[0].n;
       assert.equal(left, 0, `${name}: the run's database was dropped`);
     } finally { await Promise.race([pool.end(), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]); }
-    outcome = evidence.cleanupFailure;
+    outcome = CONTROL.verdict(name, evidence);
   } catch (error) { failure = error; }
   clearInterval(sampler);
   // Whatever happened above, including a kill at the deadline: the same cleanup, and its failure fails the runner too.
@@ -220,10 +256,10 @@ const stopped = () => new Promise(() => {});
 for (const name of chosen) {
   if (stopping) await stopped();
   let line;
-  try { line = `PASS ${name}: run invalid with "${await control(name)}", exit 1; browser closed; run database dropped\n`; }
+  try { line = `PASS ${name}: ${await control(name)}, exit 1; run database dropped\n`; }
   catch (error) { failures.push(name); line = `FAIL ${name}: ${String(error?.message ?? error).split("\n")[0]}\n`; }
   if (stopping) await stopped();
   process.stdout.write(line);
 }
 if (failures.length) { process.stdout.write(`Comms close control: ${failures.length} of ${chosen.length} runners not controlled (${failures.join(", ")})\n`); process.exit(1); }
-process.stdout.write(`Comms close control: ${chosen.length}/${chosen.length} runners fail a run whose context close rejects\n`);
+process.stdout.write(`Comms close control: ${chosen.length}/${chosen.length} runners ${CONTROL.summary}\n`);

@@ -19,10 +19,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const root = process.cwd();
 const output = path.resolve(process.env.COMMS_ERROR_PAGES_BROWSER_ARTIFACTS || "artifacts/comms-error-pages-browser-acceptance");
@@ -82,7 +84,20 @@ try {
   let db;
   // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it.
   const { supervisedRunDatabase } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
-  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(drop), "comms_errpages_browser_", ...supervisedRunDatabase()); } finally { console.log = log; }
+  // The run records its database's exact name in a new file of its own in the output folder the moment its CREATE
+  // commits, and marks the record dropped once its own drop succeeds. After an interrupted run, a record not marked
+  // dropped is the evidence that a database of that exact name is this run's (see the evidence note); nothing else is.
+  const [given, supervisedCreated] = supervisedRunDatabase();
+  await mkdir(output, { recursive: true });
+  const record = path.join(output, `run-database-${TAG}.json`);
+  let recorded = null, dropped = false;
+  const onCreated = (name) => {
+    supervisedCreated?.(name);
+    recorded = { database: name, createdAt: new Date().toISOString() };
+    writeFileSync(record, JSON.stringify(recorded) + "\n", { flag: "wx" });
+  };
+  cleanups.push(() => { if (recorded) writeFileSync(record, JSON.stringify({ ...recorded, dropped }) + "\n"); });
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(async () => { await drop(); dropped = true; }), "comms_errpages_browser_", given, onCreated); } finally { console.log = log; }
   const pool = db.pool, authz = new PostgresAuthzStore(pool);
   const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   cleanups.push(() => logins.close?.());
@@ -138,7 +153,7 @@ try {
   const visit = async (context, route) => {
     const page = await context.newPage();
     const response = await page.goto(baseURL + route);
-    return { page, status: response.status() };
+    return { page, status: response.status(), response };
   };
   /** Follows `trigger` (a click or a key press) and returns the status of the document it lands on. */
   const follow = async (page, trigger) => { const [response] = await Promise.all([page.waitForNavigation(), trigger()]); return response.status(); };
@@ -212,15 +227,28 @@ try {
     assert.equal(await page.locator("form").count(), 0, "no form");
   };
   /** The browser's cookies are only what the context started with: a failure page sets none. */
-  const onlyStartCookies = async (context, who) => assert.deepEqual((await context.cookies()).map((c) => c.name), who ? [who.cookie.name] : [], "no cookie is set");
+  /**
+   * A failure response sets no cookie: not a new one, and not the session cookie again under its own name, even with the
+   * same value. The header is checked on the response itself, so a later page cannot hide an earlier one; no value is
+   * recorded.
+   */
+  const noSetCookie = async (response, what) => assert.equal(await response.headerValue("set-cookie"), null, `${what} sends no Set-Cookie`);
+  /** Opens a failure page and checks its response sets no cookie. */
+  const failure = async (context, route) => { const visited = await visit(context, route); await noSetCookie(visited.response, route); return visited; };
+  /**
+   * The browser's cookies at the end are exactly those it started with, compared whole (value, expiry and flags) in
+   * memory. The message names no value.
+   */
+  const sameCookies = async (context, start) => assert.ok(isDeepStrictEqual(await context.cookies(), start), "the browser's cookies are exactly those it started with");
 
   for (const width of [390, 1280]) await run(`each-kind-${width}`, async () => {
     const shots = [];
     // Every kind, for Noor, a signed-out visitor and an unknown session: the same page, with nothing about the account.
     for (const who of [noor, null, unknown]) {
       const context = await open(who, width);
+      const start = await context.cookies();
       for (const kind of Object.keys(TITLE)) {
-        const { page, status } = await visit(context, `/error/${kind}`);
+        const { page, status } = await failure(context, `/error/${kind}`);
         assert.equal(status, STATUS[kind], `${kind} answers ${STATUS[kind]}`);
         assert.equal(await page.title(), `${TITLE[kind]} · StudentHub`, `${kind} has its own title`);
         assert.deepEqual(await page.locator("h1").allInnerTexts(), [TITLE[kind]], `${kind} has one heading`);
@@ -228,9 +256,9 @@ try {
         if (kind !== "not-found") assert.ok((await seen(page)).includes(CHECK), `${kind} says to check the last save`);
         await anonymous(page);
         if (who === noor) shots.push((await layout(page, TITLE[kind], `${kind}-${width}`)).screenshot);
-        else assert.equal(await seen(page), await seen((await visit(await open(noor, width), `/error/${kind}`)).page), "the same page for everyone");
+        else assert.equal(await seen(page), await seen((await failure(await open(noor, width), `/error/${kind}`)).page), "the same page for everyone");
       }
-      await onlyStartCookies(context, who);
+      await sameCookies(context, start);
     }
     await unchanged();
     return { screenshot: shots.join(", ") };
@@ -240,7 +268,8 @@ try {
     // Keyboard only: from the server page, Tab reaches "Start again from StudentHub" and Enter goes to the start, where
     // Noor is still signed in.
     const context = await open(noor, 1280);
-    const { page } = await visit(context, "/error/server");
+    const start = await context.cookies();
+    const { page } = await failure(context, "/error/server");
     let reached = false;
     for (let i = 0; i < 10 && !reached; i += 1) { await page.keyboard.press("Tab"); reached = await page.evaluate((t) => document.activeElement?.textContent?.trim() === t, START_TEXT); }
     assert.ok(reached, "Tab reaches the start link");
@@ -251,6 +280,7 @@ try {
     assert.equal(where(page), "/", "at the start");
     const profile = (await visit(context, "/profile")).page;
     assert.ok((await profile.locator("body").innerText()).includes("Sign out"), "Noor is still signed in");
+    await sameCookies(context, start);
     await unchanged();
     return saved;
   });
@@ -262,7 +292,10 @@ try {
     const failed = [], foreign = [];
     page.on("requestfailed", (request) => failed.push(request.url()));
     page.on("request", (request) => { if (new URL(request.url()).origin !== baseURL) foreign.push(request.url()); });
-    assert.equal(await follow(page, () => page.evaluate(() => { location.assign("/error/offline"); })), 200, "the offline page answers");
+    const start = await context.cookies();
+    const [offline] = await Promise.all([page.waitForNavigation(), page.evaluate(() => { location.assign("/error/offline"); })]);
+    assert.equal(offline.status(), 200, "the offline page answers");
+    await noSetCookie(offline, "/error/offline");
     assert.equal(where(page), "/error/offline", "on the offline page");
     assert.deepEqual(await page.locator("h1").allInnerTexts(), [TITLE.offline], "the offline heading");
     await page.waitForLoadState("load");
@@ -273,10 +306,11 @@ try {
     const saved = await layout(page, TITLE.offline, "app-sends-to-offline-390");
     // With JavaScript off, the page is the same and its link still works: it needs no script.
     const noScript = await open(noor, 390, { javaScriptEnabled: false });
-    const plain = (await visit(noScript, "/error/offline")).page;
+    const plain = (await failure(noScript, "/error/offline")).page;
     assert.equal(await seen(plain), await seen(page), "the same page without JavaScript");
     assert.equal(await follow(plain, () => plain.getByRole("link", { name: START, exact: true }).click()), 200, "the link works without JavaScript");
     assert.equal(where(plain), "/", "at the start");
+    await sameCookies(context, start);
     await unchanged();
     return saved;
   });
@@ -285,15 +319,16 @@ try {
     // An address that does not exist, with markup in its path and query: the not-found page, nothing echoed.
     const marker = `zz${WORD}`;
     const context = await open(noor, 390);
-    const { page, status } = await visit(context, `/no/such/${marker}?q=%3Cb%3E${marker}%3C%2Fb%3E`);
+    const start = await context.cookies();
+    const { page, status } = await failure(context, `/no/such/${marker}?q=%3Cb%3E${marker}%3C%2Fb%3E`);
     assert.equal(status, 404, "not found");
     assert.deepEqual(await page.locator("h1").allInnerTexts(), [TITLE["not-found"]], "the not-found page");
     assert.ok(!(await page.content()).includes(marker), "neither the path nor the query is echoed");
     assert.equal(await page.locator("main b").count(), 0, "no markup from the address");
-    assert.equal(await seen(page), await seen((await visit(context, "/error/not-found")).page), "the same page as /error/not-found");
+    assert.equal(await seen(page), await seen((await failure(context, "/error/not-found")).page), "the same page as /error/not-found");
     await anonymous(page);
     const saved = await layout(page, TITLE["not-found"], "wildcard-not-echoed-390");
-    await onlyStartCookies(context, noor);
+    await sameCookies(context, start);
     await unchanged();
     return saved;
   });
@@ -301,14 +336,16 @@ try {
   await run("hidden-refusal-1280", async () => {
     // Pages Noor may not open look exactly like an address that does not exist.
     const context = await open(noor, 1280);
-    const missing = await seen((await visit(context, "/no/such/page")).page);
+    const start = await context.cookies();
+    const missing = await seen((await failure(context, "/no/such/page")).page);
     for (const route of ["/workspace/people", "/profile/edit/salary"]) {
-      const { page, status } = await visit(context, route);
+      const { page, status } = await failure(context, route);
       assert.equal(status, 404, `${route} is not found`);
       assert.equal(await seen(page), missing, `${route} looks like a missing page`);
       await anonymous(page);
     }
-    const page = (await visit(context, "/workspace/people")).page;
+    const page = (await failure(context, "/workspace/people")).page;
+    await sameCookies(context, start);
     await unchanged();
     return { screenshot: await shot(page, "hidden-refusal-1280") };
   });
@@ -316,9 +353,11 @@ try {
   await run("unhandled-failure-390", async () => {
     // The gateway cannot reach its database: the browser gets the server page with 503 and no error detail.
     const context = await open(noor, 390);
+    const start = await context.cookies();
     const page = await context.newPage();
     const response = await page.goto(deadURL + "/workspace/people");
     assert.equal(response.status(), 503, "the unhandled failure answers 503");
+    await noSetCookie(response, "the unhandled failure");
     assert.deepEqual(await page.locator("h1").allInnerTexts(), [TITLE.server], "the server page");
     assert.ok((await seen(page)).includes(CHECK), "it says to check the last save");
     const text = await page.locator("body").innerText();
@@ -326,6 +365,7 @@ try {
     await anonymous(page);
     const saved = await layout(page, TITLE.server, "unhandled-failure-390");
     assert.equal(await page.getByRole("link", { name: START, exact: true }).getAttribute("href"), "/", "it links back to the start");
+    await sameCookies(context, start);
     await unchanged();
     return saved;
   });

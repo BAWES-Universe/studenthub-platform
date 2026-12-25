@@ -196,9 +196,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  # Negative control, one job per runner, so a stalled control can starve neither another control nor the runs: a
-  # browser context whose close rejects must make that runner's run invalid and exit 1, while the browser still closes
-  # and the run's database is still dropped. The control kills a run at its deadline (10 minutes; reports 20.5, for its
+  # Negative controls, one job per runner and control, so a stalled control can starve neither another control nor the
+  # runs: a browser context whose close rejects must make that runner's run invalid and exit 1, while the browser still
+  # closes and the run's database is still dropped. For the error pages runner, a failure page that sends the session
+  # cookie back must fail every case. The control kills a run at its deadline (10 minutes; reports 20.5, for its
   # midnight wait) and then reaps the run's processes and drops its database itself. The step and job limits are the
   # sums of those bounds.
   comms-close-control:
@@ -215,6 +216,8 @@ jobs:
           - { runner: list-exports, control-minutes: 12, job-minutes: 49 }
           - { runner: self-edit, control-minutes: 12, job-minutes: 49 }
           - { runner: error-pages, control-minutes: 12, job-minutes: 49 }
+          # The second control: a failure page that sends the session cookie back must fail every error pages case.
+          - { runner: error-pages, control: failure-sets-cookie, control-minutes: 12, job-minutes: 49 }
     # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.
     timeout-minutes: ${{ matrix.job-minutes }}
     services:
@@ -262,15 +265,15 @@ jobs:
       - name: Prepare a trusted disposable browser CA
         timeout-minutes: 2
         run: node tools/browser-acceptance/prepare-tls.mjs
-      - name: Check a failed context close invalidates the ${{ matrix.runner }} run
+      - name: Check the ${{ matrix.control || 'context-close' }} control fails the ${{ matrix.runner }} run
         timeout-minutes: ${{ matrix.control-minutes }}
-        run: node tools/browser-acceptance/comms-close-control.mjs ${{ matrix.runner }}
+        run: node tools/browser-acceptance/comms-close-control.mjs --control ${{ matrix.control || 'context-close' }} ${{ matrix.runner }}
       - name: Upload the close control evidence
         if: always()
         timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
-          name: comms-close-control-${{ matrix.runner }}-${{ github.event.pull_request.head.sha || github.sha }}
+          name: comms-close-control-${{ matrix.control || 'context-close' }}-${{ matrix.runner }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             comms-close-control-artifacts/run-*/*/close-control.json
             comms-close-control-artifacts/run-*/*/runner/evidence.json
