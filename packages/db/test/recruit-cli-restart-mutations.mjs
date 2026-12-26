@@ -304,11 +304,12 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
     // awaited before the run settles, and a failure of it is part of the result, so runOnce fails the run with it whether
     // or not anything stops the harness (pending.failures is read only by a stop).
     let watchFailure;
-    // Set at the child's `close`: a failed spawn closes with no `exit`, so the watch must end there too, or the run that
-    // awaits it never settles. Nothing is signalled for it: a child that never ran has no process.
-    let childClosed = false;
+    // Set when the child is terminal without an `exit`: at an `error` with no pid (it never started) and at its `close`. A
+    // failed spawn closes with no `exit`, so the watch must end there too, or the run that awaits it never settles.
+    // Nothing is signalled for it: a child that never ran has no process.
+    let terminal = false;
     const watching = !killInWindow ? undefined : (async () => {
-      while (!killing && !exited && !childClosed) {
+      while (!killing && !exited && !terminal) {
         if (process.env.RECRUIT_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
         const intents = readLedger(runName).uncommitted;
         if (intents.length) held.push(...await withClient("the record-window watch", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname)));
@@ -316,7 +317,7 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
         await new Promise((r) => setTimeout(r, 10));
       }
     })().catch((error) => { watchFailure = `the record-window watch of run ${runName}: ${error.message}`; });
-    child.on("error", (error) => { spawnError = error; });
+    child.on("error", (error) => { spawnError = error; if (child.pid === undefined) terminal = true; });
     // A kill under way settles first (it ends at the exit), so a quiesce failure is part of the result, never lost.
     const finish = (unclosed) => {
       if (settled) return;
@@ -335,7 +336,7 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
       closeBound = setTimeout(() => finish(true), CLOSE_AFTER_EXIT_MS);
     });
     child.on("close", (status, signal) => {
-      childClosed = true;
+      terminal = true;
       if (!exited) { exitStatus = status; exitSignal = signal; clearTimeout(timer); pending.children.delete(child.pid); onExited(); }
       finish(false);
     });
