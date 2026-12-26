@@ -235,14 +235,17 @@ export interface M4Receipt {
    */
   readonly vanished?: Readonly<Record<string, number>>;
   /**
-   * For a completed `write`, per step keyed otherwise than M4_ID_MAPPED: how many rows earlier runs wrote that this
+   * For a completed `write`, per step: how many rows earlier runs wrote that this
    * run's plan no longer writes, although legacy may still have the row. `brand_company`: a brand link in the id map
    * whose brand legacy no longer links to a company (company cleared, or the brand deleted). `candidate_contact`: a
    * staged person contact row (legacy_candidate_contacts) whose candidate legacy cleared every contact value of,
    * archived or deleted; promotion would refuse it as `stagedInput`. Counts only; the legacy ids are in the private
-   * report. Any makes the run incomplete (exit 3): the rows are kept and each needs an operator disposition.
+   * report. `company_contact`: a company contact an earlier run imported whose legacy link is still there but is no
+   * longer a contact (legacy now marks it a member, `allow_access` 1, or its access is unknown, null or any other
+   * value), so this plan no longer writes it; a link legacy deleted is `vanished.company_contact` instead, never both.
+   * Any makes the run incomplete (exit 3): the rows are kept and each needs an operator disposition.
    */
-  readonly stale?: Readonly<Record<"brand_company" | "candidate_contact", number>>;
+  readonly stale?: Readonly<Record<"brand_company" | "candidate_contact" | "company_contact", number>>;
   /** For a refused or failed run: the fixed code. */
   readonly code?: string;
   /** For `promote`: counts only, never a principal or legacy id. */
@@ -1331,14 +1334,19 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     // writes (legacy cleared the brand's company or the candidate's values, or archived or deleted it) is kept as it
     // is and reported, never deleted.
     const linked = new Set(plan.brandLinks.links.map((r) => r.brandLegacyId));
+    // Company contacts: imported, still in legacy (else vanished), and no longer planned as a contact.
+    const contactMap = M4_ID_MAPPED.company_contact, contactGone = new Set(vanishedIds.company_contact);
+    const contactsPlanned = new Set(plan.contacts.contacts.map((r) => r.legacyId));
     const stagedByPlan = new Set(plan.personContacts.contacts.map((r) => r.legacyId));
     const staleIds = {
       brand_company: [...new Set(mapped.filter((m) => m.legacyTable === "brand_company" && m.entity === "organization_brand" && !linked.has(m.legacyId)).map((m) => m.legacyId))].sort(),
       candidate_contact: (await target.stagedContactIds()).filter((id) => !stagedByPlan.has(id)),
+      company_contact: [...new Set(mapped.filter((m) => m.legacyTable === contactMap.table && m.entity === contactMap.entity
+        && !contactGone.has(m.legacyId) && !contactsPlanned.has(m.legacyId)).map((m) => m.legacyId))].sort(),
     };
     if (!Object.values(staleIds).every((ids) => ids.every((id) => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)))) throw new Error("m4.report.unsafe");
-    stale = { brand_company: staleIds.brand_company.length, candidate_contact: staleIds.candidate_contact.length };
-    const left = stale.brand_company + stale.candidate_contact;
+    stale = { brand_company: staleIds.brand_company.length, candidate_contact: staleIds.candidate_contact.length, company_contact: staleIds.company_contact.length };
+    const left = stale.brand_company + stale.candidate_contact + stale.company_contact;
     // The lock is checked once more immediately before the outcome is published.
     if (!await target.stillHeld()) throw new Error("m4.writerLost");
     writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound, vanished: vanishedIds, stale: staleIds });
@@ -1566,10 +1574,10 @@ function loadWriteReport(dir: string, write: Partial<M4Receipt>): { digest: stri
   let findings: ReturnType<typeof findingsOfWriteReport>;
   try { findings = findingsOfWriteReport(JSON.parse(bytes.toString("utf8")), write.invocation!); } catch { findings = null; }
   if (!findings || !write.vanished || !write.stale) return "writeReport";
-  const counted = Object.values(write.vanished).reduce((n, v) => n + v, 0) + write.stale.brand_company + write.stale.candidate_contact;
+  const counted = Object.values(write.vanished).reduce((n, v) => n + v, 0) + Object.values(write.stale).reduce((n, v) => n + v, 0);
   const per = (bucket: "vanished" | "stale", step: string) => findings!.filter((f) => f.bucket === bucket && f.step === step).length;
   if (counted !== findings.length || Object.entries(write.vanished).some(([step, n]) => per("vanished", step) !== n)
-    || per("stale", "brand_company") !== write.stale.brand_company || per("stale", "candidate_contact") !== write.stale.candidate_contact) return "writeReport";
+    || Object.entries(write.stale).some(([step, n]) => per("stale", step) !== n)) return "writeReport";
   return { digest: bytesDigest(bytes), findings };
 }
 

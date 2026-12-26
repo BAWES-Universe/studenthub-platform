@@ -478,7 +478,7 @@ test("dry run, M-7 deletions: staged person contacts legacy later clears or arch
     assert.equal((await h.run("keycheck")).exit, 0);
     const first = await h.run("plan");
     const complete = await h.run("write", { M4_EXPECTED_PLAN: first.receipt.plan! });
-    assert.deepEqual([complete.exit, complete.receipt.status, complete.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0 }], "a first write finds nothing stale");
+    assert.deepEqual([complete.exit, complete.receipt.status, complete.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0, company_contact: 0 }], "a first write finds nothing stale");
     const before = await staged();
     assert.equal(before.length, 1, "candidate c is staged");
 
@@ -491,7 +491,7 @@ test("dry run, M-7 deletions: staged person contacts legacy later clears or arch
       for (const run of [1, 2]) {
         const plan = await h.run("plan");
         const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
-        assert.deepEqual([write.exit, write.receipt.status, write.receipt.code, write.receipt.stale], [3, "incomplete", undefined, { brand_company: 0, candidate_contact: 1 }], `${label}, run ${run}: the run ends incomplete`);
+        assert.deepEqual([write.exit, write.receipt.status, write.receipt.code, write.receipt.stale], [3, "incomplete", undefined, { brand_company: 0, candidate_contact: 1, company_contact: 0 }], `${label}, run ${run}: the run ends incomplete`);
         assert.ok(Object.values(write.receipt.vanished!).every((n) => n === 0), `${label}, run ${run}: nothing in the id map is gone`);
         assert.deepEqual(report(write).stale.candidate_contact, [String(c)], `${label}, run ${run}: the private report names the candidate`);
         assert.ok(write.log.includes("m4 write vanished=0 stale=1"), `${label}, run ${run}: the log counts it`);
@@ -515,8 +515,8 @@ test("dry run, M-7 deletions: staged person contacts legacy later clears or arch
     sources = legacy(c, r);
     const planC = await h.run("plan");
     const clean = await h.run("write", { M4_EXPECTED_PLAN: planC.receipt.plan! });
-    assert.deepEqual([clean.exit, clean.receipt.status, clean.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0 }]);
-    assert.deepEqual(report(clean).stale, { brand_company: [], candidate_contact: [] });
+    assert.deepEqual([clean.exit, clean.receipt.status, clean.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0, company_contact: 0 }]);
+    assert.deepEqual(report(clean).stale, { brand_company: [], candidate_contact: [], company_contact: [] });
     const ok = await h.run("promote", { M4_ACCEPTED_WRITE: clean.receipt.invocation, M4_EXPECTED_PLAN: planC.receipt.plan! });
     assert.deepEqual([ok.exit, ok.receipt.status], [0, "ok"]);
     for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r) && !f.text.includes(String(c)), `${f.name} carries no legacy id`);
@@ -536,7 +536,7 @@ test("dry run, M-7 deletions: a brand link legacy later unlinks (company cleared
     assert.equal((await h.run("keycheck")).exit, 0);
     const first = await h.run("plan");
     const complete = await h.run("write", { M4_EXPECTED_PLAN: first.receipt.plan! });
-    assert.deepEqual([complete.exit, complete.receipt.status, complete.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0 }]);
+    assert.deepEqual([complete.exit, complete.receipt.status, complete.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0, company_contact: 0 }]);
     const [linksBefore, mapBefore] = [await links(), await idMapRows(pool)];
     assert.equal(linksBefore.length, 1, "brand b1 is linked");
 
@@ -546,7 +546,7 @@ test("dry run, M-7 deletions: a brand link legacy later unlinks (company cleared
       const plan = await h.run("plan");
       const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
       // Store B carries brand b1, which is no longer its company's, so the store step also holds a row: refused_rows wins over incomplete.
-      assert.deepEqual([write.exit, write.receipt.status, write.receipt.code, write.receipt.stale], [3, "refused_rows", undefined, { brand_company: 1, candidate_contact: 0 }], `run ${run}: the run ends exit 3`);
+      assert.deepEqual([write.exit, write.receipt.status, write.receipt.code, write.receipt.stale], [3, "refused_rows", undefined, { brand_company: 1, candidate_contact: 0, company_contact: 0 }], `run ${run}: the run ends exit 3`);
       assert.ok(Object.values(write.receipt.vanished!).every((n) => n === 0), `run ${run}: nothing in the id map is gone from legacy`);
       assert.deepEqual(report(write).stale.brand_company, [`${r}-b1`], `run ${run}: the private report names the brand`);
       assert.ok(write.log.includes("m4 write vanished=0 stale=1"), `run ${run}: the log counts it`);
@@ -556,7 +556,52 @@ test("dry run, M-7 deletions: a brand link legacy later unlinks (company cleared
     sources = legacy(c, r);
     const plan = await h.run("plan");
     const clean = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
-    assert.deepEqual([clean.exit, clean.receipt.status, clean.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0 }]);
+    assert.deepEqual([clean.exit, clean.receipt.status, clean.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0, company_contact: 0 }]);
+    for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r), `${f.name} carries no legacy id`);
+  } finally {
+    await h.close();
+  }
+});
+
+test("dry run, M-7 deletions: an imported company contact legacy later makes a member, or whose access it blanks, is reported as stale by legacy link id, kept as it is, and ends the run incomplete", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
+  let sources = legacy(c, r);
+  const h = await harness(db, () => sources);
+  const contacts = async () => (await pool.query(`SELECT row FROM (SELECT c::text AS row FROM company_contacts c UNION ALL SELECT k::text FROM company_contact_channels k) x ORDER BY 1`)).rows.map((x) => x.row);
+  const report = (w: { report: () => M4Report }) => w.report() as unknown as { stale: Record<string, string[]>; vanished: Record<string, string[]> };
+  try {
+    assert.equal((await h.run("keycheck")).exit, 0);
+    const first = await h.run("plan");
+    const complete = await h.run("write", { M4_EXPECTED_PLAN: first.receipt.plan! });
+    assert.deepEqual([complete.exit, complete.receipt.status, complete.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0, company_contact: 0 }]);
+    const [contactsBefore, mapBefore] = [await contacts(), await idMapRows(pool)];
+    assert.ok(contactsBefore.length > 0, "link l1 was imported as a contact");
+
+    for (const [label, access] of [["made a member", 1], ["access blanked", null]] as const) {
+      sources = legacy(c, r);
+      sources.company_contact = sources.company_contact.map((l) => (l.company_contact_uuid === `${r}-l1` ? { ...l, allow_access: access } : l));
+      const plan = await h.run("plan");
+      const write = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
+      assert.deepEqual([write.exit, write.receipt.status, write.receipt.code, write.receipt.stale], [3, "incomplete", undefined, { brand_company: 0, candidate_contact: 0, company_contact: 1 }], `${label}: the run ends incomplete`);
+      assert.ok(Object.values(write.receipt.vanished!).every((n) => n === 0), `${label}: the link is still in legacy, so it is not vanished`);
+      assert.deepEqual(report(write).stale.company_contact, [`${r}-l1`], `${label}: the private report names the link`);
+      assert.ok(write.log.includes("m4 write vanished=0 stale=1"), `${label}: the log counts it`);
+      assert.deepEqual([await contacts(), await idMapRows(pool)], [contactsBefore, mapBefore], `${label}: the contact, its channels and the id map are kept as they were`);
+    }
+    // Legacy deletes the link: it is vanished, never stale as well.
+    sources = legacy(c, r);
+    sources.company_contact = sources.company_contact.filter((l) => l.company_contact_uuid !== `${r}-l1`);
+    const gonePlan = await h.run("plan");
+    const gone = await h.run("write", { M4_EXPECTED_PLAN: gonePlan.receipt.plan! });
+    assert.deepEqual([gone.exit, gone.receipt.status, gone.receipt.stale, gone.receipt.vanished!.company_contact], [3, "incomplete", { brand_company: 0, candidate_contact: 0, company_contact: 0 }, 1]);
+    assert.deepEqual(report(gone).vanished.company_contact, [`${r}-l1`]);
+    // Legacy makes it a contact again: a clean write finds nothing stale.
+    sources = legacy(c, r);
+    const plan = await h.run("plan");
+    const clean = await h.run("write", { M4_EXPECTED_PLAN: plan.receipt.plan! });
+    assert.deepEqual([clean.exit, clean.receipt.status, clean.receipt.stale], [0, "ok", { brand_company: 0, candidate_contact: 0, company_contact: 0 }]);
+    assert.deepEqual(await contacts(), contactsBefore, "nothing about the contact changed across the runs");
     for (const f of h.files().filter((x) => x.name.endsWith(".receipt.json"))) assert.ok(!f.text.includes(r), `${f.name} carries no legacy id`);
   } finally {
     await h.close();

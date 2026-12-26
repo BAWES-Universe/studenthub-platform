@@ -149,7 +149,7 @@ async function incompleteWrite(w: World, h: Awaited<ReturnType<typeof harness>>,
   set(legacy(w, cleared));
   const plan = await h.run(["plan"]);
   const write = await h.run(["write"], { M4_EXPECTED_PLAN: plan.receipt.plan! });
-  assert.deepEqual([write.exit, write.receipt.status, write.receipt.stale], [3, "incomplete", { brand_company: 0, candidate_contact: 1 }]);
+  assert.deepEqual([write.exit, write.receipt.status, write.receipt.stale], [3, "incomplete", { brand_company: 0, candidate_contact: 1, company_contact: 0 }]);
   return { plan: plan.receipt.plan!, write: write.inv };
 }
 
@@ -301,7 +301,7 @@ test("DISPOSE_LATER a later write with identical findings invalidates the dispos
   // The same legacy state, written again: identical findings, a new invocation.
   const plan2 = await h.run(["plan"]);
   const write2 = await h.run(["write"], { M4_EXPECTED_PLAN: plan2.receipt.plan! });
-  assert.deepEqual([write2.exit, write2.receipt.stale], [3, { brand_company: 0, candidate_contact: 1 }]);
+  assert.deepEqual([write2.exit, write2.receipt.stale], [3, { brand_company: 0, candidate_contact: 1, company_contact: 0 }]);
   const old = await h.run(["promote"], gate);
   assert.deepEqual([old.exit, old.receipt.code], [2, "notLatestWrite"], "the earlier write is no longer the latest");
   const moved = await h.run(["promote"], { ...gate, M4_ACCEPTED_WRITE: write2.inv, M4_EXPECTED_PLAN: plan2.receipt.plan! });
