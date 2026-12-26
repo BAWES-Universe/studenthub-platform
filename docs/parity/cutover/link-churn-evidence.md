@@ -51,7 +51,7 @@ These were sent to the importer lane as gaps, not fixed here.
    - The contact pending walk excludes only the principal's own promotions.
    - `m4 dispose` has no route for any of it.
 2. **recruit can write a person's history to the wrong principal and still end `ok`** (MIDRUN); payhistory could until the importer's write-time recheck (below). They read the link once, before the write, and nothing rechecks it at write time. This is CodeRabbit 6491847160's activation-gate concern for recruit's single people-map read, and the same holds for payhistory's `candidateLinks()`. candidatework does the same write, but its legacy totals read-back holds the run in the same invocation. The promotions are safe because they recheck the link under `FOR SHARE` inside their own transaction.
-   - **Fixed for payhistory:** `importTransfers` now takes each planned line's legacy candidate and rereads those links `FOR SHARE` before writing each transfer; a link that no longer names the planned person refuses the transfer as `linkChanged` (exit 3). For the MIDRUN cases the suite now also pins the first run's counts, and, where the run after the rerun publishes other counts than the rerun (the rerun was the first to write), those too.
+   - **Fixed for payhistory:** `importTransfers` now takes each planned line's legacy candidate and rereads those links `FOR SHARE` before writing each transfer; a link that no longer names the planned person refuses the transfer as `linkChanged` (exit 3). An exact replay of a stored transfer is rechecked too before it counts as unchanged (GPT FAIL 6514522582); `LINK_CHURN_PAYHISTORY_REPLAY` moves the link under a replay after a complete import: all 3 transfers are `linkChanged`, exit 3, and the stored history is identical. For the MIDRUN cases the suite now also pins the first run's counts, and, where the run after the rerun publishes other counts than the rerun (the rerun was the first to write), those too.
 3. **History modes report a link change, but never resolve it** (RELINK, UNLINK). Every rerun exits 3 with the same conflicts, extras and holds. History stays visible on P and nothing reaches P2.
 
 ## Mutation script
@@ -75,9 +75,9 @@ Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch
 - a stuck `end()` is torn down, and a URL `query_timeout` does not override the cap;
 - a sweep that fails during an interruption is reported as failed (exit 1).
 
-Every targeted journey passed alone and unmutated, and the whole suite (15 journeys) passed again after the mutants.
+Every targeted journey passed alone and unmutated, and the whole suite (16 journeys) passed again after the mutants.
 
-A local run killed 11 of 11 mutants, each in the build only:
+A local run killed 12 of 12 mutants, each in the build only:
 
 | Mutant | Module | Killed by | Assertion |
 | --- | --- | --- | --- |
@@ -90,6 +90,7 @@ A local run killed 11 of 11 mutants, each in the build only:
 | an unlinked candidate still resolves to its last principal | candidate link read | `LINK_CHURN_PAYHISTORY_UNLINK` | report refs |
 | the pay history store does not recheck the links | pay history store | `LINK_CHURN_PAYHISTORY_MIDRUN` | rows after the first run |
 | the pay history recheck accepts any current link of the candidate | pay history store | `LINK_CHURN_PAYHISTORY_MIDRUN` | rows after the first run |
+| an exact pay history replay is unchanged without the recheck | pay history store | `LINK_CHURN_PAYHISTORY_REPLAY` | the replay's write counts |
 | candidatework completes whatever its legacy totals say | CLI | `LINK_CHURN_CANDIDATEWORK_MIDRUN` | exits |
 | the candidatework receipt names the linked principals | CLI | `LINK_CHURN_CANDIDATEWORK_RELINK` | no receipt carries a person |
 

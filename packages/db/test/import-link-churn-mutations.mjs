@@ -70,6 +70,8 @@ const mutations = [
     [["if (!await this.#linksHold(client, t, lineCandidates)) {", "if (false) {"]]],
   ["the pay history recheck accepts any current link of the candidate", FIRST, J("PAYHISTORY", "MIDRUN"), payStore,
     [["now.get(candidate) === person", "now.has(candidate)"]]],
+  ["an exact pay history replay is unchanged without the recheck", "every exact replay is refused linkChanged, none counted unchanged", J("PAYHISTORY", "REPLAY"), payStore,
+    [["else if (await this.#linksHold(client, t, lineCandidates))", "else if (true)"]]],
   // The pending walks exclude a principal's own promotions only, so the newly linked person is taken up (contacts) or
   // held as promotedElsewhere (documents).
   ["contact pending excludes a candidate promoted to anyone", AFTER, J("PROMOTE", "RELINK"), contacts,
@@ -1628,7 +1630,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 15$/m);
+assert.match(baseline.stdout, /^# pass 16$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1742,7 +1744,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 15$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 16$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;

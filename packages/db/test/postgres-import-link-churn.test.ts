@@ -726,3 +726,18 @@ for (const mode of ["candidatework", "payhistory", "recruit", "promote", "docpro
     });
   }
 }
+
+test("LINK_CHURN_PAYHISTORY_REPLAY: after a complete import, a replay whose link moves between its read and its write is refused linkChanged (exit 3), never counted unchanged, and the stored rows stay identical", async (t) => {
+  const w = await world(t, "payhistory");
+  const first = await w.run();
+  assert.deepEqual([first.exit, first.receipt.status, w.section(first.receipt).write.inserted], [0, "ok", 3], "the first run imports C's history to P");
+  const before = await snapshot(w.db.pool);
+  // The replay plans with P (the same digests as stored), then staff move C to P2 before its write.
+  const replay = await w.run(afterLinkRead("payhistory", () => relink(w.db, w.P, w.P2, w.legacy)));
+  const write = w.section(replay.receipt).write;
+  assert.deepEqual([replay.exit, replay.receipt.status, write.inserted, write.unchanged, write.conflicts, write.refused], [3, "incomplete", 0, 0, 0, { linkChanged: 3 }],
+    "every exact replay is refused linkChanged, none counted unchanged");
+  assert.deepEqual(changed(before, await snapshot(w.db.pool)).filter((n) => n.startsWith("public.legacy_pay_history")), [], "the stored history is identical");
+  assert.deepEqual(await w.people(), { "legacy_pay_history_lines.person_id": { P: 4 } }, "and still sits on P");
+  for (const f of w.receipts()) for (const v of [w.P, w.P2, ...LEGACY_REFS]) assert.ok(!f.text.includes(v), "no receipt carries a person, a legacy id or a legacy ref");
+});
