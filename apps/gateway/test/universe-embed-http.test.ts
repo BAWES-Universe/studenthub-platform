@@ -210,6 +210,8 @@ const goldenCases: RequestCase[] = [...ordinary, ...manifest.filter(c => c.metho
 // table box from breaking inside a word (reports browser check); every other row, and every gate state, is unchanged.
 // Re-pinned for the export download not-found page (row 21, GET /exports/example text/html): a browser following an export
 // link that is not theirs gets the shared not-found page (list exports browser check), as row 23 (/unknown) does; JSON is unchanged.
+// Re-pinned again for the shared style sheet (rows 36 and 37): the error summary's link is top-aligned, so its bullet sits on
+// the reason's first line on a phone (self-edit choices browser check); every other row, and every gate state, is unchanged.
 const GOLDENS: string[] = [
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
@@ -247,8 +249,8 @@ const GOLDENS: string[] = [
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
-  "083ff50787de7fcc7dcf194670deee3c9fad7dd3cdf2691d9f28e12f6576c178",
-  "083ff50787de7fcc7dcf194670deee3c9fad7dd3cdf2691d9f28e12f6576c178",
+  "434d6fa0b4b1e1dc325ef51c1627069bbb5c6f69a433ffe41389672385b9f2bb",
+  "434d6fa0b4b1e1dc325ef51c1627069bbb5c6f69a433ffe41389672385b9f2bb",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
