@@ -48,7 +48,8 @@ Rules for the mapper (pure, importer's `m4-access-offers.ts`):
   - `access.unverified`
   - `access.emailDuplicate`, when two offers on one company share an address HMAC; neither is made.
 - `access.unverified` and `access.emailDuplicate` rows (a live person on a live company or store, but no address a claimant may match) become **review items** instead (below). The other codes make nothing: there is nobody to give access to.
-- If D2 is decided against the verified-address claim, every row that would be an offer becomes a review item, and no offer is ever written.
+- The **claim policy** says whether a verified row may become an offer. It has two values, `offer` and `staffOnly`, and is stored as a single row with the decision reference that set it (desk #393 comment and Linear issue). The import reads it at the start of each write and records it in the receipt. Only `offer` lets an offer be written, and `offer` can be set only by recording D2 as allowed. While D2 is unrecorded or refused, the policy is `staffOnly`. That is the no-self-claim case, not an implementation of D2.
+- Under `staffOnly`, a row that would have been an offer (live, imported, with a verified address and no duplicate) becomes a review item with reason **`access.staffOnlyPolicy`**. No offer is written.
 
 New table `legacy_access_review`, a **staff-only queue**, separate from the offers. It is the only record staff work from, and no claimant path can read or act on it:
 
@@ -56,7 +57,7 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 |---|---|
 | `id` | uuid, from its own sequence space (it is never an offer id) |
 | `source`, `legacy_id`, `org_id`, `store_id`, `digest` | as for an offer |
-| `reason` | `access.unverified` or `access.emailDuplicate` |
+| `reason` | `access.unverified`, `access.emailDuplicate`, or `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`). Exactly one reason per item; the mapper picks the first that applies in that order |
 | `email_hmac` | **none.** The item carries no address digest, so no lookup can match it to a signed-in person |
 | `contact_display` | the legacy name and address as legacy holds them, so staff can identify the person. Readable only through the staff store below, and never hashed or compared |
 | `state` | `open`, `assigned` (with `assigned_to`, `assigned_by`, `assigned_at`, `evidence`, `grant_ref`), `dismissed` (with `dismissed_by`, reason code) |
@@ -102,6 +103,7 @@ The id map (`legacy_id_maps`) keys each offer by `legacy_id`, with its `digest`.
 - Revoking or keeping the grant is an operator disposition (`m4 dispose`, the M-7 disposition design), or an owner or staff action on the Access pages.
 - An open offer or open review item can be withdrawn by the import without a hold, because nobody holds anything through it. A dismissed review item stays dismissed unless its row changes.
 - A third write on the same rows changes nothing.
+- A change of claim policy is treated like a change of row. `staffOnly` to `offer` withdraws each open `access.staffOnlyPolicy` item (`policy`) and inserts its offer. `offer` to `staffOnly` withdraws each open offer and inserts its `access.staffOnlyPolicy` item. An assigned item or a claimed offer is not moved, and its grant is not touched.
 - The member half shares its source rows with the importer's coming `stale.company_contact` check (findings 2 and 3). A link whose access turns on is then both stale as a contact and a new offer. The two checks report it independently.
 
 ## 5. Proof (dry run, gate `dryRun`)
@@ -120,6 +122,14 @@ The id map (`legacy_id_maps`) keys each offer by `legacy_id`, with its `digest`.
   3. a principal who is not staff cannot list or assign the queue;
   4. staff assign the item to that principal with an evidence note: the grant, the audit row with the staff principal and the evidence, and `assigned` are written in one transaction;
   5. a third write changes nothing, and a refresh that verifies the address holds the write as `stale.legacy_access` instead of making an offer.
+- **Claim policy `staffOnly` (D2 unrecorded or refused), end to end.** Legacy has a live member with a verified address and no duplicate:
+  1. the write makes no offer, and exactly one review item with reason `access.staffOnlyPolicy`; the receipt records the policy;
+  2. a second and a third write on the same rows replay to the same single item (same id, same reason, same digest), with no offer and no second item;
+  3. that person signs in with the matching Universe-verified address: "Your access" shows nothing, and a direct claim with the item's id is refused (`notFound`);
+  4. a staff assignment before D1 and D3 are recorded refuses (`access.notSignedOff`) and writes nothing; the item stays `open`;
+  5. once D1 and D3 are recorded (in the test, by the fixture's decision rows), the same staff assignment writes the grant with the D1 role, the audit row with the staff principal and evidence, and `assigned`, in one transaction;
+  6. setting the policy to `offer` afterwards leaves the assigned item and its grant as they are.
+- A policy switch on an open item, both ways, moves it as §4 says, with nothing left in the other record.
 - A staff dismissal leaves no grant, and the item stays dismissed on an unchanged re-run.
 - Before D1 and D3 are recorded, an accept and a staff assignment both refuse (`access.notSignedOff`) and write nothing.
 - Each §4 row, for an open and a claimed offer, with the exit code, the counts, the offer states and every public table pinned row for row.
@@ -132,7 +142,7 @@ The id map (`legacy_id_maps`) keys each offer by `legacy_id`, with its `digest`.
 These are decisions to record, not defaults to build. Nothing that depends on one is implemented until it is recorded on desk #393 and in Linear.
 
 - **D1. Role for a legacy member.** Undecided. The candidates are `org-owner` with `subtree` (legacy gives a contact with access the whole employer app for their company and its sub-companies) and `recruiter` (fewer rights; an owner promotes them later). Store offers are `store-manager` with `self`, which also needs D3. D1 is decided from the §7 comparison, and the narrowest role that covers what legacy members actually did is preferred.
-- **D2. Verified address as a claim.** Undecided. Is an explicit accept on a Universe-verified address acceptable, given the data map's "no identity joins" rule? The case for it: it is the native invitation's own proof, applied after import, not a join made at import. If it is refused, no offer is written, every row is a review item, and only staff grant access.
+- **D2. Verified address as a claim.** Undecided. Is an explicit accept on a Universe-verified address acceptable, given the data map's "no identity joins" rule? The case for it: it is the native invitation's own proof, applied after import, not a join made at import. If it is refused, or until it is recorded, the claim policy is `staffOnly`: no offer is written, every verified row is a review item with reason `access.staffOnlyPolicy`, and only staff grant access, once D1 and D3 are recorded.
 - **D3. Capability sign-off.** See §7. Until it is recorded, no grant is written by either path.
 - **Who builds what.** This proposes:
    - the access lane: the migration, the offers store, the claim on "Your access", the staff assignment, the grant write and the suite;
