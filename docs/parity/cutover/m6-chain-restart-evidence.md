@@ -74,10 +74,12 @@ Two more controls cover this:
 ## Results (local, PostgreSQL 16)
 
 - Suite: 3 of 3 pass, about 11 s.
-- Mutation harness: 32 CONTROL lines, every journey alone `# pass 1`, 6/6 mutants killed, about 2 min. Afterwards no `m6cr` database and no ledger directory is left.
+- Mutation harness: 33 CONTROL lines (with the watch-failure control), every journey alone `# pass 1`, 6/6 mutants killed, about 2 min. Afterwards no `m6cr` database and no ledger directory is left.
 
 ## What this does not cover
 
 - A stop inside every mode: only `staffwork` is stopped mid-write here. The per-mode restart suites (write, promote, doccopy, docpromote, recruit, staffwork, candidatework, payhistory) each stop their own mode.
 - Legacy changing between the stopped chain and the re-run (M-7 deltas), and the dispose gate.
 - A host or process crash, or anything on staging or against a legacy copy.
+
+A failed record-window watch fails its run. The watch is awaited before the run settles, and its failure is part of the run's result, raised by the run's own cleanup (before, it went only to the stop's failure list, so a normally completing run with a failed watch passed). A watch-failure control (`*_MUT_FAIL_WATCH`) makes the watch fail at once on a normally completing run, and checks that the run fails naming it, which brings the harness to 33 CONTROL lines.
