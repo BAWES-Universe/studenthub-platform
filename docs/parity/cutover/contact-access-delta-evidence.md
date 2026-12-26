@@ -70,4 +70,4 @@ The lifecycle, sweep, interruption and ownership controls are those of the brand
 
 The record-window watch is awaited before a run settles, and its failure fails that run through the run's own cleanup, not only through a stop. A watch-failure control shows this on a normally completing run.
 
-A local run on PostgreSQL 16 printed 33 CONTROL lines and killed 9 of 9 mutants. Every journey passed alone, unmutated, first. Nothing was left under the `cacc` prefix and no ledger directory remained.
+A local run on PostgreSQL 16 printed 34 CONTROL lines and killed 9 of 9 mutants. A suite child that cannot be spawned is terminal at once, so the watch stops and the run settles with the spawn error (failed-spawn control). Every journey passed alone, unmutated, first. Nothing was left under the `cacc` prefix and no ledger directory remained.
