@@ -7,7 +7,7 @@ This pins what `m4 write` does today with legacy `company_contact.allow_access`,
 
 ## Setup
 
-- One top-level company (7101) and one store (7201).
+- One top-level company (7101) and one store (7201). The store names p1 as its manager (`store.store_manager_uuid`), and the legacy `store_manager` table has a manager of its own (m1) for the store.
 - Legacy person p1 is the company's contact (link l1, `allow_access = 0`).
 - Legacy person p2 is its member (link l2, `allow_access = 1`). In legacy, p2 signs in to the company.
 
@@ -36,12 +36,12 @@ No receipt carries a link id, person id or name.
 | `CONTACT_ACCESS_UNKNOWN` | l1 `allow_access` 0 → null | **ok, exit 0**, nothing vanished or stale | l1 stays a live contact. It is only reported under `contact.badAccess`. |
 | `CONTACT_ACCESS_DELETED` | l1 hard-deleted | incomplete, exit 3, `vanished.company_contact = 1` | l1 stays a live contact. The private report names it. |
 
-In every journey the third write reports the same as the second and changes nothing.
+In every journey the third write changes nothing. It reports the same as the second, except in `CONTACT_ACCESS_TURNED_OFF`: there the exit, the status and the rows stay the same, and l2, inserted by the second write, now counts as unchanged (`unchanged: 2`).
 
 1. **Legacy members and store managers are never imported as access.**
    - The access contract (A2/O4) says `company_contact` rows with `allow_access = 1` import as grants. The cutover plan says they, and store managers, "come with the grant import (M-3)".
    - M-3 is only the link report ("nothing here links anyone"), and no step writes a grant or a `store_manager_access` row.
-   - M-4 reads neither the legacy `store_manager` table nor `store.store_manager_uuid` (`M4_SOURCES`).
+   - M-4 reads neither the legacy `store_manager` table nor `store.store_manager_uuid` (`M4_SOURCES`). The suite records every legacy SELECT, and none of them names either, so the fixture's manager rows give no `store_manager_access` row.
    - So at cutover, every legacy company member and store manager would have no StudentHub access until someone invites or grants them again. The write still ends `ok`: `contact.access` is a report rule, not a hold.
 2. **A contact whose access legacy turns on stays a plain contact, and the write passes.** The link is still in legacy, so it is not vanished. No check compares the plan's access split with the id map, so it is not stale either. The receipt is `ok` and promotion is not held. The only sign is the link id under `contact.access` in the private report, mixed with every other member.
 3. **A contact whose access becomes unknown stays live, and the write passes.** The same applies: the link is quarantined in the plan (`contact.badAccess`), but the imported contact is neither stale nor removed, and the write is `ok`.

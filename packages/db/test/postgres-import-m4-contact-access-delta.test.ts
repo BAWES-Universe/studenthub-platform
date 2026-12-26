@@ -56,7 +56,8 @@ const NOW = "2026-12-22T06:00:00.000Z";
 const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
 const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
 type Row = Record<string, unknown>;
-type Sources = Record<M4Table, Row[]>;
+/** M-4's legacy tables, plus the legacy store_manager table, which M-4 does not read: the fixture holds one row to show it. */
+type Sources = Record<M4Table, Row[]> & { store_manager: Row[] };
 
 before(() => {
   assert.ok(URL, "DATABASE_URL is required for the contact access delta journeys");
@@ -65,13 +66,15 @@ before(() => {
 // One top-level company (7101) with one store (7201). Legacy person p1 is the company's contact (link l1,
 // allow_access = 0) and p2 its member (link l2, allow_access = 1): in legacy p2 signs in to the company.
 const COMPANY = "7101", STORE = "7201";
-const L1 = "cacc-l1", L2 = "cacc-l2", P1 = "cacc-p1", P2 = "cacc-p2";
+const L1 = "cacc-l1", L2 = "cacc-l2", P1 = "cacc-p1", P2 = "cacc-p2", M1 = "cacc-m1";
 const link = (id: string, person: string, allow: unknown): Row =>
   ({ company_contact_uuid: id, contact_uuid: person, company_id: Number(COMPANY), contact_position: "Synthetic Position", allow_access: allow, created_at: null, updated_at: null });
 const legacy = (): Sources => ({
   country: [], currency: [], bank: [], tag: [], brand: [], mall: [], university: [], area: [], contact_email: [], contact_phone: [], candidate: [],
   company: [{ company_id: Number(COMPANY), parent_company_id: null, deleted: 0, company_name: "Synthetic Company" }],
-  store: [{ store_id: Number(STORE), company_id: Number(COMPANY), brand_uuid: null, mall_uuid: null, store_name: "Synthetic Store", store_location: null, store_created_at: null, store_updated_at: null, deleted: 0 }],
+  // The store names p1 as its manager (the older pointer), and the store_manager table has a manager of its own (m1).
+  store: [{ store_id: Number(STORE), company_id: Number(COMPANY), brand_uuid: null, mall_uuid: null, store_name: "Synthetic Store", store_location: null, store_created_at: null, store_updated_at: null, deleted: 0, store_manager_uuid: P1 }],
+  store_manager: [{ store_manager_uuid: M1, store_id: Number(STORE), company_id: Number(COMPANY), name: "Synthetic Manager", email: "m1@store.example", email_verification: 1, created_at: null, updated_at: null }],
   contact: [
     { contact_uuid: P1, contact_name: "Synthetic Contact One", contact_email: "one@contact.example", deleted: 0 },
     { contact_uuid: P2, contact_name: "Synthetic Member Two", contact_email: "two@contact.example", deleted: 0 },
@@ -93,6 +96,7 @@ async function isolated(t: TestContext): Promise<IsolatedImportDatabase & { oper
 /** A staging-marked target, the CLI's deps over the current synthetic rows, and a plan + write pair. */
 async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Sources) {
   const { pool, operator } = db;
+  const selects: string[] = [];
   const dir = mkdtempSync(path.join(tmpdir(), `cacc-${RUN}-`));
   // Its removal is registered as soon as it exists, before anything else can fail.
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -107,7 +111,8 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
   const deps = (extra: Record<string, string> = {}): CliDeps => ({
     env: { ...env, ...extra, M4_INVOCATION: randomUUID() },
     lock: async () => ({ held: true, release: () => undefined }),
-    reader: () => ({ rows: async (sql) => sourcesOf()[/FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table] }),
+    // Every legacy SELECT is recorded, so a journey can show what M-4 reads.
+    reader: () => ({ rows: async (sql) => { selects.push(sql); return sourcesOf()[/FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table]; } }),
     // Every CLI connection is to the journey's own database, or the run fails.
     target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
     provenance: () => ({ head: revision, clean: true, artifact }),
@@ -128,7 +133,7 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
     return { plan, ...(await once("write", { M4_EXPECTED_PLAN: plan.receipt.plan! })) };
   };
   const receipts = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".receipt.json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  return { once, write, receipts };
+  return { once, write, receipts, selects };
 }
 
 /** Every public table, each as its rows' whole text, sorted. */
@@ -218,7 +223,7 @@ function outcome(run: Run) {
 }
 /** No receipt carries a link id, person id or name. */
 function noPrivate(j: Journey) {
-  for (const f of j.h.receipts()) for (const v of [L1, L2, P1, P2, "Synthetic"]) assert.ok(!f.text.includes(v), `${f.name} carries no ${v}`);
+  for (const f of j.h.receipts()) for (const v of [L1, L2, P1, P2, M1, "Synthetic"]) assert.ok(!f.text.includes(v), `${f.name} carries no ${v}`);
 }
 const write = (w: Partial<Record<"inserted" | "adopted" | "unchanged", number>>) => ({ inserted: 0, merged: 0, adopted: 0, unchanged: 0, conflicts: [], refused: {}, ...w });
 const step = (legacy: number, mapped: number, issueIds: Record<string, string[]>, w: Parameters<typeof write>[0]) =>
@@ -245,10 +250,15 @@ test("CONTACT_ACCESS_MEMBERS a legacy member (allow_access = 1) is only reported
   // M-4 reads no legacy store manager at all: neither the store_manager table nor store.store_manager_uuid.
   assert.equal(Object.hasOwn(M4_SOURCES, "store_manager"), false, "M-4 reads no store_manager table");
   assert.equal((M4_SOURCES.store as readonly string[]).includes("store_manager_uuid"), false, "M-4 reads no store's manager");
+  // The fixture's store_manager row (m1) and the store's pointer to p1 are never selected, and give no store access.
+  assert.ok(j.h.selects.length > 0, "the writes read legacy");
+  assert.deepEqual(j.h.selects.filter((sql) => /store_manager/.test(sql)), [], "no legacy SELECT names store_manager or store_manager_uuid");
+  assert.equal(j.baselineAccess.storeRows, 0, "the store's manager (m1, and the pointer to p1) gets no store_manager_access row");
   assert.equal((await j.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM principals")).rows[0]!.n, 0, "no legacy contact or member became a person who can sign in");
   const second = steady(j);
   assert.deepEqual([second.exit, second.status, second.vanished, second.stale, second.contacts], [0, "ok", {}, {}, step(2, 1, { "contact.access": [L2] }, { unchanged: 1 })],
     "a second write on unchanged rows is ok, with l1 unchanged and l2 reported again");
+  assert.deepEqual(changedTables(j.stored, j.afterSecond), {}, "and it changes no table, row for row");
   assert.deepEqual(await access(j.db.pool), BASELINE_ACCESS, "still no grant and no store manager access");
   noPrivate(j);
 });
