@@ -37,7 +37,7 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
    - **`arabic-profile-1280`:**
      - Every Edit link on the Arabic profile is in Arabic script, with no Latin letters.
      - A reload stays Arabic.
-     - The person's edit form opens in Arabic.
+     - The person's objective form opens in Arabic. That means it answers 200 and shows `#profile-edit-form` with its value field, labelled "الهدف المهني". An Arabic 503 page, which is also right to left, does not pass.
      - Stored: `ar`, 1 audit row.
    - **`edit-name-arabic-390`:**
      - The Arabic name form is checked for layout.
@@ -83,6 +83,9 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
   - The runner passed 4/4 twice against PostgreSQL 17, with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build). Each run's record ended `"dropped": true`.
   - `comms-close-control.mjs arabic-profile` passed. The run was invalid with "closing a browser context in switch-to-arabic-390" and exited 1. The browser closed and the run database was dropped.
   - No `comms_arabic_browser_` database was left.
+  - **Review follow-up (amend 1):**
+    - The runner passed 4/4 again.
+    - **Control:** the built form handler was made to answer the objective form with its Arabic 503 failure page. The runner from before this follow-up still passed 4/4. The amended runner failed `arabic-profile-1280` on "the edit form opens".
   - Gateway suites after the fix: `web-ui` 30/30 (with the new test), `universe-embed-http` 8/8, `notifications-http` 3/3, `language-preference` 28/28, `profile-kit` 14/14. `tsc --noEmit` is clean.
 - **Commands:** as in `comms-feed-browser-evidence.md`, with `node tools/browser-acceptance/comms-arabic-profile.mjs` as the runner and `COMMS_ARABIC_PROFILE_BROWSER_ARTIFACTS` for the output folder.
   - **After an interrupted run:** as in `comms-error-pages-browser-evidence.md`. Drop only the exact name in a `run-database-<tag>.json` record not marked dropped, on the checked loopback server, and never by prefix. A `comms_arabic_browser_…` database with no readable record is reported and left in place.

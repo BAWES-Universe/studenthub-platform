@@ -242,7 +242,12 @@ try {
     await page.reload();
     assert.deepEqual(await direction(page), RTL, "a reload stays Arabic");
     // Another page of the person's opens in Arabic too.
-    const other = (await visit(context, "/profile/edit/objective")).page;
+    // The form itself must open: an Arabic 503 page would also read right to left.
+    const { page: other, status: otherStatus } = await visit(context, "/profile/edit/objective");
+    assert.equal(otherStatus, 200, "the edit form opens");
+    assert.equal(await other.locator("#profile-edit-form").isVisible(), true, "the form is shown");
+    assert.equal(await other.locator('#profile-edit-form [name="value"]').isVisible(), true, "the objective field is shown");
+    assert.equal(await other.getByLabel("الهدف المهني", { exact: true }).isVisible(), true, "the field has its Arabic label");
     assert.deepEqual(await direction(other), RTL, "the edit form is Arabic");
     assert.deepEqual(await stored(sara), { language: "ar", name: null, audits: 1 }, "one saved language");
     return saved;
