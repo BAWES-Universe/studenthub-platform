@@ -417,8 +417,10 @@ function harness(opts: HarnessOptions = {}): Harness {
       assert.equal(db.writer, me, "the read model is used only by the lock holder");
       return {
         // Like the store: same digest unchanged, another digest a conflict that overwrites nothing.
-        importTransfers: async (transfers) => {
+        importTransfers: async (transfers, lineCandidates) => {
           if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
+          // The CLI names every planned line's legacy candidate, so the store can recheck each link at write time.
+          for (const t of transfers) for (const l of t.lines) assert.equal(db.candidateLinks.get(lineCandidates.get(l.legacyRef) ?? ""), l.personId, l.legacyRef);
           if (db.payFailOn === "write") throw new Error("synthetic write failure");
           calls.push(`payhistory.import:${transfers.length}`);
           let inserted = 0, unchanged = 0;
