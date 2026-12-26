@@ -184,6 +184,8 @@ function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
           if (stall) await client.query("SELECT pg_sleep(3)");
           const intents = readRunLedger(ledgerOf(name), OWN(name, child.pid)).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
+          // The query took a turn of its own: the child may have exited, been found terminal, or a kill started meanwhile.
+          if (killing || exited || terminal) break;
           if (held.length) { timedOut = true; void kill(); break; }
           await new Promise((r) => setTimeout(r, 10));
         }
