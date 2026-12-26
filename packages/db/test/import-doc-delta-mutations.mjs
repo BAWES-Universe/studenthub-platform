@@ -522,6 +522,23 @@ function groupState(pgid, stats = procStats) {
   }
   return live ? "live" : "gone";
 }
+/** What /proc shows of process group `pgid`'s members (pid, state, whether it carries an owner token), for failure messages. */
+function groupMembersSeen(pgid) {
+  try {
+    const seen = procStats().filter((stat) => {
+      if (stat === undefined) return false;
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return Number(fields[2]) === pgid;
+    }).map((stat) => {
+      const pid = Number(stat.slice(0, stat.indexOf(" ")));
+      const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+      let token = "unreadable";
+      try { token = /\0?[A-Z_]+_MUT_OWNER=/.test(readFileSync(`/proc/${pid}/environ`, "latin1")) ? "token" : "no token"; } catch { /* left unreadable */ }
+      return `${pid} ${state} ${token}`;
+    });
+    return seen.length ? seen.join("; ") : "no member";
+  } catch (error) { return `unreadable: ${error.message}`; }
+}
 /** Every process's /proc/<pid>/stat line; undefined for a process that ended before it was read; any other error throws. */
 function procStats() {
   return readdirSync("/proc").filter((n) => /^\d+$/.test(n)).map((n) => {
@@ -875,7 +892,12 @@ async function ownedHarnessOnce({ armOnLine, readyMs, ackHeld }, env, timeoutMs,
       let after = groupIdentity(pid, token);
       // A sleeper still exiting can read foreign or unknown for a moment: keep reading (no further signal) until it is gone.
       for (let i = 0; i < 200 && after !== "gone"; i++) { await new Promise((r) => setTimeout(r, 25)); after = groupIdentity(pid, token); }
-      if (after !== "gone") failures.push(`the copy's self-check sleeper ${pid} is still live after SIGKILL, or its state could not be read for certain`);
+      if (after !== "gone") { failures.push(`the copy's self-check sleeper ${pid} is still live after SIGKILL, or its state could not be read for certain`); continue; }
+      // Gone by identity must also be gone by state (any member of the group, token or not): a disagreement is named with
+      // what /proc shows, never taken as gone. Nothing more is sent: the group is no longer known to be the copy's.
+      let plain = groupState(pid);
+      for (let i = 0; i < 80 && plain === "live"; i++) { await new Promise((r) => setTimeout(r, 25)); plain = groupState(pid); }
+      if (plain !== "gone") failures.push(`the copy's self-check sleeper ${pid} reads gone by its owner token but ${plain} by its group (${groupMembersSeen(pid)}), so it is left untouched`);
     }
     return { failures, mutatedAtEnd, leftAtEnd, fixturesLeft, swept: groupGone, sleepers };
   };
@@ -1378,7 +1400,7 @@ async function heldSleeperControl() {
     assert.deepEqual([child.timedOut, child.signal], [true, "SIGKILL"], `a held sleeper: the copy was killed by its owner\n${child.stdout}${child.stderr}`);
     assert.equal(child.sleepers.length, 1, "a held sleeper: the owner adopted the one sleeper the copy announced");
     // No fallback kill: the owner's adoption is the only kill, and it requires the copy's token.
-    assert.deepEqual(child.sleepers.filter(groupAlive), [], "a held sleeper: the sleeper is gone");
+    assert.deepEqual(child.sleepers.filter(groupAlive), [], `a held sleeper: the sleeper is gone (${child.sleepers.map(groupMembersSeen).join(" | ")})`);
   }
   process.stdout.write("CONTROL a copy killed while it held a self-check sleeper: its owner adopted the sleeper and ended it\n");
 }
@@ -1469,7 +1491,7 @@ async function closedDuringQuiesceControl() {
   assert.deepEqual(control.signals.filter((s) => s.at >= error.closedAt).map((s) => s.signal), [], "a close during the quiesce: nothing was sent to the group after the close");
   assert.deepEqual(control.kills, [], "a close during the quiesce: the owner sent no SIGKILL to a group it could not confirm");
   assert.equal(error.cleaned.swept, false, "a close during the quiesce: nothing was swept");
-  assert.deepEqual(error.cleaned.sleepers.filter(groupAlive), [], "a close during the quiesce: the copy's sleeper was adopted and ended");
+  assert.deepEqual(error.cleaned.sleepers.filter(groupAlive), [], `a close during the quiesce: the copy's sleeper was adopted and ended (${error.cleaned.sleepers.map(groupMembersSeen).join(" | ")})`);
   takeOwnFailures(error, "a close during the quiesce");
   process.stdout.write("CONTROL a copy whose leader exited during its quiesce, its group then unreadable: nothing sent after the close, nothing swept\n");
 }
@@ -1481,7 +1503,7 @@ async function neverClosedControl() {
   assert.match(error.failures[0], /^the copy did not exit within 10 s of SIGKILL/, "a copy that never closes: the owner named the missing exit");
   assert.ok(error.cleaned.failures.some((f) => f.includes("never reported its close")), "a copy that never closes: its end is reported as uncertain");
   assert.equal(error.cleaned.swept, false, "a copy that never closes: nothing was swept");
-  assert.deepEqual(error.cleaned.sleepers.filter(groupAlive), [], "a copy that never closes: its sleeper was adopted and ended");
+  assert.deepEqual(error.cleaned.sleepers.filter(groupAlive), [], `a copy that never closes: its sleeper was adopted and ended (${error.cleaned.sleepers.map(groupMembersSeen).join(" | ")})`);
   const polls = error.watchPolls();
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(error.watchPolls(), polls, "a copy that never closes: the close watch settled");
