@@ -513,6 +513,15 @@ function groupIdentity(pgid, token, stats = procStats, environ = (pid) => readFi
 }
 /** The bound on an owner's quiesce of a copy before its kill, apart from the 10 s the copy then has to exit. */
 const QUIESCE_MS = 45_000;
+/**
+ * A quiesce that ran out of its deadline, classified by its kind and not its exact figure: the owner's quiesce is given
+ * what is left of its bound (so a 300 ms deadline can read 299 ms), and the helper may also expire early with no time
+ * left to let the group run. True when `failure` is such an expiry of a deadline of 1 to `ms` ms.
+ */
+function quiesceExpired(failure, ms) {
+  const m = /before its kill: it did not finish within its (\d+) ms deadline(?: \(no time left to let the group run and stop it again\))?$/.exec(failure ?? "");
+  return Boolean(m) && Number(m[1]) >= 1 && Number(m[1]) <= ms;
+}
 function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
 /**
  * A sleeper for the quiesce self-checks: a group of its own (so the check signals it alone), started only when the
@@ -837,7 +846,7 @@ async function ownedHarnessOnce({ armOnLine, readyMs, ackHeld }, env, timeoutMs,
     // any real cleanup failure stays visible to track and the stop handler.
     if (probeFails && failure?.message === "control: the observation fails" && cleaned.failures.length === 0) recorded.add(error);
     // Likewise the late-probe control's own expected failure, when it is the only one.
-    if (pending.quiesceControl && !failure && cleaned.failures.length === 1 && cleaned.failures[0].endsWith("before its kill: it did not finish within its 300 ms deadline")) recorded.add(error);
+    if (pending.quiesceControl && !failure && cleaned.failures.length === 1 && quiesceExpired(cleaned.failures[0], 300)) recorded.add(error);
     // Likewise the unknown-inventory control's own expected failure: the leader closed, and its group could not be read.
     // And the never-closed control's: the copy was killed, never reported its close, and nothing was swept for it.
     if (ignoreClose && failure?.message.startsWith("the copy did not exit within 10 s of SIGKILL") && cleaned.failures.length === 1 && cleaned.failures[0].includes("never reported its close")) recorded.add(error);
@@ -918,7 +927,7 @@ async function lateProbeControl() {
   // Long enough for the pending probe to answer, and for any round after it to have sent its signals.
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   assert.ok(error instanceof CleanupError, `the late probe: the owner reports the quiesce that passed its deadline (${error})`);
-  assert.ok(error.failures.some((f) => f.endsWith("before its kill: it did not finish within its 300 ms deadline")), `the late probe: the failure names the deadline\n${error.failures.join("\n")}`);
+  assert.ok(error.failures.some((f) => quiesceExpired(f, 300)), `the late probe: the failure names the deadline\n${error.failures.join("\n")}`);
   assert.ok(control.killedAt !== undefined, "the late probe: the owner went on to the kill");
   assert.deepEqual(control.signals.filter((s) => s.at >= control.killedAt), [], "the late probe: no signal is sent once the reap starts");
   assert.deepEqual(control.signals.map((s) => s.signal), ["SIGSTOP"], "the late probe: the only signal is the stop before the first probe");
@@ -1179,7 +1188,7 @@ async function childQuiesceFailureControl() {
   let error;
   try { error = await run(undefined, { timeoutMs: 2_000, expectQuiesceFailure: true }).then(() => undefined, (e) => e); } finally { pending.quiesceControl = undefined; }
   assert.ok(error instanceof CleanupError, `a failed suite-child quiesce: the run failed (${error?.message ?? "it passed"})`);
-  assert.match(error.failures[0], /^quiesce of the suite child of run r[0-9a-f]{10} before its kill: it did not finish within its 300 ms deadline$/, "a failed suite-child quiesce: the run's error names the quiesce");
+  assert.ok(/^quiesce of the suite child of run r[0-9a-f]{10} before its kill: /.test(error.failures[0]) && quiesceExpired(error.failures[0], 300), `${error.failures[0]}: ` + "a failed suite-child quiesce: the run's error names the quiesce");
   assert.equal(error.result?.signal, "SIGKILL", "a failed suite-child quiesce: the child was still killed");
   // The kill may have landed in a record window (a quiesce that failed guarantees nothing): such a database is named in
   // the sweep's failure and left untouched; this control is the operator for its own run and drops it by that name.
