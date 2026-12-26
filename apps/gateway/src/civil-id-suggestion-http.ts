@@ -7,7 +7,7 @@ const sessionCookie = (header:string|undefined) => { for (const part of header?.
 // The civil ID event table keys submissions by uuid, and a suggestion id is already one, so it doubles as the submission id.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const submissionId = (id:string) => id;
-const errorBody = (message:string) => `<main id="main" class="profile-ui"><div class="p-shell"><section class="p-main p-card p-stack"><h1>Civil ID</h1><section class="p-error-summary" role="alert"><h2>Check your details</h2><p>${esc(message)}</p></section><a href="/profile#field-civilId">Back to profile</a></section></div></main>`;
+const errorBody = (message:string) => `<main id="main" class="profile-ui"><div class="p-shell"><section class="p-main p-card p-stack"><h1>Civil ID</h1><section class="p-notice p-notice-error" role="alert"><h2>Check your details</h2><p>${esc(message)}</p></section><a href="/profile#field-civilId">Back to profile</a></section></div></main>`;
 
 export interface CivilIdSuggestionService {
   readonly store: CivilIdOcrStore;
