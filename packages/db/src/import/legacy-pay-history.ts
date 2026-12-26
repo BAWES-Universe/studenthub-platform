@@ -48,7 +48,12 @@ export type LegacyPayHistoryRefusal =
   /** A line or child transfer another transfer already holds. */
   | "line_taken" | "child_taken"
   /** A rule the tables hold (a ref, currency, status, amount or flag they refuse). */
-  | "invalid";
+  | "invalid"
+  /**
+   * A line's legacy candidate is no longer linked to the person the plan named (relinked or unlinked after the run read
+   * its links), or the caller named no candidate for it: nothing of the transfer is written.
+   */
+  | "linkChanged";
 export interface LegacyPayHistoryImportResult {
   readonly inserted: number;
   readonly unchanged: number;
@@ -91,7 +96,12 @@ export class PostgresLegacyPayHistoryStore {
   }
   async close(): Promise<void> { if (this.#owns) await this.#pool.end(); }
 
-  async importTransfers(transfers: readonly LegacyPayHistoryTransferRow[]): Promise<LegacyPayHistoryImportResult> {
+  /**
+   * `lineCandidates` names each planned line's legacy candidate (line ref to legacy candidate id). Before a transfer is
+   * written, every one of its lines' links is read again in this transaction, `FOR SHARE`, so a relink or unlink after
+   * the run read its links cannot write that history to the earlier person, and no link can change until the commit.
+   */
+  async importTransfers(transfers: readonly LegacyPayHistoryTransferRow[], lineCandidates: ReadonlyMap<string, string>): Promise<LegacyPayHistoryImportResult> {
     let inserted = 0, unchanged = 0;
     const conflicts: { legacyRef: string; existingDigest: string; incomingDigest: string }[] = [];
     const refused: { legacyRef: string; code: LegacyPayHistoryRefusal }[] = [];
@@ -110,6 +120,10 @@ export class PostgresLegacyPayHistoryStore {
         if (held) {
           if (held.digest === t.digest) unchanged++;
           else conflicts.push({ legacyRef: t.legacyRef, existingDigest: held.digest, incomingDigest: t.digest });
+          continue;
+        }
+        if (!await this.#linksHold(client, t, lineCandidates)) {
+          refused.push({ legacyRef: t.legacyRef, code: "linkChanged" });
           continue;
         }
         await client.query("SAVEPOINT legacy_pay_history_row");
@@ -131,6 +145,21 @@ export class PostgresLegacyPayHistoryStore {
       throw e;
     } finally { client.release(broken); }
     return Object.freeze({ inserted, unchanged, conflicts: Object.freeze(conflicts), refused: Object.freeze(refused) });
+  }
+
+  /** Every line's legacy candidate is linked, now and until the commit, to the person the line names. */
+  async #linksHold(client: PoolClient, t: LegacyPayHistoryTransferRow, lineCandidates: ReadonlyMap<string, string>): Promise<boolean> {
+    if (!t.lines.length) return true;
+    const want = new Map<string, string>();
+    for (const l of t.lines) {
+      const candidate = lineCandidates.get(l.legacyRef);
+      if (candidate === undefined || (want.has(candidate) && want.get(candidate) !== l.personId)) return false;
+      want.set(candidate, l.personId);
+    }
+    const { rows } = await client.query<{ legacy_candidate_id: string; principal_id: string }>(
+      "SELECT legacy_candidate_id, principal_id FROM legacy_account_links WHERE legacy_candidate_id = ANY($1::text[]) FOR SHARE", [[...want.keys()]]);
+    const now = new Map(rows.map((r) => [r.legacy_candidate_id, r.principal_id]));
+    return [...want].every(([candidate, person]) => now.get(candidate) === person);
   }
 
   async #insert(client: PoolClient, t: LegacyPayHistoryTransferRow): Promise<void> {

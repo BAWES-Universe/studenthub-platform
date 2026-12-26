@@ -39,8 +39,13 @@ before(async () => {
     store[org] = randomUUID();
     await pool.query("INSERT INTO organization_stores(id,org_id,name,created_by_ref,updated_by_ref) VALUES($1,$2,$3,$4,$4)", [store[org], org, `${org} mall shop`, "a".repeat(64)]);
   }
+  // The account links the store rechecks at write time: "me" is legacy candidate 501, "other" 502.
+  const candidateOf: Record<string, string> = { me: "501", other: "502" };
+  for (const [person, candidate] of Object.entries(candidateOf)) {
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [person, candidate, "a".repeat(64)]);
+  }
   const june = Array.from({ length: 10 }, (_, i) => ({ id: String(99 + i), person: "me", org: "A" as const, total: `${i + 1}.000`, paid: true }));
-  const result = await new PostgresLegacyPayHistoryStore(pool).importTransfers([
+  const transfers = [
     // October 2025, complete: Me's paid line, another person's, and Me's unpaid one.
     transfer("1", "A", "2025-10-01", "2025-10-31", "complete", [{ id: "11", person: "me", org: "A", total: "120.500", paid: true }, { id: "12", person: "other", org: "A", total: "80.000", paid: true }, { id: "13", person: "me", org: "A", total: "5.000", paid: false }]),
     // November 2025, being distributed.
@@ -55,7 +60,9 @@ before(async () => {
     transfer("9", "A", "2025-08-01", "2025-08-31", "payment_sent", [{ id: "91", person: "me", org: "B", total: "55.000", paid: true }], [{ id: "10", org: "B", status: "complete" }]),
     // June 2024, complete: ten lines, ids 99 to 108.
     transfer("8", "A", "2024-06-01", "2024-06-30", "complete", june),
-  ]);
+  ];
+  const lineCandidates = new Map(transfers.flatMap((t) => t.lines.map((l) => [l.legacyRef, candidateOf[l.personId]!] as const)));
+  const result = await new PostgresLegacyPayHistoryStore(pool).importTransfers(transfers, lineCandidates);
   assert.deepEqual([result.inserted, result.refused, result.conflicts], [6, [], []], "the import store took every synthetic transfer");
   reads = new PostgresPayHistoryReads({ pool });
 });

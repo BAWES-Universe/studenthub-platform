@@ -23,10 +23,12 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //   - UNLINK: after a complete first run, staff unlink C and link no one;
 //   - MIDRUN: inside the first run, staff move C from P to P2 after the mode's own link read and before its write (the
 //     target's `candidateLinks()`, `recruitMaps().people`, `promoter().pending` or `pendingDocPromotions` is wrapped).
-// Each case pins the exits, the rerun's counts (compactly), the private report's refs (history modes), where every
+// Each case pins the exits, the rerun's counts (compactly), the first run's counts (history modes, MIDRUN), the run
+// after the rerun where its counts differ, the private report's refs (history modes), where every
 // person-bound row sits before and after the rerun (by P, P2 and the bystanders), and the tables the rerun changed. One
 // more run after the rerun must change no row in any table. No receipt carries a person, a legacy id or a legacy ref. It
-// characterizes today's CLI and changes none of it: the cases marked EXPOSURE and GAP are findings for the importer.
+// characterizes today's CLI and changes none of it: the cases marked EXPOSURE and GAP are findings for the importer
+// (payhistory MIDRUN was one, until the store rechecked each line's link at write time).
 //
 // Each case runs in a database of its own (helpers/isolated-import-database, prefix lchn_<run>_, where <run> is
 // LINK_CHURN_RUN or "local"), created, migrated and proven fresh before any write, used by every CLI connection, and
@@ -504,8 +506,13 @@ function compact(x: unknown): unknown {
 interface Pinned {
   /** [exit, status] of the first run (wrapped for MIDRUN), the rerun after the churn and the run after that. */
   readonly exits: readonly (readonly [number, string])[];
-  /** The rerun's section, compactly, and (promote, docpromote) the run after it; a history mode's next run publishes the rerun's counts again. */
+  /**
+   * The rerun's section, compactly, and (promote, docpromote) the run after it. A history mode's next run publishes the
+   * rerun's counts again, and is pinned only where it does not (the rerun was the first run to write).
+   */
   readonly second: unknown; readonly third?: unknown;
+  /** History modes, MIDRUN: the first run's section, compactly, as the link moved under it. */
+  readonly first?: unknown;
   /** History modes: the rerun's private report refs, compactly. */
   readonly refs?: unknown;
   /** Where the person-bound rows sit after the first run and after the rerun. */
@@ -545,8 +552,10 @@ async function churn(t: TestContext, mode: AnyMode, kase: Case): Promise<{ pinne
   const s2 = await snapshot(w.db.pool);
   const third = await w.run();
   assert.deepEqual(changed(s2, await snapshot(w.db.pool)), [], `${mode} ${kase}: the run after the rerun changes no row in any table`);
-  assert.deepEqual(w.section(third.receipt), w.section(second.receipt), `${mode} ${kase}: the run after the rerun publishes the same counts`);
+  // The run after the rerun publishes the rerun's counts again; where it does not (the rerun was the first to write), it is pinned too.
+  const again = JSON.stringify(w.section(third.receipt)) === JSON.stringify(w.section(second.receipt));
   return { pinned: { exits: [first, second, third].map((r) => [r.exit, r.receipt.status] as const), second: compact(w.section(second.receipt)),
+    ...(again ? {} : { third: compact(w.section(third.receipt)) }), ...(kase === "MIDRUN" ? { first: compact(w.section(first.receipt)) } : {}),
     refs: reportRefs(mode, second.report()), before, after: await w.people(), changed: changed(s1, s2) }, receipts: w.receipts().map((f) => f.text), private: [w.P, w.P2] };
 }
 
@@ -557,7 +566,7 @@ const TITLES: Record<string, string> = {
   LINK_CHURN_CANDIDATEWORK_MIDRUN: "The first run writes C's history to P after the link moved to P2; its legacy totals read-back sees two unexplained keys, so it exits 3 itself.",
   LINK_CHURN_PAYHISTORY_RELINK: "History stays on P; nothing is imported for P2. Every transfer is a conflict and every line changed, exit 3 on every run.",
   LINK_CHURN_PAYHISTORY_UNLINK: "History stays on P. Every transfer and line is extra and every line is held as no_person, exit 3 on every run.",
-  LINK_CHURN_PAYHISTORY_MIDRUN: "GAP: the first run writes C's pay history to P after the link moved to P2 and ends ok; only the next run reports it, as after a relink.",
+  LINK_CHURN_PAYHISTORY_MIDRUN: "Safe: the store rechecks each line's link FOR SHARE as it writes, so the first run refuses every transfer as linkChanged (exit 3) and writes nothing; the rerun imports C's history to P2.",
   LINK_CHURN_RECRUIT_RELINK: "History stays on P; nothing is imported for P2. The moved person's suggestion, invitation, application and interest are conflicts, exit 3 on every run.",
   LINK_CHURN_RECRUIT_UNLINK: "History stays on P. The moved person's rows are held as no_person, exit 3 on every run.",
   LINK_CHURN_RECRUIT_MIDRUN: "GAP: the people map is read once; the first run writes C's rows to P after the link moved to P2 and ends ok; only the next run reports it, as after a relink.",
@@ -590,6 +599,7 @@ const PINS: Record<string, Pinned> = {
   },
   LINK_CHURN_CANDIDATEWORK_MIDRUN: {
     exits: [[3, "incomplete"], [3, "incomplete"], [3, "incomplete"]],
+    first: {"candidates": {"looked": 1, "linked": 1, "people": 1}, "stores": {"looked": 1, "mapped": 1}, "tables": {"work_assignments": {"legacy": 1, "inserted": 1, "imported": 1, "covered": 1, "verified": 1}, "work_sessions": {"legacy": 3, "inserted": 3, "imported": 3, "covered": 3, "verified": 3}, "work_decisions": {"legacy": 2, "inserted": 2, "imported": 2, "covered": 2, "verified": 2}}, "days": {"compared": 3}, "legacyTotals": {"keys": 2, "unexplained": 2, "clean": false}, "clean": false, "complete": false},
     second: {"candidates": {"looked": 1, "linked": 1}, "stores": {"looked": 1, "mapped": 1}, "tables": {"work_assignments": {"legacy": 1, "conflicts": 1, "imported": 1, "covered": 1, "held": 1, "clean": false}, "work_sessions": {"legacy": 3, "issues": {"placement_not_accepted": 3}, "imported": 3, "covered": 3, "held": 3, "clean": false}, "work_decisions": {"legacy": 2, "issues": {"session_not_accepted": 2}, "imported": 2, "covered": 2, "held": 2, "clean": false}}, "days": {"compared": 3, "drift": {"missing_here": 3}, "clean": false}, "legacyTotals": {"keys": 2, "matching": 1, "gaps": {"held:placement_not_accepted": 3}, "unexplained": 1, "clean": false}, "clean": false, "complete": false},
     refs: {"work_assignments": {"conflicts": ["place:1001:501:2026-11-01"], "held": ["place:1001:501:2026-11-01"]}, "work_sessions": {"issues": {"placement_not_accepted": ["cwh:c0a17011-0000-4000-8000-000000000001", "cwh:c0a17011-0000-4000-8000-000000000002", "cwh:c0a17011-0000-4000-8000-000000000003"]}, "held": ["cwh:c0a17011-0000-4000-8000-000000000001", "cwh:c0a17011-0000-4000-8000-000000000002", "cwh:c0a17011-0000-4000-8000-000000000003"]}, "work_decisions": {"issues": {"session_not_accepted": ["cwlf:f0a17011-0000-4000-8000-000000000001", "cwlf:f0a17011-0000-4000-8000-000000000003"]}, "held": ["cwlf:f0a17011-0000-4000-8000-000000000001", "cwlf:f0a17011-0000-4000-8000-000000000003"]}},
     before: {"work_assignments.person_principal_id": {"P": 1}, "work_day_totals.person_principal_id": {"P": 3}, "work_decisions.person_principal_id": {"P": 2}, "work_sessions.person_principal_id": {"P": 3}},
@@ -613,12 +623,14 @@ const PINS: Record<string, Pinned> = {
     changed: [],
   },
   LINK_CHURN_PAYHISTORY_MIDRUN: {
-    exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
-    second: {"lookups": {"candidates": {"looked": 1, "linked": 1}, "stores": {"looked": 1, "mapped": 1}, "companies": {"looked": 1, "mapped": 1}}, "plan": {"transfers": 3, "lines": 4, "settledLines": 4}, "write": {"conflicts": 3}, "reconciliation": {"transfers": {"changed": 3}, "lines": {"changed": 4}, "storeMatchesPlan": false}, "legacyTotals": {"keys": 3, "matching": 3}, "complete": false, "clean": false},
-    refs: {"write": ["lht:100", "lht:200", "lht:300"], "reconciliation": {"transfers": {"changed": ["lht:100", "lht:200", "lht:300"]}, "lines": {"changed": ["lhl:1000", "lhl:2000", "lhl:2001", "lhl:3000"]}, "totals": {"planned": {"candidate": "86.000", "company": "120.000", "settledCandidate": "86.000"}, "stored": {"candidate": "86.000", "company": "120.000", "settledCandidate": "86.000"}}, "storeMatchesPlan": false}},
-    before: {"legacy_pay_history_lines.person_id": {"P": 4}},
-    after: {"legacy_pay_history_lines.person_id": {"P": 4}},
-    changed: [],
+    exits: [[3, "incomplete"], [0, "ok"], [0, "ok"]],
+    first: {"lookups": {"candidates": {"looked": 1, "linked": 1}, "stores": {"looked": 1, "mapped": 1}, "companies": {"looked": 1, "mapped": 1}}, "plan": {"transfers": 3, "lines": 4, "settledLines": 4}, "write": {"refused": {"linkChanged": 3}}, "reconciliation": {"transfers": {"missing": 3}, "lines": {"missing": 4}, "totalsAgree": false, "storeMatchesPlan": false}, "legacyTotals": {"keys": 3, "unexplained": 3, "clean": false}, "complete": false, "clean": false},
+    second: {"lookups": {"candidates": {"looked": 1, "linked": 1}, "stores": {"looked": 1, "mapped": 1}, "companies": {"looked": 1, "mapped": 1}}, "plan": {"transfers": 3, "lines": 4, "settledLines": 4}, "write": {"inserted": 3}, "legacyTotals": {"keys": 3, "matching": 3}},
+    third: {"lookups": {"candidates": {"looked": 1, "linked": 1}, "stores": {"looked": 1, "mapped": 1}, "companies": {"looked": 1, "mapped": 1}}, "plan": {"transfers": 3, "lines": 4, "settledLines": 4}, "write": {"unchanged": 3}, "legacyTotals": {"keys": 3, "matching": 3}},
+    refs: {"reconciliation": {"totals": {"planned": {"candidate": "86.000", "company": "120.000", "settledCandidate": "86.000"}, "stored": {"candidate": "86.000", "company": "120.000", "settledCandidate": "86.000"}}}},
+    before: {},
+    after: {"legacy_pay_history_lines.person_id": {"P2": 4}},
+    changed: ["public.legacy_pay_history_lines", "public.legacy_pay_history_transfers"],
   },
   LINK_CHURN_RECRUIT_RELINK: {
     exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
@@ -638,6 +650,7 @@ const PINS: Record<string, Pinned> = {
   },
   LINK_CHURN_RECRUIT_MIDRUN: {
     exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
+    first: {"lookups": {"companies": {"looked": 1, "mapped": 1}, "people": {"looked": 3, "mapped": 3}, "catalogue": {"looked": 1, "mapped": 1}, "staff": {"rows": 2, "resolved": 1, "unresolved": {"unresolved": 1}, "referenced": 1, "referencedResolved": 1}}, "slices": {"requests": {"planned": 2, "inserted": 2}, "fulltimers": {"planned": 1, "inserted": 1}, "suggestions": {"planned": 3, "inserted": 3}, "stories": {"planned": 3, "inserted": 3}, "invitations": {"planned": 2, "inserted": 2}, "applications": {"planned": 2, "inserted": 2}, "interviews": {"planned": 2, "inserted": 2}, "jobs": {"planned": 2, "inserted": 2}, "interests": {"planned": 2, "inserted": 2}, "steps": {"planned": 2, "inserted": 2}, "ticks": {"planned": 2, "inserted": 2}}, "stories": {"sourceRows": 3, "planned": 3}},
     second: {"lookups": {"companies": {"looked": 1, "mapped": 1}, "people": {"looked": 3, "mapped": 3}, "catalogue": {"looked": 1, "mapped": 1}, "staff": {"rows": 2, "resolved": 1, "unresolved": {"unresolved": 1}, "referenced": 1, "referencedResolved": 1}}, "slices": {"requests": {"planned": 2, "unchanged": 2}, "fulltimers": {"planned": 1, "unchanged": 1}, "suggestions": {"planned": 3, "unchanged": 2, "conflicts": 1, "changed": 1, "receiptMatchesPlan": false, "liveMatchesPlan": false}, "stories": {"planned": 2, "issues": {"unresolved_card": 1}, "unchanged": 2, "held": 1, "receiptMatchesPlan": false}, "invitations": {"planned": 2, "unchanged": 1, "conflicts": 1, "changed": 1, "receiptMatchesPlan": false, "liveMatchesPlan": false}, "applications": {"planned": 2, "unchanged": 1, "conflicts": 1, "changed": 1, "receiptMatchesPlan": false, "liveMatchesPlan": false}, "interviews": {"planned": 1, "issues": {"no_application": 1}, "unchanged": 1, "held": 1, "receiptMatchesPlan": false}, "jobs": {"planned": 2, "unchanged": 2}, "interests": {"planned": 2, "unchanged": 1, "conflicts": 1, "changed": 1, "receiptMatchesPlan": false, "liveMatchesPlan": false}, "steps": {"planned": 2, "unchanged": 2}, "ticks": {"planned": 2, "unchanged": 2}}, "stories": {"sourceRows": 3, "planned": 2, "heldRows": 1}, "complete": false, "clean": false},
     refs: {"suggestions": {"conflicts": ["sg-0001"], "changed": ["sg-0001"]}, "stories": {"issues": {"unresolved_card": ["st:st-0001"]}, "held": ["st-0001"]}, "invitations": {"conflicts": ["iv-0002"], "changed": ["iv-0002"]}, "applications": {"conflicts": ["ap-0001"], "changed": ["ap-0001"]}, "interviews": {"issues": {"no_application": ["in:in-0001"]}, "held": ["in-0001"]}, "interests": {"conflicts": ["ji-0002"], "changed": ["ji-0002"]}},
     before: {"recruit_invitations.person_principal_id": {"p42": 1, "P": 1}, "recruit_job_applications.person_principal_id": {"P": 1, "p43": 1}, "recruit_legacy_stories.legacy_recruiter_principal_id": {"recruiter": 2}, "recruit_pipeline_cards.person_principal_id": {"p42": 1, "P": 1}, "recruit_request_applications.person_principal_id": {"p42": 1, "P": 1}},
@@ -706,6 +719,7 @@ for (const mode of ["candidatework", "payhistory", "recruit", "promote", "docpro
       assert.deepEqual(got.pinned.second, pin.second, "the rerun's counts");
       assert.deepEqual(got.pinned.third, pin.third, "the counts of the run after the rerun");
       assert.deepEqual(got.pinned.exits, pin.exits, "the exits of the first run, the rerun and the run after it");
+      assert.deepEqual(got.pinned.first, pin.first, "the counts of the first run, as the link moved under it");
       assert.deepEqual(Object.keys(got.pinned).sort(), Object.keys(pin).sort(), "and nothing else is pinned");
       assert.ok(got.receipts.length >= 3, "the runs wrote their receipts");
       for (const text of got.receipts) for (const v of [...got.private, ...LEGACY_REFS]) assert.ok(!text.includes(v), "no receipt carries a person, a legacy id or a legacy ref");

@@ -9,16 +9,20 @@ import { planPayHistory, reconcilePayHistory, type M5PaySources, type PayHistory
 // Synthetic rows only: every id below is invented and unique per run.
 const URL = process.env.DATABASE_URL ?? "";
 let pool: pg.Pool, store: PostgresLegacyPayHistoryStore;
-let person1: string, person2: string, org7: string, org8: string, store10: string, store20: string;
+let person1: string, person2: string, person3: string, org7: string, org8: string, store10: string, store20: string;
 
 before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   pool = new pg.Pool({ connectionString: URL });
   await runMigrations(pool);
   store = new PostgresLegacyPayHistoryStore(pool);
-  person1 = `m5-person-${randomUUID()}`; person2 = `m5-person-${randomUUID()}`; org7 = `m5-org-${randomUUID()}`; org8 = `m5-org-${randomUUID()}`;
+  person1 = `m5-person-${randomUUID()}`; person2 = `m5-person-${randomUUID()}`; person3 = `m5-person-${randomUUID()}`; org7 = `m5-org-${randomUUID()}`; org8 = `m5-org-${randomUUID()}`;
   store10 = randomUUID(); store20 = randomUUID();
-  for (const id of [person1, person2]) await pool.query("INSERT INTO principals(id) VALUES($1)", [id]);
+  for (const id of [person1, person2, person3]) await pool.query("INSERT INTO principals(id) VALUES($1)", [id]);
+  // The account links the store rechecks at write time: legacy candidates unique to this run (the table is shared).
+  for (const [person, candidate] of [[person1, cand1], [person2, cand2]] as const) {
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [person, candidate, "a".repeat(64)]);
+  }
   for (const id of [org7, org8]) await pool.query("INSERT INTO organizations(id,name) VALUES($1,$1)", [id]);
   for (const [id, org] of [[store10, org7], [store20, org8]] as const) {
     await pool.query("INSERT INTO organization_stores(id,org_id,name,created_by_ref,updated_by_ref) VALUES($1,$2,'Synthetic shop',$3,$3)", [id, org, "a".repeat(64)]);
@@ -29,19 +33,27 @@ after(async () => { await store.close(); await pool.end(); });
 // Legacy ids unique to this run, so runs never meet in the shared test database.
 let next = 1_000_000_000 + Math.floor(Math.random() * 8_000_000_000);
 const id = () => next++;
+const cand1 = String(id()), cand2 = String(id()), cand3 = String(id());
 const transfer = (tid: number, extra: Record<string, unknown> = {}) => ({
   transfer_id: tid, parent_transfer_id: null, company_id: 7, total: "21.500", company_total: "30.000", currency_code: "KWD", transfer_status: 4,
   start_date: "2026-10-01", end_date: "2026-10-31 23:59:59", deleted: 0, ...extra,
 });
 const line = (lid: number, tid: number, extra: Record<string, unknown> = {}) => ({
-  tc_id: lid, deleted: 0, transfer_id: tid, candidate_id: 1, store_id: 10, company_id: 7, contract_uuid: null,
+  tc_id: lid, deleted: 0, transfer_id: tid, candidate_id: cand1, store_id: 10, company_id: 7, contract_uuid: null,
   candidate_hourly_rate: "2.000", hours: 8, minutes: 30, seconds: 0, bonus: "5.000", bonus_commission: "0.500",
   candidate_total: "21.500", company_total: "30.000", currency_code: "KWD", paid: 1, ...extra,
 });
-const plan = (s: Pick<M5PaySources, "transfer" | "transfer_candidate">): PayHistoryPlan => planPayHistory({ ...s, contract: [] },
-  new Map([["1", person1], ["2", person2]]),
-  new Map([["10", { storeId: store10, orgId: org7 }], ["20", { storeId: store20, orgId: org8 }]]),
-  new Map([["7", org7], ["8", org8]]));
+/** Every planned line's legacy candidate, from every plan of this run: what the CLI passes the store with its plan. */
+const lineCandidates = new Map<string, string>();
+const plan = (s: Pick<M5PaySources, "transfer" | "transfer_candidate">): PayHistoryPlan => {
+  const p = planPayHistory({ ...s, contract: [] },
+    new Map([[cand1, person1], [cand2, person2], [cand3, person3]]),
+    new Map([["10", { storeId: store10, orgId: org7 }], ["20", { storeId: store20, orgId: org8 }]]),
+    new Map([["7", org7], ["8", org8]]));
+  for (const [line, candidate] of p.lineCandidates) lineCandidates.set(line, candidate);
+  return p;
+};
+const write = (ts: readonly LegacyPayHistoryTransferRow[]) => store.importTransfers(ts, lineCandidates);
 /** One complete transfer with one line, planned. */
 const one = (extra: Record<string, unknown> = {}) => { const t = id(); return plan({ transfer: [transfer(t, extra)], transfer_candidate: [line(id(), t)] }).transfers[0]!; };
 /** A parent of company 7 with a child for sub-company 8: lines of both companies on the parent. */
@@ -49,7 +61,7 @@ const grouped = () => {
   const p = id(), c = id();
   return plan({
     transfer: [transfer(p, { total: "43.000", company_total: "60.000" }), transfer(c, { parent_transfer_id: p, company_id: 8, start_date: null, end_date: null })],
-    transfer_candidate: [line(id(), p), line(id(), p, { candidate_id: 2, store_id: 20, company_id: 8 })],
+    transfer_candidate: [line(id(), p), line(id(), p, { candidate_id: cand2, store_id: 20, company_id: 8 })],
   });
 };
 /** The stored model narrowed to this run's planned transfers and their lines (the database is shared by other tests). */
@@ -63,9 +75,9 @@ test("M5_PAY_STORE: a planned transfer is written whole, a replay is unchanged, 
   const p = grouped();
   assert.deepEqual([p.held.transfers, p.held.lines], [[], []]);
   const [t] = p.transfers;
-  const first = await store.importTransfers(p.transfers);
+  const first = await write(p.transfers);
   assert.deepEqual([first.inserted, first.unchanged, first.conflicts, first.refused], [1, 0, [], []]);
-  const again = await store.importTransfers(p.transfers);
+  const again = await write(p.transfers);
   assert.deepEqual([again.inserted, again.unchanged], [0, 1]);
   const { rows: children } = await pool.query("SELECT legacy_transfer_id, org_id, legacy_status FROM legacy_pay_history_children WHERE transfer_ref = $1", [t!.legacyRef]);
   assert.deepEqual(children, t!.children.map((c) => ({ legacy_transfer_id: c.legacyTransferId, org_id: c.orgId, legacy_status: c.legacyStatus })));
@@ -80,9 +92,9 @@ test("M5_PAY_STORE: a planned transfer is written whole, a replay is unchanged, 
 test("M5_PAY_STORE_CONFLICT: legacy changed since an earlier run is a conflict with both digests, never an overwrite", async () => {
   const tid = id(), lid = id();
   const before = plan({ transfer: [transfer(tid)], transfer_candidate: [line(lid, tid)] });
-  await store.importTransfers(before.transfers);
+  await write(before.transfers);
   const moved = plan({ transfer: [transfer(tid, { transfer_status: 3 })], transfer_candidate: [line(lid, tid)] });
-  const r = await store.importTransfers(moved.transfers);
+  const r = await write(moved.transfers);
   assert.deepEqual(r.conflicts, [{ legacyRef: `lht:${tid}`, existingDigest: before.transfers[0]!.digest, incomingDigest: moved.transfers[0]!.digest }]);
   const { rows } = await pool.query("SELECT legacy_status FROM legacy_pay_history_transfers WHERE legacy_ref = $1", [`lht:${tid}`]);
   assert.equal(rows[0].legacy_status, "complete");
@@ -94,19 +106,19 @@ test("M5_PAY_STORE_CONFLICT: legacy changed since an earlier run is a conflict w
 test("M5_PAY_STORE_REFUSED: a transfer the tables refuse is reported by code and written not at all; the batch goes on", async () => {
   const good = one();
   const base = grouped().transfers[0]!;
-  const unknownPerson: LegacyPayHistoryTransferRow = { ...base, lines: base.lines.map((l, i) => i === 1 ? { ...l, personId: `m5-nobody-${randomUUID()}` } : l) };
+  const unknownStore: LegacyPayHistoryTransferRow = { ...base, lines: base.lines.map((l, i) => i === 1 ? { ...l, storeId: randomUUID() } : l) };
   const tid = id(), lid = id();
   const owner = plan({ transfer: [transfer(tid)], transfer_candidate: [line(lid, tid)] }).transfers[0]!;
-  await store.importTransfers([owner]);
+  await write([owner]);
   const thief = one();
   const stolen: LegacyPayHistoryTransferRow = { ...thief, lines: [{ ...owner.lines[0]!, digest: "e".repeat(64) }] };
   const badStatus = { ...one(), legacyStatus: "draft" } as unknown as LegacyPayHistoryTransferRow;
   const refMismatch: LegacyPayHistoryTransferRow = { ...base, legacyRef: `lht:${id()}` };
   const notTagged = { ...one(), source: "pay" } as unknown as LegacyPayHistoryTransferRow;
-  const r = await store.importTransfers([unknownPerson, stolen, badStatus, refMismatch, notTagged, good]);
+  const r = await write([unknownStore, stolen, badStatus, refMismatch, notTagged, good]);
   assert.deepEqual(r.refused.map((x) => x.code), ["missing_reference", "line_taken", "invalid", "invalid", "invalid"]);
   assert.equal(r.inserted, 1);
-  for (const t of [unknownPerson, stolen, badStatus]) {
+  for (const t of [unknownStore, stolen, badStatus]) {
     const { rows } = await pool.query("SELECT count(*)::int AS n FROM legacy_pay_history_transfers WHERE legacy_ref = $1", [t.legacyRef]);
     assert.equal(rows[0].n, 0, t.legacyRef);
   }
@@ -114,7 +126,7 @@ test("M5_PAY_STORE_REFUSED: a transfer the tables refuse is reported by code and
 
 test("M5_PAY_STORE_FROZEN: imported history refuses any update, delete or truncate", async () => {
   const t = one(), tid = t.legacyTransferId, lid = t.lines[0]!.legacyLineId;
-  assert.equal((await store.importTransfers([t])).inserted, 1);
+  assert.equal((await write([t])).inserted, 1);
   const frozen = /legacy pay history is immutable/;
   await assert.rejects(pool.query("UPDATE legacy_pay_history_lines SET settled = false WHERE legacy_ref = $1", [`lhl:${lid}`]), frozen);
   await assert.rejects(pool.query("UPDATE legacy_pay_history_transfers SET candidate_total = 0 WHERE legacy_transfer_id = $1", [tid]), frozen);
@@ -140,11 +152,11 @@ test("M5_PAY_STORE_GROUPING: grouping is read from persisted parents and childre
   const a = id(), b = id(), la = id(), lb = id();
   const p = plan({ transfer: [transfer(a), transfer(b)], transfer_candidate: [line(la, a), line(lb, b)] });
   const [ta, tb] = [p.transfers.find((t) => t.legacyRef === `lht:${a}`)!, p.transfers.find((t) => t.legacyRef === `lht:${b}`)!];
-  const moved = await store.importTransfers([{ ...ta, lines: [] }, { ...tb, lines: [...tb.lines, ...ta.lines] }]);
+  const moved = await write([{ ...ta, lines: [] }, { ...tb, lines: [...tb.lines, ...ta.lines] }]);
   assert.equal(moved.inserted, 2);
   // A grouped transfer stored with its child under another status, digest copied.
   const g = grouped(), tg = g.transfers[0]!;
-  assert.equal((await store.importTransfers([{ ...tg, children: tg.children.map((c) => ({ ...c, legacyStatus: "locked" as const })) }])).inserted, 1);
+  assert.equal((await write([{ ...tg, children: tg.children.map((c) => ({ ...c, legacyStatus: "locked" as const })) }])).inserted, 1);
   // The whole stored model, unfiltered: other runs' rows are extra, and this run's grouping is still named exactly.
   const all = await store.stored();
   const r = reconcilePayHistory(p, all), rg = reconcilePayHistory(g, all);
@@ -154,4 +166,31 @@ test("M5_PAY_STORE_GROUPING: grouping is read from persisted parents and childre
   // And the stored rows themselves name the persisted parent and child.
   assert.equal(all.lines.find((l) => l.legacyRef === `lhl:${la}`)!.transferRef, `lht:${b}`);
   assert.deepEqual(all.transfers.find((t) => t.legacyRef === tg.legacyRef)!.children.map((c) => c.legacyStatus), ["locked"]);
+});
+
+test("M5_PAY_STORE_LINK: a line whose legacy candidate is relinked, unlinked or unnamed since the plan is refused linkChanged, and nothing of its transfer is written", async () => {
+  // A third candidate, linked to person3 when planned.
+  await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [person3, cand3, "a".repeat(64)]);
+  const tid = id(), lid = id(), tid2 = id(), lid2 = id(), tid3 = id(), lid3 = id();
+  const p = plan({ transfer: [transfer(tid), transfer(tid2), transfer(tid3)],
+    transfer_candidate: [line(lid, tid, { candidate_id: cand3 }), line(lid2, tid2), line(lid3, tid3, { candidate_id: cand3 })] });
+  assert.deepEqual(p.held.lines, []);
+  const relinked = p.transfers.find((t) => t.legacyRef === `lht:${tid}`)!, kept = p.transfers.find((t) => t.legacyRef === `lht:${tid2}`)!;
+  const unnamed = p.transfers.find((t) => t.legacyRef === `lht:${tid3}`)!;
+  // After the plan read the link: cand3 is unlinked from person3 (a relink would unlink first; principal_id is the key).
+  await pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [person3]);
+  const noName = new Map([...lineCandidates].filter(([line]) => line !== `lhl:${lid3}`));
+  const r = await store.importTransfers([relinked, kept, unnamed], noName);
+  assert.deepEqual(r.refused, [{ legacyRef: `lht:${tid}`, code: "linkChanged" }, { legacyRef: `lht:${tid3}`, code: "linkChanged" }]);
+  assert.deepEqual([r.inserted, r.unchanged, r.conflicts], [1, 0, []]);
+  const { rows } = await pool.query("SELECT legacy_ref FROM legacy_pay_history_transfers WHERE legacy_ref = ANY($1) ORDER BY legacy_ref", [[`lht:${tid}`, `lht:${tid2}`, `lht:${tid3}`]]);
+  assert.deepEqual(rows, [{ legacy_ref: `lht:${tid2}` }]);
+  const { rows: lines } = await pool.query("SELECT count(*)::int AS n FROM legacy_pay_history_lines WHERE legacy_ref = ANY($1)", [[`lhl:${lid}`, `lhl:${lid3}`]]);
+  assert.equal(lines[0].n, 0);
+  // Relinked to another person: still refused, because the plan named person3.
+  await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [person3, String(id()), "a".repeat(64)]);
+  const other = `m5-person-${randomUUID()}`;
+  await pool.query("INSERT INTO principals(id) VALUES($1)", [other]);
+  await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [other, cand3, "a".repeat(64)]);
+  assert.deepEqual((await write([relinked])).refused, [{ legacyRef: `lht:${tid}`, code: "linkChanged" }]);
 });

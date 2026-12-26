@@ -290,7 +290,7 @@ test("M-7 synthetic partial-commit recovery, payhistory: a writer session termin
   let killer: ReturnType<typeof kill> | undefined;
   const first = await c.run((target) => ({ ...target, payHistory: () => {
     const store = target.payHistory();
-    return { stored: () => store.stored(), importTransfers: (ts) => { killer = kill(); return store.importTransfers(ts); } };
+    return { stored: () => store.stored(), importTransfers: (ts, lc) => { killer = kill(); return store.importTransfers(ts, lc); } };
   } }));
   let killedAt;
   try { killedAt = await killer; } finally { await blocker.end(); }
@@ -315,8 +315,8 @@ test("M-7 synthetic partial-commit recovery, payhistory: a store call that fails
   let committed: string[] = [];
   const first = await c.run((target) => ({ ...target, payHistory: () => {
     const store = target.payHistory();
-    return { stored: () => store.stored(), importTransfers: async (ts) => {
-      const r = await store.importTransfers(ts.slice(0, 1));
+    return { stored: () => store.stored(), importTransfers: async (ts, lc) => {
+      const r = await store.importTransfers(ts.slice(0, 1), lc);
       committed = ts.slice(0, 1).map((x) => x.legacyRef);
       assert.equal(r.inserted, 1);
       throw new Error("interrupted after the first transfer");
