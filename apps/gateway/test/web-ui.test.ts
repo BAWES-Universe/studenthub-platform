@@ -622,3 +622,12 @@ test("UPL_NAV_COPY profile and workspace document links use the shared English a
   assert.doesNotMatch(renderWorkspace(navigation, configured.login, false), /href="\/profile\/documents"/);
   assert.doesNotMatch(renderWorkspace(navigation, configured.login), /href="\/profile\/documents"/);
 });
+test("NOTIFY_BELL_LANGUAGE the bell follows the page's language", async () => {
+  const { addNotificationBell } = await import("../src/web-ui.js");
+  const page = (lang: string) => `<!doctype html><html lang="${lang}" dir="${lang === "ar" ? "rtl" : "ltr"}"><body><header><a class="brand" href="/">s</a></header></body></html>`;
+  assert.match(addNotificationBell(page("ar"), 2), /<a class="nav-item" href="\/notifications" aria-label="الإشعارات \(2 غير مقروءة\)">الإشعارات <span class="badge">2<\/span><\/a>/);
+  assert.match(addNotificationBell(page("ar"), 0), /aria-label="الإشعارات">الإشعارات<\/a>/);
+  assert.match(addNotificationBell(page("en"), 2), /aria-label="Notifications \(2 unread\)">Notifications <span class="badge">2<\/span><\/a>/);
+  // A body that merely mentions lang="ar" further down does not switch the bell.
+  assert.match(addNotificationBell(page("en") + `<p lang="ar">مرحبا</p>`, 0), /aria-label="Notifications">Notifications<\/a>/);
+});

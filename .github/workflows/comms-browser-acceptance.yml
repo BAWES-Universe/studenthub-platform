@@ -13,6 +13,7 @@ on:
       - 'tools/browser-acceptance/comms-error-pages.mjs'
       - 'tools/browser-acceptance/comms-background.mjs'
       - 'tools/browser-acceptance/comms-civil-id.mjs'
+      - 'tools/browser-acceptance/comms-arabic-profile.mjs'
       - 'tools/browser-acceptance/comms-close-control.mjs'
       - 'tools/browser-acceptance/controls/**'
       - 'packages/db/test/helpers/owned-run-database.mjs'
@@ -28,6 +29,8 @@ on:
       - 'packages/observability/**'
       - 'packages/db/src/postgres-email-outbox-store.ts'
       - 'apps/gateway/src/web-ui.ts'
+      - 'apps/gateway/src/language-preference.ts'
+      - 'apps/gateway/src/ui/profile-copy.ts'
       - 'apps/gateway/src/notifications-http.ts'
       - 'packages/comms/**'
       - 'packages/notifications/**'
@@ -66,9 +69,9 @@ permissions:
 jobs:
   comms-browser-acceptance:
     runs-on: ubuntu-24.04
-    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 9 x 5 + 16, upload 5), so no step can
+    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 10 x 5 + 16, upload 5), so no step can
     # starve another.
-    timeout-minutes: 100
+    timeout-minutes: 105
     services:
       postgres:
         image: postgres:17.11-alpine
@@ -96,6 +99,7 @@ jobs:
       COMMS_ERROR_PAGES_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/error-pages
       COMMS_BACKGROUND_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/background
       COMMS_CIVIL_ID_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/civil-id
+      COMMS_ARABIC_PROFILE_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/arabic-profile
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -121,6 +125,7 @@ jobs:
           node tools/browser-acceptance/comms-error-pages.mjs --initialize-report
           node tools/browser-acceptance/comms-background.mjs --initialize-report
           node tools/browser-acceptance/comms-civil-id.mjs --initialize-report
+          node tools/browser-acceptance/comms-arabic-profile.mjs --initialize-report
       - name: Install locked dependencies
         timeout-minutes: 8
         run: npm ci --ignore-scripts
@@ -186,6 +191,11 @@ jobs:
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
         timeout-minutes: 5
         run: node tools/browser-acceptance/comms-civil-id.mjs
+      # Runs even when the earlier checks fail, so every set of evidence is uploaded.
+      - name: Execute Arabic profile browser checks
+        if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        timeout-minutes: 5
+        run: node tools/browser-acceptance/comms-arabic-profile.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
         timeout-minutes: 5
@@ -223,6 +233,9 @@ jobs:
             comms-browser-acceptance-artifacts/civil-id/*.png
             comms-browser-acceptance-artifacts/civil-id/evidence.json
             comms-browser-acceptance-artifacts/civil-id/evidence.md
+            comms-browser-acceptance-artifacts/arabic-profile/*.png
+            comms-browser-acceptance-artifacts/arabic-profile/evidence.json
+            comms-browser-acceptance-artifacts/arabic-profile/evidence.md
           if-no-files-found: warn
           retention-days: 7
 
@@ -248,6 +261,7 @@ jobs:
           - { runner: error-pages, control-minutes: 12, job-minutes: 49 }
           - { runner: background, control-minutes: 12, job-minutes: 49 }
           - { runner: civil-id, control-minutes: 12, job-minutes: 49 }
+          - { runner: arabic-profile, control-minutes: 12, job-minutes: 49 }
           # The second control: a failure page that sends the session cookie back must fail every error pages case.
           - { runner: error-pages, control: failure-sets-cookie, control-minutes: 12, job-minutes: 49 }
     # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.

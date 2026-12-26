@@ -87,7 +87,7 @@ This is synthetic evidence that a person's own profile edits work in a real brow
    - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
    - A blocker or a cleanup failure makes the run invalid (`valid: false`). A browser context that fails to close counts as a cleanup failure. `tools/browser-acceptance/comms-close-control.mjs self-edit` proves it for this runner, as for the other comms runners.
 9. **Still needed:**
-   - the Arabic interface;
+   - the Arabic interface for the other fields (the language switch and the name form in Arabic are now in `comms-arabic-profile-browser-evidence.md`, synthetic);
    - the nationality, university and Kuwaiti-mother choices against the live catalogue (here the run adds its own);
    - fields with imported legacy values;
    - the operator's sign-off for the release row.
