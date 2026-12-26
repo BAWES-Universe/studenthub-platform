@@ -85,7 +85,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
     - The compared tables hash the same before and after. The same create from the page's own origin is then taken and stored once.
 11. **Compared tables:** `marketing_campaigns`, `marketing_campaign_clicks`, `grants` and `login_sessions`. Each is compared whole and unfiltered: the row count and an order-independent hash of every row's text. The claims above about unchanged storage cover these tables only.
 12. **Still needed:**
-    - a real browser check of the page and its forms;
+    - a real browser check of the page and its forms, now in `comms-admin-browser-evidence.md` (synthetic);
     - the click endpoint that writes `marketing_campaign_clicks` (clicks here are fixture rows);
     - signups and revenue per campaign (access and pay lanes);
     - imported legacy campaigns (`legacy_utm_uuid`);
