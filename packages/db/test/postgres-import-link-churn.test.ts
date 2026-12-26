@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
+import { setTimeout as sleep } from "node:timers/promises";
 import { before, test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { M4_SOURCES, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
@@ -27,6 +28,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // person-bound row sits before and after the rerun (by P, P2 and the bystanders), and the tables the rerun changed. One
 // more run after the rerun must change no row in any table. No receipt carries a person, a legacy id or a legacy ref. It
 // characterizes today's CLI and changes none of it: the cases marked EXPOSURE and GAP are findings for the importer.
+// recruit MIDRUN starts the relink without waiting for it: the run holds the people map's links FOR SHARE until it
+// ends, so the relink must still be waiting when the run returns.
 //
 // Each case runs in a database of its own (helpers/isolated-import-database, prefix lchn_<run>_, where <run> is
 // LINK_CHURN_RUN or "local"), created, migrated and proven fresh before any write, used by every CLI connection, and
@@ -536,7 +539,16 @@ async function churn(t: TestContext, mode: AnyMode, kase: Case): Promise<{ pinne
       before, after: await w.people(), changed: changed(s1, s2) }, receipts: w.receipts(), private: [w.P, w.P2, w.B, w.legacy, pid(1)] };
   }
   const w = await world(t, mode);
-  const first = kase === "MIDRUN" ? await w.run(afterLinkRead(mode, () => relink(w.db, w.P, w.P2, w.legacy))) : await w.run();
+  let first;
+  if (kase === "MIDRUN" && mode === "recruit") {
+    // The people map is read FOR SHARE and held until the run ends: the relink starts after the read
+    // and must wait for the run, so every row is written to the person the link named when read.
+    let moved: Promise<void> | undefined, settled = false;
+    first = await w.run(afterLinkRead(mode, async () => { moved = relink(w.db, w.P, w.P2, w.legacy).finally(() => { settled = true; }); await sleep(300); }));
+    assert.ok(moved, "recruit MIDRUN: the relink started after the people read");
+    assert.equal(settled, false, "recruit MIDRUN: the relink waited for the run that read the link");
+    await moved;
+  } else first = kase === "MIDRUN" ? await w.run(afterLinkRead(mode, () => relink(w.db, w.P, w.P2, w.legacy))) : await w.run();
   const before = await w.people();
   if (kase === "RELINK") await relink(w.db, w.P, w.P2, w.legacy);
   if (kase === "UNLINK") await unlink(w.db, w.P);
@@ -560,7 +572,7 @@ const TITLES: Record<string, string> = {
   LINK_CHURN_PAYHISTORY_MIDRUN: "GAP: the first run writes C's pay history to P after the link moved to P2 and ends ok; only the next run reports it, as after a relink.",
   LINK_CHURN_RECRUIT_RELINK: "History stays on P; nothing is imported for P2. The moved person's suggestion, invitation, application and interest are conflicts, exit 3 on every run.",
   LINK_CHURN_RECRUIT_UNLINK: "History stays on P. The moved person's rows are held as no_person, exit 3 on every run.",
-  LINK_CHURN_RECRUIT_MIDRUN: "GAP: the people map is read once; the first run writes C's rows to P after the link moved to P2 and ends ok; only the next run reports it, as after a relink.",
+  LINK_CHURN_RECRUIT_MIDRUN: "Safe: the people map is read FOR SHARE and held until the run ends, so the relink waits; the first run writes C's rows to P under the link it read and ends ok; the rerun reports them, as after a relink.",
   LINK_CHURN_PROMOTE_RELINK: "EXPOSURE: P keeps C's phone, handle and civil ID; P2 gets a promotion record with every value taken by P, so nothing; the rerun ends ok.",
   LINK_CHURN_PROMOTE_UNLINK: "EXPOSURE: P keeps C's phone, handle and civil ID; nothing is reported, every run ends ok.",
   LINK_CHURN_PROMOTE_MIDRUN: "Safe: the promotion rechecks the link under FOR SHARE and skips P as notLinked; P2, linked meanwhile, is promoted later in the same walk.",
@@ -712,3 +724,17 @@ for (const mode of ["candidatework", "payhistory", "recruit", "promote", "docpro
     });
   }
 }
+
+// The recruit run's evidence counts only while its people read still holds the links: when that transaction is ended
+// under it (here its backend is terminated right after the read), the run writes, then ends failed recruit.linksLost.
+test("LINK_CHURN_RECRUIT_HOLDLOST: a recruit run whose people read lost its link lock ends failed, never ok", async (t) => {
+  const w = await world(t, "recruit");
+  const first = await w.run(afterLinkRead("recruit", async () => {
+    const { rows } = await w.db.pool.query<{ ended: boolean }>(`SELECT pg_terminate_backend(pid) AS ended FROM pg_stat_activity
+      WHERE datname = current_database() AND state = 'idle in transaction' AND query = 'SELECT pg_current_xact_id_if_assigned()::text AS xact'`);
+    assert.deepEqual(rows, [{ ended: true }], "recruit HOLDLOST: exactly the people read's transaction is ended");
+  }));
+  assert.deepEqual([first.exit, first.receipt.status, (first.receipt as { code?: string }).code], [1, "failed", "recruit.linksLost"], "recruit HOLDLOST: the run ends failed with linksLost");
+  const again = await w.run();
+  assert.deepEqual([again.exit, again.receipt.status], [0, "ok"], "recruit HOLDLOST: a rerun with the links held ends ok");
+});

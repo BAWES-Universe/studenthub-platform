@@ -68,6 +68,16 @@ const mutations = [
     [["WHERE p.principal_id = l.principal_id)", "WHERE p.legacy_candidate_id = l.legacy_candidate_id)"]]],
   ["document pending excludes a candidate's kind promoted to anyone", "the rerun's counts", J("DOCPROMOTE", "RELINK"), cli,
     [["WHERE p.principal_id = l.principal_id AND p.kind = d.kind)", "WHERE p.legacy_candidate_id = d.legacy_candidate_id AND p.kind = d.kind)"]]],
+  // recruit reads its people map FOR SHARE and holds that transaction until the run ends, so a relink waits for the run;
+  // a run whose hold was lost ends failed.
+  ["the recruit people map is read without a row lock", "recruit MIDRUN: the relink waited for the run that read the link", J("RECRUIT", "MIDRUN"), cli,
+    [["`${APPLICATION_PERSON_MAP_SQL} FOR SHARE`", "`${APPLICATION_PERSON_MAP_SQL}`"]]],
+  ["the recruit people map's transaction ends right after the read", "recruit MIDRUN: the relink waited for the run that read the link", J("RECRUIT", "MIDRUN"), cli,
+    [["linkHoldXact = (await client.query(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;", "linkHoldXact = (await client.query(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;\n            await client.query(\"COMMIT\");"]]],
+  ["a recruit run ignores a lost link hold", "recruit HOLDLOST: the run ends failed with linksLost", J("RECRUIT", "HOLDLOST"), cli,
+    [["if (!await maps.peopleHeld())", "if (false)"]]],
+  // Not mutated: peopleHeld's own query. A lost session sets linkHoldLost through its error listener first, and that
+  // listener cannot go (pg throws an unheard error), so a hold-lost run never reaches the query: a layered guard.
   // The history modes' digests name the person, so a stored row on the old principal is a conflict, not unchanged.
   ["a recruit application's digest leaves out its person", REFS, J("RECRUIT", "RELINK"), applications,
     [["planned.push({ ...body, digest: digestOf(body) });", "planned.push({ ...body, digest: digestOf({ ...body, principalId: null }) });"]]],
@@ -1642,7 +1652,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 15$/m);
+assert.match(baseline.stdout, /^# pass 16$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1756,7 +1766,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 15$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 16$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;
