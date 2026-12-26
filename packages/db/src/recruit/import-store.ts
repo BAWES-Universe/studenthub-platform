@@ -282,7 +282,9 @@ export interface RecruitImportStory {
   readonly createdAt: string | null;
   readonly updatedAt: string | null;
 }
-export type RecruitImportStoryRefusal = "no_card" | "card_not_accepted" | "request_mismatch" | "request_not_accepted" | "invalid";
+export type RecruitImportStoryRefusal = "no_card" | "card_not_accepted" | "request_mismatch" | "request_not_accepted"
+  /** The card's person link is no longer the one this run read: the story is not written. */
+  | "linkChanged" | "invalid";
 export interface RecruitImportRowsResult<Code extends string> {
   readonly inserted: number;
   readonly unchanged: number;
@@ -356,7 +358,7 @@ export class PostgresRecruitImportStore {
   readonly #linkedCandidate: ReadonlyMap<string, string> | null;
   /**
    * `links` is the run's people map (legacy candidate to principal), the one its rows were planned with. The importers
-   * that write a person's history (suggestions, invitations, applications, interviews, job interests) then re-read
+   * that write a person's history (suggestions, stories on a person's card, invitations, applications, interviews, job interests) then re-read
    * that person's link `FOR SHARE` inside the transaction that commits the row, before any held row counts as
    * unchanged, and refuse `linkChanged` when it no longer names the same candidate. The operator CLI always passes
    * it; `null` turns the check off and is for store tests of the other rules only.
@@ -966,7 +968,7 @@ export class PostgresRecruitImportStore {
   async #importBatch<R extends { readonly legacyUuid: string; readonly digest: string }, Code extends string>(
     table: string, key: string, rows: readonly R[], valid: (r: R) => boolean,
     insert: (client: pg.PoolClient, row: R) => Promise<Code | "insert">, conflict: (e: unknown) => Code | undefined,
-    person?: { readonly of: (r: R) => string; readonly code: Code },
+    person?: { readonly of: (client: pg.PoolClient, r: R) => string | null | Promise<string | null>; readonly code: Code },
   ): Promise<RecruitImportRowsResult<Code | "invalid">> {
     const refused: { legacyUuid: string; code: Code | "invalid" }[] = [];
     const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
@@ -984,7 +986,8 @@ export class PostgresRecruitImportStore {
       const links = new Map<string, boolean>();
       for (const row of usable) {
         // Before the held check: a replay counts as unchanged only while its person's link still holds.
-        if (person && !await this.#linkHolds(client, person.of(row), links)) { refused.push({ legacyUuid: row.legacyUuid, code: person.code }); continue; }
+        const subject = person ? await person.of(client, row) : null;
+        if (person && subject !== null && !await this.#linkHolds(client, subject, links)) { refused.push({ legacyUuid: row.legacyUuid, code: person.code }); continue; }
         const { rows: held } = await client.query<{ legacy_digest: string }>(`SELECT legacy_digest FROM ${table} WHERE ${key} = $1`, [row.legacyUuid]);
         if (held[0]) {
           if (held[0].legacy_digest === row.digest) unchanged++;
@@ -1106,7 +1109,7 @@ export class PostgresRecruitImportStore {
           [randomUUID(), job.id, row.principalId, row.status, row.legacyUuid, row.digest, row.legacyStatus, row.createdAt, row.legacyUpdatedAt]);
         return "insert";
       }, (e) => code(e) === "23505" && constraint(e) === "recruit_job_applications_job_id_person_principal_id_key" ? "interest_conflict" : undefined,
-      { of: (r) => r.principalId, code: "linkChanged" });
+      { of: (_client, r) => r.principalId, code: "linkChanged" });
   }
 
   /**
@@ -1200,7 +1203,12 @@ export class PostgresRecruitImportStore {
           [randomUUID(), card.id, card.request_id, row.legacyUuid, row.digest, row.legacyStatus, row.legacyIsOld, row.timeSpent, row.numberOfEmployees,
             row.recruiterPrincipalId, row.createdAt, row.updatedAt]);
         return "insert";
-      }, () => undefined);
+      }, () => undefined,
+      // A story on a person's card is that person's history: the card's person link is rechecked FOR SHARE in this
+      // transaction (a full-timer card has no person, so nothing to check).
+      { of: async (client, r) => (await client.query<{ person_principal_id: string | null }>(
+        "SELECT person_principal_id FROM recruit_pipeline_cards WHERE legacy_suggestion_uuid = $1 FOR SHARE", [r.cardUuid])).rows[0]?.person_principal_id ?? null,
+        code: "linkChanged" });
   }
 
   /** Imported stories against what the run covered: card and request with their digests, every raw value, recruiter and times. */

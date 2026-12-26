@@ -543,10 +543,16 @@ async function churn(t: TestContext, mode: AnyMode, kase: Case): Promise<{ pinne
   if (kase === "MIDRUN" && mode === "recruit") {
     // The people map is read FOR SHARE and held until the run ends: the relink starts after the read
     // and must wait for the run, so every row is written to the person the link named when read.
-    let moved: Promise<void> | undefined, settled = false;
-    first = await w.run(afterLinkRead(mode, async () => { moved = relink(w.db, w.P, w.P2, w.legacy).finally(() => { settled = true; }); await sleep(300); }));
+    // Checked as the target closes, just before its close ends the hold: once it does, the relink may finish at once.
+    let moved: Promise<void> | undefined, settled = false, atClose: boolean | undefined;
+    const read = afterLinkRead(mode, async () => { moved = relink(w.db, w.P, w.P2, w.legacy).finally(() => { settled = true; }); await sleep(300); });
+    first = await w.run((target) => {
+      const wrapped = read(target), close = wrapped.close.bind(wrapped);
+      wrapped.close = async () => { atClose ??= settled; return close(); };
+      return wrapped;
+    });
     assert.ok(moved, "recruit MIDRUN: the relink started after the people read");
-    assert.equal(settled, false, "recruit MIDRUN: the relink waited for the run that read the link");
+    assert.equal(atClose, false, "recruit MIDRUN: the relink waited for the run that read the link");
     await moved;
   } else first = kase === "MIDRUN" ? await w.run(afterLinkRead(mode, () => relink(w.db, w.P, w.P2, w.legacy))) : await w.run();
   const before = await w.people();
@@ -741,36 +747,38 @@ const moved = (rows: Record<string, Record<string, number>>) => Object.fromEntri
 /** linkChanged refusals per slice in the private report, compactly. */
 const linkRefusals = (report: Record<string, any>) => Object.fromEntries(Object.entries<any>(report.slices)
   .map(([k, v]) => [k, (v.refused?.linkChanged ?? []) as string[]] as const).filter(([, v]) => v.length));
-/** The target with the people hold ended and C moved to P2 right before the store's interview write. */
-const beforeInterviews = (db: Db, w: { P: string; P2: string; legacy: string }, seen: { rows?: Record<string, Record<string, number>> }, rows: () => Promise<Record<string, Record<string, number>>>): Wrap =>
+/** The target with the people hold ended and C moved to P2 right before one store write (`write`). */
+const beforeWrite = (write: "importStories" | "importInterviews", db: Db, w: { P: string; P2: string; legacy: string }, seen: { rows?: Record<string, Record<string, number>> }, rows: () => Promise<Record<string, Record<string, number>>>): Wrap =>
   (target) => ({ ...target, recruitImport: (links) => {
     const store = target.recruitImport(links);
     return new Proxy(store, { get: (s, key) => {
       const value = Reflect.get(s, key, s) as unknown;
-      if (key !== "importInterviews") return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(s) : value;
+      if (key !== write) return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(s) : value;
       return async (...args: unknown[]) => { await endPeopleHold(db); await relink(db, w.P, w.P2, w.legacy); seen.rows = moved(await rows());
         return (value as (...a: unknown[]) => unknown).apply(s, args); };
     } });
   } });
-for (const at of ["READ", "REPLAY", "INTERVIEWS"] as const) {
+for (const at of ["READ", "REPLAY", "STORIES", "INTERVIEWS"] as const) {
   const name = `LINK_CHURN_RECRUIT_HOLDLOST_${at}`;
   test(`${name}: a recruit run whose link lock was lost commits nothing of C's to P after staff move C to P2, and ends failed`, async (t) => {
     const w = await world(t, "recruit");
     if (at === "REPLAY") assert.deepEqual((await w.run()).exit, 0, "recruit HOLDLOST: the complete run before it ends ok");
     const seen: { rows?: Record<string, Record<string, number>> } = { rows: moved(await w.people()) };
-    const first = await w.run(at === "INTERVIEWS" ? beforeInterviews(w.db, w, seen, w.people)
+    const first = await w.run(at === "INTERVIEWS" || at === "STORIES" ? beforeWrite(at === "STORIES" ? "importStories" : "importInterviews", w.db, w, seen, w.people)
       : afterLinkRead("recruit", async () => { await endPeopleHold(w.db); await relink(w.db, w.P, w.P2, w.legacy); }));
     assert.deepEqual(moved(await w.people()), seen.rows, "recruit HOLDLOST: no row of C's is committed to P (or P2) after the link moved");
     assert.deepEqual(linkRefusals(first.report()), at === "INTERVIEWS" ? { interviews: ["in-0001"], interests: ["ji-0002"] }
+      : at === "STORIES" ? { stories: ["st-0001"], invitations: ["iv-0002"], applications: ["ap-0001"], interests: ["ji-0002"] }
       : { suggestions: ["sg-0001"], invitations: ["iv-0002"], applications: ["ap-0001"], interests: ["ji-0002"] },
       "recruit HOLDLOST: each of C's rows written after the move is refused linkChanged in its write");
     assert.deepEqual([first.exit, first.receipt.status, (first.receipt as { code?: string }).code], [1, "failed", "recruit.linksLost"], "recruit HOLDLOST: the run ends failed with linksLost");
     const again = await w.run();
     assert.deepEqual(again.exit, at === "READ" ? 0 : 3, "recruit HOLDLOST: the rerun under the new link");
-    // READ: nothing of C's was written, so the rerun writes it all to P2. REPLAY: C's history stays on P, its rows
-    // conflict. INTERVIEWS: what committed before the move stays on P; the interest, refused then, goes to P2.
-    const on = (p: string, interest = p) => ({ "recruit_invitations.person_principal_id": { [p]: 1 }, "recruit_job_applications.person_principal_id": { [interest]: 1 },
-      "recruit_pipeline_cards.person_principal_id": { [p]: 1 }, "recruit_request_applications.person_principal_id": { [p]: 1 } });
-    assert.deepEqual(moved(await w.people()), at === "READ" ? on("P2") : at === "REPLAY" ? on("P") : on("P", "P2"), "recruit HOLDLOST: where C's rows sit after the rerun");
+    // Card, invitation, request application, job interest: what committed before the move stays on P, the rest goes to P2.
+    const on = (card: string, invitation: string, application: string, interest: string) => ({ "recruit_invitations.person_principal_id": { [invitation]: 1 },
+      "recruit_job_applications.person_principal_id": { [interest]: 1 }, "recruit_pipeline_cards.person_principal_id": { [card]: 1 },
+      "recruit_request_applications.person_principal_id": { [application]: 1 } });
+    assert.deepEqual(moved(await w.people()), { READ: on("P2", "P2", "P2", "P2"), REPLAY: on("P", "P", "P", "P"), STORIES: on("P", "P2", "P2", "P2"),
+      INTERVIEWS: on("P", "P", "P", "P2") }[at], "recruit HOLDLOST: where C's rows sit after the rerun");
   });
 }

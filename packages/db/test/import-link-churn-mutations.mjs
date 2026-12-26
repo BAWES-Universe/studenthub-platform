@@ -87,8 +87,10 @@ const mutations = [
       [[`if (!await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}${table} WHERE`, `if (false && !await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}${table} WHERE`]]]),
   ["the recruit suggestions write does not recheck the link", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
     [['if (row.subject.kind === "person" && !await this.#linkHolds(', 'if (false && row.subject.kind === "person" && !await this.#linkHolds(']]],
+  ["a recruit story does not recheck its card's person link", REFUSED, J("RECRUIT", "HOLDLOST_STORIES"), recruitStore,
+    [[".rows[0]?.person_principal_id ?? null,", ".rows[0]?.person_principal_id && null,"]]],
   ["the recruit job interest write does not recheck the link", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
-    [["if (person && !await this.#linkHolds(", "if (false && person && !await this.#linkHolds("]]],
+    [['{ of: (_client, r) => r.principalId, code: "linkChanged" }', '{ of: () => null, code: "linkChanged" }']]],
   ["a recruit replay counts as unchanged before its link is rechecked", REFUSED, J("RECRUIT", "HOLDLOST_REPLAY"), recruitStore,
     [[`if (!await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}recruit_request_applications WHERE legacy_application_uuid = $1", [row.legacyUuid]);`,
       `const { rows: held } = await client.query("SELECT legacy_digest FROM recruit_request_applications WHERE legacy_application_uuid = $1", [row.legacyUuid]);\n                if (!held[0] && !await this.#linkHolds(client, row.principalId, links)) {\n                    refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" });\n                    continue;\n                }`]]],
@@ -1674,7 +1676,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 18$/m);
+assert.match(baseline.stdout, /^# pass 19$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1788,7 +1790,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 18$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 19$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;
