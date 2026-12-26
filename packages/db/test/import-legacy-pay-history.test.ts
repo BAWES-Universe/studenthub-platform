@@ -194,3 +194,20 @@ test("M5_PAY_STORE_LINK: a line whose legacy candidate is relinked, unlinked or 
   await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [other, cand3, "a".repeat(64)]);
   assert.deepEqual((await write([relinked])).refused, [{ legacyRef: `lht:${tid}`, code: "linkChanged" }]);
 });
+
+test("M5_PAY_STORE_LINK_REPLAY: an exact replay whose candidate was unlinked since the plan is refused linkChanged, not unchanged, and the stored rows stay identical", async () => {
+  const candidate = String(id()), person = `m5-person-${randomUUID()}`;
+  await pool.query("INSERT INTO principals(id) VALUES($1)", [person]);
+  await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [person, candidate, "a".repeat(64)]);
+  const tid = id(), lid = id();
+  const p = planPayHistory({ transfer: [transfer(tid)], transfer_candidate: [line(lid, tid, { candidate_id: candidate })], contract: [] },
+    new Map([[candidate, person]]), new Map([["10", { storeId: store10, orgId: org7 }]]), new Map([["7", org7]]));
+  assert.equal((await store.importTransfers(p.transfers, p.lineCandidates)).inserted, 1);
+  const rows = async () => (await pool.query("SELECT row FROM (SELECT t::text AS row FROM legacy_pay_history_transfers t WHERE legacy_ref = $1 UNION ALL SELECT l::text FROM legacy_pay_history_lines l WHERE transfer_ref = $1) x ORDER BY 1", [`lht:${tid}`])).rows;
+  const before = await rows();
+  assert.deepEqual((await store.importTransfers(p.transfers, p.lineCandidates)).unchanged, 1, "a replay while the link holds is unchanged");
+  await pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [person]);
+  const r = await store.importTransfers(p.transfers, p.lineCandidates);
+  assert.deepEqual([r.inserted, r.unchanged, r.conflicts, r.refused], [0, 0, [], [{ legacyRef: `lht:${tid}`, code: "linkChanged" }]]);
+  assert.deepEqual(await rows(), before, "the stored transfer and line are identical");
+});

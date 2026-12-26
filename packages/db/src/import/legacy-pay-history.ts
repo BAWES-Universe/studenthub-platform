@@ -118,8 +118,11 @@ export class PostgresLegacyPayHistoryStore {
         }
         const { rows: [held] } = await client.query<{ digest: string }>("SELECT digest FROM legacy_pay_history_transfers WHERE legacy_ref = $1", [t.legacyRef]);
         if (held) {
-          if (held.digest === t.digest) unchanged++;
-          else conflicts.push({ legacyRef: t.legacyRef, existingDigest: held.digest, incomingDigest: t.digest });
+          // An exact replay counts as unchanged only while its links still name the persons it names: a link moved
+          // since the plan read it is linkChanged, as for a new transfer, and the stored rows stay as they are.
+          if (held.digest !== t.digest) conflicts.push({ legacyRef: t.legacyRef, existingDigest: held.digest, incomingDigest: t.digest });
+          else if (await this.#linksHold(client, t, lineCandidates)) unchanged++;
+          else refused.push({ legacyRef: t.legacyRef, code: "linkChanged" });
           continue;
         }
         if (!await this.#linksHold(client, t, lineCandidates)) {
