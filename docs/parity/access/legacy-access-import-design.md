@@ -89,21 +89,27 @@ The offer is set to `claimed`, or the review item to `assigned`, in the same tra
 
 ## 4. Refreshes (M-7) and idempotency
 
-The id map (`legacy_id_maps`) keys each offer by `legacy_id`, with its `digest`. On a later `m4 write`, with the writer held:
+The id map (`legacy_id_maps`) keys each offer and review item by `legacy_id`, with its `digest`. On a later `m4 write`, with the writer held:
+
+**Open rows are re-derived, never patched.** For every open offer or open review item whose source digest changed, or whose claim policy changed (below), the write runs the §2 rules again on the current legacy row under the **currently recorded** claim policy. The result replaces the open row:
+- the same record, with the same reason and digest: unchanged;
+- anything else: the open row is withdrawn (`changed`, or `policy` for a policy change), and the §2 result is inserted. That is an offer only if the policy is `offer` and the row is eligible; otherwise a review item with its §2 reason (`access.unverified`, `access.emailDuplicate` or `access.staffOnlyPolicy`); or nothing, for a row §2 makes nothing of.
+
+No refresh ever writes an offer while the policy is `staffOnly`.
 
 | Legacy change | Offer `open` or review item `open` | Offer `claimed` or review item `assigned` |
 |---|---|---|
 | unchanged | unchanged | unchanged |
-| a new member or manager | an offer or review item inserted, as §2 says | — |
-| the legacy address becomes verified, or loses its verification | the review item is withdrawn and an offer inserted, or the other way round, reported | **held**: reported as `stale.legacy_access` |
-| changed (another store, another verified address, access unknown) | the old offer is withdrawn (`changed`) and a new one inserted, reported | **held**: reported as `stale.legacy_access` |
+| a new member or manager | the §2 result inserted, under the recorded policy | — |
+| the legacy address becomes verified, or loses its verification | re-derived under the recorded policy, reported. Newly verified: one offer under `offer`, one `access.staffOnlyPolicy` item under `staffOnly`. Newly unverified: one `access.unverified` item, under either policy | **held**: reported as `stale.legacy_access` |
+| changed (another store, another verified address, access unknown) | re-derived under the recorded policy: the old row is withdrawn (`changed`) and the §2 result inserted, reported | **held**: reported as `stale.legacy_access` |
 | access turned off (`allow_access` 1 → 0), link or manager row hard-deleted, person deleted, company or store removed | withdrawn (`revoked`), reported | **held**: reported as `stale.legacy_access` |
 
 - A held row is never revoked by the import. The grant may already be in use, and an owner may have changed it since. The write ends `incomplete` (exit 3), the private report names the legacy ids, and promotion is held. This matches the brand-link and person-contact stale checks.
 - Revoking or keeping the grant is an operator disposition (`m4 dispose`, the M-7 disposition design), or an owner or staff action on the Access pages.
 - An open offer or open review item can be withdrawn by the import without a hold, because nobody holds anything through it. A dismissed review item stays dismissed unless its row changes.
 - A third write on the same rows changes nothing.
-- A change of claim policy is treated like a change of row. `staffOnly` to `offer` withdraws each open `access.staffOnlyPolicy` item (`policy`) and inserts its offer. `offer` to `staffOnly` withdraws each open offer and inserts its `access.staffOnlyPolicy` item. An assigned item or a claimed offer is not moved, and its grant is not touched.
+- A change of claim policy re-derives every open row, as above. In effect, `staffOnly` to `offer` withdraws each open `access.staffOnlyPolicy` item (`policy`) and inserts its offer, and `offer` to `staffOnly` withdraws each open offer and inserts its `access.staffOnlyPolicy` item. An `access.unverified` or `access.emailDuplicate` item is re-derived to itself and stays. An assigned item or a claimed offer is not moved, and its grant is not touched.
 - The member half shares its source rows with the importer's coming `stale.company_contact` check (findings 2 and 3). A link whose access turns on is then both stale as a contact and a new offer. The two checks report it independently.
 
 ## 5. Proof (dry run, gate `dryRun`)
@@ -130,6 +136,12 @@ The id map (`legacy_id_maps`) keys each offer by `legacy_id`, with its `digest`.
   5. once D1 and D3 are recorded (in the test, by the fixture's decision rows), the same staff assignment writes the grant with the D1 role, the audit row with the staff principal and evidence, and `assigned`, in one transaction;
   6. setting the policy to `offer` afterwards leaves the assigned item and its grant as they are.
 - A policy switch on an open item, both ways, moves it as §4 says, with nothing left in the other record.
+- **Open-row transitions on refresh** (next to the assigned case in step 5 above, which is held). Each is pinned with the receipt counts, the withdrawn row's reason, and the one row inserted:
+  - an open `access.unverified` item whose address becomes verified, under `staffOnly`: it is withdrawn (`changed`), exactly one `access.staffOnlyPolicy` item is inserted, and **no offer** is written;
+  - the same under `offer`: the item is withdrawn, and exactly one offer is inserted;
+  - an open `access.staffOnlyPolicy` item, or an open offer, whose address loses its verification: it is withdrawn, and exactly one `access.unverified` item is inserted, under either policy;
+  - an open row whose source changes otherwise (another store, another verified address): it is re-derived under the recorded policy, and under `staffOnly` the result is again an item, never an offer;
+  - a replay of each changes nothing.
 - A staff dismissal leaves no grant, and the item stays dismissed on an unchanged re-run.
 - Before D1 and D3 are recorded, an accept and a staff assignment both refuse (`access.notSignedOff`) and write nothing.
 - Each §4 row, for an open and a claimed offer, with the exit code, the counts, the offer states and every public table pinned row for row.
