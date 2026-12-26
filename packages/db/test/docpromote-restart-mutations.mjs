@@ -98,7 +98,7 @@ const mutations = [
  * write is synchronous on Linux) before that run's suite child can make any database; its owner sweeps exactly those names.
  * DOCPROMOTE_MUT_INTERRUPT (set only by the interruption controls below, for a child copy of this harness) makes the run
  * send itself SIGTERM at one point: `write` (just before the mutant is written) or `child` (just before a suite child
- * starts); `none` runs the first mutant with no signal (the timeout control), `full` the same against the whole suite. DOCPROMOTE_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show
+ * starts); `none` runs the first mutant with no signal (the timeout control), `full` the same against the whole suite, ten times over. DOCPROMOTE_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show
  * that such a stop is reported as failed.
  */
 const INTERRUPT = process.env.DOCPROMOTE_MUT_INTERRUPT;
@@ -962,8 +962,12 @@ if (INTERRUPT) {
   // in its first or its second CREATE loop.
   if (INTERRUPT === "fixture1" || INTERRUPT === "fixture2") { await exactNameControl(); throw new Error(`the run was not interrupted at ${INTERRUPT}`); }
   const [, , pattern, file, edits] = mutations[0];
-  // `full` runs the first mutant against the whole suite (the longest child), for the stalled-probe control's deadline.
-  await mutate(file, edits, () => run(INTERRUPT === "full" ? undefined : pattern));
+  // `full` runs the first mutant against the whole suite, ten times over, for the stalled-probe control's deadline: this
+  // suite takes a few seconds, so one pass could end before an 8 s deadline on a fast host; ten cannot.
+  await mutate(file, edits, async () => {
+    if (INTERRUPT !== "full") return run(pattern);
+    for (let i = 0; i < 10; i++) await run();
+  });
   throw new Error(`the run was not interrupted at ${INTERRUPT}`);
 }
 const baseline = await run();
