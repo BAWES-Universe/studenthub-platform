@@ -2362,7 +2362,7 @@ async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
   // Recorded before the write: a failure from here lists the read model as unconfirmed.
   trackOrder(["legacy_pay_history"]);
   let written: Awaited<ReturnType<PostgresLegacyPayHistoryStore["importTransfers"]>>;
-  try { written = await target.payHistory().importTransfers(plan.transfers); } catch { return fail(await target.stillHeld() ? "m5pay.write" : "m4.writerLost"); }
+  try { written = await target.payHistory().importTransfers(plan.transfers, plan.lineCandidates); } catch { return fail(await target.stillHeld() ? "m5pay.write" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");
   // Reads only, on the writer session: the read model as persisted, against this plan.
   let reconciled: HistoryReconciliation;

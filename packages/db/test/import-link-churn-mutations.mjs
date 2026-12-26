@@ -12,7 +12,8 @@ import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, quiesceGroup } fr
 // candidate after a complete import or inside one run, and each person-bound mode runs again. Each mutation rewrites one
 // built module in place, the named journey must fail by its own assertion with the pinned message (the assertion this
 // mutant targets, not any other), and the module is restored before the next. These target what the pinned behaviour
-// depends on: the promotions' link recheck under FOR SHARE (contacts and documents), their pending walks excluding only
+// depends on: the promotions' link recheck under FOR SHARE (contacts and documents), the pay history store's recheck of
+// each line's link as it writes, their pending walks excluding only
 // the principal's own promotions, the history modes' digests naming the person (so a relink is a conflict), the link
 // read seeing an unlink, candidatework's legacy totals holding a run whose rows went to a principal no longer linked,
 // and receipts that carry no person. The signal, timeout and cleanup handling is the document delta harness's
@@ -48,6 +49,8 @@ const applications = built("tools/legacy-import/src/recruit-applications.js");
 // The CLI loads the contact promotion through @studenthub/db/import (packages/db/dist); the suite builds the document
 // promotion from its own import of the private-documents module. Both are checked byte for byte too.
 const contacts = new URL("../dist/import/person-contact-promotion.js", import.meta.url);
+// The CLI loads the pay history store the same way.
+const payStore = new URL("../dist/import/legacy-pay-history.js", import.meta.url);
 const store = built("packages/private-documents/src/legacy-promotion.js");
 const suiteUrl = built("packages/db/test/postgres-import-link-churn.test.js");
 const suite = fileURLToPath(suiteUrl);
@@ -62,6 +65,13 @@ const mutations = [
       `"SELECT legacy_candidate_id FROM legacy_account_link_events WHERE principal_id = $1 AND kind = 'linked' ORDER BY occurred_at LIMIT 1"`]]],
   ["the document promotion does not recheck the link", FIRST, J("DOCPROMOTE", "MIDRUN"), store,
     [["                if (link.rowCount !== 1)\n                    return 'notLinked';\n                if (link.rows[0].legacy_candidate_id !== staged.legacyId)\n                    return 'linkChanged';\n", ""]]],
+  // The pay history store rechecks each line's link in its write transaction, so a link moved after the CLI's read writes nothing to the old principal.
+  ["the pay history store does not recheck the links", FIRST, J("PAYHISTORY", "MIDRUN"), payStore,
+    [["if (!await this.#linksHold(client, t, lineCandidates)) {", "if (false) {"]]],
+  ["the pay history recheck accepts any current link of the candidate", FIRST, J("PAYHISTORY", "MIDRUN"), payStore,
+    [["now.get(candidate) === person", "now.has(candidate)"]]],
+  ["an exact pay history replay is unchanged without the recheck", "every exact replay is refused linkChanged, none counted unchanged", J("PAYHISTORY", "REPLAY"), payStore,
+    [["else if (await this.#linksHold(client, t, lineCandidates))", "else if (true)"]]],
   // The pending walks exclude a principal's own promotions only, so the newly linked person is taken up (contacts) or
   // held as promotedElsewhere (documents).
   ["contact pending excludes a candidate promoted to anyone", AFTER, J("PROMOTE", "RELINK"), contacts,
@@ -502,7 +512,7 @@ async function harnessDatabases() {
   return withClient("the database inventory", async (client) =>
     (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'lchn\\_%' ORDER BY 1")).rows.map((r) => r.datname));
 }
-const harnessFiles = [cli, candidates, payPlan, applications, contacts, store, suiteUrl];
+const harnessFiles = [cli, candidates, payPlan, applications, contacts, payStore, store, suiteUrl];
 /** The built modules as this process found them, for the stop handler's check of every module (not only its own mutant). */
 const startBytes = harnessFiles.map((f) => readFileSync(f));
 /**
@@ -1620,7 +1630,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 15$/m);
+assert.match(baseline.stdout, /^# pass 16$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1734,7 +1744,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 15$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 16$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;

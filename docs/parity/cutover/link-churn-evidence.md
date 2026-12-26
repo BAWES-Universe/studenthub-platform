@@ -31,7 +31,7 @@ This is synthetic evidence of what each import mode that finds its person throug
 | Mode | RELINK (C moved from P to P2 after the import) | UNLINK (C unlinked after the import) | MIDRUN (C moved between the link read and the write) |
 | --- | --- | --- | --- |
 | candidatework | History stays on P; nothing is imported for P2. The placement is a conflict; sessions and decisions are held (`placement_not_accepted`). Exit 3 on every run. | History stays on P. The placement is `extra`; sessions and decisions are held `no_person`. Exit 3 on every run. | C's history is written to P. The same run's legacy totals read-back finds 2 unexplained keys, so **the run itself exits 3**. |
-| payhistory | History stays on P; nothing is imported for P2. All 3 transfers are conflicts and all 4 lines `changed`. Exit 3 on every run. | History stays on P. All 3 transfers and 4 lines are `extra`, and all lines are held `no_person`. Exit 3 on every run. | **GAP:** C's pay history is written to P and **the run ends 0 `ok`**. Only the next run reports it, as after a relink. |
+| payhistory | History stays on P; nothing is imported for P2. All 3 transfers are conflicts and all 4 lines `changed`. Exit 3 on every run. | History stays on P. All 3 transfers and 4 lines are `extra`, and all lines are held `no_person`. Exit 3 on every run. | Safe (since the importer's write-time recheck): the store rereads each line's link `FOR SHARE` in its write transaction, so the first run refuses all 3 transfers as `linkChanged`, writes nothing and **exits 3**. The rerun imports C's history to P2 and ends 0 `ok`. Before the fix this was a **GAP**: C's pay history went to P and the run ended 0 `ok`. |
 | recruit | History stays on P; nothing is imported for P2. The moved person's suggestion, invitation, application and interest are conflicts and `changed`; the story and interview below them are held. Exit 3 on every run. | History stays on P. The moved person's rows are held `no_person`. Exit 3 on every run. | **GAP:** the people map is read once. C's rows are written to P and **the run ends 0 `ok`**. Only the next run reports it, as after a relink. |
 | promote (contacts) | **EXPOSURE:** P keeps C's phone, handle and civil ID. The rerun records a promotion for P2 with every value `taken` (by P), so P2 gets nothing. Exit 0 `ok`; only the per-field `taken` counts show it. | **EXPOSURE:** P keeps C's phone, handle and civil ID. Nothing is reported; every run ends 0 `ok`. | Safe: the promotion rechecks the link `FOR SHARE` and skips P as `notLinked`. P2, linked meanwhile, is promoted later in the same walk. Exit 0. |
 | docpromote | P keeps its promoted copy of C's photo, and the rerun reports it as `moved` (`sincePromoted {moved: 1}`). P2's pair is held as `promotedElsewhere`, so P2 gets nothing and no second person gets the file. Exit 3 on every rerun. | **EXPOSURE:** P keeps C's photo. Nothing is reported; every run ends 0 `ok`. | Safe: the promotion rechecks the link and holds P as `notLinked` (exit 3). P2 is promoted later in the same walk, and the rerun ends 0 `ok`. |
@@ -50,12 +50,13 @@ These were sent to the importer lane as gaps, not fixed here.
    - docpromote, RELINK: P's copy is now reported as `moved` and held for disposition (exit 3), and P2 gets no second copy.
    - The contact pending walk excludes only the principal's own promotions.
    - `m4 dispose` has no route for any of it.
-2. **payhistory and recruit can write a person's history to the wrong principal and still end `ok`** (MIDRUN). They read the link once, before the write, and nothing rechecks it at write time. This is CodeRabbit 6491847160's activation-gate concern for recruit's single people-map read, and the same holds for payhistory's `candidateLinks()`. candidatework does the same write, but its legacy totals read-back holds the run in the same invocation. The promotions are safe because they recheck the link under `FOR SHARE` inside their own transaction.
+2. **recruit can write a person's history to the wrong principal and still end `ok`** (MIDRUN); payhistory could until the importer's write-time recheck (below). They read the link once, before the write, and nothing rechecks it at write time. This is CodeRabbit 6491847160's activation-gate concern for recruit's single people-map read, and the same holds for payhistory's `candidateLinks()`. candidatework does the same write, but its legacy totals read-back holds the run in the same invocation. The promotions are safe because they recheck the link under `FOR SHARE` inside their own transaction.
+   - **Fixed for payhistory:** `importTransfers` now takes each planned line's legacy candidate and rereads those links `FOR SHARE` before writing each transfer; a link that no longer names the planned person refuses the transfer as `linkChanged` (exit 3). An exact replay of a stored transfer is rechecked too before it counts as unchanged (GPT FAIL 6514522582); `LINK_CHURN_PAYHISTORY_REPLAY` moves the link under a replay after a complete import: all 3 transfers are `linkChanged`, exit 3, and the stored history is identical. For the MIDRUN cases the suite now also pins the first run's counts, and, where the run after the rerun publishes other counts than the rerun (the rerun was the first to write), those too.
 3. **History modes report a link change, but never resolve it** (RELINK, UNLINK). Every rerun exits 3 with the same conflicts, extras and holds. History stays visible on P and nothing reaches P2.
 
 ## Mutation script
 
-`packages/db/test/import-link-churn-mutations.mjs` is a renamed copy of the signal-safe harness in `import-doc-delta-mutations.mjs`: prefix `lchn`, run env `LINK_CHURN_RUN`, control env `LINKCHURN_MUT_*`. Its own parts are the built modules, the suite, the journeys, the setup control and the mutants. The contact promotion is mutated where the CLI loads it, `packages/db/dist/import/person-contact-promotion.js`, through `@studenthub/db/import`.
+`packages/db/test/import-link-churn-mutations.mjs` is a renamed copy of the signal-safe harness in `import-doc-delta-mutations.mjs`: prefix `lchn`, run env `LINK_CHURN_RUN`, control env `LINKCHURN_MUT_*`. Its own parts are the built modules, the suite, the journeys, the setup control and the mutants. The contact promotion and the pay history store are mutated where the CLI loads them, `packages/db/dist/import/person-contact-promotion.js` and `packages/db/dist/import/legacy-pay-history.js`, through `@studenthub/db/import`.
 
 Cleanup takes positive ownership, never a prefix:
 
@@ -74,9 +75,9 @@ Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch
 - a stuck `end()` is torn down, and a URL `query_timeout` does not override the cap;
 - a sweep that fails during an interruption is reported as failed (exit 1).
 
-Every targeted journey passed alone and unmutated, and the whole suite (15 journeys) passed again after the mutants.
+Every targeted journey passed alone and unmutated, and the whole suite (16 journeys) passed again after the mutants.
 
-A local run killed 9 of 9 mutants, each in the build only:
+A local run killed 12 of 12 mutants, each in the build only:
 
 | Mutant | Module | Killed by | Assertion |
 | --- | --- | --- | --- |
@@ -87,6 +88,9 @@ A local run killed 9 of 9 mutants, each in the build only:
 | a recruit application's digest leaves out its person | recruit applications planner | `LINK_CHURN_RECRUIT_RELINK` | report refs |
 | a pay history line's digest leaves out its person | pay history planner | `LINK_CHURN_PAYHISTORY_RELINK` | report refs |
 | an unlinked candidate still resolves to its last principal | candidate link read | `LINK_CHURN_PAYHISTORY_UNLINK` | report refs |
+| the pay history store does not recheck the links | pay history store | `LINK_CHURN_PAYHISTORY_MIDRUN` | rows after the first run |
+| the pay history recheck accepts any current link of the candidate | pay history store | `LINK_CHURN_PAYHISTORY_MIDRUN` | rows after the first run |
+| an exact pay history replay is unchanged without the recheck | pay history store | `LINK_CHURN_PAYHISTORY_REPLAY` | the replay's write counts |
 | candidatework completes whatever its legacy totals say | CLI | `LINK_CHURN_CANDIDATEWORK_MIDRUN` | exits |
 | the candidatework receipt names the linked principals | CLI | `LINK_CHURN_CANDIDATEWORK_RELINK` | no receipt carries a person |
 

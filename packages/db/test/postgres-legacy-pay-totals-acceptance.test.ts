@@ -92,7 +92,10 @@ before(async () => {
     new Map([["7", org7], ["8", org8], ["9", org9]]));
   history = new PostgresLegacyPayHistoryStore(pool);
   reads = new PostgresLegacyPayTotalsReads({ pool });
-  const imported = await history.importTransfers(plan.transfers);
+  for (const [person, candidate] of [[person1, "1"], [person2, "2"]] as const) {
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [person, candidate, "a".repeat(64)]);
+  }
+  const imported = await history.importTransfers(plan.transfers, plan.lineCandidates);
   assert.deepEqual([imported.inserted, imported.conflicts, imported.refused], [4, [], []], "the importer writes the four transfers it planned");
 });
 after(async () => { await dropDb?.(); });
