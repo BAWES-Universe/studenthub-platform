@@ -75,9 +75,9 @@ test("CI_APPLICATION application, PostgreSQL and build checks retain their order
 test("CI_DB_MUTATIONS every db mutation harness shard runs against PostgreSQL", () => {
   const db = jobs["db-mutation-checks"];
   assert.match(db, /^      fail-fast: false$/m);
-  assert.match(db, /^        shard: \[1, 2, 3\]$/m);
+  assert.match(db, /^        shard: \[1, 2, 3, 4\]$/m);
   assert.deepEqual(runLines(db), ["npm ci --ignore-scripts",
-    "npm run test:db:mutations -- --shard=${{ matrix.shard }}/3"]);
+    "npm run test:db:mutations -- --shard=${{ matrix.shard }}/4"]);
   assert.match(db, /^          cache: npm$/m);
   assert.match(db, /^        image: postgres:17-alpine$/m);
   assert.match(db, /^          POSTGRES_DB: studenthub_authz$/m);
