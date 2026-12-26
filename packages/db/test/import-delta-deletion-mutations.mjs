@@ -40,7 +40,7 @@ const mutations = [
     "unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);\n    return complete ? 0 : 3;",
     "unplaced=${plan.unplaced.length} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);\n    return 0;"],
   ["a changed transfer counts as unchanged", "the changed line: plan, write, reconciliation and legacy totals", "DELTA_PAY_CHANGED_LINE", payStore,
-    "if (held.digest === t.digest)\n                        unchanged++;", "if (true)\n                        unchanged++;"],
+    "if (held.digest !== t.digest)\n                        conflicts.push(", "if (false)\n                        conflicts.push("],
   ["a transfer legacy no longer has is not extra", "the deleted transfer: plan, write, reconciliation and legacy totals", "DELTA_PAY_DELETED_TRANSFER", payPlan,
     "extra: [...seen.keys()].filter((r) => !w.has(r)).sort(),", "extra: [],"],
   ["payhistory exits 0 when incomplete", "the deleted transfer leaves the run incomplete (exit 3)", "DELTA_PAY_DELETED_TRANSFER", cli,
