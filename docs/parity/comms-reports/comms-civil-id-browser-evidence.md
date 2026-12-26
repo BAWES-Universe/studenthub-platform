@@ -20,6 +20,7 @@ This is synthetic evidence that a person's own civil ID page works in a real bro
      - From the row: country, expiry, the review flag, revision, whether it is released, and whether a number is held.
      - From the events: the fields each one names.
      - The stored ciphertext and hash are checked not to contain the number's digits.
+     - **Refused saves:** for a person who already has a row, the whole row (every column, the ciphertext and hash as bytes) and every event (every column) are snapshotted in memory just before the refused submit, then compared after it. Only whether they are equal is asserted, so no stored value is printed. This applies to the first person in `duplicate-number-390`, the refused country change in `keep-number-change-expiry-1280` and the stopped tab in `second-tab-stale-390`. A person with no row is compared with "no row, no events".
    - **Browser:** Chromium from the Playwright pin. The runner refuses any other build unless `COMMS_BROWSER_EXECUTABLE` names one for a local run. The evidence then records `pinnedChromium: false`.
 5. **Cases** (`tools/browser-acceptance/comms-civil-id.mjs`, 8):
    - **Layout,** on these pages: the empty form (390 and 1280), the refused-number page (1280), the duplicate page (390), the country-change refusal (1280) and the stale-tab page (390):
@@ -44,15 +45,16 @@ This is synthetic evidence that a person's own civil ID page works in a real bro
      - Nothing is stored.
    - **`duplicate-number-390`:**
      - A second person saving the first person's number gets 409 "Civil ID number already in use with other account!", shown as the shared notice, without the number.
-     - Nothing is stored for them, and the first person still has their one event.
+     - Nothing is stored for them. The first person's whole row and events, ciphertext and hash included, are exactly as before the refused submit.
    - **`keep-number-change-expiry-1280`:**
      - After a save, a blank number with a new expiry saves, and the row shows the same last four digits with the new expiry.
      - Changing the country with a blank number gets 400 "Enter the civil ID number again when changing country".
+     - The refused country change leaves the whole row and events exactly as before it.
      - Stored: revision 2, and the events name number, country and expiry, then expiry alone.
    - **`second-tab-stale-390`:**
      - Two tabs open the form, and the first saves.
      - The second tab's save, with another number, gets 409 "Your civil ID details changed. Review them and try again.", and its form now shows the saved expiry.
-     - The first save stands, the second number is not stored, and there is one event.
+     - The whole row and events, ciphertext and hash included, are exactly as the first save left them. The first save's expiry stands, the second number is not stored, and there is one event.
    - **`signed-out-401`:** signed out, the page answers 401 with "Sign in again to continue safely." and offers no civil ID form.
 6. **Findings fixed by this check:**
    - **The refusal box was unstyled.** It used a class with no rules (`p-error-summary`), so the reason showed as plain text. The civil ID page and the civil ID suggestion page now use the shared notice classes (`p-notice p-notice-error`), keeping `role="alert"` and the same words (`apps/gateway/src/civil-id-http.ts`, `apps/gateway/src/civil-id-suggestion-http.ts`, markup only).
@@ -66,6 +68,7 @@ This is synthetic evidence that a person's own civil ID page works in a real bro
    - Each case records its status, screenshots and first error line.
    - No cookies, session values, civil ID numbers, HTML, traces or HAR are recorded.
    - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
+   - Each cleanup step has a bounded wait of 60 s. A step that doesn't finish is recorded as a cleanup failure, the remaining steps still run, and the report is still written.
    - A blocker or a cleanup failure makes the run invalid (`valid: false`). A browser context that fails to close counts as a cleanup failure. `tools/browser-acceptance/comms-close-control.mjs civil-id` proves it for this runner, as for the other comms runners.
 9. **Still needed:**
    - the document upload and the staff review that clear `needs_review`;
@@ -84,6 +87,10 @@ This is synthetic evidence that a person's own civil ID page works in a real bro
   - The runner passed 8/8 twice against PostgreSQL 17, with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build). Each run's record ended `"dropped": true`.
   - `comms-close-control.mjs civil-id` passed. The run was invalid with "closing a browser context in form-layout-390" and exited 1. The browser closed and the run database was dropped.
   - No `comms_civilid_browser_` database was left.
+  - **Review follow-up (amend 1):**
+    - The runner passed 8/8 again.
+    - **Snapshot control:** a copy of the runner overwrote the first person's ciphertext with random bytes before the duplicate submit, and the stopped tab's hash before its compare. `duplicate-number-390` and `second-tab-stale-390` then failed on the whole-row checks.
+    - **Cleanup control:** a copy with a 1 s bound and a cleanup step that never finishes exited 1 with `valid: false` and "cleanup step 1 did not finish within 1 s". The browser still closed, and the run database was still dropped, with its record ending `"dropped": true`.
   - Gateway suites after the fix: `civil-id-http` 7/7, `civil-id-suggestion-http` 19/19, `civil-id-review-http` 18/18, `civil-id-review-shown` 3/3, `profile-completeness` 11/11 and `universe-embed-http` 8/8.
 - **Commands:** as in `comms-feed-browser-evidence.md`, with `node tools/browser-acceptance/comms-civil-id.mjs` as the runner and `COMMS_CIVIL_ID_BROWSER_ARTIFACTS` for the output folder.
   - **After an interrupted run:** as in `comms-error-pages-browser-evidence.md`. Drop only the exact name in a `run-database-<tag>.json` record not marked dropped, on the checked loopback server, and never by prefix. A `comms_civilid_browser_…` database with no readable record is reported and left in place.

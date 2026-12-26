@@ -21,6 +21,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const root = process.cwd();
 const output = path.resolve(process.env.COMMS_CIVIL_ID_BROWSER_ARTIFACTS || "artifacts/comms-civil-id-browser-acceptance");
@@ -197,6 +198,16 @@ try {
     return { row: { ...rest, plainNumberStored: plain }, events };
   };
   const NOTHING = { row: null, events: [] };
+  /**
+   * A person's whole civil ID row, every column (bytes as hex), and every change event, kept in memory only. A refused
+   * save is checked against the snapshot taken just before it; only whether the two are equal is asserted, so no stored
+   * value is ever printed.
+   */
+  const snapshot = async (who) => ({
+    row: (await pool.query("SELECT to_jsonb(c) AS row FROM person_civil_ids c WHERE principal_id = $1", [who.id])).rows[0]?.row ?? null,
+    events: (await pool.query("SELECT to_jsonb(e) AS event FROM person_civil_id_events e WHERE principal_id = $1 ORDER BY id", [who.id])).rows.map((r) => r.event),
+  });
+  const unchangedSince = async (who, before, message) => assert.equal(isDeepStrictEqual(await snapshot(who), before), true, message);
   const EXPIRY = "2030-05-01";
   const save = (page) => follow(page, () => page.getByRole("button", { name: "Save", exact: true }).click());
   /** Fills the form as a person would: the country from the select, the number, and the expiry in the date control. */
@@ -269,6 +280,8 @@ try {
     const first = (await visit(await open(lina, 390), PAGE)).page;
     await fill(first, { number: digits, expiry: EXPIRY });
     assert.equal(await save(first), 200, "the first person saves the number");
+    const linaBefore = await snapshot(lina);
+    assert.notEqual(linaBefore.row, null, "the first person has a row to compare");
     const other = (await visit(await open(dana, 390), PAGE)).page;
     await fill(other, { number: digits, expiry: EXPIRY });
     assert.equal(await save(other), 409, "the same number for a second person is refused");
@@ -277,7 +290,7 @@ try {
     assert.equal((await other.content()).includes(digits), false, "the number is not echoed");
     const refused = await layout(other, "Civil ID", "duplicate-number-390");
     assert.deepEqual(await stored(dana), NOTHING, "nothing is written for the second person");
-    assert.equal((await stored(lina, digits)).events.length, 1, "the first person's row is untouched");
+    await unchangedSince(lina, linaBefore, "the first person's whole row and events are exactly as before, ciphertext and hash included");
     return refused;
   });
 
@@ -294,10 +307,12 @@ try {
     assert.equal(await shownRow(page), `•••• •••• ${digits.slice(-4)}, expires 2031-06-30`, "the same number, the new expiry");
     // Changing the country needs the number again.
     page = (await visit(context, PAGE)).page;
+    const mahaBefore = await snapshot(maha);
     await fill(page, { country: "Bahrain" });
     assert.equal(await save(page), 400, "a country change without the number is refused");
     assert.equal(await alertText(page), "Enter the civil ID number again when changing country", "the reason");
     const refused = await layout(page, "Civil ID", "country-needs-number-1280");
+    await unchangedSince(maha, mahaBefore, "the refused country change leaves the whole row and events exactly as before");
     assert.deepEqual(await stored(maha, digits), { row: { country: "KW", expiry: "2031-06-30", needs_review: true, revision: 2, released: false, has_number: true, plainNumberStored: false }, events: [["number", "country", "expiry"], ["expiry"]] }, "two saves; the second changed only the expiry");
     return refused;
   });
@@ -309,11 +324,13 @@ try {
     const one = kuwaitiNumber(), two = kuwaitiNumber();
     await fill(firstTab, { number: one.digits, expiry: EXPIRY });
     assert.equal(await save(firstTab), 200, "the first tab saves");
+    const afterFirst = await snapshot(who);
     await fill(secondTab, { number: two.digits, expiry: "2031-01-01" });
     assert.equal(await save(secondTab), 409, "the second tab's save is stopped");
     assert.equal(await alertText(secondTab), "Your civil ID details changed. Review them and try again.", "the reason");
     assert.equal(await secondTab.getByLabel("Expiry date", { exact: true }).inputValue(), EXPIRY, "the form now shows the saved expiry");
     const stale = await layout(secondTab, "Civil ID", "second-tab-stale-390");
+    await unchangedSince(who, afterFirst, "the stopped save leaves the whole row and events exactly as the first save left them, ciphertext and hash included");
     const after = await stored(who, two.digits);
     assert.equal(after.row.expiry, EXPIRY, "the first save stands");
     assert.equal(after.row.plainNumberStored, false, "the second number is not stored");
@@ -331,7 +348,15 @@ try {
 } catch (error) {
   evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);
 } finally {
-  for (const step of cleanups.reverse()) { try { await step(); } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); } }
+  // Each cleanup step gets a bounded wait: one that hangs is recorded as a cleanup failure, the rest still run, and the
+  // report is still written.
+  const CLEANUP_STEP_MS = 60_000;
+  for (const [index, step] of cleanups.reverse().entries()) {
+    let timer;
+    try {
+      await Promise.race([Promise.resolve().then(step), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`cleanup step ${index + 1} did not finish within ${CLEANUP_STEP_MS / 1000} s`)), CLEANUP_STEP_MS); })]);
+    } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); } finally { clearTimeout(timer); }
+  }
   await report();
 }
 const failed = evidence.cases.filter((c) => c.status !== "PASS");
