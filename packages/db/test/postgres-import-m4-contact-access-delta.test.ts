@@ -263,12 +263,13 @@ test("CONTACT_ACCESS_MEMBERS a legacy member (allow_access = 1) is only reported
   noPrivate(j);
 });
 
-test("CONTACT_ACCESS_TURNED_ON a contact whose access legacy turns on stays a live contact, is only reported under contact.access, and the write is ok", async (t) => {
+test("CONTACT_ACCESS_TURNED_ON a contact whose access legacy turns on stays a live contact, is reported under contact.access and as a stale company contact, and the write is incomplete", async (t) => {
   const j = await journey(t, (s) => withLinks(s, [link(L1, P1, 1), link(L2, P2, 1)]));
   baselineHolds(j);
   const second = steady(j);
-  assert.deepEqual([second.exit, second.status], [0, "ok"], "the write is ok (exit 0): nothing holds it for promotion");
-  assert.deepEqual([second.vanished, second.stale], [{}, {}], "l1 is neither vanished (legacy still has the link) nor stale (no check covers it)");
+  assert.deepEqual([second.exit, second.status], [3, "incomplete"], "the write is incomplete (exit 3): l1 needs an operator disposition");
+  assert.deepEqual([second.vanished, second.stale], [{}, { company_contact: 1 }], "l1 is not vanished (legacy still has the link) but stale: imported, and no longer a contact");
+  assert.deepEqual(staleIds(j.second), { company_contact: [L1] }, "the private report names l1 as the stale company contact");
   assert.deepEqual(second.contacts, step(2, 0, { "contact.access": [L1, L2] }, {}), "both links are reported under contact.access, and nothing is written");
   assert.deepEqual(await access(j.db.pool), BASELINE_ACCESS, "l1 stays a live contact with the name it had, and no grant is made");
   assert.deepEqual(await mapRows(j.db.pool, "company_contact"), j.storedMaps, "l1's id map row is unchanged");
@@ -292,12 +293,13 @@ test("CONTACT_ACCESS_TURNED_OFF a member whose access legacy turns off is insert
   noPrivate(j);
 });
 
-test("CONTACT_ACCESS_UNKNOWN a contact whose access legacy makes unknown (null) stays a live contact, is only reported under contact.badAccess, and the write is ok", async (t) => {
+test("CONTACT_ACCESS_UNKNOWN a contact whose access legacy makes unknown (null) stays a live contact, is reported under contact.badAccess and as a stale company contact, and the write is incomplete", async (t) => {
   const j = await journey(t, (s) => withLinks(s, [link(L1, P1, null), link(L2, P2, 1)]));
   baselineHolds(j);
   const second = steady(j);
-  assert.deepEqual([second.exit, second.status, second.vanished, second.stale], [0, "ok", {}, {}], "the write is ok (exit 0), with nothing vanished or stale");
   assert.deepEqual(second.contacts, step(2, 0, { "contact.badAccess": [L1], "contact.access": [L2] }, {}), "l1 is quarantined under contact.badAccess and not written");
+  assert.deepEqual([second.exit, second.status, second.vanished, second.stale], [3, "incomplete", {}, { company_contact: 1 }], "the write is incomplete (exit 3): l1 is stale, not vanished");
+  assert.deepEqual(staleIds(j.second), { company_contact: [L1] }, "the private report names l1 as the stale company contact");
   assert.deepEqual(await access(j.db.pool), BASELINE_ACCESS, "l1 stays a live contact");
   assert.deepEqual(changedTables(j.stored, j.afterSecond), {}, "no table changes, row for row");
   noPrivate(j);
@@ -309,6 +311,7 @@ test("CONTACT_ACCESS_DELETED a contact link legacy hard-deletes vanishes, the wr
   const second = steady(j);
   assert.deepEqual([second.exit, second.status, second.vanished, second.stale], [3, "incomplete", { company_contact: 1 }, {}], "l1 vanished, so the write is incomplete (exit 3)");
   assert.deepEqual(j.second.report().vanished?.company_contact, [L1], "the private report names l1");
+  assert.deepEqual(staleIds(j.second), {}, "a deleted link is vanished only, never stale too");
   assert.deepEqual(second.contacts, step(1, 0, { "contact.access": [L2] }, {}), "the step sees only l2, reported again");
   assert.deepEqual(await access(j.db.pool), BASELINE_ACCESS, "l1 stays a live contact: nothing is removed");
   assert.deepEqual(changedTables(j.stored, j.afterSecond), {}, "no table changes, row for row");

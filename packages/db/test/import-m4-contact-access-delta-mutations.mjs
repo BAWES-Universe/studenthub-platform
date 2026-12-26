@@ -44,6 +44,13 @@ const mutations = [
     "out[step] = [...new Set(mapped.filter(", "out[step] = [...new Set([].filter("],
   ["a write with vanished or stale rows counts as ok", DELETED_STATUS, "CONTACT_ACCESS_DELETED", cli,
     ': gone > 0 || left > 0 ? "incomplete" : "ok";', ': "ok";'],
+  // The stale company contact check (#1253): an imported contact legacy still links, but no longer plans as a contact.
+  ["a contact still planned counts as stale", "the baseline write completes", "CONTACT_ACCESS_MEMBERS", cli,
+    "&& !contactGone.has(m.legacyId) && !contactsPlanned.has(m.legacyId))", "&& !contactGone.has(m.legacyId))"],
+  ["a vanished contact counts as stale too", DELETED_STATUS, "CONTACT_ACCESS_DELETED", cli,
+    "&& !contactGone.has(m.legacyId) && !contactsPlanned.has(m.legacyId))", "&& !contactsPlanned.has(m.legacyId))"],
+  ["a stale company contact leaves the write ok", "the write is incomplete (exit 3): l1 needs an operator disposition", "CONTACT_ACCESS_TURNED_ON", cli,
+    "const left = stale.brand_company + stale.candidate_contact + stale.company_contact;", "const left = stale.brand_company + stale.candidate_contact;"],
 ];
 
 /**

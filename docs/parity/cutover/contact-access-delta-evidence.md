@@ -31,10 +31,10 @@ No receipt carries a link id, person id or name.
 | Journey | Legacy change | Second write | What the platform keeps |
 |---|---|---|---|
 | `CONTACT_ACCESS_MEMBERS` | none (baseline) | ok, exit 0 | l1 is a live contact. l2 is only reported under `contact.access`: no grant, no person, no store manager access. |
-| `CONTACT_ACCESS_TURNED_ON` | l1 `allow_access` 0 → 1 | **ok, exit 0**, nothing vanished or stale | l1 stays a live contact, unchanged. It is only reported under `contact.access`, and no grant is made. |
+| `CONTACT_ACCESS_TURNED_ON` | l1 `allow_access` 0 → 1 | **incomplete, exit 3**, `stale.company_contact = 1` | l1 stays a live contact, unchanged. It is reported under `contact.access`, the private report names it as stale, and no grant is made. |
 | `CONTACT_ACCESS_TURNED_OFF` | l2 `allow_access` 1 → 0 | ok, exit 0 | l2 is inserted as a new contact, with its channel and id map row. |
-| `CONTACT_ACCESS_UNKNOWN` | l1 `allow_access` 0 → null | **ok, exit 0**, nothing vanished or stale | l1 stays a live contact. It is only reported under `contact.badAccess`. |
-| `CONTACT_ACCESS_DELETED` | l1 hard-deleted | incomplete, exit 3, `vanished.company_contact = 1` | l1 stays a live contact. The private report names it. |
+| `CONTACT_ACCESS_UNKNOWN` | l1 `allow_access` 0 → null | **incomplete, exit 3**, `stale.company_contact = 1` | l1 stays a live contact. It is reported under `contact.badAccess`, and the private report names it as stale. |
+| `CONTACT_ACCESS_DELETED` | l1 hard-deleted | incomplete, exit 3, `vanished.company_contact = 1` | l1 stays a live contact. The private report names it as vanished only, never as stale too. |
 
 In every journey the third write changes nothing. It reports the same as the second, except in `CONTACT_ACCESS_TURNED_OFF`: there the exit, the status and the rows stay the same, and l2, inserted by the second write, now counts as unchanged (`unchanged: 2`).
 
@@ -43,21 +43,24 @@ In every journey the third write changes nothing. It reports the same as the sec
    - M-3 is only the link report ("nothing here links anyone"), and no step writes a grant or a `store_manager_access` row.
    - M-4 reads neither the legacy `store_manager` table nor `store.store_manager_uuid` (`M4_SOURCES`). The suite records every legacy SELECT, and none of them names either, so the fixture's manager rows give no `store_manager_access` row.
    - So at cutover, every legacy company member and store manager would have no StudentHub access until someone invites or grants them again. The write still ends `ok`: `contact.access` is a report rule, not a hold.
-2. **A contact whose access legacy turns on stays a plain contact, and the write passes.** The link is still in legacy, so it is not vanished. No check compares the plan's access split with the id map, so it is not stale either. The receipt is `ok` and promotion is not held. The only sign is the link id under `contact.access` in the private report, mixed with every other member.
-3. **A contact whose access becomes unknown stays live, and the write passes.** The same applies: the link is quarantined in the plan (`contact.badAccess`), but the imported contact is neither stale nor removed, and the write is `ok`.
+2. **A contact whose access legacy turns on stays a plain contact.** Before the importer's stale company contact check (#1253), the write passed: The link is still in legacy, so it is not vanished. No check compares the plan's access split with the id map, so it is not stale either. The receipt is `ok` and promotion is not held. The only sign is the link id under `contact.access` in the private report, mixed with every other member.
+3. **A contact whose access becomes unknown stays live.** Before #1253, the write passed too: The same applies: the link is quarantined in the plan (`contact.badAccess`), but the imported contact is neither stale nor removed, and the write is `ok`.
 4. A member whose access is turned off becomes a new contact, as the mapper's rules say. A hard-deleted link is vanished and holds the write, as the M-7 deletion check documents; the contact itself stays live.
 
-Findings 2 and 3 have the same shape as the brand-link gap the M-7 stale check now covers (`brand_company`), but for `company_contact`. The fix design belongs to the importer lane, together with finding 1 (whether M-4 or a separate step writes the member grants and store manager access, and how a refresh revokes them).
+Findings 2 and 3 had the same shape as the brand-link gap the M-7 stale check covers (`brand_company`). The importer's check (#1253) now covers them: an imported company contact whose link legacy still has, but no longer plans as a contact, is `stale.company_contact`, the private report names its link id, and the write is incomplete (exit 3) with nothing changed. The suite pins that. The rest of the fix design belongs to the importer lane, together with finding 1 (whether M-4 or a separate step writes the member grants and store manager access, and how a refresh revokes them).
 
 ## Mutation harness
 
-There are six mutants, each written into the build only. Each is killed by its named journey's own pinned assertion:
+There are nine mutants, each written into the build only. Each is killed by its named journey's own pinned assertion:
 - a member link is imported as a contact;
 - an explicit 0 is read as unknown access;
 - an unknown access value is imported as a contact;
 - a new contact is reported as unchanged;
 - no mapped id is ever vanished;
-- a write with vanished or stale rows counts as ok.
+- a write with vanished or stale rows counts as ok;
+- a contact still planned counts as stale (#1253's planned filter dropped);
+- a vanished contact counts as stale too (#1253's vanished filter dropped);
+- a stale company contact leaves the write ok.
 
 The lifecycle, sweep, interruption and ownership controls are those of the brand delta harness (a renamed copy: prefix `cacc`, env `CONTACT_ACCESS_RUN` and `CACC_MUT_*`):
 - Ownership ledger: the suite writes `INTENT` and `CREATED` lines through `isolatedImportDatabase`, and the sweep drops only what the ledger records.
@@ -67,4 +70,4 @@ The lifecycle, sweep, interruption and ownership controls are those of the brand
 
 The record-window watch is awaited before a run settles, and its failure fails that run through the run's own cleanup, not only through a stop. A watch-failure control shows this on a normally completing run.
 
-A local run on PostgreSQL 16 printed 33 CONTROL lines and killed 6 of 6 mutants. Every journey passed alone, unmutated, first. Nothing was left under the `cacc` prefix and no ledger directory remained.
+A local run on PostgreSQL 16 printed 33 CONTROL lines and killed 9 of 9 mutants. Every journey passed alone, unmutated, first. Nothing was left under the `cacc` prefix and no ledger directory remained.
