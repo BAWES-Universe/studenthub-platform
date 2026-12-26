@@ -92,7 +92,7 @@ export const PROFILE_KIT_CSS = `.profile-ui {
 .profile-ui .p-notice { padding: 1rem; border: 1px solid; border-radius: var(--p-radius); }
 .profile-ui .p-notice-error { color: var(--p-error); background: var(--p-error-bg); }
 .profile-ui .p-notice-success { color: var(--p-success); background: var(--p-success-bg); }
-.profile-ui #profile-error-summary a { display: inline-block; min-block-size: 1.5rem; padding-block: .125rem; }
+.profile-ui #profile-error-summary a { display: inline-block; min-block-size: 1.5rem; padding-block: .125rem; vertical-align: top; }
 .profile-ui .p-empty { border: 1px dashed var(--p-control-line); padding: 1rem; border-radius: var(--p-radius); }
 @media (min-width: 50rem) {
   .profile-ui .p-shell { grid-template-columns: minmax(0, 1fr); padding: 2rem; }
