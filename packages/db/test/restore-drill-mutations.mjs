@@ -143,26 +143,30 @@ function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
     child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
-    // The record-window control: kill once a database exists for an intent with no CREATED record yet.
-    if (killInWindow) void (async () => {
+    // The record-window control: kill once a database exists for an intent with no CREATED record yet. The watch is
+    // awaited before the run settles, and its failure is part of the result (not a held database name), so run() fails
+    // with it on a normally completing run too.
+    let watchFailure;
+    const watching = !killInWindow ? undefined : (async () => {
       const client = adminClient(); client.on("error", () => undefined);
       await client.connect();
       try {
         while (!killing && !exited) {
+          if (process.env.RESTORE_DRILL_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
           const intents = readRunLedger(ledgerOf(name), OWN(name, child.pid)).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
           if (held.length) { timedOut = true; void kill(); break; }
           await new Promise((r) => setTimeout(r, 10));
         }
       } finally { await client.end(); }
-    })().catch((error) => { held.push(`the record-window watch failed: ${error.message}`); });
+    })().catch((error) => { watchFailure = `the record-window watch of run ${name}: ${error.message}`; });
     child.on("error", (error) => { spawnError = error; });
     // A kill under way is waited for, so its quiesce error (if any) is part of the result.
     const finish = (unclosed) => {
       if (settled) return;
       settled = true;
       clearTimeout(closeBound);
-      void Promise.resolve(killing).then(() => resolve({ pid: child.pid, status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, quiesceError, unclosed,
+      void Promise.all([killing, watching]).then(() => resolve({ pid: child.pid, status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, quiesceError, unclosed, watchFailure,
         error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
     };
     child.on("exit", (status, signal) => {
@@ -183,6 +187,7 @@ async function run(pattern, module, { killInWindow = false } = {}) {
       { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, 180_000, killInWindow);
     const left = result.pid ? await sweep(name, result.pid) : 0;
     if (result.quiesceError) throw new Error(`quiesce of the suite child of run ${name} before its kill: ${result.quiesceError.message}`);
+    if (result.watchFailure) throw new Error(result.watchFailure);
     if (result.unclosed) throw new Error(`the suite child of run ${name} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
     // The run's ledger is removed only once its cleanup is verified; after a failed sweep it stays, with the directory.
     rmSync(ledgerOf(name), { force: true });
@@ -270,6 +275,16 @@ async function run(pattern, module, { killInWindow = false } = {}) {
   try { assert.deepEqual((await check.query("SELECT datname FROM pg_database WHERE datname = ANY($1)", [result.held])).rows, [], "the record window: the held database is gone"); }
   finally { await check.end(); }
   process.stdout.write("CONTROL a suite child killed between a CREATE's commit and its record: it recorded it first, and its sweep was clean\n");
+}
+// Watch-failure control: the record-window watch fails at once (RESTORE_DRILL_MUT_FAIL_WATCH) while the run itself
+// completes normally, with no kill. The run must still fail, naming the watch, and its held list holds no such text.
+{
+  process.env.RESTORE_DRILL_MUT_FAIL_WATCH = "1";
+  let error;
+  try { error = await run(JOURNEYS[0], undefined, { killInWindow: true }).then(() => undefined, (e) => e); }
+  finally { delete process.env.RESTORE_DRILL_MUT_FAIL_WATCH; }
+  assert.match(String(error?.message), /^the record-window watch of run r[0-9a-f]{10}: control: the record-window watch fails$/, `the watch failure: the run fails naming the watch (${error})`);
+  process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run\n");
 }
 // Exit-before-close controls: a suite child that starts a detached grandchild sharing its stdout and stderr, then ends,
 // so Node reports its `exit` long before its `close`. The child is retired at the exit: from then on nothing may signal
