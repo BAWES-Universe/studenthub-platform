@@ -72,6 +72,8 @@ const mutations = [
  * CACC_MUT_INTERRUPT (set only by the controls below, for a copy) makes the copy send itself SIGTERM at one point:
  * `write` (just before the first mutant is written), `create` (just before the in-flight control's CREATE DATABASE) or
  * `child` (just before a suite child starts), `expected` (right after a control's expected, asserted rejection); `none` runs the first mutant with no signal (the timeout control).
+ * CACC_MUT_FAIL_WATCH (the watch-failure control only) makes the record-window watch fail at once, so the control can show
+ * that its failure fails the run on a normal completion too.
  * CACC_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show that such a
  * stop is reported as failed.
  */
@@ -272,26 +274,30 @@ function suiteChild(token, args, env, timeoutMs, killInWindow, onExit) {
     child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
-    // The record-window control: kill once a database exists for an intent with no CREATED record yet.
-    if (killInWindow) void (async () => {
+    // The record-window control: kill once a database exists for an intent with no CREATED record yet. The watch is
+    // awaited before the run settles, and a failure of it (its query, or its client's bounded close) is part of the
+    // result, so runOnce fails the run with it whether or not anything stops the harness.
+    let watchFailure;
+    const watching = !killInWindow ? undefined : (async () => {
       const client = boundedClient();
       await client.connect();
       try {
         while (!killing && !exited) {
+          if (process.env.CACC_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
           const intents = readLedger(token).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
           if (held.length) { timedOut = true; void kill(); break; }
           await sleep(10);
         }
       } finally { await closeClient(client, "the record-window watch"); }
-    })().catch((error) => { pending.failures.push(`the record-window watch of run ${token}: ${error.message}`); });
+    })().catch((error) => { watchFailure = `the record-window watch of run ${token}: ${error.message}`; });
     child.on("error", (error) => { spawnError = error; });
     // A kill under way is waited for, so its quiesce error (if any) is part of the result.
     const finish = (unclosed) => {
       if (settled) return;
       settled = true;
       clearTimeout(closeBound);
-      void Promise.resolve(killing).then(() => resolve({ status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, quiesceError, unclosed,
+      void Promise.all([killing, watching]).then(() => resolve({ status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, quiesceError, unclosed, watchFailure,
         error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
     };
     child.on("exit", (status, signal) => {
@@ -327,6 +333,7 @@ async function runOnce(pattern, { killInWindow = false } = {}) {
       if (process.env.CACC_MUT_FAIL_SWEEP) throw new Error("control: the sweep fails");
     } catch (error) { failures.push(`sweep of run ${token}: ${error.message}`); }
     if (result?.quiesceError) failures.push(`quiesce of the suite child of run ${token} before its kill: ${result.quiesceError.message}`);
+    if (result?.watchFailure) failures.push(result.watchFailure);
     if (result?.unclosed) failures.push(`the suite child of run ${token} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
     if (failures.length) throw new CleanupError(failures);
   }
@@ -2040,6 +2047,19 @@ await failedInventoryControl();
 // harness's own suite child (its timeout path) and for a copy its owner kills.
 await runRecordWindowControl();
 await recordWindowControl();
+// Watch-failure control: the record-window watch fails at once (CACC_MUT_FAIL_WATCH) while the run itself completes
+// normally, with no stop. The run must still fail, naming the watch, through its own cleanup and not only a stop's.
+{
+  process.env.CACC_MUT_FAIL_WATCH = "1";
+  let error;
+  try { error = await run(JOURNEYS[0], { killInWindow: true }).then(() => undefined, (e) => expectedRejection(e)); }
+  finally { delete process.env.CACC_MUT_FAIL_WATCH; }
+  assert.ok(error instanceof CleanupError, `the watch failure: the run fails with a cleanup error (${error})`);
+  assert.deepEqual(error.failures.map((f) => f.replace(/run \S+:/, "run <token>:")), ["the record-window watch of run <token>: control: the record-window watch fails"],
+    "the watch failure: the cleanup names the watch, and nothing else failed");
+  assert.equal(pending.failures.some((f) => f.includes("record-window watch")), false, "the watch failure is the run's, not left for a stop to find");
+  process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run, named by its cleanup\n");
+}
 // The quiesce's deadline itself, on a real process group with a probe that answers late: it settles at the deadline
 // and sends nothing after it; and it never resumes a group it could not stop again in time.
 await track(quiesceSelfChecks());

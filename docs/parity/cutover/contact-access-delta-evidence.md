@@ -65,4 +65,6 @@ The lifecycle, sweep, interruption and ownership controls are those of the brand
 - A suite child is retired at its `exit`, not its `close`.
 - Owner-token checks before signalling a copy's group.
 
-A local run on PostgreSQL 16 printed 32 CONTROL lines and killed 6 of 6 mutants. Every journey passed alone, unmutated, first. Nothing was left under the `cacc` prefix and no ledger directory remained.
+The record-window watch is awaited before a run settles, and its failure fails that run through the run's own cleanup, not only through a stop. A watch-failure control shows this on a normally completing run.
+
+A local run on PostgreSQL 16 printed 33 CONTROL lines and killed 6 of 6 mutants. Every journey passed alone, unmutated, first. Nothing was left under the `cacc` prefix and no ledger directory remained.
