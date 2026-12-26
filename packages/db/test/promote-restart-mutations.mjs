@@ -523,9 +523,12 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  * harness is not stopping and registered with the stop handler, which ends it and requires it gone. A copy announces
  * it (`SLEEPER <pid>`); the `selfcheck` point signals while the check holds it.
  */
+const SLEEPER_MAX_MS = 15 * 60_000;
 function spawnSleeper() {
   checkpoint();
-  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });
+  // It expires on its own after SLEEPER_MAX_MS, so one left behind by an owner that died abruptly (nothing then ends a
+  // group of its own) does not outlive the harness by more than that.
+  const sleeper = spawn(process.execPath, ["-e", `setTimeout(() => undefined, ${SLEEPER_MAX_MS})`], { detached: true, stdio: "ignore" });
   sleeper.on("error", () => undefined);
   if (sleeper.pid !== undefined) {
     pending.sleepers.add(sleeper.pid);
@@ -561,14 +564,26 @@ async function endSleepers(state = groupState) {
 async function sleeperStateControl() {
   const sleeper = spawnSleeper();
   const exited = new Promise((r) => sleeper.once("exit", r));
-  const unknown = await endSleepers(() => "unknown");
-  assert.deepEqual(unknown, [`the self-check sleeper ${sleeper.pid}'s state could not be read, so it was not signalled and may still be live`], "the sleeper registry: an unknown state is named and not signalled");
-  assert.equal(groupState(sleeper.pid), "live", "the sleeper registry: the unknown sleeper was not signalled");
-  assert.ok(pending.sleepers.has(sleeper.pid), "the sleeper registry: the unknown sleeper is still registered");
-  killGroup(sleeper.pid);
-  await exited;
-  assert.ok(!pending.sleepers.has(sleeper.pid), "the sleeper registry: the exited sleeper left the registry at its exit");
-  assert.deepEqual(await endSleepers(), [], "the sleeper registry: nothing is left to end");
+  let failure;
+  try {
+    const unknown = await endSleepers(() => "unknown");
+    assert.deepEqual(unknown, [`the self-check sleeper ${sleeper.pid}'s state could not be read, so it was not signalled and may still be live`], "the sleeper registry: an unknown state is named and not signalled");
+    assert.equal(groupState(sleeper.pid), "live", "the sleeper registry: the unknown sleeper was not signalled");
+    assert.ok(pending.sleepers.has(sleeper.pid), "the sleeper registry: the unknown sleeper is still registered");
+    killGroup(sleeper.pid);
+    await exited;
+    assert.ok(!pending.sleepers.has(sleeper.pid), "the sleeper registry: the exited sleeper left the registry at its exit");
+  } catch (error) { failure = error; }
+  // Whatever happened above, the sleeper is ended and the registry settled before this returns: a failed assert must not
+  // leave a detached group behind. It is this process's own child, so its handle signals nothing once it has exited.
+  if (sleeper.exitCode === null && sleeper.signalCode === null) sleeper.kill("SIGKILL");
+  let bound;
+  await Promise.race([exited, new Promise((r) => { bound = setTimeout(r, 5_000); })]);
+  clearTimeout(bound);
+  const left = await endSleepers();
+  if (failure && left.length) throw new CleanupError([`${failure.message}`, ...left], { failure });
+  if (failure) throw failure;
+  assert.deepEqual(left, [], "the sleeper registry: nothing is left to end");
   process.stdout.write("CONTROL a self-check sleeper: an unknown state is named and never signalled, and an exited one leaves the registry at its exit\n");
 }
 /** The quiesce self-checks, each on a registered sleeper that must be gone afterwards. */
