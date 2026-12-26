@@ -116,11 +116,13 @@ async function sweep(run, pid) {
  * exit are recorded.
  */
 const CLOSE_AFTER_EXIT_MS = 30_000;
+// The failed-spawn control only: the executable suiteChild spawns instead of node.
+let spawnPathControl;
 function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
   return new Promise((resolve) => {
     const held = [];
-    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", spawnError, timedOut = false, exited = false, exitStatus, exitSignal, settled = false, killing, quiesceError, closeBound;
+    const child = spawn(spawnPathControl ?? process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", spawnError, timedOut = false, exited = false, terminal = false, exitStatus, exitSignal, settled = false, killing, quiesceError, closeBound;
     // Only a child that has not exited is ever signalled (an unreaped pid cannot be reused).
     const live = () => !exited && child.pid !== undefined;
     const kill = () => killing ??= (async () => {
@@ -151,7 +153,7 @@ function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
       const client = adminClient(); client.on("error", () => undefined);
       await client.connect();
       try {
-        while (!killing && !exited) {
+        while (!killing && !exited && !terminal) {
           if (process.env.RESTORE_DRILL_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
           const intents = readRunLedger(ledgerOf(name), OWN(name, child.pid)).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
@@ -160,7 +162,9 @@ function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
         }
       } finally { await client.end(); }
     })().catch((error) => { watchFailure = `the record-window watch of run ${name}: ${error.message}`; });
-    child.on("error", (error) => { spawnError = error; });
+    // A child that never started (no pid) is terminal at once: the timer is cleared, and the watch stops at its next turn,
+    // so the run settles with the spawn error instead of waiting on a watch that has no exit to see.
+    child.on("error", (error) => { spawnError = error; if (child.pid === undefined) { terminal = true; clearTimeout(timer); } });
     // A kill under way is waited for, so its quiesce error (if any) is part of the result.
     const finish = (unclosed) => {
       if (settled) return;
@@ -176,8 +180,8 @@ function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
       if (control) control.exitAt = Date.now();
       closeBound = setTimeout(() => finish(true), CLOSE_AFTER_EXIT_MS);
     });
-    // A failed spawn has no exit; its close still settles the run.
-    child.on("close", (status, signal) => { if (!exited) { exitStatus = status; exitSignal = signal; clearTimeout(timer); } finish(false); });
+    // A failed spawn has no exit; its close still settles the run, and makes the child terminal for the watch.
+    child.on("close", (status, signal) => { if (!exited) { terminal = true; exitStatus = status; exitSignal = signal; clearTimeout(timer); } finish(false); });
   });
 }
 async function run(pattern, module, { killInWindow = false } = {}) {
@@ -285,6 +289,20 @@ async function run(pattern, module, { killInWindow = false } = {}) {
   finally { delete process.env.RESTORE_DRILL_MUT_FAIL_WATCH; }
   assert.match(String(error?.message), /^the record-window watch of run r[0-9a-f]{10}: control: the record-window watch fails$/, `the watch failure: the run fails naming the watch (${error})`);
   process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run\n");
+}
+// Failed-spawn control: the suite child cannot be spawned at all (no such executable), with the record-window watch on.
+// The run must settle well within a bound, with the original spawn error, and its watch must stop and close its client
+// rather than loop on a child that never had an exit.
+{
+  spawnPathControl = "/nonexistent/x4drill-node";
+  const started = Date.now();
+  let result;
+  try { result = await Promise.race([suiteChild(`r${randomBytes(5).toString("hex")}`, [], process.env, 20_000, true), new Promise((r) => setTimeout(r, 10_000, "unsettled").unref())]); }
+  finally { spawnPathControl = undefined; }
+  assert.notEqual(result, "unsettled", "a failed spawn: the run settles within 10 s, with its record-window watch on");
+  assert.equal(result.error?.code, "ENOENT", "a failed spawn: the run returns the original spawn error");
+  assert.deepEqual([result.watchFailure, result.held, result.quiesceError], [undefined, [], undefined], "a failed spawn: the watch stopped cleanly, held nothing, and nothing was killed");
+  process.stdout.write(`CONTROL a suite child that cannot be spawned settles with its spawn error, its watch stopped (${Date.now() - started} ms)\n`);
 }
 // Exit-before-close controls: a suite child that starts a detached grandchild sharing its stdout and stderr, then ends,
 // so Node reports its `exit` long before its `close`. The child is retired at the exit: from then on nothing may signal

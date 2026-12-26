@@ -258,8 +258,8 @@ const CLOSE_AFTER_EXIT_MS = 30_000;
 function suiteChild(token, args, env, timeoutMs, killInWindow, onExit) {
   return new Promise((resolve) => {
     const held = [];
-    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", spawnError, timedOut = false, exited = false, exitStatus, exitSignal, settled = false, killing, quiesceError, closeBound;
+    const child = spawn(pending.spawnPath ?? process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", spawnError, timedOut = false, exited = false, terminal = false, exitStatus, exitSignal, settled = false, killing, quiesceError, closeBound;
     // Only a child that has not exited is ever signalled (an unreaped pid cannot be reused).
     const live = () => !exited && child.pid !== undefined;
     const kill = () => killing ??= (async () => {
@@ -282,7 +282,7 @@ function suiteChild(token, args, env, timeoutMs, killInWindow, onExit) {
       const client = boundedClient();
       await client.connect();
       try {
-        while (!killing && !exited) {
+        while (!killing && !exited && !terminal) {
           if (process.env.A3LEG_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
           const intents = readLedger(token).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
@@ -291,7 +291,9 @@ function suiteChild(token, args, env, timeoutMs, killInWindow, onExit) {
         }
       } finally { await closeClient(client, "the record-window watch"); }
     })().catch((error) => { watchFailure = `the record-window watch of run ${token}: ${error.message}`; });
-    child.on("error", (error) => { spawnError = error; });
+    // A child that never started (no pid) is terminal at once: the timer is cleared, and the watch stops at its next turn,
+    // so the run settles with the spawn error instead of waiting on a watch that has no exit to see.
+    child.on("error", (error) => { spawnError = error; if (child.pid === undefined) { terminal = true; clearTimeout(timer); } });
     // A kill under way is waited for, so its quiesce error (if any) is part of the result.
     const finish = (unclosed) => {
       if (settled) return;
@@ -308,8 +310,8 @@ function suiteChild(token, args, env, timeoutMs, killInWindow, onExit) {
       onExit?.(Date.now());
       closeBound = setTimeout(() => finish(true), CLOSE_AFTER_EXIT_MS);
     });
-    // A failed spawn has no exit; its close still settles the run.
-    child.on("close", (status, signal) => { if (!exited) { exitStatus = status; exitSignal = signal; clearTimeout(timer); } finish(false); });
+    // A failed spawn has no exit; its close still settles the run, and makes the child terminal for the watch.
+    child.on("close", (status, signal) => { if (!exited) { terminal = true; exitStatus = status; exitSignal = signal; clearTimeout(timer); } finish(false); });
   });
 }
 async function runOnce(pattern, { killInWindow = false } = {}) {
@@ -2037,6 +2039,21 @@ await failedInventoryControl();
 // harness's own suite child (its timeout path) and for a copy its owner kills.
 await runRecordWindowControl();
 await recordWindowControl();
+// Failed-spawn control: the suite child cannot be spawned at all (no such executable), with the record-window watch on.
+// The run must settle well within a bound, with the original spawn error, and its watch must stop and close its client
+// rather than loop on a child that never had an exit.
+{
+  const token = newRun();
+  pending.spawnPath = "/nonexistent/harness-node";
+  const started = Date.now();
+  let result;
+  try { result = await Promise.race([suiteChild(token, [], runEnv(token), 20_000, true), new Promise((r) => setTimeout(r, 10_000, "unsettled").unref())]); }
+  finally { delete pending.spawnPath; }
+  assert.notEqual(result, "unsettled", "a failed spawn: the run settles within 10 s, with its record-window watch on");
+  assert.equal(result.error?.code, "ENOENT", "a failed spawn: the run returns the original spawn error");
+  assert.deepEqual([result.watchFailure, result.held, result.quiesceError], [undefined, [], undefined], "a failed spawn: the watch stopped cleanly, held nothing, and nothing was killed");
+  process.stdout.write(`CONTROL a suite child that cannot be spawned settles with its spawn error, its watch stopped (${Date.now() - started} ms)\n`);
+}
 // Watch-failure control: the record-window watch fails at once (A3LEG_MUT_FAIL_WATCH) while the run itself completes
 // normally, with no stop. The run must still fail, naming the watch, through its own cleanup and not only a stop's.
 {
