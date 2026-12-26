@@ -11,7 +11,7 @@
  *
  * Env: as the runners, plus COMMS_CLOSE_CONTROL_ARTIFACTS (default artifacts/comms-close-control) and
  * COMMS_CLOSE_CONTROL_DEADLINE_MS (a child's deadline; default 600000, and reports adds its 630 s midnight wait).
- * Usage: node tools/browser-acceptance/comms-close-control.mjs [admin|feed|reports|platform|id-cards|list-exports|self-edit|error-pages ...]
+ * Usage: node tools/browser-acceptance/comms-close-control.mjs [admin|feed|reports|platform|id-cards|list-exports|self-edit|error-pages|background ...]
  *
  * `--control failure-sets-cookie error-pages` runs the second control instead, for the error pages runner only, under
  * the same supervision: with the preload controls/failure-page-sets-cookie.mjs, every failure response sends the
@@ -42,6 +42,7 @@ const RUNNERS = {
   "list-exports": { artifacts: "COMMS_LIST_EXPORTS_BROWSER_ARTIFACTS", prefix: "comms_lists_browser_" },
   "self-edit": { artifacts: "COMMS_SELF_EDIT_BROWSER_ARTIFACTS", prefix: "comms_selfedit_browser_" },
   "error-pages": { artifacts: "COMMS_ERROR_PAGES_BROWSER_ARTIFACTS", prefix: "comms_errpages_browser_" },
+  background: { artifacts: "COMMS_BACKGROUND_BROWSER_ARTIFACTS", prefix: "comms_bg_browser_" },
 };
 // The controls: the preload each loads and what it requires of the run's evidence. The context close control applies to
 // every runner; the failure-page cookie control only to the error pages runner.
