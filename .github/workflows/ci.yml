@@ -157,7 +157,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:17-alpine
@@ -183,7 +183,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: npm run test:db:mutations -- --shard=${{ matrix.shard }}/3
+      - run: npm run test:db:mutations -- --shard=${{ matrix.shard }}/4
   fast-checks:
     # Keep the branch-protection check stable while the split suites run independently.
     needs: [application-checks, db-mutation-checks, coordinator-tests]
