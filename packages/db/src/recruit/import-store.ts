@@ -71,6 +71,8 @@ export type RecruitImportSuggestionRefusal =
   | "no_request" | "request_not_accepted"
   /** No such person; no imported full-timer with this uuid, or one held with other data. */
   | "no_person" | "no_fulltimer" | "fulltimer_not_accepted"
+  /** The person's account link is no longer the one this run read (unlinked or moved): nothing is written for them. */
+  | "linkChanged"
   /** Another card already holds this person or full-timer on the request: never merged or overwritten. */
   | "card_conflict"
   | "invalid";
@@ -102,6 +104,8 @@ export type RecruitImportInvitationRefusal =
   | "no_request" | "request_not_accepted"
   /** No such person. */
   | "no_person"
+  /** The person's account link is no longer the one this run read (unlinked or moved): nothing is written for them. */
+  | "linkChanged"
   /** The person already has an invitation on the request: never merged or overwritten. */
   | "invitation_conflict"
   | "invalid";
@@ -132,6 +136,8 @@ export type RecruitImportApplicationRefusal =
   | "no_request" | "request_not_accepted"
   /** No such person. */
   | "no_person"
+  /** The person's account link is no longer the one this run read (unlinked or moved): nothing is written for them. */
+  | "linkChanged"
   /** The person already has an application on the request: never merged or overwritten. */
   | "application_conflict"
   | "invalid";
@@ -165,6 +171,8 @@ export type RecruitImportInterviewRefusal =
   | "no_application" | "application_not_accepted"
   /** The held application sits on another request or belongs to another person than planned. */
   | "application_mismatch"
+  /** The person's account link is no longer the one this run read (unlinked or moved): nothing is written for them. */
+  | "linkChanged"
   | "invalid";
 export interface RecruitImportInterviewResult {
   readonly inserted: number;
@@ -215,6 +223,8 @@ export interface RecruitImportJobInterest {
 }
 export type RecruitImportJobInterestRefusal =
   | "no_job" | "job_not_accepted" | "no_person"
+  /** The person's account link is no longer the one this run read (unlinked or moved): nothing is written for them. */
+  | "linkChanged"
   /** The person already has an application on the job: never merged or overwritten. */
   | "interest_conflict"
   | "invalid";
@@ -327,6 +337,7 @@ export interface RecruitImportRequestReconciliation extends RecruitImportReconci
   readonly recruiterForgotten: readonly string[];
 }
 
+const LINK_HOLDS_SQL = "SELECT 1 FROM legacy_account_links WHERE principal_id = $1 AND legacy_candidate_id = $2 FOR SHARE";
 const LEGACY_UUID = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,119}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 /** Reconciliation input that contradicts itself; the message is the code alone (no ref, no field). */
@@ -341,9 +352,32 @@ const constraint = (e: unknown) => (e as { constraint?: string }).constraint ?? 
 export class PostgresRecruitImportStore {
   readonly #pool: pg.Pool;
   readonly #owns: boolean;
-  constructor(options: { readonly connectionString?: string; readonly pool?: pg.Pool } = {}) {
+  /** Principal to the legacy candidate whose link the run read; null only where no link is checked (store tests). */
+  readonly #linkedCandidate: ReadonlyMap<string, string> | null;
+  /**
+   * `links` is the run's people map (legacy candidate to principal), the one its rows were planned with. The importers
+   * that write a person's history (suggestions, invitations, applications, interviews, job interests) then re-read
+   * that person's link `FOR SHARE` inside the transaction that commits the row, before any held row counts as
+   * unchanged, and refuse `linkChanged` when it no longer names the same candidate. The operator CLI always passes
+   * it; `null` turns the check off and is for store tests of the other rules only.
+   */
+  constructor(options: { readonly connectionString?: string; readonly pool?: pg.Pool; readonly links: ReadonlyMap<string, string> | null }) {
     this.#owns = !options.pool;
     this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl() });
+    this.#linkedCandidate = options.links === null ? null : new Map([...options.links].map(([candidate, principal]) => [principal, candidate] as const));
+  }
+  /**
+   * True when principal's live link still names the candidate the run read, locked `FOR SHARE` until this transaction
+   * ends so an unlink or relink waits for the commit. One indexed read per principal per call (`seen`).
+   */
+  async #linkHolds(client: pg.PoolClient, principalId: string, seen: Map<string, boolean>): Promise<boolean> {
+    if (this.#linkedCandidate === null) return true;
+    const known = seen.get(principalId);
+    if (known !== undefined) return known;
+    const candidate = this.#linkedCandidate.get(principalId);
+    const holds = candidate !== undefined && (await client.query(LINK_HOLDS_SQL, [principalId, candidate])).rowCount === 1;
+    seen.set(principalId, holds);
+    return holds;
   }
   async close(): Promise<void> { if (this.#owns) await this.#pool.end(); }
 
@@ -569,7 +603,10 @@ export class PostgresRecruitImportStore {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_pipeline_cards:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
         [usable.map((r) => r.legacyUuid)]);
+      const links = new Map<string, boolean>();
       for (const row of usable) {
+        // Before the held check: a replay counts as unchanged only while its person's link still holds.
+        if (row.subject.kind === "person" && !await this.#linkHolds(client, row.subject.principalId, links)) { refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" }); continue; }
         const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_pipeline_cards WHERE legacy_suggestion_uuid = $1", [row.legacyUuid]);
         if (held[0]) {
           if (held[0].legacy_digest === row.digest) unchanged++;
@@ -667,7 +704,10 @@ export class PostgresRecruitImportStore {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_invitations:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
         [usable.map((r) => r.legacyUuid)]);
+      const links = new Map<string, boolean>();
       for (const row of usable) {
+        // Before the held check: a replay counts as unchanged only while its person's link still holds.
+        if (!await this.#linkHolds(client, row.principalId, links)) { refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" }); continue; }
         const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_invitations WHERE legacy_invitation_uuid = $1", [row.legacyUuid]);
         if (held[0]) {
           if (held[0].legacy_digest === row.digest) unchanged++;
@@ -755,7 +795,10 @@ export class PostgresRecruitImportStore {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_request_applications:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
         [usable.map((r) => r.legacyUuid)]);
+      const links = new Map<string, boolean>();
       for (const row of usable) {
+        // Before the held check: a replay counts as unchanged only while its person's link still holds.
+        if (!await this.#linkHolds(client, row.principalId, links)) { refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" }); continue; }
         const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_request_applications WHERE legacy_application_uuid = $1", [row.legacyUuid]);
         if (held[0]) {
           if (held[0].legacy_digest === row.digest) unchanged++;
@@ -844,7 +887,10 @@ export class PostgresRecruitImportStore {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended('recruit_interviews:' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
         [usable.map((r) => r.legacyUuid)]);
+      const links = new Map<string, boolean>();
       for (const row of usable) {
+        // Before the held check: a replay counts as unchanged only while its person's link still holds.
+        if (!await this.#linkHolds(client, row.principalId, links)) { refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" }); continue; }
         const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM recruit_interviews WHERE legacy_interview_uuid = $1", [row.legacyUuid]);
         if (held[0]) {
           if (held[0].legacy_digest === row.digest) unchanged++;
@@ -920,6 +966,7 @@ export class PostgresRecruitImportStore {
   async #importBatch<R extends { readonly legacyUuid: string; readonly digest: string }, Code extends string>(
     table: string, key: string, rows: readonly R[], valid: (r: R) => boolean,
     insert: (client: pg.PoolClient, row: R) => Promise<Code | "insert">, conflict: (e: unknown) => Code | undefined,
+    person?: { readonly of: (r: R) => string; readonly code: Code },
   ): Promise<RecruitImportRowsResult<Code | "invalid">> {
     const refused: { legacyUuid: string; code: Code | "invalid" }[] = [];
     const conflicts: { legacyUuid: string; existingDigest: string; incomingDigest: string }[] = [];
@@ -934,7 +981,10 @@ export class PostgresRecruitImportStore {
       await client.query("BEGIN");
       await client.query(`SELECT pg_advisory_xact_lock(k) FROM (SELECT DISTINCT hashtextextended($2 || ':' || u, 0) AS k FROM unnest($1::text[]) u) t ORDER BY k`,
         [usable.map((r) => r.legacyUuid), table]);
+      const links = new Map<string, boolean>();
       for (const row of usable) {
+        // Before the held check: a replay counts as unchanged only while its person's link still holds.
+        if (person && !await this.#linkHolds(client, person.of(row), links)) { refused.push({ legacyUuid: row.legacyUuid, code: person.code }); continue; }
         const { rows: held } = await client.query<{ legacy_digest: string }>(`SELECT legacy_digest FROM ${table} WHERE ${key} = $1`, [row.legacyUuid]);
         if (held[0]) {
           if (held[0].legacy_digest === row.digest) unchanged++;
@@ -1055,7 +1105,8 @@ export class PostgresRecruitImportStore {
           VALUES($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)`,
           [randomUUID(), job.id, row.principalId, row.status, row.legacyUuid, row.digest, row.legacyStatus, row.createdAt, row.legacyUpdatedAt]);
         return "insert";
-      }, (e) => code(e) === "23505" && constraint(e) === "recruit_job_applications_job_id_person_principal_id_key" ? "interest_conflict" : undefined);
+      }, (e) => code(e) === "23505" && constraint(e) === "recruit_job_applications_job_id_person_principal_id_key" ? "interest_conflict" : undefined,
+      { of: (r) => r.principalId, code: "linkChanged" });
   }
 
   /**

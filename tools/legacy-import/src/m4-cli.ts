@@ -685,7 +685,8 @@ export interface WriteTarget {
   /** The organization (M-4), person (M-1) and catalogue (M-4) id maps. */
   recruitMaps(): RecruitMaps;
   /** The recruit import store on the lock-holding session; only after claimWriter. */
-  recruitImport(): RecruitStore;
+  /** The recruit store on the writer session; `links` is the run's people map, rechecked per person inside each write. */
+  recruitImport(links: ReadonlyMap<string, string>): RecruitStore;
   /** Whether the lock session was lost or broken at any point. Once true, stays true. */
   lost(): boolean;
   /** Releases the writer lock and the connections. */
@@ -1136,9 +1137,9 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
         return new Map(rows.map((r) => [catalogueKey(r.legacy_table, r.legacy_id), r.platform_id] as const).filter(([key]) => wanted.has(key)));
       },
     }),
-    recruitImport: () => {
+    recruitImport: (links) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      return new PostgresRecruitImportStore({ pool: writer });
+      return new PostgresRecruitImportStore({ pool: writer, links });
     },
     lost: () => wasLost || (writer?.lost ?? false),
     close: async () => {
@@ -2554,12 +2555,10 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   // Recorded before the first write: a failure from here lists every slice as unconfirmed.
   trackOrder(RECRUIT_SLICES);
   let outcome: RecruitOutcome;
-  try { outcome = await runRecruitChain(target.recruitImport(), sources, { companies, people, catalogue, staff }, today); }
+  try { outcome = await runRecruitChain(target.recruitImport(people), sources, { companies, people, catalogue, staff }, today); }
   catch { return fail(await target.stillHeld() ? "recruit.write" : "m4.writerLost"); }
   // The reconciliation is part of this invocation's evidence: it counts only while this run still holds the writer.
   if (!await target.stillHeld()) return fail("m4.writerLost");
-  // Every row was written to the person its link named when read: true only while that read's lock still holds.
-  if (!await maps.peopleHeld()) return fail("recruit.linksLost");
 
   const unresolved: Partial<Record<StaffUnresolved, number>> = badIds ? { badId: badIds } : {};
   const byReason: Partial<Record<StaffUnresolved, string[]>> = {};
@@ -2580,6 +2579,9 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   };
   writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "recruit", at: deps.now().toISOString(), ...bound,
     revisions: RECRUIT_RUN_REVISIONS, staff: { unresolved: byReason }, slices: outcome.refs });
+  // The run's evidence counts only while its people read still holds the links. Each write rechecked its person's link
+  // in its own transaction (linkChanged), so a lost hold leaves no stale row; the private report above names any refusal.
+  if (!await maps.peopleHeld()) return fail("recruit.linksLost");
   bind(bound, counts);
   publish(outcome.complete ? "ok" : "incomplete");
   for (const k of RECRUIT_SLICES) {

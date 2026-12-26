@@ -50,7 +50,7 @@ These were sent to the importer lane as gaps, not fixed here.
    - docpromote, RELINK: P's copy is now reported as `moved` and held for disposition (exit 3), and P2 gets no second copy.
    - The contact pending walk excludes only the principal's own promotions.
    - `m4 dispose` has no route for any of it.
-2. **payhistory and recruit could write a person's history to the wrong principal and still end `ok`** (MIDRUN). They read the link once, before the write, and nothing rechecked it at write time. This is CodeRabbit 6491847160's activation-gate concern for recruit's single people-map read, and the same held for payhistory's `candidateLinks()`. Recruit is fixed: `m4 recruit` reads its people map `FOR SHARE` on a session of its own and keeps that transaction open until the target closes, after the receipt. A staff unlink or relink of any candidate the map named waits for the run. The run checks the hold after its reconciliation (same session, same transaction id), and a lost hold ends the run failed `recruit.linksLost` (`LINK_CHURN_RECRUIT_HOLDLOST`). Payhistory is fixed separately with a recheck inside its write transaction. candidatework does the same write, but its legacy totals read-back holds the run in the same invocation. The promotions are safe because they recheck the link under `FOR SHARE` inside their own transaction.
+2. **payhistory and recruit could write a person's history to the wrong principal and still end `ok`** (MIDRUN). They read the link once, before the write, and nothing rechecked it at write time. This is CodeRabbit 6491847160's activation-gate concern for recruit's single people-map read, and the same held for payhistory's `candidateLinks()`. Recruit is fixed: `m4 recruit` reads its people map `FOR SHARE` on a session of its own and keeps that transaction open until the target closes, after the receipt. A staff unlink or relink of any candidate the map named waits for the run. Because the hold sits on its own transaction, it does not protect commits by itself (GPT 6517005527). So each recruit write that names a person rereads that person's link `FOR SHARE` inside the transaction that commits the row, before a held row counts as unchanged, and refuses it `linkChanged` when it no longer names the candidate the run read. The run checks the hold after its reconciliation and private report (same session, same transaction id), and a lost hold ends the run failed `recruit.linksLost`. Three journeys end the hold and then move C to P2: right after the people read on a first run (`LINK_CHURN_RECRUIT_HOLDLOST_READ`), the same after a complete run, so C's rows are replays (`_REPLAY`), and just before the interview write (`_INTERVIEWS`). Each asserts that no row of C's is committed after the move, names the rows refused `linkChanged`, the failed exit, and where C's rows sit after the rerun. Payhistory is fixed separately with a recheck inside its write transaction. candidatework does the same write, but its legacy totals read-back holds the run in the same invocation. The promotions are safe because they recheck the link under `FOR SHARE` inside their own transaction.
 3. **History modes report a link change, but never resolve it** (RELINK, UNLINK). Every rerun exits 3 with the same conflicts, extras and holds. History stays visible on P and nothing reaches P2.
 
 ## Mutation script
@@ -74,9 +74,9 @@ Locally, the harness runs with `TEST_DISPOSABLE_DATABASE_URL` set to the scratch
 - a stuck `end()` is torn down, and a URL `query_timeout` does not override the cap;
 - a sweep that fails during an interruption is reported as failed (exit 1).
 
-Every targeted journey passed alone and unmutated, and the whole suite (16 journeys) passed again after the mutants.
+Every targeted journey passed alone and unmutated, and the whole suite (18 journeys) passed again after the mutants.
 
-A local run killed 12 of 12 mutants, each in the build only:
+A local run killed 20 of 20 mutants, each in the build only:
 
 | Mutant | Module | Killed by | Assertion |
 | --- | --- | --- | --- |
@@ -86,7 +86,14 @@ A local run killed 12 of 12 mutants, each in the build only:
 | document pending excludes a candidate's kind promoted to anyone | CLI | `LINK_CHURN_DOCPROMOTE_RELINK` | the rerun's counts |
 | the recruit people map is read without a row lock | CLI | `LINK_CHURN_RECRUIT_MIDRUN` | the relink waited for the run |
 | the recruit people map's transaction ends right after the read | CLI | `LINK_CHURN_RECRUIT_MIDRUN` | the relink waited for the run |
-| a recruit run ignores a lost link hold | CLI | `LINK_CHURN_RECRUIT_HOLDLOST` | the run ends failed `recruit.linksLost` |
+| the recruit invitations / applications write does not recheck the link (two mutants) | recruit store | `LINK_CHURN_RECRUIT_HOLDLOST_READ` | no row of C's committed after the move |
+| the recruit interviews write does not recheck the link | recruit store | `LINK_CHURN_RECRUIT_HOLDLOST_INTERVIEWS` | refused `linkChanged` |
+| the recruit suggestions write does not recheck the link | recruit store | `LINK_CHURN_RECRUIT_HOLDLOST_READ` | no row of C's committed after the move |
+| the recruit job interest write does not recheck the link | recruit store | `LINK_CHURN_RECRUIT_HOLDLOST_READ` | no row of C's committed after the move |
+| a recruit replay counts as unchanged before its link is rechecked | recruit store | `LINK_CHURN_RECRUIT_HOLDLOST_REPLAY` | refused `linkChanged` |
+| the recruit link check matches on the candidate alone | recruit store | `LINK_CHURN_RECRUIT_HOLDLOST_READ` | no row of C's committed after the move |
+| the recruit CLI gives the store no people map | CLI | `LINK_CHURN_RECRUIT_HOLDLOST_READ` | no row of C's committed after the move |
+| a recruit run ignores a lost link hold | CLI | `LINK_CHURN_RECRUIT_HOLDLOST_READ` | the run ends failed `recruit.linksLost` |
 | a recruit application's digest leaves out its person | recruit applications planner | `LINK_CHURN_RECRUIT_RELINK` | report refs |
 | a pay history line's digest leaves out its person | pay history planner | `LINK_CHURN_PAYHISTORY_RELINK` | report refs |
 | an unlinked candidate still resolves to its last principal | candidate link read | `LINK_CHURN_PAYHISTORY_UNLINK` | report refs |
