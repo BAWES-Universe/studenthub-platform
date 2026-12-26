@@ -524,6 +524,27 @@ function killGroup(pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* alre
  * it (`SLEEPER <pid>`); the `selfcheck` point signals while the check holds it.
  */
 const SLEEPER_MAX_MS = 15 * 60_000;
+/**
+ * The sleeper's bound, enforced from outside it: a stopped sleeper (the quiesce self-checks SIGSTOP it) cannot run its
+ * own timer, so a watchdog in a group of its own, with an empty environment (no owner token: it is nobody's member),
+ * SIGKILLs the sleeper's group once SLEEPER_MAX_MS has passed, and only while the leader is still the process it was
+ * given (same start time, not a zombie). It checks once a second and ends as soon as the sleeper has, so it never
+ * outlives the sleeper by more than a second, nor the bound at all.
+ */
+const SLEEPER_WATCHDOG = `const [pid, start, ms] = process.argv.slice(1);
+const fs = require("fs");
+const same = () => { try { const s = fs.readFileSync("/proc/" + pid + "/stat", "utf8"); const f = s.slice(s.lastIndexOf(")") + 2).split(" "); return f[19] === start && f[0] !== "Z" && f[0] !== "X"; } catch { return false; } };
+const end = Date.now() + Number(ms);
+const tick = () => { if (!same()) process.exit(0); if (Date.now() >= end) { try { process.kill(-Number(pid), "SIGKILL"); } catch {} process.exit(0); } setTimeout(tick, 1000); };
+tick();`;
+function watchSleeper(pid, ms = SLEEPER_MAX_MS) {
+  let start;
+  try { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]; } catch { return undefined; }
+  const watchdog = spawn(process.execPath, ["-e", SLEEPER_WATCHDOG, String(pid), start, String(ms)], { detached: true, stdio: "ignore", env: {} });
+  watchdog.on("error", () => undefined);
+  watchdog.unref();
+  return watchdog;
+}
 function spawnSleeper() {
   checkpoint();
   // It expires on its own after SLEEPER_MAX_MS, so one left behind by an owner that died abruptly (nothing then ends a
@@ -532,6 +553,7 @@ function spawnSleeper() {
   sleeper.on("error", () => undefined);
   if (sleeper.pid !== undefined) {
     pending.sleepers.add(sleeper.pid);
+    watchSleeper(sleeper.pid);
     // Reaped: from here on its pid may be another process's, so nothing may signal it.
     const pid = sleeper.pid;
     sleeper.on("exit", () => pending.sleepers.delete(pid));
@@ -585,6 +607,35 @@ async function sleeperStateControl() {
   if (failure) throw failure;
   assert.deepEqual(left, [], "the sleeper registry: nothing is left to end");
   process.stdout.write("CONTROL a self-check sleeper: an unknown state is named and never signalled, and an exited one leaves the registry at its exit\n");
+}
+/**
+ * The sleeper's outside bound: a sleeper held SIGSTOPped (its own timer cannot fire) is killed by a watchdog given a
+ * 1 s bound; a watchdog whose sleeper has already ended exits within its next check and signals nothing.
+ */
+async function sleeperWatchdogControl() {
+  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });
+  const exited = new Promise((r) => sleeper.once("exit", (code, signal) => r(signal)));
+  let failure;
+  try {
+    process.kill(-sleeper.pid, "SIGSTOP");
+    const watchdog = watchSleeper(sleeper.pid, 1_000);
+    assert.ok(watchdog, "the sleeper watchdog: started");
+    watchdog.ref(); // held here only, so this control waits for it
+    let bound;
+    const signal = await Promise.race([exited, new Promise((r) => { bound = setTimeout(() => r("none"), 10_000); })]);
+    clearTimeout(bound);
+    assert.equal(signal, "SIGKILL", "the sleeper watchdog: the stopped sleeper was killed at its bound");
+    const watchdogExit = await new Promise((r) => { if (watchdog.exitCode !== null) r(watchdog.exitCode); else watchdog.once("exit", (code) => r(code)); });
+    assert.equal(watchdogExit, 0, "the sleeper watchdog: it ended once the sleeper was gone");
+  } catch (error) { failure = error; }
+  if (sleeper.exitCode === null && sleeper.signalCode === null) sleeper.kill("SIGKILL");
+  await exited;
+  if (failure) throw failure;
+  // A watchdog whose sleeper is already gone (here: a pid that matches no live process with that start) exits at once.
+  const stray = spawn(process.execPath, ["-e", SLEEPER_WATCHDOG, String(sleeper.pid), "0", "60000"], { detached: true, stdio: "ignore", env: {} });
+  const strayExit = await new Promise((r) => stray.once("exit", (code, sig) => r(sig ?? code)));
+  assert.equal(strayExit, 0, "the sleeper watchdog: one whose sleeper has ended exits at once");
+  process.stdout.write("CONTROL a self-check sleeper held stopped: its outside watchdog killed it at the bound and then ended; one whose sleeper is gone ends at once\n");
 }
 /** The quiesce self-checks, each on a registered sleeper that must be gone afterwards. */
 async function quiesceSelfChecks() {
@@ -1546,6 +1597,7 @@ await runRecordWindowControl();
 // and sends nothing after it.
 await quiesceSelfChecks();
 await sleeperStateControl();
+await sleeperWatchdogControl();
 // The same self-checks interrupted while a sleeper is held: the stop ends it, and it must be gone.
 await selfCheckInterruptControl();
 // A suite child whose quiesce fails before its kill: the run fails after its sweep, never passes.
