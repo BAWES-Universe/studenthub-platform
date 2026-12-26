@@ -336,8 +336,17 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
     const watching = !killInWindow ? undefined : (async () => {
       while (!killing && !exited && !terminal) {
         if (process.env.LINKCHURN_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
+        // LINKCHURN_MUT_WATCH_LATE (the late-watch control only): the watch's query settles only after the child has ended, having seen
+        // a database, as a query in flight at the child's exit would.
+        if (process.env.LINKCHURN_MUT_WATCH_LATE) {
+          while (!exited && !terminal) await new Promise((r) => setTimeout(r, 5));
+          held.push("linkchurn_mut_late_synthetic");
+        }
         const intents = readLedger(runName).uncommitted;
         if (intents.length) held.push(...await withClient("the record-window watch", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname)));
+        // The query may settle after the child's exit or close, or after a kill began: then no timeout is recorded and
+        // nothing is killed (what it saw stays in held).
+        if (killing || exited || terminal) break;
         if (held.length) { timedOut = true; void kill(); break; }
         await new Promise((r) => setTimeout(r, 10));
       }
@@ -1101,6 +1110,15 @@ async function lateProbeControl() {
  * a database the sweep must refuse. The copy's suite is held in that window (LINK_CHURN_RECORD_DELAY_MS), and its owner
  * kills it there: the owner must first let it write the record (quiesceGroup), so its sweep is clean.
  */
+/** A watch query that settles after the child ended, having seen a database: no timeout is recorded and nothing is killed. */
+async function lateWatchControl() {
+  process.env.LINKCHURN_MUT_WATCH_LATE = "1";
+  let result;
+  try { result = await run(mutations[0][2], { killInWindow: true }); } finally { delete process.env.LINKCHURN_MUT_WATCH_LATE; }
+  assert.deepEqual([result.status, result.signal, result.error?.code], [0, null, undefined], "a late watch query: the child's own result stands (no timeout, no kill)");
+  assert.deepEqual(result.held, ["linkchurn_mut_late_synthetic"], "a late watch query: what it saw is still reported");
+  process.stdout.write("CONTROL a record-window watch query that settles after its child ended: no timeout was recorded and nothing was killed\n");
+}
 /** A suite child whose spawn fails, with the record-window watch on: the run settles, bounded, naming the spawn error. */
 async function failedSpawnWatchControl() {
   process.env.LINKCHURN_MUT_SPAWN_FAIL = "1";
@@ -1128,9 +1146,14 @@ async function watchFailureControl() {
   assert.ok(error instanceof CleanupError, `the watch failure: the run fails with a cleanup error (${error?.message ?? "it passed"})`);
   assert.deepEqual(error.failures.map((f) => f.replace(/run r[0-9a-f]{10}:/, "run <run>:")), ["the record-window watch of run <run>: control: the record-window watch fails"],
     "the watch failure: the cleanup names the watch, and nothing else failed");
-  // The run is tracked, so its failure also reached the stop handler's record: this control expected it, and takes it off.
-  for (const f of error.failures) { const at = pending.failures.indexOf(f); if (at >= 0) pending.failures.splice(at, 1); }
-  assert.equal(pending.failures.some((f) => f.includes("record-window watch")), false, "the watch failure is the run's, and nothing of it is left for a stop");
+  // The child itself completed normally: only its watch failed.
+  assert.deepEqual([error.result?.status, error.result?.signal, error.result?.error], [0, null, undefined], "the watch failure: the run's child completed normally");
+  // The run is tracked, so its failure also reached the stop handler's record: this control expected it, and takes it off,
+  // except once a stop is under way, when the stop keeps it (so the stop reports it) and nothing more is asserted of it.
+  if (!pending.stopping) {
+    for (const f of error.failures) { const at = pending.failures.indexOf(f); if (at >= 0) pending.failures.splice(at, 1); }
+    assert.equal(pending.failures.some((f) => f.includes("record-window watch")), false, "the watch failure is the run's, and nothing of it is left for a stop");
+  }
   process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run, named by its cleanup\n");
 }
 async function runRecordWindowControl() {
@@ -1746,6 +1769,8 @@ await watchFailureControl();
 // Failed-spawn control: with the watch on, a suite child whose spawn fails (error and close, no exit) still settles its
 // run at once; the watch ends at the close, and nothing is signalled.
 await failedSpawnWatchControl();
+// Late-watch control: a watch query that settles after its child ended records no timeout and kills nothing.
+await lateWatchControl();
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
