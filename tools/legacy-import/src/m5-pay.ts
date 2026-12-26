@@ -222,6 +222,8 @@ export interface PayHistoryPlan {
   readonly unaccounted: { readonly transfers: number; readonly lines: number };
   /** Every usable legacy reference per table, for reconciliation. */
   readonly legacyRefs: { readonly transfers: readonly string[]; readonly lines: readonly string[] };
+  /** Each planned line's legacy candidate (line ref to legacy candidate id): the store rechecks these links at write time. */
+  readonly lineCandidates: ReadonlyMap<string, string>;
 }
 
 export const transferRef = (id: string) => `lht:${id}`;
@@ -353,6 +355,7 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
   // Lines, on parents only.
   const sharedLines = sharedIds(sources.transfer_candidate, "tc_id");
   const lineRefs: string[] = [];
+  const candidateOfLine = new Map<string, string>();
   const linesOf = new Map<string, { line: Omit<LegacyHistoryLine, "settled" | "digest">; companyId: string; candidate: bigint; company: bigint }[]>();
   for (const row of sources.transfer_candidate) {
     const id = legacyId(row.tc_id);
@@ -379,7 +382,7 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
       hold("transfer_not_planned"); continue;
     }
     const candidateId = legacyId(row.candidate_id), personId = candidateId ? links.get(candidateId) : undefined;
-    if (!personId) { hold("no_person"); continue; }
+    if (!personId || !candidateId) { hold("no_person"); continue; }
     const storeLegacyId = legacyId(row.store_id), store = storeLegacyId ? stores.get(storeLegacyId) : undefined;
     if (!store) { hold("no_store"); continue; }
     const companyId = legacyId(row.company_id);
@@ -402,6 +405,7 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
     if (arithmetic === "commission_rounding") tracked.push({ legacyRef: ref, code: "commission_rounding" });
     if (thousandthsOf(companyTotal) === 0n) tracked.push({ legacyRef: ref, code: "zero_company_total" });
 
+    candidateOfLine.set(ref, candidateId);
     const list = linesOf.get(parent.legacyId) ?? [];
     list.push({
       line: { legacyRef: ref, legacyLineId: id, personId, storeId: store.storeId, orgId: owner.orgId, currencyCode: HISTORY_CURRENCY,
@@ -466,6 +470,7 @@ export function planPayHistory(sources: M5PaySources, links: PayCandidateLinks, 
     excludedUnaccounted,
     unaccounted,
     legacyRefs: { transfers: transferRefs.sort(), lines: lineRefs.sort() },
+    lineCandidates: new Map(transfers.flatMap((t) => t.lines.map((l) => [l.legacyRef, candidateOfLine.get(l.legacyRef)!] as const))),
   };
 }
 

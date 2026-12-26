@@ -42,7 +42,7 @@ const mutations = [
     'const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;',
     'const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length + 1) : undefined;'],
   ["a stored pay transfer is a conflict on a later pass", "payhistory exits 0 with status ok", "M6_CHAIN_RESTART_STUCK", payHistory,
-    "if (held.digest === t.digest)\n                        unchanged++;", "if (false)\n                        unchanged++;"],
+    "if (held.digest !== t.digest)\n                        conflicts.push(", "if (true)\n                        conflicts.push("],
   ["a stored staff session counts as inserted again", "the third pass reports nothing inserted, promoted, staged or updated", "M6_CHAIN_RESTART_KILLED", workImport,
     "                if (heldEnd === end) {\n                    tally.unchanged++;", "                if (heldEnd === end) {\n                    tally.inserted++;"],
 ];
