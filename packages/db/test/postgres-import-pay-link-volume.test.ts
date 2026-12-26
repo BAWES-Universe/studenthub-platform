@@ -15,7 +15,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //   PAY_LINK_VOLUME_STATEMENTS: about 5,000 transfers and 50,000 lines over 10,000 linked candidates (many lines per
 //     candidate, and one transfer of 2,000 lines) are written in one call with exactly one link read per transfer, a
 //     fixed number of statements per transfer, and every link read naming each of its transfer's candidates once. The
-//     wall time and the statement counts are reported, never asserted.
+//     wall time and the statement counts are reported, never asserted. An exact replay of the plan then finds every
+//     transfer unchanged, again with one link read per transfer (a replay rechecks its links too) and nothing written.
 //   PAY_LINK_VOLUME_PLAN: the recheck reads the links through the legacy_candidate_id unique index, for a transfer's
 //     usual handful of candidates and for the 1,000 of the largest transfer, on the table at volume, analyzed; with the
 //     plan forced generic too. The plan's shape is asserted, never its timing.
@@ -147,6 +148,21 @@ test("PAY_LINK_VOLUME_STATEMENTS: 5,000 transfers and 50,000 lines are written w
     "SELECT (SELECT count(*)::int FROM legacy_pay_history_transfers) AS transfers, (SELECT count(*)::int FROM legacy_pay_history_lines) AS lines");
   assert.deepEqual(stored, { transfers: 5_000, lines: 50_000 }, "everything planned is stored");
   t.diagnostic(`importTransfers: ${transfers.length} transfers, ${lines} lines, ${sent} statements (${reads.length} link reads) in ${ms.toFixed(0)} ms`);
+  // An exact replay of the whole plan (the next run with nothing changed): every transfer is unchanged only after its
+  // links are rechecked, so it also makes one link read per transfer, and only its held digest besides; nothing is written.
+  const from = seen.length;
+  const replayStarted = process.hrtime.bigint();
+  const replay = await store.importTransfers(transfers, lineCandidates);
+  const replayMs = Number(process.hrtime.bigint() - replayStarted) / 1e6;
+  assert.deepEqual([replay.inserted, replay.unchanged, replay.conflicts, replay.refused], [0, 5_000, [], []], "the replay finds every transfer unchanged");
+  const replayed = seen.slice(from);
+  const replayReads = replayed.filter((s) => LINK_READ.test(s.text));
+  assert.equal(replayReads.length, transfers.length, "the replay rechecks each transfer's links once, never once per line");
+  replayReads.forEach((s, k) => assert.deepEqual(readCandidates(s), [...new Set(transfers[k]!.lines.map((l) => lineCandidates.get(l.legacyRef)!))], `the replay's link read of transfer ${k} names its own candidates once each`));
+  // BEGIN and the writer lock, then per transfer its held digest and its link read, then COMMIT.
+  assert.equal(replayed.length, 2 + 2 * transfers.length + 1, `the replay sends a fixed count of statements per transfer (${replayed.length} sent)`);
+  assert.ok(!replayed.some((s) => /^\s*(INSERT|UPDATE|DELETE|SAVEPOINT)\b/.test(s.text)), "the replay writes nothing");
+  t.diagnostic(`replay: ${transfers.length} unchanged, ${replayed.length} statements (${replayReads.length} link reads) in ${replayMs.toFixed(0)} ms`);
   await store.close();
 });
 
