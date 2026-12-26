@@ -11,6 +11,7 @@ on:
       - 'tools/browser-acceptance/comms-list-exports.mjs'
       - 'tools/browser-acceptance/comms-self-edit.mjs'
       - 'tools/browser-acceptance/comms-error-pages.mjs'
+      - 'tools/browser-acceptance/comms-background.mjs'
       - 'tools/browser-acceptance/comms-close-control.mjs'
       - 'tools/browser-acceptance/controls/**'
       - 'packages/db/test/helpers/owned-run-database.mjs'
@@ -42,8 +43,13 @@ on:
       - 'apps/gateway/src/index.ts'
       - 'apps/gateway/src/ui/profile-kit.ts'
       - 'apps/gateway/src/profile-browser-edit-http.ts'
+      - 'apps/gateway/src/wiring/profile.ts'
+      - 'packages/db/src/person-profile-store.ts'
       - 'packages/profile/**'
       - 'apps/gateway/src/shell/**'
+      - 'apps/gateway/src/profile-records-http.ts'
+      - 'apps/gateway/src/profile-records-runtime.ts'
+      - 'packages/profile-records/**'
   workflow_dispatch:
 
 concurrency:
@@ -56,9 +62,9 @@ permissions:
 jobs:
   comms-browser-acceptance:
     runs-on: ubuntu-24.04
-    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 7 x 5 + 16, upload 5), so no step can
+    # The sum of the step limits below (setup 3 + 3 + 2 + 8 + 8 + 8 + 2, runs 8 x 5 + 16, upload 5), so no step can
     # starve another.
-    timeout-minutes: 90
+    timeout-minutes: 95
     services:
       postgres:
         image: postgres:17.11-alpine
@@ -84,6 +90,7 @@ jobs:
       COMMS_LIST_EXPORTS_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/list-exports
       COMMS_SELF_EDIT_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/self-edit
       COMMS_ERROR_PAGES_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/error-pages
+      COMMS_BACKGROUND_BROWSER_ARTIFACTS: ${{ github.workspace }}/comms-browser-acceptance-artifacts/background
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +114,7 @@ jobs:
           node tools/browser-acceptance/comms-list-exports.mjs --initialize-report
           node tools/browser-acceptance/comms-self-edit.mjs --initialize-report
           node tools/browser-acceptance/comms-error-pages.mjs --initialize-report
+          node tools/browser-acceptance/comms-background.mjs --initialize-report
       - name: Install locked dependencies
         timeout-minutes: 8
         run: npm ci --ignore-scripts
@@ -162,6 +170,11 @@ jobs:
         if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
         timeout-minutes: 5
         run: node tools/browser-acceptance/comms-error-pages.mjs
+      # Runs even when the earlier checks fail, so every set of evidence is uploaded.
+      - name: Execute profile background browser checks
+        if: ${{ !cancelled() && steps.tls.outcome == 'success' }}
+        timeout-minutes: 5
+        run: node tools/browser-acceptance/comms-background.mjs
       - name: Upload synthetic screenshots and case evidence
         if: always()
         timeout-minutes: 5
@@ -193,6 +206,9 @@ jobs:
             comms-browser-acceptance-artifacts/error-pages/*.png
             comms-browser-acceptance-artifacts/error-pages/evidence.json
             comms-browser-acceptance-artifacts/error-pages/evidence.md
+            comms-browser-acceptance-artifacts/background/*.png
+            comms-browser-acceptance-artifacts/background/evidence.json
+            comms-browser-acceptance-artifacts/background/evidence.md
           if-no-files-found: warn
           retention-days: 7
 
@@ -216,6 +232,7 @@ jobs:
           - { runner: list-exports, control-minutes: 12, job-minutes: 49 }
           - { runner: self-edit, control-minutes: 12, job-minutes: 49 }
           - { runner: error-pages, control-minutes: 12, job-minutes: 49 }
+          - { runner: background, control-minutes: 12, job-minutes: 49 }
           # The second control: a failure page that sends the session cookie back must fail every error pages case.
           - { runner: error-pages, control: failure-sets-cookie, control-minutes: 12, job-minutes: 49 }
     # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.

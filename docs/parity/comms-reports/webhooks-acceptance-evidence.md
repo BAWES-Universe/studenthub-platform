@@ -66,7 +66,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures: a
    - The compared tables hash the same before and after. For the admin, `DELETE` answers 405, and the same remove from the page's own origin is then taken.
 9. **Compared tables:** `comms_webhooks`, `comms_webhook_deliveries`, `grants` and `login_sessions`. Each is compared whole and unfiltered: the row count and an order-independent hash of every row's text. The claims above about unchanged storage cover these tables only.
 10. **Still needed:**
-    - a real browser check of the page and its forms;
+    - a real browser check of the page and its forms, now in `comms-admin-browser-evidence.md` (synthetic);
     - delivery itself (the worker sending, signing, retrying and giving up calls) is covered by the existing webhook delivery tests, not this suite;
     - product events that queue calls (none exist yet; the two legacy rows were retired by the owner on 2026-12-06, SHU-858);
     - the operator's sign-off for the release row.

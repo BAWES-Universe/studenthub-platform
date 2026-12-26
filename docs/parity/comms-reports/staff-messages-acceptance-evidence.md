@@ -45,7 +45,7 @@ The plan was proposed on #393 (comment 7520618362) in the same shape as the A-24
 9. **Still needed:**
    - legacy parity on real rows (legacy `CandidateStaffNotificationService`, types 12 to 14);
    - the imported data shape;
-   - a real browser check;
+   - a real browser check, now in `comms-feed-browser-evidence.md` (synthetic);
    - the operator's sign-off for the release row.
 
 ## Output and run

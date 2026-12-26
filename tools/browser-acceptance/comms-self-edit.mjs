@@ -29,7 +29,8 @@ const TAG = `se${randomUUID().slice(0, 8)}`;
 // Names take letters only, so the run's word is the tag spelled in letters.
 const WORD = `W${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
 const names = [
-  "save-name-390", "refused-name-keeps-draft-1280", "choice-and-date-keyboard-1280", "second-tab-stale-390", "cancel-writes-nothing-1280", "signed-out-401",
+  "save-name-390", "refused-name-keeps-draft-1280", "choice-and-date-keyboard-1280", "second-tab-stale-390", "cancel-writes-nothing-1280", "phone-save-and-taken-390",
+  "nationality-and-mother-1280", "university-choose-clear-390", "retired-choice-1280", "signed-out-401",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -312,6 +313,127 @@ try {
     assert.notEqual(await shown(page, "displayName"), `Maha ${WORD}`, "the draft is not shown");
     assert.deepEqual(await stored(maha), { row: null, audits: 0 }, "nothing is written");
     return { screenshot: `${form.screenshot}, ${await shot(page, "cancel-writes-nothing-1280")}` };
+  });
+
+  // The phone and the catalogue choices. The run's database starts with no catalogue, so the run adds its own active
+  // countries and universities, plus one university that is already deleted and must never be offered.
+  const CATALOGUE_REF = "c".repeat(64);
+  const catalogue = async (type, name, code = null, status = "active") => (await pool.query(
+    "INSERT INTO catalogue_items (id, catalogue_type, name, normalized_name, code, status, created_by_ref, updated_by_ref, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, lower($3), $4, $5, $6, $6, now(), now(), CASE WHEN $5 = 'deleted' THEN now() END) RETURNING id::text",
+    [randomUUID(), type, name, code, status, CATALOGUE_REF])).rows[0].id;
+  const BH = await catalogue("country", "Bahrain", "BH"), EG = await catalogue("country", "Egypt", "EG"), KW = await catalogue("country", "Kuwait", "KW");
+  const GULF = await catalogue("university", "Gulf University"), KU = await catalogue("university", "Kuwait University");
+  const RETIRING = await catalogue("university", "Retiring College");
+  await catalogue("university", "Closed Institute", null, "deleted");
+  const [rana, huda, amal, reem, noura] = [await persona("rana"), await persona("huda"), await persona("amal"), await persona("reem"), await persona("noura")];
+  /** The text of a select's options, in order. */
+  const optionTexts = (page, field) => page.locator(`#field-${field} option`).allInnerTexts();
+  const saveButton = (page) => follow(page, () => page.getByRole("button", { name: "Save", exact: true }).click());
+  /**
+   * The error summary is the shared one for every field: a styled notice with its heading and the reason as a list
+   * item, whose bullet sits on the reason's first line (the link is top-aligned).
+   */
+  const sharedSummary = async (page) => assert.deepEqual(await page.locator("#profile-error-summary").evaluate((el) => ({
+    notice: el.classList.contains("p-notice-error"), labelledBy: el.getAttribute("aria-labelledby"), heading: el.querySelector("h2")?.id,
+    item: el.querySelector("li > a") !== null, align: getComputedStyle(el.querySelector("a")).verticalAlign,
+  })), { notice: true, labelledBy: "profile-error-heading", heading: "profile-error-heading", item: true, align: "top" }, "the shared error summary");
+
+  await run("phone-save-and-taken-390", async () => {
+    const phone = `+9655${String(Math.floor(Math.random() * 1e7)).padStart(7, "0")}`;
+    const { page } = await visit(await open(rana, 390), "/profile");
+    await editFrom(page, "Phone number", "phone");
+    const form = await layout(page, "Edit Phone number", "phone-form-390");
+    const input = page.getByLabel("Phone number", { exact: true });
+    assert.equal(await input.getAttribute("type"), "tel", "the phone keyboard is offered");
+    await input.fill(phone);
+    assert.equal(await saveButton(page), 200, "the phone saves");
+    assert.equal(await shown(page, "phone"), `${phone.slice(0, 4)} ${phone.slice(4, 8)} ${phone.slice(8)}`, "the profile shows the number, grouped as a Kuwaiti number");
+    assert.equal(await page.locator("#field-phone .p-value").getAttribute("dir"), "ltr", "the number reads left to right");
+    assert.deepEqual(await stored(rana), { row: only({ phone }), audits: 1 }, "the number alone is saved, with one audit row");
+    // A second person typing the same number is told only that it is not available, and the number is not echoed back.
+    const other = (await visit(await open(huda, 390), "/profile/edit/phone")).page;
+    await other.getByLabel("Phone number", { exact: true }).fill(phone);
+    assert.equal(await saveButton(other), 400, "the taken number is refused");
+    assert.ok((await other.locator("main").innerText()).includes("This contact value is not available."), "the reason");
+    assert.equal(await other.getByLabel("Phone number", { exact: true }).inputValue(), "", "the refused number is not shown again");
+    assert.equal(await other.getByLabel("Phone number", { exact: true }).getAttribute("aria-invalid"), "true", "the field is marked invalid");
+    await sharedSummary(other);
+    const refused = await layout(other, "Edit Phone number", "phone-taken-390");
+    assert.deepEqual(await stored(huda), { row: null, audits: 0 }, "nothing is written for the second person");
+    return { screenshot: `${form.screenshot}, ${refused.screenshot}` };
+  });
+
+  await run("nationality-and-mother-1280", async () => {
+    const context = await open(amal, 1280);
+    // With no nationality, the Kuwaiti-mother question is not offered.
+    let visited = await visit(context, "/profile/edit/kuwaitiMother");
+    assert.equal(visited.status, 403, "the question needs a nationality first");
+    assert.ok((await visited.page.locator("main").innerText()).includes("This question applies only when your nationality is not Kuwaiti."), "the reason");
+    // Nationality, picked in the browser's own select: the run's active countries, by name.
+    const { page } = await visit(context, "/profile/edit/nationality");
+    assert.deepEqual(await optionTexts(page, "nationality"), ["Choose nationality", "Bahrain", "Egypt", "Kuwait"], "the active countries, in order");
+    const form = await layout(page, "Edit Nationality", "nationality-form-1280");
+    await page.getByLabel("Nationality", { exact: true }).selectOption({ label: "Bahrain" });
+    assert.equal(await saveButton(page), 200, "the nationality saves");
+    assert.equal(await shown(page, "nationality"), "Bahrain", "the profile shows the country's name");
+    // Kuwaiti mother, by keyboard: Tab to the choices, arrow to Yes, Enter saves.
+    visited = await visit(context, "/profile/edit/kuwaitiMother");
+    assert.equal(visited.status, 200, "now the question is offered");
+    const mother = visited.page;
+    assert.deepEqual(await mother.locator("#field-kuwaitiMother label.p-choice").allInnerTexts(), ["Not recorded", "Yes", "No"], "the three answers");
+    const motherForm = await layout(mother, "Edit Kuwaiti mother", "kuwaiti-mother-form-1280");
+    for (let i = 0; i < 30 && !(await mother.evaluate(() => document.activeElement?.getAttribute("name") === "value")); i += 1) await mother.keyboard.press("Tab");
+    await mother.keyboard.press("ArrowDown");
+    assert.equal(await mother.getByRole("radio", { name: "Yes", exact: true }).isChecked(), true, "the arrow chooses Yes");
+    assert.equal(await follow(mother, () => mother.keyboard.press("Enter")), 200, "Enter saves the answer");
+    assert.equal(await shown(mother, "kuwaitiMother"), "Yes", "the profile shows the answer");
+    assert.deepEqual(await stored(amal), { row: only({ nationality_id: BH, kuwaiti_mother: true }), audits: 2 }, "the country's id and the answer, two audit rows");
+    // Kuwaiti nationality: the question is no longer offered.
+    const again = (await visit(context, "/profile/edit/nationality")).page;
+    await again.getByLabel("Nationality", { exact: true }).selectOption({ label: "Kuwait" });
+    assert.equal(await saveButton(again), 200, "the nationality changes");
+    assert.equal((await visit(context, "/profile/edit/kuwaitiMother")).status, 403, "a Kuwaiti national is not asked");
+    const after = await stored(amal);
+    assert.equal(after.row.nationality_id, KW, "the new country's id");
+    assert.equal(after.audits, 3, "three audit rows");
+    return { screenshot: `${form.screenshot}, ${motherForm.screenshot}` };
+  });
+
+  await run("university-choose-clear-390", async () => {
+    const context = await open(reem, 390);
+    let page = (await visit(context, "/profile/edit/university")).page;
+    assert.deepEqual(await optionTexts(page, "university"), ["Not recorded", "Gulf University", "Kuwait University", "Retiring College"], "active universities only; the deleted one is not offered");
+    const form = await layout(page, "Edit University", "university-form-390");
+    await page.getByLabel("University", { exact: true }).selectOption({ label: "Kuwait University" });
+    assert.equal(await saveButton(page), 200, "the university saves");
+    assert.equal(await shown(page, "university"), "Kuwait University", "the profile shows the name");
+    assert.deepEqual(await stored(reem), { row: only({ university_id: KU }), audits: 1 }, "the university's id, one audit row");
+    // Reopened, the saved university is the selected one; choosing "Not recorded" clears it.
+    page = (await visit(context, "/profile/edit/university")).page;
+    assert.equal(await page.getByLabel("University", { exact: true }).inputValue(), KU, "the saved choice is selected");
+    await page.getByLabel("University", { exact: true }).selectOption({ label: "Not recorded" });
+    assert.equal(await saveButton(page), 200, "clearing saves");
+    assert.equal(await shown(page, "university"), "Not recorded", "the profile shows no university");
+    const cleared = await stored(reem);
+    assert.equal(cleared.row.university_id, null, "the university is cleared");
+    assert.equal(cleared.audits, 2, "two audit rows");
+    return form;
+  });
+
+  await run("retired-choice-1280", async () => {
+    // The form is opened while a university is listed; it is deleted before the save, so the save is refused.
+    const page = (await visit(await open(noura, 1280), "/profile/edit/university")).page;
+    await page.getByLabel("University", { exact: true }).selectOption({ label: "Retiring College" });
+    await pool.query("UPDATE catalogue_items SET status = 'deleted', deleted_at = now(), updated_at = now() WHERE id = $1", [RETIRING]);
+    assert.equal(await saveButton(page), 400, "a choice no longer listed is refused");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "profile-error-summary", "focus is on the error summary");
+    assert.equal(await page.locator("#profile-error-summary a").getAttribute("href"), "#field-university", "the summary links to the field");
+    assert.ok((await page.locator("main").innerText()).includes("Choose one of the available options."), "the reason");
+    assert.ok(!(await optionTexts(page, "university")).includes("Retiring College"), "the deleted university is no longer offered");
+    await sharedSummary(page);
+    const refused = await layout(page, "Edit University", "retired-choice-1280");
+    assert.deepEqual(await stored(noura), { row: null, audits: 0 }, "nothing is written");
+    return refused;
   });
 
   await run("signed-out-401", async () => {
