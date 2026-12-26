@@ -76,7 +76,7 @@ The plan was proposed on #393 (comment 7594204009), in the same shape as the C-0
    - education against listed universities, degrees and majors from the live catalogue;
    - imported legacy records;
    - the skills bulk replace;
-   - a real browser check;
+   - a real browser check, now in `comms-background-browser-evidence.md` (synthetic);
    - the operator's sign-off for the release row.
 
 ## Output and run
