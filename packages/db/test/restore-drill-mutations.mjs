@@ -85,6 +85,29 @@ const ledgerOf = (run) => `${LEDGER_DIR}/${run}.ledger`;
 const OWN = (run, pid) => new RegExp(`^x4drill_${run}_(?:${pid}_[0-9a-f]{12}|[a-z]+_${pid}_[0-9a-f]{8}_restore_check)$`);
 const adminClient = () => { const url = new URL(base); url.pathname = "/postgres"; return new pg.Client({ connectionString: url.toString() }); };
 /**
+ * The record-window watch's connection, bounded as the copy harnesses' are: pg has no connect or query deadline by
+ * default, and suiteChild awaits the watch, so a stalled server would keep the run from settling and reaching its sweep.
+ * The URL loses any timeout parameter (pg lets one override the options). `queryMs` is shortened by the stalled-watch
+ * control only.
+ */
+const watchClient = (queryMs = 30_000) => {
+  const url = new URL(base); url.pathname = "/postgres";
+  for (const key of ["query_timeout", "connect_timeout", "connectionTimeoutMillis"]) url.searchParams.delete(key);
+  const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 10_000, query_timeout: queryMs });
+  client.on("error", () => undefined);
+  return client;
+};
+/** Closes a connection within 5 s; past that its socket is destroyed and a named teardown error is thrown. */
+async function closeClient(client, label) {
+  let timer;
+  const closed = await Promise.race([client.end().then(() => true, () => true), new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5_000); })]);
+  clearTimeout(timer);
+  if (!closed) {
+    try { client.connection?.stream?.destroy(); } catch { /* already gone */ }
+    throw new Error(`teardown: ${label} did not close within 5 s; its socket was destroyed`);
+  }
+}
+/**
  * Drops what one run's ledger records as created and still exists, and returns how many that were. Throws naming every
  * ambiguous entry, and a spaced source the child left.
  */
@@ -116,7 +139,8 @@ async function sweep(run, pid) {
  * exit are recorded.
  */
 const CLOSE_AFTER_EXIT_MS = 30_000;
-// The failed-spawn control only: the executable suiteChild spawns instead of node.
+// The failed-spawn control only: the executable suiteChild spawns instead of node. That control calls suiteChild
+// directly, so it covers the child and its watch settling, not run()'s sweep (a child that never started makes nothing).
 let spawnPathControl;
 function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
   return new Promise((resolve) => {
@@ -150,17 +174,20 @@ function suiteChild(name, args, env, timeoutMs, killInWindow, control) {
     // with it on a normally completing run too.
     let watchFailure;
     const watching = !killInWindow ? undefined : (async () => {
-      const client = adminClient(); client.on("error", () => undefined);
+      const stall = Boolean(process.env.RESTORE_DRILL_MUT_STALL_WATCH);
+      const client = watchClient(stall ? 500 : undefined);
       await client.connect();
       try {
         while (!killing && !exited && !terminal) {
           if (process.env.RESTORE_DRILL_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
+          // The stalled-watch control: one query the server answers only after 3 s, past the watch's 500 ms query bound.
+          if (stall) await client.query("SELECT pg_sleep(3)");
           const intents = readRunLedger(ledgerOf(name), OWN(name, child.pid)).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
           if (held.length) { timedOut = true; void kill(); break; }
           await new Promise((r) => setTimeout(r, 10));
         }
-      } finally { await client.end(); }
+      } finally { await closeClient(client, "the record-window watch"); }
     })().catch((error) => { watchFailure = `the record-window watch of run ${name}: ${error.message}`; });
     // A child that never started (no pid) is terminal at once: the timer is cleared, and the watch stops at its next turn,
     // so the run settles with the spawn error instead of waiting on a watch that has no exit to see.
@@ -191,7 +218,8 @@ async function run(pattern, module, { killInWindow = false } = {}) {
       { ...process.env, RESTORE_DRILL_RUN: name, RESTORE_DRILL_LEDGER: ledgerOf(name), ...(module ? { RESTORE_DRILL_TEST_MODULE: module } : {}) }, 180_000, killInWindow);
     const left = result.pid ? await sweep(name, result.pid) : 0;
     if (result.quiesceError) throw new Error(`quiesce of the suite child of run ${name} before its kill: ${result.quiesceError.message}`);
-    if (result.watchFailure) throw new Error(result.watchFailure);
+    // The child's own result goes with the error, so a control can tell a watch failure from a failed child.
+    if (result.watchFailure) throw Object.assign(new Error(result.watchFailure), { result });
     if (result.unclosed) throw new Error(`the suite child of run ${name} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
     // The run's ledger is removed only once its cleanup is verified; after a failed sweep it stays, with the directory.
     rmSync(ledgerOf(name), { force: true });
@@ -288,7 +316,21 @@ async function run(pattern, module, { killInWindow = false } = {}) {
   try { error = await run(JOURNEYS[0], undefined, { killInWindow: true }).then(() => undefined, (e) => e); }
   finally { delete process.env.RESTORE_DRILL_MUT_FAIL_WATCH; }
   assert.match(String(error?.message), /^the record-window watch of run r[0-9a-f]{10}: control: the record-window watch fails$/, `the watch failure: the run fails naming the watch (${error})`);
+  assert.deepEqual([error.result?.status, error.result?.signal, error.result?.error], [0, null, undefined], "the watch failure: the child itself completed normally (exit 0, no signal, no error)");
   process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run\n");
+}
+// Stalled-watch control: the watch's query stalls past its bound (RESTORE_DRILL_MUT_STALL_WATCH: a 500 ms bound, a 3 s
+// pg_sleep). The run must still settle, reach its sweep, and fail naming the watch's timeout, with the child itself
+// completing normally.
+{
+  process.env.RESTORE_DRILL_MUT_STALL_WATCH = "1";
+  let error;
+  try { error = await run(JOURNEYS[0], undefined, { killInWindow: true }).then(() => undefined, (e) => e); }
+  finally { delete process.env.RESTORE_DRILL_MUT_STALL_WATCH; }
+  assert.match(String(error?.message), /^the record-window watch of run r[0-9a-f]{10}: Query read timeout$/, `the stalled watch: the run fails naming the watch's query timeout (${error})`);
+  assert.deepEqual([error.result?.status, error.result?.signal, error.result?.error], [0, null, undefined], "the stalled watch: the child itself completed normally");
+  assert.equal(typeof error.result?.pid, "number", "the stalled watch: the run had a child to sweep for");
+  process.stdout.write("CONTROL a record-window watch whose query stalls past its bound fails the run by name, and the run still settles\n");
 }
 // Failed-spawn control: the suite child cannot be spawned at all (no such executable), with the record-window watch on.
 // The run must settle well within a bound, with the original spawn error, and its watch must stop and close its client

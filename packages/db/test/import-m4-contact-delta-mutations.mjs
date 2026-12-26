@@ -349,7 +349,8 @@ async function runOnce(pattern, { killInWindow = false } = {}) {
     if (result?.quiesceError) failures.push(`quiesce of the suite child of run ${token} before its kill: ${result.quiesceError.message}`);
     if (result?.watchFailure) failures.push(result.watchFailure);
     if (result?.unclosed) failures.push(`the suite child of run ${token} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
-    if (failures.length) throw new CleanupError(failures);
+    // The child's own result goes with the error, so a control can tell a cleanup failure from a failed child.
+    if (failures.length) throw Object.assign(new CleanupError(failures), { result });
   }
 }
 /**
@@ -2062,7 +2063,8 @@ await failedInventoryControl();
 await runRecordWindowControl();
 await recordWindowControl();
 // Failed-spawn control: the suite child cannot be spawned at all (no such executable), with the record-window watch on.
-// The run must settle well within a bound, with the original spawn error, and its watch must stop and close its client
+// It calls suiteChild directly, so it covers the child and its watch settling, not runOnce's sweep (a child that never
+// started makes nothing to sweep). The child must settle well within a bound, with the original spawn error, and its watch must stop and close its client
 // rather than loop on a child that never had an exit.
 {
   const token = newRun();
@@ -2086,6 +2088,7 @@ await recordWindowControl();
   assert.ok(error instanceof CleanupError, `the watch failure: the run fails with a cleanup error (${error})`);
   assert.deepEqual(error.failures.map((f) => f.replace(/run \S+:/, "run <token>:")), ["the record-window watch of run <token>: control: the record-window watch fails"],
     "the watch failure: the cleanup names the watch, and nothing else failed");
+  assert.deepEqual([error.result?.status, error.result?.signal, error.result?.error], [0, null, undefined], "the watch failure: the child itself completed normally (exit 0, no signal, no error)");
   assert.equal(pending.failures.some((f) => f.includes("record-window watch")), false, "the watch failure is the run's, not left for a stop to find");
   process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run, named by its cleanup\n");
 }
