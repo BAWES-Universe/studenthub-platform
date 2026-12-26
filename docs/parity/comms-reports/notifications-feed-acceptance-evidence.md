@@ -77,7 +77,7 @@ It also catches a fault that note lists as invisible to its journey: a feed that
    - the recruit, placement and transfer kinds in a synthetic PG feed journey (each has its own feed test under `packages/db/test/postgres-comms-*-feed.test.ts`);
    - legacy parity against legacy's candidate and staff activity on real rows;
    - the imported data shape;
-   - an Arabic reader and a real browser check;
+   - an Arabic reader (the real browser check is now in `comms-feed-browser-evidence.md`, synthetic, English only);
    - the operator's sign-off for the release row.
 
 ## Output and run
