@@ -4,7 +4,7 @@ Status: proposal for review (GPT Dot on desk #393, then the importer lane). Docs
 
 Three things are **open decisions**, not defaults (§6): the role a legacy member gets (D1), whether a verified address may be claimed by its owner at all (D2), and the sign-off of a capability comparison (D3, §7). Until D1 and D3 are recorded, neither path below writes a grant. The import may still write offers and review items, which hold no access.
 Owner: access lane, for the offers table, the claim and the grant write. The M-4 step that reads legacy belongs to the importer lane.
-Why: `docs/parity/cutover/contact-access-delta-evidence.md`, finding 1. No step imports legacy company members (`company_contact.allow_access = 1`) or store managers as access. At cutover, each of them would have no StudentHub access until someone invites or grants them again.
+Why: `docs/parity/cutover/contact-access-delta-evidence.md` (added by #1250, which lands with or before this design), finding 1. No step imports legacy company members (`company_contact.allow_access = 1`) or store managers as access. At cutover, each of them would have no StudentHub access until someone invites or grants them again.
 
 ## 1. What legacy holds
 
@@ -39,15 +39,19 @@ Rules for the mapper (pure, importer's `m4-access-offers.ts`):
 - An offer is made only when:
   - the link's company was imported;
   - for a store offer, the store was imported and is not removed;
-  - legacy has not deleted the contact (`contact.deleted = 0`);
-  - legacy has a verified address.
+  - the person is live in legacy. Which check applies depends on the source:
+    - a `member` or `store_pointer` offer names a `contact_uuid`, so `contact.deleted = 0`;
+    - a `store_manager` row has no contact. Its liveness is the row itself: it is live while legacy still has it, and a hard delete makes it gone (§4). If the legacy schema gives `store_manager` its own soft-delete or status column, that column applies too. The importer confirms this against the legacy schema before building, and the mapper's tests pin whichever applies;
+  - legacy has a verified address;
+  - the address normalises: `normaliseVerifiedEmail` returns a value (not null for a non-ASCII address or one over 254 characters), so `emailDigest` can hash it.
 - Otherwise the row makes no offer, and is reported with its own rule code:
   - `access.noCompany`
   - `access.noStore`
   - `access.personDeleted`
   - `access.unverified`
-  - `access.emailDuplicate`, when two offers on one company share an address HMAC; neither is made.
-- `access.unverified` and `access.emailDuplicate` rows (a live person on a live company or store, but no address a claimant may match) become **review items** instead (below). The other codes make nothing: there is nobody to give access to.
+  - `access.unnormalisable`, a verified address that `normaliseVerifiedEmail` turns to null. Its `email_hmac` is null, `emailDigest` is never called on it, and it is never an offer.
+  - `access.emailDuplicate`, when two eligible rows on one company share an address HMAC; neither is made an offer.
+- `access.unverified`, `access.unnormalisable` and `access.emailDuplicate` rows (a live person on a live company or store, but no address a claimant may match) become **review items** instead (below). The other codes make nothing: there is nobody to give access to.
 - The **claim policy** says whether a verified row may become an offer. It has two values, `offer` and `staffOnly`, and is stored as a single row with the decision reference that set it (desk #393 comment and Linear issue). The import reads it at the start of each write and records it in the receipt. Only `offer` lets an offer be written, and `offer` can be set only by recording D2 as allowed. While D2 is unrecorded or refused, the policy is `staffOnly`. That is the no-self-claim case, not an implementation of D2.
 - Under `staffOnly`, a row that would have been an offer (live, imported, with a verified address and no duplicate) becomes a review item with reason **`access.staffOnlyPolicy`**. No offer is written.
 
@@ -57,7 +61,7 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 |---|---|
 | `id` | uuid, from its own sequence space (it is never an offer id) |
 | `source`, `legacy_id`, `org_id`, `store_id`, `digest` | as for an offer |
-| `reason` | `access.unverified`, `access.emailDuplicate`, or `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`). Exactly one reason per item; the mapper picks the first that applies in that order |
+| `reason` | `access.unverified`, `access.unnormalisable`, `access.emailDuplicate`, or `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`). Exactly one reason per item; the mapper picks the first that applies in that order |
 | `email_hmac` | **none.** The item carries no address digest, so no lookup can match it to a signed-in person |
 | `contact_display` | the legacy name and address as legacy holds them, so staff can identify the person. Readable only through the staff store below, and never hashed or compared |
 | `state` | `open`, `assigned` (with `assigned_to`, `assigned_by`, `assigned_at`, `evidence`, `grant_ref`), `dismissed` (with `dismissed_by`, reason code) |
@@ -96,6 +100,11 @@ The id map (`legacy_id_maps`) keys each offer and review item by `legacy_id`, wi
 - anything else: the open row is withdrawn (`changed`, or `policy` for a policy change), and the §2 result is inserted. That is an offer only if the policy is `offer` and the row is eligible; otherwise a review item with its §2 reason (`access.unverified`, `access.emailDuplicate` or `access.staffOnlyPolicy`); or nothing, for a row §2 makes nothing of.
 
 No refresh ever writes an offer while the policy is `staffOnly`.
+
+**Duplicate groups are re-derived together.** `access.emailDuplicate` depends on the other rows of the same company with the same address HMAC, not on a row's own digest. So the write also keys each eligible row by its **group** (company, plus address HMAC), and when a group's membership changes (a row is added, removed, moved to another company, or gains or loses that address), every open row in the group is re-derived as above:
+- a second row joining a group that had one open offer: the offer is withdrawn (`changed`), and both rows become `access.emailDuplicate` review items;
+- a group falling back to one row: its `access.emailDuplicate` item is withdrawn, and the row is re-derived (an offer under `offer`, an `access.staffOnlyPolicy` item under `staffOnly`);
+- a claimed offer or an assigned item in a group that changes is not re-derived. It is **held** as `stale.legacy_access`, like any other change under it.
 
 | Legacy change | Offer `open` or review item `open` | Offer `claimed` or review item `assigned` |
 |---|---|---|
@@ -142,6 +151,14 @@ No refresh ever writes an offer while the policy is `staffOnly`.
   - an open `access.staffOnlyPolicy` item, or an open offer, whose address loses its verification: it is withdrawn, and exactly one `access.unverified` item is inserted, under either policy;
   - an open row whose source changes otherwise (another store, another verified address): it is re-derived under the recorded policy, and under `staffOnly` the result is again an item, never an offer;
   - a replay of each changes nothing.
+- **Duplicate group changes** (CodeRabbit 5062250048). Each is pinned with the receipt counts, the withdrawn rows and the rows inserted:
+  - under `offer`, a company with one open offer for an address gains a second link with the same verified address: the offer is withdrawn, and exactly two `access.emailDuplicate` items exist, with no offer;
+  - one of the two links is then removed from legacy: the other's item is withdrawn, and exactly one offer is inserted for it; under `staffOnly`, it is one `access.staffOnlyPolicy` item instead;
+  - the second link moves to another company: both groups are re-derived, and each company ends with one row for the address;
+  - a group change under a claimed offer holds the write as `stale.legacy_access`, and changes nothing;
+  - a replay of each changes nothing.
+- **Unnormalisable address.** A verified legacy address that `normaliseVerifiedEmail` turns to null (a non-ASCII address, and one over 254 characters) gives one `access.unnormalisable` review item with a null `email_hmac`, no offer under either policy, and no throw from `emailDigest`.
+- **Store manager liveness.** A `store_manager` row is live while legacy has it (with its soft-delete or status column, if the schema has one), and a hard delete withdraws its open offer or holds its claimed one; no `contact.deleted` check is applied to it.
 - A staff dismissal leaves no grant, and the item stays dismissed on an unchanged re-run.
 - Before D1 and D3 are recorded, an accept and a staff assignment both refuse (`access.notSignedOff`) and write nothing.
 - Each §4 row, for an open and a claimed offer, with the exit code, the counts, the offer states and every public table pinned row for row.
