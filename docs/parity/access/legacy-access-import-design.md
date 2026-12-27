@@ -1,19 +1,17 @@
 # Design: importing legacy company members and store managers as access (M-4 / M-7)
 
-Status: proposal for review (GPT Dot on desk #393, then the importer lane). Docs only: nothing here is built.
+**Proposed for review. All three decisions are open.** This records how the import protects access while D1 (member role and scope), D2 (claim policy) and D3 (capability sign-off) are undecided. Until all three have current, consistent references, M-4 routes eligible rows to staff and both grant paths refuse. A user may only claim when the recorded D2 allows offers.
 
-Three things are **open decisions**, not defaults (§6): the role a legacy member gets (D1), whether a verified address may be claimed by its owner at all (D2), and the sign-off of a capability comparison (D3, §7). Until D1 and D3 are recorded, neither path below writes a grant. The import may still write offers and review items, which hold no access.
-Owner: access lane, for the offers table, the claim and the grant write. The M-4 step that reads legacy belongs to the importer lane.
-Why: `docs/parity/cutover/contact-access-delta-evidence.md` (added by #1250, which lands with or before this design), finding 1. No step imports legacy company members (`company_contact.allow_access = 1`) or store managers as access. At cutover, each of them would have no StudentHub access until someone invites or grants them again.
+The [contact access delta](../cutover/contact-access-delta-evidence.md) describes the previous gap. Users who could sign in to an employer or manager app had no equivalent access after import. The [capability comparison](legacy-member-capability-comparison.md) describes what each proposed grant exposes. It does not establish sign-off.
 
 ## 1. What legacy holds
 
 | Source | Columns read | Meaning in legacy |
 |---|---|---|
-| `company_contact` | `company_contact_uuid`, `contact_uuid`, `company_id`, `allow_access`, `updated_at` (all read by M-4 today) | `allow_access = 1`: the contact signs in to the employer app for this company. Employer pages resolve "my company plus my sub-companies" (`company/models/Company.php:103-130`, organizations doc §3). |
-| `contact` | `contact_uuid`, `contact_email`, `contact_email_verification`, `deleted` (`contact_email_verification` is new; the rest are read today) | The person and their sign-in address. |
-| `store_manager` (not read today) | `store_manager_uuid`, `store_id`, `company_id`, `email`, `email_verification`, `updated_at` | A manager-app sign-in for one store. `company_id` is the **parent** company for a sub-company store (OR-F9), so it is never used to place the grant. |
-| `store` | `store_manager_uuid` (not read today) | An older pointer from a store to the `contact_uuid` of its manager. |
+| `company_contact` | `company_contact_uuid`, `contact_uuid`, `company_id`, `allow_access`, `updated_at` | `allow_access = 1`: the contact signs in to the employer app for this company. Employer pages resolve "my company plus my sub-companies" (`company/models/Company.php:103-130`, organizations doc §3). |
+| `contact` | `contact_uuid`, `contact_name`, `contact_email`, `contact_email_verification`, `deleted` | The person and their sign-in address. |
+| `store_manager` | `store_manager_uuid`, `store_id`, `company_id`, `name`, `email`, `email_verification`, `updated_at` | A manager-app sign-in for one store. `company_id` is the **parent** company for a sub-company store (OR-F9), so it is never used to place the grant. |
+| `store` | `store_manager_uuid` | An older pointer from a store to the `contact_uuid` of its manager. |
 
 No credential column is read: no password hash, auth key, reset token or OTP (data map: DROP). No name is read for identity.
 
@@ -27,13 +25,14 @@ New table `legacy_access_offers`. Migration from the access lane's range, owned 
 |---|---|
 | `id` | uuid |
 | `source` | `member` (a `company_contact` link), `store_manager` (a `store_manager` row) or `store_pointer` (a `store.store_manager_uuid`) |
-| `legacy_id` | the link uuid, the `store_manager_uuid`, or `<store_id>:<contact_uuid>` |
+| `legacy_table`, `legacy_id` | the source table and the link uuid, the `store_manager_uuid`, or `<store_id>:<contact_uuid>` |
 | `org_id` | the company, from the id map (`company`) for a member. For a store offer, **the store's own company**, from the id map (`store`), never `store_manager.company_id` |
 | `store_id` | for a store offer, from the id map (`store`), otherwise null |
-| `role`, `scope` | **not set by the import.** They are written at grant time from the D1 decision and the D3 sign-off (§6, §7). Until both are recorded, no grant is written, whatever the offer |
+| `role`, `scope` | **not set by the import.** They are written at grant time from the D1 decision and the D3 sign-off (§6, §7). Until D1, D2 and D3 are recorded, no grant is written, whatever the offer |
 | `email_hmac` | the HMAC of the legacy address, only when legacy marks it verified. It uses the same digest key and the same normalisation as M-1's verified address (`normaliseVerifiedEmail`, `emailDigest`). It is never the address itself |
-| `digest` | of the source row's fields above, so a re-run can tell a change |
-| `state` | `open`, `claimed` (with `claimed_by`, `claimed_at`, `grant_ref`), `withdrawn` (with `withdrawn_at`, `withdrawn_reason` and `replaced_by`, below) |
+| `digest`, `group_digest` | domain-separated HMACs of source fields and of sorted retained identities respectively |
+| `invocation` | the import write that created this row |
+| `state` | `open`, `claimed` (with `claimed_by`, `claimed_at`, `grant_ref`), `declined` (with `declined_by` and `declined_at`), `withdrawn` (with `withdrawn_at`, `withdrawn_reason` and `replaced_by`, below) |
 
 Rules for the mapper (pure, importer's `m4-access-offers.ts`):
 - An offer is made only when:
@@ -43,7 +42,7 @@ Rules for the mapper (pure, importer's `m4-access-offers.ts`):
     - a `member` or `store_pointer` offer names a `contact_uuid`, so `contact.deleted = 0`;
     - a `store_manager` row has no contact. Its liveness is the row itself: it is live while legacy still has it, and a hard delete makes it gone (§4). If the legacy schema gives `store_manager` its own soft-delete or status column, that column applies too. The importer confirms this against the legacy schema before building, and the mapper's tests pin whichever applies;
   - legacy has a verified address;
-  - the address normalises: `normaliseVerifiedEmail` returns a value (not null for a non-ASCII address or one over 254 characters), so `emailDigest` can hash it.
+  - the address normalises: `normaliseVerifiedEmail` returns a value (non-ASCII addresses and addresses over 254 characters return null), so `emailDigest` can hash it.
 - Otherwise the row makes no offer, and is reported with its own rule code:
   - `access.noCompany`
   - `access.noStore`
@@ -52,7 +51,7 @@ Rules for the mapper (pure, importer's `m4-access-offers.ts`):
   - `access.unnormalisable`, a verified address that `normaliseVerifiedEmail` turns to null. Its `email_hmac` is null, `emailDigest` is never called on it, and it is never an offer.
   - `access.emailDuplicate`, when two eligible rows on one company share an address HMAC; neither is made an offer.
 - `access.unverified`, `access.unnormalisable` and `access.emailDuplicate` rows (a live person on a live company or store, but no address a claimant may match) become **review items** instead (below). The other codes make nothing: there is nobody to give access to.
-- The **claim policy** says whether a verified row may become an offer. It has two values, `offer` and `staffOnly`, and is stored as a single row with the decision reference that set it (desk #393 comment and Linear issue). The import reads it at the start of each write and records it in the receipt. Only `offer` lets an offer be written, and `offer` can be set only by recording D2 as allowed. While D2 is unrecorded or refused, the policy is `staffOnly`. That is the no-self-claim case, not an implementation of D2.
+- Planning reads no destination. It reports eligibility, binds the source digests and rules into a keyed plan identity and never predicts the claim policy. A write reads the effective policy once under the writer lock, records it as `accessPolicy` in its receipt and validates the live mappings before applying company duplicate rules. Only a current, fully signed-off `offer` permits an offer.
 - Under `staffOnly`, a row that would have been an offer (live, imported, with a verified address and no duplicate) becomes a review item with reason **`access.staffOnlyPolicy`**. No offer is written.
 
 New table `legacy_access_review`, a **staff-only queue**, separate from the offers. It is the only record staff work from, and no claimant path can read or act on it:
@@ -60,7 +59,7 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 | Column | Value |
 |---|---|
 | `id` | uuid, from its own sequence space (it is never an offer id) |
-| `source`, `legacy_id`, `org_id`, `store_id`, `digest` | as for an offer |
+| `source`, `legacy_table`, `legacy_id`, `org_id`, `store_id`, `digest`, `group_digest`, `invocation` | as for an offer |
 | `reason` | `access.unverified`, `access.unnormalisable`, `access.emailDuplicate`, or `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`). Exactly one reason per item; the mapper picks the first that applies in that order |
 | `email_hmac` | **none.** The item carries no address digest, so no lookup can match it to a signed-in person |
 | `contact_display` | the legacy name and address as legacy holds them, so staff can identify the person. Readable only through the staff store below, and never hashed or compared |
@@ -70,25 +69,29 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 - **History and the current record.** Neither table ever deletes a row. A `withdrawn` offer or review item is history:
   - `withdrawn_reason` is `changed` (its source changed), `policy` (the claim policy changed), `group` (its duplicate group changed) or `revoked` (legacy no longer gives the access);
   - `replaced_by` names the offer or review item inserted in its place, in either table. A `revoked` row has none at first, because nothing replaces it. If legacy later gives the access back (`allow_access` 1 → 0 → 1, say), the write that inserts the new current row also sets the revoked row's `replaced_by` to it, in the same transaction. That is the only change ever made to a withdrawn row.
-  - So a source row's history can be followed from its first record to its current one by `replaced_by`. The same rows are also read by `legacy_id` in `created_at` order, which is how the staff page and the proof read them.
-- **Exactly one current record per source row.** For each `legacy_id`, at most one row across both tables is *current*. That means an offer that is `open` or `claimed`, or a review item that is `open`, `assigned` or `dismissed`. Withdrawn rows are not current, and any number of them may exist.
-  - The database enforces it with a small table, `legacy_access_current` (`legacy_id` primary key, `kind` offer or review, `record_id`). It is written in the same transaction that inserts a current row or withdraws one.
-  - Only a current row is actionable: a claimant sees and accepts only a current open offer, and staff act only on a current review item. Every action re-reads `legacy_access_current` under its row lock.
+  - So a source row's history can be followed from its first record to its current one by `replaced_by`. The same rows are also read by `(legacy_table, legacy_id)` in `created_at` order, which is how the staff page and the proof read them.
+- **Exactly one current record per source row.** For each `(legacy_table, legacy_id)`, at most one row across both tables is *current*. That means an offer that is `open`, `declined` or `claimed`, or a review item that is `open`, `assigned` or `dismissed`. Withdrawn rows are not current, and any number of them may exist.
+  - The database enforces it with a small table, `legacy_access_current` (`(legacy_table, legacy_id)` primary key, `kind` offer or review, `record_id`). Deferred foreign keys connect each live row to its pointer in both directions. Both changes must commit together.
+  - Only a current row is actionable: a claimant sees and accepts only a current open offer, and staff may assign a current open record and dismiss only a current open review. Every action re-reads `legacy_access_current` under its row lock.
 - One person on several companies gives one offer per link, as contacts do today. There is no default company (OR-F3).
-- `store_manager` and `store.store_manager_uuid` for the same store and address give one offer. The pair is reported as `access.storeDuplicate` and kept once.
+- `store_manager` and `store.store_manager_uuid` for the same store and address give one offer. The manager wins first. The pointer contributes only `access.storeDuplicate`. Company duplicate groups are then formed from the retained sources. Repeat the collapse on every refresh, including when a manager changes address or disappears.
 
 ## 3. How an offer becomes a grant (identity)
 
 Access comes from exactly one of two separate records, each with its own path. A name is never used to match, and there is no fuzzy match.
 1. **An offer, by verified address, with an explicit accept (only if D2 allows it).** The person signs in with Universe, and their current Universe address must be verified by Universe itself (`email_verified = true` from OIDC). A `legacy_import` verification does not count. On "Your access", they see each open offer whose `email_hmac` equals the HMAC of their address: the company (and store) and the access it gives. They accept or decline each one, and nothing is granted without the accept.
-   - This is the same proof a native company invitation relies on today (`emailMatches` against the Universe address), so it adds no weaker path.
+   - Claims require `verified`, `source = 'oidc'` and `email = principal_email_key(principals.email)` together. The shared `emailVerifiedSql` permits legacy verification elsewhere and is intentionally unchanged. A decline is current and hidden. Only a source, policy or group change can replace it.
+   - The gateway uses the optional `M4_CONTACT_DIGEST_KEY`. Missing disables the section. Malformed configuration prevents startup. The importer persists a domain-separated key fingerprint. A mismatch suppresses offers and logs `access.digestKeyMismatch`. The M-1 lookup HMAC is unchanged. The source, group, fingerprint and plan use separate labels.
    - It does not join identities on email at import time. The data map forbids that ("no identity joins"), and at import the offer is not tied to anyone.
 2. **A review item, by staff disposition only.** A review item is never shown to, matched for, or claimable by a signed-in person, even one whose verified Universe address equals the legacy address. Staff open the queue on a staff Access page, identify the person outside the system (for example a call to the company's owner), and either:
    - **assign** the item to an existing principal, with an evidence note (what identified them) and a reason; or
    - **dismiss** it, with a reason code.
    This mirrors the M-3 staff link for candidates. The same staff path can also assign an open offer whose owner's Universe address differs from the legacy one.
 
-Both paths write through the existing grant transaction, as the Access page and invitation accept do, and only once D1 and D3 are recorded:
+Staff must pass `mayOpenAccessAdmin`. Assignment also requires `grantCatalogue` for the exact role and scope or `mayManageStoreAccess` for that store. Self-assignment is forbidden. A signed, single-use confirmation binds the request and preview. A change of authority is rechecked under lock.
+
+Both grant paths use one transaction with the existing tree, company and sorted principal lock order. They check the current pointer, record state, account pause, active store, live organization, current decisions and latest import status. A grant already held at the same or wider scope needs only the receipt of acceptance or assignment. A new grant writes all of the following together.
+
 
 - `grants`, or `store_manager_access` for a store offer;
 - `authorization_mutation_audit` and `access_grant_events`, with the reason "legacy access, imported" and the offer or review item id (and, for a staff assignment, the staff principal and the evidence note).
@@ -99,7 +102,7 @@ The offer is set to `claimed`, or the review item to `assigned`, in the same tra
 
 ## 4. Refreshes (M-7) and idempotency
 
-The id map (`legacy_id_maps`) keys each offer and review item by `legacy_id`, with its `digest`. On a later `m4 write`, with the writer held:
+The ledger is `legacy_access_current` plus the keyed source and group digests on each record. `legacy_id_maps` resolves companies and stores only for this step. A contact may already occupy the member link key there. The following transitions run under the M-4 writer lock.
 
 **Open rows are re-derived, never patched.** For every open offer or open review item whose source digest changed, or whose claim policy changed (below), the write runs the §2 rules again on the current legacy row under the **currently recorded** claim policy. The result replaces the open row:
 - the same record, with the same reason and digest: unchanged;
@@ -121,11 +124,11 @@ No refresh ever writes an offer while the policy is `staffOnly`.
 | access turned off (`allow_access` 1 → 0), link or manager row hard-deleted, person deleted, company or store removed | withdrawn (`revoked`, with no `replaced_by`), and the source has no current record, reported | **held**: reported as `stale.legacy_access` |
 
 - A held row is never revoked by the import. The grant may already be in use, and an owner may have changed it since. The write ends `incomplete` (exit 3), the private report names the legacy ids, and promotion is held. This matches the brand-link and person-contact stale checks.
-- Revoking or keeping the grant is an operator disposition (`m4 dispose`, the M-7 disposition design), or an owner or staff action on the Access pages.
-- An open offer or open review item can be withdrawn by the import without a hold, because nobody holds anything through it. A dismissed review item is current: it stays dismissed unless its row changes, in which case it is withdrawn (`changed`) and re-derived like an open one, and its dismissal stays in the history.
+- Owners or staff review an existing grant through Access. The current `m4 dispose` handles only stale candidate contacts. It cannot clear an access hold, and changing a grant alone cannot clear the import discrepancy.
+- An open or declined offer or open review item can be withdrawn by the import without a hold, because nobody holds anything through it. A dismissed review item is current: it stays dismissed unless its row changes, in which case it is withdrawn (`changed`) and re-derived like an open one, and its dismissal stays in the history.
 - A third write on the same rows changes nothing.
 - A change of claim policy re-derives every open row, as above. In effect, `staffOnly` to `offer` withdraws each open `access.staffOnlyPolicy` item (`policy`) and inserts its offer, and `offer` to `staffOnly` withdraws each open offer and inserts its `access.staffOnlyPolicy` item. An `access.unverified` or `access.emailDuplicate` item is re-derived to itself and stays. An assigned item or a claimed offer is not moved, and its grant is not touched.
-- The member half shares its source rows with the importer's coming `stale.company_contact` check (findings 2 and 3). A link whose access turns on is then both stale as a contact and a new offer. The two checks report it independently.
+- The member half shares its source rows with the importer's `stale.company_contact` check (findings 2 and 3). A link whose access turns on is then both stale as a contact and independently mapped for access. The two checks report it independently.
 
 ## 5. Proof (dry run, gate `dryRun`)
 
@@ -147,8 +150,8 @@ No refresh ever writes an offer while the policy is `staffOnly`.
   1. the write makes no offer, and exactly one review item with reason `access.staffOnlyPolicy`; the receipt records the policy;
   2. a second and a third write on the same rows replay to the same single item (same id, same reason, same digest), with no offer and no second item;
   3. that person signs in with the matching Universe-verified address: "Your access" shows nothing, and a direct claim with the item's id is refused (`notFound`);
-  4. a staff assignment before D1 and D3 are recorded refuses (`access.notSignedOff`) and writes nothing; the item stays `open`;
-  5. once D1 and D3 are recorded (in the test, by the fixture's decision rows), the same staff assignment writes the grant with the D1 role, the audit row with the staff principal and evidence, and `assigned`, in one transaction;
+  4. a staff assignment before all three decisions are recorded refuses (`access.notSignedOff`) and writes nothing; the item stays `open`;
+  5. once all three decisions are recorded (in the test, by the fixture's decision rows), the same staff assignment writes the grant with the D1 role, the audit row with the staff principal and evidence, and `assigned`, in one transaction;
   6. setting the policy to `offer` afterwards leaves the assigned item and its grant as they are.
 - A policy switch on an open item, both ways, moves it as §4 says, with nothing left in the other record.
 - **Open-row transitions on refresh** (next to the assigned case in step 5 above, which is held). Each is pinned with the receipt counts, the withdrawn row's reason, and the one row inserted:
@@ -174,7 +177,7 @@ No refresh ever writes an offer while the policy is `staffOnly`.
 - **Unnormalisable address.** A verified legacy address that `normaliseVerifiedEmail` turns to null (a non-ASCII address, and one over 254 characters) gives one `access.unnormalisable` review item with a null `email_hmac`, no offer under either policy, and no throw from `emailDigest`.
 - **Store manager liveness.** A `store_manager` row is live while legacy has it (with its soft-delete or status column, if the schema has one), and a hard delete withdraws its open offer or holds its claimed one; no `contact.deleted` check is applied to it.
 - A staff dismissal leaves no grant, and the item stays dismissed on an unchanged re-run.
-- Before D1 and D3 are recorded, an accept and a staff assignment both refuse (`access.notSignedOff`) and write nothing.
+- Without the complete set of decisions, an accept and a staff assignment both refuse (`access.notSignedOff`) and write nothing.
 - Each §4 row, for an open and a claimed offer, with the exit code, the counts, the offer states and every public table pinned row for row.
 - No receipt or offer row carries an address, name or legacy credential. No outbox row is written.
 - The mutation harness is a renamed copy of the brand delta harness: ownership ledger, quiesce, exit-time retirement and owner token. Each rule above has a mutant killed by its own pinned assertion.
@@ -182,15 +185,12 @@ No refresh ever writes an offer while the policy is `staffOnly`.
 
 ## 6. Open decisions and questions
 
-These are decisions to record, not defaults to build. Nothing that depends on one is implemented until it is recorded on desk #393 and in Linear.
+No migration, environment setting or seed chooses a value. The operator entry `tools/legacy-import/m4 accessdecision` uses the write destination, operator, key, build and single-writer checks. It takes the write settings without an expected plan, plus `M4_ACCESS_DECISION`, `M4_ACCESS_VALUE`, `M4_ACCESS_DESK_URL` (desk #393 comment) and `M4_ACCESS_LINEAR_ID`. The highest revision of each decision is current. D3 must repeat the current D1 value and reference its exact revision. Even changing D1 back requires a fresh D3. D1 and D3 also gate the fixed store grant. An unreadable or missing choice cannot authorize anything.
 
 - **D1. Role for a legacy member.** Undecided. The candidates are `org-owner` with `subtree` (legacy gives a contact with access the whole employer app for their company and its sub-companies) and `recruiter` (fewer rights; an owner promotes them later). Store offers are `store-manager` with `self`, which also needs D3. D1 is decided from the §7 comparison, and the narrowest role that covers what legacy members actually did is preferred.
-- **D2. Verified address as a claim.** Undecided. Is an explicit accept on a Universe-verified address acceptable, given the data map's "no identity joins" rule? The case for it: it is the native invitation's own proof, applied after import, not a join made at import. If it is refused, or until it is recorded, the claim policy is `staffOnly`: no offer is written, every verified row is a review item with reason `access.staffOnlyPolicy`, and only staff grant access, once D1 and D3 are recorded.
+- **D2. Verified address as a claim.** Undecided. Is an explicit accept on a Universe-verified address acceptable, given the data map's "no identity joins" rule? The case for it: it is the native invitation's own proof, applied after import, not a join made at import. If it is refused, or until it is recorded, the claim policy is `staffOnly`: no offer is written, every verified row is a review item with reason `access.staffOnlyPolicy`, and staff may grant access only once D2 is explicit and the other two decisions agree.
 - **D3. Capability sign-off.** See §7. Until it is recorded, no grant is written by either path.
-- **Who builds what.** This proposes:
-   - the access lane: the migration, the offers store, the claim on "Your access", the staff assignment, the grant write and the suite;
-   - the importer lane: the mapper (`m4-access-offers.ts`), the run step, the receipt and report fields, and the `stale.legacy_access` hold.
-- **Before 1 January.** Once D1 to D3 are recorded, offers can be claimed, and review items assigned, as soon as the M-4 write that makes them is promoted, so members can get their access before the switch.
+- **Accepted import.** A claim or assignment requires the singleton `legacy_import_last_write` to be `ok` under a shared row lock in the grant transaction. A later clean full write accepts unchanged records created earlier. An interrupted write stays `started`. An incomplete or refused write blocks every grant. The existing contact-only promotion command has no role in activating offers.
 
 ## 7. Legacy-to-Platform capability comparison (required before any grant)
 
@@ -201,4 +201,4 @@ Before any grant is written, the access lane writes `docs/parity/access/legacy-m
 
 Every "broader" cell is listed, with what it would expose.
 
-Explicit sign-off is required before any role broader than what legacy granted is used: Khalid's, recorded on desk #393 and in Linear. If a role would be broader and no sign-off is given, the narrower role is used, or the item stays with staff. The comparison changes no role or capability: `ROLES`, `GRANT_SCOPES` and the capability map are read, never edited.
+Explicit sign-off is required before any role broader than what legacy granted is used: Khalid's, recorded on desk #393 and in Linear. Without matching sign-off the item stays with staff and cannot be assigned. The comparison changes no role or capability: `ROLES`, `GRANT_SCOPES` and the capability map are read, never edited.
