@@ -83,14 +83,15 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 ## 3. How an offer becomes a grant (identity)
 
 Access comes from exactly one of two separate records, each with its own path. A name is never used to match, and there is no fuzzy match.
-1. **An offer, by verified address, with an explicit accept (only if D2 allows it).** The person signs in with Universe, and their current Universe address must be verified by Universe itself (`email_verified = true` from OIDC). A `legacy_import` verification does not count. On "Your access", they see each open offer whose `email_hmac` equals the HMAC of their address: the company (and store) and the access it gives. They accept or decline each one, and nothing is granted without the accept.
+1. **An offer, by verified address, with an explicit accept (only if D2 allows it).** The person signs in with Universe, and their current Universe address must be verified by Universe itself (`email_verified = true` from OIDC). A `legacy_import` verification does not count. `emailVerifiedSql` accepts any verified source, `legacy_import` included, so the claim checks its own condition: the principal's current address has a verification with `source = 'oidc'`. On "Your access", they see each open offer whose `email_hmac` equals the HMAC of their address: the company (and store) and the access it gives. They accept or decline each one, and nothing is granted without the accept.
+   - The claim compares HMACs, so the gateway needs the same digest key as M-4 (`M4_CONTACT_DIGEST_KEY`), which it does not have today. It gets an optional key of its own, checked at start against the key fingerprint M-4 records, and without it the offer path is off (every row stays with staff).
    - **A decline is kept.** Declining sets the offer to `declined` (with `declined_by` and `declined_at`). A declined offer is current, so `legacy_access_current` still names it, but it is no longer listed on "Your access" and cannot be accepted. An unchanged re-run re-derives it to the same record and leaves it `declined`, so the offer is never recreated. Only a change of its source (a new digest, policy or group, as §4 says) withdraws it (`changed`, `policy` or `group`) and re-derives it. A new offer made that way is a different offer, and the decline stays in the history.
    - This is the same proof a native company invitation relies on today (`emailMatches` against the Universe address), so it adds no weaker path.
    - It does not join identities on email at import time. The data map forbids that ("no identity joins"), and at import the offer is not tied to anyone.
 2. **A review item, by staff disposition only.** A review item is never shown to, matched for, or claimable by a signed-in person, even one whose verified Universe address equals the legacy address. Staff open the queue on a staff Access page, identify the person outside the system (for example a call to the company's owner), and either:
    - **assign** the item to an existing principal, with an evidence note (what identified them) and a reason; or
    - **dismiss** it, with a reason code.
-   This mirrors the M-3 staff link for candidates. The same staff path can also assign an open offer whose owner's Universe address differs from the legacy one.
+   Plain staff can give company roles only at `self` scope, so if D1 is `org-owner` with `subtree`, the assignment is made by an operator admin. This mirrors the M-3 staff link for candidates. The same staff path can also assign an open offer whose owner's Universe address differs from the legacy one.
 
 Both paths write through the existing grant transaction, as the Access page and invitation accept do, and only once D1 and D3 are recorded:
 
@@ -103,7 +104,7 @@ The offer is set to `claimed`, or the review item to `assigned`, in the same tra
 
 ## 4. Refreshes (M-7) and idempotency
 
-The id map (`legacy_id_maps`) keys each offer and review item by `(legacy_table, legacy_id)`, with its `digest`. On a later `m4 write`, with the writer held:
+Offers and review items are **not** in the id map. `legacy_id_maps` has primary key `(legacy_table, legacy_id)`, and `company_contact` ids already map to contacts there, so a link whose access goes 0 → 1 would collide with an offer keyed the same way. Instead, each source row's current record is found through `legacy_access_current` by `(legacy_table, legacy_id)`, and its change is detected by the record's own `digest`. On a later `m4 write`, with the writer held:
 
 **Open rows are re-derived, never patched.** For every open offer or open review item whose source digest changed, or whose claim policy changed (below), the write runs the §2 rules again on the current legacy row under the **currently recorded** claim policy. The result replaces the open row:
 - the same record, with the same reason and digest: unchanged;
@@ -198,7 +199,7 @@ These are decisions to record, not defaults to build. Nothing that depends on on
 - **Who builds what.** This proposes:
    - the access lane: the migration, the offers store, the claim on "Your access", the staff assignment, the grant write and the suite;
    - the importer lane: the mapper (`m4-access-offers.ts`), the run step, the receipt and report fields, and the `stale.legacy_access` hold.
-- **Before 1 January.** Once D1 to D3 are recorded, offers can be claimed, and review items assigned, as soon as the M-4 write that makes them is promoted, so members can get their access before the switch.
+- **Before 1 January.** Once D1 to D3 are recorded, offers can be claimed, and review items assigned, as soon as the latest M-4 write that made them completed `ok` (`legacy_import_last_write`). Promotion walks only linked people, so it cannot gate this, and the claim and the staff assignment check that status instead, so members can get their access before the switch.
 
 ## 7. Legacy-to-Platform capability comparison (required before any grant)
 
