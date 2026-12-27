@@ -24,6 +24,10 @@ interface Previous {
   group_digest: string | null;
   org_id: string;
   store_id: string | null;
+  /** An open offer past its expires_at (0415). Always false for a review item. */
+  expired: boolean;
+  /** A review item's reason; null for an offer. */
+  reason: string | null;
 }
 type Placement = LegacyAccessRow & { orgId: string; storeId: string | null };
 const sourceKey = (table: string, id: string) => table + ":" + id;
@@ -64,7 +68,8 @@ async function heads(client: pg.PoolClient) {
   const previous = new Map<string, Previous>();
   await client.query("SELECT record_id FROM legacy_access_current ORDER BY record_id FOR UPDATE");
   for (const kind of ["offer", "review"] as const) {
-    const { rows } = await client.query<Previous>(`SELECT legacy_table,legacy_id,id,state,digest,group_digest,org_id,store_id
+    const extra = kind === "offer" ? "(state='open' AND expires_at <= clock_timestamp()) AS expired, NULL::text AS reason" : "false AS expired, reason";
+    const { rows } = await client.query<Previous>(`SELECT legacy_table,legacy_id,id,state,digest,group_digest,org_id,store_id,${extra}
       FROM ${tableFor(kind)} WHERE replaced_by IS NULL ORDER BY id FOR UPDATE`);
     for (const row of rows) {
       const id = sourceKey(row.legacy_table, row.legacy_id);
@@ -103,6 +108,7 @@ function withdrawal(current: Previous | undefined, row: Placement | undefined, g
     return "revoked";
   }
   if (current.digest !== row.digest || current.org_id !== row.orgId || current.store_id !== row.storeId) return "changed";
+  if (current.kind === "offer" && current.expired && reason === "access.offerExpired") return "expired";
   if (group !== current.group_digest) return "group";
   return current.kind !== (reason ? "review" : "offer") ? "policy" : null;
 }
@@ -144,8 +150,12 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       const group = row ? digests.get(groupOf(row)) ?? null : null;
       const duplicate = row && (groups.get(groupOf(row))?.length ?? 0) > 1;
       // A pointer-only source is a staff item under every policy, before the duplicate rule.
-      const reason = !row ? null : !row.emailHmac || row.reason === "access.pointerOnly" ? row.reason : duplicate ? "access.emailDuplicate"
+      const derived = !row ? null : !row.emailHmac || row.reason === "access.pointerOnly" ? row.reason : duplicate ? "access.emailDuplicate"
         : policy === "offer" ? null : "access.staffOnlyPolicy";
+      // An offer left unclaimed past expires_at goes to staff, and stays there while its source is unchanged:
+      // only new legacy evidence (a changed source row) can make a fresh offer.
+      const sameSource = current && row && current.digest === row.digest && current.org_id === row.orgId && current.store_id === row.storeId;
+      const reason = derived === null && sameSource && (current.expired || current.reason === "access.offerExpired") ? "access.offerExpired" : derived;
       const cause = withdrawal(current, row, group, reason, collapsed, unknown);
       if (current?.state === "claimed" || current?.state === "assigned") {
         if (cause && cause !== "policy") stale.push(current.legacy_id);
