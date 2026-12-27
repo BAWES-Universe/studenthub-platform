@@ -1,6 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
+import { createHash, randomBytes } from "node:crypto";
 
 /**
  * For a runner started by a supervisor such as comms-close-control.mjs: the exact database name the supervisor picked
@@ -32,7 +33,7 @@ export function supervisedRunDatabase(env: NodeJS.ProcessEnv = process.env): [gi
  * steps in the evidence notes. A handover whose server was never bound (`server: null`) is never honoured
  * automatically.
  */
-export interface RunDatabaseRecord { readonly database: string; readonly createdAt: string; readonly dropped?: boolean; readonly handoff?: boolean; readonly server?: string | null }
+export interface RunDatabaseRecord { readonly database: string; readonly createdAt: string; readonly dropped?: boolean; readonly handoff?: boolean; readonly server?: string | null; readonly owner?: string }
 
 /** How a run's database ended. Only "none", "dropped", "dropped-late" and "verified-absent" prove nothing is left. */
 export type RunDatabaseSettlement =
@@ -83,13 +84,29 @@ async function identityOn(client: { query: pg.Client["query"] }): Promise<string
   return row.id;
 }
 
+/** What a run binds to its record right after the CREATE: the creating server, and the secret that proves it created it. */
+export interface FixtureBinding { readonly server: string; readonly owner: string }
+
+const ownerMark = (owner: string) => `comms-browser-run sha256:${createHash("sha256").update(owner).digest("hex")}`;
+
 /**
- * The identity of the server that holds the run's own database, read on the fixture's own pool (a session on that very
- * database, so on the server that created it). Pass it to the record's bindServer right after the fixture is created.
+ * Binds the run's own database, on one session of the fixture's own pool (on that very database, so on the server that
+ * created it): it reads the server's identity, and stamps the database with the hash of a fresh secret
+ * (`COMMENT ON DATABASE`). Only the run holds the secret, in its record; anyone can read the hash, but nobody can turn
+ * it back into the secret. Recovery drops a handed-over database only when its record's secret hashes to the stamp the
+ * database carries, so a record written by anyone else cannot make a run drop a database it did not create.
+ * Pass the result to the record's bindServer right after the fixture is created.
  */
-export async function fixtureServer(pool: pg.Pool): Promise<string> {
+export async function fixtureServer(pool: pg.Pool): Promise<FixtureBinding> {
   const client = await pool.connect();
-  try { return await identityOn(client); } finally { client.release(); }
+  try {
+    const server = await identityOn(client);
+    const owner = randomBytes(32).toString("hex");
+    const { rows: [row] } = await client.query<{ name: string }>("SELECT current_database() AS name");
+    if (!row || !NAME.test(row.name)) throw new Error("the fixture's database name is not valid");
+    await client.query(`COMMENT ON DATABASE "${row.name}" IS '${ownerMark(owner)}'`);
+    return { server, owner };
+  } finally { client.release(); }
 }
 
 /** Reads the server's identity on `client` and refuses unless it is `expected`: a changed or unknown server proves nothing. */
@@ -134,13 +151,19 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
     if (!NAME.test(name) || !name.startsWith(`${prefix}run_`)) continue; // the runners' label is "run"
     // A handover belongs to the server that created its database. Without a recorded identity it is left for a person.
     if (typeof record.server !== "string" || !SERVER.test(record.server)) continue;
-    const server = record.server;
+    // And to its creator: the secret that hashes to the stamp the run put on its database. Without it, left for a person.
+    if (typeof record.owner !== "string" || !/^[0-9a-f]{64}$/.test(record.owner)) continue;
+    const server = record.server, mark = ownerMark(record.owner);
     let elsewhere = false;
     try {
       await adminSession(base, async (client) => {
         // The identity is rechecked on the very connection that drops: an endpoint that now reaches another server
         // leaves the record and that server alone.
         if ((await identityOn(client)) !== server) { elsewhere = true; return; }
+        // On the same connection: the database must carry this record's creator stamp. The comment is read and the drop
+        // made on one session, and FORCE ends every other session first.
+        const { rows: [stamp] } = await client.query<{ mark: string | null }>("SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1", [name]);
+        if (stamp && stamp.mark !== mark) { elsewhere = true; return; }
         await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", [name]);
         await client.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
         if ((await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [name])).rowCount) throw new Error("it still exists after the drop");
@@ -200,11 +223,12 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
      * Records the identity of the server that created the run's database (fixtureServer, on the fixture's own pool),
      * right after the CREATE. Every later check and recovery compares against it; a record without it is never trusted.
      */
-    bindServer(server: string): void {
+    bindServer({ server, owner }: FixtureBinding): void {
       if (!record) throw new Error("run database record: bindServer before the CREATE committed");
       if (!SERVER.test(server)) throw new Error("run database record: bad server identity");
+      if (!/^[0-9a-f]{64}$/.test(owner)) throw new Error("run database record: bad owner secret");
       if (record.server !== undefined) throw new Error("run database record: the server is already bound");
-      record = { ...record, server };
+      record = { ...record, server, owner };
       write({ ...record, dropped });
     },
     get server(): string | undefined { return record?.server ?? undefined; },
@@ -242,6 +266,9 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
             if (await bounded(absent(database, record.server ?? undefined), Math.max(10_000, deadline - Date.now()), "the catalog check")) { dropped = true; outcome = { state: "verified-absent", database }; }
             else outcome = { state: "handed-over", database, reason: `${why}; the database still exists` };
           } catch (error) { outcome = { state: "handed-over", database, reason: `${why}; the catalog check failed: ${reason(error)}` }; }
+          // The drop in flight may have finished while the catalog check ran or closed its session: that is proof too.
+          // (The run still fails: its drop step already ran past the cleanup bound.)
+          if (dropped && outcome.state === "handed-over") outcome = { state: "dropped-late", database };
         }
       }
       handoff = outcome.state === "handed-over";

@@ -65,12 +65,12 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
   const never = () => new Promise<void>(() => {});
   const later = (ms: number) => () => new Promise<void>((resolve) => setTimeout(resolve, ms));
-  const SERVER = "7720037829725451721";
+  const SERVER = "7720037829725451721", OWNER = "ab".repeat(32);
   const asked: Array<string | undefined> = [];
   const settled = async (tag: string, drop: (() => Promise<void>) | undefined, absent: (name: string, server: string | undefined) => Promise<boolean>, waitMs = 200, bind = true) => {
     const record = recordedRunDatabase(output, tag, {});
     record.onCreated(`comms_x_run_${tag}`);
-    if (bind) record.bindServer(SERVER);
+    if (bind) record.bindServer({ server: SERVER, owner: OWNER });
     if (drop) {
       const step = record.dropStep(drop);
       // The cleanup's own bound ends its wait first; the drop stays in flight.
@@ -107,12 +107,27 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   assert.deepEqual([unbound.outcome.state, unbound.saved.dropped, unbound.saved.handoff, unbound.saved.server], ["handed-over", false, true, null], "without a bound server nothing is proved, and the handover says server null");
 
   const binding = recordedRunDatabase(output, "b1", {});
-  assert.throws(() => binding.bindServer(SERVER), /before the CREATE committed/);
+  assert.throws(() => binding.bindServer({ server: SERVER, owner: OWNER }), /before the CREATE committed/);
   binding.onCreated("comms_x_run_b1");
-  assert.throws(() => binding.bindServer("not-a-server"), /bad server identity/);
-  binding.bindServer(SERVER);
-  assert.equal(read(binding.file).server, SERVER, "the server is written into the record at once");
-  assert.throws(() => binding.bindServer("1"), /already bound/, "a bound server can never be changed");
+  assert.throws(() => binding.bindServer({ server: "not-a-server", owner: OWNER }), /bad server identity/);
+  assert.throws(() => binding.bindServer({ server: SERVER, owner: "short" }), /bad owner secret/);
+  binding.bindServer({ server: SERVER, owner: OWNER });
+  assert.deepEqual([read(binding.file).server, read(binding.file).owner], [SERVER, OWNER], "the server and the creator's secret are written into the record at once");
+  assert.throws(() => binding.bindServer({ server: "1", owner: OWNER }), /already bound/, "a bound server can never be changed");
+
+  // The drop in flight finishes while the catalog check is still closing its session: that is proof, not a handover.
+  const racing = async (tag: string, answer: (resolve: (value: boolean) => void, reject: (error: Error) => void) => void) => {
+    const record = recordedRunDatabase(output, tag, {});
+    record.onCreated(`comms_x_run_${tag}`);
+    record.bindServer({ server: SERVER, owner: OWNER });
+    void record.dropStep(later(60))().catch(() => undefined);
+    const outcome = await record.settle(20, () => new Promise<boolean>((resolve, reject) => setTimeout(() => answer(resolve, reject), 120)));
+    return { outcome, saved: read(record.file) };
+  };
+  const finishedDuringCheck = await racing("r1", (resolve) => resolve(false));
+  assert.deepEqual([finishedDuringCheck.outcome.state, finishedDuringCheck.saved.dropped, finishedDuringCheck.saved.handoff], ["dropped-late", true, undefined], "a drop that finishes during the catalog check is proved");
+  const finishedDuringFailedCheck = await racing("r2", (_resolve, reject) => reject(new Error("terminating connection")));
+  assert.deepEqual([finishedDuringFailedCheck.outcome.state, finishedDuringFailedCheck.saved.dropped], ["dropped-late", true], "also when the catalog check itself fails");
 
   const unstarted = await settled("u1", undefined, async () => false);
   assert.match(unstarted.outcome.state === "handed-over" ? unstarted.outcome.reason : "", /^the drop never started/);

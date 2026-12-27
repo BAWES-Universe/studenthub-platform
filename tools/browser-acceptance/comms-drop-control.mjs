@@ -31,7 +31,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -53,6 +53,10 @@ const RUNNERS = {
 const chosen = process.argv.slice(2).length ? process.argv.slice(2) : ["list-exports"];
 for (const name of chosen) assert.ok(Object.hasOwn(RUNNERS, name), `unknown runner ${name}`);
 const DEADLINE_MS = 600_000;
+// A check of the control itself: COMMS_DROP_CONTROL_SIGNAL_AT=decoy-connect makes it send itself a SIGTERM the moment
+// the first decoy's connection opens, to prove a signal there leaves nothing behind.
+let SIGNAL_AT = process.env.COMMS_DROP_CONTROL_SIGNAL_AT;
+assert.ok(SIGNAL_AT === undefined || SIGNAL_AT === "decoy-connect", "COMMS_DROP_CONTROL_SIGNAL_AT is decoy-connect");
 
 const root = process.cwd();
 const output = path.resolve(process.env.COMMS_DROP_CONTROL_ARTIFACTS || "artifacts/comms-drop-control");
@@ -100,7 +104,12 @@ const records = (folder, prefix) => {
 };
 const cleanupFor = (folder, prefix) => onceCleanup({
   processes: reap,
-  database: async () => { for (const record of records(folder, prefix)) await dropRunDatabase(record.database); },
+  database: async () => {
+    // Every decoy setup still running settles first (each is bounded by its client's timeouts), so its database is
+    // recorded before the records are read.
+    await Promise.allSettled([...decoysInFlight]);
+    for (const record of records(folder, prefix)) await dropRunDatabase(record.database);
+  },
 }, 60_000);
 
 // A SIGINT or SIGTERM stops the current run through its cleanup, as in comms-close-control.mjs; nothing new starts.
@@ -121,17 +130,38 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
 const stopped = () => new Promise(() => {});
 // A real database of the runner's prefix, created by this control, with a handover record that names another server
 // (`server: "1"`) or no server at all (`undefined`).
-const decoy = async (folder, prefix, server) => {
-  const database = `${prefix}run_decoy_${randomBytes(6).toString("hex")}`;
-  const record = { database, createdAt: new Date().toISOString(), dropped: false, handoff: true, ...(server === undefined ? {} : { server }) };
-  const file = `run-database-decoy${randomBytes(4).toString("hex")}.json`;
-  writeFileSync(path.join(folder, file), JSON.stringify(record) + "\n", { flag: "wx" }); // recorded first, so the cleanup owns it
-  const maintenance = new URL(base); maintenance.pathname = "/postgres";
-  const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
-  client.on("error", () => undefined);
-  await client.connect();
-  try { await client.query(`CREATE DATABASE "${database}"`); } finally { await client.end().catch(() => undefined); }
-  return { database, file, text: readFileSync(path.join(folder, file), "utf8") };
+// Decoy setups in flight: the cleanup waits for every one to settle before it reads the records, and no new one starts
+// once stopping is set, so a database a setup creates is always among the records the cleanup drops.
+const decoysInFlight = new Set();
+const stoppingNow = () => new Error("stopping: no new decoy is set up");
+// A real database of the runner's prefix, created by this control and stamped with the hash of a secret, as a run
+// stamps its own (run-database.ts). Its handover record varies one thing at a time: `server` ("1" for another server,
+// undefined for none) and `owner` (the stamp's own secret, or "forged": a secret that does not hash to the stamp).
+const decoy = (folder, prefix, server, owner = "own") => {
+  if (stopping) return Promise.reject(stoppingNow());
+  const setup = (async () => {
+    const database = `${prefix}run_decoy_${randomBytes(6).toString("hex")}`;
+    const secret = randomBytes(32).toString("hex"), recorded = owner === "own" ? secret : randomBytes(32).toString("hex");
+    const record = { database, createdAt: new Date().toISOString(), dropped: false, handoff: true, ...(server === undefined ? {} : { server }), owner: recorded };
+    const file = `run-database-decoy${randomBytes(4).toString("hex")}.json`;
+    writeFileSync(path.join(folder, file), JSON.stringify(record) + "\n", { flag: "wx" }); // recorded first, so the cleanup owns it
+    const maintenance = new URL(base); maintenance.pathname = "/postgres";
+    const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+    client.on("error", () => undefined);
+    try {
+      await client.connect();
+      if (SIGNAL_AT === "decoy-connect") { SIGNAL_AT = undefined; process.kill(process.pid, "SIGTERM"); for (let i = 0; i < 200 && !stopping; i++) await new Promise((resolve) => setTimeout(resolve, 10)); }
+      if (stopping) { // a signal during the connect: create nothing
+        process.stdout.write(`Comms drop control: decoy setup stopped before its CREATE (${database})\n`);
+        throw stoppingNow();
+      }
+      await client.query(`CREATE DATABASE "${database}"`);
+      await client.query(`COMMENT ON DATABASE "${database}" IS 'comms-browser-run sha256:${createHash("sha256").update(secret).digest("hex")}'`);
+    } finally { await client.end().catch(() => undefined); }
+    return { database, file, text: readFileSync(path.join(folder, file), "utf8") };
+  })();
+  decoysInFlight.add(setup);
+  return setup.finally(() => decoysInFlight.delete(setup));
 };
 
 const direct = async (name, folder, extra, preloaded) => {
@@ -194,6 +224,8 @@ const control = async (name) => {
     // Identity missing or changed on the record: decoys that only a person may resolve.
     const changed = await decoy(folder, prefix, "1");
     const missing = await decoy(folder, prefix, undefined);
+    // Proof of creation missing: this server, but a secret that does not hash to the database's stamp.
+    const forged = await decoy(folder, prefix, real, "forged");
     // The catalog check itself refuses without the creating server, or on another one.
     await assert.rejects(databaseAbsent(base, missing.database, undefined), /server identity is missing/, `${name}: no identity, no proof`);
     await assert.rejects(databaseAbsent(base, missing.database, "1"), /reaches server [0-9]+, not 1/, `${name}: another identity, no proof`);
@@ -215,12 +247,12 @@ const control = async (name) => {
       assert.equal(log.filter((entry) => entry.client === client && entry.sql.startsWith("DROP DATABASE")).length, 1, `${name}: one connection per honoured drop`);
       assert.equal(await databaseAbsent(base, database, real), true, `${name}: ${database} is gone`);
     }
-    for (const kept of [changed, missing]) {
+    for (const kept of [changed, missing, forged]) {
       assert.equal(log.some((entry) => entry.sql.includes(kept.database) || entry.values.includes(kept.database)), false, `${name}: nothing was run against the decoy ${kept.database}`);
       assert.equal(await databaseAbsent(base, kept.database, real), false, `${name}: the decoy ${kept.database} is left in place`);
       assert.equal(readFileSync(path.join(folder, kept.file), "utf8"), kept.text, `${name}: the decoy's record is untouched`);
     }
-    const after = records(folder, prefix).filter((record) => record.database !== changed.database && record.database !== missing.database);
+    const after = records(folder, prefix).filter((record) => ![changed, missing, forged].some((kept) => kept.database === record.database));
     assert.equal(after.length, 4, `${name}: four records, one per run`);
     assert.deepEqual(after.map((record) => record.dropped), [true, true, true, true], `${name}: every run's record now says dropped`);
     for (const record of after) assert.equal(await databaseAbsent(base, record.database, real), true, `${name}: ${record.database} is gone`);
