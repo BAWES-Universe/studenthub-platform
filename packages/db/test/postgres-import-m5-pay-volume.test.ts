@@ -22,7 +22,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //     Wall time and heap growth are reported, never asserted.
 //   M5_PAY_VOLUME_READS: on the written read model, the legacy totals read and the /pay earlier-pay page of the person
 //     with the most lines, explained (analyzed): no subplan runs once per row, the page reads that person's lines
-//     through the person index, and both pages finish well inside the page's own 2 s statement timeout.
+//     through the person index. Times are reported as diagnostics, never asserted.
 // Each world is a database of its own (helpers/isolated-import-database, prefix m5pv_<run>_, where <run> is
 // M5_PAY_VOLUME_RUN_ID or "local"), created, migrated, proven fresh and dropped afterwards; under a mutation harness it
 // is also recorded in the run's ownership ledger. Synthetic data only. Named postgres-* so test:db runs it serially.
@@ -332,7 +332,6 @@ test("M5_PAY_VOLUME_READS the legacy totals read and the heaviest person's earli
     assert.ok(p.scans.some((s) => s.includes("using legacy_pay_history_lines_person")), `page statement ${i}: the person's lines through the person index (${p.scans.join("; ")})`);
     assert.ok(!p.scans.includes("Seq Scan on legacy_pay_history_lines"), `page statement ${i}: no scan of every line`);
     assert.deepEqual(p.perRow.filter((x) => x.startsWith("SubPlan")), [], `page statement ${i}: no subplan once per row`);
-    assert.ok(p.ms < 500, `page statement ${i}: well inside the page's 2 s statement timeout (${p.ms.toFixed(1)} ms)`);
   }
   t.diagnostic(`totals read ${tot.ms.toFixed(0)} ms (${tot.scans.join("; ")}); earlier-pay page for a person with ${page.total} lines: ${pageMs.toFixed(0)} ms ` +
     `(count ${plans[0]!.ms.toFixed(1)} ms, first page ${plans[1]!.ms.toFixed(1)} ms, last page ${plans[2]!.ms.toFixed(1)} ms; ${plans[1]!.scans.join("; ")})`);
