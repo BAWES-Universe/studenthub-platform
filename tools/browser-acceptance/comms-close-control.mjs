@@ -53,6 +53,12 @@ const RUNNERS = {
 };
 // The controls: the preload each loads and what it requires of the run's evidence. The context close control applies to
 // every runner; the failure-page cookie control only to the error pages runner.
+// The cases that did not pass, with the first line of each error, for a failure message the CI log shows on its own
+// (the run's evidence is uploaded too, but the log is what a reader without the artifact sees).
+const notPassed = (evidence) => {
+  const failed = evidence.cases.filter((c) => c.status !== "PASS");
+  return failed.length ? ` (not passed: ${failed.map((c) => `${c.name} ${c.status}${c.error ? `: ${String(c.error).split("\n")[0].slice(0, 200)}` : ""}`).join("; ")})` : "";
+};
 const CONTROLS = {
   "context-close": {
     preload: "context-close-rejects.mjs",
@@ -63,7 +69,7 @@ const CONTROLS = {
       assert.equal(evidence.valid, false, `${name}: the run is invalid`);
       assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
       assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: synthetic context close failure$/, `${name}: the cleanup failure names the context close`);
-      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
+      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone${notPassed(evidence)}`);
       assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
       assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
     },
@@ -81,7 +87,7 @@ const CONTROLS = {
       assert.equal(evidence.valid, false, `${name}: the run is invalid`);
       assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
       assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: the close did not finish within 1 s$/, `${name}: the cleanup failure names the bounded close`);
-      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
+      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone${notPassed(evidence)}`);
       assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were asked to close`);
       assert.equal(state.browserClosed, true, `${name}: the browser still closed, after the hung closes`);
     },
