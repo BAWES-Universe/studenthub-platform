@@ -6,6 +6,7 @@ export { PostgresAccessGrantsStore } from "./postgres-access-grants-store.js";
 export { PostgresAccessInvitationsStore } from "./postgres-access-invitations-store.js";
 export { PostgresAccessContactsStore } from "./postgres-access-contacts-store.js";
 export { PostgresAccessStoreManagersStore } from "./postgres-access-store-managers-store.js";
+export { PostgresEmployerPlacementStore } from "./postgres-employer-placement-store.js";
 export { PostgresAccessPausesStore } from "./postgres-access-pauses-store.js";
 export { PostgresAccessAbuseStore } from "./postgres-access-abuse-store.js";
 export { PostgresAccessStaffViewsStore } from "./postgres-access-staff-views-store.js";

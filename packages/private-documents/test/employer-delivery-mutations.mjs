@@ -15,6 +15,7 @@ const mutations=[
  ['identity-always','EMPLOYERDOC_IDENTITY','return port.mayIdentify ? port.mayIdentify(viewer, subject, requestId) : false;','return true;'],
  ['identity-no-port-open','EMPLOYERDOC_IDENTITY','port.mayIdentify(viewer, subject, requestId) : false;','port.mayIdentify(viewer, subject, requestId) : true;'],
  ['identity-issue-unchecked','EMPLOYERDOC_IDENTITY','if (IDENTITY_TYPES.has(type) && !identity)','if (false)'],
+ ['identity-throw-denies-all','EMPLOYERDOC_IDENTITY','catch {\n            return false;\n        }','catch (error) {\n            throw error;\n        }'],
  ['identity-deliver-unchecked','EMPLOYERDOC_IDENTITY','if (IDENTITY_TYPES.has(type) && !await this.identified(viewer, subject, requestId))','if (false)'],
  ['no-audit-fail','EMPLOYERDOC_AUDIT','catch {\n                    return unavailable();\n                } // EMPLOYERDOC_MUTANT_AUDIT','catch { }'],
 ];

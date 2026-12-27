@@ -69,18 +69,28 @@ test("REC5_HTTP_DELIVERY the delivery path answers bytes only for a valid link a
   assert.equal((await call(createRecruitEmployerView({ sessions, store, now }), "/recruit/documents/delivery?t=ok")).status, 404, "no documents store, no bytes");
 });
 
-test("REC5_IDENTITY civil ID sight needs a placement through the request, or operator staff", async () => {
+test("REC5_IDENTITY civil ID sight needs a current Work assignment at the request's company, or operator staff", async () => {
   const rows: Record<string, { stage: string | null; invitation_status: string | null; staff: boolean }> = {
     suggested: { stage: "suggested", invitation_status: null, staff: false }, offered: { stage: "offered", invitation_status: null, staff: false },
     invited: { stage: null, invitation_status: "accepted", staff: false }, placed: { stage: "placed", invitation_status: null, staff: false },
+    imported: { stage: "suggested", invitation_status: null, staff: false }, ended: { stage: "placed", invitation_status: null, staff: false },
     withdrawn: { stage: "withdrawn", invitation_status: null, staff: false }, staff: { stage: "suggested", invitation_status: null, staff: true },
   };
   const s: RecruitEmployerViewStore = {
     person: async (_viewer, r, who) => r === REQ && rows[who] ? { person: { ...base, principal_id: who }, records: [], link: { stage: rows[who]!.stage, invitation_status: rows[who]!.invitation_status }, staff: rows[who]!.staff } : null,
     recordEmployerDocumentView: async () => {},
   };
-  const seen: Record<string, [boolean, boolean]> = {};
-  for (const who of [...Object.keys(rows), "unknown"]) seen[who] = [await employerSight(s, "owner", who, REQ), await employerIdentitySight(s, "owner", who, REQ)];
-  assert.deepEqual(seen, { suggested: [true, false], offered: [true, false], invited: [true, false], placed: [true, true], withdrawn: [false, false], staff: [true, true], unknown: [false, false] },
-    "photo and CV through any live link; civil ID images only once placed (decision SHU-200)");
+  // Who works for the request's company now, as Work records it: an imported worker whose card is only a suggestion
+  // counts, a placed card whose assignment ended does not, and neither does a withdrawn link.
+  const working = new Set(["placed", "imported", "withdrawn"]);
+  const asked: string[] = [];
+  const placement = { placedThrough: async (who: string, r: string) => { asked.push(who); return r === REQ && working.has(who); } };
+  const seen: Record<string, [boolean, boolean, boolean]> = {};
+  for (const who of [...Object.keys(rows), "unknown"]) {
+    seen[who] = [await employerSight(s, "owner", who, REQ), await employerIdentitySight(s, placement, "owner", who, REQ), await employerIdentitySight(s, undefined, "owner", who, REQ)];
+  }
+  assert.deepEqual(seen, { suggested: [true, false, false], offered: [true, false, false], invited: [true, false, false], placed: [true, true, false],
+    imported: [true, true, false], ended: [true, false, false], withdrawn: [false, false, false], staff: [true, true, true], unknown: [false, false, false] },
+    "photo and CV through any live link; civil ID images only while working for the company (decision SHU-200); no placement port, staff only");
+  assert.equal(asked.includes("unknown"), false, "no placement read for a person the reader cannot see");
 });
