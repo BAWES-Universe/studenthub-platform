@@ -4,8 +4,8 @@ import { CANDIDATE_DOCUMENT_TYPES, type CandidateDocumentType } from './lifecycl
 import { CandidateDocuments, LifecycleError } from './candidate-lifecycle.js';
 
 // Recruit R5 (decision SHU-200): a company sees the CV and photo of people suggested
-// to, invited to or working through its requests, and their civil-ID images only once
-// placed through the request (legacy showed identity documents only for its own workers), but only through links that are issued per viewer, expire, are signed,
+// to, invited to or working through its requests, and their civil-ID images only while
+// they work for the company (legacy showed identity documents only for its own workers), but only through links that are issued per viewer, expire, are signed,
 // re-check sight on delivery and are audited both when issued and when opened.
 // Sight and audit are ports owned by the recruit area. Additive beside StaffDocuments.
 
@@ -16,8 +16,8 @@ export interface EmployerSightPort {
   /** True while the viewer may see the subject through the request (company reader, store manager or operator staff, with a live link). */
   maySee(viewerPrincipalId: string, subjectPrincipalId: string, requestId: string): Promise<boolean>;
   /**
-   * True while the viewer may also see the subject's civil ID images: operator staff, or the subject is placed
-   * through the request. Absent means never (decision SHU-200: identity documents only for a company's own workers).
+   * True while the viewer may also see the subject's civil ID images: operator staff, or the subject currently
+   * works for the request's company. Absent means never (decision SHU-200: identity documents only for a company's own workers).
    */
   mayIdentify?(viewerPrincipalId: string, subjectPrincipalId: string, requestId: string): Promise<boolean>;
 }
@@ -66,6 +66,11 @@ export class EmployerDocuments {
     return port.mayIdentify ? port.mayIdentify(viewer, subject, requestId) : false;
   }
 
+  /** At issue, an identity check that fails withholds only the civil ID images: the CV and photo links still issue. */
+  private async identifiedOrNot(viewer: string, subject: string, requestId: string): Promise<boolean> {
+    try { return await this.identified(viewer, subject, requestId); } catch { return false; }
+  }
+
   private rows(state: DocumentState, subject: string) {
     return state.documents.filter(row => row.scope.orgId === this.options.documents.options.orgId && row.scope.personId === subject && types.has(row.type));
   }
@@ -78,7 +83,7 @@ export class EmployerDocuments {
   /** One link per document on file, each audited before it is returned. */
   async links(credential: unknown, subject: string, requestId: string): Promise<Array<{ type: CandidateDocumentType; url: string; expiresAt: number }>> {
     const viewer = await this.viewer(credential, subject, requestId);
-    const identity = await this.identified(viewer, subject, requestId);
+    const identity = await this.identifiedOrNot(viewer, subject, requestId);
     return this.read(subject, async state => {
       const out: Array<{ type: CandidateDocumentType; url: string; expiresAt: number }> = [];
       for (const type of CANDIDATE_DOCUMENT_TYPES) {

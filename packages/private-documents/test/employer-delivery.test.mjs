@@ -81,14 +81,14 @@ test('EMPLOYERDOC_AUDIT every issue and delivery is recorded with the request; a
  await assert.rejects(broken.service.links(broken.credentials.owner,'subject',REQ),e=>e?.code==='unavailable');
 });
 
-test('EMPLOYERDOC_IDENTITY civil ID images only once placed through the request, checked again on delivery',async()=>{
+test('EMPLOYERDOC_IDENTITY civil ID images only while the person works for the company, checked again on delivery',async()=>{
  const f=await rig({civil:true});
  const types=async()=>(await f.service.links(f.credentials.owner,'subject',REQ)).map(l=>l.type);
  assert.deepEqual(await types(),['personal-photo','resume'],'before placement: photo and CV only (decision SHU-200)');
  assert.deepEqual(f.events.map(e=>e.documentType),['personal-photo','resume'],'nothing issued or audited for civil ID images');
  f.placed.add(`owner|subject|${REQ}`);
  const links=await f.service.links(f.credentials.owner,'subject',REQ);
- assert.deepEqual(links.map(l=>l.type),['personal-photo','resume','civil-id-front','civil-id-back'],'placed through the request');
+ assert.deepEqual(links.map(l=>l.type),['personal-photo','resume','civil-id-front','civil-id-back'],'working for the request\'s company');
  assert.deepEqual((await f.service.deliver(f.credentials.owner,links[2].url)).bytes,f.civilFront);
  f.placed.delete(`owner|subject|${REQ}`);
  await assert.rejects(f.service.deliver(f.credentials.owner,links[3].url),e=>e?.code==='denied','identity sight withdrawn after issue');
@@ -96,6 +96,10 @@ test('EMPLOYERDOC_IDENTITY civil ID images only once placed through the request,
  for(const identify of [false,async()=>{throw Error('down');}]){
   const g=await rig({civil:true,identify});
   if(identify===false)assert.deepEqual((await g.service.links(g.credentials.owner,'subject',REQ)).map(l=>l.type),['personal-photo','resume'],'no identity port: never');
-  else await assert.rejects(g.service.links(g.credentials.owner,'subject',REQ),/down/,'a failing identity check issues nothing');
+  else {
+   // A failing identity check withholds only the civil ID images: the photo and CV links still issue, and are audited.
+   assert.deepEqual((await g.service.links(g.credentials.owner,'subject',REQ)).map(l=>l.type),['personal-photo','resume'],'a failing identity check withholds civil ID images only');
+   assert.deepEqual(g.events.map(e=>e.documentType),['personal-photo','resume'],'and nothing is audited for them');
+  }
  }
 });
