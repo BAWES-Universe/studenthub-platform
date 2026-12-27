@@ -56,5 +56,5 @@ link locks for the whole call, so staff link changes wait the whole 35 s.
 Reproduced outside the suite on a bare schema (4,000 transfers of 12 lines): analyzed while empty, 0.8 to 7.2 ms per
 insert with savepoints and 0.7 to 3.3 ms without; not analyzed, flat at about 0.5 ms; with `force_custom_plan`, flat.
 
-The suite reports these numbers as diagnostics and asserts none of them. Once the importer fixes it, a pin bounding
-the transfers' sequential-scan rows is ready to land (folder `invoices-lane/pay-history-volume/pin/`).
+The suite now pins the fix: rows read by sequential scans of `legacy_pay_history_transfers` during the run stay under
+20 per planned line (576,446 with the fix, against 160 M without it).
