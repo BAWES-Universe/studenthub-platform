@@ -151,6 +151,7 @@
     "deploy/coolify/test/trigger-selected.test.mjs"
   ],
   "dbTests": [
+    "dist/packages/db/test/postgres-access-employer-placement.test.js",
     "dist/packages/db/test/postgres-access-abuse-acceptance.test.js",
     "dist/packages/db/test/postgres-access-company-invites-acceptance.test.js",
     "dist/packages/db/test/postgres-access-contacts-acceptance.test.js",
