@@ -1,0 +1,95 @@
+# Profile in Arabic: synthetic browser acceptance evidence
+
+This is synthetic evidence that a person's profile works in Arabic in a real browser. Real Chromium switches `/profile` to Arabic with the profile's own language form, reads the profile right to left, edits the display name in Arabic, sees an Arabic refusal, and switches back, against the real gateway and PostgreSQL. It is **not release verification**. No release-matrix row changes. The language rules are covered by `apps/gateway/test/language-preference.test.ts`, and the field rules by the C-02 self-edit evidence. This note covers only what a browser adds.
+
+## Template
+
+1. **Journey:**
+   - On `/profile`, a person picks العربية in the language select and presses "Review change". This is `POST /profile/language/preview`, then the review page at `/profile/language/review`.
+   - They press "Confirm change" and land back on `/profile`, now in Arabic.
+   - They edit their display name at `/profile/edit/displayName`.
+   - They switch back the same way, from the Arabic page.
+2. **Revision:** `main` at the time of writing. CI runs it at the PR head.
+3. **Named reviewer:** GPT Dot (#393).
+4. **Real entry point:** `createGatewayServer(…, createRuntimeLoginFromEnv(env).application)`, with a random `SAFE_WRITE_SIGNING_KEY` for each run. It is served over HTTPS on `localhost` with the disposable certificate from `tools/browser-acceptance/prepare-tls.mjs`.
+   - The CA is trusted only in a throwaway browser `HOME`. TLS verification stays on.
+   - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, and the browser carries them as the `__Host-studenthub_session` cookie.
+   - **Database scope:** the run gets a database of its own (`helpers/isolated-import-database`, prefix `comms_arabic_browser_`). It is created on a loopback PostgreSQL server only (`tools/browser-acceptance/src/loopback-database.ts`, checked before the first connection), proven fresh, migrated, and dropped at the end. The drop is registered before the database is created, and the run records its database's exact name (`recordedRunDatabase`).
+   - **People:** four new people, one for each journey. Each starts in English with no profile row.
+   - **What is compared:** after each journey, the person's `person_preferences.language`, their `person_profiles.display_name`, and their count of `profile.safe_write` rows in `authorization_mutation_audit`.
+   - **Browser:** Chromium from the Playwright pin. The runner refuses any other build unless `COMMS_BROWSER_EXECUTABLE` names one for a local run. The evidence then records `pinnedChromium: false`.
+5. **Cases** (`tools/browser-acceptance/comms-arabic-profile.mjs`, 4):
+   - **Layout:**
+     - The shared checks run on these pages: the Arabic profile (390 and 1280), the Arabic name form and its refusal (390), and the English profile after switching back (1280). The checks are:
+       - the heading answers;
+       - the page does not overflow sideways and keeps the shared page margin;
+       - no word breaks across lines;
+       - every button and link is at least 24 pixels square.
+     - On Arabic pages the runner also checks:
+       - `<html lang="ar" dir="rtl">`, and the body's computed direction is `rtl`;
+       - the heading keeps a right-hand margin of at least 16 pixels;
+       - the heading's text starts at its right edge.
+   - **`switch-to-arabic-390`:**
+     - The profile starts in English (`lang="en"`, `ltr`).
+     - The language select offers "English" and "العربية", each in its own script.
+     - Through the review page ("Review language change"), Confirm lands on an Arabic `/profile`: right to left, with the heading "ملفي الشخصي", the bell reading "الإشعارات" (text and label), and the select showing Arabic.
+     - Stored: `ar`, no name, 1 audit row.
+   - **`arabic-profile-1280`:**
+     - Every Edit link on the Arabic profile is in Arabic script, with no Latin letters.
+     - A reload stays Arabic.
+     - The person's objective form opens in Arabic. That means it answers 200 and shows `#profile-edit-form` with its value field, labelled "الهدف المهني". An Arabic 503 page, which is also right to left, does not pass.
+     - Stored: `ar`, 1 audit row.
+   - **`edit-name-arabic-390`:**
+     - The Arabic name form is checked for layout.
+     - A one-word name, "نور", typed and sent by Enter, gets 400:
+       - focus moves to the error summary;
+       - the heading is "صحّح هذا الحقل" and the exact Arabic reason is shown;
+       - the draft is kept, and the field is `aria-invalid`;
+       - nothing is written.
+     - "نور الهدى" then saves, landing on `/profile#field-displayName` with "تم تأكيد الحفظ", and the profile shows the name.
+     - Stored: `ar`, the name, 2 audit rows.
+   - **`back-to-english-1280`:**
+     - From the Arabic profile, the review page is itself Arabic ("مراجعة تغيير اللغة", naming العربية and الإنجليزية).
+     - Its "تأكيد التغيير" button returns the profile to English, left to right, with the English bell.
+     - Stored: `en`, 2 audit rows.
+6. **Finding fixed by this check:**
+   - The header's notifications link stayed in English, as text and label, on every Arabic page.
+   - `addNotificationBell` in `apps/gateway/src/web-ui.ts` now reads the page's own `<html lang>`. An Arabic page gets "الإشعارات" and "(N غير مقروءة)". English pages are unchanged byte for byte, and the bell's position and count are unchanged. A new unit test, `NOTIFY_BELL_LANGUAGE` in `apps/gateway/test/web-ui.test.ts`, covers Arabic with and without unread items, English, and a body that only mentions `lang="ar"`.
+   - **Negative check:** with the language fixed to English in the built `web-ui.js`, `switch-to-arabic-390` failed on "the bell is in Arabic too". With the fix, the run was 4/4.
+7. **Observed, not changed:**
+   - For a person with no stored language, the English review page reads "Language: Unavailable → Arabic", although the page itself is shown in English.
+   - The civil ID page is English only, also when reached from the Arabic profile.
+   - Neither is asserted.
+8. **Output:** `evidence.json` and `evidence.md`, plus PNGs.
+   - Each case records its status, screenshots and first error line.
+   - No cookies, session values, tokens, HTML, traces or HAR are recorded.
+   - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
+   - Each cleanup step has a bounded wait of 60 s.
+   - A blocker or a cleanup failure makes the run invalid (`valid: false`). A browser context that fails to close counts as a cleanup failure. `tools/browser-acceptance/comms-close-control.mjs arabic-profile` proves it for this runner, as for the other comms runners.
+9. **Still needed:**
+   - the other profile fields' forms in Arabic;
+   - the notifications feed, education and experience, and civil ID pages in Arabic;
+   - an Arabic reader's review of the wording;
+   - the operator's sign-off.
+
+## Output and run
+
+- **Runner:** `tools/browser-acceptance/comms-arabic-profile.mjs`, with the same setup shape as `comms-civil-id.mjs`.
+- **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`, after the civil ID checks. It also runs when earlier checks fail, as long as the TLS step passed. Its evidence goes to `comms-browser-acceptance-artifacts/arabic-profile/`.
+  - The main job's limit goes from 100 to 105 minutes, the sum of its steps.
+  - The close control gets an `arabic-profile` entry in `RUNNERS` and in the `comms-close-control` matrix (12 and 49 minutes, as for the others).
+  - The workflow now also runs on changes to `apps/gateway/src/language-preference.ts` and `apps/gateway/src/ui/profile-copy.ts`.
+- **Local runs (author):**
+  - The runner passed 4/4 twice against PostgreSQL 17, with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build). Each run's record ended `"dropped": true`.
+  - `comms-close-control.mjs arabic-profile` passed. The run was invalid with "closing a browser context in switch-to-arabic-390" and exited 1. The browser closed and the run database was dropped.
+  - No `comms_arabic_browser_` database was left.
+  - **Review follow-up (amend 1):**
+    - The runner passed 4/4 again.
+    - **Control:** the built form handler was made to answer the objective form with its Arabic 503 failure page. The runner from before this follow-up still passed 4/4. The amended runner failed `arabic-profile-1280` on "the edit form opens".
+  - Gateway suites after the fix: `web-ui` 30/30 (with the new test), `universe-embed-http` 8/8, `notifications-http` 3/3, `language-preference` 28/28, `profile-kit` 14/14. `tsc --noEmit` is clean.
+- **Commands:** as in `comms-feed-browser-evidence.md`, with `node tools/browser-acceptance/comms-arabic-profile.mjs` as the runner and `COMMS_ARABIC_PROFILE_BROWSER_ARTIFACTS` for the output folder.
+  - **After an interrupted run:** as in `comms-error-pages-browser-evidence.md`. Drop only the exact name in a `run-database-<tag>.json` record not marked dropped, on the checked loopback server, and never by prefix. A `comms_arabic_browser_…` database with no readable record is reported and left in place.
+- **Scope:**
+  - **Changed:** the runner, its workflow step and close-control entry, the bell's language in `web-ui.ts`, and its unit test.
+  - **Not changed:** CSS, routes, copy tables, migrations, matrix rows, production data, credentials and outside hosts.
+  - Universe is untouched.
