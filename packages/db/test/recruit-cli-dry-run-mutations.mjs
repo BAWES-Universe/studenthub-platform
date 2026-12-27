@@ -19,7 +19,7 @@ const DOWN = "every R1 child is held by its planner, down the chain";
 const mutations = [
   // Lookups: each through its own map, and staff only by the M-5 rule for this operator.
   ["the person map is asked for no one", "every lookup resolves through its map", FIRST, cli,
-    [["pool.query(APPLICATION_PERSON_MAP_SQL, [[...ids]])", "pool.query(APPLICATION_PERSON_MAP_SQL, [[]])"]]],
+    [["client.query(APPLICATION_PERSON_MAP_SQL_FOR_SHARE, [[...ids]])", "client.query(APPLICATION_PERSON_MAP_SQL_FOR_SHARE, [[]])"]]],
   ["people resolve through the old person map, which no import writes", "every lookup resolves through its map", FIRST, built("tools/legacy-import/src/recruit-applications.js"),
     [["SELECT legacy_candidate_id AS legacy_id, principal_id FROM legacy_account_links\n  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id",
       "SELECT legacy_id, platform_id AS principal_id FROM legacy_id_maps\n  WHERE legacy_table = 'candidate' AND entity = 'person' AND legacy_id = ANY($1::text[]) ORDER BY legacy_id"]]],

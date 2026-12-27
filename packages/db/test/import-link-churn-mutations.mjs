@@ -52,11 +52,16 @@ const contacts = new URL("../dist/import/person-contact-promotion.js", import.me
 // The CLI loads the pay history store the same way.
 const payStore = new URL("../dist/import/legacy-pay-history.js", import.meta.url);
 const store = built("packages/private-documents/src/legacy-promotion.js");
+// The CLI loads the recruit store through @studenthub/db/recruit (packages/db/dist).
+const recruitStore = new URL("../dist/recruit/import-store.js", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-link-churn.test.js");
 const suite = fileURLToPath(suiteUrl);
 const J = (mode, kase) => `LINK_CHURN_${mode}_${kase}`;
 const FIRST = "where the person-bound rows sit after the first run", AFTER = "where the person-bound rows sit after the rerun";
 const REFS = "the refs the rerun's private report names", EXITS = "the exits of the first run, the rerun and the run after it";
+const NOROW = "recruit HOLDLOST: no row of C's is committed to P (or P2) after the link moved";
+const REFUSED = "recruit HOLDLOST: each of C's rows written after the move is refused linkChanged in its write";
+const CHECK_TAIL = '                    refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" });\n                    continue;\n                }\n                const { rows: held } = await client.query("SELECT legacy_digest FROM ';
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
   // The promotions recheck the link inside their own transaction, so a link moved after the pending read promotes nothing to the old principal.
@@ -78,6 +83,35 @@ const mutations = [
     [["WHERE p.principal_id = l.principal_id)", "WHERE p.legacy_candidate_id = l.legacy_candidate_id)"]]],
   ["document pending excludes a candidate's kind promoted to anyone", "the rerun's counts", J("DOCPROMOTE", "RELINK"), cli,
     [["WHERE p.principal_id = l.principal_id AND p.kind = d.kind)", "WHERE p.legacy_candidate_id = d.legacy_candidate_id AND p.kind = d.kind)"]]],
+  // recruit reads its people map FOR SHARE and holds that transaction until the run ends, so a relink waits for the run;
+  // a run whose hold was lost ends failed.
+  ["the recruit people map is read without a row lock", "recruit MIDRUN: the relink waited for the run that read the link", J("RECRUIT", "MIDRUN"), cli,
+    [["`${APPLICATION_PERSON_MAP_SQL} FOR SHARE`", "`${APPLICATION_PERSON_MAP_SQL}`"]]],
+  ["the recruit people map's transaction ends right after the read", "recruit MIDRUN: the relink waited for the run that read the link", J("RECRUIT", "MIDRUN"), cli,
+    [["linkHoldXact = (await client.query(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;", "linkHoldXact = (await client.query(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;\n            await client.query(\"COMMIT\");"]]],
+  // Each recruit write rechecks its person's link FOR SHARE in the transaction that commits it, before a held row
+  // counts as unchanged, so a lost hold leaves no stale row.
+  ...[["invitations", "recruit_invitations", NOROW, "READ"], ["applications", "recruit_request_applications", NOROW, "READ"],
+    ["interviews", "recruit_interviews", REFUSED, "INTERVIEWS"]].map(([slice, table, message, at]) =>
+    [`the recruit ${slice} write does not recheck the link`, message, J("RECRUIT", `HOLDLOST_${at}`), recruitStore,
+      [[`if (!await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}${table} WHERE`, `if (false && !await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}${table} WHERE`]]]),
+  ["the recruit suggestions write does not recheck the link", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
+    [['if (row.subject.kind === "person" && !await this.#linkHolds(', 'if (false && row.subject.kind === "person" && !await this.#linkHolds(']]],
+  ["a recruit story does not recheck its card's person link", REFUSED, J("RECRUIT", "HOLDLOST_STORIES"), recruitStore,
+    [[".rows[0]?.person_principal_id ?? null,", ".rows[0]?.person_principal_id && null,"]]],
+  ["the recruit job interest write does not recheck the link", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
+    [['{ of: (_client, r) => r.principalId, code: "linkChanged" }', '{ of: () => null, code: "linkChanged" }']]],
+  ["a recruit replay counts as unchanged before its link is rechecked", REFUSED, J("RECRUIT", "HOLDLOST_REPLAY"), recruitStore,
+    [[`if (!await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}recruit_request_applications WHERE legacy_application_uuid = $1", [row.legacyUuid]);`,
+      `const { rows: held } = await client.query("SELECT legacy_digest FROM recruit_request_applications WHERE legacy_application_uuid = $1", [row.legacyUuid]);\n                if (!held[0] && !await this.#linkHolds(client, row.principalId, links)) {\n                    refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" });\n                    continue;\n                }`]]],
+  ["the recruit link check matches on the candidate alone", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
+    [["WHERE principal_id = $1 AND legacy_candidate_id = $2 FOR SHARE", "WHERE legacy_candidate_id = $2 AND $1::text IS NOT NULL FOR SHARE"]]],
+  ["the recruit CLI gives the store no people map", NOROW, J("RECRUIT", "HOLDLOST_READ"), cli,
+    [["new PostgresRecruitImportStore({ pool: writer, links })", "new PostgresRecruitImportStore({ pool: writer, links: null })"]]],
+  ["a recruit run ignores a lost link hold", "recruit HOLDLOST: the run ends failed with linksLost", J("RECRUIT", "HOLDLOST_READ"), cli,
+    [["if (!await maps.peopleHeld())", "if (false)"]]],
+  // Not mutated: peopleHeld's own query. A lost session sets linkHoldLost through its error listener first, and that
+  // listener cannot go (pg throws an unheard error), so a hold-lost run never reaches the query: a layered guard.
   // The history modes' digests name the person, so a stored row on the old principal is a conflict, not unchanged.
   ["a recruit application's digest leaves out its person", REFS, J("RECRUIT", "RELINK"), applications,
     [["planned.push({ ...body, digest: digestOf(body) });", "planned.push({ ...body, digest: digestOf({ ...body, principalId: null }) });"]]],
@@ -524,7 +558,7 @@ async function harnessDatabases() {
   return withClient("the database inventory", async (client) =>
     (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'lchn\\_%' ORDER BY 1")).rows.map((r) => r.datname));
 }
-const harnessFiles = [cli, candidates, payPlan, applications, contacts, payStore, store, suiteUrl];
+const harnessFiles = [cli, candidates, payPlan, applications, contacts, payStore, store, recruitStore, suiteUrl];
 /** The built modules as this process found them, for the stop handler's check of every module (not only its own mutant). */
 const startBytes = harnessFiles.map((f) => readFileSync(f));
 /**
@@ -1696,7 +1730,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 16$/m);
+assert.match(baseline.stdout, /^# pass 20$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1816,7 +1850,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 16$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 20$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;

@@ -238,7 +238,7 @@ const without = (all: Record<string, string[]>, drop: readonly string[]) => Obje
 /** A twin database that ran the chain once, uninterrupted: the import tables as they should end. */
 async function twin(t: TestContext, label: string) {
   const db = await seeded(t, label);
-  const run = await chain(new PostgresRecruitImportStore({ pool: db.pool }), legacy());
+  const run = await chain(new PostgresRecruitImportStore({ pool: db.pool, links: null }), legacy());
   assert.deepEqual(run.receipt.write, Object.fromEntries(SLICES.map((k) => [k, { inserted: SIZES[k], unchanged: 0, conflicts: 0, refused: {} }])), "the twin writes every slice whole");
   // The clock-only column really is the one the import does not fill from legacy, and it is the only one left out.
   const { rows } = await db.pool.query<{ t: string; c: string }>(`SELECT format('%I.%I', table_schema, table_name) AS t, column_name::text AS c FROM information_schema.columns
@@ -307,7 +307,7 @@ test("RECRUIT_RESTART_BETWEEN_SLICES: a run stopped after suggestions leaves the
   const expected = await twin(t, "rrtwina");
   const db = await seeded(t, "rrbetween");
   const seed = without(await exact(db.pool), Object.keys(IMPORT_TABLES));
-  const store = new PostgresRecruitImportStore({ pool: db.pool });
+  const store = new PostgresRecruitImportStore({ pool: db.pool, links: null });
   await assert.rejects(chain(store, legacy(), "suggestions"), (e) => e instanceof Stopped && e.message === "stopped after suggestions");
   assert.deepEqual(await counts(db.pool), {
     "public.recruit_checklist_items": 0, "public.recruit_fulltimers": 1, "public.recruit_interviews": 0, "public.recruit_invitations": 0, "public.recruit_job_applications": 0,
@@ -330,14 +330,14 @@ test("RECRUIT_RESTART_INSIDE_BATCH: an interview insert that fails part way roll
   const failing = failingOn(db.pool, (sql, params) => sql.includes("INSERT INTO recruit_interviews") && params.includes("in-restart-2") && ++attempts > 0);
   const firstInsert: string[] = [];
   const watching = failingOn(failing, (sql, params) => { if (sql.includes("INSERT INTO recruit_interviews")) firstInsert.push(String(params.find((p) => String(p).startsWith("in-restart-")))); return false; });
-  await assert.rejects(chain(new PostgresRecruitImportStore({ pool: watching }), legacy()), (e) => (e as Error).message === "interrupted inside the batch");
+  await assert.rejects(chain(new PostgresRecruitImportStore({ pool: watching, links: null }), legacy()), (e) => (e as Error).message === "interrupted inside the batch");
   assert.deepEqual([firstInsert, attempts], [["in-restart-1", "in-restart-2"], 1], "the first interview was inserted before the second one failed");
   assert.deepEqual(await counts(db.pool), {
     "public.recruit_checklist_items": 0, "public.recruit_fulltimers": 1, "public.recruit_interviews": 0, "public.recruit_invitations": 2, "public.recruit_job_applications": 0,
     "public.recruit_jobs": 0, "public.recruit_legacy_checklist_ticks": 0, "public.recruit_legacy_stories": 3, "public.recruit_pipeline_cards": 3, "public.recruit_request_applications": 2,
     "public.recruit_requests": 2,
   }, "the failed batch left no interview, and every slice before it is whole");
-  await restartConverges(db, new PostgresRecruitImportStore({ pool: db.pool }), ["requests", "fulltimers", "suggestions", "stories", "invitations", "applications"], seed, expected);
+  await restartConverges(db, new PostgresRecruitImportStore({ pool: db.pool, links: null }), ["requests", "fulltimers", "suggestions", "stories", "invitations", "applications"], seed, expected);
 });
 
 test("RECRUIT_RESTART_INSIDE_STORIES: a story insert that fails part way rolls back the whole story batch, keeps the cards and every earlier slice whole, and a plain re-run converges on an uninterrupted twin", { timeout: 180_000 }, async (t) => {
@@ -351,12 +351,12 @@ test("RECRUIT_RESTART_INSIDE_STORIES: a story insert that fails part way rolls b
     inserts.push(String(params.find((p) => String(p).startsWith("st-restart-"))));
     return params.includes("st-restart-2");
   });
-  await assert.rejects(chain(new PostgresRecruitImportStore({ pool: failing }), legacy()), (e) => (e as Error).message === "interrupted inside the batch");
+  await assert.rejects(chain(new PostgresRecruitImportStore({ pool: failing, links: null }), legacy()), (e) => (e as Error).message === "interrupted inside the batch");
   assert.deepEqual(inserts, ["st-restart-1", "st-restart-2"], "the first story was inserted before the second one failed");
   assert.deepEqual(await counts(db.pool), {
     "public.recruit_checklist_items": 0, "public.recruit_fulltimers": 1, "public.recruit_interviews": 0, "public.recruit_invitations": 0, "public.recruit_job_applications": 0,
     "public.recruit_jobs": 0, "public.recruit_legacy_checklist_ticks": 0, "public.recruit_legacy_stories": 0, "public.recruit_pipeline_cards": 3, "public.recruit_request_applications": 0,
     "public.recruit_requests": 2,
   }, "the failed story batch left no story, and every slice before it is whole");
-  await restartConverges(db, new PostgresRecruitImportStore({ pool: db.pool }), ["requests", "fulltimers", "suggestions"], seed, expected);
+  await restartConverges(db, new PostgresRecruitImportStore({ pool: db.pool, links: null }), ["requests", "fulltimers", "suggestions"], seed, expected);
 });
