@@ -62,6 +62,14 @@
       "types": "./dist/import/index.d.ts",
       "import": "./dist/import/index.js"
     },
+    "./legacy-access-offers": {
+      "types": "./dist/access/legacy-access-offers.d.ts",
+      "import": "./dist/access/legacy-access-offers.js"
+    },
+    "./legacy-access-review": {
+      "types": "./dist/access/legacy-access-review.d.ts",
+      "import": "./dist/access/legacy-access-review.js"
+    },
     "./recruit": {
       "types": "./dist/recruit/index.d.ts",
       "import": "./dist/recruit/index.js"
