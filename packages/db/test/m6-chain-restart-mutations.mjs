@@ -287,6 +287,8 @@ function suiteChild(token, args, env, timeoutMs, killInWindow, onExit) {
           if (process.env.M6CR_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
           const intents = readLedger(token).uncommitted;
           if (intents.length) held.push(...(await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname));
+          // The query took a turn of its own: the child may have exited, been found terminal, or a kill started meanwhile.
+          if (killing || exited || terminal) break;
           if (held.length) { timedOut = true; void kill(); break; }
           await sleep(10);
         }
@@ -951,6 +953,9 @@ async function ownedHarnessOnce(env, { timeoutMs = 600_000, killMidSuite = false
     await endCopy();
     exit = await Promise.race([closing, sleep(5_000).then(() => ({ status: null, signal: null, unreaped: true }))]);
   }
+  // A copy that died on its own was never quiesced (endCopy did not run): its suite child may sit between a CREATE's
+  // commit and its record, so the scope is quiesced first. A copy ended by endCopy was quiesced there already.
+  if (!ending) await quiesceScope();
   // Anything still in the copy's group (its suite child) is ended too, and must be gone before cleanup: by the group
   // while the leader is unreaped, and otherwise by lineage below.
   endOwnGroup();
@@ -2043,14 +2048,17 @@ await recordWindowControl();
 {
   process.env.M6CR_MUT_FAIL_WATCH = "1";
   let error;
-  try { error = await run(JOURNEYS[0], { killInWindow: true }).then(() => undefined, (e) => expectedRejection(e)); }
+  // Once a stop is under way the rejection stays tracked (the stop reports it) and nothing below is asserted.
+  try { error = await run(JOURNEYS[0], { killInWindow: true }).then(() => undefined, (e) => (pending.stopping ? e : expectedRejection(e))); }
   finally { delete process.env.M6CR_MUT_FAIL_WATCH; }
-  assert.ok(error instanceof CleanupError, `the watch failure: the run fails with a cleanup error (${error})`);
-  assert.deepEqual(error.failures.map((f) => f.replace(/run \S+:/, "run <token>:")), ["the record-window watch of run <token>: control: the record-window watch fails"],
-    "the watch failure: the cleanup names the watch, and nothing else failed");
-  assert.deepEqual([error.result?.status, error.result?.signal, error.result?.error], [0, null, undefined], "the watch failure: the child itself completed normally (exit 0, no signal, no error)");
-  assert.equal(pending.failures.some((f) => f.includes("record-window watch")), false, "the watch failure is the run's, not left for a stop to find");
-  process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run, named by its cleanup\n");
+  if (!pending.stopping) {
+    assert.ok(error instanceof CleanupError, `the watch failure: the run fails with a cleanup error (${error})`);
+    assert.deepEqual(error.failures.map((f) => f.replace(/run \S+:/, "run <token>:")), ["the record-window watch of run <token>: control: the record-window watch fails"],
+      "the watch failure: the cleanup names the watch, and nothing else failed");
+    assert.deepEqual([error.result?.status, error.result?.signal, error.result?.error], [0, null, undefined], "the watch failure: the child itself completed normally (exit 0, no signal, no error)");
+    assert.equal(pending.failures.some((f) => f.includes("record-window watch")), false, "the watch failure is the run's, not left for a stop to find");
+    process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run, named by its cleanup\n");
+  }
 }
 // The quiesce's deadline itself, on a real process group with a probe that answers late: it settles at the deadline
 // and sends nothing after it; and it never resumes a group it could not stop again in time.

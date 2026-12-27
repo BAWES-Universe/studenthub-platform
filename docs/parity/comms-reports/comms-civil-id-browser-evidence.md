@@ -69,6 +69,8 @@ This is synthetic evidence that a person's own civil ID page works in a real bro
    - No cookies, session values, civil ID numbers, HTML, traces or HAR are recorded.
    - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
    - Each cleanup step has a bounded wait of 60 s. A step that doesn't finish is recorded as a cleanup failure, the remaining steps still run, and the report is still written.
+   - Each browser context close inside a case is bounded the same way, by the same helper (`within`). A close that doesn't settle within 60 s is recorded as `closing a browser context in <case>: the close did not finish within 60 s`, and the run goes on to the next case and its cleanup.
+   - **Hung-close control:** the close control's `context-close-hangs` entry loads controls/context-close-hangs.mjs, where every context close never settles, and gives the child a 1 s bound (COMMS_BROWSER_CLEANUP_BOUND_MS, accepted only from 100 to 600000 ms). The run must exit 1, invalid, with the bounded close as its cleanup failure, every case passed, the browser closed and its database dropped. Locally it passed for this runner. With the runner from before the bound, the same control failed: the run never ended, and the supervisor's deadline killed it and dropped its database.
    - A blocker or a cleanup failure makes the run invalid (`valid: false`). A browser context that fails to close counts as a cleanup failure. `tools/browser-acceptance/comms-close-control.mjs civil-id` proves it for this runner, as for the other comms runners.
 9. **Still needed:**
    - the document upload and the staff review that clear `needs_review`;
