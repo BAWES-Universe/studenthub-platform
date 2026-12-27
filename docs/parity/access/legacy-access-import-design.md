@@ -43,7 +43,7 @@ Rules for the mapper (pure, importer's `m4-access-offers.ts`):
     - a `member` or `store_pointer` offer names a `contact_uuid`, so `contact.deleted = 0`;
     - a `store_manager` row has no contact. Its liveness is the row itself: it is live while legacy still has it, and a hard delete makes it gone (§4). The data map declares no soft-delete or status column on `store_manager`. If the runtime schema has one, it applies too. The importer confirms this against the legacy schema before building, and the mapper's tests pin whichever applies;
   - legacy has a verified address;
-  - the address normalises: `normaliseVerifiedEmail` returns a value (not null for a non-ASCII address or one over 254 characters), so `emailDigest` can hash it.
+  - the address normalises: `normaliseVerifiedEmail` returns a value, so `emailDigest` can hash it. It returns null for a non-ASCII address and for one over 254 characters, and such a row is `access.unnormalisable` (below).
 - Otherwise the row makes no offer, and is reported with its own rule code:
   - `access.noCompany`
   - `access.noStore`
@@ -75,7 +75,10 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
   - The database enforces it with a small table, `legacy_access_current` (primary key `(legacy_table, legacy_id)`, `kind` offer or review, `record_id`). Both record tables carry `legacy_table` too. It is written in the same transaction that inserts a current row or withdraws one.
   - Only a current row is actionable: a claimant sees and accepts only a current open offer, and staff act only on a current review item. Every action re-reads `legacy_access_current` under its row lock.
 - One person on several companies gives one offer per link, as contacts do today. There is no default company (OR-F3).
-- `store_manager` and `store.store_manager_uuid` for the same store and address give one offer. The pair is reported as `access.storeDuplicate` and kept once.
+- `store_manager` and `store.store_manager_uuid` for the same store and address give one offer. The pair is reported as `access.storeDuplicate` and kept once. The order of the rules:
+  1. **The store pair collapses first.** Where a `store_manager` row and a `store_pointer` name the same store and the same address HMAC, the `store_manager` row is the **retained source**. The pointer is reported as `access.storeDuplicate` and makes no offer and no review item.
+  2. **Then the company duplicate rule** (`access.emailDuplicate`) runs on the retained sources only. A collapsed pair therefore counts once, and never sends itself to review. It is still a duplicate of any other retained row on the same company with the same HMAC.
+  3. **On a refresh**, the collapse is re-run first, and the retained source is the one re-derived (§4). If the `store_manager` row goes away or its address changes, the pointer becomes the retained source, or a source of its own if the addresses now differ, and is re-derived with its group. The old current record is withdrawn (`changed` or `group`), and the pointer's `access.storeDuplicate` report ends.
 
 ## 3. How an offer becomes a grant (identity)
 
@@ -166,6 +169,7 @@ No refresh ever writes an offer while the policy is `staffOnly`.
   5. a claimant's "Your access" lists B only while B is current; after step 3 a direct accept of B is refused (`notFound`), and staff can act on C but not on A;
   6. an unchanged replay after step 3 inserts nothing, withdraws nothing, and leaves `legacy_access_current` as it was.
 - **Decline is kept.** A person declines offer F: F is `declined` and current, "Your access" no longer lists it, and an accept of F is refused. A second and a third write on unchanged rows leave F `declined`, insert no offer, and leave `legacy_access_current` naming F. A later change of F's source withdraws F (`changed`) and re-derives it, and F stays in the history as declined then withdrawn.
+- **Store pair, then company duplicates.** A `store_manager` row and a store pointer for the same store and verified address give exactly one current offer (the `store_manager` row's), the pointer is reported `access.storeDuplicate`, and no `access.emailDuplicate` item is made. A third retained row on the same company with that address then makes all retained rows `access.emailDuplicate` items. Removing the `store_manager` row makes the pointer the retained source: its record is re-derived (an offer under `offer`), and a replay changes nothing.
 - **Source tables do not collide.** A `company_contact` link and a `store_manager` row given the same id string each get their own current record, keyed by `(legacy_table, legacy_id)`, and a change to one does not touch the other.
 - **Names for staff.** A review item shows `contact.contact_name` for a member, `store_manager.name` for a manager, and the address alone when the manager's name is null.
 - **Revoke and restore** (CodeRabbit review 6518296105). A member's open offer D; legacy turns `allow_access` 1 → 0: D is withdrawn (`revoked`, no `replaced_by`) and the source has no current record; legacy turns it back to 1: offer E is inserted and current, and D's `replaced_by` now names E, in the same transaction. Reading by `legacy_id` gives D then E, and following `replaced_by` from D gives E. An unchanged replay changes nothing.
