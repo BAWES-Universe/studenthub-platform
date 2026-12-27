@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createRecruitEmployerView, handleRecruitEmployerView, type EmployerDocumentsPort, type RecruitEmployerViewStore } from "../src/recruit/employer-view-http.js";
+import { createRecruitEmployerView, employerIdentitySight, employerSight, handleRecruitEmployerView, type EmployerDocumentsPort, type RecruitEmployerViewStore } from "../src/recruit/employer-view-http.js";
 
 const SESSION = "h".repeat(43), REQ = "223e4567-e89b-42d3-a456-426614174000";
 const base = { principal_id: "p1", name: "Noor <b>", arabic_name: null, objective: "Retail", introduction: "Hi <script>", preferred_time: null, gender: "female", birth_date: "2000-06-15", driving_licence: true, nationality_name: "Kuwait", area_name: null, job_search_status: "active" };
@@ -67,4 +67,20 @@ test("REC5_HTTP_DELIVERY the delivery path answers bytes only for a valid link a
     assert.deepEqual([r.handled, r.status, r.json], [true, 404, { error: "not_found" }], path);
   }
   assert.equal((await call(createRecruitEmployerView({ sessions, store, now }), "/recruit/documents/delivery?t=ok")).status, 404, "no documents store, no bytes");
+});
+
+test("REC5_IDENTITY civil ID sight needs a placement through the request, or operator staff", async () => {
+  const rows: Record<string, { stage: string | null; invitation_status: string | null; staff: boolean }> = {
+    suggested: { stage: "suggested", invitation_status: null, staff: false }, offered: { stage: "offered", invitation_status: null, staff: false },
+    invited: { stage: null, invitation_status: "accepted", staff: false }, placed: { stage: "placed", invitation_status: null, staff: false },
+    withdrawn: { stage: "withdrawn", invitation_status: null, staff: false }, staff: { stage: "suggested", invitation_status: null, staff: true },
+  };
+  const s: RecruitEmployerViewStore = {
+    person: async (_viewer, r, who) => r === REQ && rows[who] ? { person: { ...base, principal_id: who }, records: [], link: { stage: rows[who]!.stage, invitation_status: rows[who]!.invitation_status }, staff: rows[who]!.staff } : null,
+    recordEmployerDocumentView: async () => {},
+  };
+  const seen: Record<string, [boolean, boolean]> = {};
+  for (const who of [...Object.keys(rows), "unknown"]) seen[who] = [await employerSight(s, "owner", who, REQ), await employerIdentitySight(s, "owner", who, REQ)];
+  assert.deepEqual(seen, { suggested: [true, false], offered: [true, false], invited: [true, false], placed: [true, true], withdrawn: [false, false], staff: [true, true], unknown: [false, false] },
+    "photo and CV through any live link; civil ID images only once placed (decision SHU-200)");
 });

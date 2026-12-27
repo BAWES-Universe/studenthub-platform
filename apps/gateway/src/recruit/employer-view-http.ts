@@ -7,8 +7,8 @@ import { NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, sendJson, sess
 
 // Recruit R5: GET /recruit/requests/<requestId>/people/<personId> shows a person
 // suggested to, invited to or working through a request to the request's company
-// (and to operator staff). Documents (CV, photo, civil ID images) come only as
-// authorised, time-limited, audited links from the documents area, through a port.
+// (and to operator staff). Documents (CV, photo, and civil ID images once placed through
+// the request) come only as authorised, time-limited, audited links from the documents area, through a port.
 
 export interface RecruitEmployerViewStore {
   person(principalId: string, requestId: string, personId: string): Promise<{ person: EmployerPersonRow; records: readonly EmployerRecordRow[]; link: EmployerLinkRow; staff: boolean } | null>;
@@ -37,8 +37,18 @@ export async function employerSight(store: RecruitEmployerViewStore, viewer: str
   return Boolean(r && (r.staff || employerMaySee(r.link)));
 }
 
+/**
+ * Civil ID images through a request: operator staff, or a reader with sight whose person is placed through it.
+ * Legacy showed identity documents only for a company's own workers (decision SHU-200), never to suggestions.
+ */
+export async function employerIdentitySight(store: RecruitEmployerViewStore, viewer: string, personId: string, requestId: string): Promise<boolean> {
+  const r = await store.person(viewer, requestId, personId);
+  return Boolean(r && (r.staff || (employerMaySee(r.link) && r.link.stage === "placed")));
+}
+
 export function employerDocumentsPort(store: RecruitEmployerViewStore, documents: CandidateDocuments): EmployerDocumentsPort {
-  const delivery = new EmployerDocuments({ documents, sight: { maySee: (viewer, subject, requestId) => employerSight(store, viewer, subject, requestId) }, audit: { recordView: (view) => store.recordEmployerDocumentView(view) } });
+  const delivery = new EmployerDocuments({ documents, sight: { maySee: (viewer, subject, requestId) => employerSight(store, viewer, subject, requestId),
+    mayIdentify: (viewer, subject, requestId) => employerIdentitySight(store, viewer, subject, requestId) }, audit: { recordView: (view) => store.recordEmployerDocumentView(view) } });
   return {
     links: async (session, personId, requestId) => (await delivery.links(session, personId, requestId)).map((l) => ({ type: l.type, url: l.url, expiresAt: new Date(l.expiresAt).toISOString() })),
     deliver: (session, url) => delivery.deliver(session, url),

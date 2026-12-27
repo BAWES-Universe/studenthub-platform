@@ -13,14 +13,16 @@ const REQ='223e4567-e89b-42d3-a456-426614174000',OTHER_REQ='323e4567-e89b-42d3-a
 
 // Recruit R5: employer document links. Sight is a port (the recruit area answers it);
 // here a set of "viewer|subject|request" triples stands in for it.
-async function rig({audit,now=1800000000000}={}){
+async function rig({audit,now=1800000000000,civil=false,identify}={}){
  let clock=now;
  const ids=['subject','owner','other','staff'];
  const credentials=Object.fromEntries(ids.map(id=>[id,randomBytes(18).toString('base64url')]));
  const authz=new InMemoryAuthzStore({organizations:[{id:'candidate-org',name:'Candidates'},{id:'operator',name:'Operator'}],principals:ids.map(id=>({id,pbuuids:[]}))});
  await authz.grantMany('staff',[{orgId:'operator',role:'staff',scope:'subtree'}]);
  const photo=png(3),resume=pdf(),photoVersion=randomUUID(),resumeVersion=randomUUID();
- const rows=[{id:randomUUID(),version:photoVersion,type:'personal-photo',mime:'image/png',bytes:photo},{id:randomUUID(),version:resumeVersion,type:'resume',mime:'application/pdf',bytes:resume}];
+ const civilFront=png(5),civilBack=png(7);
+ const rows=[{id:randomUUID(),version:photoVersion,type:'personal-photo',mime:'image/png',bytes:photo},{id:randomUUID(),version:resumeVersion,type:'resume',mime:'application/pdf',bytes:resume},
+  ...(civil?[{id:randomUUID(),version:randomUUID(),type:'civil-id-front',mime:'image/png',bytes:civilFront},{id:randomUUID(),version:randomUUID(),type:'civil-id-back',mime:'image/png',bytes:civilBack}]:[])];
  const blobs={},documents=[];
  for(const row of rows){const key=`immutable/${row.version}/${sha(row.bytes)}`;blobs[key]={key,digest:sha(row.bytes),size:row.bytes.length};documents.push({id:row.id,version:row.version,type:row.type,mime:row.mime,size:row.bytes.length,scope:{orgId:'candidate-org',personId:'subject'},acl:'private',data:`r2:${key}`});}
  const packed={state:{format:1,documents,retired:[]},blobs};
@@ -28,9 +30,10 @@ async function rig({audit,now=1800000000000}={}){
  const snapshots={transaction:async fn=>fn(structuredClone(packed)),reserve:async()=>{},read:async()=>structuredClone(packed),auditRead:async()=>{}};
  const signingKey=randomBytes(32);
  const documentsService=new CandidateDocuments({store:new R2DocumentStore(snapshots,objects),authz,orgId:'candidate-org',origin:'https://documents.example.test',signingKey,now:()=>clock,authenticate:async c=>{const entry=Object.entries(credentials).find(([,v])=>v===c);return entry?{kind:'principal',principalId:entry[0]}:null;}});
- const sight=new Set([`owner|subject|${REQ}`]),events=[];
- const service=new EmployerDocuments({documents:documentsService,sight:{maySee:async(v,s,r)=>sight.has(`${v}|${s}|${r}`)},audit:{recordView:audit??(async e=>{events.push(e);})},now:()=>clock});
- return {service,documentsService,signingKey,credentials,events,sight,photo,resume,photoVersion,resumeVersion,packed,setNow:v=>{clock=v;}};
+ const sight=new Set([`owner|subject|${REQ}`]),placed=new Set(),events=[];
+ const port={maySee:async(v,s,r)=>sight.has(`${v}|${s}|${r}`),...(identify===false?{}:{mayIdentify:identify??(async(v,s,r)=>placed.has(`${v}|${s}|${r}`))})};
+ const service=new EmployerDocuments({documents:documentsService,sight:port,audit:{recordView:audit??(async e=>{events.push(e);})},now:()=>clock});
+ return {service,documentsService,signingKey,credentials,events,sight,placed,civilFront,civilBack,photo,resume,photoVersion,resumeVersion,packed,setNow:v=>{clock=v;}};
 }
 
 test('EMPLOYERDOC_SIGHT links and delivery need sight through the request, checked again on delivery',async()=>{
@@ -76,4 +79,23 @@ test('EMPLOYERDOC_AUDIT every issue and delivery is recorded with the request; a
  assert.deepEqual(f.events.map(e=>[e.operation,e.documentType,e.requestId,e.viewerPrincipalId,e.subjectPrincipalId]),[['issue','personal-photo',REQ,'owner','subject'],['issue','resume',REQ,'owner','subject'],['deliver','personal-photo',REQ,'owner','subject']]);
  const broken=await rig({audit:async()=>{throw Error('down');}});
  await assert.rejects(broken.service.links(broken.credentials.owner,'subject',REQ),e=>e?.code==='unavailable');
+});
+
+test('EMPLOYERDOC_IDENTITY civil ID images only once placed through the request, checked again on delivery',async()=>{
+ const f=await rig({civil:true});
+ const types=async()=>(await f.service.links(f.credentials.owner,'subject',REQ)).map(l=>l.type);
+ assert.deepEqual(await types(),['personal-photo','resume'],'before placement: photo and CV only (decision SHU-200)');
+ assert.deepEqual(f.events.map(e=>e.documentType),['personal-photo','resume'],'nothing issued or audited for civil ID images');
+ f.placed.add(`owner|subject|${REQ}`);
+ const links=await f.service.links(f.credentials.owner,'subject',REQ);
+ assert.deepEqual(links.map(l=>l.type),['personal-photo','resume','civil-id-front','civil-id-back'],'placed through the request');
+ assert.deepEqual((await f.service.deliver(f.credentials.owner,links[2].url)).bytes,f.civilFront);
+ f.placed.delete(`owner|subject|${REQ}`);
+ await assert.rejects(f.service.deliver(f.credentials.owner,links[3].url),e=>e?.code==='denied','identity sight withdrawn after issue');
+ assert.deepEqual((await f.service.deliver(f.credentials.owner,links[1].url)).bytes,f.resume,'the CV link still works');
+ for(const identify of [false,async()=>{throw Error('down');}]){
+  const g=await rig({civil:true,identify});
+  if(identify===false)assert.deepEqual((await g.service.links(g.credentials.owner,'subject',REQ)).map(l=>l.type),['personal-photo','resume'],'no identity port: never');
+  else await assert.rejects(g.service.links(g.credentials.owner,'subject',REQ),/down/,'a failing identity check issues nothing');
+ }
 });
