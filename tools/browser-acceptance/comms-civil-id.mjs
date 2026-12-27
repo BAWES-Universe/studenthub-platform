@@ -110,14 +110,15 @@ try {
   let db;
   // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it;
   // recordedRunDatabase passes both through.
-  const { recordedRunDatabase, databaseAbsent, honourHandedOverDatabases } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
+  const { recordedRunDatabase, databaseAbsent, honourHandedOverDatabases, serverIdentity } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
   // The run records its database's exact name in a new file of its own in the output folder the moment its CREATE
   // commits, and marks it dropped once its own drop succeeds (tools/browser-acceptance/src/run-database.ts).
   const record = recordedRunDatabase(output, TAG);
   // A direct run (no supervisor) first honours what earlier direct runs handed over in this output folder: each record
-  // there with handoff: true names one database of this runner's, dropped by that exact name and checked gone.
+  // there with handoff: true, made on this same server, names one database of this runner's, dropped by that exact name
+  // and checked gone.
   if (!record.given) { const honoured = await honourHandedOverDatabases(output, base, "comms_civilid_browser_"); if (honoured.length) evidence.honouredHandoffs = honoured; }
-  settleRunDatabase = () => record.settle(DROP_SETTLE_MS, (name) => databaseAbsent(base, name));
+  settleRunDatabase = () => record.settle(DROP_SETTLE_MS, (name) => databaseAbsent(base, name), () => serverIdentity(base));
   cleanups.push(() => record.finish());
   try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop)), "comms_civilid_browser_", record.given, record.onCreated); } finally { console.log = log; }
   const pool = db.pool, authz = new PostgresAuthzStore(pool);

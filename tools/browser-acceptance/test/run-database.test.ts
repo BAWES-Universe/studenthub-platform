@@ -65,7 +65,7 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
   const never = () => new Promise<void>(() => {});
   const later = (ms: number) => () => new Promise<void>((resolve) => setTimeout(resolve, ms));
-  const settled = async (tag: string, drop: (() => Promise<void>) | undefined, absent: (name: string) => Promise<boolean>, waitMs = 200) => {
+  const settled = async (tag: string, drop: (() => Promise<void>) | undefined, absent: (name: string) => Promise<boolean>, waitMs = 200, server?: () => Promise<string>) => {
     const record = recordedRunDatabase(output, tag, {});
     record.onCreated(`comms_x_run_${tag}`);
     if (drop) {
@@ -73,7 +73,7 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
       // The cleanup's own bound ends its wait first; the drop stays in flight.
       await Promise.race([step().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 20))]);
     }
-    const outcome = await record.settle(waitMs, absent);
+    const outcome = await record.settle(waitMs, absent, server);
     return { outcome, saved: read(record.file) };
   };
   const notAsked = async () => { throw new Error("the catalog is not asked once the drop is proved"); };
@@ -87,13 +87,15 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   const gone = await settled("g1", never, async () => true);
   assert.deepEqual([gone.outcome.state, gone.saved.dropped], ["verified-absent", true], "a stuck drop with the name absent from the catalog is proved");
 
-  const left = await settled("h1", never, async () => false);
+  const left = await settled("h1", never, async () => false, 200, async () => "7720037829725451721");
   assert.equal(left.outcome.state, "handed-over");
   assert.deepEqual([left.saved.dropped, left.saved.handoff], [false, true], "a database still there is handed over, never marked dropped");
+  assert.equal(left.saved.server, "7720037829725451721", "the handover names the server it was made on");
   assert.match(left.outcome.state === "handed-over" ? left.outcome.reason : "", /the run database drop did not finish within 200 ms; the database still exists/);
 
-  const failing = await settled("f1", async () => { throw new Error("terminating connection"); }, async () => { throw new Error("connection refused"); });
-  assert.deepEqual([failing.outcome.state, failing.saved.dropped, failing.saved.handoff], ["handed-over", false, true], "a failed drop and a failed catalog check prove nothing");
+  const failing = await settled("f1", async () => { throw new Error("terminating connection"); }, async () => { throw new Error("connection refused"); }, 200, async () => { throw new Error("connection refused"); });
+  assert.deepEqual([failing.outcome.state, failing.saved.dropped, failing.saved.handoff, failing.saved.server], ["handed-over", false, true, null], "a failed drop and a failed catalog check prove nothing, and a server that cannot be identified is recorded as unknown");
+  assert.equal(quick.saved.server, undefined, "a proved drop names no server");
 
   const unstarted = await settled("u1", undefined, async () => false);
   assert.match(unstarted.outcome.state === "handed-over" ? unstarted.outcome.reason : "", /^the drop never started/);

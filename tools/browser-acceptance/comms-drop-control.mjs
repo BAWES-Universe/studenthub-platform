@@ -12,10 +12,14 @@
  *      says `handoff: true` and `dropped: false`. The database really is still there.
  *   3. honour: the same runner, run again directly into the same folder with nothing held back, passes. It names the
  *      handed-over database in `honouredHandoffs`, that database is gone, and its record now says `dropped: true`.
+ *      Beside it the control puts a decoy: a real database of the runner's prefix with a handover record that names
+ *      another server. The run must leave both untouched, since a handover is honoured only on the server it was made on.
  * The control owns what a child can strand. Every process of a run carries COMMS_DROP_CONTROL_RUN with this control's
  * token, and is found by it in /proc and killed. Databases are dropped only by the exact names in the runs' own records
  * (written with an exclusive create the moment each CREATE commits), never by prefix. Nothing in the output folder is
- * removed. Synthetic control only, not release verification.
+ * removed. A SIGINT or SIGTERM to the control stops the run it is running through the same cleanup (its processes, then
+ * the recorded databases), and it exits 130 or 143, or 1 if that cleanup failed. Synthetic control only, not release
+ * verification.
  *
  * Env: as the runners, plus COMMS_DROP_CONTROL_ARTIFACTS (default artifacts/comms-drop-control).
  * Usage: node tools/browser-acceptance/comms-drop-control.mjs [list-exports|error-pages|...]
@@ -23,10 +27,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import pg from "pg";
 
 const RUNNERS = {
   admin: { artifacts: "COMMS_BROWSER_ARTIFACTS", prefix: "comms_browser_" },
@@ -51,7 +56,7 @@ const load = (file) => import(pathToFileURL(path.join(root, file)).href);
 const { assertLoopbackDatabase } = await load("dist/tools/browser-acceptance/src/loopback-database.js");
 assertLoopbackDatabase(base);
 const { freshRunDirectory } = await load("dist/tools/browser-acceptance/src/run-directory.js");
-const { databaseAbsent } = await load("dist/tools/browser-acceptance/src/run-database.js");
+const { databaseAbsent, serverIdentity } = await load("dist/tools/browser-acceptance/src/run-database.js");
 const { onceCleanup, superviseRun, cleanupFailed, describeCleanup } = await load("dist/tools/browser-acceptance/src/supervised-run.js");
 const { dropRunDatabase } = await load("packages/db/test/helpers/owned-run-database.mjs");
 process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bounded on the client side)
@@ -93,7 +98,35 @@ const cleanupFor = (folder, prefix) => onceCleanup({
   database: async () => { for (const record of records(folder, prefix)) await dropRunDatabase(record.database); },
 }, 60_000);
 
+// A SIGINT or SIGTERM stops the current run through its cleanup, as in comms-close-control.mjs; nothing new starts.
+let current, stopping = false;
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.once(signal, () => {
+    stopping = true;
+    process.stdout.write(`Comms drop control: ${signal}, stopping\n`);
+    (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then((report) => {
+      process.stdout.write(`Comms drop control: cleanup after ${signal}: ${describeCleanup(report)}\n`);
+      process.exit(cleanupFailed(report) ? 1 : code);
+    });
+  });
+}
+const stopped = () => new Promise(() => {});
+// A real database of the runner's prefix, created by this control, with a handover record that names another server.
+const decoy = async (folder, prefix) => {
+  const database = `${prefix}run_decoy_${randomBytes(6).toString("hex")}`;
+  const record = { database, createdAt: new Date().toISOString(), dropped: false, handoff: true, server: "1" };
+  const file = `run-database-decoy${randomBytes(4).toString("hex")}.json`;
+  writeFileSync(path.join(folder, file), JSON.stringify(record) + "\n", { flag: "wx" }); // recorded first, so the cleanup owns it
+  const maintenance = new URL(base); maintenance.pathname = "/postgres";
+  const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  client.on("error", () => undefined);
+  await client.connect();
+  try { await client.query(`CREATE DATABASE "${database}"`); } finally { await client.end().catch(() => undefined); }
+  return { database, file, text: readFileSync(path.join(folder, file), "utf8") };
+};
+
 const direct = async (name, folder, extra, preloaded) => {
+  if (stopping) await stopped();
   const { artifacts } = RUNNERS[name];
   const env = { ...process.env, ...extra, [artifacts]: folder, COMMS_DROP_CONTROL_RUN: token, COMMS_BROWSER_DATABASE_URL: base };
   for (const key of ["DATABASE_URL", "COMMS_BROWSER_RUN_DATABASE", "COMMS_BROWSER_RUN_DATABASE_OWNED"]) delete env[key]; // a direct run
@@ -113,6 +146,7 @@ const control = async (name) => {
   const folder = path.join(run, name);
   await mkdir(folder);
   const cleanup = cleanupFor(folder, prefix);
+  current = cleanup;
   let failure;
   try {
     const held = { CONTROL_DROP_MATCH: `${prefix}run_`, COMMS_BROWSER_CLEANUP_BOUND_MS: "1000" };
@@ -135,6 +169,8 @@ const control = async (name) => {
     const handed = records(folder, prefix).find((record) => record.database === named);
     assert.deepEqual([handed?.dropped, handed?.handoff], [false, true], `${name}: its record hands it over and does not say dropped`);
     assert.equal(await databaseAbsent(base, named), false, `${name}: the handed-over database really is still there`);
+    assert.equal(handed.server, await serverIdentity(base), `${name}: the handover names this server`);
+    const other = await decoy(folder, prefix);
 
     // 3. honour: the next direct run into the same folder drops exactly that database, and passes.
     const honour = await direct(name, folder, {}, false);
@@ -142,18 +178,22 @@ const control = async (name) => {
     assert.deepEqual(honour.evidence.honouredHandoffs, [named], `${name}: the next run honours exactly the handed-over name`);
     assert.equal(honour.evidence.runDatabase, "dropped", `${name}: the next run proves its own drop`);
     assert.equal(await databaseAbsent(base, named), true, `${name}: the handed-over database is gone`);
-    const after = records(folder, prefix);
+    assert.equal(await databaseAbsent(base, other.database), false, `${name}: the decoy handed over on another server is left in place`);
+    assert.equal(readFileSync(path.join(folder, other.file), "utf8"), other.text, `${name}: the decoy's record is untouched`);
+    const after = records(folder, prefix).filter((record) => record.database !== other.database);
     assert.equal(after.length, 3, `${name}: three records, one per run`);
     assert.deepEqual(after.map((record) => record.dropped), [true, true, true], `${name}: every record now says dropped`);
     for (const record of after) assert.equal(await databaseAbsent(base, record.database), true, `${name}: ${record.database} is gone`);
   } catch (error) { failure = error; }
   const report = await cleanup();
+  current = undefined;
   if (cleanupFailed(report)) throw new Error(`${name}: the control's cleanup failed (${describeCleanup(report)})${failure ? `; before it: ${String(failure?.message ?? failure).split("\n")[0]}` : ""}`);
   if (failure) throw failure;
 };
 
 const failures = [];
 for (const name of chosen) {
+  if (stopping) await stopped();
   try { await control(name); process.stdout.write(`PASS ${name}: a late drop is proved, a stuck drop is handed over by exact name, and the next direct run honours it\n`); }
   catch (error) { failures.push(name); process.stdout.write(`FAIL ${name}: ${String(error?.message ?? error).split("\n")[0]}\n`); }
 }

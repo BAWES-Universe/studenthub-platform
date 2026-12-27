@@ -26,10 +26,12 @@ export function supervisedRunDatabase(env: NodeJS.ProcessEnv = process.env): [gi
  * What a run's record holds: its database's exact name, when its CREATE committed, and whether the run's own drop was
  * proved. `dropped: false` means only that no drop was proved; it does not guarantee that the database still exists.
  * `handoff: true` means the run could not prove the drop before it exited, and hands the database over by this exact
- * name: the next direct run of a runner with the same prefix and output folder honours it (honourHandedOverDatabases),
- * and so can a person, by the steps in the evidence notes.
+ * name on the PostgreSQL server `server` names (its system identifier): the next direct run of a runner with the same
+ * prefix and output folder, on that same server, honours it (honourHandedOverDatabases), and so can a person, by the
+ * steps in the evidence notes. A handover whose server could not be identified (`server: null`) is never honoured
+ * automatically.
  */
-export interface RunDatabaseRecord { readonly database: string; readonly createdAt: string; readonly dropped?: boolean; readonly handoff?: boolean }
+export interface RunDatabaseRecord { readonly database: string; readonly createdAt: string; readonly dropped?: boolean; readonly handoff?: boolean; readonly server?: string | null }
 
 /** How a run's database ended. Only "none", "dropped", "dropped-late" and "verified-absent" prove nothing is left. */
 export type RunDatabaseSettlement =
@@ -48,14 +50,32 @@ async function bounded<T>(work: Promise<T>, ms: number, what: string): Promise<T
   } finally { clearTimeout(timer); }
 }
 
-/** One admin session to the server of `base`, bounded on the client side; `end` never hangs. */
+/**
+ * One admin session to the server of `base`, bounded on the client side; `end` never hangs. It connects to the
+ * maintenance database `postgres` on that server, as the isolation helper's drop does, so an unavailable base database
+ * cannot stop a check or a drop that only needs the server.
+ */
 async function adminSession<T>(base: string, run: (client: pg.Client) => Promise<T>): Promise<T> {
-  const client = new pg.Client({ connectionString: base, connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  const maintenance = new URL(base);
+  maintenance.pathname = "/postgres";
+  const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
   client.on("error", () => undefined);
   await client.connect();
   try { return await run(client); } finally {
     await bounded(client.end(), 5_000, "closing the admin session").catch(() => (client as unknown as { connection?: { stream?: { destroy(): void } } }).connection?.stream?.destroy());
   }
+}
+
+/**
+ * The identity of the PostgreSQL server of `base`: its cluster's system identifier, which differs between clusters even
+ * on the same host and port. Throws if it cannot be read (pg_control_system needs its EXECUTE privilege).
+ */
+export async function serverIdentity(base: string): Promise<string> {
+  return adminSession(base, async (client) => {
+    const { rows: [row] } = await client.query<{ id: string | null }>("SELECT CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) END AS id");
+    if (!row?.id || !/^[0-9]{1,20}$/.test(row.id)) throw new Error("the server's system identifier cannot be read");
+    return row.id;
+  });
 }
 
 /** Whether no database of exactly `name` exists on the server of `base` (one catalog read, bounded). */
@@ -66,7 +86,8 @@ export async function databaseAbsent(base: string, name: string): Promise<boolea
 
 /**
  * Honours the handovers that earlier direct runs left in `output`: for every `run-database-*.json` record there that says
- * `handoff: true`, is not marked dropped, and names a database starting with `<prefix>run_` (the runners' own label), it drops exactly that name (ending
+ * `handoff: true`, is not marked dropped, was handed over on this same server (its `server` is this server's system
+ * identifier), and names a database starting with `<prefix>run_` (the runners' own label), it drops exactly that name (ending
  * its backends first) and checks that it is gone, then rewrites the record with `dropped: true`. Nothing is chosen by
  * prefix alone: a database without such a record is never touched. A record that cannot be read is left as it is. It
  * returns the names it dropped; a drop that fails throws, naming the database, so the run stops before it starts.
@@ -76,6 +97,7 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
   let names: string[];
   try { names = readdirSync(output).filter((file) => /^run-database-[A-Za-z0-9-]{1,40}\.json$/.test(file)).sort(); } catch { return []; }
   const honoured: string[] = [];
+  let here: string | undefined; // read once, and only when a record asks for it
   for (const file of names) {
     const at = path.join(output, file);
     let record: RunDatabaseRecord;
@@ -83,6 +105,10 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
     if (record?.handoff !== true || record.dropped === true || typeof record.database !== "string") continue;
     const name = record.database;
     if (!NAME.test(name) || !name.startsWith(`${prefix}run_`)) continue; // the runners' label is "run"
+    // A handover belongs to the server it was made on: the same output folder may be used against another server.
+    if (typeof record.server !== "string") continue;
+    here ??= await serverIdentity(base);
+    if (record.server !== here) continue;
     try {
       await adminSession(base, async (client) => {
         await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", [name]);
@@ -115,13 +141,13 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
  *   cleanups.push(() => record.finish());
  *   db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop)), prefix, record.given, record.onCreated);
  *   // after the bounded cleanup, before the report:
- *   const settled = await record.settle(DROP_SETTLE_MS, (name) => databaseAbsent(base, name));
+ *   const settled = await record.settle(DROP_SETTLE_MS, (name) => databaseAbsent(base, name), () => serverIdentity(base));
  */
 export function recordedRunDatabase(output: string, tag: string, env: NodeJS.ProcessEnv = process.env) {
   if (!/^[A-Za-z0-9-]{1,40}$/.test(tag)) throw new Error("run database record: bad tag");
   const [given, supervisedCreated] = supervisedRunDatabase(env);
   const file = path.join(output, `run-database-${tag}.json`);
-  let record: RunDatabaseRecord | undefined, dropped = false, handoff = false, pending: Promise<void> | undefined;
+  let record: RunDatabaseRecord | undefined, dropped = false, handoff = false, pending: Promise<void> | undefined, serverId: string | null = null;
   return {
     given,
     file,
@@ -149,7 +175,7 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
      * `waitMs`, at least 10 s). Without proof the record is marked `handoff: true`, which hands the database over by its
      * exact name. The record is rewritten in every case.
      */
-    async settle(waitMs: number, absent: (name: string) => Promise<boolean>): Promise<RunDatabaseSettlement> {
+    async settle(waitMs: number, absent: (name: string) => Promise<boolean>, server?: () => Promise<string>): Promise<RunDatabaseSettlement> {
       if (!Number.isSafeInteger(waitMs) || waitMs <= 0) throw new Error("settle bound must be a positive whole number of milliseconds");
       if (!record) return { state: "none" };
       const database = record.database;
@@ -170,13 +196,17 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
         }
       }
       handoff = outcome.state === "handed-over";
+      // A handover names the server it was made on; without that identity it is never honoured automatically.
+      if (handoff) {
+        try { serverId = server ? await bounded(server(), 15_000, "reading the server identity") : null; } catch { serverId = null; }
+      }
       this.finish();
       return outcome;
     },
     finish(): void {
       if (!record) return;
       const temporary = `${file}.${process.pid}.tmp`;
-      writeFileSync(temporary, JSON.stringify({ ...record, dropped, ...(handoff ? { handoff } : {}) }) + "\n", { flag: "wx" });
+      writeFileSync(temporary, JSON.stringify({ ...record, dropped, ...(handoff ? { handoff, server: serverId } : {}) }) + "\n", { flag: "wx" });
       renameSync(temporary, file);
     },
   };
