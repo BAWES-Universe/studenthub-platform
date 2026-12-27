@@ -13,7 +13,7 @@ const env = {
   OIDC_JWKS_URL: "https://identity.test.invalid/jwks", LOGIN_ALLOWED_RETURN_URLS: "https://studenthub.test.invalid/profile",
 };
 
-const always = ["abuse", "access", "adminJobs", "adminOutbox", "area", "bankResults", "callback", "companies", "contacts", "exports", "financeContracts", "financeSettled", "financeTransfers", "invoices", "lifecycle", "logout", "navigation", "organizationAccountManager", "organizationBrands", "organizationCreation", "organizationStores", "payContracts", "payHistory", "people", "personMerge", "platformEvents", "platformIntegrations", "platformOperations", "profile", "recruitChecklist", "recruitEmployerView", "recruitFulltimers", "recruitInterviews", "recruitInvitations", "recruitJobs", "recruitPeopleSearch", "recruitPipeline", "recruitRequestApplications", "recruitRequests", "referenceData", "registrations", "staffView", "start", "storeDocumentViews", "storeManager", "team", "web"].sort();
+const always = ["abuse", "access", "adminJobs", "adminOutbox", "area", "bankResults", "callback", "companies", "contacts", "exports", "financeContracts", "financeSettled", "financeTransfers", "invoices", "legacyReview", "lifecycle", "logout", "navigation", "organizationAccountManager", "organizationBrands", "organizationCreation", "organizationStores", "payContracts", "payHistory", "people", "personMerge", "platformEvents", "platformIntegrations", "platformOperations", "profile", "recruitChecklist", "recruitEmployerView", "recruitFulltimers", "recruitInterviews", "recruitInvitations", "recruitJobs", "recruitPeopleSearch", "recruitPipeline", "recruitRequestApplications", "recruitRequests", "referenceData", "registrations", "staffView", "start", "storeDocumentViews", "storeManager", "team", "web"].sort();
 const signed = [...always, "bankDetails", "browserEdit", "organizationApprovedToHire", "organizationCommercialTerms", "organizationDeletion", "organizationNotes", "organizationProfile", "organizationStatus", "preferences", "profileEdit"].sort();
 const KEY = Buffer.alloc(32, 7).toString("base64");
 
@@ -23,6 +23,7 @@ test("PREP_WIRING_SHAPE preserves application and web keys with and without sign
     [{ ...env, SAFE_WRITE_SIGNING_KEY: KEY, WORK_LANE_ENABLED: "false" }, signed]] as const) {
     const runtime = createRuntimeLoginFromEnv(environment)!;
     assert.deepEqual(Object.keys(runtime.application).sort(), expected);
+    assert.equal(!!runtime.application.legacyReview?.writes, "SAFE_WRITE_SIGNING_KEY" in environment);
     assert.deepEqual(Object.keys(runtime.application.web!).sort(), ["origin", "profiles", "returnTo"]);
     await runtime.close();
   }
@@ -81,7 +82,7 @@ test("PREP_WIRING_SOURCE keeps construction out of the login runtime", async () 
 test("PREP_WIRING_COUNT closes every independently constructed pool exactly once", async (t) => {
   const ended = new Map<pg.Pool, number>();
   t.mock.method(pg.Pool.prototype, "end", async function(this: pg.Pool) { ended.set(this, (ended.get(this) ?? 0) + 1); });
-  for (const [environment, expected] of [[env, 34], [{ ...env, SAFE_WRITE_SIGNING_KEY: KEY }, 40], [{ ...env, M4_CONTACT_DIGEST_KEY: KEY }, 35]] as const) {
+  for (const [environment, expected] of [[env, 35], [{ ...env, SAFE_WRITE_SIGNING_KEY: KEY }, 41], [{ ...env, M4_CONTACT_DIGEST_KEY: KEY }, 36]] as const) {
     ended.clear();
     const runtime = createRuntimeLoginFromEnv(environment)!;
     await runtime.close();
@@ -110,7 +111,7 @@ test("PREP_WIRING_ORG_SNAPSHOTS imported company snapshots are read only with OR
   for (const value of ["yes", "Imported", " imported"]) assert.throws(() => createRuntimeLoginFromEnv({ ...env, ORGANIZATION_SNAPSHOTS: value }), /ORGANIZATION_SNAPSHOTS must be unconfigured or imported/, value);
   const ended = new Map<pg.Pool, number>();
   t.mock.method(pg.Pool.prototype, "end", async function(this: pg.Pool) { ended.set(this, (ended.get(this) ?? 0) + 1); });
-  for (const [environment, expected] of [[{ ...env, ORGANIZATION_SNAPSHOTS: "" }, 34], [{ ...env, ORGANIZATION_SNAPSHOTS: "unconfigured" }, 34], [{ ...env, ORGANIZATION_SNAPSHOTS: "imported" }, 35]] as const) {
+  for (const [environment, expected] of [[{ ...env, ORGANIZATION_SNAPSHOTS: "" }, 35], [{ ...env, ORGANIZATION_SNAPSHOTS: "unconfigured" }, 35], [{ ...env, ORGANIZATION_SNAPSHOTS: "imported" }, 36]] as const) {
     ended.clear();
     const runtime = createRuntimeLoginFromEnv(environment)!;
     assert.deepEqual(Object.keys(runtime.application).sort(), always, `${environment.ORGANIZATION_SNAPSHOTS || "unset"}: the same services`);
