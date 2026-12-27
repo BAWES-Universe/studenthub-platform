@@ -22,6 +22,7 @@ const reasonText: Readonly<Record<string, string>> = {
   "access.unnormalisable": "The original email couldn’t be matched.",
   "access.emailDuplicate": "Several records at this company share an email.",
   "access.staffOnlyPolicy": "This access needs staff approval.",
+  "access.pointerOnly": "Only an older store link names this manager, not a manager account.",
   changed: "Original details changed", revoked: "Original access ended",
   group: "Matching records changed", policy: "Claim policy changed",
 };
