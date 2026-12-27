@@ -563,7 +563,7 @@ async function churn(t: TestContext, mode: AnyMode, kase: Case): Promise<{ pinne
 const TITLES: Record<string, string> = {
   LINK_CHURN_CANDIDATEWORK_RELINK: "History stays on P; nothing is imported for P2. The placement is a conflict, its sessions and decisions are held, exit 3 on every run.",
   LINK_CHURN_CANDIDATEWORK_UNLINK: "History stays on P. The placement is extra, sessions and decisions are held as no_person, exit 3 on every run.",
-  LINK_CHURN_CANDIDATEWORK_MIDRUN: "The first run writes C's history to P after the link moved to P2; its legacy totals read-back sees two unexplained keys, so it exits 3 itself.",
+  LINK_CHURN_CANDIDATEWORK_MIDRUN: "Safe: the store rechecks the person's link FOR SHARE in each write, so the first run refuses C's placement linkChanged, writes nothing of C's to P and exits 3; the rerun imports C's history to P2 and ends ok.",
   LINK_CHURN_PAYHISTORY_RELINK: "History stays on P; nothing is imported for P2. Every transfer is a conflict and every line changed, exit 3 on every run.",
   LINK_CHURN_PAYHISTORY_UNLINK: "History stays on P. Every transfer and line is extra and every line is held as no_person, exit 3 on every run.",
   LINK_CHURN_PAYHISTORY_MIDRUN: "Safe: the store rechecks each line's link FOR SHARE as it writes, so the first run refuses every transfer as linkChanged (exit 3) and writes nothing; the rerun imports C's history to P2.",
@@ -598,13 +598,14 @@ const PINS: Record<string, Pinned> = {
     changed: [],
   },
   LINK_CHURN_CANDIDATEWORK_MIDRUN: {
-    exits: [[3, "incomplete"], [3, "incomplete"], [3, "incomplete"]],
-    first: {"candidates": {"looked": 1, "linked": 1, "people": 1}, "stores": {"looked": 1, "mapped": 1}, "tables": {"work_assignments": {"legacy": 1, "inserted": 1, "imported": 1, "covered": 1, "verified": 1}, "work_sessions": {"legacy": 3, "inserted": 3, "imported": 3, "covered": 3, "verified": 3}, "work_decisions": {"legacy": 2, "inserted": 2, "imported": 2, "covered": 2, "verified": 2}}, "days": {"compared": 3}, "legacyTotals": {"keys": 2, "unexplained": 2, "clean": false}, "clean": false, "complete": false},
-    second: {"candidates": {"looked": 1, "linked": 1}, "stores": {"looked": 1, "mapped": 1}, "tables": {"work_assignments": {"legacy": 1, "conflicts": 1, "imported": 1, "covered": 1, "held": 1, "clean": false}, "work_sessions": {"legacy": 3, "issues": {"placement_not_accepted": 3}, "imported": 3, "covered": 3, "held": 3, "clean": false}, "work_decisions": {"legacy": 2, "issues": {"session_not_accepted": 2}, "imported": 2, "covered": 2, "held": 2, "clean": false}}, "days": {"compared": 3, "drift": {"missing_here": 3}, "clean": false}, "legacyTotals": {"keys": 2, "matching": 1, "gaps": {"held:placement_not_accepted": 3}, "unexplained": 1, "clean": false}, "clean": false, "complete": false},
-    refs: {"work_assignments": {"conflicts": ["place:1001:501:2026-11-01"], "held": ["place:1001:501:2026-11-01"]}, "work_sessions": {"issues": {"placement_not_accepted": ["cwh:c0a17011-0000-4000-8000-000000000001", "cwh:c0a17011-0000-4000-8000-000000000002", "cwh:c0a17011-0000-4000-8000-000000000003"]}, "held": ["cwh:c0a17011-0000-4000-8000-000000000001", "cwh:c0a17011-0000-4000-8000-000000000002", "cwh:c0a17011-0000-4000-8000-000000000003"]}, "work_decisions": {"issues": {"session_not_accepted": ["cwlf:f0a17011-0000-4000-8000-000000000001", "cwlf:f0a17011-0000-4000-8000-000000000003"]}, "held": ["cwlf:f0a17011-0000-4000-8000-000000000001", "cwlf:f0a17011-0000-4000-8000-000000000003"]}},
-    before: {"work_assignments.person_principal_id": {"P": 1}, "work_day_totals.person_principal_id": {"P": 3}, "work_decisions.person_principal_id": {"P": 2}, "work_sessions.person_principal_id": {"P": 3}},
-    after: {"work_assignments.person_principal_id": {"P": 1}, "work_day_totals.person_principal_id": {"P": 3}, "work_decisions.person_principal_id": {"P": 2}, "work_sessions.person_principal_id": {"P": 3}},
-    changed: [],
+    exits: [[3, "incomplete"], [0, "ok"], [0, "ok"]],
+    first: {"candidates": {"looked": 1, "linked": 1}, "stores": {"looked": 1, "mapped": 1}, "tables": {"work_assignments": {"legacy": 1, "refused": {"linkChanged": 1}, "skipped": 1, "clean": false}, "work_sessions": {"legacy": 3, "issues": {"placement_not_accepted": 3}, "skipped": 3, "clean": false}, "work_decisions": {"legacy": 2, "issues": {"session_not_accepted": 2}, "skipped": 2, "clean": false}}, "days": {"compared": 3, "drift": {"missing_here": 3}, "clean": false}, "legacyTotals": {"keys": 1, "matching": 1, "gaps": {"held:placement_not_accepted": 3}}, "clean": false, "complete": false},
+    second: {"candidates": {"looked": 1, "linked": 1, "people": 1}, "stores": {"looked": 1, "mapped": 1}, "tables": {"work_assignments": {"legacy": 1, "inserted": 1, "imported": 1, "covered": 1, "verified": 1}, "work_sessions": {"legacy": 3, "inserted": 3, "imported": 3, "covered": 3, "verified": 3}, "work_decisions": {"legacy": 2, "inserted": 2, "imported": 2, "covered": 2, "verified": 2}}, "days": {"compared": 3}, "legacyTotals": {"keys": 1, "matching": 1}},
+    third: {"candidates": {"looked": 1, "linked": 1, "people": 1}, "stores": {"looked": 1, "mapped": 1}, "tables": {"work_assignments": {"legacy": 1, "unchanged": 1, "imported": 1, "covered": 1, "verified": 1}, "work_sessions": {"legacy": 3, "unchanged": 3, "imported": 3, "covered": 3, "verified": 3}, "work_decisions": {"legacy": 2, "unchanged": 2, "imported": 2, "covered": 2, "verified": 2}}, "days": {"compared": 3}, "legacyTotals": {"keys": 1, "matching": 1}},
+    refs: undefined,
+    before: {},
+    after: {"work_assignments.person_principal_id": {"P2": 1}, "work_day_totals.person_principal_id": {"P2": 3}, "work_decisions.person_principal_id": {"P2": 2}, "work_sessions.person_principal_id": {"P2": 3}},
+    changed: ["public.work_assignments", "public.work_decisions", "public.work_sessions"],
   },
   LINK_CHURN_PAYHISTORY_RELINK: {
     exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
@@ -727,6 +728,47 @@ for (const mode of ["candidatework", "payhistory", "recruit", "promote", "docpro
   }
 }
 
+test("LINK_CHURN_CANDIDATEWORK_REPLAY: after a complete import, a replay whose link moves between its read and its write refuses the placement linkChanged (exit 3), counts nothing unchanged, and the stored rows stay identical", async (t) => {
+  const w = await world(t, "candidatework");
+  const first = await w.run();
+  assert.deepEqual([first.exit, first.receipt.status, w.section(first.receipt).tables.work_assignments.inserted], [0, "ok", 1], "the first run imports C's hours to P");
+  const before = await snapshot(w.db.pool);
+  // The replay plans with P (the same digests as stored), then staff move C to P2 before its write.
+  const replay = await w.run(afterLinkRead("candidatework", () => relink(w.db, w.P, w.P2, w.legacy)));
+  const tables = w.section(replay.receipt).tables;
+  assert.deepEqual([replay.exit, replay.receipt.status, tables.work_assignments.inserted, tables.work_assignments.unchanged, tables.work_assignments.refused],
+    [3, "incomplete", 0, 0, { linkChanged: 1 }], "the exact replay of C's placement is refused linkChanged, never counted unchanged");
+  assert.deepEqual([tables.work_sessions.unchanged, tables.work_decisions.unchanged], [0, 0], "and nothing under it is counted unchanged");
+  assert.deepEqual(changed(before, await snapshot(w.db.pool)).filter((n) => n.startsWith("public.work_")), [], "the stored history is identical");
+  assert.deepEqual(await w.people(), { "work_assignments.person_principal_id": { P: 1 }, "work_day_totals.person_principal_id": { P: 3 },
+    "work_decisions.person_principal_id": { P: 2 }, "work_sessions.person_principal_id": { P: 3 } }, "and still sits on P");
+  for (const f of w.receipts()) for (const v of [w.P, w.P2, ...LEGACY_REFS]) assert.ok(!f.text.includes(v), "no receipt carries a person, a legacy id or a legacy ref");
+});
+// Each candidate write rechecks its own person's link, not only the first: staff move C to P2 just before the session
+// write (the placement is already on P) or just before the decision write (placement and sessions on P). The moved
+// rows are refused linkChanged and nothing of C's is committed after the move; what committed before stays on P.
+for (const before of ["SESSIONS", "DECISIONS"] as const) {
+  const write = before === "SESSIONS" ? "importSessions" : "importDecisions";
+  test(`LINK_CHURN_CANDIDATEWORK_BEFORE_${before}: a link moved just before the ${before.toLowerCase()} write is refused there linkChanged, and nothing of C's is committed after the move`, async (t) => {
+    const w = await world(t, "candidatework");
+    let atMove: Record<string, Record<string, number>> | undefined;
+    const run = await w.run((target) => ({ ...target, workImport: (links) => {
+      const store = target.workImport(links);
+      return new Proxy(store, { get: (s, key) => {
+        const value = Reflect.get(s, key, s) as unknown;
+        if (key !== write) return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(s) : value;
+        return async (...args: unknown[]) => { if (!atMove) { await relink(w.db, w.P, w.P2, w.legacy); atMove = await w.people(); }
+          return (value as (...a: unknown[]) => unknown).apply(s, args); };
+      } });
+    } }));
+    assert.ok(atMove, `candidatework BEFORE_${before}: the link moved before the ${before.toLowerCase()} write`);
+    assert.deepEqual(await w.people(), atMove, `candidatework BEFORE_${before}: nothing of C's is committed after the move`);
+    const tables = w.section(run.receipt).tables;
+    assert.deepEqual([tables.work_sessions.refused, tables.work_decisions.refused], before === "SESSIONS" ? [{ linkChanged: 3 }, {}] : [{}, { linkChanged: 2 }],
+      `candidatework BEFORE_${before}: the moved rows are refused linkChanged in their own write`);
+    assert.deepEqual([run.exit, run.receipt.status], [3, "incomplete"], `candidatework BEFORE_${before}: the run ends incomplete`);
+  });
+}
 test("LINK_CHURN_PAYHISTORY_REPLAY: after a complete import, a replay whose link moves between its read and its write is refused linkChanged (exit 3), never counted unchanged, and the stored rows stay identical", async (t) => {
   const w = await world(t, "payhistory");
   const first = await w.run();

@@ -398,8 +398,8 @@ test("M-7 synthetic partial-commit recovery, candidatework: a writer session ter
   let killer: ReturnType<typeof terminateWriterWhenBlocked> | undefined;
   let killedAt: Awaited<ReturnType<typeof terminateWriterWhenBlocked>> | undefined;
   try {
-    const first = await c.run((target) => ({ ...target, workImport: () => {
-      const store = target.workImport();
+    const first = await c.run((target) => ({ ...target, workImport: (links) => {
+      const store = target.workImport(links);
       return { ...store,
         importPlacements: (r) => store.importPlacements(r),
         importSessions: async (r) => {
@@ -437,8 +437,8 @@ test("M-7 synthetic partial-commit recovery, candidatework: a decisions call tha
 
   // Run 1: placements and sessions commit; the decisions store commits the first decision as its own call, then the write fails.
   let committed: string[] = [];
-  const first = await c.run((target) => ({ ...target, workImport: () => {
-    const store = target.workImport();
+  const first = await c.run((target) => ({ ...target, workImport: (links) => {
+    const store = target.workImport(links);
     return { ...store,
       importPlacements: (r) => store.importPlacements(r),
       importSessions: (r) => store.importSessions(r),
