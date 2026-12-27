@@ -7,8 +7,8 @@ import { NOT_FOUND, UNAUTHORIZED, decodeSegment, errorPage, html, sendJson, sess
 
 // Recruit R5: GET /recruit/requests/<requestId>/people/<personId> shows a person
 // suggested to, invited to or working through a request to the request's company
-// (and to operator staff). Documents (CV, photo, civil ID images) come only as
-// authorised, time-limited, audited links from the documents area, through a port.
+// (and to operator staff). Documents (CV, photo, and civil ID images while the person works
+// for the request's company) come only as authorised, time-limited, audited links from the documents area, through a port.
 
 export interface RecruitEmployerViewStore {
   person(principalId: string, requestId: string, personId: string): Promise<{ person: EmployerPersonRow; records: readonly EmployerRecordRow[]; link: EmployerLinkRow; staff: boolean } | null>;
@@ -37,8 +37,28 @@ export async function employerSight(store: RecruitEmployerViewStore, viewer: str
   return Boolean(r && (r.staff || employerMaySee(r.link)));
 }
 
-export function employerDocumentsPort(store: RecruitEmployerViewStore, documents: CandidateDocuments): EmployerDocumentsPort {
-  const delivery = new EmployerDocuments({ documents, sight: { maySee: (viewer, subject, requestId) => employerSight(store, viewer, subject, requestId) }, audit: { recordView: (view) => store.recordEmployerDocumentView(view) } });
+/**
+ * Whether the person works for the request's company now, from Work assignments (not a card's stage, a suggestion
+ * or an invitation). Absent means no reader but operator staff sees civil ID images.
+ */
+export interface EmployerPlacementPort { placedThrough(personId: string, requestId: string): Promise<boolean> }
+
+/**
+ * Civil ID images through a request: operator staff, or a reader with sight whose person currently works for the
+ * request's company (an assignment that has not ended). Legacy showed identity documents only for a company's own
+ * workers (decision SHU-200), never to suggestions; sight ends when the assignment does.
+ */
+export async function employerIdentitySight(store: RecruitEmployerViewStore, placement: EmployerPlacementPort | undefined, viewer: string,
+  personId: string, requestId: string): Promise<boolean> {
+  const r = await store.person(viewer, requestId, personId);
+  if (!r) return false;
+  if (r.staff) return true;
+  return Boolean(placement && employerMaySee(r.link) && await placement.placedThrough(personId, requestId));
+}
+
+export function employerDocumentsPort(store: RecruitEmployerViewStore, documents: CandidateDocuments, placement?: EmployerPlacementPort): EmployerDocumentsPort {
+  const delivery = new EmployerDocuments({ documents, sight: { maySee: (viewer, subject, requestId) => employerSight(store, viewer, subject, requestId),
+    mayIdentify: (viewer, subject, requestId) => employerIdentitySight(store, placement, viewer, subject, requestId) }, audit: { recordView: (view) => store.recordEmployerDocumentView(view) } });
   return {
     links: async (session, personId, requestId) => (await delivery.links(session, personId, requestId)).map((l) => ({ type: l.type, url: l.url, expiresAt: new Date(l.expiresAt).toISOString() })),
     deliver: (session, url) => delivery.deliver(session, url),
@@ -47,9 +67,10 @@ export function employerDocumentsPort(store: RecruitEmployerViewStore, documents
 
 const kuwaitToday = (now: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kuwait", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 
-export function createRecruitEmployerView(p: { sessions: Pick<SessionStore, "get">; store: RecruitEmployerViewStore; documents?: EmployerDocumentsPort; now?: () => Date }): RecruitEmployerView {
+export function createRecruitEmployerView(p: { sessions: Pick<SessionStore, "get">; store: RecruitEmployerViewStore; placement?: EmployerPlacementPort;
+  documents?: EmployerDocumentsPort; now?: () => Date }): RecruitEmployerView {
   return {
-    withDocuments: (documents) => createRecruitEmployerView({ ...p, documents: employerDocumentsPort(p.store, documents) }),
+    withDocuments: (documents) => createRecruitEmployerView({ ...p, documents: employerDocumentsPort(p.store, documents, p.placement) }),
     async deliver(s, url) {
       if (!s || !p.documents) return undefined;
       try { return await p.documents.deliver(s, url); } catch { return undefined; }
