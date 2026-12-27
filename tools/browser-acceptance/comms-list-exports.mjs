@@ -42,9 +42,20 @@ const cleanups = [];
 const CLEANUP_BOUND_MS = (() => {
   const value = process.env.COMMS_BROWSER_CLEANUP_BOUND_MS;
   if (value === undefined || value === "") return 60_000;
-  assert.match(value, /^[1-9][0-9]{2,5}$/, "COMMS_BROWSER_CLEANUP_BOUND_MS is 100 to 600000 ms");
-  return Math.min(Number(value), 600_000);
+  assert.ok(/^[1-9][0-9]{2,5}$/.test(value) && Number(value) <= 600_000, "COMMS_BROWSER_CLEANUP_BOUND_MS is 100 to 600000 ms");
+  return Number(value);
 })();
+// After the bounded cleanup, the run still holds its database drop: it waits up to this long more for the drop in flight,
+// then checks the catalog by exact name, and without proof hands the database over in its record (run-database.ts). The
+// wait is 120 s; only a control lowers it (COMMS_BROWSER_DROP_SETTLE_MS, 100 to 600000 ms).
+const DROP_SETTLE_MS = (() => {
+  const value = process.env.COMMS_BROWSER_DROP_SETTLE_MS;
+  if (value === undefined || value === "") return 120_000;
+  assert.ok(/^[1-9][0-9]{2,5}$/.test(value) && Number(value) <= 600_000, "COMMS_BROWSER_DROP_SETTLE_MS is 100 to 600000 ms");
+  return Number(value);
+})();
+// Set once the run's record exists: settles the run's database before the report (see the outer finally).
+let settleRunDatabase;
 /**
  * Settles as `work` does, or rejects with `what` "did not finish within N s" once the bound passes. The timer is cleared
  * as soon as the race settles, so it never outlives the wait. It is not unref'd: a hung close must still reach the bound
@@ -98,12 +109,16 @@ try {
   let db;
   // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it;
   // recordedRunDatabase passes both through.
-  const { recordedRunDatabase } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
+  const { recordedRunDatabase, databaseAbsent, honourHandedOverDatabases } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
   // The run records its database's exact name in a new file of its own in the output folder the moment its CREATE
   // commits, and marks it dropped once its own drop succeeds (tools/browser-acceptance/src/run-database.ts).
   const record = recordedRunDatabase(output, TAG);
+  // A direct run (no supervisor) first honours what earlier direct runs handed over in this output folder: each record
+  // there with handoff: true names one database of this runner's, dropped by that exact name and checked gone.
+  if (!record.given) { const honoured = await honourHandedOverDatabases(output, base, "comms_lists_browser_"); if (honoured.length) evidence.honouredHandoffs = honoured; }
+  settleRunDatabase = () => record.settle(DROP_SETTLE_MS, (name) => databaseAbsent(base, name));
   cleanups.push(() => record.finish());
-  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(async () => { await drop(); record.markDropped(); }), "comms_lists_browser_", record.given, record.onCreated); } finally { console.log = log; }
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop)), "comms_lists_browser_", record.given, record.onCreated); } finally { console.log = log; }
   const pool = db.pool, authz = new PostgresAuthzStore(pool);
   const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   cleanups.push(() => logins.close?.());
@@ -322,6 +337,15 @@ try {
 } finally {
   for (const [index, step] of cleanups.reverse().entries()) {
     try { await within(step, `cleanup step ${index + 1}`); } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); }
+  }
+  // The run never reports its database gone without proof: the drop proved, or the exact name checked absent. Otherwise
+  // the record hands it over by exact name, and that is this run's cleanup failure.
+  if (settleRunDatabase) {
+    try {
+      const settled = await settleRunDatabase();
+      evidence.runDatabase = settled.state;
+      if (settled.state === "handed-over") evidence.cleanupFailure = `the run database ${settled.database} is not proved dropped (${settled.reason}); its record hands it over by exact name${evidence.cleanupFailure ? `; first: ${evidence.cleanupFailure}` : ""}`.slice(0, 600);
+    } catch (error) { evidence.runDatabase = "unknown"; evidence.cleanupFailure ??= `settling the run database: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; }
   }
   await report();
 }
