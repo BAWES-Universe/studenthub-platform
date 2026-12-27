@@ -205,7 +205,10 @@ const cleanupFor = (database, marker) => onceCleanup({
 // 143, or 1 if the cleanup failed. The control loop then starts nothing new and prints no verdict.
 let current, stopping = false;
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.once(signal, () => {
+  // process.on, not once: a second SIGINT or SIGTERM while the cleanup runs is ignored instead of falling through to
+  // Node's default, which would kill the control before the cleanup finishes.
+  process.on(signal, () => {
+    if (stopping) { process.stdout.write(`Comms close control: ${signal} again, still cleaning up\n`); return; }
     stopping = true;
     process.stdout.write(`Comms close control: ${signal}, stopping\n`);
     (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then((report) => {

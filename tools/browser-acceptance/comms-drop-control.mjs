@@ -106,7 +106,10 @@ const cleanupFor = (folder, prefix) => onceCleanup({
 // A SIGINT or SIGTERM stops the current run through its cleanup, as in comms-close-control.mjs; nothing new starts.
 let current, stopping = false;
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.once(signal, () => {
+  // process.on, not once: a second SIGINT or SIGTERM while the cleanup runs is ignored instead of falling through to
+  // Node's default, which would kill the control before the cleanup finishes.
+  process.on(signal, () => {
+    if (stopping) { process.stdout.write(`Comms drop control: ${signal} again, still cleaning up\n`); return; }
     stopping = true;
     process.stdout.write(`Comms drop control: ${signal}, stopping\n`);
     (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then((report) => {
