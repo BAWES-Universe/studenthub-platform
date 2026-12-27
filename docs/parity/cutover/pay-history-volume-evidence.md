@@ -36,7 +36,7 @@ as an operator would after loading M-4, so the empty read model's statistics are
 Hand mutants, all killed: no link recheck on insert; settled ignoring transfer status; a held line not holding its
 transfer; `stored()` dropping children; the page not using the person index; a replay rewriting.
 
-## Finding (reported to the importer, not fixed here)
+## Finding (reported to the importer; fixed in b1055b7e)
 
 When the read model's statistics were taken while it was empty (any `ANALYZE` before the first import), the write
 is quadratic in transfers. Each line's foreign-key check on `legacy_pay_history_transfers` uses the session's cached
@@ -48,9 +48,13 @@ in the same transaction.
 | analyzed while empty (as is) | 35 to 39 s | 0.10 to 0.74 ms | 62,859 scans, 160,334,951 rows read |
 | never analyzed | 11.4 s | flat | |
 | analyzed, plus `SET LOCAL plan_cache_mode = force_custom_plan` in `importTransfers` | 14.6 s | flat | 5,710 scans, 576,446 rows; 62,137 index scans |
+| the importer's fix b1055b7e (the same setting in `importTransfers` and `stored()`) | 10.6 s | flat | 5,710 scans, 576,446 rows; 62,137 index scans |
 
 The same seq-scan choice shows in `stored()`: its children subquery scans all children once per transfer (5,295
-scans, 2.9 M rows, about 0.2 s here). It grows the same way but is small at this volume. The import holds its FOR SHARE
+scans, 2.9 M rows, about 0.2 s here). It grows with transfers times children but is small at this volume. The setting
+in `stored()` does not change it, since its statements are planned for their values already: on b1055b7e the counts
+are the same. An `ANALYZE` of the read model after the import commits, or a join in place of the correlated subquery,
+would. It is left as is. The import holds its FOR SHARE
 link locks for the whole call, so staff link changes wait the whole 35 s.
 
 Reproduced outside the suite on a bare schema (4,000 transfers of 12 lines): analyzed while empty, 0.8 to 7.2 ms per
