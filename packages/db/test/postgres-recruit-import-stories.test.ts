@@ -20,7 +20,7 @@ before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   pool = new pg.Pool({ connectionString: URL });
   await runMigrations(pool);
-  store = new PostgresRecruitImportStore({ pool });
+  store = new PostgresRecruitImportStore({ pool, links: null });
   authz = new PostgresAuthzStore(pool);
   await authz.upsertOrganization(createOrganization({ id: OPS_ORG, name: "Operator" }));
   ORG = `rstory-org-${randomUUID()}`;

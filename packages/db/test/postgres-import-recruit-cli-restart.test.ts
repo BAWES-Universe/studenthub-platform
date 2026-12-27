@@ -419,8 +419,8 @@ test("RECRUIT_RESTART_PARTIAL: m4 recruit, an invitations call that commits its 
   // Run 1: requests, full-timers, suggestions and stories commit; the invitations store commits the first invitation
   // as its own call, then the run fails.
   let committed: string[] = [];
-  const first = await cli.run({ wrap: (target) => ({ ...target, recruitImport: () => {
-    const store = target.recruitImport();
+  const first = await cli.run({ wrap: (target) => ({ ...target, recruitImport: (links) => {
+    const store = target.recruitImport(links);
     return override(store, { importInvitations: async (rows) => {
       const done = await store.importInvitations(rows.slice(0, 1));
       committed = rows.slice(0, 1).map((x) => x.legacyUuid);
@@ -457,8 +457,8 @@ test("RECRUIT_RESTART_KILLED: m4 recruit, a writer session terminated while its 
   let killer: ReturnType<typeof terminateWriterWhenBlocked> | undefined;
   let first;
   try {
-    first = await cli.run({ wrap: (target) => ({ ...target, recruitImport: () => {
-      const store = target.recruitImport();
+    first = await cli.run({ wrap: (target) => ({ ...target, recruitImport: (links) => {
+      const store = target.recruitImport(links);
       return override(store, { importInterviews: async (rows) => {
         await client.query("BEGIN");
         await client.query("SELECT 1 FROM recruit_request_applications WHERE legacy_application_uuid = $1 FOR UPDATE", [A1]);

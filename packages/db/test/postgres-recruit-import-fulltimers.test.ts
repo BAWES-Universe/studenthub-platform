@@ -14,7 +14,7 @@ before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   pool = new pg.Pool({ connectionString: URL });
   await runMigrations(pool);
-  store = new PostgresRecruitImportStore({ pool });
+  store = new PostgresRecruitImportStore({ pool, links: null });
 });
 after(async () => pool.end());
 
