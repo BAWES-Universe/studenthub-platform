@@ -62,7 +62,10 @@ export async function grant(client: pg.PoolClient, record: Placement, terms: Ter
       AND (org_id=$3 OR (org_id=ANY($4::text[]) AND scope='subtree')) ORDER BY id FOR UPDATE`, [target, role, orgId, ancestors]);
     const direct = held.rows.find((g) => g.org_id === orgId);
     if (direct?.scope === scope || direct?.scope === "subtree") return direct.id as string;
-    if (!direct && held.rowCount) return held.rows[0].id as string;
+    // A narrower direct grant can coexist with inherited subtree access.
+    // Widening it would leave access behind if the parent grant went away.
+    const inherited = held.rows.find((g) => g.org_id !== orgId);
+    if (inherited) return inherited.id as string;
     const granted = await client.query(`INSERT INTO grants (principal_id,org_id,role,scope) VALUES ($1,$2,$3,$4)
       ON CONFLICT (principal_id,org_id,role) DO UPDATE SET scope='subtree'
       WHERE grants.scope='self' AND excluded.scope='subtree' RETURNING id`, [target, orgId, role, scope]);
