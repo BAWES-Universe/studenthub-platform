@@ -103,6 +103,9 @@ interface FakeDb {
   candidateFailOn?: "totals";
   /** The target's latest-write stamp (0665), as `recordWrite` leaves it. */
   lastWrite?: { invocation: string; status: string } | null;
+  /** The invocation whose legacy access was activated (0417), and a switch that makes activation fail. */
+  activated?: string;
+  activationFails?: boolean;
   /** Documents earlier runs promoted, as `promotedDocuments` reads them (M-7). */
   /** Earlier promotions; principalId defaults to PERSON, the person the accepted copy's pairs are linked to. */
   promotedDocs?: { principalId?: string; legacyId: string; kind: string; sha256: string }[];
@@ -263,6 +266,12 @@ function harness(opts: HarnessOptions = {}): Harness {
       if (status === "started") { db.lastWrite = { invocation, status }; return; }
       if (db.lastWrite?.invocation !== invocation || db.lastWrite.status !== "started") throw new Error("m4.lastWrite");
       db.lastWrite = { invocation, status };
+    },
+    activateAccess: async (invocation) => {
+      assert.equal(db.writer, me, "access is activated only by the lock holder");
+      // Like 0417: only the latest write, once ok.
+      if (db.lastWrite?.invocation !== invocation || db.lastWrite.status !== "ok" || db.activationFails) throw new Error("m4.accessActivation");
+      db.activated = invocation;
     },
     lastWrite: async () => { assert.equal(db.writer, me, "the latest write is read under the writer lock"); return db.lastWrite ?? null; },
     mappedLegacyIds: async (tables) => {
@@ -663,6 +672,19 @@ test("the plan binds the reconciliation: same mapped rows and digests with other
   try { assert.equal(await main(["write"], h.deps), 0); } finally { cleanup(h); }
 });
 
+test("ACCESS_HANDOFF a write activates legacy access only after its ok receipt, and a failed activation leaves it off", async () => {
+  const expected = await planId();
+  const db = { ...fakeDb(), activationFails: true };
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    assert.equal(await main(["write"], h.deps), 1, "a write whose activation fails ends failed");
+    const r = h.receipt("write");
+    assert.deepEqual([r.status, r.code, r.access, db.activated], ["failed", "m4.accessActivation", undefined, undefined], "no receipt says access is on");
+    assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the write itself was stamped ok before the receipt");
+    assert.ok(!acceptWrite(r, h.invocation, expected, 1), "and the operator has no passing receipt");
+  } finally { cleanup(h); }
+});
+
 test("write imports in order under the writer lock and its own receipt passes acceptWrite with exit 0", async () => {
   const expected = await planId();
   const db = fakeDb();
@@ -680,6 +702,8 @@ test("write imports in order under the writer lock and its own receipt passes ac
     assert.deepEqual(r.stale, { brand_company: 0, candidate_contact: 0, company_contact: 0, legacy_access: 0 }, "nothing earlier runs wrote is left unwritten by this plan");
     assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true ")), "the log reports the final status");
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the target's latest write is this one, ok");
+    assert.deepEqual([db.activated, r.access], [h.invocation, "activated"], "legacy access is activated for this write, after its ok receipt");
+    assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true access=activated ")), "and the log says so");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
     assert.ok(!acceptWrite(r, h.invocation, expected, 1));
     assert.ok(!acceptWrite(r, randomUUID(), expected, 0));

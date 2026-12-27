@@ -126,6 +126,11 @@ const mutations = [
     "AND v.email=principal_email_key(p.email)", "AND v.email=p.email"],
   ["verified bypasses staff policy", "staffOnly never offers", "OFFERS_ROUNDTRIP", storeImport,
     "policy === \"offer\" ? null", "true ? null"],
+  // 0417: the access pages trust only the latest ok write that reconciled access and was activated after its receipt.
+  ["access live without activation", "a write that skipped access hides offers", "OFFERS_IDENTITY", grant,
+    "AND h.activated_invocation = w.invocation", ""],
+  ["incomplete write activated", "an incomplete write cannot be activated", "OFFERS_IDENTITY", storeImport,
+    "AND w.status = 'ok'", ""],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern GPT asked

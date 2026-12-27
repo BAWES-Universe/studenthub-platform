@@ -10,6 +10,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 
 
 import { PostgresLegacyAccessOffers } from "@studenthub/db/legacy-access-offers";
+import { activateLegacyAccess } from "@studenthub/db/import";
 import { PostgresLegacyAccessReview, type LegacyReviewRequest } from "@studenthub/db/legacy-access-review";
 import { PostgresAccessPausesStore, principalAuditRef, requestAuditRef } from "@studenthub/db/access";
 import { mayOpenAccessAdmin } from "../../access/src/grant-catalogue.js";
@@ -130,7 +131,8 @@ function diff(before: Record<string, string[]>, after: Record<string, string[]>)
   return out;
 }
 /** The latest-write stamp every write updates whatever legacy holds; journey() checks it apart, against each receipt. */
-const BOOKKEEPING = new Set(["public.legacy_import_last_write"]);
+// The latest write and its access handoff (0417) name each invocation, so they change on every replay.
+const BOOKKEEPING = new Set(["public.legacy_import_last_write", "public.legacy_access_handoff"]);
 function changedTables(before: Record<string, string[]>, after: Record<string, string[]>) {
   return Object.fromEntries(Object.entries(diff(before, after)).filter(([t]) => !BOOKKEEPING.has(t)));
 }
@@ -295,7 +297,24 @@ test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", asy
     assert.equal(await h.accept(offer), "access.importNotAccepted", "pending run blocks claim");
     assert.deepEqual(await h.staff.act("admin",h.request(id)), { kind: "refused", reason: "access.importNotAccepted" }, "pending run blocks staff");
   }
+  // 0417: an importer that never reconciles legacy access (an older build) still stamps its own write ok. That write
+  // is not the one that reconciled access, so offers stay hidden, claims and staff refused.
+  await h.sql("UPDATE legacy_import_last_write SET invocation=$1, status='ok'", randomUUID());
+  assert.equal(await h.own.list("alex"), null, "a write that skipped access hides offers");
+  assert.equal(await h.accept(offer), "access.importNotAccepted", "a write that skipped access blocks claim");
+  assert.deepEqual(await h.staff.act("admin",h.request(id)), { kind: "refused", reason: "access.importNotAccepted" }, "a write that skipped access blocks staff");
   await h.write();
+  // A write stamped ok and reconciled, but interrupted before its activation (after the ok, before the receipt):
+  // access stays off until that same invocation is activated, and only while it is the latest ok write.
+  const [{ invocation: latest }] = await h.sql("SELECT invocation::text AS invocation FROM legacy_import_last_write") as [{ invocation: string }];
+  await h.sql("UPDATE legacy_access_handoff SET activated_invocation=NULL, activated_at=NULL");
+  assert.equal(await h.accept(offer), "access.importNotAccepted", "an ok write not yet activated blocks claim");
+  assert.equal(await activateLegacyAccess(h.db.pool, randomUUID()), false, "another invocation cannot activate it");
+  await h.sql("UPDATE legacy_import_last_write SET status='incomplete'");
+  assert.equal(await activateLegacyAccess(h.db.pool, latest), false, "an incomplete write cannot be activated");
+  await h.sql("UPDATE legacy_import_last_write SET status='ok'");
+  assert.equal(await activateLegacyAccess(h.db.pool, latest), true, "the latest ok, reconciled write is activated");
+  assert.equal(await activateLegacyAccess(h.db.pool, latest), true, "activating it again changes nothing");
   assert.deepEqual(await h.grantCount(), none, "no automatic grant");
   // A failure after the grant and both audit inserts must roll all three back.
   await h.sql(`CREATE FUNCTION reject_fixture_claim() RETURNS trigger LANGUAGE plpgsql AS $$

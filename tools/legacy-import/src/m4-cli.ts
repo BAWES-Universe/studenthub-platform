@@ -107,7 +107,7 @@ import { createHash, createHmac } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
-import { importLegacyAccess, readAccessPolicy, recordAccessDecision } from "@studenthub/db/import";
+import { activateLegacyAccess, importLegacyAccess, readAccessPolicy, recordAccessDecision } from "@studenthub/db/import";
 import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, PostgresLegacyPayHistoryStore, personContactDigest } from "@studenthub/db/import";
 import { CivilIdVault, PROFILE_PARITY_REVISION } from "@studenthub/profile";
 import { ORGANIZATION_PARITY_REVISION } from "@studenthub/organizations";
@@ -218,6 +218,8 @@ export interface M4Receipt {
   readonly invocation: string;
   readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose" | "accessdecision";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
+  /** A write whose legacy access was activated after this `ok` receipt (0417); absent means access stays off. */
+  readonly access?: "activated";
   readonly at: string;
   /** Set once the run got as far as computing them. */
   readonly revision?: string;
@@ -637,6 +639,11 @@ export interface WriteTarget {
    * status is set only on this invocation's own started row, and throws when there is none.
    */
   recordWrite(invocation: string, status: "started" | "ok" | "incomplete" | "refused_rows"): Promise<void>;
+  /**
+   * The legacy access activation point (0417), on the lock-holding session, after the `ok` receipt is published:
+   * throws unless this invocation is the latest write, is `ok`, and reconciled legacy access.
+   */
+  activateAccess(invocation: string): Promise<void>;
   /** The latest write's invocation and status (0665), on the lock-holding session, or null when none ran. */
   lastWrite(): Promise<{ readonly invocation: string; readonly status: string } | null>;
   /** Every id map row of the given legacy tables, on the lock-holding session; only after claimWriter. */
@@ -738,6 +745,10 @@ export const ACCESS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations 
   AND to_regclass('public.legacy_access_review') IS NOT NULL
   AND to_regclass('public.legacy_access_key') IS NOT NULL
   AND to_regclass('public.legacy_access_decisions') IS NOT NULL AS ready`;
+/** The legacy access handoff (0417), checked beside ACCESS_READY_SQL: without it the write refuses `schema`. */
+export const M4_ACCESS_HANDOFF_MIGRATION = "0417_legacy_access_handoff";
+export const ACCESS_HANDOFF_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_HANDOFF_MIGRATION}')
+  AND to_regclass('public.legacy_access_handoff') IS NOT NULL AS ready`;
 export const SCHEMA_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_candidate_snapshots') IS NOT NULL
   AND to_regclass('public.legacy_candidate_contacts') IS NOT NULL AS ready`;
@@ -928,7 +939,10 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       try { return (await pool.query<{ ready: boolean }>(LAST_WRITE_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
     accessReady: async () => {
-      try { return (await pool.query<{ ready: boolean }>(ACCESS_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
+      try {
+        return (await pool.query<{ ready: boolean }>(ACCESS_READY_SQL)).rows[0]?.ready === true
+          && (await pool.query<{ ready: boolean }>(ACCESS_HANDOFF_READY_SQL)).rows[0]?.ready === true;
+      } catch { return false; }
     },
     accessPolicy: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
@@ -998,6 +1012,10 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       const { rowCount } = await writer.query(
         "UPDATE legacy_import_last_write SET status = $2, at = clock_timestamp() WHERE invocation = $1 AND status = 'started'", [invocation, status]);
       if (rowCount !== 1) throw new Error("m4.lastWrite");
+    },
+    activateAccess: async (invocation) => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      if (!await activateLegacyAccess(writer, invocation)) throw new Error("m4.accessActivation");
     },
     lastWrite: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
@@ -1301,11 +1319,12 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let vanished: M4Receipt["vanished"];
   let stale: M4Receipt["stale"];
   let disposition: M4Receipt["disposition"];
+  let access: M4Receipt["access"];
   const publish = (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => {
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}), ...(access ? { access } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -1459,9 +1478,17 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const status = !report.ok ? "refused_rows" : gone > 0 || left > 0 ? "incomplete" : "ok";
     await target.recordWrite(invocation, status);
     publish(status);
+    // The activation point (0417): only once the `ok` receipt is on disk does legacy access go live for this write,
+    // and the receipt is published again to say so. An interruption before this leaves access off (the pages refuse),
+    // and a receipt without `access: "activated"` tells the operator to run the write again.
+    if (status === "ok") {
+      await target.activateAccess(invocation);
+      access = "activated";
+      publish(status);
+    }
     for (const line of receipt(report)) deps.log(line);
     deps.log(`m4 write vanished=${gone} stale=${left}`);
-    deps.log(`m4 write ${status} ok=${status === "ok"} invocation=${invocation} plan=${identity}`);
+    deps.log(`m4 write ${status} ok=${status === "ok"} access=${access ?? "off"} invocation=${invocation} plan=${identity}`);
     return status === "ok" ? 0 : 3;
   } catch (error) {
     if (error instanceof Refusal && !writing) {

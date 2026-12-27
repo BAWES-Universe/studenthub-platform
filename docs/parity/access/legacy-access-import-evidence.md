@@ -7,7 +7,7 @@ The journeys use synthetic data on an isolated PostgreSQL database. They exercis
 | Journey in `packages/db/test/postgres-import-m4-access-offers.test.ts` | Observable result |
 |---|---|
 | `OFFERS_BASELINE` | A member and manager can share an ID. A separate pointer resolves to its own store. A manager with a parent-company source is placed on the child. Deleted contacts are excluded. Only staff see review names. Offers, reports and receipts exclude contact details, and every report and receipt file the journey wrote is checked for fixture names and addresses. No email is queued. |
-| `OFFERS_IDENTITY` | A negative OIDC answer, legacy verification, another address, a changed address and a wrong key fail closed. All three non-accepted write statuses block both paths. Two accepts give one grant, one event and one correlated audit. |
+| `OFFERS_IDENTITY` | A negative OIDC answer, legacy verification, another address, a changed address and a wrong key fail closed. All three non-accepted write statuses block both paths. So does an `ok` write that did not reconcile legacy access (as an older importer would stamp), and an `ok` write not yet activated after its receipt (migration 0417). Only the latest `ok` write that reconciled access can be activated, and activating it again changes nothing. Two accepts give one grant, one event and one correlated audit. |
 | `OFFERS_SIGNOFF` | The CLI records decisions only in the fixture, with the dormant gate (`ACCESS_DECISIONS_ENABLED`, pinned `false`) injected open. Without it `m4 accessdecision` refuses `decisionUnpinned` and touches no target (`tools/legacy-import/test/m4-cli.test.ts`). Missing decisions, changed D1 and a change back to the original role all block authorization without matching D3. Policy changes replace open records but preserve assignments. |
 | `OFFERS_ASSIGN` | Review IDs cannot be claimed. Non-staff and self-assignment fail. A target change, a lost permission and a used token fail. A subsequent verification holds an assigned record. With a company conflict in the same write, the run ends `refused_rows`, still counting the held record, and `m4 dispose` and `m4 promote` both refuse it. |
 | `OFFERS_AUTHORITY` | Staff cannot give subtree scope. An authorized admin assigns an offer to a different account. Dismissal survives a replay and remains in history when data changes. |
@@ -25,7 +25,7 @@ The pure mapper suite covers exact flag values, malformed IDs, address normaliza
 
 ## Reproduction
 
-Use Node 22.6 or later and PostgreSQL 17. Point `DATABASE_URL` and `TEST_DISPOSABLE_DATABASE_URL` at the same disposable loopback fixture with permission to create scratch databases. Do not use a shared application database. Install with `npm ci --ignore-scripts` and run `npm run build` from the repository root.
+Use Node 22.8.0 or later and PostgreSQL 17. Point `DATABASE_URL` and `TEST_DISPOSABLE_DATABASE_URL` at the same disposable loopback fixture with permission to create scratch databases. Do not use a shared application database. Install with `npm ci --ignore-scripts` and run `npm run build` from the repository root.
 
 ```sh
 node --test dist/tools/legacy-import/test/m4-{access-offers,cli,dispose,run}.test.js
@@ -40,5 +40,7 @@ Run each mutation harness alone in its build directory. The database harness req
 ## Operational limits
 
 The source schema was checked against the public PHP migrations and data map. No live mirror was queried. The manager migration [defines no soft-delete or status field](https://github.com/BAWES-Universe/studenthub/blob/55119d36b87b9255eec51ecb865398c04bccbda0/console/migrations/m240422_190025_manager.php#L21-L38). Verify the cutover schema against that assumption before rehearsal.
+
+The access pages trust one handoff (migration 0417), not the write status alone. The access import records the invocation it reconciled, in its own transaction, and `m4 write` activates that invocation only after its `ok` receipt is published, then publishes the receipt again with `access: "activated"`. An importer that skips the access step, a later write, or an interruption between `ok` and the receipt leaves access off. A receipt without `access: "activated"` means the write must be run again.
 
 The effective policy remains staff-only while any approval is missing. Even staff cannot assign until D2 is explicitly recorded and D3 matches the current D1 revision. Rehearsal must use an accepted write. Contact promotion does not activate access. A held assignment needs operator investigation. The existing disposition command cannot waive it. The importer refuses a changed digest key to preserve the meaning of existing HMACs. Rotating keys would require a separately reviewed migration.

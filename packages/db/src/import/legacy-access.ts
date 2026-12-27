@@ -167,6 +167,24 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
         await client.query(`UPDATE ${tableFor(old.kind)} SET replaced_by=$2 WHERE id=$1`, [old.id, replacement]);
       }
     }
+    // 0417: this invocation reconciled legacy access. Any earlier activation is cleared; M-4 activates again only
+    // after this write's `ok` receipt is published.
+    await client.query(`INSERT INTO legacy_access_handoff (singleton, reconciled_invocation) VALUES (true, $1)
+      ON CONFLICT (singleton) DO UPDATE SET reconciled_invocation = EXCLUDED.reconciled_invocation, reconciled_at = clock_timestamp(),
+        activated_invocation = NULL, activated_at = NULL`, [invocation]);
     return { inserted, unchanged, withdrawn, conflicts: [], refused: [], stale: stale.sort(), issues };
   });
+}
+
+/**
+ * The activation point (0417): marks legacy access live for `invocation`, once its `ok` receipt is published. It
+ * succeeds only while that invocation is the latest write, is `ok`, and is the one that reconciled access; a second
+ * call for the same invocation is a no-op. Returns false when nothing matched, so the caller reports it.
+ */
+export async function activateLegacyAccess(db: { query: pg.Pool["query"] }, invocation: string): Promise<boolean> {
+  const { rowCount } = await db.query(`UPDATE legacy_access_handoff h SET activated_invocation = $1::uuid,
+      activated_at = COALESCE(h.activated_at, clock_timestamp())
+    WHERE h.singleton AND h.reconciled_invocation = $1::uuid AND (h.activated_invocation IS NULL OR h.activated_invocation = $1::uuid)
+      AND EXISTS (SELECT 1 FROM legacy_import_last_write w WHERE w.singleton AND w.invocation = $1::uuid AND w.status = 'ok')`, [invocation]);
+  return rowCount === 1;
 }
