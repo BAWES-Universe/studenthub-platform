@@ -824,9 +824,11 @@ export const LINK_REPORT_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrat
   AND to_regclass('public.legacy_contact_promotions') IS NOT NULL AS ready`;
 /**
  * What `ownerreport` reads: the id maps (0650), stores (0202), store manager grants (0403) and the legacy
- * access offers and review items at the schema the write needs (M4_ACCESS_REQUIRED_MIGRATION, with expiry).
+ * access offers and review items with expiry (OWNER_REPORT_REQUIRED_MIGRATION).
  */
-export const OWNER_REPORT_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_REQUIRED_MIGRATION}')
+/** The report needs offers with expiry (0415), not the decision recorder or anything later the write may require. */
+export const OWNER_REPORT_REQUIRED_MIGRATION = "0415_legacy_access_offer_expiry";
+export const OWNER_REPORT_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${OWNER_REPORT_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_id_maps') IS NOT NULL
   AND to_regclass('public.organization_stores') IS NOT NULL
   AND to_regclass('public.store_manager_access') IS NOT NULL
