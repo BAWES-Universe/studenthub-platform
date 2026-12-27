@@ -17,6 +17,11 @@
  * the same supervision: with the preload controls/failure-page-sets-cookie.mjs, every failure response sends the
  * request's own session cookie back unchanged. The run must exit 1 with every case failed on its Set-Cookie check,
  * while the run stays valid (no blocker, no cleanup failure) and its database is dropped.
+ *
+ * `--control context-close-hangs civil-id arabic-profile` runs the third control, for the runners whose cleanup waits are
+ * bounded: with the preload controls/context-close-hangs.mjs, every context close never settles. The child gets a 1 s
+ * bound (COMMS_BROWSER_CLEANUP_BOUND_MS). The run must exit 1, invalid, with the bounded close named as its cleanup
+ * failure, every case itself passed, the browser closed and its database dropped.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -61,6 +66,24 @@ const CONTROLS = {
       assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
       assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
       assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
+    },
+  },
+  // A close that never settles (a hung Chromium): the runner's bound must end the wait, record the cleanup failure, and
+  // still drop the database, close the browser and write the report. Only runners with bounded cleanup waits take it;
+  // the child gets a 1 s bound so the control stays short.
+  "context-close-hangs": {
+    preload: "context-close-hangs.mjs",
+    runners: ["civil-id", "arabic-profile"],
+    env: { COMMS_BROWSER_CLEANUP_BOUND_MS: "1000" },
+    verdict: (name, evidence) => `run invalid with "${evidence.cleanupFailure}"; browser closed`,
+    summary: "end a hung context close at the bound and still clean up",
+    check: (name, evidence, state) => {
+      assert.equal(evidence.valid, false, `${name}: the run is invalid`);
+      assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
+      assert.match(evidence.cleanupFailure ?? "", /^closing a browser context in [a-z0-9-]+: the close did not finish within 1 s$/, `${name}: the cleanup failure names the bounded close`);
+      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
+      assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were asked to close`);
+      assert.equal(state.browserClosed, true, `${name}: the browser still closed, after the hung closes`);
     },
   },
   "failure-sets-cookie": {
@@ -203,7 +226,7 @@ const control = async (name) => {
   const ownedMarker = path.join(run, name, "database-owned"); // new: written only by this run's CREATE
   const cleanup = cleanupFor(database, ownedMarker);
   current = cleanup;
-  const env = { ...process.env, [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database, COMMS_BROWSER_RUN_DATABASE_OWNED: ownedMarker };
+  const env = { ...process.env, ...(CONTROL.env ?? {}), [artifacts]: runnerOutput, CLOSE_CONTROL_MARKER: marker, COMMS_BROWSER_RUN_DATABASE: database, COMMS_BROWSER_RUN_DATABASE_OWNED: ownedMarker };
   delete env.DATABASE_URL; // set above for this process only; the runners read COMMS_BROWSER_DATABASE_URL
   env.COMMS_BROWSER_DATABASE_URL = base; // the URL checked above, also when the variable was set but empty
   const child = spawn(process.execPath, ["--import", preload, `tools/browser-acceptance/comms-${name}.mjs`], {
