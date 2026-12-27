@@ -38,6 +38,24 @@ const evidence = {
   policy: "Synthetic data only. No cookies, session values, HTML dumps, traces or HAR recorded. TLS verification enabled.",
 };
 const cleanups = [];
+// Every cleanup wait is bounded, so a hung Chromium cannot stop the database drop, the browser close or the report.
+// The bound is 60 s; only a control lowers it (COMMS_BROWSER_CLEANUP_BOUND_MS, 100 to 600000 ms).
+const CLEANUP_BOUND_MS = (() => {
+  const value = process.env.COMMS_BROWSER_CLEANUP_BOUND_MS;
+  if (value === undefined || value === "") return 60_000;
+  assert.match(value, /^[1-9][0-9]{2,5}$/, "COMMS_BROWSER_CLEANUP_BOUND_MS is 100 to 600000 ms");
+  return Math.min(Number(value), 600_000);
+})();
+/**
+ * Settles as `work` does, or rejects with `what` "did not finish within N s" once the bound passes. The timer is cleared
+ * as soon as the race settles, so it never outlives the wait. It is not unref'd: a hung close must still reach the bound
+ * even when nothing else keeps the process alive.
+ */
+const within = (work, what) => {
+  let timer;
+  const bound = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not finish within ${CLEANUP_BOUND_MS / 1000} s`)), CLEANUP_BOUND_MS); });
+  return Promise.race([Promise.resolve().then(work), bound]).finally(() => clearTimeout(timer));
+};
 let browser;
 const report = async () => {
   await mkdir(output, { recursive: true });
@@ -141,7 +159,7 @@ try {
     catch (error) { entry.status = "FAIL"; entry.error = String(error?.message ?? error).split("\n")[0].slice(0, 300); }
     // A context that will not close is a cleanup failure: it makes the whole run invalid, as any other cleanup step does.
     finally {
-      for (const context of contexts) await context.close().catch((error) => { evidence.cleanupFailure ??= `closing a browser context in ${name}: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; });
+      for (const context of contexts) await within(() => context.close(), "the close").catch((error) => { evidence.cleanupFailure ??= `closing a browser context in ${name}: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; });
       contexts.clear();
     }
   };
@@ -447,7 +465,9 @@ try {
 } catch (error) {
   evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);
 } finally {
-  for (const step of cleanups.reverse()) { try { await step(); } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); } }
+  for (const [index, step] of cleanups.reverse().entries()) {
+    try { await within(step, `cleanup step ${index + 1}`); } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); }
+  }
   await report();
 }
 const failed = evidence.cases.filter((c) => c.status !== "PASS");

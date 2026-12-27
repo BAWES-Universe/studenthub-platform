@@ -265,6 +265,15 @@ jobs:
           # The second control: a failure page that sends the session cookie back must fail every error pages case.
           - { runner: error-pages, control: failure-sets-cookie, control-minutes: 12, job-minutes: 49 }
           # The third control: a context close that never settles must end at the runner's bound and still clean up.
+          - { runner: admin, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: feed, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: reports, control: context-close-hangs, control-minutes: 23, job-minutes: 60 }
+          - { runner: platform, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: id-cards, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: list-exports, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: self-edit, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: error-pages, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: background, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
           - { runner: civil-id, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
           - { runner: arabic-profile, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
     # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.
