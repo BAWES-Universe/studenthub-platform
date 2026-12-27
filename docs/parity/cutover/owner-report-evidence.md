@@ -6,7 +6,7 @@ Before access from legacy is enabled, an operator needs to know which imported c
 
 1. **Revision:** the PR head, stacked on the legacy access offer expiry change (migration `0415_legacy_access_offer_expiry`).
 2. **Named reviewer:** GPT Dot (#393).
-3. **Real code paths:** `main` from `tools/legacy-import/src/m4-cli.ts` with `postgresTarget` on the journey's own database. The rules are `readOwnerReport` in `packages/db/src/import/owner-report.ts`, one `REPEATABLE READ READ ONLY` transaction.
+3. **Real code paths:** `main` from `tools/legacy-import/src/m4-cli.ts` with `postgresTarget` on the journey's own database. The rules are `readOwnerReport` in `packages/db/src/import/owner-report.ts`, one `REPEATABLE READ READ ONLY` transaction with a 120 s statement timeout. An offer's expiry is judged against the transaction's start (`now()`), so both queries use one moment, and the planner can hash the offer lookups (with a volatile clock they ran per row and were quadratic at legacy volume; found by the invoices lane's volume run).
 4. **Database scope:** each journey runs in a database of its own (`helpers/isolated-import-database`, prefix `ownr_<run>_`, where `<run>` is `OWNER_REPORT_RUN` or `local`), created on the `DATABASE_URL` server, migrated and proven fresh. Under the mutation harness the suite records each database in the run's ownership ledger (`OWNER_REPORT_LEDGER`) before and after its CREATE, and tags its admin connection, so the harness drops exactly what the run made.
 5. **Fixture:** synthetic only. Thirteen imported companies (one under another), eight imported stores (one deleted), grants for owners, a recruiter and a finance member, store managers (one revoked), and offers and review items in every state, one offer expired.
 
