@@ -2585,6 +2585,9 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   // The run's evidence counts only while its people read still holds the links. Each write rechecked its person's link
   // in its own transaction (linkChanged), so a lost hold leaves no stale row; the private report above names any refusal.
   if (!await maps.peopleHeld()) return fail("recruit.linksLost");
+  // The people probe waits on its own session, so the writer is checked again at the receipt boundary: a writer lost
+  // during that wait fails the run, never an ok receipt. Fencing and the receipt file are still not one atomic step.
+  if (!await target.stillHeld()) return fail("m4.writerLost");
   bind(bound, counts);
   publish(outcome.complete ? "ok" : "incomplete");
   for (const k of RECRUIT_SLICES) {

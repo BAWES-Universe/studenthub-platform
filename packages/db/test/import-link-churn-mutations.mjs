@@ -114,6 +114,11 @@ const mutations = [
     [["new PostgresRecruitImportStore({ pool: writer, links })", "new PostgresRecruitImportStore({ pool: writer, links: null })"]]],
   ["a recruit run ignores a lost link hold", "recruit HOLDLOST: the run ends failed with linksLost", J("RECRUIT", "HOLDLOST_READ"), cli,
     [["if (!await maps.peopleHeld())", "if (false)"]]],
+  // The writer is checked again after the final people probe, at the receipt boundary.
+  ["a recruit run ignores a writer lost during the final people probe", "recruit WRITERLOST_PROBE: the run ends failed with writerLost, not an ok receipt",
+    J("RECRUIT", "WRITERLOST_PROBE"), cli,
+    [["fails the run, never an ok receipt. Fencing and the receipt file are still not one atomic step.\n    if (!await target.stillHeld())",
+      "fails the run, never an ok receipt. Fencing and the receipt file are still not one atomic step.\n    if (false)"]]],
   // Not mutated: peopleHeld's own query. A lost session sets linkHoldLost through its error listener first, and that
   // listener cannot go (pg throws an unheard error), so a hold-lost run never reaches the query: a layered guard.
   // The history modes' digests name the person, so a stored row on the old principal is a conflict, not unchanged.
@@ -1773,7 +1778,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 23$/m);
+assert.match(baseline.stdout, /^# pass 24$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1895,7 +1900,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 23$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 24$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;
