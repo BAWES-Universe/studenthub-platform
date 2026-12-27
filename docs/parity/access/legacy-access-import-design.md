@@ -69,7 +69,8 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 - Its store lives in `packages/db/src/access/legacy-access-review.ts` and is exported only to staff server actions on the Access pages, behind the staff gate those pages already use. No role, scope or capability is added. Nothing in the "Your access" page, the offers store or any claimant action imports it, and a check in the suite fails if one does.
 - **History and the current record.** Neither table ever deletes a row. A `withdrawn` offer or review item is history:
   - `withdrawn_reason` is `changed` (its source changed), `policy` (the claim policy changed), `group` (its duplicate group changed) or `revoked` (legacy no longer gives the access);
-  - `replaced_by` names the offer or review item inserted in its place, if any, in either table. A source row's history can therefore be followed from its first record to its current one.
+  - `replaced_by` names the offer or review item inserted in its place, in either table. A `revoked` row has none at first, because nothing replaces it. If legacy later gives the access back (`allow_access` 1 → 0 → 1, say), the write that inserts the new current row also sets the revoked row's `replaced_by` to it, in the same transaction. That is the only change ever made to a withdrawn row.
+  - So a source row's history can be followed from its first record to its current one by `replaced_by`. The same rows are also read by `legacy_id` in `created_at` order, which is how the staff page and the proof read them.
 - **Exactly one current record per source row.** For each `legacy_id`, at most one row across both tables is *current*. That means an offer that is `open` or `claimed`, or a review item that is `open`, `assigned` or `dismissed`. Withdrawn rows are not current, and any number of them may exist.
   - The database enforces it with a small table, `legacy_access_current` (`legacy_id` primary key, `kind` offer or review, `record_id`). It is written in the same transaction that inserts a current row or withdraws one.
   - Only a current row is actionable: a claimant sees and accepts only a current open offer, and staff act only on a current review item. Every action re-reads `legacy_access_current` under its row lock.
@@ -102,13 +103,13 @@ The id map (`legacy_id_maps`) keys each offer and review item by `legacy_id`, wi
 
 **Open rows are re-derived, never patched.** For every open offer or open review item whose source digest changed, or whose claim policy changed (below), the write runs the §2 rules again on the current legacy row under the **currently recorded** claim policy. The result replaces the open row:
 - the same record, with the same reason and digest: unchanged;
-- anything else: the open row is set to `withdrawn` (`withdrawn_reason` `changed`, or `policy` for a policy change), the §2 result is inserted, the withdrawn row's `replaced_by` names it, and `legacy_access_current` points at it, all in one transaction. The withdrawn row stays as history. That is an offer only if the policy is `offer` and the row is eligible; otherwise a review item with its §2 reason (`access.unverified`, `access.emailDuplicate` or `access.staffOnlyPolicy`); or nothing, for a row §2 makes nothing of.
+- anything else: the open row is set to `withdrawn` (`withdrawn_reason` `changed`, `policy` for a policy change, or `group` for a duplicate group change), the §2 result is inserted, the withdrawn row's `replaced_by` names it, and `legacy_access_current` points at it, all in one transaction. The withdrawn row stays as history. That is an offer only if the policy is `offer` and the row is eligible; otherwise a review item with its §2 reason (`access.unverified`, `access.emailDuplicate` or `access.staffOnlyPolicy`); or nothing, for a row §2 makes nothing of.
 
 No refresh ever writes an offer while the policy is `staffOnly`.
 
 **Duplicate groups are re-derived together.** `access.emailDuplicate` depends on the other rows of the same company with the same address HMAC, not on a row's own digest. So the write also keys each eligible row by its **group** (company, plus address HMAC), and when a group's membership changes (a row is added, removed, moved to another company, or gains or loses that address), every open row in the group is re-derived as above:
-- a second row joining a group that had one open offer: the offer is withdrawn (`changed`), and both rows become `access.emailDuplicate` review items;
-- a group falling back to one row: its `access.emailDuplicate` item is withdrawn, and the row is re-derived (an offer under `offer`, an `access.staffOnlyPolicy` item under `staffOnly`);
+- a second row joining a group that had one open offer: the offer is withdrawn (`group`), and both rows become `access.emailDuplicate` review items;
+- a group falling back to one row: its `access.emailDuplicate` item is withdrawn (`group`), and the row is re-derived (an offer under `offer`, an `access.staffOnlyPolicy` item under `staffOnly`);
 - a claimed offer or an assigned item in a group that changes is not re-derived. It is **held** as `stale.legacy_access`, like any other change under it.
 
 | Legacy change | Offer `open` or review item `open` | Offer `claimed` or review item `assigned` |
@@ -163,9 +164,10 @@ No refresh ever writes an offer while the policy is `staffOnly`.
   4. after each step, the source has exactly one current row (`legacy_access_current` names it), and every earlier row is still there, `withdrawn`, with its reason and `replaced_by`. Following `replaced_by` from A gives A, then B, then C;
   5. a claimant's "Your access" lists B only while B is current; after step 3 a direct accept of B is refused (`notFound`), and staff can act on C but not on A;
   6. an unchanged replay after step 3 inserts nothing, withdraws nothing, and leaves `legacy_access_current` as it was.
+- **Revoke and restore** (CodeRabbit review 6518296105). A member's open offer D; legacy turns `allow_access` 1 → 0: D is withdrawn (`revoked`, no `replaced_by`) and the source has no current record; legacy turns it back to 1: offer E is inserted and current, and D's `replaced_by` now names E, in the same transaction. Reading by `legacy_id` gives D then E, and following `replaced_by` from D gives E. An unchanged replay changes nothing.
 - **Duplicate group changes** (CodeRabbit 5062250048). Each is pinned with the receipt counts, the withdrawn rows and the rows inserted:
   - under `offer`, a company with one open offer for an address gains a second link with the same verified address: the offer is withdrawn (`group`), and exactly two `access.emailDuplicate` items are current, with no offer;
-  - one of the two links is then removed from legacy: the other's item is withdrawn, and exactly one offer is inserted for it; under `staffOnly`, it is one `access.staffOnlyPolicy` item instead;
+  - one of the two links is then removed from legacy: the removed link's item is withdrawn (`revoked`), the other's item is withdrawn (`group`), and exactly one offer is inserted for it; under `staffOnly`, it is one `access.staffOnlyPolicy` item instead;
   - the second link moves to another company: both groups are re-derived, and each company ends with one row for the address;
   - a group change under a claimed offer holds the write as `stale.legacy_access`, and changes nothing;
   - a replay of each changes nothing.
