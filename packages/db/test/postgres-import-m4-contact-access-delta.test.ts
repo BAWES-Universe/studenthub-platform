@@ -115,6 +115,8 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
     // Every CLI connection is to the journey's own database, or the run fails.
     target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
     provenance: () => ({ head: revision, clean: true, artifact }),
+    // Scratch decisions only: the command is pinned dormant in code (ACCESS_DECISIONS_ENABLED).
+    accessDecisions: true,
     now: () => new Date(NOW),
     log: () => undefined,
     error: () => undefined,

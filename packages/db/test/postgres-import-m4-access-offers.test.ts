@@ -90,6 +90,8 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
     // Every CLI connection is to the journey's own database, or the run fails.
     target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
     provenance: () => ({ head: revision, clean: true, artifact }),
+    // Scratch decisions only: the command is pinned dormant in code (ACCESS_DECISIONS_ENABLED).
+    accessDecisions: true,
     now: () => new Date(NOW),
     log: () => undefined,
     error: () => undefined,
@@ -107,7 +109,9 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
     return { plan, ...(await once("write", { M4_EXPECTED_PLAN: plan.receipt.plan! })) };
   };
   const receipts = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".receipt.json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  return { once, write, receipts, selects };
+  /** Every receipt and report the CLI wrote in this journey, by name. */
+  const outputs = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
+  return { once, write, receipts, outputs, selects };
 }
 
 /** Every public table, each as its rows' whole text, sorted. */
@@ -197,7 +201,7 @@ async function fixture(t: TestContext) {
     if (expected === 1) return { ...w, step: w.receipt.steps[0]!, stats: [] };
     assert.equal(w.plan.receipt.accessPolicy, undefined, "no policy on the plan");
     const step = w.receipt.steps.find((s) => s.step === "legacy_access")!;
-    assert.doesNotMatch(JSON.stringify(w.report()), /@example[.]invalid|Synthetic (alex|Manager)/, "report redaction");
+    assert.doesNotMatch(JSON.stringify(w.report()), /@example[.]invalid|Synthetic /, "report redaction");
     return { ...w, step, stats: [step.write!.inserted, step.write!.withdrawn, step.write!.unchanged] };
   };
   const replay = async (exit = 0) => {
@@ -255,6 +259,10 @@ test("OFFERS_BASELINE sources, names, sub-company scope and privacy", async (t) 
   const held = await h.write(3);
   assert.equal(held.receipt.stale?.legacy_access, 1, "manager disappearance holds grant");
   await h.replay(3);
+  // contact_display reaches only the staff review store (design §2): no receipt or report the CLI wrote names anyone.
+  const outputs = h.outputs();
+  assert.ok(outputs.some((o) => o.name.endsWith(".report.json")) && outputs.some((o) => o.name.endsWith(".receipt.json")), "reports and receipts were written");
+  for (const o of outputs) assert.doesNotMatch(o.text, /@example[.]invalid|Synthetic |"(alex|store|pointer|gone|unknown|bad|blank)@/, "no fixture name or address in " + o.name);
 });
 
 test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", async (t) => {
@@ -389,6 +397,21 @@ test("OFFERS_ASSIGN unverified person stays with staff, confirmed evidence and g
   assert.equal((await h.current())[0]?.id, item.id, "held leaves the record");
   assert.deepEqual(await h.grantCount(), one);
   await h.replay(3);
+  // Held access with a conflict in another step: refused rows win, so neither dispose nor promote accepts the write.
+  h.src.company[1] = { ...h.src.company[1]!, company_name: "Renamed Company 72" };
+  const refused = await h.write(3);
+  assert.deepEqual([refused.receipt.status, refused.receipt.stale?.legacy_access], ["refused_rows", 1], "a conflict with held access ends refused_rows");
+  assert.deepEqual(refused.report().steps.find((s) => s.step === "company")!.write!.conflicts, ["72"], "the renamed company is held");
+  const input = path.join(mkdtempSync(path.join(tmpdir(), "offers-dispose-")), "disposition.json");
+  writeFileSync(input, JSON.stringify({ entries: [{ mode: "write", bucket: "stale", step: "legacy_access", legacyId: "link-alex",
+    kind: null, decision: "exclude", reason: "deleted_in_legacy" }] }));
+  const plan = refused.plan.receipt.plan!;
+  const disposed = await h.once("dispose", { M4_DISPOSE_WRITE: refused.receipt.invocation!, M4_EXPECTED_PLAN: plan, M4_DISPOSE_INPUT: input, M4_DISPOSE_OPERATOR: "staff" });
+  assert.deepEqual([disposed.exit, disposed.receipt.code], [2, "dispositionWrite"], "dispose refuses a refused_rows write");
+  const promoted = await h.once("promote", { M4_ACCEPTED_WRITE: refused.receipt.invocation!, M4_EXPECTED_PLAN: plan });
+  assert.deepEqual([promoted.exit, promoted.receipt.code], [2, "acceptedWrite"], "promote refuses it too");
+  assert.equal((await h.current())[0]?.id, item.id, "the refused write leaves the record");
+  assert.deepEqual(await h.grantCount(), one);
 });
 
 test("OFFERS_AUTHORITY grant catalogue, different address, dismissal and grant preservation", async (t) => {
