@@ -239,20 +239,23 @@ test("OFFERS_BASELINE sources, names, sub-company scope and privacy", async (t) 
   src.store_manager.push({ ...manager("store"), store_manager_uuid: "link-alex" },
     { ...manager("bad"), email_verification: 0 }, { ...manager("blank"), name: null, email_verification: 0 });
   const w = await h.write();
-  assert.deepEqual(w.step.rules, { "access.offered": 3, "access.unverified": 3, "access.personDeleted": 1 }, "baseline rules");
+  assert.deepEqual(w.step.rules, { "access.offered": 2, "access.pointerOnly": 1, "access.unverified": 3, "access.personDeleted": 1 }, "baseline rules");
+  // A verified pointer alone goes to staff (access.pointerOnly), never an offer.
   assert.deepEqual(w.stats, [6,0,0], "one record per retained source");
   assert.deepEqual(await h.grantCount(), none, "no import grant");
   assert.equal((await h.current()).filter((r) => r.legacy_id === "link-alex").length, 2, "table separates ids");
   const rows = await h.staff.list("staff");
   assert.deepEqual(rows!.map((r) => r.contactDisplay).filter(Boolean).sort(),
-    ["Synthetic Manager bad@example.invalid", "Synthetic unknown unknown@example.invalid", "blank@example.invalid"], "staff names only");
+    ["Synthetic Manager bad@example.invalid", "Synthetic pointer pointer@example.invalid", "Synthetic unknown unknown@example.invalid", "blank@example.invalid"], "staff names only");
+  assert.deepEqual(rows!.filter((r) => r.reason === "access.pointerOnly").map((r) => [r.sourceRef, r.storeName]),
+    [["store:82:pointer", "Test Store 82"]], "the pointer is a staff item on its store");
   assert.doesNotMatch(JSON.stringify(await h.sql("SELECT * FROM legacy_access_offers")), /@|Synthetic /, "offer privacy");
   assert.doesNotMatch(JSON.stringify(h.receipts()), /@|link-alex|Synthetic Manager|unknown@example|password/i, "receipt privacy");
   assert.doesNotMatch(h.selects.join(" "), /password|auth_key|reset|otp|token/i, "credential-free source projections");
   for (const id of ["alex","store","pointer"]) await h.oidc(id);
   const offer = (await h.own.list("store"))![0]!;
   assert.deepEqual([offer.orgName, offer.storeName], ["Company 72","Test Store 81"], "store belongs to child");
-  assert.equal((await h.own.list("pointer"))![0]?.storeName, "Test Store 82", "pointer gets store");
+  assert.deepEqual(await h.own.list("pointer"), [], "a pointer alone is never claimable");
   assert.equal(await h.accept(offer, "store"), "accepted", "store claim");
   assert.deepEqual(await h.grantCount(), { ...one, company: 0, store: 1 }, "store transaction");
   assert.equal((await h.actions())[0]?.scope, "store");
@@ -265,6 +268,38 @@ test("OFFERS_BASELINE sources, names, sub-company scope and privacy", async (t) 
   const outputs = h.outputs();
   assert.ok(outputs.some((o) => o.name.endsWith(".report.json")) && outputs.some((o) => o.name.endsWith(".receipt.json")), "reports and receipts were written");
   for (const o of outputs) assert.doesNotMatch(o.text, /@example[.]invalid|Synthetic |"(alex|store|pointer|gone|unknown|bad|blank)@/, "no fixture name or address in " + o.name);
+});
+
+test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff until legacy changes", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  src.contact.push(person("other"));
+  src.company_contact.push(member("other"));
+  await h.write();
+  const windows = await h.sql("SELECT DISTINCT round(extract(epoch FROM expires_at - created_at))::int AS seconds FROM legacy_access_offers");
+  assert.deepEqual(windows, [{ seconds: 30 * 86400 }], "offers are written with a 30-day window");
+  for (const id of ["alex", "other"]) await h.oidc(id);
+  const kept = (await h.own.list("other"))![0]!;
+  assert.equal(await h.accept(kept, "other"), "accepted", "a claim inside the window");
+  const offer = (await h.own.list("alex"))![0]!;
+  await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
+  assert.deepEqual(await h.own.list("alex"), [], "an expired offer is not listed");
+  assert.equal(await h.accept(offer), "notFound", "nor accepted");
+  assert.equal(await h.own.respond("alex", offer.id, "decline", offer.version), "notFound", "nor declined");
+  const lapsed = await h.write();
+  assert.deepEqual([lapsed.stats[0], lapsed.stats[1], lapsed.step.rules["access.offerExpired"], lapsed.step.rules["access.claimed"]], [1, 1, 1, 1],
+    "the next write hands the lapsed offer to staff and leaves the claimed one alone");
+  assert.deepEqual(await h.sql("SELECT legacy_id,withdrawn_reason FROM legacy_access_offers WHERE state='withdrawn'"), [{ legacy_id: "link-alex", withdrawn_reason: "expired" }], "the lapsed offer is withdrawn as expired");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.state, r.reason]),
+    [["link-alex", "review", "open", "access.offerExpired"], ["link-other", "offer", "claimed", null]], "staff item for the lapsed offer");
+  assert.deepEqual(await h.grantCount(), one, "only the claim inside the window granted");
+  await h.replay(); await h.replay();
+  src.contact[0]!.contact_name = "Renamed alex";
+  const renewed = await h.write();
+  assert.deepEqual([renewed.stats[0], renewed.stats[1]], [1, 1], "a changed legacy row is new evidence: a fresh offer");
+  const reopened = (await h.current()).find((r) => r.legacy_id === "link-alex")!;
+  assert.deepEqual([reopened.kind, reopened.state], ["offer", "open"]);
+  assert.equal((await h.own.list("alex"))?.length, 1, "with its own new window");
 });
 
 test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", async (t) => {
@@ -538,7 +573,7 @@ test("OFFERS_GROUPS pair collapse before grouping, duplicates join, move and spl
   await h.replay();
   src.store_manager.push(manager("store"));
   await h.write();
-  assert.equal((await h.sql("SELECT withdrawn_reason FROM legacy_access_offers WHERE source='store_pointer'"))[0]?.withdrawn_reason,"group","pointer collapses again");
+  assert.equal((await h.sql("SELECT withdrawn_reason FROM legacy_access_review WHERE legacy_table='store' AND state='withdrawn' ORDER BY created_at DESC"))[0]?.withdrawn_reason,"group","pointer collapses again");
   src.store_manager[0]!.email = "another@example.invalid";
   assert.deepEqual((await h.write()).stats,[2,1,1],"manager changed, pointer returns");
   await h.replay();
@@ -548,7 +583,10 @@ test("OFFERS_GROUPS pair collapse before grouping, duplicates join, move and spl
   await h.write();
   src.company_contact.pop();
   assert.deepEqual((await h.write()).stats,[1,2,2],"staff group split");
-  assert.ok((await h.current()).every((r) => r.reason === "access.staffOnlyPolicy"));
+  const staffRows = await h.current();
+  assert.ok(staffRows.some((r) => r.legacy_table === "store"), "the pointer is current");
+  assert.ok(staffRows.every((r) => r.reason === (r.legacy_table === "store" ? "access.pointerOnly" : "access.staffOnlyPolicy")),
+    "staffOnly items, and the pointer keeps its own reason under every policy");
 });
 
 test("OFFERS_RESTORE revoked source linked once on restore, unnormalisable addresses stay private", async (t) => {

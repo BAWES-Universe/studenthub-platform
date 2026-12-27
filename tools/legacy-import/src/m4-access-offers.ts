@@ -83,7 +83,10 @@ export function mapLegacyAccess(sources: Sources, digestKey: Buffer,
     const contactDisplay = [name, raw].filter(Boolean).join(" ").replaceAll("\u0000", "\ufffd");
     const entry: LegacyAccessRow = {
       legacyTable, legacyId, companyLegacyId, storeLegacyId, digest, emailHmac, contactDisplay,
-      reason: !on(verification) ? "access.unverified" : !normalised ? "access.unnormalisable" : null,
+      // The legacy manager app signs in as a store_manager row (manager/config/main.php identityClass), never
+      // through store.store_manager_uuid: a pointer alone is weak evidence, so it always goes to staff.
+      reason: !on(verification) ? "access.unverified" : !normalised ? "access.unnormalisable"
+        : legacyTable === "store" ? "access.pointerOnly" : null,
     };
     retained.push(entry);
     if (emailHmac) groups.set(group(entry), (groups.get(group(entry)) ?? 0) + 1);
@@ -109,7 +112,7 @@ export function mapLegacyAccess(sources: Sources, digestKey: Buffer,
     const id = store && contact ? key(store + ":" + contact) : null;
     add("store", id, row, storeRows.get(store ?? "") === row);
   }
-  const rows = retained.map((r): LegacyAccessRow => r.emailHmac && groups.get(group(r))! > 1
+  const rows = retained.map((r): LegacyAccessRow => r.reason === null && r.emailHmac && groups.get(group(r))! > 1
     ? { ...r, reason: "access.emailDuplicate" } : r);
   const order = (r: LegacyAccessRow) => r.legacyTable + ":" + r.legacyId;
   rows.sort((a, b) => order(a) < order(b) ? -1 : order(a) > order(b) ? 1 : 0);
