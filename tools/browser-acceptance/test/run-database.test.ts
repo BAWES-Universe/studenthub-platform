@@ -65,15 +65,18 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
   const never = () => new Promise<void>(() => {});
   const later = (ms: number) => () => new Promise<void>((resolve) => setTimeout(resolve, ms));
-  const settled = async (tag: string, drop: (() => Promise<void>) | undefined, absent: (name: string) => Promise<boolean>, waitMs = 200, server?: () => Promise<string>) => {
+  const SERVER = "7720037829725451721";
+  const asked: Array<string | undefined> = [];
+  const settled = async (tag: string, drop: (() => Promise<void>) | undefined, absent: (name: string, server: string | undefined) => Promise<boolean>, waitMs = 200, bind = true) => {
     const record = recordedRunDatabase(output, tag, {});
     record.onCreated(`comms_x_run_${tag}`);
+    if (bind) record.bindServer(SERVER);
     if (drop) {
       const step = record.dropStep(drop);
       // The cleanup's own bound ends its wait first; the drop stays in flight.
       await Promise.race([step().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 20))]);
     }
-    const outcome = await record.settle(waitMs, absent, server);
+    const outcome = await record.settle(waitMs, async (name, server) => { asked.push(server); return absent(name, server); });
     return { outcome, saved: read(record.file) };
   };
   const notAsked = async () => { throw new Error("the catalog is not asked once the drop is proved"); };
@@ -87,15 +90,29 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   const gone = await settled("g1", never, async () => true);
   assert.deepEqual([gone.outcome.state, gone.saved.dropped], ["verified-absent", true], "a stuck drop with the name absent from the catalog is proved");
 
-  const left = await settled("h1", never, async () => false, 200, async () => "7720037829725451721");
+  const left = await settled("h1", never, async () => false);
   assert.equal(left.outcome.state, "handed-over");
   assert.deepEqual([left.saved.dropped, left.saved.handoff], [false, true], "a database still there is handed over, never marked dropped");
-  assert.equal(left.saved.server, "7720037829725451721", "the handover names the server it was made on");
+  assert.equal(left.saved.server, SERVER, "the handover names the server bound at creation");
+  assert.deepEqual(asked, [SERVER, SERVER], "every catalog check is asked against the server bound at creation");
   assert.match(left.outcome.state === "handed-over" ? left.outcome.reason : "", /the run database drop did not finish within 200 ms; the database still exists/);
 
-  const failing = await settled("f1", async () => { throw new Error("terminating connection"); }, async () => { throw new Error("connection refused"); }, 200, async () => { throw new Error("connection refused"); });
-  assert.deepEqual([failing.outcome.state, failing.saved.dropped, failing.saved.handoff, failing.saved.server], ["handed-over", false, true, null], "a failed drop and a failed catalog check prove nothing, and a server that cannot be identified is recorded as unknown");
-  assert.equal(quick.saved.server, undefined, "a proved drop names no server");
+  const failing = await settled("f1", async () => { throw new Error("terminating connection"); }, async () => { throw new Error("connection refused"); });
+  assert.deepEqual([failing.outcome.state, failing.saved.dropped, failing.saved.handoff], ["handed-over", false, true], "a failed drop and a failed catalog check prove nothing");
+  assert.equal(quick.saved.server, SERVER, "the record keeps the server bound at creation");
+
+  // Identity missing: a fixture whose server was never bound hands over with server null, and its catalog check is
+  // asked with no server (databaseAbsent then refuses, so a "true" here stands in for a wrong answer it never gives).
+  const unbound = await settled("m1", never, async (_name, server) => { if (server === undefined) throw new Error("identity missing"); return true; }, 200, false);
+  assert.deepEqual([unbound.outcome.state, unbound.saved.dropped, unbound.saved.handoff, unbound.saved.server], ["handed-over", false, true, null], "without a bound server nothing is proved, and the handover says server null");
+
+  const binding = recordedRunDatabase(output, "b1", {});
+  assert.throws(() => binding.bindServer(SERVER), /before the CREATE committed/);
+  binding.onCreated("comms_x_run_b1");
+  assert.throws(() => binding.bindServer("not-a-server"), /bad server identity/);
+  binding.bindServer(SERVER);
+  assert.equal(read(binding.file).server, SERVER, "the server is written into the record at once");
+  assert.throws(() => binding.bindServer("1"), /already bound/, "a bound server can never be changed");
 
   const unstarted = await settled("u1", undefined, async () => false);
   assert.match(unstarted.outcome.state === "handed-over" ? unstarted.outcome.reason : "", /^the drop never started/);

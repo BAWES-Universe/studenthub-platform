@@ -9,11 +9,16 @@
  *      `dropped: true`, and the database is gone.
  *   2. hang: the run's DROP DATABASE is never sent, and the settle wait is 3 s. The run exits 1 with the cleanup failure
  *      "the run database <name> is not proved dropped", its evidence says `runDatabase: "handed-over"`, and its record
- *      says `handoff: true` and `dropped: false`. The database really is still there.
- *   3. honour: the same runner, run again directly into the same folder with nothing held back, passes. It names the
- *      handed-over database in `honouredHandoffs`, that database is gone, and its record now says `dropped: true`.
- *      Beside it the control puts a decoy: a real database of the runner's prefix with a handover record that names
- *      another server. The run must leave both untouched, since a handover is honoured only on the server it was made on.
+ *      says `handoff: true`, `dropped: false` and the server identity read on the fixture's own connection at creation.
+ *      The database really is still there.
+ *   3. moved (identity changed between phases): as 2, but every later maintenance connection reaches "another server"
+ *      that says the database is gone. The run must still hand it over, because its catalog check rechecks the server on
+ *      its own connection; without that recheck it would call the database verified absent.
+ *   Then two decoys, real databases of the runner's prefix: one handed over on another server (identity changed), one
+ *   with no server at all (identity missing). The catalog check refuses both identities outright.
+ *   4. honour: the same runner, run again directly into the same folder, passes. It honours exactly the two handed-over
+ *      databases: each is dropped on a connection that first rechecked the server identity (from a query log), each is
+ *      gone, and each record says `dropped: true`. Nothing at all is run against the decoys, which stay as they were.
  * The control owns what a child can strand. Every process of a run carries COMMS_DROP_CONTROL_RUN with this control's
  * token, and is found by it in /proc and killed. Databases are dropped only by the exact names in the runs' own records
  * (written with an exclusive create the moment each CREATE commits), never by prefix. Nothing in the output folder is
@@ -111,10 +116,11 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
   });
 }
 const stopped = () => new Promise(() => {});
-// A real database of the runner's prefix, created by this control, with a handover record that names another server.
-const decoy = async (folder, prefix) => {
+// A real database of the runner's prefix, created by this control, with a handover record that names another server
+// (`server: "1"`) or no server at all (`undefined`).
+const decoy = async (folder, prefix, server) => {
   const database = `${prefix}run_decoy_${randomBytes(6).toString("hex")}`;
-  const record = { database, createdAt: new Date().toISOString(), dropped: false, handoff: true, server: "1" };
+  const record = { database, createdAt: new Date().toISOString(), dropped: false, handoff: true, ...(server === undefined ? {} : { server }) };
   const file = `run-database-decoy${randomBytes(4).toString("hex")}.json`;
   writeFileSync(path.join(folder, file), JSON.stringify(record) + "\n", { flag: "wx" }); // recorded first, so the cleanup owns it
   const maintenance = new URL(base); maintenance.pathname = "/postgres";
@@ -158,32 +164,63 @@ const control = async (name) => {
     const [first] = records(folder, prefix);
     assert.equal(first?.dropped, true, `${name}: the slow run's record says dropped`);
     assert.equal(first.handoff, undefined, `${name}: nothing is handed over`);
-    assert.equal(await databaseAbsent(base, first.database), true, `${name}: the slow run's database is gone`);
+    assert.equal(await databaseAbsent(base, first.database, first.server), true, `${name}: the slow run's database is gone`);
 
     // 2. hang: the drop is never sent; the run hands its database over by exact name and never says it is gone.
-    const hang = await direct(name, folder, { ...held, CONTROL_DROP_MODE: "hang", COMMS_BROWSER_DROP_SETTLE_MS: "3000" }, true);
-    assert.equal(hang.status, 1, `${name}: the hung-drop run exits 1\n${hang.log}`);
-    assert.equal(hang.evidence.runDatabase, "handed-over", `${name}: the hung drop is handed over`);
-    const named = /^the run database ([a-z0-9_]+) is not proved dropped \(/.exec(hang.evidence.cleanupFailure ?? "")?.[1];
-    assert.ok(named, `${name}: the cleanup failure names the handed-over database: ${hang.evidence.cleanupFailure}`);
-    const handed = records(folder, prefix).find((record) => record.database === named);
-    assert.deepEqual([handed?.dropped, handed?.handoff], [false, true], `${name}: its record hands it over and does not say dropped`);
-    assert.equal(await databaseAbsent(base, named), false, `${name}: the handed-over database really is still there`);
-    assert.equal(handed.server, await serverIdentity(base), `${name}: the handover names this server`);
-    const other = await decoy(folder, prefix);
+    const real = await serverIdentity(base);
+    const handOver = async (label, extra) => {
+      const result = await direct(name, folder, { ...held, CONTROL_DROP_MODE: "hang", COMMS_BROWSER_DROP_SETTLE_MS: "3000", ...extra }, true);
+      assert.equal(result.status, 1, `${name}: the ${label} run exits 1\n${result.log}`);
+      assert.equal(result.evidence.runDatabase, "handed-over", `${name}: the ${label} run hands its database over`);
+      const database = /^the run database ([a-z0-9_]+) is not proved dropped \(/.exec(result.evidence.cleanupFailure ?? "")?.[1];
+      assert.ok(database, `${name}: the ${label} run's cleanup failure names the database: ${result.evidence.cleanupFailure}`);
+      const handed = records(folder, prefix).find((record) => record.database === database);
+      assert.deepEqual([handed?.dropped, handed?.handoff], [false, true], `${name}: the ${label} record hands it over and does not say dropped`);
+      assert.equal(handed.server, real, `${name}: the ${label} record names the server bound on the fixture's own connection at creation`);
+      assert.equal(await databaseAbsent(base, database, real), false, `${name}: the ${label} database really is still there`);
+      return { database, result };
+    };
+    const hung = await handOver("hung-drop", {});
 
-    // 3. honour: the next direct run into the same folder drops exactly that database, and passes.
-    const honour = await direct(name, folder, {}, false);
+    // 3. moved: identity changed between phases. After the fixture is created, every maintenance connection reaches
+    // "another server" that says the database is gone. Without the recheck on the catalog check's own connection the run
+    // would call its database verified absent; it must hand it over instead.
+    const moved = await handOver("moved-endpoint", { CONTROL_OTHER_SERVER: "1" });
+    assert.match(moved.result.evidence.cleanupFailure, /reaches server 1, not [0-9]+, where the run database was created/, `${name}: the moved run says the catalog check reached another server`);
+
+    // Identity missing or changed on the record: decoys that only a person may resolve.
+    const changed = await decoy(folder, prefix, "1");
+    const missing = await decoy(folder, prefix, undefined);
+    // The catalog check itself refuses without the creating server, or on another one.
+    await assert.rejects(databaseAbsent(base, missing.database, undefined), /server identity is missing/, `${name}: no identity, no proof`);
+    await assert.rejects(databaseAbsent(base, missing.database, "1"), /reaches server [0-9]+, not 1/, `${name}: another identity, no proof`);
+
+    // 4. honour: the next direct run into the same folder drops exactly the two handed-over databases, each on a
+    // connection that first rechecked the server, and leaves the decoys alone.
+    const queries = path.join(run, `${name}-honour-queries.jsonl`);
+    const honour = await direct(name, folder, { CONTROL_DROP_MATCH: `${prefix}run_`, CONTROL_QUERY_LOG: queries }, true);
     assert.equal(honour.status, 0, `${name}: the next direct run passes\n${honour.log.slice(-2000)}`);
-    assert.deepEqual(honour.evidence.honouredHandoffs, [named], `${name}: the next run honours exactly the handed-over name`);
+    assert.deepEqual([...(honour.evidence.honouredHandoffs ?? [])].sort(), [hung.database, moved.database].sort(), `${name}: the next run honours exactly the handed-over names`);
     assert.equal(honour.evidence.runDatabase, "dropped", `${name}: the next run proves its own drop`);
-    assert.equal(await databaseAbsent(base, named), true, `${name}: the handed-over database is gone`);
-    assert.equal(await databaseAbsent(base, other.database), false, `${name}: the decoy handed over on another server is left in place`);
-    assert.equal(readFileSync(path.join(folder, other.file), "utf8"), other.text, `${name}: the decoy's record is untouched`);
-    const after = records(folder, prefix).filter((record) => record.database !== other.database);
-    assert.equal(after.length, 3, `${name}: three records, one per run`);
-    assert.deepEqual(after.map((record) => record.dropped), [true, true, true], `${name}: every record now says dropped`);
-    for (const record of after) assert.equal(await databaseAbsent(base, record.database), true, `${name}: ${record.database} is gone`);
+    const log = readFileSync(queries, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    for (const database of [hung.database, moved.database]) {
+      const drop = log.findIndex((entry) => entry.sql.startsWith(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`));
+      assert.ok(drop >= 0, `${name}: ${database} was dropped by the honouring run`);
+      const client = log[drop].client;
+      const check = log.findIndex((entry) => entry.client === client && /system_identifier/.test(entry.sql));
+      assert.ok(check >= 0 && check < drop, `${name}: the connection that dropped ${database} rechecked the server first`);
+      assert.equal(log.filter((entry) => entry.client === client && entry.sql.startsWith("DROP DATABASE")).length, 1, `${name}: one connection per honoured drop`);
+      assert.equal(await databaseAbsent(base, database, real), true, `${name}: ${database} is gone`);
+    }
+    for (const kept of [changed, missing]) {
+      assert.equal(log.some((entry) => entry.sql.includes(kept.database) || entry.values.includes(kept.database)), false, `${name}: nothing was run against the decoy ${kept.database}`);
+      assert.equal(await databaseAbsent(base, kept.database, real), false, `${name}: the decoy ${kept.database} is left in place`);
+      assert.equal(readFileSync(path.join(folder, kept.file), "utf8"), kept.text, `${name}: the decoy's record is untouched`);
+    }
+    const after = records(folder, prefix).filter((record) => record.database !== changed.database && record.database !== missing.database);
+    assert.equal(after.length, 4, `${name}: four records, one per run`);
+    assert.deepEqual(after.map((record) => record.dropped), [true, true, true, true], `${name}: every run's record now says dropped`);
+    for (const record of after) assert.equal(await databaseAbsent(base, record.database, real), true, `${name}: ${record.database} is gone`);
   } catch (error) { failure = error; }
   const report = await cleanup();
   current = undefined;
@@ -194,7 +231,7 @@ const control = async (name) => {
 const failures = [];
 for (const name of chosen) {
   if (stopping) await stopped();
-  try { await control(name); process.stdout.write(`PASS ${name}: a late drop is proved, a stuck drop is handed over by exact name, and the next direct run honours it\n`); }
+  try { await control(name); process.stdout.write(`PASS ${name}: a late drop is proved, a stuck or moved drop is handed over by exact name, and the next direct run honours it only on the creating server\n`); }
   catch (error) { failures.push(name); process.stdout.write(`FAIL ${name}: ${String(error?.message ?? error).split("\n")[0]}\n`); }
 }
 if (failures.length) { process.stdout.write(`Comms drop control: ${failures.length} of ${chosen.length} runners not controlled (${failures.join(", ")})\n`); process.exit(1); }
