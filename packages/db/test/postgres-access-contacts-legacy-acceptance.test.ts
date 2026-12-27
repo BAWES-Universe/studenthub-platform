@@ -86,7 +86,7 @@ function legacy(): Record<M4Table, Row[]> {
   const link = (key: string, who: string, company: number, access: unknown, position: string | null = null) =>
     ({ company_contact_uuid: `${R}-${key}`, contact_uuid: `${R}-${who}`, company_id: company, contact_position: position, allow_access: access, created_at: ts, updated_at: ts });
   return {
-    country: none, currency: none, bank: none, tag: none, brand: none, mall: none, university: none, area: none, store: none, candidate: none,
+    country: none, currency: none, bank: none, tag: none, brand: none, mall: none, university: none, area: none, store: none, store_manager: none, candidate: none,
     company: [
       { company_id: C, parent_company_id: null, deleted: 0, company_name: `Acme ${R}` },
       { company_id: C + 1, parent_company_id: null, deleted: 0, company_name: `Beta ${R}` },

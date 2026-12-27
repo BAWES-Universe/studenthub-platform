@@ -10,6 +10,8 @@
 // and refusal codes only: no value, no digest.
 
 import { createHmac } from "node:crypto";
+import { emailDigest, normaliseVerifiedEmail, isNormalisedEmail } from "../access/legacy-email.js";
+export { normaliseVerifiedEmail };
 import pg from "pg";
 import type { Pool as PgPool, PoolClient, PoolConfig } from "pg";
 import { CANONICAL_CANDIDATE_ID } from "./person-snapshot-contract.js";
@@ -58,22 +60,6 @@ export interface PersonContactImportResult {
 }
 
 const KEYS = ["civilId", "civilIdNeedsReview", "handle", "legacyId", "phone", "verifiedEmail"];
-/** A plain printable ASCII address with no upper case: what normaliseVerifiedEmail produces. */
-const EMAIL = /^[\x21-\x3f\x41-\x7e]+@[\x21-\x3f\x41-\x7e]+$/;
-const isNormalisedEmail = (v: unknown) => typeof v === "string" && v.length <= 254 && EMAIL.test(v) && !/[A-Z]/.test(v);
-
-/**
- * The one address normalisation the verified-address fact uses, the same rule as the mapper's
- * normaliseEmail: outer spaces trimmed, the trimmed input must be plain printable ASCII before any
- * case change (so no non-ASCII spelling folds into an ASCII address), then only A-Z lowered, which
- * is locale-invariant. null when the address is outside that form. The cutover compare runs this
- * in JavaScript on principals.email, never a collation-dependent SQL lower().
- */
-export function normaliseVerifiedEmail(raw: string): string | null {
-  const trimmed = raw.replace(/^ +| +$/g, "");
-  if (trimmed.length > 254 || !EMAIL.test(trimmed)) return null;
-  return trimmed.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
-}
 const PHONE = /^\+[0-9]{8,15}$/;
 const HANDLE = /^[a-z][a-z0-9._-]{2,29}$/;
 const CIVIL = { KW: /^[0-9]{12}$/, BH: /^[0-9]{9}$/ } as const;
@@ -155,8 +141,7 @@ export class PostgresPersonContactImportStore {
    * form and refuses anything else; no address is stored.
    */
   emailDigest(normalisedEmail: string): Buffer {
-    if (!isNormalisedEmail(normalisedEmail)) throw new TypeError("not a normalised address");
-    return createHmac("sha256", this.#digestKey).update(JSON.stringify(["m1-verified-email-v1", normalisedEmail])).digest();
+    return emailDigest(this.#digestKey, normalisedEmail);
   }
 
   /**

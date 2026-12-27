@@ -1,12 +1,13 @@
 // M-4 end to end: reads the refreshed legacy copy, maps every M-4 table, and (in write mode)
-// imports them in dependency order: catalogues, companies, brand links, stores, contacts, then
+// imports them in dependency order: catalogues, companies, brand links, stores, contacts, legacy access, then
 // M-1's people snapshots and their staged contact values (phone, handle, civil ID, verified
 // address HMAC). Each
 // step uses its own import store, so the M-4 contract holds per step (id map, digest conflicts,
 // savepoints, batch lock). The report carries table names, legacy ids, rule codes, counts and
 // digests only: no names, emails, phones or other legacy values. Read-only against legacy.
 
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
+import { mapLegacyAccess } from "./m4-access-offers.js";
 import { LEGACY_CATALOGUE_TABLES, legacyId as catalogueId, mapLegacyCatalogue, type LegacyCatalogueTable } from "./m4-catalogue.js";
 import { COMPANY_SNAPSHOT_COLUMNS, legacyId as companyId, mapLegacyCompanies } from "./m4-organizations.js";
 import { integerId as storeId, mapLegacyBrandLinks, mapLegacyStores } from "./m4-stores.js";
@@ -29,8 +30,9 @@ export const M4_SOURCES = {
   university: ["university_id", "university_name_en", "university_created_at", "university_updated_at", "deleted"],
   area: ["area_uuid", "area_name_en", "area_created_at", "area_updated_at"],
   company: ["company_id", "parent_company_id", "deleted", ...COMPANY_SNAPSHOT_COLUMNS],
-  store: ["store_id", "company_id", "brand_uuid", "mall_uuid", "store_name", "store_location", "store_created_at", "store_updated_at", "deleted"],
-  contact: ["contact_uuid", "contact_name", "contact_email", "deleted"],
+  store: ["store_id", "company_id", "brand_uuid", "mall_uuid", "store_name", "store_location", "store_created_at", "store_updated_at", "deleted", "store_manager_uuid"],
+  store_manager: ["store_manager_uuid", "store_id", "company_id", "name", "email", "email_verification", "updated_at"],
+  contact: ["contact_uuid", "contact_name", "contact_email", "contact_email_verification", "deleted"],
   company_contact: ["company_contact_uuid", "contact_uuid", "company_id", "contact_position", "allow_access", "created_at", "updated_at"],
   contact_email: ["email_uuid", "contact_uuid", "email_address", "email_created_datetime"],
   contact_phone: ["phone_uuid", "contact_uuid", "phone_number", "phone_created_datetime"],
@@ -116,24 +118,26 @@ const CATALOGUE_TABLES = Object.keys(LEGACY_CATALOGUE_TABLES) as LegacyCatalogue
  * Every mapping, pure. `today` is the run's Kuwait date (YYYY-MM-DD): M-1's minimum-age rule is
  * applied as of that day, so the plan identity binds it and a write on another day needs a new plan.
  */
-export function planM4(sources: M4Sources, today: string) {
+export function planM4(sources: M4Sources, today: string, digestKey: Buffer) {
   const catalogue = CATALOGUE_TABLES.map((table) => ({ table, ...mapLegacyCatalogue(table, sources[table]) }));
   const companies = mapLegacyCompanies(sources.company);
   const brandLinks = mapLegacyBrandLinks(sources.brand);
   const stores = mapLegacyStores(sources.store, sources.brand);
   const contacts = mapLegacyContacts(sources.company_contact, sources.contact, sources.contact_email, sources.contact_phone);
+  const access = mapLegacyAccess(sources, digestKey, companies, stores);
   const people = mapLegacyCandidates({ candidate: sources.candidate, country: sources.country, university: sources.university, area: sources.area }, today);
   // Only the candidates M-1 imports, from the same rows.
   const personContacts = mapLegacyPersonContacts(sources.candidate, people.people);
   /** Rows read per legacy table, so a row the mappers set aside still changes the identity. */
   const sourceRows = Object.fromEntries((Object.keys(M4_SOURCES) as M4Table[]).sort().map((t) => [t, sources[t].length]));
-  return { catalogue, companies, brandLinks, stores, contacts, people, personContacts, sourceRows };
+  return { catalogue, companies, brandLinks, stores, contacts, access, people, personContacts, sourceRows };
 }
 export type M4Plan = ReturnType<typeof planM4>;
 
 /** What each import store returns, reduced to what the report keeps. */
 export interface StepWrite {
   readonly inserted: number;
+  readonly withdrawn?: number;
   readonly merged?: number;
   readonly adopted?: number;
   readonly unchanged: number;
@@ -148,6 +152,11 @@ export interface M4Writers {
   brandLinks(rows: M4Plan["brandLinks"]["links"]): Promise<StepWrite>;
   stores(rows: M4Plan["stores"]["stores"], now: string): Promise<StepWrite>;
   contacts(rows: M4Plan["contacts"]["contacts"], now: string): Promise<StepWrite>;
+  legacyAccess(rows: M4Plan["access"]["rows"], invocation: string, policy: "staffOnly" | "offer", removed: M4Plan["access"]["removed"]): Promise<StepWrite & {
+    readonly withdrawn: number;
+    readonly stale: readonly string[];
+    readonly issues: readonly { readonly rule: string; readonly legacyId: string }[];
+  }>;
   people(rows: M4Plan["people"]["people"]): Promise<StepWrite>;
   personContacts(rows: M4Plan["personContacts"]["contacts"]): Promise<StepWrite>;
 }
@@ -164,6 +173,7 @@ export interface M4Step {
   readonly issueIds: Readonly<Record<string, readonly string[]>>;
   readonly write?: {
     readonly inserted: number;
+    readonly withdrawn?: number;
     readonly merged: number;
     readonly adopted: number;
     readonly unchanged: number;
@@ -202,7 +212,7 @@ function step(name: string, legacy: number, mapped: number, issues: readonly { r
     for (const ids of Object.values(refused)) ids.sort();
     const conflicts = write.conflicts.map((c) => c.legacyId);
     if (!conflicts.every((id) => ID.test(id))) throw new Error("m4.report.unsafeConflict");
-    written = { inserted: write.inserted, merged: write.merged ?? 0, adopted: write.adopted ?? 0, unchanged: write.unchanged, conflicts: conflicts.sort(), refused };
+    written = { inserted: write.inserted, ...(write.withdrawn !== undefined ? { withdrawn: write.withdrawn } : {}), merged: write.merged ?? 0, adopted: write.adopted ?? 0, unchanged: write.unchanged, conflicts: conflicts.sort(), refused };
   }
   return { step: name, legacy, mapped, rules, issueIds, ...(written ? { write: written } : {}) };
 }
@@ -212,8 +222,10 @@ function step(name: string, legacy: number, mapped: number, issues: readonly { r
  * plan: nothing is written anywhere. A writer that throws stops the run; the steps before it
  * stay committed (each is idempotent, so the next run carries on).
  */
-export async function runM4(sources: M4Sources, writers: M4Writers | null, now: string,
-  onStep: (step: M4Step) => void = () => undefined, plan: M4Plan = planM4(sources, kuwaitDay(now))): Promise<M4Report> {
+export async function runM4(sources: M4Sources,
+  write: { writers: M4Writers; invocation: string; policy: "offer" | "staffOnly" } | null, now: string,
+  plan: M4Plan, onStep: (step: M4Step) => void = () => undefined): Promise<M4Report & { staleAccess?: readonly string[] }> {
+  const writers = write?.writers;
   const steps: M4Step[] = [];
   // A step is reported once its writer returned and its result passed the checks. A failed run
   // therefore lists the confirmed steps; the step after them may have committed in part.
@@ -229,12 +241,17 @@ export async function runM4(sources: M4Sources, writers: M4Writers | null, now: 
     writers ? await writers.stores(plan.stores.stores, now) : undefined));
   add(step("company_contact", sources.company_contact.length, plan.contacts.contacts.length, plan.contacts.issues,
     writers ? await writers.contacts(plan.contacts.contacts, now) : undefined));
+  // The plan reports eligibility without consulting the target. A write replaces that
+  // provisional answer with the outcome after checking the actual mappings and policy.
+  const access = write ? await write.writers.legacyAccess(plan.access.rows, write.invocation, write.policy, plan.access.removed) : undefined;
+  add(step("legacy_access", plan.access.legacy, plan.access.rows.length,
+    [...plan.access.excluded, ...(access?.issues ?? plan.access.eligibility)], access));
   add(step("candidate", sources.candidate.length, plan.people.people.length, plan.people.issues,
     writers ? await writers.people(plan.people.people) : undefined));
   add(step("candidate_contact", sources.candidate.length, plan.personContacts.contacts.length, plan.personContacts.issues,
     writers ? await writers.personContacts(plan.personContacts.contacts) : undefined));
   const ok = steps.every((s) => !s.write || (s.write.conflicts.length === 0 && Object.keys(s.write.refused).length === 0));
-  return { schemaVersion: 1, mode: writers ? "write" : "plan", steps, ok };
+  return { schemaVersion: 1, mode: writers ? "write" : "plan", steps, ok, ...(access ? { staleAccess: access.stale } : {}) };
 }
 
 /** Re-checks a whole report before it is written: every id, rule and code has the safe shape. */
@@ -273,10 +290,10 @@ export type ContactDigest = (row: PersonContactRow) => string;
  * destination database, operator parent, Kuwait date and mapper revision), the rows read per
  * legacy table, and step by step every mapped row's legacy id and digest and every issue's rule,
  * legacy id and column. A write run must find the same identity as the plan that was reviewed, so it imports
- * exactly what that plan showed, with the same code, into the same place. A sha256, so it carries
- * no row.
+ * exactly what that plan showed, with the same code, into the same place. An HMAC also protects
+ * existing contact digests inside the plan from offline address guessing.
  */
-export function planIdentity(plan: M4Plan, binding: PlanBinding, contactDigest: ContactDigest): string {
+export function planIdentity(plan: M4Plan, binding: PlanBinding, contactDigest: ContactDigest, digestKey: Buffer): string {
   const rows = (list: readonly { readonly digest: string }[], id: (row: never) => string) => list.map((r) => `${id(r as never)}:${r.digest}`);
   // The reconciliation evidence a reviewer saw: every issue as rule, legacy table, legacy id ("?"
   // when it has none, so those count by multiplicity), column name and related legacy id, sorted.
@@ -290,11 +307,12 @@ export function planIdentity(plan: M4Plan, binding: PlanBinding, contactDigest: 
     ["brand_company", rows(plan.brandLinks.links, (r: { brandLegacyId: string }) => r.brandLegacyId), issues(plan.brandLinks.issues)],
     ["store", rows(plan.stores.stores, (r: { legacyId: string }) => r.legacyId), issues(plan.stores.issues)],
     ["company_contact", rows(plan.contacts.contacts, (r: { legacyId: string }) => r.legacyId), issues(plan.contacts.issues)],
+    ["legacy_access", plan.access.rows.map((r) => [r.legacyTable, r.legacyId, r.digest]), issues([...plan.access.excluded, ...plan.access.eligibility])],
     ["candidate", rows(plan.people.people, (r: { legacyId: string }) => r.legacyId), issues(plan.people.issues)],
     ["candidate_contact", plan.personContacts.contacts.map((r) => `${r.legacyId}:${contactDigest(r)}`), issues(plan.personContacts.issues)],
   ];
   const { revision, artifact, refresh, target, operator, today } = binding;
-  return createHash("sha256").update(JSON.stringify({
+  return createHmac("sha256", digestKey).update("m4-plan-v2\0").update(JSON.stringify({
     revision, artifact, refresh: [refresh.startedAt, refresh.finishedAt, refresh.totalRows], target, operator,
     today, mappers: { people: M1_MAPPER_REVISION, contacts: M1_CONTACT_MAPPER_REVISION }, sourceRows: plan.sourceRows, steps,
   })).digest("hex");
@@ -306,14 +324,14 @@ export interface ReceiptStep {
   readonly legacy: number;
   readonly mapped: number;
   readonly rules: Readonly<Record<string, number>>;
-  readonly write?: { readonly inserted: number; readonly merged: number; readonly adopted: number; readonly unchanged: number; readonly conflicts: number; readonly refused: Readonly<Record<string, number>> };
+  readonly write?: { readonly inserted: number; readonly withdrawn?: number; readonly merged: number; readonly adopted: number; readonly unchanged: number; readonly conflicts: number; readonly refused: Readonly<Record<string, number>> };
 }
 
 export function receiptStep(step: M4Step): ReceiptStep {
   const w = step.write;
   return {
     step: step.step, legacy: step.legacy, mapped: step.mapped, rules: { ...step.rules },
-    ...(w ? { write: { inserted: w.inserted, merged: w.merged, adopted: w.adopted, unchanged: w.unchanged, conflicts: w.conflicts.length,
+    ...(w ? { write: { inserted: w.inserted, ...(w.withdrawn !== undefined ? { withdrawn: w.withdrawn } : {}), merged: w.merged, adopted: w.adopted, unchanged: w.unchanged, conflicts: w.conflicts.length,
       refused: Object.fromEntries(Object.entries(w.refused).map(([code, ids]) => [code, ids.length])) } } : {}),
   };
 }

@@ -1,0 +1,730 @@
+import assert from "node:assert/strict";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { before, test, type TestContext } from "node:test";
+import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { type M4Report, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+
+
+import { PostgresLegacyAccessOffers } from "@studenthub/db/legacy-access-offers";
+import { PostgresLegacyAccessReview, type LegacyReviewRequest } from "@studenthub/db/legacy-access-review";
+import { PostgresAccessPausesStore, principalAuditRef, requestAuditRef } from "@studenthub/db/access";
+import { mayOpenAccessAdmin } from "../../access/src/grant-catalogue.js";
+import { legacyReviewWrites, mayAssignLegacyAccess } from "../../access/src/legacy-access-review.js";
+
+// Synthetic CLI journeys. Ownership and interruption protocol follows the
+// contact delta suite, so only this run's positively recorded DBs can be swept.
+const URL = process.env.DATABASE_URL ?? "";
+/**
+ * The mutation harness's ownership ledger for this run (LEGACY_OFFERS_LEDGER, set only by the harness, with LEGACY_OFFERS_RUN): before each
+ * CREATE the suite appends `INTENT <name>`, and once the CREATE has committed `CREATED <name>`, so the harness drops
+ * exactly the databases this run made, and nothing it merely finds under the run's prefix. Run directly, nothing is
+ * recorded.
+ */
+const LEDGER = process.env.LEGACY_OFFERS_LEDGER;
+if (LEDGER !== undefined && (process.env.LEGACY_OFFERS_RUN === undefined || path.basename(LEDGER) !== `${process.env.LEGACY_OFFERS_RUN}.ledger` || !path.isAbsolute(LEDGER))) throw new Error("LEGACY_OFFERS_LEDGER is not this run's ledger");
+/**
+ * LEGACY_OFFERS_RECORD_DELAY_MS (set only by the harness's record-window controls) holds the suite, synchronously, between a
+ * CREATE's commit and its `CREATED` record, so a control can kill the run inside that window every time.
+ */
+const RECORD_DELAY_MS = Number(process.env.LEGACY_OFFERS_RECORD_DELAY_MS ?? 0);
+function holdBeforeRecord(): void {
+  if (RECORD_DELAY_MS > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORD_DELAY_MS);
+}
+/** A database of the suite's own (helpers/isolated-import-database), recorded in the harness's ledger when there is one. */
+function ownDatabase(label: string, cleanup: (drop: () => Promise<void>) => void, prefix: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER) return isolatedImportDatabase(URL, label, cleanup, prefix);
+  const name = `${prefix}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  // The admin connection carries the run's admin tag (`<run prefix>admin`), so the harness's sweep can end it by that tag
+  // even before its CREATE shows in pg_stat_activity (helpers/run-database-ledger).
+  return isolatedImportDatabase(URL, label, cleanup, prefix, name, (created) => { holdBeforeRecord(); appendFileSync(LEDGER, `CREATED ${created}\n`); }, `${prefix}admin`);
+}
+const RUN = process.env.LEGACY_OFFERS_RUN ?? "local";
+assert.match(RUN, /^[a-z0-9]{1,12}$/, "LEGACY_OFFERS_RUN is a short lower-case token");
+const PREFIX = `loff_${RUN}_`;
+const ACTOR = createHash("sha256").update("legacy-import:access-offers").digest("hex");
+const NOW = "2026-12-22T06:00:00.000Z";
+const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
+const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
+type Row = Record<string, unknown>;
+type Sources = Record<M4Table, Row[]>;
+
+before(() => {
+  assert.ok(URL, "DATABASE_URL is required for the legacy offer journeys");
+});
+
+/** A fresh database of the journey's own, with the operator organization. */
+async function isolated(t: TestContext, stores: { close(): Promise<void> }[]): Promise<IsolatedImportDatabase & { operator: string }> {
+  const db = await ownDatabase("access", (drop) => t.after(async () => { try { await Promise.all(stores.map((s) => s.close())); } finally { await drop(); } }), PREFIX);
+  assert.deepEqual((await db.pool.query("SELECT (SELECT count(*)::int FROM legacy_id_maps) AS m, (SELECT count(*)::int FROM company_contacts) AS c, (SELECT count(*)::int FROM grants) AS g, (SELECT count(*)::int FROM store_manager_access) AS s")).rows,
+    [{ m: 0, c: 0, g: 0, s: 0 }], "the journey's own database starts with no id map row, contact, grant or store manager access");
+  const operator = `import-operator-${randomUUID()}`;
+  await db.pool.query("INSERT INTO organizations (id, name, parent_org_id) VALUES ($1, 'Operator', NULL)", [operator]);
+  return Object.assign(db, { operator });
+}
+
+/** A staging-marked target, the CLI's deps over the current synthetic rows, and a plan + write pair. */
+async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Sources) {
+  const { pool, operator } = db;
+  const selects: string[] = [];
+  const dir = mkdtempSync(path.join(tmpdir(), `loff-${RUN}-`));
+  // Its removal is registered as soon as it exists, before anything else can fail.
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
+  writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-22T01:00:00.000Z", finishedAt: "2026-12-22T01:05:00.000Z", totalRows: 1 }));
+  const revision = "b".repeat(40), artifact = "d".repeat(64);
+  const env = {
+    M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: marker!.target_id, M4_OPERATOR_ORG_ID: operator,
+    LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: path.join(dir, "lock"),
+    M4_IMPORT_ACTOR: ACTOR, M4_DATABASE_URL: db.url, ...KEY_ENV,
+  };
+  const deps = (extra: Record<string, string> = {}): CliDeps => ({
+    env: { ...env, ...extra, M4_INVOCATION: randomUUID() },
+    lock: async () => ({ held: true, release: () => undefined }),
+    // Every legacy SELECT is recorded, so a journey can show what M-4 reads.
+    reader: () => ({ rows: async (sql) => { selects.push(sql); return sourcesOf()[/FROM `([a-z_]+)`$/.exec(sql)![1] as M4Table]; } }),
+    // Every CLI connection is to the journey's own database, or the run fails.
+    target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), ACTOR, operator, { digest: KEYS.digest, civilId: Buffer.from(e.M4_CIVIL_ID_ENCRYPTION_KEY!, "base64") }),
+    provenance: () => ({ head: revision, clean: true, artifact }),
+    // Scratch decisions only: the command is pinned dormant in code (ACCESS_DECISIONS_ENABLED).
+    accessDecisions: true,
+    now: () => new Date(NOW),
+    log: () => undefined,
+    error: () => undefined,
+  });
+  const file = (d: CliDeps, mode: string, what: "receipt" | "report") => JSON.parse(readFileSync(path.join(dir, "out", `${d.env.M4_INVOCATION}.${mode}.${what}.json`), "utf8"));
+  const once = async (mode: string, extra: Record<string, string> = {}) => {
+    const d = deps(extra);
+    const exit = await main([mode], d);
+    return { exit, receipt: file(d, mode, "receipt") as M4Receipt, report: () => file(d, mode, "report") as M4Report & { vanished?: Record<string, string[]> } };
+  };
+  /** A reviewed plan, then the write bound to it. */
+  const write = async () => {
+    const plan = await once("plan");
+    assert.equal(plan.exit, 0, "the plan runs");
+    return { plan, ...(await once("write", { M4_EXPECTED_PLAN: plan.receipt.plan! })) };
+  };
+  const receipts = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".receipt.json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
+  /** Every receipt and report the CLI wrote in this journey, by name. */
+  const outputs = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
+  return { once, write, receipts, outputs, selects };
+}
+
+/** Every public table, each as its rows' whole text, sorted. */
+async function snapshot(pool: IsolatedImportDatabase["pool"]): Promise<Record<string, string[]>> {
+  const { rows: all } = await pool.query<{ t: string }>("SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables WHERE schemaname = 'public' ORDER BY 1");
+  return Object.fromEntries(await Promise.all(all.map(async ({ t }) => [t, (await pool.query<{ r: string }>(`SELECT x::text AS r FROM ${t} x ORDER BY 1`)).rows.map((x) => x.r)] as const)));
+}
+/** The tables whose rows differ between two snapshots, and for each the rows added and removed. */
+function diff(before: Record<string, string[]>, after: Record<string, string[]>) {
+  const out: Record<string, { added: string[]; removed: string[] }> = {};
+  for (const t of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const a = new Set(before[t] ?? []), b = new Set(after[t] ?? []);
+    const added = [...b].filter((r) => !a.has(r)), removed = [...a].filter((r) => !b.has(r));
+    if (added.length || removed.length) out[t] = { added, removed };
+  }
+  return out;
+}
+/** The latest-write stamp every write updates whatever legacy holds; journey() checks it apart, against each receipt. */
+const BOOKKEEPING = new Set(["public.legacy_import_last_write"]);
+function changedTables(before: Record<string, string[]>, after: Record<string, string[]>) {
+  return Object.fromEntries(Object.entries(diff(before, after)).filter(([t]) => !BOOKKEEPING.has(t)));
+}
+
+const person = (id: string, email = id + "@example.invalid", verified: unknown = 1): Row => ({
+  contact_uuid: id, contact_name: "Synthetic " + id, contact_email: email, contact_email_verification: verified, deleted: 0,
+});
+const member = (id: string, company = 71): Row => ({
+  contact_uuid: id, company_contact_uuid: "link-" + id, company_id: company, allow_access: 1, created_at: null, updated_at: null,
+});
+const store = (id: number, company: number, pointer: string | null): Row => ({
+  store_id: id, company_id: company, store_name: "Test Store " + id, store_manager_uuid: pointer, deleted: 0,
+  brand_uuid: null, mall_uuid: null, store_created_at: null, store_updated_at: null, store_location: null,
+});
+const manager = (id: string, storeId = 81): Row => ({
+  store_manager_uuid: id, store_id: storeId, company_id: 71, email: id + "@example.invalid",
+  email_verification: 1, name: "Synthetic Manager", updated_at: null,
+});
+const source = (): Sources => ({
+  country: [], currency: [], bank: [], tag: [], brand: [], mall: [], university: [], area: [], contact_email: [], contact_phone: [], candidate: [],
+  company: [71,72].map((c) => ({ company_id: c, parent_company_id: c === 71 ? null : 71, deleted: 0, company_name: "Company " + c })),
+  contact: [person("alex")], company_contact: [member("alex")], store: [store(81, 72, null), store(82, 71, null)], store_manager: [],
+});
+
+async function fixture(t: TestContext) {
+  const stores: { close(): Promise<void> }[] = [];
+  const db = await isolated(t, stores);
+  const { pool, operator } = db;
+  const src = source();
+  const cli = await harness(t, db, () => src);
+  assert.equal((await cli.once("keycheck")).exit, 0, "fixture keys");
+  const sql = async (query: string, ...values: unknown[]) => (await pool.query(query, values)).rows;
+  await sql("INSERT INTO principals (id,email) SELECT id,id||'@example.invalid' FROM unnest($1::text[]) id",
+    ["alex", "staff", "admin", "store", "other", "pointer"]);
+  await sql("INSERT INTO grants (principal_id,org_id,role,scope) VALUES ('staff',$1,'staff','subtree'),('admin',$1,'admin','subtree')", operator);
+  const oidc = async (who: string, source = "oidc", verified = true) => {
+    await sql(`INSERT INTO principal_email_verifications (principal_id,email,source,verified)
+      SELECT id,principal_email_key(email),$2,$3 FROM principals WHERE id=$1
+      ON CONFLICT (principal_id,email) DO UPDATE SET source=excluded.source,verified=excluded.verified`, who, source, verified);
+  };
+  const logs: string[] = [];
+  const offers = (key = KEYS.digest) => {
+    const result = new PostgresLegacyAccessOffers({ connectionString: db.url, key, log: (c) => logs.push(c) });
+    stores.push(result);
+    return result;
+  };
+  const own = offers();
+  const staff = new PostgresLegacyAccessReview({
+    connectionString: db.url, mayOpen: (g) => mayOpenAccessAdmin(g, [operator]), mayAssign: (s) => mayAssignLegacyAccess(s, [operator]),
+  });
+  stores.push(staff);
+  const review = legacyReviewWrites(staff, randomBytes(32));
+  const decide = async (decision: string, value: string) => {
+    const result = await cli.once("accessdecision", {
+      M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value, M4_ACCESS_LINEAR_ID: "TEST-10",
+      M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1",
+    });
+    assert.equal(result.exit, 0, "scratch decision " + decision);
+  };
+  const sign = async (policy = "offer", value = "recruiter/self") => {
+    await decide("D1", value); await decide("D2", policy); await decide("D3", value);
+  };
+  const write = async (expected = 0) => {
+    const w = await cli.write();
+    assert.equal(w.exit, expected, "write exit " + expected + " " + (w.receipt.code ?? ""));
+    const stamp = await sql("SELECT invocation,status FROM legacy_import_last_write");
+    assert.deepEqual(stamp, [{ invocation: w.receipt.invocation, status: expected === 1 ? "started" : w.receipt.status }]);
+    if (expected === 1) return { ...w, step: w.receipt.steps[0]!, stats: [] };
+    assert.equal(w.plan.receipt.accessPolicy, undefined, "no policy on the plan");
+    const step = w.receipt.steps.find((s) => s.step === "legacy_access")!;
+    assert.doesNotMatch(JSON.stringify(w.report()), /@example[.]invalid|Synthetic /, "report redaction");
+    return { ...w, step, stats: [step.write!.inserted, step.write!.withdrawn, step.write!.unchanged] };
+  };
+  const replay = async (exit = 0) => {
+    const before = await snapshot(pool);
+    const w = await write(exit);
+    assert.deepEqual(w.stats.slice(0, 2), [0, 0], "no replacement on replay");
+    assert.deepEqual(changedTables(before, await snapshot(pool)), {}, "all public rows unchanged on replay except the write stamp");
+    return w;
+  };
+  const actions = async () => sql("SELECT * FROM access_grant_events");
+  const current = async () => sql(`SELECT c.legacy_table,c.legacy_id,c.kind,c.record_id AS id,
+    coalesce(o.state,r.state) AS state,r.reason,coalesce(o.org_id,r.org_id) AS org
+    FROM legacy_access_current c LEFT JOIN legacy_access_offers o ON c.offer_id=o.id
+    LEFT JOIN legacy_access_review r ON c.review_id=r.id ORDER BY c.legacy_table,c.legacy_id`);
+  const request = (id: string, target = "alex"): LegacyReviewRequest => ({
+    id, target, action: "assign", reason: "Imported membership", evidence: "Confirmed by company owner",
+  });
+  const accept = (offer: { id: string; version: string }, principal = "alex") => own.respond(principal, offer.id, "accept", offer.version);
+  const grantCount = async () => (await sql(`SELECT (SELECT count(*)::int FROM grants WHERE org_id<>$1) AS company,
+    (SELECT count(*)::int FROM store_manager_access WHERE revoked_at IS NULL) AS store,
+    (SELECT count(*)::int FROM authorization_mutation_audit) AS audit, (SELECT count(*)::int FROM access_grant_events) AS events`, operator))[0];
+  return { ...cli, src, db, sql, sign, decide, own, staff, review, oidc, write, replay, current, request, actions, accept, grantCount, offers, logs };
+}
+const none = { company: 0, store: 0, audit: 0, events: 0 };
+const one = { company: 1, store: 0, audit: 1, events: 1 };
+
+test("OFFERS_BASELINE sources, names, sub-company scope and privacy", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  src.contact.push(person("pointer"), { ...person("gone"), deleted: 1 }, person("unknown", undefined, null));
+  src.company_contact.push(member("gone"), member("unknown"));
+  src.store[1]!.store_manager_uuid = "pointer";
+  src.store_manager.push({ ...manager("store"), store_manager_uuid: "link-alex" },
+    { ...manager("bad"), email_verification: 0 }, { ...manager("blank"), name: null, email_verification: 0 });
+  const w = await h.write();
+  assert.deepEqual(w.step.rules, { "access.offered": 3, "access.unverified": 3, "access.personDeleted": 1 }, "baseline rules");
+  assert.deepEqual(w.stats, [6,0,0], "one record per retained source");
+  assert.deepEqual(await h.grantCount(), none, "no import grant");
+  assert.equal((await h.current()).filter((r) => r.legacy_id === "link-alex").length, 2, "table separates ids");
+  const rows = await h.staff.list("staff");
+  assert.deepEqual(rows!.map((r) => r.contactDisplay).filter(Boolean).sort(),
+    ["Synthetic Manager bad@example.invalid", "Synthetic unknown unknown@example.invalid", "blank@example.invalid"], "staff names only");
+  assert.doesNotMatch(JSON.stringify(await h.sql("SELECT * FROM legacy_access_offers")), /@|Synthetic /, "offer privacy");
+  assert.doesNotMatch(JSON.stringify(h.receipts()), /@|link-alex|Synthetic Manager|unknown@example|password/i, "receipt privacy");
+  assert.doesNotMatch(h.selects.join(" "), /password|auth_key|reset|otp|token/i, "credential-free source projections");
+  for (const id of ["alex","store","pointer"]) await h.oidc(id);
+  const offer = (await h.own.list("store"))![0]!;
+  assert.deepEqual([offer.orgName, offer.storeName], ["Company 72","Test Store 81"], "store belongs to child");
+  assert.equal((await h.own.list("pointer"))![0]?.storeName, "Test Store 82", "pointer gets store");
+  assert.equal(await h.accept(offer, "store"), "accepted", "store claim");
+  assert.deepEqual(await h.grantCount(), { ...one, company: 0, store: 1 }, "store transaction");
+  assert.equal((await h.actions())[0]?.scope, "store");
+  assert.equal((await h.sql("SELECT count(*)::int n FROM email_outbox"))[0]?.n, 0, "no notices");
+  src.store_manager.splice(0,1);
+  const held = await h.write(3);
+  assert.equal(held.receipt.stale?.legacy_access, 1, "manager disappearance holds grant");
+  await h.replay(3);
+  // contact_display reaches only the staff review store (design §2): no receipt or report the CLI wrote names anyone.
+  const outputs = h.outputs();
+  assert.ok(outputs.some((o) => o.name.endsWith(".report.json")) && outputs.some((o) => o.name.endsWith(".receipt.json")), "reports and receipts were written");
+  for (const o of outputs) assert.doesNotMatch(o.text, /@example[.]invalid|Synthetic |"(alex|store|pointer|gone|unknown|bad|blank)@/, "no fixture name or address in " + o.name);
+});
+
+test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", async (t) => {
+  const h = await fixture(t);
+  await h.sign();
+  await h.write();
+  const { id } = (await h.current())[0]!;
+  await h.oidc("alex","legacy_import");
+  assert.deepEqual(await h.own.list("alex"), [], "legacy verification hidden");
+  assert.equal(await h.own.respond("alex",id,"accept","0".repeat(64)), "notFound", "legacy verification cannot claim");
+  await h.oidc("alex","oidc",false);
+  assert.deepEqual(await h.own.list("alex"), [], "negative oidc hidden");
+  await h.oidc("other");
+  assert.deepEqual(await h.own.list("other"), [], "wrong address hidden");
+  await h.oidc("alex");
+  const offer = (await h.own.list("alex"))![0]!;
+  assert.equal(await h.accept(offer,"other"), "notFound", "different account");
+  assert.equal(await h.accept({ ...offer, id: randomUUID() }), "notFound");
+  await h.sql("UPDATE principals SET email='changed@example.invalid' WHERE id='alex'");
+  assert.equal(await h.accept(offer), "notFound", "changed address invalidates preview");
+  await h.sql("UPDATE principals SET email=' ALEX@EXAMPLE.invalid ' WHERE id='alex'");
+  await h.oidc("alex");
+  assert.equal((await h.own.list("alex"))?.[0]?.id, id, "current email uses the canonical key");
+  const bad = h.offers(randomBytes(32));
+  assert.equal(await bad.list("alex"), null, "wrong key hidden");
+  assert.equal(await bad.respond("alex",id,"accept",offer.version), "unavailable", "wrong key refused");
+  assert.deepEqual(h.logs, ["access.digestKeyMismatch","access.digestKeyMismatch"]);
+  for (const status of ["started","refused_rows","incomplete"]) {
+    await h.sql("UPDATE legacy_import_last_write SET status=$1",status);
+    assert.equal(await h.accept(offer), "access.importNotAccepted", "pending run blocks claim");
+    assert.deepEqual(await h.staff.act("admin",h.request(id)), { kind: "refused", reason: "access.importNotAccepted" }, "pending run blocks staff");
+  }
+  await h.write();
+  assert.deepEqual(await h.grantCount(), none, "no automatic grant");
+  // A failure after the grant and both audit inserts must roll all three back.
+  await h.sql(`CREATE FUNCTION reject_fixture_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture claim failed'; END; $$;
+    CREATE TRIGGER reject_fixture_claim BEFORE UPDATE ON legacy_access_offers
+    FOR EACH ROW EXECUTE FUNCTION reject_fixture_claim()`);
+  await assert.rejects(h.accept(offer), /fixture claim failed/, "claim cannot skip final transition");
+  assert.deepEqual(await h.grantCount(), none, "failed claim rolls back grant and audit");
+  assert.equal((await h.current())[0]?.state, "open");
+  await h.sql("DROP TRIGGER reject_fixture_claim ON legacy_access_offers");
+  assert.equal(await h.accept(offer), "accepted", "explicit claim succeeds");
+  assert.equal(await h.accept(offer), "alreadyAccepted", "duplicate claim");
+  assert.deepEqual(await h.grantCount(), one, "one grant with both audit rows");
+  const event = (await h.actions())[0]!;
+  assert.equal(event.reason, "legacy access, imported (" + id + ")", "event correlation");
+  assert.deepEqual((await h.sql("SELECT actor_principal_ref,request_ref FROM authorization_mutation_audit")),
+    [{ actor_principal_ref: principalAuditRef("alex"), request_ref: requestAuditRef(id) }], "audit correlation");
+  await h.replay();
+});
+
+test("OFFERS_SIGNOFF closed until all references exist, including a current D3", async (t) => {
+  const h = await fixture(t);
+  await h.oidc("alex");
+  let w = await h.write();
+  assert.equal(w.receipt.accessPolicy, "staffOnly", "absent D2");
+  const item = (await h.current())[0]!;
+  assert.equal(item.reason, "access.staffOnlyPolicy", "undecided means staff review");
+  assert.equal(await h.own.respond("alex",item.id,"accept","0".repeat(64)), "notFound", "review not an offer");
+  await h.replay(); await h.replay();
+  const blocked = { kind: "refused", reason: "access.notSignedOff" };
+  assert.deepEqual(await h.staff.act("staff",h.request(item.id)), blocked, "missing approvals");
+  await h.decide("D1","recruiter/self"); await h.decide("D3","recruiter/self");
+  assert.deepEqual(await h.staff.act("staff",h.request(item.id)), blocked, "absent claim decision blocks staff");
+  await h.decide("D2","offer");
+  w = await h.write();
+  assert.deepEqual(w.stats, [1,1,0], "policy switch replaces open review");
+  const f = (await h.own.list("alex"))![0]!;
+  await h.decide("D1","org-owner/subtree");
+  assert.equal(await h.accept(f), "access.notSignedOff", "old signoff invalid");
+  assert.deepEqual(await h.staff.act("admin",h.request(f.id)), blocked, "old signoff blocks assignment");
+  await h.decide("D1","recruiter/self");
+  assert.equal(await h.accept(f), "access.notSignedOff", "changing back still requires new signoff");
+  await h.decide("D3","recruiter/self");
+  assert.equal(await h.accept(f), "notFound", "old terms invalid");
+  await h.decide("D2","staffOnly");
+  assert.equal(await h.accept(f), "access.notSignedOff", "disabled policy");
+  assert.deepEqual((await h.write()).stats, [1,1,0], "policy switch replaces open offer");
+  const history = (await h.staff.list("admin",item.id))!;
+  assert.deepEqual(history.map((r) => r.withdrawnReason), ["policy","policy",null], "policy history");
+  const form = { ...h.request(history[2]!.id) };
+  const preview = await h.review("staff",form,false);
+  assert.ok(preview.kind === "preview");
+  assert.equal((await h.review("staff",{...form,...preview.token},true)).kind, "applied", "staffOnly explicit assignment");
+  await h.decide("D2","offer");
+  await h.replay();
+  assert.deepEqual(await h.grantCount(), one, "policy does not touch granted item");
+});
+
+test("OFFERS_ASSIGN unverified person stays with staff, confirmed evidence and grant survive refresh", async (t) => {
+  const h = await fixture(t);
+  h.src.contact[0]!.contact_email_verification = 0;
+  await h.sign();
+  await h.oidc("alex");
+  await h.write();
+  const item = (await h.current())[0]!;
+  assert.equal(item.reason, "access.unverified", "unverified to staff");
+  assert.deepEqual(await h.own.list("alex"), [], "no claimant review results");
+  assert.equal(await h.own.respond("alex",item.id,"accept","0".repeat(64)), "notFound");
+  const form = { ...h.request(item.id) };
+  assert.equal(await h.staff.list("other"), null, "staff only queue");
+  assert.deepEqual(await h.staff.act("other",form), {kind:"refused",reason:"not_allowed"}, "staff only assignment");
+  assert.deepEqual(await h.staff.act("staff",h.request(item.id,"staff")), {kind:"refused",reason:"self_change"}, "no self assignment");
+  const preview = await h.review("staff",form,false);
+  assert.ok(preview.kind === "preview");
+  const body = { ...form, ...preview.token };
+  assert.deepEqual(await h.review("staff",{ ...body, target: "other" },true), { kind:"refused", reason:"token_invalid" }, "bound target");
+  await h.sql("UPDATE grants SET scope='self' WHERE principal_id='staff'");
+  assert.deepEqual(await h.review("staff",body,true), {kind:"refused",reason:"not_allowed"}, "permission rechecked");
+  await h.sql("UPDATE grants SET scope='subtree' WHERE principal_id='staff'");
+  await h.sql("UPDATE principals SET email='updated@example.invalid' WHERE id='alex'");
+  assert.deepEqual(await h.review("staff",body,true), {kind:"refused",reason:"state_changed"}, "changed target needs another preview");
+  const fresh = await h.review("staff",form,false);
+  assert.ok(fresh.kind === "preview");
+  Object.assign(body, fresh.token);
+  assert.deepEqual(await h.grantCount(), none, "preview is read only");
+  assert.equal((await h.review("staff",body,true)).kind, "applied", "confirmed staff assignment");
+  assert.deepEqual(await h.review("staff",body,true), {kind:"refused",reason:"token_already_used"}, "single use");
+  assert.deepEqual(await h.grantCount(), one);
+  assert.deepEqual(await h.sql("SELECT state,assigned_by,assigned_to,evidence,assignment_reason FROM legacy_access_review"),
+    [{state:"assigned",assigned_by:"staff",assigned_to:"alex",evidence:form.evidence,assignment_reason:form.reason}], "assigned with evidence");
+  const event = (await h.actions())[0]!;
+  assert.deepEqual([event.actor_principal_id,event.target_principal_id,event.role,event.scope], ["staff","alex","recruiter","self"], "staff audit");
+  assert.ok(event.reason.includes(form.evidence) && event.reason.includes(item.id));
+  await h.replay(); await h.replay();
+  h.src.contact[0]!.contact_email_verification = 1;
+  const held = await h.write(3);
+  assert.equal(held.receipt.stale?.legacy_access, 1, "assignment held");
+  assert.deepEqual((held.report() as unknown as { stale: { legacy_access: string[] } }).stale.legacy_access, ["link-alex"]);
+  assert.equal((await h.current())[0]?.id, item.id, "held leaves the record");
+  assert.deepEqual(await h.grantCount(), one);
+  await h.replay(3);
+  // Held access with a conflict in another step: refused rows win, so neither dispose nor promote accepts the write.
+  h.src.company[1] = { ...h.src.company[1]!, company_name: "Renamed Company 72" };
+  const refused = await h.write(3);
+  assert.deepEqual([refused.receipt.status, refused.receipt.stale?.legacy_access], ["refused_rows", 1], "a conflict with held access ends refused_rows");
+  assert.deepEqual(refused.report().steps.find((s) => s.step === "company")!.write!.conflicts, ["72"], "the renamed company is held");
+  const input = path.join(mkdtempSync(path.join(tmpdir(), "offers-dispose-")), "disposition.json");
+  writeFileSync(input, JSON.stringify({ entries: [{ mode: "write", bucket: "stale", step: "legacy_access", legacyId: "link-alex",
+    kind: null, decision: "exclude", reason: "deleted_in_legacy" }] }));
+  const plan = refused.plan.receipt.plan!;
+  const disposed = await h.once("dispose", { M4_DISPOSE_WRITE: refused.receipt.invocation!, M4_EXPECTED_PLAN: plan, M4_DISPOSE_INPUT: input, M4_DISPOSE_OPERATOR: "staff" });
+  assert.deepEqual([disposed.exit, disposed.receipt.code], [2, "dispositionWrite"], "dispose refuses a refused_rows write");
+  const promoted = await h.once("promote", { M4_ACCEPTED_WRITE: refused.receipt.invocation!, M4_EXPECTED_PLAN: plan });
+  assert.deepEqual([promoted.exit, promoted.receipt.code], [2, "acceptedWrite"], "promote refuses it too");
+  assert.equal((await h.current())[0]?.id, item.id, "the refused write leaves the record");
+  assert.deepEqual(await h.grantCount(), one);
+});
+
+test("OFFERS_AUTHORITY grant catalogue, different address, dismissal and grant preservation", async (t) => {
+  const h = await fixture(t);
+  await h.sign("offer","org-owner/subtree");
+  h.src.contact.push(person("unknown",undefined,0));
+  h.src.company_contact.push(member("unknown"));
+  await h.write();
+  const [offer, item] = await h.current();
+  assert.deepEqual(await h.staff.act("staff",h.request(offer!.id,"other")), {kind:"refused",reason:"not_allowed"}, "plain staff cannot assign subtree");
+  const form = { ...h.request(offer!.id,"other") };
+  const p = await h.review("admin",form,false);
+  assert.ok(p.kind === "preview");
+  assert.equal((await h.review("admin",{...form,...p.token},true)).kind, "applied", "admin assigns open offer");
+  assert.deepEqual(await h.sql("SELECT role,scope FROM grants WHERE principal_id='other'"), [{role:"org-owner",scope:"subtree"}]);
+  const dismissal = { id:item!.id,action:"dismiss",reason:"notConfirmed" };
+  const d = await h.review("staff",dismissal,false);
+  assert.ok(d.kind === "preview");
+  assert.equal((await h.review("staff",{...dismissal,...d.token},true)).kind, "applied");
+  assert.equal((await h.current())[1]?.state, "dismissed", "dismissal retained");
+  await h.replay();
+  assert.deepEqual(await h.grantCount(), one, "dismissal does not grant");
+  h.src.contact[1]!.contact_email_verification = 1;
+  await h.write();
+  assert.equal((await h.current())[1]?.kind, "offer", "changed dismissal rederived");
+  assert.equal((await h.staff.list("staff",item!.id))![0]?.staffReason, "notConfirmed");
+});
+
+test("OFFERS_ROUNDTRIP re-derive without patching, under each policy, preserve decline", async (t) => {
+  const h = await fixture(t);
+  const alex = h.src.contact[0]!;
+  alex.contact_email_verification = 0;
+  await h.sign();
+  await h.oidc("alex");
+  await h.write();
+  const a = (await h.current())[0]!;
+  alex.contact_email_verification = 1;
+  assert.deepEqual((await h.write()).stats,[1,1,0],"verification replaces review");
+  const b = (await h.own.list("alex"))![0]!;
+  assert.equal((await h.staff.list("staff", a.id))![0]?.replacedBy, b.id, "first replacement link");
+  await h.replay();
+  alex.contact_email_verification = 0;
+  assert.deepEqual((await h.write()).stats,[1,1,0],"lost verification replaces offer");
+  const c = (await h.current())[0]!;
+  assert.deepEqual((await h.staff.list("staff",a.id))!.map((r) => [r.id,r.kind,r.state,r.withdrawnReason,r.replacedBy]),
+    [[a.id,"review","withdrawn","changed",b.id],[b.id,"offer","withdrawn","changed",c.id],[c.id,"review","open",null,null]], "round trip history");
+  assert.equal(await h.accept(b), "notFound", "withdrawn cannot claim");
+  assert.deepEqual(await h.staff.act("staff",h.request(a.id)), {kind:"refused",reason:"notFound"});
+  assert.equal((await h.staff.act("staff",h.request(c.id))).kind, "preview");
+  await h.replay();
+  await h.decide("D2","staffOnly");
+  await h.replay();
+  alex.contact_email_verification = 1;
+  assert.deepEqual((await h.write()).stats,[1,1,0],"verification under staff policy");
+  assert.equal((await h.current())[0]?.reason, "access.staffOnlyPolicy", "staffOnly never offers");
+  await h.replay();
+  alex.contact_email = "new@example.invalid";
+  assert.deepEqual((await h.write()).stats,[1,1,0],"new address replaces staff item");
+  alex.contact_email_verification = 0;
+  assert.equal((await h.write()).step.rules["access.unverified"],1);
+  await h.replay();
+  await h.decide("D2","offer");
+  Object.assign(alex,person("alex"));
+  await h.write();
+  const f = (await h.own.list("alex"))![0]!;
+  assert.equal(await h.own.respond("alex",f.id,"decline",f.version), "declined", "explicit decline");
+  assert.deepEqual(await h.own.list("alex"), [], "decline hidden");
+  assert.equal(await h.accept(f), "notFound", "decline final");
+  await h.replay(); await h.replay();
+  alex.contact_email = "fresh@example.invalid";
+  await h.write();
+  const changed = (await h.sql("SELECT state,declined_by,withdrawn_reason,replaced_by FROM legacy_access_offers WHERE id=$1",f.id))[0]!;
+  assert.deepEqual(changed, {state:"withdrawn",declined_by:"alex",withdrawn_reason:"changed",replaced_by:(await h.current())[0]!.id}, "decline stays in history");
+});
+
+test("OFFERS_GROUPS pair collapse before grouping, duplicates join, move and split", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  src.store[0]!.store_manager_uuid = "pointer";
+  src.contact.push(person("pointer","store@example.invalid"));
+  src.store_manager.push(manager("store"));
+  const first = await h.write();
+  assert.deepEqual(first.step.rules, {"access.offered":2,"access.storeDuplicate":1}, "store pair collapses");
+  assert.deepEqual((await h.current()).map((r) => r.legacy_table), ["company_contact","store_manager"], "manager retained");
+  src.contact.push(person("second","store@example.invalid"));
+  src.company_contact.push(member("second",72));
+  const joined = await h.write();
+  assert.deepEqual(joined.stats,[2,1,1],"join group changes peers");
+  assert.equal(joined.step.rules["access.emailDuplicate"],2,"two retained duplicates");
+  assert.equal((await h.sql("SELECT withdrawn_reason FROM legacy_access_offers WHERE state='withdrawn'"))[0]?.withdrawn_reason,"group","group cause");
+  await h.replay();
+  src.contact.push(person("third","store@example.invalid"));
+  src.company_contact.push(member("third",72));
+  assert.deepEqual((await h.write()).stats,[3,2,1],"membership changes even with identical reason");
+  src.company_contact.pop();
+  assert.deepEqual((await h.write()).stats,[2,3,1],"three back to two");
+  src.company_contact[1]!.company_id = 71;
+  assert.deepEqual((await h.write()).stats,[2,2,1],"move repairs both groups");
+  await h.replay();
+  src.company_contact.pop();
+  src.store_manager.pop();
+  const split = await h.write();
+  assert.deepEqual(split.stats,[1,2,1],"pointer becomes independent");
+  assert.deepEqual((await h.current()).map((r) => r.legacy_table), ["company_contact","store"]);
+  await h.replay();
+  src.store_manager.push(manager("store"));
+  await h.write();
+  assert.equal((await h.sql("SELECT withdrawn_reason FROM legacy_access_offers WHERE source='store_pointer'"))[0]?.withdrawn_reason,"group","pointer collapses again");
+  src.store_manager[0]!.email = "another@example.invalid";
+  assert.deepEqual((await h.write()).stats,[2,1,1],"manager changed, pointer returns");
+  await h.replay();
+  await h.decide("D2","staffOnly");
+  await h.write();
+  src.company_contact.push(member("second",72));
+  await h.write();
+  src.company_contact.pop();
+  assert.deepEqual((await h.write()).stats,[1,2,2],"staff group split");
+  assert.ok((await h.current()).every((r) => r.reason === "access.staffOnlyPolicy"));
+});
+
+test("OFFERS_RESTORE revoked source linked once on restore, unnormalisable addresses stay private", async (t) => {
+  const h = await fixture(t), { src } = h;
+  src.contact.push(person("long","a".repeat(255)+"@example.invalid"),person("unicode","ü@example.invalid"));
+  src.company_contact.push(member("long"),member("unicode"));
+  await h.sign();
+  assert.equal((await h.write()).step.rules["access.unnormalisable"],2,"unnormalisable reviewed");
+  const d = (await h.current())[0]!;
+  src.company_contact[0]!.allow_access = 0;
+  assert.deepEqual((await h.write()).stats,[0,1,2],"turned off revokes");
+  assert.deepEqual(await h.sql("SELECT state,withdrawn_reason,replaced_by FROM legacy_access_offers"),
+    [{state:"withdrawn",withdrawn_reason:"revoked",replaced_by:null}], "no replacement while revoked");
+  await h.replay();
+  src.company_contact[0]!.allow_access = 1;
+  // The independently imported contact is now stale. The access ledger must
+  // still restore the offer, which remains unusable until a clean write.
+  const w = await h.write(3);
+  assert.equal(w.receipt.stale?.company_contact,1,"contact hold independent");
+  const e = (await h.current())[0]!;
+  assert.notEqual(d.id,e.id);
+  assert.equal((await h.staff.list("staff",d.id))![0]?.replacedBy,e.id,"restore fills missing link");
+  await h.replay(3);
+  await h.decide("D2","staffOnly");
+  assert.equal((await h.write(3)).step.rules["access.unnormalisable"],2);
+});
+
+test("OFFERS_HELD changed sources and peers never move or revoke the grant", async (t) => {
+  const h = await fixture(t);
+  await h.sign();
+  await h.write();
+  await h.oidc("alex");
+  const f = (await h.own.list("alex"))![0]!;
+  assert.equal(await h.accept(f), "accepted");
+  const original = await h.current();
+  const before = await snapshot(h.db.pool);
+  for (const change of [
+    () => { h.src.contact[0]!.contact_email_verification = null; },
+    () => { h.src.contact[0]!.contact_email = "different@example.invalid"; },
+    () => { h.src.company_contact[0]!.company_id = 72; },
+    () => { h.src.company_contact[0]!.allow_access = null; },
+    () => { h.src.contact[0]!.deleted = 1; },
+    () => { h.src.company_contact.pop(); },
+  ]) {
+    Object.assign(h.src,source());
+    change();
+    const held = await h.write(3);
+    assert.deepEqual([held.receipt.status,held.receipt.stale?.legacy_access],["incomplete",1],"changed claim holds");
+    assert.deepEqual(await h.current(),original);
+    assert.deepEqual(changedTables(before,await snapshot(h.db.pool)),{},"all held rows untouched");
+    await h.replay(3);
+  }
+  Object.assign(h.src,source());
+  h.src.contact.push(person("twin","alex@example.invalid"));
+  h.src.company_contact.push(member("twin"));
+  assert.equal((await h.write(3)).receipt.stale?.legacy_access,1,"held changed duplicate group");
+  assert.deepEqual((await h.current())[0],original[0]);
+  await h.replay(3);
+  Object.assign(h.src,source());
+  h.src.company_contact[0]!.allow_access = 0;
+  assert.equal((await h.write(3)).receipt.status,"incomplete","held when link is off");
+  assert.deepEqual(await h.grantCount(),one,"hold never revokes");
+  await h.replay(3);
+});
+
+test("OFFERS_SERIAL concurrent claimants, double submit and existing wider grants", async (t) => {
+  const h = await fixture(t);
+  await h.sign();
+  h.src.company_contact.push({ ...member("alex",72), company_contact_uuid:"second-link" });
+  await h.write();
+  await h.sql("UPDATE principals SET email='alex@example.invalid' WHERE id='other'");
+  await h.oidc("alex"); await h.oidc("other");
+  const [a,b] = (await h.own.list("alex"))!;
+  const other = (await h.own.list("other"))![0]!;
+  const concurrent = await Promise.all([h.accept(a!),h.accept(other,"other"),h.accept(a!)]);
+  assert.equal(concurrent.filter((r) => r === "accepted").length,1,"at most one claimant wins");
+  assert.deepEqual(await h.grantCount(),one,"one grant event in race");
+  const child = (await h.current()).find((r) => r.id === b!.id)!;
+  await h.sql("INSERT INTO grants (principal_id,org_id,role,scope) VALUES ('alex',$1,'recruiter','subtree')",child.org);
+  const doubled = await Promise.all([h.accept(b!),h.accept(b!)]);
+  assert.deepEqual(doubled.sort(),["accepted","alreadyAccepted"],"duplicate accept is idempotent");
+  assert.equal((await h.sql("SELECT scope FROM grants WHERE org_id=$1",child.org))[0]?.scope,"subtree","wider grant not narrowed");
+  assert.equal((await h.actions()).length,1,"no spurious event for already held access");
+
+  // Direct self and inherited subtree overlap. Accept must not make the
+  // inherited access permanent by widening the direct grant.
+  await h.sign("offer", "org-owner/subtree");
+  h.src.contact.push(person("pointer"));
+  h.src.company_contact.push(member("pointer", 72));
+  await h.write();
+  await h.oidc("pointer");
+  const parent = (await h.current()).find((r) => r.id === a!.id)!;
+  const existing = await h.sql(`INSERT INTO grants (principal_id,org_id,role,scope)
+    VALUES ('pointer',$1,'org-owner','subtree'),('pointer',$2,'org-owner','self') RETURNING id,org_id,scope`, parent.org, child.org);
+  const [covered] = (await h.own.list("pointer"))!;
+  assert.equal(await h.accept(covered!, "pointer"), "accepted");
+  assert.deepEqual(await h.sql("SELECT id,org_id,scope FROM grants WHERE principal_id='pointer' ORDER BY scope DESC"),
+    existing.sort((x,y) => y.scope.localeCompare(x.scope)), "inherited grant leaves direct scope alone");
+  assert.equal((await h.sql("SELECT grant_ref FROM legacy_access_offers WHERE id=$1", covered!.id))[0]?.grant_ref,
+    existing.find((g) => g.org_id === parent.org)!.id, "reference the grant providing subtree access");
+  assert.equal((await h.actions()).length, 1, "no new grant event for inherited access");
+});
+
+test("OFFERS_LOCKS concurrent pointer integrity, pause, store removal and company deletion", async (t) => {
+  const h = await fixture(t);
+  h.src.store_manager.push(manager("store"));
+  await h.sign(); await h.write(); await h.oidc("alex"); await h.oidc("store");
+  const f = (await h.own.list("alex"))![0]!;
+  const m = (await h.own.list("store"))![0]!;
+  const two = await Promise.allSettled([1,2].map(async () => {
+    // Neither a second current row nor an opposite-kind orphan may commit.
+    await h.sql(`INSERT INTO legacy_access_review
+      (id,legacy_table,legacy_id,org_id,invocation,digest,state,reason,contact_display)
+      SELECT $1,legacy_table,legacy_id,org_id,invocation,digest,'open','access.staffOnlyPolicy','Synthetic'
+      FROM legacy_access_offers WHERE id=$2`, randomUUID().replace(/^(.{14})./,"$18"), f.id);
+  }));
+  assert.deepEqual(two.map((r) => r.status === "rejected" && r.reason.code),["23503","23503"],"no orphan commits");
+  await assert.rejects(h.sql("DELETE FROM legacy_access_current WHERE record_id=$1",f.id), { code:"23503" });
+  const pause = new PostgresAccessPausesStore({pool:h.db.pool});
+  let start!: () => void, finish!: () => void;
+  const locked = new Promise<void>((r) => { start=r; }), release = new Promise<void>((r) => { finish=r; });
+  const pausing = pause.apply({callerId:"admin", request:{targetPrincipalId:"alex",action:"pause",reason:"Test pause"},
+    decide:() => ({kind:"apply"}), within:async () => { start(); await release; return undefined; }});
+  await Promise.race([locked,pausing.then(() => assert.fail("pause did not reach barrier"))]);
+  const accepting = h.accept(f);
+  finish();
+  assert.equal((await pausing).kind,"paused");
+  assert.equal(await accepting,"notFound","paused recipient refused");
+  assert.deepEqual(await h.staff.act("staff",h.request(f.id)),{kind:"refused",reason:"paused"});
+  const c = await h.db.pool.connect();
+  try {
+    await c.query("BEGIN");
+    await c.query("UPDATE organization_stores SET status='deleted',deleted_at=now() WHERE id=(SELECT store_id FROM legacy_access_offers WHERE id=$1)",[m.id]);
+    const race = h.accept(m,"store");
+    await c.query("COMMIT");
+    assert.equal(await race,"notFound","removed store refused");
+  } finally { c.release(true); }
+  await pause.apply({callerId:"admin",request:{targetPrincipalId:"alex",action:"resume",reason:"Test resume"},decide:() => ({kind:"apply"})});
+  await h.sql("INSERT INTO organization_deletions (org_id,receipt_ref) SELECT org_id,'gone' FROM legacy_access_offers WHERE id=$1",f.id);
+  assert.equal(await h.accept(f),"notFound","deleted organization refused");
+  assert.equal((await h.actions()).length,0,"inactive targets have no grant");
+  const removed = await h.write();
+  assert.equal(removed.step.rules["access.noCompany"],1,"target deletion drops company");
+  assert.equal(removed.step.rules["access.noStore"],1,"target deletion drops store");
+});
+
+test("OFFERS_RESTART kill inside access step, replay then race a withdrawal", async (t) => {
+  const h = await fixture(t);
+  await h.sign(); await h.oidc("alex");
+  h.src.store_manager.push(manager("store"));
+  const lock = await h.db.pool.connect();
+  try {
+    // A private trigger pauses before the second current pointer. Terminate
+    // only the writer waiting on our barrier inside this isolated database.
+    await h.sql(`CREATE FUNCTION wait_second() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.legacy_table='store_manager' THEN PERFORM pg_advisory_xact_lock(89271); END IF; RETURN NEW; END; $$`);
+    await h.sql("CREATE TRIGGER hold_second BEFORE INSERT ON legacy_access_current FOR EACH ROW EXECUTE FUNCTION wait_second()");
+    await lock.query("SELECT pg_advisory_lock(89271)");
+    const pending = h.write(1);
+    const deadline = Date.now()+15000;
+    let killed = false;
+    while (Date.now()<deadline && !killed) {
+      const result = await lock.query(`SELECT pg_terminate_backend(pid) AS killed FROM pg_stat_activity
+        WHERE datname=current_database() AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+        AND query LIKE 'INSERT INTO legacy_access_current%'`);
+      killed = result.rows[0]?.killed === true;
+      if (!killed) await new Promise((r) => setTimeout(r,15));
+    }
+    await lock.query("SELECT pg_advisory_unlock(89271)");
+    const failure = await pending;
+    assert.equal(killed,true,"interrupted in access");
+    assert.equal(failure.receipt.unconfirmed?.[0],"legacy_access");
+    assert.deepEqual(await h.current(),[],"interruption rolls back all pointers");
+    assert.deepEqual(await h.sql("SELECT id FROM legacy_access_offers"),[]);
+    await h.sql("DROP TRIGGER hold_second ON legacy_access_current");
+    const retry = await h.write();
+    assert.deepEqual(retry.stats,[2,0,0],"recovered clean baseline");
+    await h.replay();
+    const offer = (await h.own.list("alex"))![0]!;
+    h.src.company_contact = [];
+    await lock.query("BEGIN");
+    await lock.query("SELECT record_id FROM legacy_access_current WHERE record_id=$1 FOR UPDATE",[offer.id]);
+    const blocker = (await lock.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    const removing = h.write();
+    let blocked = false;
+    const end = Date.now()+15000;
+    while (!blocked && Date.now()<end) {
+      blocked = (await h.sql("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))", blocker)).length > 0;
+      if (!blocked) await new Promise((r) => setTimeout(r,15));
+    }
+    const claiming = h.accept(offer);
+    await lock.query("COMMIT");
+    const [gone, answer] = await Promise.all([removing,claiming]);
+    assert.equal(blocked,true);
+    assert.deepEqual([gone.stats,answer],[[0,1,1],"notFound"],"withdrawal wins race");
+    assert.deepEqual(await h.grantCount(),none);
+  } finally { lock.release(true); }
+});

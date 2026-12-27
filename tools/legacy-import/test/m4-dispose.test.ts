@@ -24,6 +24,9 @@ test("findings: one per id and bucket, so an id both vanished and stale is two f
 test("eligibility: only stale candidate contacts; vanished rows, brand links and document findings stay blocking", () => {
   assert.equal(eligible(stale("1")), true);
   assert.equal(eligible(stale("1", "brand_company")), false);
+  const held = stale("1", "legacy_access");
+  assert.equal(eligible(held), false);
+  assert.equal(checkCoverage([held], [held]), "notEligible", "m4 dispose cannot clear held access");
   assert.equal(eligible({ mode: "write", bucket: "vanished", step: "candidate", legacyId: "1", kind: null }), false);
   assert.equal(eligible({ mode: "docpromote", bucket: "sincePromoted", step: "changed", legacyId: "1", kind: "cv" } as unknown as Finding), false, "a changed promoted document");
 });
