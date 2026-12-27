@@ -52,6 +52,8 @@ const contacts = new URL("../dist/import/person-contact-promotion.js", import.me
 // The CLI loads the pay history store the same way.
 const payStore = new URL("../dist/import/legacy-pay-history.js", import.meta.url);
 const store = built("packages/private-documents/src/legacy-promotion.js");
+// The CLI loads the recruit store through @studenthub/db/recruit (packages/db/dist).
+const recruitStore = new URL("../dist/recruit/import-store.js", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-link-churn.test.js");
 // The CLI loads the work import store through @studenthub/db/work (packages/db/dist).
 const workStore = new URL("../dist/postgres-work-import.js", import.meta.url);
@@ -61,6 +63,9 @@ const suite = fileURLToPath(suiteUrl);
 const J = (mode, kase) => `LINK_CHURN_${mode}_${kase}`;
 const FIRST = "where the person-bound rows sit after the first run", AFTER = "where the person-bound rows sit after the rerun";
 const REFS = "the refs the rerun's private report names", EXITS = "the exits of the first run, the rerun and the run after it";
+const NOROW = "recruit HOLDLOST: no row of C's is committed to P (or P2) after the link moved";
+const REFUSED = "recruit HOLDLOST: each of C's rows written after the move is refused linkChanged in its write";
+const CHECK_TAIL = '                    refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" });\n                    continue;\n                }\n                const { rows: held } = await client.query("SELECT legacy_digest FROM ';
 // [name, expected assertion message, journey, file, [[from, to], ...]]
 const mutations = [
   // The promotions recheck the link inside their own transaction, so a link moved after the pending read promotes nothing to the old principal.
@@ -82,6 +87,35 @@ const mutations = [
     [["WHERE p.principal_id = l.principal_id)", "WHERE p.legacy_candidate_id = l.legacy_candidate_id)"]]],
   ["document pending excludes a candidate's kind promoted to anyone", "the rerun's counts", J("DOCPROMOTE", "RELINK"), cli,
     [["WHERE p.principal_id = l.principal_id AND p.kind = d.kind)", "WHERE p.legacy_candidate_id = d.legacy_candidate_id AND p.kind = d.kind)"]]],
+  // recruit reads its people map FOR SHARE and holds that transaction until the run ends, so a relink waits for the run;
+  // a run whose hold was lost ends failed.
+  ["the recruit people map is read without a row lock", "recruit MIDRUN: the relink waited for the run that read the link", J("RECRUIT", "MIDRUN"), cli,
+    [["`${APPLICATION_PERSON_MAP_SQL} FOR SHARE`", "`${APPLICATION_PERSON_MAP_SQL}`"]]],
+  ["the recruit people map's transaction ends right after the read", "recruit MIDRUN: the relink waited for the run that read the link", J("RECRUIT", "MIDRUN"), cli,
+    [["linkHoldXact = (await client.query(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;", "linkHoldXact = (await client.query(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;\n            await client.query(\"COMMIT\");"]]],
+  // Each recruit write rechecks its person's link FOR SHARE in the transaction that commits it, before a held row
+  // counts as unchanged, so a lost hold leaves no stale row.
+  ...[["invitations", "recruit_invitations", NOROW, "READ"], ["applications", "recruit_request_applications", NOROW, "READ"],
+    ["interviews", "recruit_interviews", REFUSED, "INTERVIEWS"]].map(([slice, table, message, at]) =>
+    [`the recruit ${slice} write does not recheck the link`, message, J("RECRUIT", `HOLDLOST_${at}`), recruitStore,
+      [[`if (!await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}${table} WHERE`, `if (false && !await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}${table} WHERE`]]]),
+  ["the recruit suggestions write does not recheck the link", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
+    [['if (row.subject.kind === "person" && !await this.#linkHolds(', 'if (false && row.subject.kind === "person" && !await this.#linkHolds(']]],
+  ["a recruit story does not recheck its card's person link", REFUSED, J("RECRUIT", "HOLDLOST_STORIES"), recruitStore,
+    [[".rows[0]?.person_principal_id ?? null,", ".rows[0]?.person_principal_id && null,"]]],
+  ["the recruit job interest write does not recheck the link", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
+    [['{ of: (_client, r) => r.principalId, code: "linkChanged" }', '{ of: () => null, code: "linkChanged" }']]],
+  ["a recruit replay counts as unchanged before its link is rechecked", REFUSED, J("RECRUIT", "HOLDLOST_REPLAY"), recruitStore,
+    [[`if (!await this.#linkHolds(client, row.principalId, links)) {\n${CHECK_TAIL}recruit_request_applications WHERE legacy_application_uuid = $1", [row.legacyUuid]);`,
+      `const { rows: held } = await client.query("SELECT legacy_digest FROM recruit_request_applications WHERE legacy_application_uuid = $1", [row.legacyUuid]);\n                if (!held[0] && !await this.#linkHolds(client, row.principalId, links)) {\n                    refused.push({ legacyUuid: row.legacyUuid, code: "linkChanged" });\n                    continue;\n                }`]]],
+  ["the recruit link check matches on the candidate alone", NOROW, J("RECRUIT", "HOLDLOST_READ"), recruitStore,
+    [["WHERE principal_id = $1 AND legacy_candidate_id = $2 FOR SHARE", "WHERE legacy_candidate_id = $2 AND $1::text IS NOT NULL FOR SHARE"]]],
+  ["the recruit CLI gives the store no people map", NOROW, J("RECRUIT", "HOLDLOST_READ"), cli,
+    [["new PostgresRecruitImportStore({ pool: writer, links })", "new PostgresRecruitImportStore({ pool: writer, links: null })"]]],
+  ["a recruit run ignores a lost link hold", "recruit HOLDLOST: the run ends failed with linksLost", J("RECRUIT", "HOLDLOST_READ"), cli,
+    [["if (!await maps.peopleHeld())", "if (false)"]]],
+  // Not mutated: peopleHeld's own query. A lost session sets linkHoldLost through its error listener first, and that
+  // listener cannot go (pg throws an unheard error), so a hold-lost run never reaches the query: a layered guard.
   // The history modes' digests name the person, so a stored row on the old principal is a conflict, not unchanged.
   ["a recruit application's digest leaves out its person", REFS, J("RECRUIT", "RELINK"), applications,
     [["planned.push({ ...body, digest: digestOf(body) });", "planned.push({ ...body, digest: digestOf({ ...body, principalId: null }) });"]]],
@@ -136,7 +170,7 @@ const mutations = [
  * write is synchronous on Linux) before that run's suite child can make any database; its owner sweeps exactly those names.
  * LINKCHURN_MUT_INTERRUPT (set only by the interruption controls below, for a child copy of this harness) makes the run
  * send itself SIGTERM at one point: `write` (just before the mutant is written) or `child` (just before a suite child
- * starts); `none` runs the first mutant with no signal (the timeout control), `full` the same against the whole suite, ten times over. LINKCHURN_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show
+ * starts); `none` runs the first mutant with no signal (the timeout control), `full` the same against the whole suite, ten times over. LINKCHURN_MUT_FAIL_WATCH (the watch-failure control only) makes the record-window watch fail at once. LINKCHURN_MUT_FAIL_SWEEP (the cleanup-failure control only) makes a run's sweep fail, so the control can show
  * that such a stop is reported as failed. `selfcheck` runs only the quiesce self-checks and signals while one holds its
  * sleeper. LINKCHURN_MUT_FIXTURE_HOLD (the held-fixture control only, with `fixture1`) makes the copy hold after its first
  * fixture CREATE commits, with no teardown, until its owner kills it.
@@ -314,7 +348,9 @@ const CLOSE_AFTER_EXIT_MS = 30_000;
 function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
   return new Promise((resolve) => {
     const held = [];
-    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    // LINKCHURN_MUT_SPAWN_FAIL (the failed-spawn control only) names a program that does not exist, so the spawn fails: `error`
+    // and `close`, and no `exit`.
+    const child = spawn(process.env.LINKCHURN_MUT_SPAWN_FAIL ? "/nonexistent/harness-control-node" : process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", spawnError, timedOut = false, killing, exited = false, exitStatus, exitSignal, exitAt, settled = false, closeBound, quiesceFailure, onExited;
     // Settled at the child's exit: from then on its pid may belong to another process, so nothing is sent to it.
     const gone = new Promise((r) => { onExited = r; });
@@ -343,22 +379,30 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
     child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     const timer = setTimeout(() => { timedOut = true; void kill(); }, timeoutMs);
-    // The record-window control: kill once a database exists for an intent with no CREATED record yet.
-    if (killInWindow) void (async () => {
-      while (!killing && !exited) {
+    // The record-window control: kill once a database exists for an intent with no CREATED record yet. The watch is
+    // awaited before the run settles, and a failure of it is part of the result, so runOnce fails the run with it whether
+    // or not anything stops the harness (pending.failures is read only by a stop).
+    let watchFailure;
+    // Set when the child is terminal without an `exit`: at an `error` with no pid (it never started) and at its `close`. A
+    // failed spawn closes with no `exit`, so the watch must end there too, or the run that awaits it never settles.
+    // Nothing is signalled for it: a child that never ran has no process.
+    let terminal = false;
+    const watching = !killInWindow ? undefined : (async () => {
+      while (!killing && !exited && !terminal) {
+        if (process.env.LINKCHURN_MUT_FAIL_WATCH) throw new Error("control: the record-window watch fails");
         const intents = readLedger(runName).uncommitted;
         if (intents.length) held.push(...await withClient("the record-window watch", async (client) => (await client.query("SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", [intents])).rows.map((r) => r.datname)));
         if (held.length) { timedOut = true; void kill(); break; }
         await new Promise((r) => setTimeout(r, 10));
       }
-    })().catch((error) => { pending.failures.push(`the record-window watch of run ${runName}: ${error.message}`); });
-    child.on("error", (error) => { spawnError = error; });
+    })().catch((error) => { watchFailure = `the record-window watch of run ${runName}: ${error.message}`; });
+    child.on("error", (error) => { spawnError = error; if (child.pid === undefined) terminal = true; });
     // A kill under way settles first (it ends at the exit), so a quiesce failure is part of the result, never lost.
     const finish = (unclosed) => {
       if (settled) return;
       settled = true;
       clearTimeout(closeBound);
-      void Promise.resolve(killing).then(() => resolve({ status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, exitAt, closedAt: Date.now(), quiesceFailure, unclosed,
+      void Promise.all([killing, watching]).then(() => resolve({ status: exitStatus ?? null, signal: exitSignal ?? null, stdout, stderr, held, exitAt, closedAt: Date.now(), quiesceFailure, unclosed, watchFailure,
         error: spawnError ?? (timedOut ? Object.assign(new Error(`spawn ${process.execPath} ETIMEDOUT`), { code: "ETIMEDOUT" }) : undefined) }));
     };
     child.on("exit", (status, signal) => {
@@ -371,6 +415,7 @@ function suiteChild(runName, args, env, timeoutMs, killInWindow, onExit) {
       closeBound = setTimeout(() => finish(true), CLOSE_AFTER_EXIT_MS);
     });
     child.on("close", (status, signal) => {
+      terminal = true;
       if (!exited) { exitStatus = status; exitSignal = signal; clearTimeout(timer); pending.children.delete(child.pid); onExited(); }
       finish(false);
     });
@@ -401,6 +446,7 @@ async function runOnce(pattern, { killInWindow = false, timeoutMs = 300_000, exp
     // before the suite child's kill fails the run too, after the sweep: the kill may have landed in a record window.
     const failures = result?.quiesceFailure ? [result.quiesceFailure] : [];
     if (result?.unclosed) failures.push(`the suite child of run ${runName} exited, but its output did not close within ${CLOSE_AFTER_EXIT_MS / 1000} s (a process holds its pipes)`);
+    if (result?.watchFailure) failures.push(result.watchFailure);
     try {
       await dropRunDatabases(runName);
       // The control's failure comes after the sweep's own awaits, as a real failure would, so a pending signal has had its turn.
@@ -532,7 +578,7 @@ async function harnessDatabases() {
   return withClient("the database inventory", async (client) =>
     (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'lchn\\_%' ORDER BY 1")).rows.map((r) => r.datname));
 }
-const harnessFiles = [cli, candidates, payPlan, applications, contacts, payStore, store, workStore, candidateRun, suiteUrl];
+const harnessFiles = [cli, candidates, payPlan, applications, contacts, payStore, store, recruitStore, workStore, candidateRun, suiteUrl];
 /** The built modules as this process found them, for the stop handler's check of every module (not only its own mutant). */
 const startBytes = harnessFiles.map((f) => readFileSync(f));
 /**
@@ -1109,6 +1155,38 @@ async function lateProbeControl() {
  * a database the sweep must refuse. The copy's suite is held in that window (LINK_CHURN_RECORD_DELAY_MS), and its owner
  * kills it there: the owner must first let it write the record (quiesceGroup), so its sweep is clean.
  */
+/** A suite child whose spawn fails, with the record-window watch on: the run settles, bounded, naming the spawn error. */
+async function failedSpawnWatchControl() {
+  process.env.LINKCHURN_MUT_SPAWN_FAIL = "1";
+  let outcome, bound;
+  const started = Date.now();
+  try {
+    outcome = await Promise.race([
+      run(mutations[0][2], { killInWindow: true }).then((result) => ({ result }), (error) => ({ error })),
+      new Promise((r) => { bound = setTimeout(() => r({ hung: true }), 20_000); }),
+    ]);
+  } finally { clearTimeout(bound); delete process.env.LINKCHURN_MUT_SPAWN_FAIL; }
+  assert.ok(!outcome.hung, "a failed spawn with the watch on: the run settled within 20 s (the watch ended at the close)");
+  assert.equal(outcome.error, undefined, `a failed spawn with the watch on: the run's cleanup was clean (${outcome.error?.message})`);
+  assert.equal(outcome.result.error?.code, "ENOENT", "a failed spawn with the watch on: the run reports the spawn error");
+  // Its `close` carries the spawn's errno as the status (no exit status exists), and no signal.
+  assert.deepEqual([outcome.result.signal, outcome.result.watchFailure], [null, undefined], "a failed spawn with the watch on: no signal, and the watch did not fail");
+  process.stdout.write(`CONTROL a suite child whose spawn failed, with the record-window watch on: the run settled in ${Date.now() - started} ms, its watch ended at the close\n`);
+}
+/** A record-window watch that fails on a normally completing run fails that run, named by the run's own cleanup. */
+async function watchFailureControl() {
+  process.env.LINKCHURN_MUT_FAIL_WATCH = "1";
+  let error;
+  try { error = await run(mutations[0][2], { killInWindow: true }).then(() => undefined, (e) => e); }
+  finally { delete process.env.LINKCHURN_MUT_FAIL_WATCH; }
+  assert.ok(error instanceof CleanupError, `the watch failure: the run fails with a cleanup error (${error?.message ?? "it passed"})`);
+  assert.deepEqual(error.failures.map((f) => f.replace(/run r[0-9a-f]{10}:/, "run <run>:")), ["the record-window watch of run <run>: control: the record-window watch fails"],
+    "the watch failure: the cleanup names the watch, and nothing else failed");
+  // The run is tracked, so its failure also reached the stop handler's record: this control expected it, and takes it off.
+  for (const f of error.failures) { const at = pending.failures.indexOf(f); if (at >= 0) pending.failures.splice(at, 1); }
+  assert.equal(pending.failures.some((f) => f.includes("record-window watch")), false, "the watch failure is the run's, and nothing of it is left for a stop");
+  process.stdout.write("CONTROL a record-window watch that fails on a normally completing run fails that run, named by its cleanup\n");
+}
 async function runRecordWindowControl() {
   process.env.LINK_CHURN_RECORD_DELAY_MS = "1500";
   let result;
@@ -1672,7 +1750,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 19$/m);
+assert.match(baseline.stdout, /^# pass 23$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1716,6 +1794,12 @@ await exitBeforeCloseControl();
 await lateProbeControl();
 // The same window for this harness's own suite child, killed by the run itself (its timeout path).
 await runRecordWindowControl();
+// Watch-failure control: the record-window watch fails at once (FAIL_WATCH) while the run itself completes normally, with
+// no stop. The run must still fail, naming the watch, through its own cleanup and not only a stop's.
+await watchFailureControl();
+// Failed-spawn control: with the watch on, a suite child whose spawn fails (error and close, no exit) still settles its
+// run at once; the watch ends at the close, and nothing is signalled.
+await failedSpawnWatchControl();
 // Stalled-probe control: a probe that never answers cannot keep the owner from its cleanup.
 await stalledProbeControl();
 // Ownership control: a run's sweep drops only what its ledger records, and leaves an unrecorded database under its own prefix.
@@ -1786,7 +1870,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 19$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 23$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;

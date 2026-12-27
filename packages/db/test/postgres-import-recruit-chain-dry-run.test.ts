@@ -82,7 +82,7 @@ async function world(t: TestContext, label: string): Promise<World> {
   await pool.query(`INSERT INTO recruit_requests(id, org_id, store_id, position_title, description, compensation_text, position_type, headcount, status)
     VALUES($1, $2, $3, 'Cashier', 'd', 'c', 'part_time', 1, 'open')`, [nativeRequest, org, storeId]);
   await pool.query("INSERT INTO recruit_pipeline_cards(id, request_id, person_principal_id, stage) VALUES($1, $2, $3, 'contacted')", [nativeCard, nativeRequest, people.get("43")]);
-  return { db, store: new PostgresRecruitImportStore({ pool }), org, area, people, staff: new Map([["9", recruiter]]), nativeRequest, nativeCard,
+  return { db, store: new PostgresRecruitImportStore({ pool, links: null }), org, area, people, staff: new Map([["9", recruiter]]), nativeRequest, nativeCard,
     secrets: [ops, org, recruiter, ...people.values()] };
 }
 

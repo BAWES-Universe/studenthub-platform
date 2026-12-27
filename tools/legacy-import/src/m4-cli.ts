@@ -134,6 +134,9 @@ import { readRecruitSources, recruitLookupIds, RecruitRunInputError, RECRUIT_RUN
 import { catalogueKey, CATALOGUE_MAP_SQL, type FulltimerCatalogueTable } from "./recruit-fulltimers.js";
 import { REQUEST_COMPANY_MAP_SQL } from "./recruit-requests.js";
 import { APPLICATION_PERSON_MAP_SQL } from "./recruit-applications.js";
+/** The recruit people map, row-locked so a staff unlink or relink waits for the run (design A3). */
+export const APPLICATION_PERSON_MAP_SQL_FOR_SHARE = `${APPLICATION_PERSON_MAP_SQL} FOR SHARE`;
+const LINK_HOLD_XACT_SQL = "SELECT pg_current_xact_id_if_assigned()::text AS xact";
 import { COMPANY_MAP_SQL, M5_PAY_REVISION, M5PayInputError, payHistoryCounts, payLookupIds, planPayHistory, readM5PaySources, reconcilePayHistory,
   type HistoryReconciliation, type PayCompanyMap } from "./m5-pay.js";
 import { DocumentPromotionError, LegacyDocumentPromotion, ownablePrincipal, type DocumentPromotionOutcome, type StagedLegacyDocument } from "../../../packages/private-documents/src/legacy-promotion.js";
@@ -685,7 +688,8 @@ export interface WriteTarget {
   /** The organization (M-4), person (M-1) and catalogue (M-4) id maps. */
   recruitMaps(): RecruitMaps;
   /** The recruit import store on the lock-holding session; only after claimWriter. */
-  recruitImport(): RecruitStore;
+  /** The recruit store on the writer session; `links` is the run's people map, rechecked per person inside each write. */
+  recruitImport(links: ReadonlyMap<string, string>): RecruitStore;
   /** Whether the lock session was lost or broken at any point. Once true, stays true. */
   lost(): boolean;
   /** Releases the writer lock and the connections. */
@@ -772,7 +776,13 @@ export const RECRUIT_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations
 /** The lookups `recruit` makes, each through one id map; ids in, ids out. */
 export interface RecruitMaps {
   companies(ids: readonly string[]): Promise<ReadonlyMap<string, string>>;
+  /**
+   * Legacy candidate to principal, read FOR SHARE in a transaction of its own that stays open until
+   * the target closes: no link it returns can be unlinked or moved while the run writes. Once per target.
+   */
   people(ids: readonly string[]): Promise<ReadonlyMap<string, string>>;
+  /** True while the transaction that read `people` still holds its links (false before the read and once lost). */
+  peopleHeld(): Promise<boolean>;
   /** Keyed `<table>:<legacy id>` (catalogueKey); only the pairs asked for come back. */
   catalogue(items: readonly { readonly table: FulltimerCatalogueTable; readonly legacyId: string }[]): Promise<ReadonlyMap<string, string>>;
 }
@@ -874,6 +884,10 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
   let writer: WriterSessionPool | undefined;
   let wasLost = false;
   let closed = false;
+  // The recruit people map's transaction: open from the read until close, so its links stay put.
+  let linkHold: pg.PoolClient | undefined;
+  let linkHoldLost = false;
+  let linkHoldXact: string | null = null;
   return {
     marker: async () => {
       try {
@@ -1095,8 +1109,29 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
         return new Map(rows.map((r) => [r.legacy_id, r.org_id]));
       },
       people: async (ids) => {
-        const { rows } = await pool.query<{ legacy_id: string; principal_id: string }>(APPLICATION_PERSON_MAP_SQL, [[...ids]]);
-        return new Map(rows.map((r) => [r.legacy_id, r.principal_id]));
+        if (linkHold || linkHoldLost) throw new Error("m4.peopleReadTwice");
+        const client = await pool.connect();
+        client.on("error", () => { linkHoldLost = true; });
+        try {
+          await client.query(sessionLimits);
+          await client.query("BEGIN");
+          const { rows } = await client.query<{ legacy_id: string; principal_id: string }>(APPLICATION_PERSON_MAP_SQL_FOR_SHARE, [[...ids]]);
+          // Locking a row gives the transaction its id; the same id later proves the same transaction.
+          linkHoldXact = (await client.query<{ xact: string | null }>(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;
+          linkHold = client;
+          return new Map(rows.map((r) => [r.legacy_id, r.principal_id]));
+        } catch (error) {
+          linkHoldLost = true;
+          client.release(true);
+          throw error;
+        }
+      },
+      peopleHeld: async () => {
+        if (!linkHold || linkHoldLost) return false;
+        try {
+          const { rows: [row] } = await linkHold.query<{ xact: string | null }>(LINK_HOLD_XACT_SQL);
+          return row !== undefined && row.xact === linkHoldXact && !linkHoldLost;
+        } catch { linkHoldLost = true; return false; }
       },
       catalogue: async (items) => {
         const wanted = new Set(items.map((i) => catalogueKey(i.table, i.legacyId)));
@@ -1105,13 +1140,19 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
         return new Map(rows.map((r) => [catalogueKey(r.legacy_table, r.legacy_id), r.platform_id] as const).filter(([key]) => wanted.has(key)));
       },
     }),
-    recruitImport: () => {
+    recruitImport: (links) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      return new PostgresRecruitImportStore({ pool: writer });
+      return new PostgresRecruitImportStore({ pool: writer, links });
     },
     lost: () => wasLost || (writer?.lost ?? false),
     close: async () => {
       if (writer) { wasLost ||= writer.lost; writer.close(); writer = undefined; }
+      if (linkHold) {
+        const held = linkHold;
+        linkHold = undefined;
+        // Read only: ending the transaction is all that releases the links.
+        try { await held.query("ROLLBACK"); held.release(); } catch { held.release(true); }
+      }
       if (closed) return;
       closed = true;
       await pool.end();
@@ -2507,8 +2548,8 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   const ids = recruitLookupIds(sources);
   const { candidates: staffRows, badIds } = staffCandidates(sources.staff);
   let companies: ReadonlyMap<string, string>, people: ReadonlyMap<string, string>, catalogue: ReadonlyMap<string, string>, staff;
+  const maps = target.recruitMaps();
   try {
-    const maps = target.recruitMaps();
     companies = await maps.companies(ids.companies);
     people = await maps.people(ids.candidates);
     catalogue = await maps.catalogue(ids.catalogue);
@@ -2517,7 +2558,7 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   // Recorded before the first write: a failure from here lists every slice as unconfirmed.
   trackOrder(RECRUIT_SLICES);
   let outcome: RecruitOutcome;
-  try { outcome = await runRecruitChain(target.recruitImport(), sources, { companies, people, catalogue, staff }, today); }
+  try { outcome = await runRecruitChain(target.recruitImport(people), sources, { companies, people, catalogue, staff }, today); }
   catch { return fail(await target.stillHeld() ? "recruit.write" : "m4.writerLost"); }
   // The reconciliation is part of this invocation's evidence: it counts only while this run still holds the writer.
   if (!await target.stillHeld()) return fail("m4.writerLost");
@@ -2541,6 +2582,9 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   };
   writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "recruit", at: deps.now().toISOString(), ...bound,
     revisions: RECRUIT_RUN_REVISIONS, staff: { unresolved: byReason }, slices: outcome.refs });
+  // The run's evidence counts only while its people read still holds the links. Each write rechecked its person's link
+  // in its own transaction (linkChanged), so a lost hold leaves no stale row; the private report above names any refusal.
+  if (!await maps.peopleHeld()) return fail("recruit.linksLost");
   bind(bound, counts);
   publish(outcome.complete ? "ok" : "incomplete");
   for (const k of RECRUIT_SLICES) {

@@ -1,0 +1,316 @@
+/**
+ * The profile in Arabic, in a real browser: a person switches /profile to Arabic through its own language form
+ * (POST /profile/language/preview, then the review page's Confirm), reads the profile right to left, edits a field in
+ * Arabic, has an Arabic refusal, and switches back. Every change is checked against person_preferences, the person's
+ * person_profiles name and their profile.safe_write audit count.
+ *
+ * Real Chromium (the Playwright pin) drives the real gateway (createRuntimeLoginFromEnv -> createGatewayServer) over
+ * HTTPS with a disposable CA (prepare-tls.mjs), backed by a database of its own on a loopback PostgreSQL server
+ * (helpers/isolated-import-database: created fresh, migrated, dropped afterwards; assertLoopbackDatabase before the
+ * first connection). A random SAFE_WRITE_SIGNING_KEY is set for the run, so the language form and the profile edits are wired as in the gateway. Screenshots and evidence.json are written; no cookies, session values, HTML, traces or HAR are recorded.
+ * TLS verification stays on. This is synthetic evidence for the pages in a browser, not release verification.
+ *
+ * Env: COMMS_BROWSER_DATABASE_URL (or DATABASE_URL), BROWSER_ACCEPTANCE_TLS_CERT and _KEY (and HOME with the CA trusted,
+ * as prepare-tls.mjs sets), COMMS_ARABIC_PROFILE_BROWSER_ARTIFACTS (default artifacts/comms-arabic-profile-browser-acceptance).
+ * The pinned Chromium is required; only COMMS_BROWSER_EXECUTABLE (a local run with another Chromium build) lifts the
+ * pin, and the evidence says so.
+ */
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const root = process.cwd();
+const output = path.resolve(process.env.COMMS_ARABIC_PROFILE_BROWSER_ARTIFACTS || "artifacts/comms-arabic-profile-browser-acceptance");
+const TAG = `ar${randomUUID().slice(0, 8)}`;
+// Names take letters only, so the run's word is the tag spelled in letters.
+const WORD = `W${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
+const names = [
+  "switch-to-arabic-390", "arabic-profile-1280", "edit-name-arabic-390", "back-to-english-1280",
+];
+const evidence = {
+  schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
+  pinnedChromium: null, startedAt: new Date().toISOString(), cases: names.map((name) => ({ name, status: "NOT_RUN" })),
+  policy: "Synthetic data only. No cookies, session values, HTML dumps, traces or HAR recorded. TLS verification enabled.",
+};
+const cleanups = [];
+let browser;
+const report = async () => {
+  await mkdir(output, { recursive: true });
+  evidence.finishedAt = new Date().toISOString();
+  // A blocker or a cleanup failure makes the whole run invalid, whatever the cases say: evidence.json records it as
+  // valid: false, and the Markdown says so first.
+  const invalid = [evidence.blocker && `Blocker: ${evidence.blocker}`, evidence.cleanupFailure && `Cleanup failure: ${evidence.cleanupFailure}`].filter(Boolean);
+  evidence.valid = invalid.length === 0;
+  await writeFile(path.join(output, "evidence.json"), JSON.stringify(evidence, null, 2) + "\n");
+  const lines = evidence.cases.map((c) => `- ${c.status} ${c.name}${c.screenshot ? ` (${c.screenshot})` : ""}${c.error ? `: ${c.error}` : ""}`);
+  const verdict = invalid.length ? `**Run invalid.** ${invalid.join(" ")}\n\n` : "";
+  await writeFile(path.join(output, "evidence.md"), `# Arabic profile browser acceptance\n\n${verdict}Candidate ${evidence.candidateSha}, Chromium ${evidence.chromiumVersion} (pinned: ${evidence.pinnedChromium}).\n\n${lines.join("\n")}\n`);
+};
+
+
+try {
+  evidence.candidateSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  if (process.env.BROWSER_ACCEPTANCE_SHA) assert.equal(evidence.candidateSha, process.env.BROWSER_ACCEPTANCE_SHA, "the checkout is the requested candidate");
+  if (process.argv.includes("--initialize-report")) { evidence.blocker = "Browser execution has not started; see the workflow steps."; await report(); process.exit(0); }
+
+  const require = createRequire(import.meta.url);
+  evidence.playwrightVersion = JSON.parse(await readFile(require.resolve("playwright/package.json"), "utf8")).version;
+  const manifest = JSON.parse(await readFile(path.join(path.dirname(require.resolve("playwright-core/package.json")), "browsers.json"), "utf8"));
+  evidence.expectedChromiumVersion = manifest.browsers.find((b) => b.name === "chromium").browserVersion;
+  const { chromium } = await import("playwright");
+  const { createOrganization, createPrincipal } = await import("@studenthub/contracts");
+  const { PostgresAuthzStore, PostgresLoginStore, safeWritePrincipalRef } = await import("@studenthub/db");
+  const { createRuntimeLoginFromEnv } = await import("../../dist/apps/gateway/src/login-runtime.js");
+  const { createGatewayServer } = await import("../../dist/apps/gateway/src/index.js");
+  const { isolatedImportDatabase } = await import("../../dist/packages/db/test/helpers/isolated-import-database.js");
+
+  // The database: a fresh one of this run's own, on a loopback server only.
+  const base = process.env.COMMS_BROWSER_DATABASE_URL || process.env.DATABASE_URL;
+  assert.ok(base, "COMMS_BROWSER_DATABASE_URL (a disposable loopback PostgreSQL) is required");
+  // The effective endpoint, not only the authority: no ?host=/?hostaddr=/service override, no PGHOST elsewhere.
+  const { assertLoopbackDatabase } = await import("../../dist/tools/browser-acceptance/src/loopback-database.js");
+  assertLoopbackDatabase(base);
+  const log = console.log; console.log = () => {};
+  // The drop is registered the moment the helper hands it over (before CREATE DATABASE), so a failed migration or setup
+  // still drops the database.
+  let db;
+  // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it;
+  // recordedRunDatabase passes both through.
+  const { recordedRunDatabase } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
+  // The run records its database's exact name in a new file of its own in the output folder the moment its CREATE
+  // commits, and marks it dropped once its own drop succeeds (tools/browser-acceptance/src/run-database.ts).
+  const record = recordedRunDatabase(output, TAG);
+  cleanups.push(() => record.finish());
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(async () => { await drop(); record.markDropped(); }), "comms_arabic_browser_", record.given, record.onCreated); } finally { console.log = log; }
+  const pool = db.pool, authz = new PostgresAuthzStore(pool);
+  const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
+  cleanups.push(() => logins.close?.());
+  await authz.upsertOrganization(createOrganization({ id: "root", name: "StudentHub" }));
+
+  // The gateway over HTTPS on localhost, with the disposable certificate.
+  const certPath = process.env.BROWSER_ACCEPTANCE_TLS_CERT, keyPath = process.env.BROWSER_ACCEPTANCE_TLS_KEY;
+  assert.ok(certPath && keyPath, "BROWSER_ACCEPTANCE_TLS_CERT and BROWSER_ACCEPTANCE_TLS_KEY are required (prepare-tls.mjs)");
+  let gateway;
+  const server = createServer({ cert: await readFile(certPath), key: await readFile(keyPath) }, (req, res) => gateway.emit("request", req, res));
+  cleanups.push(async () => { server.closeAllConnections(); if (server.listening) await new Promise((resolve) => server.close(resolve)); });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "localhost", resolve); });
+  const baseURL = `https://localhost:${server.address().port}`;
+  const env = {
+    DATABASE_URL: db.own(db.url), OIDC_ISSUER: "https://synthetic-provider.invalid", OIDC_CLIENT_ID: "synthetic-arabic-profile-browser",
+    OIDC_CLIENT_SECRET: "synthetic-unused-not-a-provider-credential", OIDC_CALLBACK_URL: `${baseURL}/login/callback`,
+    OIDC_AUTHORIZATION_URL: "https://synthetic-provider.invalid/authorize", OIDC_TOKEN_URL: "https://synthetic-provider.invalid/token",
+    OIDC_JWKS_URL: "https://synthetic-provider.invalid/jwks", LOGIN_ALLOWED_RETURN_URLS: `${baseURL}/profile`, SAFE_WRITE_SIGNING_KEY: randomBytes(32).toString("base64"),
+  };
+  const runtime = createRuntimeLoginFromEnv(env);
+  assert.ok(runtime, "the complete runtime is constructed");
+  cleanups.push(() => runtime.close());
+  gateway = createGatewayServer(undefined, undefined, undefined, runtime.application);
+
+
+  const executablePath = process.env.COMMS_BROWSER_EXECUTABLE;
+  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : { channel: "chromium" }) });
+  cleanups.push(() => browser.close());
+  evidence.chromiumVersion = browser.version();
+  evidence.pinnedChromium = !executablePath;
+  if (!executablePath) assert.equal(evidence.chromiumVersion, evidence.expectedChromiumVersion, "the installed Chromium is the pinned one");
+
+  const contexts = new Set();
+  const open = async (who, width = 1280) => {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: "block", });
+    contexts.add(context);
+    if (who) await context.addCookies([who.cookie]);
+    return context;
+  };
+  const visit = async (context, route) => {
+    const page = await context.newPage();
+    const response = await page.goto(baseURL + route);
+    return { page, status: response.status() };
+  };
+  /** Follows `trigger` (a click or a key press) and returns the status of the document it lands on. */
+  const follow = async (page, trigger) => { const [response] = await Promise.all([page.waitForNavigation(), trigger()]); return response.status(); };
+  const where = (page) => { const url = new URL(page.url()); return decodeURIComponent(url.pathname + url.search); };
+  const noOverflow = async (page) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "no horizontal overflow of the document");
+  const shot = async (page, name) => { await page.screenshot({ path: path.join(output, `${name}.png`), fullPage: true, animations: "disabled" }); return `${name}.png`; };
+  const run = async (name, work) => {
+    const entry = evidence.cases.find((c) => c.name === name);
+    try { Object.assign(entry, (await work()) ?? {}); entry.status = "PASS"; }
+    catch (error) { entry.status = "FAIL"; entry.error = String(error?.message ?? error).split("\n")[0].slice(0, 300); }
+    // A context that will not close is a cleanup failure: it makes the whole run invalid, as any other cleanup step does.
+    finally {
+      for (const context of contexts) await context.close().catch((error) => { evidence.cleanupFailure ??= `closing a browser context in ${name}: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`; });
+      contexts.clear();
+    }
+  };
+  await mkdir(output, { recursive: true });
+
+  const layout = async (page, heading, label) => {
+    await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
+    await noOverflow(page);
+    // The shared page margin: the heading does not touch the screen's left edge.
+    assert.ok(await page.getByRole("heading", { level: 1 }).evaluate((h) => h.getBoundingClientRect().left >= 16), "the page keeps its margin");
+    // No word is broken mid-word in the page's text. A break after a hyphen is a normal break.
+    const broken = await page.evaluate(() => [...document.querySelectorAll("main h1, main h2, main p, main button, main a")].flatMap((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), words = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (const match of node.data.matchAll(/[^\s-]+-?/g)) {
+          const range = document.createRange(); range.setStart(node, match.index); range.setEnd(node, match.index + match[0].length);
+          if (new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size > 1) words.push(match[0]);
+        }
+      }
+      return words;
+    }));
+    assert.deepEqual(broken, [], `no word breaks across lines (broken: ${broken.slice(0, 5).join(", ")})`);
+    // Every button and link on the page is at least 24 px square, so it can be tapped.
+    const small = await page.evaluate(() => [...document.querySelectorAll("main button, main a")].map((el) => [el.textContent.trim(), el.getBoundingClientRect()]).filter(([, r]) => r.width < 24 || r.height < 24).map(([t, r]) => `${t} ${Math.round(r.width)}x${Math.round(r.height)}`));
+    assert.deepEqual(small, [], `every control can be tapped (too small: ${small.join(", ")})`);
+    return { screenshot: await shot(page, label) };
+  };
+  // People: one per journey, so each journey starts from an English-speaking person with no profile row, whether it runs
+  // alone or after the others.
+  const persona = async (prefix) => {
+    const id = `${TAG}-${prefix}-${randomUUID()}`;
+    await authz.registerPrincipal(createPrincipal({ id, pbuuids: [], email: `${id}@example.invalid` }));
+    const session = (randomUUID() + randomUUID()).replaceAll("-", "").slice(0, 43);
+    await logins.sessions.put({ id: session, personId: id });
+    return { id, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
+  };
+  const [noor, sara, lina, dana] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana")];
+  /** A person's stored language, display name and count of profile.safe_write audit rows. */
+  const stored = async (who) => ({
+    language: (await pool.query("SELECT language FROM person_preferences WHERE principal_id = $1", [who.id])).rows[0]?.language ?? null,
+    name: (await pool.query("SELECT display_name FROM person_profiles WHERE principal_id = $1", [who.id])).rows[0]?.display_name ?? null,
+    audits: (await pool.query("SELECT count(*)::int AS n FROM authorization_mutation_audit WHERE target_principal_ref = $1 AND operation = 'profile.safe_write'", [safeWritePrincipalRef(who.id)])).rows[0].n,
+  });
+  const direction = (page) => page.locator("html").evaluate((el) => ({ lang: el.lang, dir: el.dir, computed: getComputedStyle(document.body).direction }));
+  const RTL = { lang: "ar", dir: "rtl", computed: "rtl" }, LTR = { lang: "en", dir: "ltr", computed: "ltr" };
+  /** The shared layout checks, plus, on an Arabic page, the right-hand margin and the heading starting at the right. */
+  const layoutRtl = async (page, heading, label) => {
+    const saved = await layout(page, heading, label);
+    assert.deepEqual(await direction(page), RTL, "the page reads right to left");
+    const edges = await page.getByRole("heading", { level: 1 }).evaluate((h) => {
+      const range = document.createRange(); range.selectNodeContents(h);
+      const text = range.getBoundingClientRect(), box = h.getBoundingClientRect();
+      return { margin: innerWidth - box.right, startsRight: Math.abs(box.right - text.right) <= 2 };
+    });
+    assert.ok(edges.margin >= 16, "the page keeps its right-hand margin");
+    assert.equal(edges.startsRight, true, "the heading starts at the right");
+    return saved;
+  };
+  /** The bell's name and label in the page's header. */
+  const bell = (page) => page.locator('a[href="/notifications"]').evaluate((a) => ({ text: a.textContent.trim(), label: a.getAttribute("aria-label") }));
+  /** Switches language with the profile's own form: pick it, press the review button, then Confirm change. */
+  const switchTo = async (page, value, reviewButton, confirmButton) => {
+    await page.locator("#profile-language").selectOption(value);
+    assert.equal(await follow(page, () => page.getByRole("button", { name: reviewButton, exact: true }).click()), 200, "the review page opens");
+    assert.equal(new URL(page.url()).pathname, "/profile/language/review", "on the review page");
+    const review = await page.locator("main").innerText();
+    assert.equal(await follow(page, () => page.getByRole("button", { name: confirmButton, exact: true }).click()), 200, "the change is confirmed");
+    assert.equal(new URL(page.url()).pathname, "/profile", "back on the profile");
+    return review;
+  };
+  const toArabic = (page) => switchTo(page, "ar", "Review change", "Confirm change");
+
+  await run("switch-to-arabic-390", async () => {
+    const { page } = await visit(await open(noor, 390), "/profile");
+    assert.deepEqual(await direction(page), LTR, "the profile starts in English");
+    assert.deepEqual(await bell(page), { text: "Notifications", label: "Notifications" }, "the English bell");
+    assert.deepEqual(await page.locator("#profile-language option").allInnerTexts(), ["English", "العربية"], "the two languages, each in its own script");
+    const review = await toArabic(page);
+    assert.ok(review.includes("Review language change") && review.includes("Arabic"), "the review page names the change");
+    assert.deepEqual(await direction(page), RTL, "the profile is now Arabic, right to left");
+    assert.equal(await page.getByRole("heading", { level: 1 }).innerText(), "ملفي الشخصي", "the Arabic heading");
+    assert.deepEqual(await bell(page), { text: "الإشعارات", label: "الإشعارات" }, "the bell is in Arabic too");
+    assert.equal(await page.locator("#profile-language").inputValue(), "ar", "the form shows Arabic chosen");
+    const saved = await layoutRtl(page, "ملفي الشخصي", "switch-to-arabic-390");
+    assert.deepEqual(await stored(noor), { language: "ar", name: null, audits: 1 }, "the language alone is saved, with one audit row");
+    return saved;
+  });
+
+  await run("arabic-profile-1280", async () => {
+    const context = await open(sara, 1280);
+    const { page } = await visit(context, "/profile");
+    await toArabic(page);
+    const saved = await layoutRtl(page, "ملفي الشخصي", "arabic-profile-1280");
+    // Every Edit link on the profile reads in Arabic.
+    const edits = await page.locator("main a.p-edit").evaluateAll((links) => links.map((a) => a.textContent.trim()));
+    assert.ok(edits.length > 0 && edits.every((t) => /[\u0600-\u06ff]/.test(t) && !/[A-Za-z]/.test(t)), `every Edit link is Arabic (${[...new Set(edits)].join(", ")})`);
+    // A reload keeps Arabic: it is the stored preference, not a page state.
+    await page.reload();
+    assert.deepEqual(await direction(page), RTL, "a reload stays Arabic");
+    // Another page of the person's opens in Arabic too.
+    // The form itself must open: an Arabic 503 page would also read right to left.
+    const { page: other, status: otherStatus } = await visit(context, "/profile/edit/objective");
+    assert.equal(otherStatus, 200, "the edit form opens");
+    assert.equal(await other.locator("#profile-edit-form").isVisible(), true, "the form is shown");
+    assert.equal(await other.locator('#profile-edit-form [name="value"]').isVisible(), true, "the objective field is shown");
+    assert.equal(await other.getByLabel("الهدف المهني", { exact: true }).isVisible(), true, "the field has its Arabic label");
+    assert.deepEqual(await direction(other), RTL, "the edit form is Arabic");
+    assert.deepEqual(await stored(sara), { language: "ar", name: null, audits: 1 }, "one saved language");
+    return saved;
+  });
+
+  await run("edit-name-arabic-390", async () => {
+    const context = await open(lina, 390);
+    await toArabic((await visit(context, "/profile")).page);
+    const page = (await visit(context, "/profile/edit/displayName")).page;
+    const form = await layoutRtl(page, "تعديل الاسم المعروض", "edit-name-form-390");
+    const input = page.getByLabel("الاسم المعروض", { exact: true });
+    // A one-word Arabic name, by keyboard: refused with the Arabic reason, the draft kept.
+    await input.focus();
+    await page.keyboard.type("نور");
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 400, "a one-word name is refused");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "profile-error-summary", "focus is on the error summary");
+    assert.equal(await page.locator("#profile-error-heading").innerText(), "صحّح هذا الحقل", "the Arabic summary heading");
+    assert.equal(await page.locator("#profile-error-summary a").innerText(), "استخدم جزأين على الأقل من الاسم مكوّنين من أحرف، مع مسافة واحدة بينهما، وتحقق من علامات الترقيم.", "the Arabic reason");
+    assert.equal(await page.getByLabel("الاسم المعروض", { exact: true }).inputValue(), "نور", "the draft is kept");
+    assert.equal(await page.getByLabel("الاسم المعروض", { exact: true }).getAttribute("aria-invalid"), "true", "the field is marked invalid");
+    const refused = await layoutRtl(page, "تعديل الاسم المعروض", "edit-name-refused-390");
+    assert.deepEqual(await stored(lina), { language: "ar", name: null, audits: 1 }, "the refusal writes nothing");
+    // A two-part Arabic name saves, with the Arabic confirmation.
+    await page.getByLabel("الاسم المعروض", { exact: true }).fill("نور الهدى");
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "حفظ", exact: true }).click()), 200, "the name saves");
+    assert.equal(new URL(page.url()).pathname + new URL(page.url()).hash, "/profile#field-displayName", "back on the profile, at the name");
+    assert.equal(await page.locator("#profile-notice-heading").innerText(), "تم تأكيد الحفظ", "the Arabic confirmation");
+    assert.equal(await page.locator("#field-displayName .p-value").innerText(), "نور الهدى", "the profile shows the name");
+    assert.deepEqual(await stored(lina), { language: "ar", name: "نور الهدى", audits: 2 }, "the language and the name, two audit rows");
+    return { screenshot: `${form.screenshot}, ${refused.screenshot}` };
+  });
+
+  await run("back-to-english-1280", async () => {
+    const context = await open(dana, 1280);
+    const { page } = await visit(context, "/profile");
+    await toArabic(page);
+    // The review page for going back is itself Arabic.
+    const review = await switchTo(page, "en", "مراجعة التغيير", "تأكيد التغيير");
+    assert.ok(review.includes("مراجعة تغيير اللغة") && review.includes("العربية") && review.includes("الإنجليزية"), "the Arabic review page names both languages");
+    assert.deepEqual(await direction(page), LTR, "the profile is English again, left to right");
+    assert.deepEqual(await bell(page), { text: "Notifications", label: "Notifications" }, "the English bell");
+    const saved = await layout(page, "My profile", "back-to-english-1280");
+    assert.deepEqual(await stored(dana), { language: "en", name: null, audits: 2 }, "the last language is English, two audit rows");
+    return saved;
+  });
+} catch (error) {
+  evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);
+} finally {
+  // Each cleanup step gets a bounded wait: one that hangs is recorded as a cleanup failure, the rest still run, and the
+  // report is still written.
+  const CLEANUP_STEP_MS = 60_000;
+  for (const [index, step] of cleanups.reverse().entries()) {
+    let timer;
+    try {
+      await Promise.race([Promise.resolve().then(step), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`cleanup step ${index + 1} did not finish within ${CLEANUP_STEP_MS / 1000} s`)), CLEANUP_STEP_MS); })]);
+    } catch (error) { evidence.cleanupFailure ??= String(error?.message ?? error).slice(0, 300); } finally { clearTimeout(timer); }
+  }
+  await report();
+}
+const failed = evidence.cases.filter((c) => c.status !== "PASS");
+process.stdout.write(evidence.cases.map((c) => `${c.status} ${c.name}${c.error ? `: ${c.error}` : ""}`).join("\n") + "\n");
+if (evidence.blocker || evidence.cleanupFailure || failed.length) {
+  process.stdout.write(`Arabic profile browser acceptance: ${failed.length} of ${evidence.cases.length} not passed${evidence.blocker ? `; blocker: ${evidence.blocker}` : ""}${evidence.cleanupFailure ? `; cleanup: ${evidence.cleanupFailure}` : ""}\n`);
+  process.exit(1);
+}
+process.stdout.write(`Arabic profile browser acceptance: ${evidence.cases.length}/${evidence.cases.length} passed\n`);

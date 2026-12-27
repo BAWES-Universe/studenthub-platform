@@ -23,7 +23,7 @@ before(async () => {
   if (!URL) throw Error("DATABASE_URL is required to run the db suite");
   pool = new pg.Pool({ connectionString: URL });
   await runMigrations(pool);
-  store = new PostgresRecruitImportStore({ pool });
+  store = new PostgresRecruitImportStore({ pool, links: null });
   authz = new PostgresAuthzStore(pool);
   await authz.upsertOrganization(createOrganization({ id: OPS_ORG, name: "Operator" }));
   ORG = `rsug-org-${randomUUID()}`;
@@ -197,7 +197,7 @@ test("RECRUIT_IMPORT_REQUEST_RECRUITER: the recruiter legacy recorded is kept as
   // Every read goes through `connect`, called with or without a callback (pg's own `query` passes one).
   const connect = (cb?: (e: Error | undefined, c?: pg.PoolClient, done?: () => void) => void) => cb
     ? void wrapped().then((c) => cb(undefined, c, () => c.release()), (e: Error) => cb(e)) : wrapped();
-  const racing = new PostgresRecruitImportStore({ pool: Object.assign(Object.create(pool) as pg.Pool, { connect }) });
+  const racing = new PostgresRecruitImportStore({ pool: Object.assign(Object.create(pool) as pg.Pool, { connect }), links: null });
   const raced = await racing.reconcileRequests([...rows, closed]);
   assert.equal(raced0, true);
   assert.deepEqual([raced.recruiterForgotten, raced.edited], [[rows[3]!.legacyUuid], []]);
