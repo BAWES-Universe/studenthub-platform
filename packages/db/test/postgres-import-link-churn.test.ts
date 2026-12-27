@@ -6,7 +6,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { setTimeout as sleep } from "node:timers/promises";
 import { before, test, type TestContext } from "node:test";
-import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
+import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_LOCK_KEY, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { M4_SOURCES, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { M2_CANDIDATE_COUNT_SQL } from "../../../tools/legacy-import/src/m2-run.js";
 import type { LegacyObjectReader } from "../../../tools/legacy-import/src/m2-document-check.js";
@@ -796,6 +796,29 @@ for (const at of ["READ", "REPLAY", "STORIES", "INTERVIEWS"] as const) {
       INTERVIEWS: on("P", "P", "P", "P2") }[at], "recruit HOLDLOST: where C's rows sit after the rerun");
   });
 }
+
+// The final people probe runs on the link session, after the run's last writer check: a writer lost while that probe
+// waits must still fail the run m4.writerLost at the receipt boundary, never publish an ok receipt.
+test("LINK_CHURN_RECRUIT_WRITERLOST_PROBE: a recruit run whose writer is lost during the final people probe ends failed m4.writerLost", async (t) => {
+  const w = await world(t, "recruit");
+  let ended: boolean | undefined;
+  const first = await w.run((target) => {
+    const maps = target.recruitMaps.bind(target);
+    target.recruitMaps = () => { const m = maps(); const held = m.peopleHeld; return { ...m, peopleHeld: async () => {
+      const { rows } = await w.db.pool.query<{ ended: boolean }>(`SELECT pg_terminate_backend(l.pid) AS ended FROM pg_locks l WHERE l.locktype = 'advisory'
+        AND l.granted AND l.objsubid = 1 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        AND ((l.classid::bigint << 32) | l.objid::bigint) = ${WRITER_LOCK_KEY}`);
+      ended = rows.length === 1 && rows[0]!.ended;
+      for (let j = 0; j < 200 && (await w.db.pool.query(`SELECT 1 FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted
+        AND ((l.classid::bigint << 32) | l.objid::bigint) = ${WRITER_LOCK_KEY}`)).rowCount !== 0; j++) await sleep(10);
+      return held();
+    } }; };
+    return target;
+  });
+  assert.equal(ended, true, "recruit WRITERLOST_PROBE: exactly the writer's session is ended during the people probe");
+  assert.deepEqual([first.exit, first.receipt.status, (first.receipt as { code?: string }).code], [1, "failed", "m4.writerLost"],
+    "recruit WRITERLOST_PROBE: the run ends failed with writerLost, not an ok receipt");
+});
 
 test("LINK_CHURN_PAYHISTORY_REPLAY: after a complete import, a replay whose link moves between its read and its write is refused linkChanged (exit 3), never counted unchanged, and the stored rows stay identical", async (t) => {
   const w = await world(t, "payhistory");
