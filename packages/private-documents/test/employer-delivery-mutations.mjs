@@ -1,4 +1,4 @@
-// Recruit R5: the employer document delivery rules each die by a named test.
+// Recruit R5: the employer document delivery rules each die by a named test (civil ID images: decision SHU-200).
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFile,unlink,writeFile} from 'node:fs/promises';
@@ -12,6 +12,10 @@ const mutations=[
  ['no-expiry','EMPLOYERDOC_BIND','|| now < claim.issuedAt || now >= claim.expiresAt','|| now < claim.issuedAt'],
  ['any-version','EMPLOYERDOC_BIND',"rows[0].version !== version",'false'],
  ['staff-label','EMPLOYERDOC_BIND',"'employer-delivery-v1\\u0000' + payload","'staff-delivery-v1\\u0000' + payload"],
+ ['identity-always','EMPLOYERDOC_IDENTITY','return port.mayIdentify ? port.mayIdentify(viewer, subject, requestId) : false;','return true;'],
+ ['identity-no-port-open','EMPLOYERDOC_IDENTITY','port.mayIdentify(viewer, subject, requestId) : false;','port.mayIdentify(viewer, subject, requestId) : true;'],
+ ['identity-issue-unchecked','EMPLOYERDOC_IDENTITY','if (IDENTITY_TYPES.has(type) && !identity)','if (false)'],
+ ['identity-deliver-unchecked','EMPLOYERDOC_IDENTITY','if (IDENTITY_TYPES.has(type) && !await this.identified(viewer, subject, requestId))','if (false)'],
  ['no-audit-fail','EMPLOYERDOC_AUDIT','catch {\n                    return unavailable();\n                } // EMPLOYERDOC_MUTANT_AUDIT','catch { }'],
 ];
 const run=(pattern,module)=>{const r=spawnSync(process.execPath,['--test','--test-reporter=tap',...(pattern?[`--test-name-pattern=^${pattern} `]:[]),suite],{encoding:'utf8',env:{...process.env,...(module?{EMPLOYERDOC_MODULE:module}:{})},timeout:60000});return {...r,output:r.stdout+r.stderr};};

@@ -3,9 +3,9 @@ import { documentReadHydrator, readPerson, type DocumentState } from './index.js
 import { CANDIDATE_DOCUMENT_TYPES, type CandidateDocumentType } from './lifecycle-state.js';
 import { CandidateDocuments, LifecycleError } from './candidate-lifecycle.js';
 
-// Recruit R5 (decision SHU-200): a company keeps legacy sight of the CV, photo and
-// civil-ID images of people suggested to, invited to or working through its
-// requests, but only through links that are issued per viewer, expire, are signed,
+// Recruit R5 (decision SHU-200): a company sees the CV and photo of people suggested
+// to, invited to or working through its requests, and their civil-ID images only once
+// placed through the request (legacy showed identity documents only for its own workers), but only through links that are issued per viewer, expire, are signed,
 // re-check sight on delivery and are audited both when issued and when opened.
 // Sight and audit are ports owned by the recruit area. Additive beside StaffDocuments.
 
@@ -15,6 +15,11 @@ export const EMPLOYER_LINK_TTL_MS = 600_000;
 export interface EmployerSightPort {
   /** True while the viewer may see the subject through the request (company reader, store manager or operator staff, with a live link). */
   maySee(viewerPrincipalId: string, subjectPrincipalId: string, requestId: string): Promise<boolean>;
+  /**
+   * True while the viewer may also see the subject's civil ID images: operator staff, or the subject is placed
+   * through the request. Absent means never (decision SHU-200: identity documents only for a company's own workers).
+   */
+  mayIdentify?(viewerPrincipalId: string, subjectPrincipalId: string, requestId: string): Promise<boolean>;
 }
 export interface EmployerDocumentAuditPort {
   recordView(view: { viewerPrincipalId: string; subjectPrincipalId: string; requestId: string; operation: 'issue' | 'deliver'; documentType: CandidateDocumentType; documentVersion: string }): Promise<void>;
@@ -25,6 +30,7 @@ type Claim = { viewer: string; subject: string; request: string; type: Candidate
 const deny = (): never => { throw new LifecycleError(403, 'denied'); };
 const unavailable = (): never => { throw new LifecycleError(503, 'unavailable'); };
 const types = new Set<string>(CANDIDATE_DOCUMENT_TYPES);
+const IDENTITY_TYPES = new Set<string>(['civil-id-front', 'civil-id-back']);
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const REQUEST = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -53,6 +59,13 @@ export class EmployerDocuments {
     return readPerson(this.options.documents.options.store, subject, fn);
   }
 
+  /** Civil ID images need identity sight on top of request sight, checked at issue and again at delivery. */
+  private async identified(viewer: string, subject: string, requestId: string): Promise<boolean> {
+    const port = this.options.sight;
+    // EMPLOYERDOC_MUTANT_IDENTITY: without the identity port, or before placement, no civil ID image is offered.
+    return port.mayIdentify ? port.mayIdentify(viewer, subject, requestId) : false;
+  }
+
   private rows(state: DocumentState, subject: string) {
     return state.documents.filter(row => row.scope.orgId === this.options.documents.options.orgId && row.scope.personId === subject && types.has(row.type));
   }
@@ -65,9 +78,11 @@ export class EmployerDocuments {
   /** One link per document on file, each audited before it is returned. */
   async links(credential: unknown, subject: string, requestId: string): Promise<Array<{ type: CandidateDocumentType; url: string; expiresAt: number }>> {
     const viewer = await this.viewer(credential, subject, requestId);
+    const identity = await this.identified(viewer, subject, requestId);
     return this.read(subject, async state => {
       const out: Array<{ type: CandidateDocumentType; url: string; expiresAt: number }> = [];
       for (const type of CANDIDATE_DOCUMENT_TYPES) {
+        if (IDENTITY_TYPES.has(type) && !identity) continue;
         const rows = this.rows(state, subject).filter(row => row.type === type);
         if (rows.length !== 1) continue;
         const row = rows[0]!, issuedAt = this.now(), expiresAt = issuedAt + EMPLOYER_LINK_TTL_MS;
@@ -101,6 +116,8 @@ export class EmployerDocuments {
     const now = this.now();
     if (!Number.isSafeInteger(claim.issuedAt) || claim.expiresAt !== claim.issuedAt + EMPLOYER_LINK_TTL_MS || now < claim.issuedAt || now >= claim.expiresAt) return deny();
     const subject = claim.subject, requestId = claim.request, type = claim.type as CandidateDocumentType, version = claim.version;
+    // EMPLOYERDOC_MUTANT_IDENTITY_DELIVER: a civil ID link issued at placement stops working once identity sight ends.
+    if (IDENTITY_TYPES.has(type) && !await this.identified(viewer, subject, requestId)) return deny();
     return this.read(subject, async state => {
       const rows = this.rows(state, subject).filter(row => row.type === type);
       if (rows.length !== 1 || rows[0]!.version !== version) return deny(); // EMPLOYERDOC_MUTANT_VERSION
