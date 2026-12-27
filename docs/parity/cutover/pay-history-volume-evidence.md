@@ -30,8 +30,8 @@ as an operator would after loading M-4, so the empty read model's statistics are
 
 - The legacy totals read (captured from the run) runs no subplan once per row.
 - The /pay earlier-pay page (`PostgresPayHistoryReads.legacyList`) for the person with 1,853 lines reads them through
-  `legacy_pay_history_lines_person`, with no scan of every line and no per-row subplan, each statement under 500 ms
-  (the page's own timeout is 2 s). Measured: count 3 ms, first page 5 ms, last page 9 ms.
+  `legacy_pay_history_lines_person`, with no scan of every line and no per-row subplan. Times are diagnostics only,
+  never asserted: locally, count 3 ms, first page 5 ms, last page 9 ms, against the page's own 2 s statement timeout.
 
 Hand mutants, all killed: no link recheck on insert; settled ignoring transfer status; a held line not holding its
 transfer; `stored()` dropping children; the page not using the person index; a replay rewriting.
