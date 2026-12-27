@@ -9,7 +9,7 @@ import { runMigrations } from "@studenthub/db";
 import { main, m4Writers, M4_LAST_WRITE_MIGRATION, M4_REQUIRED_MIGRATION, postgresTarget, WRITER_LOCK_SQL, WRITER_SESSION_LIMITS_SQL, WriterSessionPool, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { CivilIdVault } from "../../profile/src/index.js";
 import { legacyCivilIdRef } from "@studenthub/db/import";
-import { M4_SOURCES, runM4, type M4Sources, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
+import { M4_SOURCES, runM4, planM4, type M4Sources, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { fixtureIds } from "./legacy-fixture-ids.js";
 import { isolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
@@ -47,10 +47,16 @@ function legacy(c: number, r: string): M4Sources {
   };
 }
 
-test("a write run imports every step in order through the real stores; a second run finds everything unchanged", async () => {
+test("a write run imports every step in order through the real stores; a second run finds everything unchanged", async (t) => {
+  const { pool } = await isolatedImportDatabase(URL, "m4direct", (drop) => t.after(drop));
+  await pool.query("INSERT INTO organizations (id, name) VALUES ($1, 'Operator')", [operator]);
+  const invocation = randomUUID();
+  await pool.query("INSERT INTO legacy_import_last_write (invocation, status) VALUES ($1,'started')", [invocation]);
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
   const writers = m4Writers(pool, ACTOR, operator, KEYS);
-  const first = await runM4(legacy(c, r), writers, NOW);
+  const sources = legacy(c, r);
+  const run = () => runM4(sources, { writers, invocation, policy: "staffOnly" }, NOW, planM4(sources, "2026-11-23", KEYS.digest));
+  const first = await run();
   assert.equal(first.ok, true);
   const by = new Map(first.steps.map((s) => [s.step, s.write]));
   assert.deepEqual([by.get("company")!.inserted, by.get("brand_company")!.inserted, by.get("store")!.inserted, by.get("company_contact")!.inserted, by.get("candidate")!.inserted, by.get("candidate_contact")!.inserted], [2, 1, 2, 1, 1, 1]);
@@ -59,7 +65,7 @@ test("a write run imports every step in order through the real stores; a second 
   assert.deepEqual([staged.phone, staged.profile_handle, staged.civil_country], [`+96${c}`, `m4-${c}`, "KW"]);
   assert.equal(new CivilIdVault(KEYS.civilId).open(legacyCivilIdRef(String(c)), "KW", staged.civil_number_ciphertext), String(c), "the civil ID opens under the run's key");
   assert.equal(staged.verified_email_hmac.length, 32);
-  const second = await runM4(legacy(c, r), writers, NOW);
+  const second = await run();
   assert.equal(second.ok, true);
   assert.ok(second.steps.every((s) => s.write!.inserted === 0 && s.write!.unchanged === s.mapped));
 
@@ -100,7 +106,7 @@ test("the write target is staging only when the database's own marker row says s
 
 test("a write target is schema-ready only once migration 0656 is recorded and the snapshot and contact tables exist, and write-ready once 0665 and its latest-write table exist too", async () => {
   const target = postgresTarget(URL, ACTOR, operator, KEYS);
-  try { assert.equal(await target.schemaReady(), true); } finally { await target.close(); }
+  try { assert.equal(await target.schemaReady(), true); assert.equal(await target.accessReady(), true); } finally { await target.close(); }
   // An older target: the 0652 marker era, before the people snapshot table.
   const name = `m4_schema_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   await pool.query(`CREATE DATABASE ${name}`);
@@ -125,6 +131,9 @@ test("a write target is schema-ready only once migration 0656 is recorded and th
     assert.equal(await older.lastWriteReady(), false, "0665 recorded but its table is missing");
     await old.query("CREATE TABLE legacy_import_last_write (singleton boolean PRIMARY KEY)");
     assert.equal(await older.lastWriteReady(), true);
+    assert.equal(await older.accessReady(), false, "the write also needs the access schema");
+    await old.query("INSERT INTO schema_migrations VALUES ('0413_legacy_access')");
+    assert.equal(await older.accessReady(), false, "a migration entry without its tables is insufficient");
   } finally {
     await older.close();
     await old.end();
@@ -147,14 +156,20 @@ const WRITER_PID_SQL = `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND
   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
   AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('legacy-import:m4-writer', 0)`;
 
-test("every checkout of the writer session pool is the lock-holding session, fenced, and a broken release ends it", async () => {
+test("every checkout of the writer session pool is the lock-holding session, fenced, and a broken release ends it", async (t) => {
+  const { pool, url } = await isolatedImportDatabase(URL, "m4fence", (drop) => t.after(drop));
+  await pool.query("INSERT INTO organizations (id, name) VALUES ($1, 'Operator')", [operator]);
+  const invocation = randomUUID();
   const c = await fixtureIds(pool), r = randomUUID().slice(0, 8);
-  const target = postgresTarget(URL, ACTOR, operator, KEYS);
+  const target = postgresTarget(url, ACTOR, operator, KEYS);
   try {
     assert.equal(await target.claimWriter(), true);
     const { rows: [holder] } = await pool.query<{ pid: number }>(WRITER_PID_SQL);
     // A non-empty import through the session-bound writers, then the backend each checkout uses.
-    const report = await runM4(legacy(c, r), target.writers(), NOW);
+    await target.recordWrite(invocation, "started");
+    const sources = legacy(c, r);
+    const report = await runM4(sources, { writers: target.writers(), invocation, policy: await target.accessPolicy() },
+      NOW, planM4(sources, "2026-11-23", KEYS.digest));
     assert.equal(report.ok, true);
     assert.ok(report.steps.some((s) => (s.write?.inserted ?? 0) > 0));
     const client = await pool.connect();
@@ -166,7 +181,7 @@ test("every checkout of the writer session pool is the lock-holding session, fen
     assert.equal(target.lost(), false);
   } finally { await target.close(); }
 
-  const side = new pg.Pool({ connectionString: URL, max: 1 });
+  const side = new pg.Pool({ connectionString: url, max: 1 });
   const session = await side.connect();
   try {
     assert.equal((await session.query<{ held: boolean }>(WRITER_LOCK_SQL)).rows[0]!.held, true);
@@ -189,7 +204,7 @@ test("every checkout of the writer session pool is the lock-holding session, fen
     try { session.release(true); } catch { /* already released */ }
     await side.end();
   }
-  const next = postgresTarget(URL, ACTOR, operator, KEYS);
+  const next = postgresTarget(url, ACTOR, operator, KEYS);
   try { assert.equal(await next.claimWriter(), true); } finally { await next.close(); }
 });
 
@@ -261,7 +276,7 @@ test("a lost lock session mid-write: no later batch runs, the attempt fails with
     assert.deepEqual([receipt.status, receipt.code], ["failed", "m4.writerLost"]);
     assert.equal(receipt.steps.at(-1)!.step, "company");
     assert.equal(receipt.steps.at(-1)!.write!.inserted, 2);
-    assert.deepEqual(receipt.unconfirmed, ["brand_company", "store", "company_contact", "candidate", "candidate_contact"]);
+    assert.deepEqual(receipt.unconfirmed, ["brand_company", "store", "company_contact", "legacy_access", "candidate", "candidate_contact"]);
     // The companies committed before the loss; nothing after it was written.
     const mapped = async (table: string, ids: string[]) => (await pool.query("SELECT 1 FROM legacy_id_maps WHERE legacy_table = $1 AND legacy_id = ANY($2::text[])", [table, ids])).rowCount;
     assert.equal(await mapped("company", [String(c), String(c + 1)]), 2);
@@ -307,7 +322,9 @@ test("waits on the writer session are bounded: a batch blocked by another transa
     await blocker.query("INSERT INTO legacy_id_maps (legacy_table, legacy_id, entity, platform_id, outcome, digest) VALUES ('company', $1, 'organization', $2, 'imported', $3)",
       [String(c), randomUUID(), "0".repeat(64)]);
     const started = Date.now();
-    await assert.rejects(runM4(legacy(c, r), target.writers(), NOW), (e: { code?: string }) => e.code === "55P03");
+    const sources = legacy(c, r);
+    await assert.rejects(runM4(sources, { writers: target.writers(), invocation: randomUUID(), policy: await target.accessPolicy() },
+      NOW, planM4(sources, "2026-11-23", KEYS.digest)), (e: { code?: string }) => e.code === "55P03");
     assert.ok(Date.now() - started < 20_000);
     // The batch rolled back; the session and its lock are still good for the terminal receipt.
     assert.equal(await target.stillHeld(), true);
