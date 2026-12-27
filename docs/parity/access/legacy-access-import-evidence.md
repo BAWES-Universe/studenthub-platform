@@ -1,0 +1,44 @@
+# Legacy access import evidence
+
+The journeys use synthetic data on an isolated PostgreSQL database. They exercise an importer and gateway build. They do not record a business decision, authorize deployment or pass a release gate. [The comparison](legacy-member-capability-comparison.md) documents permissions that require review.
+
+## What the checks exercise
+
+| Journey in `packages/db/test/postgres-import-m4-access-offers.test.ts` | Observable result |
+|---|---|
+| `OFFERS_BASELINE` | A member and manager can share an ID. A separate pointer resolves to its own store. A manager with a parent-company source is placed on the child. Deleted contacts are excluded. Only staff see review names. Offers, reports and receipts exclude contact details. No email is queued. |
+| `OFFERS_IDENTITY` | A negative OIDC answer, legacy verification, another address, a changed address and a wrong key fail closed. All three non-accepted write statuses block both paths. Two accepts give one grant, one event and one correlated audit. |
+| `OFFERS_SIGNOFF` | The CLI records decisions only in the fixture. Missing decisions, changed D1 and a change back to the original role all block authorization without matching D3. Policy changes replace open records but preserve assignments. |
+| `OFFERS_ASSIGN` | Review IDs cannot be claimed. Non-staff and self-assignment fail. A target change, a lost permission and a used token fail. A subsequent verification holds an assigned record. |
+| `OFFERS_AUTHORITY` | Staff cannot give subtree scope. An authorized admin assigns an offer to a different account. Dismissal survives a replay and remains in history when data changes. |
+| `OFFERS_ROUNDTRIP` | Review, offer and review link across tables. Verification changes work under both policies. Declining is durable and historical evidence survives a replacement. |
+| `OFFERS_GROUPS` | A matching manager wins before company grouping. The group grows from one to two to three, shrinks, moves and splits. The pointer can return. |
+| `OFFERS_RESTORE` | Removing access withdraws the offer. Restoration links the old tail. The independent contact hold blocks use. Invalid and long addresses never enter matching. |
+| `OFFERS_HELD` | Source, address, flag, placement, group, deletion and revocation changes hold the write with exit 3. Replay compares every public table except the separately checked invocation stamp. |
+| `OFFERS_SERIAL` | Concurrent accounts with the same verified address and double-clicked accepts serialize. A wider existing grant is preserved. |
+| `OFFERS_LOCKS` | Two orphan inserts fail. Removing the pointer of a live offer fails. A pause, removal of a store and deletion of an organization block grants. |
+| `OFFERS_RESTART` | A terminated writer between two pointer inserts leaves no partial state. A new invocation recovers both records. A concurrent withdrawal prevents a claim. |
+
+`postgres-legacy-access-http.test.ts` exercises the gateway on loopback with real PostgreSQL sessions and HTML forms. It checks cross-account access, the second accept, a signed staff assignment, changed target, replay, events and staff-only evidence. OIDC facts are synthetic. No external identity provider is contacted.
+
+The pure mapper suite covers exact flag values, malformed IDs, address normalization, pair precedence and keyed digests. The email test pins the original M-1 bytes. The gateway tests check the dependency boundary, exact form fields, origin, CSP, escaping, error states, authority and optional configuration. The contact delta suite separately checks the existing contact split. The disposition suite rejects a legacy access hold.
+
+## Reproduction
+
+Use Node 22.6 or later and PostgreSQL 17. Point `DATABASE_URL` and `TEST_DISPOSABLE_DATABASE_URL` at the same disposable loopback fixture with permission to create scratch databases. Do not use a shared application database. Install with `npm ci --ignore-scripts` and run `npm run build` from the repository root.
+
+```sh
+node --test dist/tools/legacy-import/test/m4-{access-offers,cli,dispose,run}.test.js
+node --test dist/apps/gateway/test/legacy-access-{offers,review}.test.js dist/packages/db/test/legacy-email.test.js
+node --test --test-concurrency=1 dist/packages/db/test/postgres-import-m4-access-offers.test.js dist/packages/db/test/postgres-legacy-access-http.test.js
+node apps/gateway/test/legacy-access-mutations.mjs
+node packages/db/test/import-m4-access-offers-mutations.mjs
+```
+
+Run each mutation harness alone in its build directory. The database harness requires each unmodified journey to pass alone, verifies the named assertion for each mutation, and repeats the suite after restoration. Its run ledger records each database before and after creation. The lifecycle controls exercise interruption, ownership, quiescence, retirement at process exit and failed cleanup. A setup failure cannot count as a kill. The gateway harness uses a private build copy.
+
+## Operational limits
+
+The source schema was checked against the public PHP migrations and data map. No live mirror was queried. The manager migration [defines no soft-delete or status field](https://github.com/BAWES-Universe/studenthub/blob/55119d36b87b9255eec51ecb865398c04bccbda0/console/migrations/m240422_190025_manager.php#L21-L38). Verify the cutover schema against that assumption before rehearsal.
+
+The effective policy remains staff-only while any approval is missing. Even staff cannot assign until D2 is explicitly recorded and D3 matches the current D1 revision. Rehearsal must use an accepted write. Contact promotion does not activate access. A held assignment needs operator investigation. The existing disposition command cannot waive it. The importer refuses a changed digest key to preserve the meaning of existing HMACs. Rotating keys would require a separately reviewed migration.
