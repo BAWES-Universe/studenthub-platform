@@ -28,6 +28,19 @@ test("PREP_WIRING_SHAPE preserves application and web keys with and without sign
   }
 });
 
+test("LEGACY_DIGEST_KEY accepts only a canonical 32-byte key and creates the offer service only with it", async () => {
+  for (const bad of ["", "invalid", KEY + " ", KEY.slice(0, -1), Buffer.alloc(31).toString("base64"), Buffer.alloc(33).toString("base64")]) {
+    assert.throws(() => createRuntimeLoginFromEnv({ ...env, M4_CONTACT_DIGEST_KEY: bad }),
+      { message: "M4_CONTACT_DIGEST_KEY must be canonical base64 of 32 bytes" });
+  }
+  for (const environment of [env, { ...env, M4_CONTACT_DIGEST_KEY: KEY }]) {
+    const runtime = createRuntimeLoginFromEnv(environment)!;
+    try {
+      assert.equal(!!runtime.application.access?.offers, "M4_CONTACT_DIGEST_KEY" in environment);
+    } finally { await runtime.close(); }
+  }
+});
+
 test("PREP_WIRING_WORK_SWITCH a work lane switch other than true or false stops startup", () => {
   assert.throws(() => createRuntimeLoginFromEnv({ ...env, SAFE_WRITE_SIGNING_KEY: KEY, WORK_LANE_ENABLED: "yes" }), /WORK_LANE_ENABLED must be true or false/);
 });
@@ -68,7 +81,7 @@ test("PREP_WIRING_SOURCE keeps construction out of the login runtime", async () 
 test("PREP_WIRING_COUNT closes every independently constructed pool exactly once", async (t) => {
   const ended = new Map<pg.Pool, number>();
   t.mock.method(pg.Pool.prototype, "end", async function(this: pg.Pool) { ended.set(this, (ended.get(this) ?? 0) + 1); });
-  for (const [environment, expected] of [[env, 34], [{ ...env, SAFE_WRITE_SIGNING_KEY: KEY }, 40]] as const) {
+  for (const [environment, expected] of [[env, 34], [{ ...env, SAFE_WRITE_SIGNING_KEY: KEY }, 40], [{ ...env, M4_CONTACT_DIGEST_KEY: KEY }, 35]] as const) {
     ended.clear();
     const runtime = createRuntimeLoginFromEnv(environment)!;
     await runtime.close();

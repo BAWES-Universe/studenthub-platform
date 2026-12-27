@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
+import type { LegacyOffer, PostgresLegacyAccessOffers } from "@studenthub/db/legacy-access-offers";
 import type { SessionStore } from "@studenthub/login-contract";
 import {
   GRANT_TOKEN_KEYS,
@@ -54,7 +55,7 @@ import {
 } from "../../../../packages/access/src/index.js";
 
 /**
- * Access lane A1: the admin Access pages and the person's own read-only list.
+ * Access lane A1: the admin Access pages and the person's own roles and offers.
  *
  * GET  /admin/access                      find a person (exact email or name prefix)
  * GET  /admin/access/catalogue           G-01: every role at every scope, who gives it, what it opens
@@ -66,7 +67,9 @@ import {
  * POST /admin/access/store-confirm        apply it
  * POST /admin/access/reader-preview       A-20: review giving or taking away read-only admin
  * POST /admin/access/reader-confirm       apply it
- * GET  /profile/access                    "Your access", read-only, for everyone signed in
+ * GET  /profile/access                    "Your access", for everyone signed in
+ * POST /profile/access/accept             accept a matching offer
+ * POST /profile/access/decline            decline a matching offer
  * GET  /account                           U-03: where the person is signed in, for everyone signed in
  * POST /account/sign-out-everywhere       U-03: end every StudentHub session of the person
  *
@@ -78,6 +81,8 @@ import {
 export interface AccessPorts {
   readonly sessions: Pick<SessionStore, "get">;
   readonly reads: AccessReadStore;
+  /** Only the sign-in session owns the response. No staff-view or target id is accepted. */
+  readonly offers?: Pick<PostgresLegacyAccessOffers, "list" | "respond">;
   /** Absent when the signing key is not configured: the pages are read-only. */
   readonly writes?: AccessGrantService;
   readonly operatorOrgIds?: readonly string[];
@@ -583,13 +588,76 @@ export function renderPauseRefusal(reason: PauseRefusal | "invalid_request" | "u
   return layout(`<div class="error-page"><h1>Nothing was changed.</h1><p>${escapeHtml(text)}</p><a class="button primary" href="${escapeHtml(back)}">Back</a></div>`, "access");
 }
 
-export function renderOwnAccess(rows: readonly OwnAccessRow[], extra = ""): string {
+/** Keep the sensitive work and document permissions visible before either grant path. */
+export function legacyAccessEffect(role: string | null): string {
+  const access = role === "store-manager"
+    ? "Store managers can see candidates at this store only."
+    : role === "org-owner"
+    ? "Owners can manage the team, contacts and stores at this company and its sub-companies."
+    : role === "recruiter"
+    ? "Recruiters can review applications and interviews for this company only."
+    : null;
+  if (!access) return "";
+  return access + " Where enabled, this role also lets the person approve or reject hours and view documents for candidates linked to hiring requests. These can include civil ID images before placement.";
+}
+
+/** The offer store supplies only open, current rows for this verified principal. */
+function renderOffers(offers: readonly LegacyOffer[] | null | undefined): string {
+  if (offers === undefined) return "";
+  if (offers === null) return `<p role="status">We can’t check for new company access right now. Your existing access is unchanged.</p>`;
+  const e = escapeHtml;
+  const content = offers.length === 0 ? `<p role="status">There are no offers for you to review.</p>`
+    : `<p>Only accept access you recognise. Declining an offer leaves your existing access unchanged.</p>`
+      + offers.map((offer) => {
+        const company = e(offer.orgName);
+        const title = offer.storeName === null ? company : `${e(offer.storeName)} · ${company}`;
+        const effect = legacyAccessEffect(offer.role);
+        return `<article class="context-card"><h3>${title}</h3><p>${effect}</p>`
+          + `<form method="post" action="/profile/access/accept"><input type="hidden" name="id" value="${e(offer.id)}">`
+          + `<input type="hidden" name="version" value="${e(offer.version)}">`
+          + `<button class="button primary" type="submit" aria-label="Accept access for ${title}">Accept</button> `
+          + `<button class="sign-out" type="submit" formaction="/profile/access/decline" aria-label="Decline access for ${title}">Decline</button></form></article>`;
+      }).join("");
+  return `<section><h2>Access offers</h2>${content}</section>`;
+}
+
+async function respondToOffer(req: IncomingMessage, caller: string, offers: AccessPorts["offers"],
+  action: "accept" | "decline", origin: string | undefined, write: AccessPageWriter): Promise<void> {
+  const answer = (status: number, text: string) => write(status, "Your access", layout(
+    `<h1>Your access</h1><p role="status">${escapeHtml(text)}</p><p><a class="text-link" href="/profile/access">Back to your access</a></p>`, "own"));
+  if (!origin || req.headers.origin !== origin || req.headers["sec-fetch-site"] === "cross-site") {
+    req.resume();
+    return answer(403, "Open Your access and try again.");
+  }
+  const form = await readForm(req);
+  if (!form || Object.keys(form).length !== 2 || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(form.id ?? "")
+    || !/^[0-9a-f]{64}$/.test(form.version ?? "")) return answer(400, "Open Your access and try again.");
+  if (!offers) return answer(503, "Responses are switched off right now.");
+  let outcome: string;
+  try {
+    // A staff view never changes the session owner. No form field chooses an account.
+    outcome = await offers.respond(caller, form.id!, action, form.version!);
+  } catch {
+    return answer(503, "We couldn’t confirm your response. Check Your access before trying again.");
+  }
+  switch (outcome) {
+    case "accepted": return answer(200, "You accepted this offer.");
+    case "alreadyAccepted": return answer(200, "You already accepted this offer.");
+    case "declined": return answer(200, "You declined this offer. Your existing access is unchanged.");
+    case "notFound": return answer(404, "This offer isn’t available.");
+    case "access.notSignedOff":
+    case "access.importNotAccepted": return answer(409, "We can’t process responses right now. Check back later.");
+    default: return answer(503, "We couldn’t check this offer. Please try again later.");
+  }
+}
+
+export function renderOwnAccess(rows: readonly OwnAccessRow[], extra = "", offers?: readonly LegacyOffer[] | null): string {
   const e = escapeHtml;
   const list = rows.length === 0
     ? `<p class="empty-contexts" role="status">You hold no staff or company roles. Your profile is yours whatever roles you hold.</p>`
     : `<div class="directory-table"><table><caption>Roles you hold</caption><thead><tr><th>Organization</th><th>Role</th><th>Scope</th></tr></thead><tbody>${rows.map((row) =>
       `<tr><th scope="row">${e(row.orgName)}</th><td>${e(ROLE_NAMES[row.role] ?? row.role)}</td><td>${e(SCOPE_NAMES[row.scope] ?? row.scope)}</td></tr>`).join("")}</tbody></table></div>`;
-  return layout(`<div class="profile-heading"><h1>Your access<span class="accent">.</span></h1><span class="badge">Read-only</span></div><p>These are the roles you hold in StudentHub. An administrator or your company’s owner changes them.</p>${list}${extra}`, "own");
+  return layout(`<div class="profile-heading"><h1>Your access<span class="accent">.</span></h1>${offers?.length ? "" : '<span class="badge">Read-only</span>'}</div><p>These are the roles you hold in StudentHub. An administrator or your company’s owner changes them.</p>${list}${renderOffers(offers)}${extra}`, "own");
 }
 
 const timeText = (value: string): string =>
@@ -639,7 +707,8 @@ export async function handleAccess(
 ): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://gateway.invalid");
   const path = url.pathname;
-  const isOwn = path === "/profile/access";
+  const offerAction = path === "/profile/access/accept" ? "accept" : path === "/profile/access/decline" ? "decline" : undefined;
+  const isOwn = path === "/profile/access" || offerAction !== undefined;
   const isAccount = path === "/account" || path === "/account/sign-out-everywhere";
   if (isAccount) return handleAccount(req, res, ports, origin, write, path);
   const personMatch = PERSON.exec(path);
@@ -663,10 +732,18 @@ export async function handleAccess(
   const caller = session ? (await ports.sessions.get(session))?.personId : undefined;
   if (!caller) return false;
 
+  if (offerAction) {
+    if (req.method !== "POST" || url.search !== "") return false;
+    await respondToOffer(req, caller, ports.offers, offerAction, origin, write);
+    return true;
+  }
   if (isOwn) {
     if (req.method !== "GET") return false;
-    const [own, viewed] = await Promise.all([ports.reads.ownGrants(caller), ports.views ? ports.views.viewedOn(caller) : Promise.resolve([])]);
-    write(200, "Your access", renderOwnAccess(own, viewed.length ? `<section><h2>Staff views</h2><ul>${viewed.map((date) => `<li>StudentHub staff opened a view of your account on ${escapeHtml(date.slice(0, 10))}</li>`).join("")}</ul></section>` : ""));
+    const [own, viewed, offers] = await Promise.all([
+      ports.reads.ownGrants(caller), ports.views ? ports.views.viewedOn(caller) : Promise.resolve([]),
+      ports.offers?.list(caller).catch(() => null),
+    ]);
+    write(200, "Your access", renderOwnAccess(own, viewed.length ? `<section><h2>Staff views</h2><ul>${viewed.map((date) => `<li>StudentHub staff opened a view of your account on ${escapeHtml(date.slice(0, 10))}</li>`).join("")}</ul></section>` : "", offers));
     return true;
   }
 

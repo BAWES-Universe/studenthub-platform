@@ -259,6 +259,13 @@ export function createRuntimeLoginFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   approvedProfiles: ApprovedProfileAdapter = new UnconfiguredApprovedProfileAdapter(),
 ): RuntimeLogin | undefined {
+  // Reject a malformed optional secret before creating any pools. Buffer.from
+  // tolerates whitespace and alternate encodings, so require a round trip.
+  const rawDigestKey = env.M4_CONTACT_DIGEST_KEY;
+  const contactDigestKey = rawDigestKey === undefined ? undefined : Buffer.from(rawDigestKey, "base64");
+  if (contactDigestKey && (contactDigestKey.length !== 32 || contactDigestKey.toString("base64") !== rawDigestKey)) {
+    throw new Error("M4_CONTACT_DIGEST_KEY must be canonical base64 of 32 bytes");
+  }
   const names = [
     "DATABASE_URL",
     "OIDC_ISSUER",
@@ -299,7 +306,7 @@ export function createRuntimeLoginFromEnv(
   const safeWriteKey = safeWriteSigningKey(env.SAFE_WRITE_SIGNING_KEY);
   // Read before any pool exists, so an unknown value stops startup with nothing to close.
   const snapshotSource = organizationSnapshotSource(env.ORGANIZATION_SNAPSHOTS);
-  const settings = { databaseUrl: value("DATABASE_URL"), safeWriteKey, callbackUrl };
+  const settings = { databaseUrl: value("DATABASE_URL"), safeWriteKey, callbackUrl, contactDigestKey };
   const access = wireAccess(settings);
   const profile = wireProfile(settings, access.services, approvedProfiles);
   const organizationArea = wireOrganizations(settings, access.services, snapshotSource);
