@@ -85,6 +85,15 @@ test("manager takes precedence over a matching pointer before duplicate groups f
   assert.deepEqual(rules({ ...pair, store_manager: [{ ...manager, store_id: 8 }], store: [...pair.store, { ...store, store_id: 8 }] }),
     ["access.pointerOnly", "access.emailDuplicate"]);
   assert.deepEqual(plan({ ...pair, store_manager: [], contact: [{ ...person, contact_email_verification: 0 }] }).rows[0]?.reason, "access.unverified", "unverified wins over pointer-only");
+  // A member who shares a company and a verified address with a pointer goes to staff as a duplicate; the pointer stays
+  // pointer-only, whichever order the rows come in.
+  const pointerPerson = { ...person, contact_uuid: "q", contact_name: "Pointer" };
+  const shared = { contact: [person, pointerPerson], store_manager: [], store: [{ ...store, store_manager_uuid: "q" }], company_contact: [member] };
+  const sharedRows = plan(shared).rows.map((r) => [r.legacyTable, r.legacyId, r.reason]);
+  assert.deepEqual(sharedRows, [["company_contact", "m", "access.emailDuplicate"], ["store", "9:q", "access.pointerOnly"]]);
+  assert.deepEqual(plan({ ...shared, contact: [pointerPerson, person] }).rows.map((r) => [r.legacyTable, r.legacyId, r.reason]), sharedRows);
+  assert.deepEqual(plan({ ...shared, contact: [person, { ...pointerPerson, contact_email: "other@example.invalid" }] }).rows.map((r) => r.reason),
+    [null, "access.pointerOnly"], "a pointer at another address leaves the member's offer alone");
 });
 
 test("source digests are keyed, separate from address lookup and bind unusable address changes", () => {
