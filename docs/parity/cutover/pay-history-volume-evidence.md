@@ -1,6 +1,6 @@
 # M-5 pay history at legacy volume: `m4 payhistory` end to end
 
-Suite: `packages/db/test/postgres-import-m5-pay-volume.test.ts` (2 tests, about 40 s locally; prefix `m5pv_<run>_`,
+Suite: `packages/db/test/postgres-import-m5-pay-volume.test.ts` (3 tests, about 55 s locally; prefix `m5pv_<run>_`,
 env `M5_PAY_VOLUME_RUN_ID` / `M5_PAY_VOLUME_LEDGER`). Synthetic data only; no legacy copy is read.
 
 ## Fixture
@@ -72,7 +72,8 @@ linked for the first time. The second run, against the same oracle:
 - inserts 818 transfers: the new ones that plan, and 349 held transfers released by the new links;
 - finds 5,203 stored transfers unchanged and holds 90 as conflicts: the 20 changed amounts, plus every stored
   transfer with a line of a moved candidate, since the line names a different person. The conflicts are exactly those;
-- leaves every stored transfer, child and line byte for byte as the first run wrote it;
+- leaves every stored transfer, child and line byte for byte as the first run wrote it, and adds exactly the new
+  split transfers' own children (sub-company, status, parent), with `childrenDiffer` 0;
 - reconciles with the conflicting transfers as `changed`, lines `changed` exactly where an amount or a person
   changed (100), `amountDiffers` 20, and nothing missing or extra; exit 3, `incomplete`;
 - sends the same 26 fixed statements, plus 6 per new transfer and 1 per new child set, 2 per unchanged stored

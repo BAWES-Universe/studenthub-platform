@@ -465,6 +465,7 @@ test("M5_PAY_VOLUME_RERUN after legacy moves on, a second run writes only what i
   assert.deepEqual(second.report().write.conflicts.map((x: { legacyRef: string }) => x.legacyRef).sort(), conflicts.map((id) => `lht:${id}`).sort(), "the conflicts are exactly those");
   assert.deepEqual([c.reconciliation.transfers.missing, c.reconciliation.transfers.extra, c.reconciliation.transfers.changed, c.reconciliation.storeMatchesPlan],
     [0, 0, conflicts.length, false], "the store holds the plan except the conflicting transfers, which keep their stored rows");
+  assert.equal(c.reconciliation.transfers.childrenDiffer, 0, "every stored child, new or old, is the plan's");
   const changedLines = rows.transfer_candidate.filter((l) => l.deleted === 0 && before.planned.has(l.transfer_id as number)
     && (bumpedLines.has(l.tc_id as number) || movedSet.has(l.candidate_id as number))).length;
   assert.deepEqual([c.reconciliation.lines.missing, c.reconciliation.lines.extra, c.reconciliation.lines.changed, c.reconciliation.lines.amountDiffers],
@@ -475,10 +476,22 @@ test("M5_PAY_VOLUME_RERUN after legacy moves on, a second run writes only what i
   assert.deepEqual([...kept].filter(([k, r]) => now.get(k) !== r), [], "no stored row changed");
   const { rows: [count] } = await w.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_pay_history_transfers");
   assert.equal(count!.n, before.transfers + inserted.length, "the new and released transfers are added");
+  const newChildren = inserted.filter((id) => after.withChild.has(id)).length;
+  // Each new or released split transfer gains exactly its own child, for its sub-company and status.
+  const childRow = (x: Row) => `${x.transfer_id}|lht:${x.parent_transfer_id}|m5pv-org-${x.company_id}|${String(x.transfer_status)}`;
+  const insertedSet = new Set(inserted);
+  const wantChildren = rows.transfer.filter((x) => x.parent_transfer_id !== null && insertedSet.has(x.parent_transfer_id as number)).map(childRow).sort();
+  const { rows: gotChildren } = await w.db.pool.query<{ r: string }>(`SELECT c.legacy_transfer_id || '|' || c.transfer_ref || '|' || c.org_id || '|' || c.legacy_status AS r
+    FROM legacy_pay_history_children c WHERE NOT (c.legacy_transfer_id = ANY($1::text[])) ORDER BY 1`, [[...kept.keys()].filter((k) => k.startsWith("legacy_pay_history_children:")).map((k) => k.split(":")[1]!)]);
+  const STATUS_NAME: Record<string, string> = { "4": "complete", "1": "payment_sent", "3": "distributing", "5": "locked" };
+  assert.equal(wantChildren.length, newChildren, "the oracle's new children are one per new split transfer");
+  assert.deepEqual(gotChildren.map((x) => x.r).sort(), wantChildren.map((r) => { const p = r.split("|"); return `${p[0]}|${p[1]}|${p[2]}|${STATUS_NAME[p[3]!]}`; }).sort(),
+    "the children added are exactly the new split transfers' own");
+  const { rows: [kids] } = await w.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_pay_history_children");
+  assert.equal(kids!.n, before.children + newChildren, "and no other child is added");
 
   // The same fixed statements, six per new transfer and one per new child set, two per unchanged stored transfer (its
   // digest and its link recheck) and one per conflict (its digest).
-  const newChildren = inserted.filter((id) => after.withChild.has(id)).length;
   assert.equal(second.statements.length, fixed + 6 * inserted.length + newChildren + 2 * unchanged + conflicts.length, "statements grow only with what the run touches");
   // Scans: new lines find their transfer by key; sequential scans of the transfers stay a small multiple of the table.
   const scans2 = await readModelScans(w.db.url, second.backends);
