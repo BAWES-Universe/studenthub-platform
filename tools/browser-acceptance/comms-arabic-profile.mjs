@@ -297,6 +297,9 @@ try {
     await input.focus();
     await page.keyboard.type("نور");
     assert.equal(await follow(page, () => page.keyboard.press("Enter")), 400, "a one-word name is refused");
+    // The summary takes focus through `autofocus`, which Chromium applies at its next rendering update: that can come
+    // after the load event the navigation waited for, so wait (up to 5 s) for focus to arrive, then check where it is.
+    await page.waitForFunction(() => document.activeElement?.id === "profile-error-summary", null, { timeout: 5_000 }).catch(() => undefined);
     assert.equal(await page.evaluate(() => document.activeElement?.id), "profile-error-summary", "focus is on the error summary");
     assert.equal(await page.locator("#profile-error-heading").innerText(), "صحّح هذا الحقل", "the Arabic summary heading");
     assert.equal(await page.locator("#profile-error-summary a").innerText(), "استخدم جزأين على الأقل من الاسم مكوّنين من أحرف، مع مسافة واحدة بينهما، وتحقق من علامات الترقيم.", "the Arabic reason");
