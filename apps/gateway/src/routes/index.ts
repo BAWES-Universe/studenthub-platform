@@ -7,6 +7,7 @@ import { payContractsRoute } from "./pay-contracts.js";
 import { invoicesRoute } from "./billing.js";
 import { recruitChecklistRoute, recruitEmployerViewRoute, recruitFulltimersRoute, recruitInterviewsRoute, recruitInvitationsRoute, recruitJobsRoute, recruitPeopleSearchRoute, recruitPipelineRoute, recruitRequestApplicationsRoute, recruitRequestsRoute } from "./recruit.js";
 import { abuseGateRoute, accessRoute, companyContactsRoute, companyTeamRoute, companyRegistrationRoute, staffViewRoute, storeManagerRoute } from "./access.js";
+import { legacyReviewRoute } from "./legacy-access.js";
 import { handleLegacyLink } from "../legacy-link-http.js";
 import { handleDocumentsUpload } from "../documents-upload-http.js";
 import { handleDocumentsActions } from "../documents-actions-http.js";
@@ -100,6 +101,7 @@ export const ROUTES: readonly GatewayRoute[] = [
   personMergeRoute,
   civilIdReviewRoute,
   accessRoute,
+  legacyReviewRoute,
   staffViewRoute,
   companyRegistrationRoute,
   companyTeamRoute,

@@ -1,0 +1,172 @@
+import { createHmac, randomUUID } from "node:crypto";
+import type pg from "pg";
+import { accessFingerprint } from "../access/legacy-email.js";
+import { transaction } from "../access/legacy-transaction.js";
+
+export interface LegacyAccessRow {
+  legacyTable: "store" | "company_contact" | "store_manager";
+  legacyId: string;
+  companyLegacyId: string;
+  storeLegacyId: string | null;
+  digest: string;
+  emailHmac: string | null;
+  contactDisplay: string;
+  reason: "access.unverified" | "access.unnormalisable" | "access.emailDuplicate" | null;
+}
+
+interface Previous {
+  legacy_table: string;
+  legacy_id: string;
+  kind: "offer" | "review";
+  id: string;
+  state: string;
+  digest: string;
+  group_digest: string | null;
+  org_id: string;
+  store_id: string | null;
+}
+type Placement = LegacyAccessRow & { orgId: string; storeId: string | null };
+const sourceKey = (table: string, id: string) => table + ":" + id;
+const tableFor = (kind: Previous["kind"]) => kind === "offer" ? "legacy_access_offers" : "legacy_access_review";
+
+async function placements(client: pg.PoolClient, rows: readonly LegacyAccessRow[], issues: Issue[]) {
+  // The target is authoritative. A source whose store changed company but
+  // whose old id map still exists must never place a grant at either company.
+  const companies = new Map((await client.query<{ legacy_id: string; id: string }>(`
+    SELECT m.legacy_id,o.id FROM legacy_id_maps m JOIN organizations o ON m.platform_id=o.id
+    WHERE m.legacy_table='company' AND m.entity='organization'
+    ORDER BY o.id FOR SHARE OF m,o`)).rows.map((m) => [m.legacy_id, m.id]));
+  for (const { legacy_id } of (await client.query(`SELECT m.legacy_id FROM organization_deletions d
+      JOIN legacy_id_maps m ON m.platform_id=d.org_id WHERE m.legacy_table='company'`)).rows) companies.delete(legacy_id);
+  const stores = new Map((await client.query<{ legacy_id: string; id: string; org_id: string }>(`
+    SELECT m.legacy_id,s.id,s.org_id FROM legacy_id_maps m JOIN organization_stores s ON m.platform_id=s.id::text
+    WHERE m.legacy_table='store' AND m.entity='organization_store' AND s.status='active'
+    ORDER BY s.id FOR SHARE OF m,s`)).rows.map((m) => [m.legacy_id, m]));
+  const placed = new Map<string, Placement>();
+  for (const row of rows) {
+    const { legacyId, legacyTable, storeLegacyId } = row;
+    const orgId = companies.get(row.companyLegacyId);
+    const store = storeLegacyId === null ? null : stores.get(storeLegacyId);
+    if (!orgId) issues.push({ legacyId, rule: "access.noCompany" });
+    else if (legacyTable !== "company_contact" && store?.org_id !== orgId) issues.push({ legacyId, rule: "access.noStore" });
+    else {
+      const id = sourceKey(legacyTable, legacyId);
+      if (placed.has(id)) throw new Error("m4.duplicateAccess");
+      placed.set(id, { ...row, orgId, storeId: store?.id ?? null });
+    }
+  }
+  return placed;
+}
+
+// Include the unlinked tail of a revoked source, so restoring it can fill
+// replaced_by without rewriting its old disposition or any earlier link.
+async function heads(client: pg.PoolClient) {
+  const previous = new Map<string, Previous>();
+  await client.query("SELECT record_id FROM legacy_access_current ORDER BY record_id FOR UPDATE");
+  for (const kind of ["offer", "review"] as const) {
+    const { rows } = await client.query<Previous>(`SELECT legacy_table,legacy_id,id,state,digest,group_digest,org_id,store_id
+      FROM ${tableFor(kind)} WHERE replaced_by IS NULL ORDER BY id FOR UPDATE`);
+    for (const row of rows) {
+      const id = sourceKey(row.legacy_table, row.legacy_id);
+      if (previous.has(id)) throw new Error("m4.accessHistory");
+      previous.set(id, { ...row, kind });
+    }
+  }
+  return previous;
+}
+
+async function insert(client: pg.PoolClient, row: Placement, invocation: string, group: string | null, reason: string | null) {
+  const kind = reason ? "review" : "offer";
+  const uuid = randomUUID();
+  const id = reason ? uuid.slice(0, 14) + "8" + uuid.slice(15) : uuid;
+  const fields = reason ? "reason,contact_display" : "email_hmac";
+  const values = reason ? [reason, row.contactDisplay] : [row.emailHmac];
+  await client.query(`INSERT INTO ${tableFor(kind)}
+    (id,legacy_table,legacy_id,org_id,store_id,invocation,digest,group_digest,state,${fields})
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',${reason ? "$9,$10" : "$9"})`,
+    [id, row.legacyTable, row.legacyId, row.orgId, row.storeId, invocation, row.digest, group, ...values]);
+  await client.query(`INSERT INTO legacy_access_current (legacy_table,legacy_id,kind,record_id) VALUES ($1,$2,$3,$4)
+      ON CONFLICT (legacy_table,legacy_id) DO UPDATE SET kind=excluded.kind,record_id=excluded.record_id`,
+    [row.legacyTable, row.legacyId, kind, id]);
+  return id;
+}
+
+// Removal from the plan may mean a merge into a manager, an
+// unrecognised access flag, or a genuine revocation. Preserve that
+// distinction in history even when there is no successor yet.
+function withdrawal(current: Previous | undefined, row: Placement | undefined, group: string | null,
+  reason: string | null, collapsed: Set<string>, unknown: Set<string>) {
+  if (!current) return null;
+  if (!row) {
+    if (current.legacy_table === "store" && collapsed.has(current.legacy_id)) return "group";
+    if (current.legacy_table === "company_contact" && unknown.has(current.legacy_id)) return "changed";
+    return "revoked";
+  }
+  if (current.digest !== row.digest || current.org_id !== row.orgId || current.store_id !== row.storeId) return "changed";
+  if (group !== current.group_digest) return "group";
+  return current.kind !== (reason ? "review" : "offer") ? "policy" : null;
+}
+
+type Issue = { rule: string; legacyId: string };
+export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAccessRow[], invocation: string,
+  policy: "offer" | "staffOnly", key: Buffer, removed?: { collapsed: readonly string[]; unknown: readonly string[] }) {
+  return transaction(pool, async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('studenthub:organizations:tree'))");
+    const write = await client.query("SELECT 1 FROM legacy_import_last_write WHERE singleton AND invocation=$1 AND status='started' FOR SHARE", [invocation]);
+    if (!write.rowCount || key.length !== 32) throw new Error("m4.accessWrite");
+    const fingerprint = accessFingerprint(key);
+    await client.query("INSERT INTO legacy_access_key (fingerprint) VALUES ($1) ON CONFLICT DO NOTHING", [fingerprint]);
+    if (!(await client.query("SELECT 1 FROM legacy_access_key WHERE fingerprint=$1 FOR SHARE", [fingerprint])).rowCount)
+      throw new Error("m4.accessKeyMismatch");
+
+    const issues: Issue[] = [], stale: string[] = [];
+    const report = (legacyId: string, rule: string) => issues.push({ legacyId, rule });
+    let inserted = 0, withdrawn = 0, unchanged = 0;
+    const placed = await placements(client, rows, issues);
+    const previous = await heads(client);
+    // Collapse has already happened. Rebuild membership using only sources
+    // with a live mapping. A 2 -> 3 change matters even if the reason is equal.
+    const groups = new Map<string, string[]>();
+    const groupOf = (r: Placement) => JSON.stringify([r.orgId, r.emailHmac]);
+    for (const [id, r] of placed) {
+      if (!r.emailHmac) continue;
+      const group = groupOf(r);
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group)!.push(id);
+    }
+    const digests = new Map([...groups].map(([group, members]) => [group, createHmac("sha256", key)
+      .update(JSON.stringify(["m4-access-group-v1", members.sort()])).digest("hex")]));
+    const collapsed = new Set(removed?.collapsed), unknown = new Set(removed?.unknown);
+    for (const id of new Set([...placed.keys(), ...previous.keys()])) {
+      const row = placed.get(id);
+      const old = previous.get(id);
+      const current = old && old.state !== "withdrawn" ? old : undefined;
+      const group = row ? digests.get(groupOf(row)) ?? null : null;
+      const duplicate = row && (groups.get(groupOf(row))?.length ?? 0) > 1;
+      const reason = !row ? null : !row.emailHmac ? row.reason : duplicate ? "access.emailDuplicate"
+        : policy === "offer" ? null : "access.staffOnlyPolicy";
+      const cause = withdrawal(current, row, group, reason, collapsed, unknown);
+      if (current?.state === "claimed" || current?.state === "assigned") {
+        if (cause && cause !== "policy") stale.push(current.legacy_id);
+        else unchanged++;
+        report(current.legacy_id, current.state === "claimed" ? "access.claimed" : "access.assigned");
+        continue;
+      }
+      if (row) report(row.legacyId, reason ?? "access.offered");
+      if (current && !cause) { unchanged++; continue; }
+      const replacement = row ? await insert(client, row, invocation, group, reason) : null;
+      if (replacement) inserted++;
+      if (current) {
+        await client.query(`UPDATE ${tableFor(current.kind)}
+          SET state='withdrawn',withdrawn_at=clock_timestamp(),withdrawn_reason=$2,replaced_by=$3 WHERE id=$1`,
+          [current.id, cause, replacement]);
+        if (!replacement) await client.query("DELETE FROM legacy_access_current WHERE record_id=$1", [current.id]);
+        withdrawn++;
+        report(current.legacy_id, "access.withdrawn");
+      } else if (old && replacement) {
+        await client.query(`UPDATE ${tableFor(old.kind)} SET replaced_by=$2 WHERE id=$1`, [old.id, replacement]);
+      }
+    }
+    return { inserted, unchanged, withdrawn, conflicts: [], refused: [], stale: stale.sort(), issues };
+  });
+}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { M4_ID_MAPPED, M4_SOURCES, readM4Sources, vanishedFromLegacy, receiptSafe, runM4, sourceSql, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
+import { M4_ID_MAPPED, M4_SOURCES, planM4, readM4Sources, vanishedFromLegacy, receiptSafe, runM4, sourceSql, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
 import { errorCode, receipt } from "../src/m4-cli.js";
 import { bind } from "../src/twin/staging.js";
 
@@ -26,6 +26,19 @@ function sources(): M4Sources {
   };
 }
 
+const run = (writers: M4Writers | null) => {
+  const input = sources();
+  return runM4(input, writers && { writers, invocation: "synthetic", policy: "staffOnly" }, "2026-11-23T00:00:00.000Z",
+    planM4(input, "2026-11-23", Buffer.alloc(32, 3)));
+};
+
+test("legacy access reads exactly the necessary fields and no credentials", () => {
+  assert.deepEqual(M4_SOURCES.store_manager, ["store_manager_uuid", "store_id", "company_id", "name", "email", "email_verification", "updated_at"]);
+  assert.deepEqual(M4_SOURCES.contact, ["contact_uuid", "contact_name", "contact_email", "contact_email_verification", "deleted"]);
+  assert.ok(M4_SOURCES.store.includes("store_manager_uuid"));
+  for (const columns of Object.values(M4_SOURCES)) for (const column of columns) assert.doesNotMatch(column, /password|auth_key|token|reset|otp|one_time/);
+});
+
 test("every source statement selects only its listed columns and passes the legacy binder", () => {
   for (const table of Object.keys(M4_SOURCES) as M4Table[]) {
     const sql = sourceSql(table);
@@ -40,12 +53,12 @@ test("a failed read stops the run with a fixed code naming the table, never the 
 });
 
 test("a plan maps every step in order, writes nothing, and its report and receipt carry no legacy text", async () => {
-  const report = await runM4(sources(), null, "2026-11-23T00:00:00.000Z");
+  const report = await run(null);
   assert.equal(report.mode, "plan");
   assert.equal(report.ok, true);
   assert.deepEqual(report.steps.map((s) => s.step), [
     "catalogue.country", "catalogue.currency", "catalogue.bank", "catalogue.tag", "catalogue.brand", "catalogue.mall",
-    "catalogue.university", "catalogue.area", "company", "brand_company", "store", "company_contact", "candidate", "candidate_contact"]);
+    "catalogue.university", "catalogue.area", "company", "brand_company", "store", "company_contact", "legacy_access", "candidate", "candidate_contact"]);
   const by = new Map(report.steps.map((s) => [s.step, s]));
   // A row with no usable id is counted under its rule but has no id to list.
   assert.deepEqual([by.get("company")!.legacy, by.get("company")!.mapped, by.get("company")!.rules, by.get("company")!.issueIds],
@@ -67,10 +80,11 @@ test("write mode calls each store once, in dependency order, and the report keep
     brandLinks: async (rows) => { calls.push("brand_company"); return { inserted: 1, unchanged: 0, conflicts: [], refused: rows.slice(1).map((r) => ({ legacyId: r.brandLegacyId, code: "no_organization" })) }; },
     stores: async (rows) => { calls.push("store"); return done(rows.length); },
     contacts: async (rows) => { calls.push("company_contact"); return { inserted: 0, unchanged: 0, conflicts: rows.map((r) => ({ legacyId: r.legacyId, existingDigest: "a".repeat(64), incomingDigest: "b".repeat(64) })), refused: [] }; },
+    legacyAccess: async (rows) => { calls.push("legacy_access"); return { ...done(rows.length), stale: [], withdrawn: 0, issues: [] }; },
     people: async (rows) => { calls.push("candidate"); return done(rows.length); },
     personContacts: async (rows) => { calls.push("candidate_contact"); return done(rows.length); },
   };
-  const report = await runM4(sources(), writers, "2026-11-23T00:00:00.000Z");
+  const report = await run(writers);
   assert.deepEqual(calls, report.steps.map((s) => s.step));
   assert.equal(report.ok, false);
   const by = new Map(report.steps.map((s) => [s.step, s]));
@@ -84,7 +98,7 @@ test("a writer result that would carry free text into the report is refused", as
     catalogue: async () => ({ inserted: 0, unchanged: 0, conflicts: [], refused: [] }),
     companies: async () => ({ inserted: 0, unchanged: 0, conflicts: [], refused: [{ legacyId: `${SECRET} name`, code: "invalid" }] }),
   } as unknown as M4Writers;
-  await assert.rejects(runM4(sources(), writers, "2026-11-23T00:00:00.000Z"), (e: Error) => e.message === "m4.report.unsafeRefusal");
+  await assert.rejects(run(writers), (e: Error) => e.message === "m4.report.unsafeRefusal");
 });
 
 test("the CLI prints our own codes as they are, camel case included, and masks any other error", () => {

@@ -84,7 +84,7 @@ function legacy(): Record<M4Table, Row[]> {
   const none: Row[] = [];
   const company = (n: number, name: string, extra: Row) => ({ company_id: C + n, parent_company_id: null, deleted: 0, company_name: `${name} ${R}`, ...extra });
   return {
-    country: none, currency: none, bank: none, tag: none, brand: none, mall: none, university: none, area: none, store: none, candidate: none,
+    country: none, currency: none, bank: none, tag: none, brand: none, mall: none, university: none, area: none, store: none, store_manager: none, candidate: none,
     contact: none, company_contact: none, contact_email: none, contact_phone: none,
     company: [
       company(0, "Override active", { company_status_override: 10, ...zero }),
