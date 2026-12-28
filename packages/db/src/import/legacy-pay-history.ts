@@ -197,13 +197,16 @@ export class PostgresLegacyPayHistoryStore {
     try {
       // One snapshot for both reads, so a batch committing between them never shows lines without their transfer.
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      // The same reason as in importTransfers: never reuse a plan made over an empty read model.
-      await client.query("SET LOCAL plan_cache_mode = force_custom_plan");
+      // Children are grouped once and joined, never read per transfer: a correlated subquery here seq-scanned every child
+      // for each transfer whenever the read model's statistics were stale (invoices lane volume run).
       const { rows: transfers } = await client.query<LegacyPayHistoryStored["transfers"][number]>(
-        `SELECT t.legacy_ref AS "legacyRef", t.digest,
-           COALESCE((SELECT json_agg(json_build_object('legacyTransferId', c.legacy_transfer_id, 'orgId', c.org_id, 'legacyStatus', c.legacy_status)
-                     ORDER BY c.legacy_transfer_id) FROM legacy_pay_history_children c WHERE c.transfer_ref = t.legacy_ref), '[]'::json) AS children
-         FROM legacy_pay_history_transfers t ORDER BY t.legacy_ref`);
+        `SELECT t.legacy_ref AS "legacyRef", t.digest, COALESCE(c.children, '[]'::json) AS children
+         FROM legacy_pay_history_transfers t
+         LEFT JOIN (SELECT transfer_ref,
+                      json_agg(json_build_object('legacyTransferId', legacy_transfer_id, 'orgId', org_id, 'legacyStatus', legacy_status)
+                        ORDER BY legacy_transfer_id) AS children
+                    FROM legacy_pay_history_children GROUP BY transfer_ref) c ON c.transfer_ref = t.legacy_ref
+         ORDER BY t.legacy_ref`);
       const { rows: lines } = await client.query<LegacyPayHistoryStored["lines"][number]>(
         `SELECT legacy_ref AS "legacyRef", digest, transfer_ref AS "transferRef", candidate_total::text AS "candidateTotal", company_total::text AS "companyTotal", settled
          FROM legacy_pay_history_lines ORDER BY legacy_ref`);
