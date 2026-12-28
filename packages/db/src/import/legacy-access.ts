@@ -162,14 +162,16 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       const derived = !row ? null : !row.emailHmac || row.reason === "access.pointerOnly" ? row.reason : duplicate ? "access.emailDuplicate"
         : policy === "offer" ? null : "access.staffOnlyPolicy";
       // An offer left unclaimed past expires_at goes to staff, and stays there while its source is unchanged:
-      // only new legacy evidence (a changed source row) can make a fresh offer. The expiry is recorded against the
-      // source, whatever the reason this write derives, so no later change of queue reason can discard it.
-      const sameSource = current && row && current.digest === row.digest && current.org_id === row.orgId && current.store_id === row.storeId;
-      if (current?.kind === "offer" && current.expired && sameSource) {
+      // only new legacy evidence (a changed source row) can make a fresh offer. The lapse is recorded from the offer's
+      // own source, before this write's result is applied and whatever that result is (a changed or removed source, a
+      // reason change), so a later restoration of that source is held too. Only open offers lapse: a claimed or
+      // assigned record, and its grant, are never touched here.
+      if (current?.kind === "offer" && current.expired) {
         await client.query(`INSERT INTO legacy_access_expiries (offer_id,legacy_table,legacy_id,org_id,store_id,digest,invocation)
           VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (offer_id) DO NOTHING`,
           [current.id, current.legacy_table, current.legacy_id, current.org_id, current.store_id, current.digest, invocation]);
-        expiries.add(expiredSource(row));
+        expiries.add(expiredSource({ legacyTable: current.legacy_table, legacyId: current.legacy_id, digest: current.digest,
+          orgId: current.org_id, storeId: current.store_id }));
       }
       const reason = derived === null && row && expiries.has(expiredSource(row)) ? "access.offerExpired" : derived;
       const cause = withdrawal(current, row, group, reason, collapsed, unknown);
