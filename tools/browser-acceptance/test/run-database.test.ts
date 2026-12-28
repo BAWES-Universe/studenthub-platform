@@ -67,12 +67,12 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   const later = (ms: number) => () => new Promise<void>((resolve) => setTimeout(resolve, ms));
   const SERVER = "7720037829725451721", OWNER = "ab".repeat(32);
   const asked: Array<string | undefined> = [];
-  const settled = async (tag: string, drop: (() => Promise<void>) | undefined, absent: (name: string, server: string | undefined) => Promise<boolean>, waitMs = 200, bind = true) => {
+  const settled = async (tag: string, drop: (() => Promise<void>) | undefined, absent: (name: string, server: string | undefined) => Promise<boolean>, waitMs = 200, bind = true, gone: (name: string, server: string | undefined) => Promise<boolean> = async () => true) => {
     const record = recordedRunDatabase(output, tag, {});
     record.onCreated(`comms_x_run_${tag}`);
     if (bind) record.bindServer({ server: SERVER, owner: OWNER });
     if (drop) {
-      const step = record.dropStep(drop);
+      const step = record.dropStep(drop, gone);
       // The cleanup's own bound ends its wait first; the drop stays in flight.
       await Promise.race([step().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 20))]);
     }
@@ -120,7 +120,7 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
     const record = recordedRunDatabase(output, tag, {});
     record.onCreated(`comms_x_run_${tag}`);
     record.bindServer({ server: SERVER, owner: OWNER });
-    void record.dropStep(later(60))().catch(() => undefined);
+    void record.dropStep(later(60), async () => true)().catch(() => undefined);
     const outcome = await record.settle(20, () => new Promise<boolean>((resolve, reject) => setTimeout(() => answer(resolve, reject), 120)));
     return { outcome, saved: read(record.file) };
   };
@@ -128,6 +128,16 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   assert.deepEqual([finishedDuringCheck.outcome.state, finishedDuringCheck.saved.dropped, finishedDuringCheck.saved.handoff], ["dropped-late", true, undefined], "a drop that finishes during the catalog check is proved");
   const finishedDuringFailedCheck = await racing("r2", (_resolve, reject) => reject(new Error("terminating connection")));
   assert.deepEqual([finishedDuringFailedCheck.outcome.state, finishedDuringFailedCheck.saved.dropped], ["dropped-late", true], "also when the catalog check itself fails");
+
+  // A drop that returns normally is not proof: on an endpoint that moved, the helper's drop by name finds nothing and
+  // returns while the run's database survives on its creating server. The check after it must find the name gone there.
+  const movedAfter: Array<string | undefined> = [];
+  const moved = await settled("v1", async () => undefined, async () => false, 200, true, async (_name, server) => { movedAfter.push(server); return false; });
+  assert.deepEqual([moved.outcome.state, moved.saved.dropped, moved.saved.handoff], ["handed-over", false, true], "a drop that returned while the database is still there is not proof");
+  assert.match(moved.outcome.state === "handed-over" ? moved.outcome.reason : "", /^the drop returned, but the database is still there on its creating server/);
+  assert.deepEqual(movedAfter, [SERVER], "the check after the drop is asked against the creating server");
+  const refused = await settled("v2", async () => undefined, async () => false, 200, true, async () => { throw new Error("this connection reaches server 1, not 7720037829725451721"); });
+  assert.deepEqual([refused.outcome.state, refused.saved.dropped], ["handed-over", false], "a drop whose check reaches another server is not proof");
 
   const unstarted = await settled("u1", undefined, async () => false);
   assert.match(unstarted.outcome.state === "handed-over" ? unstarted.outcome.reason : "", /^the drop never started/);

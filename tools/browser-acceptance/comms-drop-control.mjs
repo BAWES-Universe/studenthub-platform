@@ -11,11 +11,13 @@
  *      "the run database <name> is not proved dropped", its evidence says `runDatabase: "handed-over"`, and its record
  *      says `handoff: true`, `dropped: false` and the server identity read on the fixture's own connection at creation.
  *      The database really is still there.
- *   3. moved (identity changed between phases): as 2, but every later maintenance connection reaches "another server"
- *      that says the database is gone. The run must still hand it over, because its catalog check rechecks the server on
- *      its own connection; without that recheck it would call the database verified absent.
- *   Then two decoys, real databases of the runner's prefix: one handed over on another server (identity changed), one
- *   with no server at all (identity missing). The catalog check refuses both identities outright.
+ *   3. moved (identity changed between phases), on the ordinary cleanup path with nothing held back: every later
+ *      maintenance connection reaches "another server", where the helper's drop by name returns normally and the
+ *      catalog says the database is gone, while the real fixture survives. The run must still hand it over: the check
+ *      after its drop, and its catalog check, each recheck the creating server on their own connection.
+ *   Then three decoys, real databases of the runner's prefix: one handed over on another server (identity changed), one
+ *   with no server (identity missing), one whose secret does not hash to its stamp (no proof of creation). The catalog
+ *   check refuses a missing or changed identity outright.
  *   4. honour: the same runner, run again directly into the same folder, passes. It honours exactly the two handed-over
  *      databases: each is dropped on a connection that first rechecked the server identity (from a query log), each is
  *      gone, and each record says `dropped: true`. Nothing at all is run against the decoys, which stay as they were.
@@ -202,7 +204,7 @@ const control = async (name) => {
     // 2. hang: the drop is never sent; the run hands its database over by exact name and never says it is gone.
     const real = await serverIdentity(base);
     const handOver = async (label, extra) => {
-      const result = await direct(name, folder, { ...held, CONTROL_DROP_MODE: "hang", COMMS_BROWSER_DROP_SETTLE_MS: "3000", ...extra }, true);
+      const result = await direct(name, folder, { ...held, COMMS_BROWSER_DROP_SETTLE_MS: "3000", ...extra }, true);
       assert.equal(result.status, 1, `${name}: the ${label} run exits 1\n${result.log}`);
       assert.equal(result.evidence.runDatabase, "handed-over", `${name}: the ${label} run hands its database over`);
       const database = /^the run database ([a-z0-9_]+) is not proved dropped \(/.exec(result.evidence.cleanupFailure ?? "")?.[1];
@@ -213,11 +215,12 @@ const control = async (name) => {
       assert.equal(await databaseAbsent(base, database, real), false, `${name}: the ${label} database really is still there`);
       return { database, result };
     };
-    const hung = await handOver("hung-drop", {});
+    const hung = await handOver("hung-drop", { CONTROL_DROP_MODE: "hang" });
 
-    // 3. moved: identity changed between phases. After the fixture is created, every maintenance connection reaches
-    // "another server" that says the database is gone. Without the recheck on the catalog check's own connection the run
-    // would call its database verified absent; it must hand it over instead.
+    // 3. moved: identity changed between phases, on the normal cleanup path (nothing held back). After the fixture is
+    // created, every maintenance connection reaches "another server": the helper's ordinary drop by name returns normally
+    // there, and the catalog says the name is gone. Taking either as proof would leave the real fixture behind; the run
+    // must recheck the creating server and hand its database over instead.
     const moved = await handOver("moved-endpoint", { CONTROL_OTHER_SERVER: "1" });
     assert.match(moved.result.evidence.cleanupFailure, /reaches server 1, not [0-9]+, where the run database was created/, `${name}: the moved run says the catalog check reached another server`);
 

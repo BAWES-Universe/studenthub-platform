@@ -193,10 +193,11 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
  *
  *   const record = recordedRunDatabase(output, TAG);
  *   cleanups.push(() => record.finish());
- *   db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop)), prefix, record.given, record.onCreated);
+ *   const absent = (name, server) => databaseAbsent(base, name, server);
+ *   db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, absent)), prefix, record.given, record.onCreated);
  *   record.bindServer(await fixtureServer(db.pool));
  *   // after the bounded cleanup, before the report:
- *   const settled = await record.settle(DROP_SETTLE_MS, (name, server) => databaseAbsent(base, name, server));
+ *   const settled = await record.settle(DROP_SETTLE_MS, absent);
  */
 export function recordedRunDatabase(output: string, tag: string, env: NodeJS.ProcessEnv = process.env) {
   if (!/^[A-Za-z0-9-]{1,40}$/.test(tag)) throw new Error("run database record: bad tag");
@@ -235,11 +236,21 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
     get dropped(): boolean { return dropped; },
     /**
      * The cleanup step for the helper's drop. It starts the drop once and keeps its promise, so a bound that ends the
-     * wait does not end the run's hold on the drop: `settle` waits on the same promise. The drop is proved when it
-     * resolves (the helper's DROP DATABASE IF EXISTS committed).
+     * wait does not end the run's hold on the drop: `settle` waits on the same promise. The helper's drop returning is
+     * not proof by itself: it opens its own session and drops by name, so on an endpoint that now reaches another server
+     * it returns normally while the run's database survives. The drop is proved only when `absent` (databaseAbsent,
+     * which rechecks the creating server on its own connection) then finds the name gone. Before the CREATE committed
+     * there is nothing to prove.
      */
-    dropStep(drop: () => Promise<void>): () => Promise<void> {
-      return () => { pending ??= Promise.resolve().then(drop).then(() => { dropped = true; }); return pending; };
+    dropStep(drop: () => Promise<void>, absent: (name: string, server: string | undefined) => Promise<boolean>): () => Promise<void> {
+      return () => {
+        pending ??= Promise.resolve().then(drop).then(async () => {
+          if (!record) return;
+          if (!(await absent(record.database, record.server ?? undefined))) throw new Error("the drop returned, but the database is still there on its creating server");
+          dropped = true;
+        });
+        return pending;
+      };
     },
     /**
      * Run after the bounded cleanup, before the report: the run never exits claiming its database is gone without
