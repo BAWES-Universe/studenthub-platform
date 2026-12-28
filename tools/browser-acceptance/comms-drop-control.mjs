@@ -146,9 +146,14 @@ const cleanupFor = (folder, prefix) => onceCleanup({
     // A database a record names that is not proved this control's is reported, never dropped: a run killed while its
     // CREATE was pending leaves a pending record, and that database's ownership is unresolved.
     realServer ??= await serverIdentity(base);
+    // A pending intent stays unresolved whatever the catalog says: a CREATE still running on the server can commit after
+    // any catalog check, so its absence now proves nothing.
     const unresolved = [];
-    for (const database of new Set([...records(folder, prefix).map((record) => record.database), ...uncertain])) {
-      if (!owned.has(database) && !(await databaseAbsent(base, database, realServer))) unresolved.push(database);
+    const leads = records(folder, prefix);
+    const pendingNames = new Set(leads.filter((record) => record.pending === true).map((record) => record.database));
+    for (const database of new Set([...leads.map((record) => record.database), ...uncertain])) {
+      if (owned.has(database)) continue;
+      if (pendingNames.has(database) || !(await databaseAbsent(base, database, realServer))) unresolved.push(database);
     }
     if (unresolved.length) throw new Error(`unresolved ownership, left in place for investigation: ${unresolved.join(", ")}`);
   },
@@ -314,7 +319,8 @@ const control = async (name) => {
     // 5. teardown: the control's cleanup drops only what it created or verified, never a name because a record says so.
     // In a folder of its own, two real databases the control did not adopt: one with a record bound to this server whose
     // secret does not hash to its stamp, and one with only a pending intent (a run killed while its CREATE was pending).
-    // The cleanup must leave both in place and report their ownership as unresolved.
+    // The cleanup must leave both in place and report their ownership as unresolved. A third record is a pending intent
+    // whose database is absent right now: a CREATE still in flight could commit later, so it is reported too.
     const probe = path.join(run, `${name}-teardown`);
     await mkdir(probe);
     const planted = [];
@@ -333,9 +339,11 @@ const control = async (name) => {
           writeFileSync(path.join(probe, `run-database-${kind}.json`), JSON.stringify(record) + "\n", { flag: "wx" });
         }
       } finally { await client.end().catch(() => undefined); }
+      const absentPending = `${prefix}run_pendingabsent_${randomBytes(6).toString("hex")}`;
+      writeFileSync(path.join(probe, "run-database-pendingabsent.json"), JSON.stringify({ database: absentPending, createdAt: new Date().toISOString(), pending: true }) + "\n", { flag: "wx" });
       const report = await cleanupFor(probe, prefix)();
       assert.equal(report.processes, "ok", `${name}: the teardown probe reaped nothing unexpected`);
-      assert.match(String(report.database), new RegExp(`unresolved ownership, left in place for investigation: ${planted[0]}, ${planted[1]}$`), `${name}: the teardown reports both databases it cannot prove its own`);
+      assert.match(String(report.database), new RegExp(`unresolved ownership, left in place for investigation: ${planted[0]}, ${planted[1]}, ${absentPending}$`), `${name}: the teardown reports both databases it cannot prove its own, and the pending intent whose database is absent`);
       for (const database of planted) assert.equal(await databaseAbsent(base, database, real), false, `${name}: the teardown left ${database} in place`);
     } finally {
       // The probe's databases were made just above by this control, which drops exactly those names itself.
