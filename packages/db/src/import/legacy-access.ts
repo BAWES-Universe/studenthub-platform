@@ -11,7 +11,7 @@ export interface LegacyAccessRow {
   digest: string;
   emailHmac: string | null;
   contactDisplay: string;
-  reason: "access.unverified" | "access.unnormalisable" | "access.emailDuplicate" | null;
+  reason: "access.unverified" | "access.unnormalisable" | "access.emailDuplicate" | "access.pointerOnly" | null;
 }
 
 interface Previous {
@@ -143,7 +143,8 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       const current = old && old.state !== "withdrawn" ? old : undefined;
       const group = row ? digests.get(groupOf(row)) ?? null : null;
       const duplicate = row && (groups.get(groupOf(row))?.length ?? 0) > 1;
-      const reason = !row ? null : !row.emailHmac ? row.reason : duplicate ? "access.emailDuplicate"
+      // A pointer-only source is a staff item under every policy, before the duplicate rule.
+      const reason = !row ? null : !row.emailHmac || row.reason === "access.pointerOnly" ? row.reason : duplicate ? "access.emailDuplicate"
         : policy === "offer" ? null : "access.staffOnlyPolicy";
       const cause = withdrawal(current, row, group, reason, collapsed, unknown);
       if (current?.state === "claimed" || current?.state === "assigned") {
