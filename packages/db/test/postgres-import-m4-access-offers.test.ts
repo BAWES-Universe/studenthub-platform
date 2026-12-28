@@ -350,6 +350,38 @@ test("OFFERS_LAPSE_SOURCE an expiry is a fact about its source: no change of que
   assert.equal((await h.own.list("alex"))?.length, 1, "with its own new window");
 });
 
+test("OFFERS_LAPSE_RESTORE a lapse seen together with a source change is recorded from the offer, so restoring that source stays with staff", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  src.contact.push(person("other"));
+  src.company_contact.push(member("other"));
+  await h.write();
+  for (const id of ["alex", "other"]) await h.oidc(id);
+  const kept = (await h.own.list("other"))![0]!;
+  assert.equal(await h.accept(kept, "other"), "accepted", "a claim inside the window");
+  const offer = (await h.own.list("alex"))![0]!;
+  const original = { ...src.contact[0]! };
+  await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
+  // The first reconciliation after the lapse already sees a different source.
+  src.contact[0]!.contact_name = "Renamed alex";
+  const changed = await h.write();
+  assert.deepEqual([changed.stats[0], changed.stats[1]], [1, 1], "the changed source is new evidence");
+  assert.deepEqual(await h.sql("SELECT offer_id::text,legacy_id FROM legacy_access_expiries"), [{ offer_id: offer.id, legacy_id: "link-alex" }],
+    "the lapse is recorded from the lapsed offer, though the source changed in the same write");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.state]), [["link-alex", "offer", "open"], ["link-other", "offer", "claimed"]],
+    "a fresh offer for the changed source, and the claim untouched");
+  await h.replay();
+  // Restoring the original source is not new evidence: it was offered and lapsed.
+  Object.assign(src.contact[0]!, original);
+  const restored = await h.write();
+  assert.equal(restored.step.rules["access.offerExpired"], 1, "the restored source goes back to staff");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.state, r.reason]),
+    [["link-alex", "review", "open", "access.offerExpired"], ["link-other", "offer", "claimed", null]], "held with staff, and the claim still untouched");
+  assert.deepEqual(await h.own.list("alex"), [], "nothing to accept");
+  assert.deepEqual(await h.grantCount(), one, "the claimed grant is unchanged");
+  await h.replay();
+});
+
 test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", async (t) => {
   const h = await fixture(t);
   await h.sign();

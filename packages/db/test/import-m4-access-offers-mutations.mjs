@@ -21,7 +21,7 @@ const decisions = new URL("../dist/access/legacy-decisions.js", import.meta.url)
 const review = new URL("../dist/access/legacy-access-review.js", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE"];
+const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE"];
 const BASELINE_STEP = "baseline rules";
 const mutations = [
   ["deleted person included", "baseline rules", "OFFERS_BASELINE", mapper,
@@ -47,11 +47,15 @@ const mutations = [
   ["expired offer accepted", "nor accepted", "OFFERS_EXPIRY", offers,
     "if (record.state !== \"open\" || record.lapsed)", "if (record.state !== \"open\")"],
   ["lapsed offer left open", "the next write hands the lapsed offer to staff and leaves the claimed one alone", "OFFERS_EXPIRY", storeImport,
-    "if (current?.kind === \"offer\" && current.expired && sameSource) {", "if (false) {"],
+    "if (current?.kind === \"offer\" && current.expired) {", "if (false) {"],
   ["expired staff item reopened as an offer", "no replacement on replay", "OFFERS_EXPIRY", storeImport,
     "FROM legacy_access_expiries ORDER BY offer_id FOR SHARE\")).rows", "FROM legacy_access_expiries WHERE false\")).rows"],
   ["expiry kept only when the offer reason holds", "the expiry is recorded against its source", "OFFERS_LAPSE_SOURCE", storeImport,
-    "if (current?.kind === \"offer\" && current.expired && sameSource) {", "if (current?.kind === \"offer\" && current.expired && sameSource && derived === null) {"],
+    "if (current?.kind === \"offer\" && current.expired) {", "if (current?.kind === \"offer\" && current.expired && derived === null) {"],
+  ["lapse recorded only for an unchanged source", "the lapse is recorded from the lapsed offer, though the source changed in the same write", "OFFERS_LAPSE_RESTORE", storeImport,
+    "if (current?.kind === \"offer\" && current.expired) {", "if (current?.kind === \"offer\" && current.expired && row?.digest === current.digest) {"],
+  ["lapse recorded under the current source", "a fresh offer for the changed source, and the claim untouched", "OFFERS_LAPSE_RESTORE", storeImport,
+    "expiries.add(expiredSource({ legacyTable: current.legacy_table, legacyId: current.legacy_id, digest: current.digest,", "expiries.add(expiredSource({ legacyTable: current.legacy_table, legacyId: current.legacy_id, digest: row?.digest ?? current.digest,"],
   ["expiry read from the current item only", "a policy change back to offers does not renew the expired source", "OFFERS_LAPSE_SOURCE", storeImport,
     "derived === null && row && expiries.has(expiredSource(row))", "derived === null && row && current?.kind === \"offer\" && current.expired"],
   ["staff item keeps a stale reason", "a policy change back to offers does not renew the expired source", "OFFERS_LAPSE_SOURCE", storeImport,
