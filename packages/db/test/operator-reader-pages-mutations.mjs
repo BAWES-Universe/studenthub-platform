@@ -30,7 +30,9 @@ const mutations = [
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 180_000 });
-assert.equal(run().status, 0, "the unmutated suite passes");
+// A failing whole-suite run prints its own output, so a CI failure names the test that failed.
+const whole = (label) => { const r = run(); assert.equal(r.status, 0, `${label}\n${r.stdout}${r.stderr}`); };
+whole("the unmutated suite passes");
 for (const [name, pattern, file, from, to] of mutations) {
   const original = await readFile(file, "utf8");
   assert.equal(original.split(from).length - 1, 1, `mutation binds exactly once: ${name}`);
@@ -46,5 +48,5 @@ for (const [name, pattern, file, from, to] of mutations) {
     await writeFile(file, original);
   }
 }
-assert.equal(run().status, 0, "the restored suite passes");
+whole("the restored suite passes");
 process.stdout.write(`${mutations.length}/${mutations.length} access A-20 read-page evidence mutations killed\n`);

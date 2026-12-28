@@ -530,8 +530,8 @@ test("M6_CHAIN_RESTART_KILLED staffwork's writer session terminated mid-write en
   t.after(() => blocker.end().catch(() => undefined));
   await blocker.connect();
   let killer: Promise<{ terminated: boolean; gone: boolean }> | undefined;
-  const wrap: Wrap = (target) => ({ ...target, workImport: () => {
-    const store = target.workImport();
+  const wrap: Wrap = (target) => ({ ...target, workImport: (links) => {
+    const store = target.workImport(links);
     return new Proxy(store, { get: (s, key) => key === "importStandupAnswers"
       ? async (rows: Parameters<typeof store.importStandupAnswers>[0]) => {
         await blocker.query("BEGIN");
