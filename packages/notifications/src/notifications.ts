@@ -29,7 +29,10 @@ export interface NotificationSubjectStore{readOrganizations(ids:readonly string[
 export interface RenderedNotification{readonly id:string;readonly text:string;readonly href:string;readonly createdAt:string;readonly read:boolean}
 export interface NotificationPage{readonly items:readonly RenderedNotification[];readonly unreadCount:number;readonly page:number}
 export interface NotificationLine{readonly text:string;readonly href:string}
-export interface NotificationRenderContext{readonly recipient:string;readonly subjects:NotificationSubjectStore;readonly authz:Pick<AuthzStore,"listGrantsForPrincipal">}
+/** The feed's language: the reader's own choice (`ar`), else English. */
+export type FeedLanguage="en"|"ar";
+/** `language` is optional for definitions written before it existed; absent means English. */
+export interface NotificationRenderContext{readonly recipient:string;readonly subjects:NotificationSubjectStore;readonly authz:Pick<AuthzStore,"listGrantsForPrincipal">;readonly language?:FeedLanguage}
 
 /**
  * One feed kind. It owns the closed check of its stored subject reference and parameters
@@ -65,20 +68,24 @@ const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,TOKE
 function isCalendarDate(value:unknown):value is string{if(typeof value!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(value)||value.startsWith("0000"))return false;const parsed=new Date(`${value}T00:00:00Z`);return!Number.isNaN(parsed.getTime())&&parsed.toISOString().slice(0,10)===value}
 
 const labels={active:"Active",under_review:"Under review",inactive:"Inactive",none:"Not set"} as const;
+/** In an Arabic line, a name is a first-strong isolate and a date or amount a left-to-right isolate, so Latin names,
+ * ISO dates and "KWD 12.500" keep their own order inside the right-to-left sentence. */
+const name=(value:string)=>`\u2068${value}\u2069`,ltr=(value:string)=>`\u2066${value}\u2069`;
+const labelsAr={active:"نشطة",under_review:"قيد المراجعة",inactive:"غير نشطة",none:"غير محددة"} as const;
 function visible(grants:readonly RoleGrant[],org:NotificationOrganization,byId:ReadonlyMap<string,NotificationOrganization>):boolean{return grants.some(g=>g.orgId===org.id||g.scope==="subtree"&&(()=>{let at=org.parentOrgId;while(at){if(at===g.orgId)return true;at=byId.get(at)?.parentOrgId}return false})())}
 const organizationSubject=prefixed("organization:",/^[\s\S]+$/);
 export const organizationStatusChangedKind:NotificationKindDefinition={
  kind:"organization.status_changed",
  subject:organizationSubject,
  parameters:value=>plainObject(value)&&onlyKeys(value,["status"])&&typeof value.status==="string"&&Object.hasOwn(labels,value.status),
- async render(rows,{recipient,subjects,authz}){const ids=[...new Set(rows.map(r=>organizationSubject(r.subjectReference)!))];const [organizations,live,grants]=await Promise.all([subjects.readOrganizations(ids),subjects.liveOrganizationIds(ids),authz.listGrantsForPrincipal(recipient)]);const byId=new Map(organizations.map(o=>[o.id,o])),lines=new Map<string,NotificationLine>();for(const row of rows){const id=organizationSubject(row.subjectReference)!,org=byId.get(id);if(!org||!live.has(id)||!visible(grants,org,byId))continue;const status=(row.parameters as {status:keyof typeof labels}).status;lines.set(row.id,{text:`${org.name} status changed to ${labels[status]}.`,href:`/workspace?${new URLSearchParams({org_id:id,role:"org-owner"})}`})}return lines}
+ async render(rows,{recipient,subjects,authz,language}){const ids=[...new Set(rows.map(r=>organizationSubject(r.subjectReference)!))];const [organizations,live,grants]=await Promise.all([subjects.readOrganizations(ids),subjects.liveOrganizationIds(ids),authz.listGrantsForPrincipal(recipient)]);const byId=new Map(organizations.map(o=>[o.id,o])),lines=new Map<string,NotificationLine>();for(const row of rows){const id=organizationSubject(row.subjectReference)!,org=byId.get(id);if(!org||!live.has(id)||!visible(grants,org,byId))continue;const status=(row.parameters as {status:keyof typeof labels}).status;lines.set(row.id,{text:language==="ar"?`تغيّرت حالة ${name(org.name)} إلى ${labelsAr[status]}.`:`${org.name} status changed to ${labels[status]}.`,href:`/workspace?${new URLSearchParams({org_id:id,role:"org-owner"})}`})}return lines}
 };
 const staffSubject=prefixed("staff_message:",UUID);
 export const staffMessageKind:NotificationKindDefinition={
  kind:"staff.message",
  subject:staffSubject,
  parameters:value=>plainObject(value)&&Object.keys(value).length===0,
- async render(rows,{recipient,subjects}){const ids=[...new Set(rows.map(r=>staffSubject(r.subjectReference)!))];const messages=subjects.readStaffMessages?await subjects.readStaffMessages(recipient,ids):[];const byId=new Map(messages.map(m=>[m.id,m])),lines=new Map<string,NotificationLine>();for(const row of rows){const message=byId.get(staffSubject(row.subjectReference)!);if(!message||!isStaffMessageKind(message.kind))continue;lines.set(row.id,renderStaffMessage(message.kind,message.body))}return lines}
+ async render(rows,{recipient,subjects,language}){const ids=[...new Set(rows.map(r=>staffSubject(r.subjectReference)!))];const messages=subjects.readStaffMessages?await subjects.readStaffMessages(recipient,ids):[];const byId=new Map(messages.map(m=>[m.id,m])),lines=new Map<string,NotificationLine>();for(const row of rows){const message=byId.get(staffSubject(row.subjectReference)!);if(!message||!isStaffMessageKind(message.kind))continue;lines.set(row.id,renderStaffMessage(message.kind,message.body,language))}return lines}
 };
 /** The person's hours history for one day (screen contract C-12). */
 export const workHistoryHref=(workDate:string)=>`/work/history/${encodeURIComponent(workDate)}`;
@@ -86,7 +93,7 @@ const workDecisionKind=(decision:"approved"|"rejected"):NotificationKindDefiniti
  kind:`work.session_${decision}`,
  subject:prefixed("work_session:",TOKEN),
  parameters:value=>plainObject(value)&&onlyKeys(value,["workDate"])&&isCalendarDate(value.workDate),
- async render(rows){return new Map(rows.map(row=>{const workDate=(row.parameters as {workDate:string}).workDate;return[row.id,{text:`Your hours for ${workDate} were ${decision}.`,href:workHistoryHref(workDate)}]}))}
+ async render(rows,{language}){return new Map(rows.map(row=>{const workDate=(row.parameters as {workDate:string}).workDate;return[row.id,{text:language==="ar"?(decision==="approved"?`تمت الموافقة على ساعاتك المسجلة في ${ltr(workDate)}.`:`تم رفض ساعاتك المسجلة في ${ltr(workDate)}.`):`Your hours for ${workDate} were ${decision}.`,href:workHistoryHref(workDate)}]}))}
 });
 export const workSessionApprovedKind=workDecisionKind("approved"),workSessionRejectedKind=workDecisionKind("rejected");
 const paymentSubject=prefixed("bank_confirmation:",/^[1-9][0-9]{0,18}$/);
@@ -97,7 +104,7 @@ export const transferPaidKind:NotificationKindDefinition={
  kind:"pay.transfer_paid",
  subject:paymentSubject,
  parameters:value=>plainObject(value)&&Object.keys(value).length===0,
- async render(rows,{recipient,subjects}){const ids=[...new Set(rows.map(r=>paymentSubject(r.subjectReference)!))];const payments=subjects.readTransferPayments?await subjects.readTransferPayments(recipient,ids):[];const byId=new Map(payments.map(p=>[p.id,p])),lines=new Map<string,NotificationLine>();for(const row of rows){const p=byId.get(paymentSubject(row.subjectReference)!);if(!p)continue;lines.set(row.id,{text:`${p.currency} ${p.amount} for ${p.storeName}, ${p.companyName} has been transferred to your bank account.`,href:PAY_HISTORY_HREF})}return lines}
+ async render(rows,{recipient,subjects,language}){const ids=[...new Set(rows.map(r=>paymentSubject(r.subjectReference)!))];const payments=subjects.readTransferPayments?await subjects.readTransferPayments(recipient,ids):[];const byId=new Map(payments.map(p=>[p.id,p])),lines=new Map<string,NotificationLine>();for(const row of rows){const p=byId.get(paymentSubject(row.subjectReference)!);if(!p)continue;lines.set(row.id,{text:language==="ar"?`تم تحويل ${ltr(`${p.currency} ${p.amount}`)} عن ${name(p.storeName)}، ${name(p.companyName)} إلى حسابك المصرفي.`:`${p.currency} ${p.amount} for ${p.storeName}, ${p.companyName} has been transferred to your bank account.`,href:PAY_HISTORY_HREF})}return lines}
 };
 const lineSubject=prefixed("pay_line:",/^[A-Za-z0-9._:-]{1,128}$/);
 /** A transfer whose payment was received (legacy candidate notification type 5, "New transfer initiated"): the line's amount, where it was earned. */
@@ -105,7 +112,7 @@ export const transferInitiatedKind:NotificationKindDefinition={
  kind:"pay.transfer_initiated",
  subject:lineSubject,
  parameters:value=>plainObject(value)&&Object.keys(value).length===0,
- async render(rows,{recipient,subjects}){const ids=[...new Set(rows.map(r=>lineSubject(r.subjectReference)!))];const found=subjects.readTransferLines?await subjects.readTransferLines(recipient,ids):[];const byId=new Map(found.map(p=>[p.id,p])),lines=new Map<string,NotificationLine>();for(const row of rows){const p=byId.get(lineSubject(row.subjectReference)!);if(!p)continue;lines.set(row.id,{text:`New transfer initiated: ${p.currency} ${p.amount} for ${p.storeName}, ${p.companyName}.`,href:PAY_HISTORY_HREF})}return lines}
+ async render(rows,{recipient,subjects,language}){const ids=[...new Set(rows.map(r=>lineSubject(r.subjectReference)!))];const found=subjects.readTransferLines?await subjects.readTransferLines(recipient,ids):[];const byId=new Map(found.map(p=>[p.id,p])),lines=new Map<string,NotificationLine>();for(const row of rows){const p=byId.get(lineSubject(row.subjectReference)!);if(!p)continue;lines.set(row.id,{text:language==="ar"?`تم بدء تحويل جديد: ${ltr(`${p.currency} ${p.amount}`)} عن ${name(p.storeName)}، ${name(p.companyName)}.`:`New transfer initiated: ${p.currency} ${p.amount} for ${p.storeName}, ${p.companyName}.`,href:PAY_HISTORY_HREF})}return lines}
 };
 const placementSubject=prefixed("work_assignment:",UUID);
 /** A new placement (legacy candidate notification type 1): where and from when, read from the placement as it is now. Opens the person's work page. */
@@ -113,7 +120,7 @@ export const workAssignedKind:NotificationKindDefinition={
  kind:"work.assigned",
  subject:placementSubject,
  parameters:value=>plainObject(value)&&Object.keys(value).length===0,
- async render(rows,{recipient,subjects}){const ids=[...new Set(rows.map(r=>placementSubject(r.subjectReference)!))];const placements=subjects.readPlacements?await subjects.readPlacements(recipient,ids):[];const byId=new Map(placements.map(p=>[p.id,p])),lines=new Map<string,NotificationLine>();for(const row of rows){const p=byId.get(placementSubject(row.subjectReference)!);if(!p)continue;lines.set(row.id,{text:`You were placed at ${p.storeName}, ${p.companyName}, starting ${p.startDate}.`,href:"/work"})}return lines}
+ async render(rows,{recipient,subjects,language}){const ids=[...new Set(rows.map(r=>placementSubject(r.subjectReference)!))];const placements=subjects.readPlacements?await subjects.readPlacements(recipient,ids):[];const byId=new Map(placements.map(p=>[p.id,p])),lines=new Map<string,NotificationLine>();for(const row of rows){const p=byId.get(placementSubject(row.subjectReference)!);if(!p)continue;lines.set(row.id,{text:language==="ar"?`تم تعيينك في ${name(p.storeName)}، ${name(p.companyName)}، ابتداءً من ${ltr(p.startDate)}.`:`You were placed at ${p.storeName}, ${p.companyName}, starting ${p.startDate}.`,href:"/work"})}return lines}
 };
 const recruitSubject=prefixed("recruit_outbox:",/^[1-9][0-9]{0,18}$/);
 const requestPath=(id:string)=>encodeURIComponent(id);
@@ -131,11 +138,25 @@ const RECRUIT_LINES:{readonly [E in RecruitEvent]:(e:StoredRecruitEvent)=>Notifi
  "request_application.accepted":e=>({text:`Your application for ${e.positionTitle} at ${e.companyName} was accepted.`,href:"/recruit/open-requests?applied=1"}),
  "request_application.rejected":e=>({text:`Your application for ${e.positionTitle} at ${e.companyName} was not taken forward.`,href:"/recruit/open-requests?applied=1"}),
 };
+/** The same lines in Arabic (legacy candidate ar.json wording where legacy had the event: txt_invited_for, shortlisted). */
+const RECRUIT_TEXT_AR:{readonly [E in RecruitEvent]:(e:StoredRecruitEvent)=>string}={
+ "invitation.sent":e=>`لقد تمت دعوتك للعمل مع ${name(e.companyName)} لوظيفة ${name(e.positionTitle)}.`,
+ "invitation.withdrawn":e=>`تم سحب دعوتك لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "invitation.accepted":e=>`تم قبول دعوة لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "invitation.declined":e=>`تم رفض دعوة لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "interview.scheduled":e=>`تمت جدولة مقابلتك لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "interview.cancelled":e=>`تم إلغاء مقابلتك لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "application.shortlisted":e=>`تهانينا، تم وضعك في القائمة المختصرة لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "application.rejected":e=>`لم يتم المضي قدمًا في طلبك لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "request_application.received":e=>`تقدّم شخص لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "request_application.accepted":e=>`تم قبول طلبك لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+ "request_application.rejected":e=>`لم يتم المضي قدمًا في طلبك لوظيفة ${name(e.positionTitle)} لدى ${name(e.companyName)}.`,
+};
 const recruitKind=(event:RecruitEvent):NotificationKindDefinition=>({
  kind:`recruit.${event}`,
  subject:recruitSubject,
  parameters:value=>plainObject(value)&&Object.keys(value).length===0,
- async render(rows,{recipient,subjects}){const ids=[...new Set(rows.map(r=>recruitSubject(r.subjectReference)!))];const events=subjects.readRecruitEvents?await subjects.readRecruitEvents(recipient,ids):[];const byId=new Map(events.map(e=>[e.id,e])),lines=new Map<string,NotificationLine>();for(const row of rows){const stored=byId.get(recruitSubject(row.subjectReference)!);if(!stored||stored.event!==event)continue;lines.set(row.id,RECRUIT_LINES[event](stored))}return lines}
+ async render(rows,{recipient,subjects,language}){const ids=[...new Set(rows.map(r=>recruitSubject(r.subjectReference)!))];const events=subjects.readRecruitEvents?await subjects.readRecruitEvents(recipient,ids):[];const byId=new Map(events.map(e=>[e.id,e])),lines=new Map<string,NotificationLine>();for(const row of rows){const stored=byId.get(recruitSubject(row.subjectReference)!);if(!stored||stored.event!==event)continue;{const line=RECRUIT_LINES[event](stored);lines.set(row.id,language==="ar"?{...line,text:RECRUIT_TEXT_AR[event](stored)}:line)}}return lines}
 });
 export const RECRUIT_KINDS=RECRUIT_EVENTS.map(recruitKind);
 export const NOTIFICATION_REGISTRY=new NotificationKindRegistry([organizationStatusChangedKind,staffMessageKind,workSessionApprovedKind,workSessionRejectedKind,workAssignedKind,transferPaidKind,transferInitiatedKind,...RECRUIT_KINDS]);
@@ -145,13 +166,13 @@ export async function recordNotification<K extends NotificationKind>(port:Notifi
 
 export class NotificationsService{
  constructor(private readonly events:NotificationEventStore,private readonly subjects:NotificationSubjectStore,private readonly authz:Pick<AuthzStore,"listGrantsForPrincipal">,readonly registry:NotificationKindRegistry=NOTIFICATION_REGISTRY){}
- /** One page of the person's feed. types narrows it to registered kinds; an unregistered type is a RangeError. */
- async list(recipient:string,page=1,types:readonly string[]=[]):Promise<NotificationPage>{
+ /** One page of the person's feed, in `language` (anything but `ar` is English). types narrows it to registered kinds; an unregistered type is a RangeError. */
+ async list(recipient:string,page=1,types:readonly string[]=[],language:FeedLanguage="en"):Promise<NotificationPage>{
   if(!Number.isSafeInteger(page)||page<1)throw new RangeError("page must be positive");
   const kinds=this.registry.types(types);if(!kinds)throw new RangeError("unknown notification type");
   const rows=(await this.events.list(recipient,25,(page-1)*25,kinds.length?kinds:undefined)).filter(r=>this.registry.accepts(r)&&(!kinds.length||kinds.includes(r.kind)));
   const groups=new Map<string,FeedRow[]>();for(const row of rows)groups.set(row.kind,[...groups.get(row.kind)??[],row]);
-  const context={recipient,subjects:this.subjects,authz:this.authz};
+  const context={recipient,subjects:this.subjects,authz:this.authz,language:language==="ar"?"ar" as const:"en" as const};
   const rendered=await Promise.all([...groups].map(([kind,group])=>this.registry.get(kind)!.render(group,context)));
   const lines=new Map(rendered.flatMap(m=>[...m]));
   const items=rows.flatMap((row):RenderedNotification[]=>{const line=lines.get(row.id);return line?[{id:row.id,text:line.text,href:line.href,createdAt:new Date(row.createdAt).toISOString(),read:row.readAt!==null}]:[]});

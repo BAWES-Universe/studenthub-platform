@@ -30,6 +30,7 @@ const TAG = `ar${randomUUID().slice(0, 8)}`;
 const WORD = `W${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
 const names = [
   "switch-to-arabic-390", "arabic-profile-1280", "edit-name-arabic-390", "back-to-english-1280",
+  "arabic-feed-390", "arabic-feed-1280",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -212,7 +213,15 @@ try {
     await logins.sessions.put({ id: session, personId: id });
     return { id, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
   };
-  const [noor, sara, lina, dana] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana")];
+  const [noor, sara, lina, dana, rana, huda] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana"), await persona("rana"), await persona("huda")];
+  /** Two hours decisions in the person's feed (kinds that read no other table), newest last. */
+  const feedFor = async (who) => {
+    for (const [kind, workDate] of [["work.session_approved", "2026-11-10"], ["work.session_rejected", "2026-11-11"]]) {
+      await pool.query("INSERT INTO notifications(recipient_principal_id,kind,subject_reference,parameters,dedupe_key) VALUES ($1,$2,$3,$4,$5)", [who.id, kind, `work_session:${TAG}-${workDate}`, JSON.stringify({ workDate }), `${TAG}-${who.id}-${kind}`]);
+    }
+  };
+  const unread = async (who) => (await pool.query("SELECT count(*)::int AS n FROM notifications WHERE recipient_principal_id = $1 AND read_at IS NULL", [who.id])).rows[0].n;
+  const FEED_AR = ["تم رفض ساعاتك المسجلة في \u20662026-11-11\u2069.", "تمت الموافقة على ساعاتك المسجلة في \u20662026-11-10\u2069."];
   /** A person's stored language, display name and count of profile.safe_write audit rows. */
   const stored = async (who) => ({
     language: (await pool.query("SELECT language FROM person_preferences WHERE principal_id = $1", [who.id])).rows[0]?.language ?? null,
@@ -328,6 +337,51 @@ try {
     assert.deepEqual(await bell(page), { text: "Notifications", label: "Notifications" }, "the English bell");
     const saved = await layout(page, "My profile", "back-to-english-1280");
     assert.deepEqual(await stored(dana), { language: "en", name: null, audits: 2 }, "the last language is English, two audit rows");
+    return saved;
+  });
+
+  await run("arabic-feed-390", async () => {
+    await feedFor(rana);
+    const context = await open(rana, 390);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page, status } = await visit(context, "/notifications");
+    assert.equal(status, 200, "the feed opens");
+    const saved = await layoutRtl(page, "الإشعارات.", "arabic-feed-390");
+    assert.equal(await page.title(), "الإشعارات · StudentHub", "the Arabic title");
+    assert.deepEqual(await page.locator("main ol li a").allInnerTexts(), FEED_AR, "each line in Arabic, newest first");
+    assert.deepEqual(await bell(page), { text: "الإشعارات 2", label: "الإشعارات (2 غير مقروءة)" }, "the Arabic bell with the unread count");
+    assert.equal(await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).count(), 2, "an Arabic mark read button per unread line");
+    assert.equal(await page.locator("main").getByText(/Mark read|Mark all read|Notifications/).count(), 0, "no English chrome is left");
+    // Marking one read, by keyboard: the page comes back in Arabic with one unread left.
+    await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).first().focus();
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 200, "the line is marked read");
+    assert.equal(new URL(page.url()).pathname, "/notifications", "back on the feed");
+    assert.deepEqual(await direction(page), RTL, "still Arabic");
+    assert.equal(await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).count(), 1, "one unread line is left");
+    assert.equal(await unread(rana), 1, "one row is stored read");
+    return saved;
+  });
+
+  await run("arabic-feed-1280", async () => {
+    await feedFor(huda);
+    const context = await open(huda, 1280);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page } = await visit(context, "/notifications");
+    const saved = await layoutRtl(page, "الإشعارات.", "arabic-feed-1280");
+    assert.deepEqual(await page.locator("main ol li a").allInnerTexts(), FEED_AR, "each line in Arabic");
+    assert.deepEqual(await page.locator("main ol li a").evaluateAll((links) => links.map((a) => a.getAttribute("href"))), ["/work/history/2026-11-11", "/work/history/2026-11-10"], "the same links as in English");
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "تحديد الكل كمقروء", exact: true }).click()), 200, "mark all read");
+    assert.deepEqual(await direction(page), RTL, "still Arabic");
+    assert.equal(await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).count(), 0, "nothing unread is left");
+    assert.equal(await unread(huda), 0, "every row is stored read");
+    assert.deepEqual(await bell(page), { text: "الإشعارات", label: "الإشعارات" }, "the bell has no count");
+    // The JSON feed follows the same language, with the same shape.
+    // (Read with the context's own cookies: the page's CSP rightly allows no fetch.)
+    const reply = await context.request.get(baseURL + "/notifications", { headers: { accept: "application/json" } });
+    const api = { status: reply.status(), body: await reply.json() };
+    assert.equal(api.status, 200);
+    assert.deepEqual(api.body.items.map((i) => i.text), FEED_AR, "the API's text is Arabic too");
+    assert.deepEqual(Object.keys(api.body).sort(), ["items", "page", "unreadCount"], "the API's shape is unchanged");
     return saved;
   });
 } catch (error) {

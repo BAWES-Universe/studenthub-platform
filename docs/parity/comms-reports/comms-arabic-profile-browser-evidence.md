@@ -9,18 +9,19 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
    - They press "Confirm change" and land back on `/profile`, now in Arabic.
    - They edit their display name at `/profile/edit/displayName`.
    - They switch back the same way, from the Arabic page.
+   - After switching to Arabic, they open their notifications feed at `/notifications` and mark lines read.
 2. **Revision:** `main` at the time of writing. CI runs it at the PR head.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `createGatewayServer(…, createRuntimeLoginFromEnv(env).application)`, with a random `SAFE_WRITE_SIGNING_KEY` for each run. It is served over HTTPS on `localhost` with the disposable certificate from `tools/browser-acceptance/prepare-tls.mjs`.
    - The CA is trusted only in a throwaway browser `HOME`. TLS verification stays on.
    - Sessions are written to `login_sessions` by `PostgresLoginStore.sessions.put`, and the browser carries them as the `__Host-studenthub_session` cookie.
    - **Database scope:** the run gets a database of its own (`helpers/isolated-import-database`, prefix `comms_arabic_browser_`). It is created on a loopback PostgreSQL server only (`tools/browser-acceptance/src/loopback-database.ts`, checked before the first connection), proven fresh, migrated, and dropped at the end. The drop is registered before the database is created, and the run records its database's exact name (`recordedRunDatabase`).
-   - **People:** four new people, one for each journey. Each starts in English with no profile row.
-   - **What is compared:** after each journey, the person's `person_preferences.language`, their `person_profiles.display_name`, and their count of `profile.safe_write` rows in `authorization_mutation_audit`.
+   - **People:** six new people, one for each journey. Each starts in English with no profile row.
+   - **What is compared:** after each journey, the person's `person_preferences.language`, their `person_profiles.display_name`, and their count of `profile.safe_write` rows in `authorization_mutation_audit`. In the feed journeys, it is the person's unread `notifications` rows. Each feed person gets two hours-decision rows (`work.session_approved` and `work.session_rejected`), which read no other table.
    - **Browser:** Chromium from the Playwright pin. The runner refuses any other build unless `COMMS_BROWSER_EXECUTABLE` names one for a local run. The evidence then records `pinnedChromium: false`.
-5. **Cases** (`tools/browser-acceptance/comms-arabic-profile.mjs`, 4):
+5. **Cases** (`tools/browser-acceptance/comms-arabic-profile.mjs`, 6):
    - **Layout:**
-     - The shared checks run on these pages: the Arabic profile (390 and 1280), the Arabic name form and its refusal (390), and the English profile after switching back (1280). The checks are:
+     - The shared checks run on these pages: the Arabic profile (390 and 1280), the Arabic name form and its refusal (390), the English profile after switching back (1280), and the Arabic feed (390 and 1280). The checks are:
        - the heading answers;
        - the page does not overflow sideways and keeps the shared page margin;
        - no word breaks across lines;
@@ -52,10 +53,30 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
      - From the Arabic profile, the review page is itself Arabic ("مراجعة تغيير اللغة", naming العربية and الإنجليزية).
      - Its "تأكيد التغيير" button returns the profile to English, left to right, with the English bell.
      - Stored: `en`, 2 audit rows.
+   - **`arabic-feed-390`:**
+     - The feed opens (200) in Arabic: right to left, with the title "الإشعارات · StudentHub" and the heading "الإشعارات.".
+     - Both lines are in Arabic, newest first: "تم رفض ساعاتك المسجلة في 2026-11-11." and "تمت الموافقة على ساعاتك المسجلة في 2026-11-10.". Each date sits in a left-to-right isolate.
+     - The bell reads "الإشعارات 2", labelled "الإشعارات (2 غير مقروءة)".
+     - There is one "تحديد كمقروء" button per unread line, and no English chrome is left.
+     - Pressing one by keyboard returns to the Arabic feed with one unread line left. One row is stored read.
+   - **`arabic-feed-1280`:**
+     - The same Arabic lines appear, with the same links as in English (`/work/history/<date>`).
+     - "تحديد الكل كمقروء" leaves nothing unread, both on the page and in storage. The bell then has no count.
+     - The JSON feed, read with the context's cookies, has the same Arabic text, and its shape (`items`, `page`, `unreadCount`) is unchanged.
 6. **Finding fixed by this check:**
    - The header's notifications link stayed in English, as text and label, on every Arabic page.
    - `addNotificationBell` in `apps/gateway/src/web-ui.ts` now reads the page's own `<html lang>`. An Arabic page gets "الإشعارات" and "(N غير مقروءة)". English pages are unchanged byte for byte, and the bell's position and count are unchanged. A new unit test, `NOTIFY_BELL_LANGUAGE` in `apps/gateway/test/web-ui.test.ts`, covers Arabic with and without unread items, English, and a body that only mentions `lang="ar"`.
    - **Negative check:** with the language fixed to English in the built `web-ui.js`, `switch-to-arabic-390` failed on "the bell is in Arabic too". With the fix, the run was 4/4.
+   - The notifications feed was English only: its chrome and every kind's line, for a person who chose Arabic. Legacy's candidate app showed these in Arabic (`src/assets/i18n/ar.json` in the legacy candidate app).
+     - The feed now follows the person's own language choice. It is read from their profile, as the profile and documents pages do (`createNotificationsHttp`'s `languageOf`, wired in `login-runtime.ts`). Anything but `ar`, or an unreadable preference, is English.
+     - Every kind has an Arabic line (`packages/notifications/src/notifications.ts`, `renderStaffMessage` in `packages/comms/src/staff-messages.ts`):
+       - Legacy wording is used where legacy had the event: hours approved and rejected, the invitation, and shortlisted.
+       - Names are first-strong isolates, and dates and amounts are left-to-right isolates.
+       - A staff message's own text is shown as staff wrote it.
+     - `renderNotifications(page, language)` gives Arabic chrome on `lang="ar" dir="rtl"`. English output is byte for byte what it was before.
+     - Unit tests: `COMMS_FEED_ARABIC` (every kind in both languages, the same links, English unchanged, anything but `ar` is English; in `notifications.test`, `notifications-http.test` and `web-ui.test`) and `COMMS_STAFF_ARABIC`.
+     - **Negative checks:** with the language dropped in the built service, or the Arabic page reverted to the English document, both feed cases failed. With the person's language ignored, or the English fallback broken, `notifications-http.test` failed.
+   - Each feed line's link was 20 pixels tall, below the 24-pixel tap size. A rule in the shared style sheet now makes it at least 24 pixels (`main.profile-main>ol>li.profile-card>a`). The E1 golden rows 36 and 37 (`/assets/studenthub.css`) are re-pinned, with a comment. The English feed runner still passes 13/13.
 7. **Observed, not changed:**
    - For a person with no stored language, the English review page reads "Language: Unavailable → Arabic", although the page itself is shown in English.
    - The civil ID page is English only, also when reached from the Arabic profile.
@@ -70,7 +91,8 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
    - A blocker or a cleanup failure makes the run invalid (`valid: false`). A browser context that fails to close counts as a cleanup failure. `tools/browser-acceptance/comms-close-control.mjs arabic-profile` proves it for this runner, as for the other comms runners.
 9. **Still needed:**
    - the other profile fields' forms in Arabic;
-   - the notifications feed, education and experience, and civil ID pages in Arabic;
+   - education and experience, and civil ID pages in Arabic;
+   - the feed's other kinds (organization, staff, placement, pay and recruit) in an Arabic browser run (their Arabic lines are unit-tested);
    - an Arabic reader's review of the wording;
    - the operator's sign-off.
 
