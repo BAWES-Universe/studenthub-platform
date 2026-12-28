@@ -62,3 +62,24 @@ insert with savepoints and 0.7 to 3.3 ms without; not analyzed, flat at about 0.
 
 The suite now pins the fix: rows read by sequential scans of `legacy_pay_history_transfers` during the run stay under
 20 per planned line (576,446 with the fix, against 160 M without it).
+
+## Rerun after legacy moves on (`M5_PAY_VOLUME_RERUN`)
+
+In a world of its own, the first run writes 5,293 transfers. Then legacy moves on: 500 new transfers, 20 stored
+transfers with a 1.000 bonus on one line, 10 candidates of stored transfers linked to new people, and 50 candidates
+linked for the first time. The second run, against the same oracle:
+
+- inserts 818 transfers: the new ones that plan, and 349 held transfers released by the new links;
+- finds 5,203 stored transfers unchanged and holds 90 as conflicts: the 20 changed amounts, plus every stored
+  transfer with a line of a moved candidate, since the line names a different person. The conflicts are exactly those;
+- leaves every stored transfer, child and line byte for byte as the first run wrote it;
+- reconciles with the conflicting transfers as `changed`, lines `changed` exactly where an amount or a person
+  changed (100), `amountDiffers` 20, and nothing missing or extra; exit 3, `incomplete`;
+- sends the same 26 fixed statements, plus 6 per new transfer and 1 per new child set, 2 per unchanged stored
+  transfer (digest read and link recheck) and 1 per conflict (digest read);
+- reads 23,626 rows by sequential scans of the transfers, against a bound of 10 per transfer plus 20 per new line,
+  with at least one transfer scan per new line counted, so the counts are known to be flushed.
+
+The second run takes about 3.8 s locally (diagnostic only). Hand mutants, all killed: the line digest ignoring the
+person; the stored digest not looked up; reconciliation not counting changed transfers; a conflict counted as
+unchanged.
