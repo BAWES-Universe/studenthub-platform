@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { M4_SOURCES, planM4, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
-import { ACCESS_DECISIONS_ENABLED, acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
+import { ACCESS_DECISIONS_ENABLED, accessSettled, acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
 import { DocumentPromotionError, type DocumentPromotionOutcome } from "../../../packages/private-documents/src/legacy-promotion.js";
 import type { LegacyObjectReader } from "../src/m2-document-check.js";
 import type { StagedDocument, StagingObjects } from "../src/m2-copy.js";
@@ -109,6 +109,9 @@ interface FakeDb {
   /** The write whose access the import step reconciled (0417), and a hook run once the activation has committed. */
   reconciled?: string;
   afterActivate?: () => void;
+  /** Hooks run when a write is stamped and when an activation starts (before it commits). */
+  onRecordWrite?: (status: string) => void;
+  beforeActivate?: () => void;
   /** Documents earlier runs promoted, as `promotedDocuments` reads them (M-7). */
   /** Earlier promotions; principalId defaults to PERSON, the person the accepted copy's pairs are linked to. */
   promotedDocs?: { principalId?: string; legacyId: string; kind: string; sha256: string }[];
@@ -271,10 +274,12 @@ function harness(opts: HarnessOptions = {}): Harness {
       if (status === "started") { db.lastWrite = { invocation, status }; return; }
       if (db.lastWrite?.invocation !== invocation || db.lastWrite.status !== "started") throw new Error("m4.lastWrite");
       db.lastWrite = { invocation, status };
+      db.onRecordWrite?.(status);
     },
     activateAccess: async (invocation) => {
       assert.equal(db.writer, me, "access is activated only by the lock holder");
       // Like 0417: only the latest write, once ok.
+      db.beforeActivate?.();
       if (db.lastWrite?.invocation !== invocation || db.lastWrite.status !== "ok" || db.reconciled !== invocation || db.activationFails) throw new Error("m4.accessActivation");
       db.activated = invocation;
       db.afterActivate?.();
@@ -755,6 +760,51 @@ test("ACCESS_HANDOFF_COMMITTED a failure after the activation commits leaves a p
     assert.equal(await main(["accessstatus"], bad.deps), 2, "a malformed write id is refused");
     for (const x of [s, later, again, bad]) cleanup(x);
   } finally { cleanup(h); }
+});
+
+test("ACCESS_HANDOFF_BOUNDARIES a write that stops at any receipt boundary leaves no ok receipt without an access state, and promote and dispose stay closed until accessstatus", async () => {
+  const expected = await planId();
+  // Each boundary: from that point on, every receipt write of the write fails, as if the process had ended there.
+  type Stop = "stamped ok" | "first ok receipt on disk" | "activation not committed" | "activation committed";
+  const stops: [Stop, string, boolean][] = [["stamped ok", "started", false], ["first ok receipt on disk", "pending", true],
+    ["activation not committed", "pending", false], ["activation committed", "pending", true]];
+  for (const [stop, onDisk, committed] of stops) {
+    const db = fakeDb();
+    const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+    const block = () => {
+      const temp = path.join(h.dir, "out", `${h.invocation}.write.receipt.json.${process.pid}.tmp`);
+      if (!existsSync(temp)) { mkdirSync(temp); writeFileSync(path.join(temp, "x"), ""); }
+    };
+    if (stop === "stamped ok") db.onRecordWrite = (status) => { if (status === "ok") block(); };
+    if (stop === "activation not committed") db.beforeActivate = () => { block(); throw new Error("m4.accessActivation"); };
+    if (stop === "activation committed") db.afterActivate = block;
+    // Right after the first ok receipt is written: every publish reads the clock first, so the stop is armed at the
+    // stamp and fires on the publish after the first one.
+    let publishes = -1;
+    if (stop === "first ok receipt on disk") db.onRecordWrite = (status) => { if (status === "ok") publishes = 0; };
+    const deps: CliDeps = { ...h.deps, now: () => { if (publishes >= 0 && ++publishes === 2) block(); return h.deps.now(); } };
+    try {
+      assert.equal(await main(["write"], deps), 1, `${stop}: the write exits 1`);
+      const r = h.receipt("write");
+      assert.deepEqual([r.status === "ok" ? r.access : r.status, db.activated === h.invocation], [onDisk, committed], `${stop}: on disk`);
+      assert.ok(r.status !== "ok" || r.access !== undefined, `${stop}: no ok receipt without an access state`);
+      assert.ok(!acceptWrite(r, h.invocation, expected, 0) || !accessSettled(r), `${stop}: not a settled, accepted write`);
+      const p = harness({ dir: h.dir, db, env: { M4_ACCEPTED_WRITE: h.invocation, M4_EXPECTED_PLAN: expected } });
+      assert.equal(await main(["promote"], p.deps), 2, `${stop}: promote refuses`);
+      assert.equal(p.receipt("promote").code, onDisk === "started" ? "acceptedWrite" : "accessUnreconciled", `${stop}: promote's reason`);
+      rmSync(path.join(h.dir, "out", `${h.invocation}.write.receipt.json.${process.pid}.tmp`), { recursive: true, force: true });
+      db.onRecordWrite = undefined; db.beforeActivate = undefined; db.afterActivate = undefined;
+      if (onDisk === "pending") {
+        const s = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+        assert.equal(await main(["accessstatus"], s.deps), 0, `${stop}: accessstatus reconciles`);
+        assert.equal(db.activated, h.invocation, `${stop}: activated`);
+        const settled = h.receipt("write");
+        assert.ok(accessSettled(settled) && acceptWrite(settled, h.invocation, expected, 0), `${stop}: settled only after reconciliation`);
+        cleanup(s);
+      }
+      cleanup(p);
+    } finally { cleanup(h); }
+  }
 });
 
 test("ACCESS_HANDOFF_ORDER a write publishes ok, then pending, then activated", async () => {

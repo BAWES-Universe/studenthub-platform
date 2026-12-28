@@ -1538,15 +1538,14 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     // `incomplete`, so neither dispose nor promote accepts it. Its stale ids stay in the report for the re-run.
     const status = !report.ok ? "refused_rows" : gone > 0 || left > 0 ? "incomplete" : "ok";
     await target.recordWrite(invocation, status);
-    publish(status);
     // The activation point (0417): only once the `ok` receipt is on disk does legacy access go live for this write,
-    // and the receipt is published again to say so. That receipt first says `pending`: from here until the
-    // `activated` receipt is on disk, a failure or a lost receipt means unknown until reconciled (`m4 accessstatus`
-    // reads the durable handoff row), never off and never a reason to replay the write.
+    // and the receipt is published again to say so. The first `ok` receipt already says `pending`, so no `ok` receipt
+    // on disk is ever without an access state: from here until the `activated` receipt is on disk, a failure or a
+    // lost receipt means unknown until reconciled (`m4 accessstatus` reads the durable handoff row), never off and
+    // never a reason to replay the write. Until then the receipt on disk is `started`, which nothing accepts.
+    if (status === "ok") { activating = true; access = "pending"; }
+    publish(status);
     if (status === "ok") {
-      activating = true;
-      access = "pending";
-      publish(status);
       await target.activateAccess(invocation);
       access = "activated";
       publish(status);
