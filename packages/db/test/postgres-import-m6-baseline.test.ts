@@ -232,7 +232,7 @@ const SECOND = {
 const WRITTEN = {
   "public.candidate_document_ids": 1, "public.candidate_document_object_reservations": 1, "public.candidate_document_partitions": 1, "public.candidate_document_slots": 1,
   "public.candidate_document_store_authority": 1, "public.catalogue_items": 3, "public.grants": 3, "public.legacy_account_links": 2,
-  "public.legacy_candidate_contacts": 2, "public.legacy_candidate_documents": 1, "public.legacy_candidate_snapshots": 2, "public.legacy_company_snapshots": 1,
+  "public.legacy_access_key": 1, "public.legacy_candidate_contacts": 2, "public.legacy_candidate_documents": 1, "public.legacy_candidate_snapshots": 2, "public.legacy_company_snapshots": 1,
   "public.legacy_contact_promotions": 2, "public.legacy_document_copy_checkpoints": 1, "public.legacy_document_promotions": 1, "public.legacy_id_maps": 7,
   "public.legacy_import_last_write": 1, "public.legacy_import_target": 1, "public.legacy_pay_history_lines": 1, "public.legacy_pay_history_transfers": 1,
   "public.organization_stores": 1, "public.organizations": 2, "public.person_civil_ids": 2, "public.person_profiles": 2,

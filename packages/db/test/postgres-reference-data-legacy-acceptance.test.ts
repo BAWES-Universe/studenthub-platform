@@ -76,7 +76,7 @@ function legacy(): Record<M4Table, Row[]> {
     ],
     area: [{ area_uuid: `${R}-a1`, area_name_en: `Salmiya ${R}`, area_created_at: null, area_updated_at: null }],
     company: [{ company_id: C, parent_company_id: null, deleted: 0, company_name: `Company ${R}` }],
-    store: none, contact: none, company_contact: none, contact_email: none, contact_phone: none, candidate: none,
+    store: none, store_manager: none, contact: none, company_contact: none, contact_email: none, contact_phone: none, candidate: none,
   } as Record<M4Table, Row[]>;
 }
 

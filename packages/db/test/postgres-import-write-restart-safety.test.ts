@@ -238,6 +238,7 @@ function m4Legacy(): Record<M4Table, Row[]> {
       { store_id: c + 1, company_id: c, brand_uuid: `${r}-b1`, mall_uuid: null, store_name: `Store B ${r}`, store_location: null, store_created_at: null, store_updated_at: null, deleted: 0 },
       { store_id: c + 2, company_id: c, brand_uuid: null, mall_uuid: null, store_name: `Store C ${r}`, store_location: null, store_created_at: null, store_updated_at: null, deleted: 0 },
     ],
+    store_manager: [],
     contact: [
       { contact_uuid: `${r}-p1`, contact_name: `Person ${r}`, contact_email: `p1-${r}@example.invalid`, deleted: 0 },
       { contact_uuid: `${r}-p2`, contact_name: `Member ${r}`, contact_email: `p2-${r}@example.invalid`, deleted: 0 },
@@ -262,7 +263,7 @@ const M4_VALUES = [`Country ${R}`, `Company ${R}`, `Branch ${R}`, `Store A ${R}`
 
 /** M-4's steps in run order. */
 const STEPS = ["catalogue.country", "catalogue.currency", "catalogue.bank", "catalogue.tag", "catalogue.brand", "catalogue.mall", "catalogue.university", "catalogue.area",
-  "company", "brand_company", "store", "company_contact", "candidate", "candidate_contact"];
+  "company", "brand_company", "store", "company_contact", "legacy_access", "candidate", "candidate_contact"];
 
 /** A fresh database of its own with the operator organization and the staging marker. */
 async function m4Seeded(t: TestContext, label: string): Promise<Db> {
@@ -371,7 +372,7 @@ test("WRITE_RESTART_PARTIAL m4 write: a store call that commits its first store 
   const r1 = first.receipt();
   assert.deepEqual([first.exit, r1.status, r1.code], [1, "failed", "m4.failed"], "an unmapped error prints the fixed code only");
   assert.deepEqual(r1.steps.map((s) => s.step), STEPS.slice(0, 10), "the confirmed steps, in order");
-  assert.deepEqual(r1.unconfirmed, ["store", "company_contact", "candidate", "candidate_contact"], "the first unconfirmed step may have committed in part");
+  assert.deepEqual(r1.unconfirmed, ["store", "company_contact", "legacy_access", "candidate", "candidate_contact"], "the first unconfirmed step may have committed in part");
   assert.equal(committed, 1);
   const { rows: stores } = await db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_id_maps WHERE legacy_table = 'store'");
   assert.deepEqual(stores, [{ n: 1 }], "exactly the one committed store is mapped");
@@ -412,7 +413,7 @@ test("WRITE_RESTART_KILLED m4 write: a writer session terminated while its store
   const r1 = first.receipt();
   assert.deepEqual([first.exit, r1.status, r1.code], [1, "failed", "m4.writerLost"]);
   assert.deepEqual(r1.steps.map((s) => s.step), STEPS.slice(0, 10));
-  assert.deepEqual(r1.unconfirmed, ["store", "company_contact", "candidate", "candidate_contact"]);
+  assert.deepEqual(r1.unconfirmed, ["store", "company_contact", "legacy_access", "candidate", "candidate_contact"]);
   const { rows } = await db.pool.query<{ maps: number; stores: number }>(`SELECT (SELECT count(*)::int FROM legacy_id_maps WHERE legacy_table = 'store') AS maps,
     (SELECT count(*)::int FROM organization_stores) AS stores`);
   assert.deepEqual(rows, [{ maps: 0, stores: 0 }], "the whole stores transaction died with the session: no store and no store map row");
@@ -424,7 +425,7 @@ test("WRITE_RESTART_KILLED m4 write: a writer session terminated while its store
   const touched = changedTables(beforeAll, await exact(db.pool));
   assert.deepEqual(Object.fromEntries(touched.map((n) => [n, skip[n] ?? []])), {
     "public.catalogue_currency_details": [], "public.catalogue_items": [], "public.company_contact_channels": [],
-    "public.company_contacts": [], "public.legacy_candidate_contacts": ["civil_number_ciphertext", "imported_at"],
+    "public.company_contacts": [], "public.legacy_access_key": [], "public.legacy_candidate_contacts": ["civil_number_ciphertext", "imported_at"],
     "public.legacy_candidate_snapshots": ["imported_at"], "public.legacy_company_snapshots": ["imported_at"], "public.legacy_id_maps": ["imported_at"],
     "public.legacy_import_target": ["civil_key_check", "civil_key_check_set_at", "set_at"], "public.organization_brands": ["linked_at"],
     "public.organization_stores": [], "public.organizations": [],
@@ -585,8 +586,8 @@ test("STAFF_RESTART_PARTIAL m4 staffwork: a sessions call that commits its first
 
   // Run 1: questions commit; the sessions store commits the first session as its own call, then the write fails.
   let committed: string[] = [];
-  const first = await cli.run({ wrap: (target) => ({ ...target, workImport: () => {
-    const store = target.workImport();
+  const first = await cli.run({ wrap: (target) => ({ ...target, workImport: (links) => {
+    const store = target.workImport(links);
     return override(store, { importStaffSessions: async (rows) => {
       const done = await store.importStaffSessions(rows.slice(0, 1));
       committed = rows.slice(0, 1).map((x) => x.legacyRef);
@@ -618,8 +619,8 @@ test("STAFF_RESTART_KILLED m4 staffwork: a writer session terminated while its a
   let killer: ReturnType<typeof terminateWriterWhenBlocked> | undefined;
   let first;
   try {
-    first = await cli.run({ wrap: (target) => ({ ...target, workImport: () => {
-      const store = target.workImport();
+    first = await cli.run({ wrap: (target) => ({ ...target, workImport: (links) => {
+      const store = target.workImport(links);
       return override(store, { importStandupAnswers: async (rows) => {
         await client.query("BEGIN");
         await client.query("SELECT 1 FROM work_standup_questions WHERE legacy_ref = $1 FOR UPDATE", [Q1]);

@@ -1,5 +1,5 @@
 /**
- * M-4 importer CLI: organizations, stores, contacts and catalogues from the refreshed legacy copy,
+ * M-4 importer CLI: organizations, stores, contacts, legacy access and catalogues from the refreshed legacy copy,
  * then M-1's approved profile snapshots (people) and their staged contact values (phone, handle,
  * civil ID sealed with the platform's civil ID key, verified address as an HMAC), in the same plan
  * and write.
@@ -16,6 +16,7 @@
  *   tools/legacy-import/m4 candidatework  (M-5: legacy candidates' placements, hours and decisions, see `candidateWorkRun`)
  *   tools/legacy-import/m4 payhistory  (M-5: legacy pay transfers into the legacy pay history read model, see `payHistoryRun`)
  *   tools/legacy-import/m4 recruit  (M-5: the recruit import chain, requests to checklist ticks, see `recruitRun`; dormant until its activation gates)
+ *   tools/legacy-import/m4 accessdecision  (dormant: refused.decisionUnpinned until a reviewed recorder design)
  *   tools/legacy-import/m4 dispose [--confirm]  (M-7: an operator disposition of an incomplete write's stale staged contacts, see `dispose`; dormant)
  * (a shell entry that clears the environment and starts Node on tools/legacy-import/m4-launch.mjs).
  * This module is not an entry point: run directly, it evaluates its imports but never calls `main`.
@@ -49,7 +50,7 @@
  * lock is not held across the filesystem write.
  *
  *   plan   Reads the legacy copy and maps every table. Writes nothing to the platform. Publishes
- *          the plan identity: a sha256 over the stated revision, the runtime digest,
+ *          the plan identity: a domain-separated HMAC-SHA256 over the stated revision, the runtime digest,
  *          the refresh read, the destination (M4_TARGET_ID, M4_OPERATOR_ORG_ID), the run's
  *          Kuwait date with the M-1 mapper revision, the rows read per legacy table, and every
  *          mapped row's legacy id and digest and every issue's rule, legacy id and column, so the
@@ -90,6 +91,9 @@
  *                          and verified-address HMACs; the plan identity binds those HMACs only
  * For doccheck only (the read-only legacy bucket credential: GetObject and ListBucket on that bucket):
  *   M4_LEGACY_BUCKET, M4_LEGACY_BUCKET_REGION, M4_LEGACY_BUCKET_ACCESS_KEY_ID, M4_LEGACY_BUCKET_SECRET_ACCESS_KEY
+ * For accessdecision: write settings except M4_EXPECTED_PLAN, and:
+ *   M4_ACCESS_DECISION, M4_ACCESS_VALUE  one decision key and its reviewed value
+ *   M4_ACCESS_DESK_URL, M4_ACCESS_LINEAR_ID  desk comment URL and Linear issue reference
  * For write only:
  *   M4_EXPECTED_PLAN       the plan identity from the reviewed plan receipt
  *   M4_DATABASE_URL        staging PostgreSQL
@@ -103,6 +107,7 @@ import { createHash, createHmac } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
+import { importLegacyAccess, readAccessPolicy, recordAccessDecision } from "@studenthub/db/import";
 import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, PostgresLegacyPayHistoryStore, personContactDigest } from "@studenthub/db/import";
 import { CivilIdVault, PROFILE_PARITY_REVISION } from "@studenthub/profile";
 import { ORGANIZATION_PARITY_REVISION } from "@studenthub/organizations";
@@ -187,6 +192,7 @@ export function m4Writers(pool: pg.Pool, actorRef: string, operatorOrgId: string
     brandLinks: (rows) => stores.importBrandLinks(rows),
     stores: (rows, now) => stores.importStores(rows, now),
     contacts: (rows, now) => contacts.importContacts(rows, now),
+    legacyAccess: (rows, invocation, policy, removed) => importLegacyAccess(pool, rows, invocation, policy, keys.digest, removed),
     people: (rows) => people.importPeople(rows),
     personContacts: (rows) => personContacts.importContacts(rows),
   };
@@ -202,7 +208,7 @@ export function receipt(report: M4Report): string[] {
   return report.steps.map((s) => {
     const rules = Object.entries(s.rules).map(([rule, n]) => `${rule}=${n}`).join(" ");
     const w = s.write;
-    const write = w ? ` inserted=${w.inserted} merged=${w.merged} adopted=${w.adopted} unchanged=${w.unchanged} conflicts=${w.conflicts.length} refused=${Object.values(w.refused).reduce((n, ids) => n + ids.length, 0)}` : "";
+    const write = w ? ` inserted=${w.inserted}${w.withdrawn === undefined ? "" : ` withdrawn=${w.withdrawn}`} merged=${w.merged} adopted=${w.adopted} unchanged=${w.unchanged} conflicts=${w.conflicts.length} refused=${Object.values(w.refused).reduce((n, ids) => n + ids.length, 0)}` : "";
     return `${s.step} legacy=${s.legacy} mapped=${s.mapped}${write}${rules ? ` ${rules}` : ""}`;
   });
 }
@@ -210,7 +216,7 @@ export function receipt(report: M4Report): string[] {
 export interface M4Receipt {
   readonly schemaVersion: 2;
   readonly invocation: string;
-  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose";
+  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose" | "accessdecision";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
   readonly at: string;
   /** Set once the run got as far as computing them. */
@@ -246,9 +252,12 @@ export interface M4Receipt {
    * report. `company_contact`: a company contact an earlier run imported whose legacy link is still there but is no
    * longer a contact (legacy now marks it a member, `allow_access` 1, or its access is unknown, null or any other
    * value), so this plan no longer writes it; a link legacy deleted is `vanished.company_contact` instead, never both.
+   * `legacy_access`: a source under a claimed or assigned record changed, so its grant must be reviewed.
    * Any makes the run incomplete (exit 3): the rows are kept and each needs an operator disposition.
    */
-  readonly stale?: Readonly<Record<"brand_company" | "candidate_contact" | "company_contact", number>>;
+  readonly stale?: Readonly<Record<"brand_company" | "candidate_contact" | "company_contact" | "legacy_access", number>>;
+  /** Effective at the start of this write. Planning never opens the target. */
+  readonly accessPolicy?: "offer" | "staffOnly";
   /** For a refused or failed run: the fixed code. */
   readonly code?: string;
   /** For `promote`: counts only, never a principal or legacy id. */
@@ -586,6 +595,7 @@ export interface WriteTarget {
   schemaReady(): Promise<boolean>;
   /** Whether the latest-write stamp (M4_LAST_WRITE_MIGRATION applied, its table present) is migrated; `write` needs it, `keycheck` does not. */
   lastWriteReady(): Promise<boolean>;
+  accessReady(): Promise<boolean>;
   /**
    * Whether this civil ID key opens the target's provisioned check value (migration 0656):
    * "missing" when none is provisioned, "mismatch" when the key does not open it.
@@ -600,6 +610,8 @@ export interface WriteTarget {
   claimWriter(): Promise<boolean>;
   /** Writers bound to the lock-holding session; only after claimWriter. */
   writers(): M4Writers;
+  accessPolicy(): Promise<"offer" | "staffOnly">;
+  recordDecision(decision: string, value: string, deskUrl: string, linearId: string): Promise<void>;
   /** Whether the promotion schema is migrated (M4_PROMOTE_REQUIRED_MIGRATION applied, its table present). */
   promotionReady(): Promise<boolean>;
   /**
@@ -661,8 +673,11 @@ export interface WriteTarget {
   staffWorkReady(): Promise<boolean>;
   /** Matches legacy staff addresses to principals by the one address key; ids and flags come back. */
   staffMatcher(): StaffMatcher;
-  /** The work lane's import store on the lock-holding session; only after claimWriter. */
-  workImport(): Pick<PostgresWorkImportStore, "importStandupQuestions" | "importStaffSessions" | "importStandupAnswers" | "importStaffHours" | "reconcileStaffImport"
+  /**
+   * The work lane's import store on the lock-holding session; only after claimWriter. `links` is the candidatework
+   * run's people map, rechecked per person inside each candidate write; the staff imports pass none.
+   */
+  workImport(links?: ReadonlyMap<string, string>): Pick<PostgresWorkImportStore, "importStandupQuestions" | "importStaffSessions" | "importStandupAnswers" | "importStaffHours" | "reconcileStaffImport"
     | "importPlacements" | "importSessions" | "importDecisions" | "reconcileCandidateImport" | "candidateSessionTotals">;
   /** Whether the work tables and import digests (0500 to 0504), the account links (0215) and the id maps (0650) are migrated. */
   candidateWorkReady(): Promise<boolean>;
@@ -712,6 +727,20 @@ export const OPERATOR_ADMIN_SQL = `SELECT count(*) = cardinality($1::text[]) AS 
     AND EXISTS (SELECT 1 FROM grants g WHERE g.principal_id = p.id AND g.org_id = $2 AND g.role = 'admin')`;
 /** The latest-write stamp (0665) that `write` sets and `promote` checks. */
 export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
+/**
+ * `m4 accessdecision` stays dormant (`refused.decisionUnpinned`) until a reviewed design says which
+ * authenticated operators may record D1, D2 and D3. Until then no claim policy other than staffOnly
+ * and no member role can be recorded, so no legacy grant is written.
+ */
+export const ACCESS_DECISIONS_ENABLED: boolean = false;
+
+export const M4_ACCESS_REQUIRED_MIGRATION = "0413_legacy_access";
+export const ACCESS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_REQUIRED_MIGRATION}')
+  AND to_regclass('public.legacy_access_current') IS NOT NULL
+  AND to_regclass('public.legacy_access_offers') IS NOT NULL
+  AND to_regclass('public.legacy_access_review') IS NOT NULL
+  AND to_regclass('public.legacy_access_key') IS NOT NULL
+  AND to_regclass('public.legacy_access_decisions') IS NOT NULL AS ready`;
 export const SCHEMA_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_candidate_snapshots') IS NOT NULL
   AND to_regclass('public.legacy_candidate_contacts') IS NOT NULL AS ready`;
@@ -901,6 +930,17 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     lastWriteReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(LAST_WRITE_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
+    accessReady: async () => {
+      try { return (await pool.query<{ ready: boolean }>(ACCESS_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
+    },
+    accessPolicy: async () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      return readAccessPolicy(writer);
+    },
+    recordDecision: async (decision, value, deskUrl, linearId) => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      await recordAccessDecision(writer, decision, value, deskUrl, linearId);
+    },
     civilKey: async (key) => {
       let check: Buffer | null | undefined;
       try { check = (await pool.query<{ check: Buffer | null }>("SELECT civil_key_check AS check FROM legacy_import_target")).rows[0]?.check; } catch { return "missing"; }
@@ -1072,9 +1112,9 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       const { rows } = await pool.query<{ legacy_id: string; store_id: string; org_id: string }>(STORE_MAP_SQL, [[...ids]]);
       return new Map<string, MappedStore>(rows.map((r) => [r.legacy_id, { storeId: r.store_id, orgId: r.org_id }]));
     },
-    workImport: () => {
+    workImport: (links) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      return new PostgresWorkImportStore(writer);
+      return new PostgresWorkImportStore(writer, links === undefined ? {} : { links });
     },
     payHistoryReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(PAY_HISTORY_READY_SQL, [M5_PAY_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
@@ -1175,6 +1215,8 @@ export interface CliDeps {
    */
   readonly halt?: (code: number) => void;
   readonly provenance: () => Provenance;
+  /** Whether `m4 accessdecision` may record (default ACCESS_DECISIONS_ENABLED, pinned off in code); tests inject true. Not an env setting. */
+  readonly accessDecisions?: boolean;
   /** The K-6 signers the promotion gate trusts (default K6_SIGNERS, pinned in code); tests inject their own. Not an env setting. */
   readonly k6Signers?: readonly string[];
   readonly now: () => Date;
@@ -1235,7 +1277,8 @@ class Refusal extends Error {}
 export async function main(argv: readonly string[], deps: CliDeps): Promise<number> {
   const { env } = deps;
   const mode = argv[0];
-  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose") { deps.error("m4: refused.usage"); return 2; }
+  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose" && mode !== "accessdecision") { deps.error("m4: refused.usage"); return 2; }
+  if (mode === "accessdecision" && argv.length !== 1) { deps.error("m4: refused.usage"); return 2; }
   // `dispose` takes one optional flag, --confirm, and nothing else.
   if (mode === "dispose" && (argv.length > 2 || (argv.length === 2 && argv[1] !== "--confirm"))) { deps.error("m4: refused.usage"); return 2; }
   const invocation = env.M4_INVOCATION ?? "";
@@ -1306,8 +1349,9 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const operator = env.M4_OPERATOR_ORG_ID ?? "";
     if (!UUID.test(targetId) || !ORG_ID.test(operator)) refuse("destination");
     const expected = env.M4_EXPECTED_PLAN ?? "";
-    if (mode === "write" && (!HEX64.test(expected) || !HEX64.test(env.M4_IMPORT_ACTOR ?? "") || !env.M4_DATABASE_URL)) refuse("writeConfig");
-    const keys = contactKeysFrom(env, mode);
+    if (mode === "write" && !HEX64.test(expected)) refuse("writeConfig");
+    if (mode !== "plan" && (!HEX64.test(env.M4_IMPORT_ACTOR ?? "") || !env.M4_DATABASE_URL)) refuse("writeConfig");
+    const keys = contactKeysFrom(env, mode === "plan" ? "plan" : "write");
     if (!keys) refuse("contactKeys");
     // The approved build, as the launcher verified it before loading this module: a clean checkout
     // at the stated revision whose installed runtime matches the digest CI pinned for that commit.
@@ -1315,6 +1359,31 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     if (!HEX64.test(artifact)) refuse("provenance");
     const built = deps.provenance();
     if (built.head !== revision || !built.clean || built.artifact !== artifact) refuse("provenance");
+
+    // The command records one reviewed decision and reads no mirror or plan.
+    // It shares every destination check and the one-writer session with `write`.
+    const claimWriteTarget = async (db: WriteTarget) => {
+      const marker = await db.marker();
+      if (marker?.environment !== "staging" || marker.targetId !== targetId) refuse("target");
+      if (!await db.hasOperator(operator)) refuse("operator");
+      if (!await db.schemaReady() || !await db.lastWriteReady() || !await db.accessReady()) refuse("schema");
+      if (await db.civilKey(keys!.civilId!) !== "ok") refuse("civilKey");
+      if (!await db.claimWriter()) refuse("writerBusy");
+    };
+    if (mode === "accessdecision") {
+      // Dormant: no D1, D2 or D3 is recorded until a reviewed design names who may record one (operator
+      // principals, a different D3 signer). Pinned in code, never an env setting; tests inject their own.
+      if (!(deps.accessDecisions ?? ACCESS_DECISIONS_ENABLED)) return refuse("decisionUnpinned");
+      const { M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value, M4_ACCESS_DESK_URL: deskUrl, M4_ACCESS_LINEAR_ID: linearId } = env;
+      if (!decision || !value || !deskUrl || !linearId) return refuse("decision");
+      bound = { revision, artifact, target: targetId, operator };
+      target = deps.target(env);
+      await claimWriteTarget(target);
+      await target.recordDecision(decision, value, deskUrl, linearId);
+      if (!await target.stillHeld()) throw new Error("m4.writerLost");
+      publish("ok");
+      return 0;
+    }
 
     lock = await deps.lock(lockPathFrom(env));
     if (!lock.held) refuse("locked");
@@ -1328,13 +1397,13 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     // One date for the whole run, taken once: a write on another Kuwait day computes another
     // identity and is refused as planMismatch, so it needs a fresh, reviewed plan.
     const today = kuwaitDay(deps.now().toISOString());
-    const plan = planM4(sources, today);
+    const plan = planM4(sources, today, keys!.digest);
     const identity = planIdentity(plan, { revision, artifact, refresh: refresh!, target: targetId, operator, today },
-      (row) => personContactDigest(keys!.digest, row));
+      (row) => personContactDigest(keys!.digest, row), keys!.digest);
     bound = { ...bound, today, plan: identity,
       contacts: contactSetDigest(plan.personContacts.contacts.map((r) => [r.legacyId, personContactDigest(keys!.digest, r)] as const)),
       digestKey: digestKeyFingerprint(keys!.digest) };
-    const planned = await runM4(sources, null, deps.now().toISOString(), undefined, plan);
+    const planned = await runM4(sources, null, deps.now().toISOString(), plan);
     if (!receiptSafe(planned)) throw new Error("m4.report.unsafe");
 
     if (mode === "plan") {
@@ -1348,20 +1417,16 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
 
     if (identity !== expected) refuse("planMismatch");
     target = deps.target(env);
-    const marker = await target.marker();
-    if (marker?.environment !== "staging" || marker.targetId !== targetId) refuse("target");
-    if (!await target.hasOperator(operator)) refuse("operator");
-    if (!await target.schemaReady() || !await target.lastWriteReady()) refuse("schema");
-    // The supplied civil ID key must open the target's provisioned check (the `keycheck` step),
-    // so a well-formed wrong key is refused before any write.
-    if (await target.civilKey(keys!.civilId!) !== "ok") refuse("civilKey");
-    if (!await target.claimWriter()) refuse("writerBusy");
+    await claimWriteTarget(target);
+    const policy = await target.accessPolicy();
+    bound = { ...bound, accessPolicy: policy };
     order = planned.steps.map((s) => s.step);
     // Before any step: this write is now the target's latest, so no earlier accepted write can be promoted.
     await target.recordWrite(invocation, "started");
     publish("started");
     writing = true;
-    const report = await runM4(sources, target.writers(), deps.now().toISOString(), (s) => confirmed.push(s), plan);
+    const { staleAccess, ...report } = await runM4(sources, { writers: target.writers(), invocation, policy },
+      deps.now().toISOString(), plan, (s) => confirmed.push(s));
     if (!receiptSafe(report)) throw new Error("m4.report.unsafe");
     // M-7 deletions: rows earlier runs imported that legacy no longer has, read from the id map on the writer
     // session. Nothing is deleted or changed; they are reported for disposition.
@@ -1380,17 +1445,20 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const contactsPlanned = new Set(plan.contacts.contacts.map((r) => r.legacyId));
     const stagedByPlan = new Set(plan.personContacts.contacts.map((r) => r.legacyId));
     const staleIds = {
+      legacy_access: [...staleAccess!].sort(),
       brand_company: [...new Set(mapped.filter((m) => m.legacyTable === "brand_company" && m.entity === "organization_brand" && !linked.has(m.legacyId)).map((m) => m.legacyId))].sort(),
       candidate_contact: (await target.stagedContactIds()).filter((id) => !stagedByPlan.has(id)),
       company_contact: [...new Set(mapped.filter((m) => m.legacyTable === contactMap.table && m.entity === contactMap.entity
         && !contactGone.has(m.legacyId) && !contactsPlanned.has(m.legacyId)).map((m) => m.legacyId))].sort(),
     };
     if (!Object.values(staleIds).every((ids) => ids.every((id) => /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)))) throw new Error("m4.report.unsafe");
-    stale = { brand_company: staleIds.brand_company.length, candidate_contact: staleIds.candidate_contact.length, company_contact: staleIds.company_contact.length };
-    const left = stale.brand_company + stale.candidate_contact + stale.company_contact;
+    stale = { legacy_access: staleIds.legacy_access.length, brand_company: staleIds.brand_company.length, candidate_contact: staleIds.candidate_contact.length, company_contact: staleIds.company_contact.length };
+    const left = stale.brand_company + stale.candidate_contact + stale.company_contact + stale.legacy_access;
     // The lock is checked once more immediately before the outcome is published.
     if (!await target.stillHeld()) throw new Error("m4.writerLost");
     writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound, vanished: vanishedIds, stale: staleIds });
+    // Refused rows win over every finding, held access included: a write with a conflict or a refusal is never
+    // `incomplete`, so neither dispose nor promote accepts it. Its stale ids stay in the report for the re-run.
     const status = !report.ok ? "refused_rows" : gone > 0 || left > 0 ? "incomplete" : "ok";
     await target.recordWrite(invocation, status);
     publish(status);
@@ -2280,11 +2348,11 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   // Recorded before the first write: a failure from here lists every table as unconfirmed.
   trackOrder(M5_CANDIDATE_TABLES);
   let outcome: CandidateWorkOutcome;
-  try { outcome = await runCandidateWork(target.workImport(), plan); } catch { return fail(await target.stillHeld() ? "m5.candidate.write" : "m4.writerLost"); }
+  try { outcome = await runCandidateWork(target.workImport(links), plan); } catch { return fail(await target.stillHeld() ? "m5.candidate.write" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");
   // Reads only: legacy day totals against the imported sessions now in force.
   let days: Awaited<ReturnType<typeof checkCandidateDays>>;
-  try { days = await checkCandidateDays(target.workImport(), plan, outcome.acceptedSessions); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
+  try { days = await checkCandidateDays(target.workImport(links), plan, outcome.acceptedSessions); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
   // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
   if (!await target.stillHeld()) return fail("m4.writerLost");
   // Legacy's hours, read independently of the planner from the same hour rows, against the imported sessions' totals
@@ -2582,6 +2650,9 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   // The run's evidence counts only while its people read still holds the links. Each write rechecked its person's link
   // in its own transaction (linkChanged), so a lost hold leaves no stale row; the private report above names any refusal.
   if (!await maps.peopleHeld()) return fail("recruit.linksLost");
+  // The people probe waits on its own session, so the writer is checked again at the receipt boundary: a writer lost
+  // during that wait fails the run, never an ok receipt. Fencing and the receipt file are still not one atomic step.
+  if (!await target.stillHeld()) return fail("m4.writerLost");
   bind(bound, counts);
   publish(outcome.complete ? "ok" : "incomplete");
   for (const k of RECRUIT_SLICES) {

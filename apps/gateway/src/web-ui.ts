@@ -48,6 +48,7 @@ export interface BrowserLoginApplication extends LoginApplication {
   readonly companies?: CompanyDirectoryPage;
   readonly people?: PeopleDirectoryPage;
   readonly access?: import("./access/admin-access.js").AccessPorts;
+  readonly legacyReview?: import("./access/legacy-access-queue.js").LegacyReviewPorts;
   readonly team?: import("./access/company-team.js").CompanyTeamPorts;
   readonly contacts?: import("./access/company-contacts.js").CompanyContactsPorts;
   readonly storeManager?: import("./access/store-manager.js").StoreManagerPorts;
