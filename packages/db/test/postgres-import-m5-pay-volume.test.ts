@@ -328,7 +328,8 @@ async function explain(client: pg.PoolClient | pg.Pool, text: string, values: un
   const walk = (n: PlanNode, sub: string | undefined) => {
     const inSub = n["Parent Relationship"] === "SubPlan" ? n["Subplan Name"] : sub;
     if (n["Relation Name"] || n["Index Name"]) scans.push(`${n["Node Type"]}${n["Relation Name"] ? ` on ${n["Relation Name"]}` : ""}${n["Index Name"] ? ` using ${n["Index Name"]}` : ""}`);
-    if (inSub && n["Actual Loops"] > 1 && n["Relation Name"]) perRow.push(`${inSub}: ${n["Relation Name"]} x${n["Actual Loops"]}`);
+    // Any node of a subplan that loops counts, a Result, Function Scan or CTE Scan as much as a table scan.
+    if (inSub && n["Actual Loops"] > 1) perRow.push(`${inSub}: ${n["Relation Name"] ?? n["Node Type"]} x${n["Actual Loops"]}`);
     for (const c of n.Plans ?? []) walk(c, inSub);
   };
   walk(top.Plan, undefined);
