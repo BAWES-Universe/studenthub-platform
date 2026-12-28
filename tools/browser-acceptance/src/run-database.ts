@@ -33,7 +33,7 @@ export function supervisedRunDatabase(env: NodeJS.ProcessEnv = process.env): [gi
  * steps in the evidence notes. A handover whose server was never bound (`server: null`) is never honoured
  * automatically.
  */
-export interface RunDatabaseRecord { readonly database: string; readonly createdAt: string; readonly dropped?: boolean; readonly handoff?: boolean; readonly server?: string | null; readonly owner?: string }
+export interface RunDatabaseRecord { readonly database: string; readonly createdAt: string; readonly dropped?: boolean; readonly handoff?: boolean; readonly server?: string | null; readonly owner?: string; readonly pending?: boolean }
 
 /** How a run's database ended. Only "none", "dropped", "dropped-late" and "verified-absent" prove nothing is left. */
 export type RunDatabaseSettlement =
@@ -205,34 +205,57 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
   const [given, supervisedCreated] = supervisedRunDatabase(env);
   const file = path.join(output, `run-database-${tag}.json`);
   let record: RunDatabaseRecord | undefined, dropped = false, handoff = false, pending: Promise<void> | undefined;
+  let intended: string | undefined; // the name this run published its intent to create, once its exclusive write succeeded
   const write = (value: RunDatabaseRecord) => {
     const temporary = `${file}.${process.pid}.tmp`;
     writeFileSync(temporary, JSON.stringify(value) + "\n", { flag: "wx" });
     renameSync(temporary, file);
   };
+  const binder = ({ server, owner }: FixtureBinding): void => {
+    if (!record) throw new Error("run database record: bindServer before the CREATE committed");
+    if (!SERVER.test(server)) throw new Error("run database record: bad server identity");
+    if (!/^[0-9a-f]{64}$/.test(owner)) throw new Error("run database record: bad owner secret");
+    if (record.server !== undefined) throw new Error("run database record: the server is already bound");
+    record = { ...record, server, owner };
+    write({ ...record, dropped });
+  };
   return {
     given,
     file,
+    /**
+     * Publishes the run's intent before its CREATE is sent: a new file (flag "wx") naming the database, with
+     * `pending: true`. A run killed while the CREATE's result is pending leaves this record, which reports that a
+     * database of exactly that name may exist and is not proved the run's. It is never a reason to drop anything:
+     * recovery acts only on records with `handoff: true`, and those only come from a run that committed and bound.
+     */
+    intent(name: string): void {
+      if (intended !== undefined || record) throw new Error("run database record: the intent is already published");
+      mkdirSync(output, { recursive: true });
+      writeFileSync(file, JSON.stringify({ database: name, createdAt: new Date().toISOString(), pending: true }) + "\n", { flag: "wx" });
+      intended = name; // only once the exclusive write succeeded is the file this run's
+    },
     onCreated(name: string): void {
       supervisedCreated?.(name);
       const candidate: RunDatabaseRecord = { database: name, createdAt: new Date().toISOString() };
-      mkdirSync(output, { recursive: true });
-      writeFileSync(file, JSON.stringify(candidate) + "\n", { flag: "wx" });
-      record = candidate; // only once the exclusive write succeeded is the file this run's
+      if (intended === undefined) {
+        mkdirSync(output, { recursive: true });
+        writeFileSync(file, JSON.stringify(candidate) + "\n", { flag: "wx" });
+      } else {
+        if (intended !== name) throw new Error("run database record: the created database is not the intended one");
+        write(candidate); // this run's own file, published before the CREATE: the commit replaces the intent
+      }
+      record = candidate; // only once this run's write succeeded is the file this run's
     },
     markDropped(): void { dropped = true; },
     /**
      * Records the identity of the server that created the run's database (fixtureServer, on the fixture's own pool),
      * right after the CREATE. Every later check and recovery compares against it; a record without it is never trusted.
      */
-    bindServer({ server, owner }: FixtureBinding): void {
-      if (!record) throw new Error("run database record: bindServer before the CREATE committed");
-      if (!SERVER.test(server)) throw new Error("run database record: bad server identity");
-      if (!/^[0-9a-f]{64}$/.test(owner)) throw new Error("run database record: bad owner secret");
-      if (record.server !== undefined) throw new Error("run database record: the server is already bound");
-      record = { ...record, server, owner };
-      write({ ...record, dropped });
-    },
+    bindServer(binding: FixtureBinding): void { binder(binding); },
+    /** isolatedImportDatabase's hooks: intent before the CREATE, binding right after it, the precondition before the drop. */
+    get hooks() { return { beforeCreate: (name: string) => this.intent(name), afterCreate: this.bindFixture, beforeDrop: this.beforeDrop }; },
+    /** Binds the fixture on its own pool (fixtureServer, then bindServer), for isolatedImportDatabase's `afterCreate`. */
+    bindFixture: async (pool: pg.Pool): Promise<void> => { binder(await fixtureServer(pool)); },
     get server(): string | undefined { return record?.server ?? undefined; },
     /**
      * The drop's precondition, for isolatedImportDatabase's `beforeDrop`: it runs on the drop's own admin session before

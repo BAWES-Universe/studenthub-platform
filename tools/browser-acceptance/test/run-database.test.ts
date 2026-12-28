@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { recordedRunDatabase } from "../src/run-database.js";
+import { honourHandedOverDatabases, recordedRunDatabase } from "../src/run-database.js";
 
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 
@@ -194,4 +194,32 @@ test("RUN_DATABASE_DROP_PRECONDITION the drop's session changes nothing unless t
 
   // Before the CREATE committed there is nothing of the run's to guard.
   await recordedRunDatabase(output, "p7", {}).beforeDrop(session(SERVER, MARK) as never);
+});
+
+test("RUN_DATABASE_INTENT the intent is published before the CREATE, only once, and the commit replaces it", () => {
+  const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
+  const record = recordedRunDatabase(output, "i1", {});
+  record.hooks.beforeCreate("comms_x_run_i1");
+  const pendingRecord = JSON.parse(readFileSync(record.file, "utf8"));
+  assert.deepEqual([pendingRecord.database, pendingRecord.pending], ["comms_x_run_i1", true], "a pending record names the database before the CREATE");
+  assert.throws(() => record.intent("comms_x_run_i1"), /already published/);
+  assert.throws(() => record.onCreated("comms_x_run_other"), /not the intended one/);
+  record.onCreated("comms_x_run_i1");
+  const committed = JSON.parse(readFileSync(record.file, "utf8"));
+  assert.equal(committed.pending, undefined, "the commit replaces the intent");
+  assert.equal(committed.database, "comms_x_run_i1");
+
+  // A file of that name already there (another writer): the intent fails, so the CREATE is never sent.
+  const taken = recordedRunDatabase(output, "i1", {});
+  assert.throws(() => taken.intent("comms_x_run_i1b"), /EEXIST/);
+  assert.equal(JSON.parse(readFileSync(record.file, "utf8")).database, "comms_x_run_i1", "and that file is left alone");
+});
+
+test("RUN_DATABASE_PENDING_NEVER_HONOURED a pending intent is evidence only: recovery never drops on it", async () => {
+  const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
+  const record = recordedRunDatabase(output, "i2", {});
+  record.intent("comms_x_run_i2");
+  // No server is reached: a pending record is skipped before any connection (an unroutable base would throw otherwise).
+  assert.deepEqual(await honourHandedOverDatabases(output, "postgres://u:p@127.0.0.1:1/db", "comms_x_"), []);
+  assert.equal(JSON.parse(readFileSync(record.file, "utf8")).pending, true, "the pending record is left as it is");
 });

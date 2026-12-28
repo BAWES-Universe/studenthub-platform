@@ -109,7 +109,7 @@ try {
   let db;
   // A supervisor (the close control) may hand over the exact database name, and asks for evidence once this run created it;
   // recordedRunDatabase passes both through.
-  const { recordedRunDatabase, databaseAbsent, honourHandedOverDatabases, fixtureServer } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
+  const { recordedRunDatabase, databaseAbsent, honourHandedOverDatabases } = await import("../../dist/tools/browser-acceptance/src/run-database.js");
   // The run records its database's exact name in a new file of its own in the output folder the moment its CREATE
   // commits, and marks it dropped once its own drop succeeds (tools/browser-acceptance/src/run-database.ts).
   const record = recordedRunDatabase(output, TAG);
@@ -119,10 +119,7 @@ try {
   if (!record.given) { const honoured = await honourHandedOverDatabases(output, base, "comms_arabic_browser_"); if (honoured.length) evidence.honouredHandoffs = honoured; }
   settleRunDatabase = () => record.settle(DROP_SETTLE_MS, (name, server) => databaseAbsent(base, name, server));
   cleanups.push(() => record.finish());
-  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, (name, server) => databaseAbsent(base, name, server))), "comms_arabic_browser_", record.given, record.onCreated, undefined, record.beforeDrop); } finally { console.log = log; }
-  // The server that created the run's database, read on the fixture's own connection: every later check and recovery
-  // compares against it (run-database.ts).
-  record.bindServer(await fixtureServer(db.pool));
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, (name, server) => databaseAbsent(base, name, server))), "comms_arabic_browser_", record.given, record.onCreated, undefined, record.hooks); } finally { console.log = log; }
   const pool = db.pool, authz = new PostgresAuthzStore(pool);
   const logins = new PostgresLoginStore({ connectionString: db.own(db.url) });
   cleanups.push(() => logins.close?.());

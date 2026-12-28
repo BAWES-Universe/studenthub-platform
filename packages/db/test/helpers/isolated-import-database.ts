@@ -32,12 +32,22 @@ export interface IsolatedImportDatabase {
  * Creates the database. Other suites that need a database of their own (for example the access acceptance journeys)
  * pass their own `prefix`, so the name says which suite made it. `cleanup` registers the drop with the caller's test (for example
  * `(fn) => t.after(fn)`) before the database is created, so nothing after the CREATE can leave it behind.
- * `beforeDrop` (optional): a precondition the drop runs on its own admin session, after it connects and before it ends
- * any backend or drops anything. If it throws, the drop changes nothing and rejects with that error. A caller that bound
- * its database to a server (tools/browser-acceptance/src/run-database.ts) uses it to recheck that binding on the very
- * session that would drop.
+ * `hooks` (optional), for a caller that binds its database to the server that created it
+ * (tools/browser-acceptance/src/run-database.ts recordedRunDatabase().hooks):
+ * - `beforeCreate(name)` runs before the CREATE is sent, so the caller can publish its intent to create that exact name.
+ *   If it throws, nothing is created.
+ * - `afterCreate(pool)` runs once the CREATE has committed and the pool is checked to reach the new, empty database,
+ *   before any migration, so a migration that fails afterwards still leaves the database bound.
+ * - `beforeDrop(session)` is a precondition the drop runs on its own admin session, after it connects and before it ends
+ *   any backend or drops anything. If it throws, the drop changes nothing and rejects with that error.
  */
-export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX, given?: string, onCreated?: (name: string) => void, adminApplicationName?: string, beforeDrop?: (session: pg.Client) => Promise<void>): Promise<IsolatedImportDatabase> {
+export interface IsolatedDatabaseHooks {
+  readonly beforeCreate?: (name: string) => void;
+  readonly afterCreate?: (pool: pg.Pool) => Promise<void>;
+  readonly beforeDrop?: (session: pg.Client) => Promise<void>;
+}
+
+export async function isolatedImportDatabase(base: string | undefined, label: string, cleanup: (drop: () => Promise<void>) => void, prefix = PREFIX, given?: string, onCreated?: (name: string) => void, adminApplicationName?: string, hooks: IsolatedDatabaseHooks = {}): Promise<IsolatedImportDatabase> {
   if (!base) throw new Error("DATABASE_URL is required to run the db suite");
   if (!/^[a-z0-9]{1,12}$/.test(label)) throw new Error("isolation: bad label");
   if (!/^[a-z][a-z0-9_]{0,23}_$/.test(prefix)) throw new Error("isolation: bad prefix");
@@ -75,7 +85,7 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
     const a = new pg.Client({ connectionString: at("postgres") });
     await a.connect();
     try {
-      if (beforeDrop) await beforeDrop(a); // nothing below runs unless the caller's precondition holds on this session
+      if (hooks.beforeDrop) await hooks.beforeDrop(a); // nothing below runs unless the caller's precondition holds on this session
       // pg-pool's end() resolves once its clients are told to end, not once their sessions are gone, so a pool the
       // suite just closed (a login store, a gateway runtime) can still hold a session here. Give those up to two
       // seconds to leave on their own: a session terminated while its client is still ending raises 57P01 on a pool
@@ -102,6 +112,7 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   try {
     await admin.connect();
     try {
+      hooks.beforeCreate?.(name); // the caller's intent is on record before the statement is sent
       await admin.query(`CREATE DATABASE "${name}"`);
       // `onCreated`: positive evidence for a supervisor that this run's CREATE committed, so the database is the run's.
       // It is called once, right after the commit and before anything else, the end() below included, can fail. A
@@ -117,6 +128,7 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   const { rows: [target] } = await pool.query<{ db: string; tables: number }>(
     "SELECT current_database() AS db, (SELECT count(*)::int FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')) AS tables");
   if (target?.db !== name || target.tables !== 0) throw new Error("isolation: the target is not the new, empty database");
+  if (hooks.afterCreate) await hooks.afterCreate(pool); // bound before any migration can fail
   await runMigrations(pool);
   // After migrating: no marker, nothing staged, nothing mapped, no snapshot.
   const { rows: [r] } = await pool.query<{ db: string; markers: number; contacts: number; maps: number; snapshots: number }>(

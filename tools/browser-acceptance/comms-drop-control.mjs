@@ -104,13 +104,53 @@ const records = (folder, prefix) => {
   return files.map((file) => ({ file, ...JSON.parse(readFileSync(path.join(folder, file), "utf8")) }))
     .filter((record) => typeof record.database === "string" && record.database.startsWith(`${prefix}run_`));
 };
+// The databases this control may drop, kept in memory and never read back from a folder: the decoys it created itself,
+// and the runs' databases it verified as theirs (adopt). A record in the artifacts folder is only a lead: nothing is
+// dropped because a file names it.
+const owned = new Set();
+const decoyFiles = new Set(); // the control's own decoy records, which adopt never treats as a run's
+const uncertain = new Set(); // decoys whose CREATE failed with an unknown outcome: reported if they exist, never dropped
+let realServer;
+const markOf = (secret) => `comms-browser-run sha256:${createHash("sha256").update(secret).digest("hex")}`;
+// Verifies the runs' records in `folder`: a record whose database exists on the server this control runs against
+// (identity rechecked on the same session) and carries the stamp that the record's secret hashes to was created by a
+// run of this control, so it joins `owned`. Anything else (pending, unbound, another server, another stamp) is left.
+const adopt = async (folder, prefix) => {
+  const leads = records(folder, prefix).filter((record) => !decoyFiles.has(record.file) && !owned.has(record.database));
+  if (!leads.length) return;
+  realServer ??= await serverIdentity(base);
+  const maintenance = new URL(base); maintenance.pathname = "/postgres";
+  const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  client.on("error", () => undefined);
+  await client.connect();
+  try {
+    for (const record of leads) {
+      if (record.pending === true || record.server !== realServer || typeof record.owner !== "string" || !/^[0-9a-f]{64}$/.test(record.owner)) continue;
+      const { rows: [identity] } = await client.query("SELECT system_identifier::text AS id FROM pg_control_system()");
+      if (identity?.id !== realServer) throw new Error(`adopting run databases: the session reaches server ${identity?.id}, not ${realServer}`);
+      const { rows: [stamp] } = await client.query("SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1", [record.database]);
+      if (stamp?.mark === markOf(record.owner)) owned.add(record.database);
+    }
+  } finally { await client.end().catch(() => undefined); }
+};
 const cleanupFor = (folder, prefix) => onceCleanup({
   processes: reap,
   database: async () => {
     // Every decoy setup still running settles first (each is bounded by its client's timeouts), so its database is
-    // recorded before the records are read.
+    // in `owned` (or `uncertain`) before anything is dropped.
     await Promise.allSettled([...decoysInFlight]);
-    for (const record of records(folder, prefix)) await dropRunDatabase(record.database);
+    let adoptFailure;
+    try { await adopt(folder, prefix); } catch (error) { adoptFailure = error; }
+    for (const database of owned) await dropRunDatabase(database);
+    if (adoptFailure) throw adoptFailure;
+    // A database a record names that is not proved this control's is reported, never dropped: a run killed while its
+    // CREATE was pending leaves a pending record, and that database's ownership is unresolved.
+    realServer ??= await serverIdentity(base);
+    const unresolved = [];
+    for (const database of new Set([...records(folder, prefix).map((record) => record.database), ...uncertain])) {
+      if (!owned.has(database) && !(await databaseAbsent(base, database, realServer))) unresolved.push(database);
+    }
+    if (unresolved.length) throw new Error(`unresolved ownership, left in place for investigation: ${unresolved.join(", ")}`);
   },
 }, 60_000);
 
@@ -146,7 +186,8 @@ const decoy = (folder, prefix, server, owner = "own") => {
     const secret = randomBytes(32).toString("hex"), recorded = owner === "own" ? secret : randomBytes(32).toString("hex");
     const record = { database, createdAt: new Date().toISOString(), dropped: false, handoff: true, ...(server === undefined ? {} : { server }), owner: recorded };
     const file = `run-database-decoy${randomBytes(4).toString("hex")}.json`;
-    writeFileSync(path.join(folder, file), JSON.stringify(record) + "\n", { flag: "wx" }); // recorded first, so the cleanup owns it
+    writeFileSync(path.join(folder, file), JSON.stringify(record) + "\n", { flag: "wx" }); // a decoy lead, never adopted
+    decoyFiles.add(file);
     const maintenance = new URL(base); maintenance.pathname = "/postgres";
     const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
     client.on("error", () => undefined);
@@ -157,7 +198,8 @@ const decoy = (folder, prefix, server, owner = "own") => {
         process.stdout.write(`Comms drop control: decoy setup stopped before its CREATE (${database})\n`);
         throw stoppingNow();
       }
-      await client.query(`CREATE DATABASE "${database}"`);
+      try { await client.query(`CREATE DATABASE "${database}"`); } catch (error) { if (error?.code !== "42P04") uncertain.add(database); throw error; }
+      owned.add(database); // created by this control: its own, so its cleanup drops it
       await client.query(`COMMENT ON DATABASE "${database}" IS 'comms-browser-run sha256:${createHash("sha256").update(secret).digest("hex")}'`);
     } finally { await client.end().catch(() => undefined); }
     return { database, file, text: readFileSync(path.join(folder, file), "utf8") };
@@ -176,7 +218,10 @@ const direct = async (name, folder, extra, preloaded) => {
   child.stdout.on("data", (chunk) => { log += chunk; });
   child.stderr.on("data", (chunk) => { log += chunk; });
   const closed = new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
-  const end = await superviseRun(closed, DEADLINE_MS, async () => { await reap(); return { processes: "ok", database: "ok" }; });
+  let end;
+  // Whatever happens to the run, the control then verifies which databases its records name are really the run's.
+  try { end = await superviseRun(closed, DEADLINE_MS, async () => { await reap(); return { processes: "ok", database: "left to the control's cleanup" }; }); }
+  finally { await adopt(folder, RUNNERS[name].prefix); }
   assert.equal(end.kind, "exited", `${name}: the direct run finished within ${DEADLINE_MS} ms`);
   assert.deepEqual(runProcesses(), [], `${name}: no process of the run is left once it exits`);
   return { status: end.status, log, evidence: JSON.parse(await readFile(path.join(folder, "evidence.json"), "utf8")) };
@@ -265,6 +310,37 @@ const control = async (name) => {
     assert.equal(after.length, 4, `${name}: four records, one per run`);
     assert.deepEqual(after.map((record) => record.dropped), [true, true, true, true], `${name}: every run's record now says dropped`);
     for (const record of after) assert.equal(await databaseAbsent(base, record.database, real), true, `${name}: ${record.database} is gone`);
+
+    // 5. teardown: the control's cleanup drops only what it created or verified, never a name because a record says so.
+    // In a folder of its own, two real databases the control did not adopt: one with a record bound to this server whose
+    // secret does not hash to its stamp, and one with only a pending intent (a run killed while its CREATE was pending).
+    // The cleanup must leave both in place and report their ownership as unresolved.
+    const probe = path.join(run, `${name}-teardown`);
+    await mkdir(probe);
+    const planted = [];
+    try {
+      const maintenance = new URL(base); maintenance.pathname = "/postgres";
+      const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+      client.on("error", () => undefined);
+      await client.connect();
+      try {
+        for (const kind of ["foreign", "pending"]) {
+          const database = `${prefix}run_${kind}_${randomBytes(6).toString("hex")}`;
+          planted.push(database);
+          await client.query(`CREATE DATABASE "${database}"`);
+          await client.query(`COMMENT ON DATABASE "${database}" IS '${markOf(randomBytes(32).toString("hex"))}'`);
+          const record = kind === "pending" ? { database, createdAt: new Date().toISOString(), pending: true } : { database, createdAt: new Date().toISOString(), dropped: false, server: real, owner: randomBytes(32).toString("hex") };
+          writeFileSync(path.join(probe, `run-database-${kind}.json`), JSON.stringify(record) + "\n", { flag: "wx" });
+        }
+      } finally { await client.end().catch(() => undefined); }
+      const report = await cleanupFor(probe, prefix)();
+      assert.equal(report.processes, "ok", `${name}: the teardown probe reaped nothing unexpected`);
+      assert.match(String(report.database), new RegExp(`unresolved ownership, left in place for investigation: ${planted[0]}, ${planted[1]}$`), `${name}: the teardown reports both databases it cannot prove its own`);
+      for (const database of planted) assert.equal(await databaseAbsent(base, database, real), false, `${name}: the teardown left ${database} in place`);
+    } finally {
+      // The probe's databases were made just above by this control, which drops exactly those names itself.
+      for (const database of planted) await dropRunDatabase(database);
+    }
   } catch (error) { failure = error; }
   const report = await cleanup();
   current = undefined;
