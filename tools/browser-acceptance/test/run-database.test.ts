@@ -223,3 +223,15 @@ test("RUN_DATABASE_PENDING_NEVER_HONOURED a pending intent is evidence only: rec
   assert.deepEqual(await honourHandedOverDatabases(output, "postgres://u:p@127.0.0.1:1/db", "comms_x_"), []);
   assert.equal(JSON.parse(readFileSync(record.file, "utf8")).pending, true, "the pending record is left as it is");
 });
+
+test("RUN_DATABASE_UNRESOLVED a published intent with no committed record settles as unresolved, never none, and drops nothing", async () => {
+  const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
+  const record = recordedRunDatabase(output, "u1", {});
+  record.intent("comms_x_run_u1");
+  let asked = 0;
+  const settled = await record.settle(100, async () => { asked++; return true; });
+  assert.deepEqual(settled, { state: "unresolved", database: "comms_x_run_u1", reason: "the CREATE's outcome is unknown; its pending record is left for investigation" });
+  assert.equal(asked, 0, "the catalog is not asked: an absence would prove nothing");
+  assert.equal(JSON.parse(readFileSync(record.file, "utf8")).pending, true, "the pending record stays as evidence");
+  assert.deepEqual(await recordedRunDatabase(output, "u2", {}).settle(100, async () => true), { state: "none" }, "with no intent there is nothing to report");
+});

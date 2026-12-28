@@ -72,6 +72,9 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
   // so the drop handed over below must leave it alone. Any other outcome of the CREATE, success or an uncertain failure
   // (a lost connection, a timeout), keeps the drop armed: the CREATE may have committed.
   let notOurs = false;
+  // Set just before the CREATE statement is sent. Until then nothing can have been created, so the drop only closes the
+  // pool: it never ends a backend of, or drops, a database of this name (a `given` name may be someone else's).
+  let sent = false;
   // Settles once the CREATE below has committed or failed; a drop called earlier waits for it, so it cannot run
   // DROP DATABASE IF EXISTS before a CREATE that then commits.
   let created!: () => void;
@@ -80,7 +83,7 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
     if (dropped) return;
     dropped = true;
     await creating;
-    if (notOurs) { await pool.end().catch(() => undefined); return; }
+    if (notOurs || !sent) { await pool.end().catch(() => undefined); return; }
     await pool.end().catch(() => undefined);
     const a = new pg.Client({ connectionString: at("postgres") });
     await a.connect();
@@ -113,6 +116,7 @@ export async function isolatedImportDatabase(base: string | undefined, label: st
     await admin.connect();
     try {
       hooks.beforeCreate?.(name); // the caller's intent is on record before the statement is sent
+      sent = true; // from here the CREATE may commit, whatever this client then hears
       await admin.query(`CREATE DATABASE "${name}"`);
       // `onCreated`: positive evidence for a supervisor that this run's CREATE committed, so the database is the run's.
       // It is called once, right after the commit and before anything else, the end() below included, can fail. A

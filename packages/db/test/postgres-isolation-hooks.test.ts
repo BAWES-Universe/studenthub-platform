@@ -58,3 +58,28 @@ test("ISOLATION_HOOKS_REFUSE an intent that cannot be published creates nothing;
   await assert.rejects(drop!(), /not proved ours/);
   assert.equal(await exists(unbound), true, "a refused precondition leaves the database in place");
 });
+
+test("ISOLATION_HOOKS_NOT_SENT a CREATE never sent drops nothing: an intent that fails leaves an existing given name and its sessions alone", async (t) => {
+  const existing = fresh();
+  await sql(`CREATE DATABASE "${existing}"`);
+  t.after(() => sql(`DROP DATABASE IF EXISTS "${existing}" WITH (FORCE)`));
+  await sql(`COMMENT ON DATABASE "${existing}" IS 'someone else''s'`);
+  // A session of the database's real owner, which a terminate would end.
+  const u = new globalThis.URL(URL!); u.pathname = `/${existing}`;
+  const holder = new pg.Client({ connectionString: u.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  holder.on("error", () => undefined);
+  await holder.connect();
+  t.after(() => holder.end().catch(() => undefined));
+  let drop: (() => Promise<void>) | undefined;
+  let precondition = 0;
+  await assert.rejects(quiet(() => isolatedImportDatabase(URL, "run", (d) => { drop = d; }, PREFIX, existing, undefined, undefined, {
+    beforeCreate: () => { throw Object.assign(new Error("EEXIST: the intent file is already there"), { code: "EEXIST" }); },
+    beforeDrop: async () => { precondition++; },
+  })), /EEXIST/);
+  await drop!();
+  assert.equal(precondition, 0, "the drop never opened its admin session");
+  assert.equal(await exists(existing), true, "the existing database is still there");
+  const [comment] = await sql<{ c: string | null }>("SELECT shobj_description(oid, 'pg_database') AS c FROM pg_database WHERE datname = $1", [existing]);
+  assert.equal(comment?.c, "someone else's", "and it is the same database");
+  assert.equal((await holder.query("SELECT 1 AS one")).rows[0]?.one, 1, "its owner's session was not ended");
+});

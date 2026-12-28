@@ -39,7 +39,8 @@ export interface RunDatabaseRecord { readonly database: string; readonly created
 export type RunDatabaseSettlement =
   | { state: "none" }
   | { state: "dropped" | "dropped-late" | "verified-absent"; database: string }
-  | { state: "handed-over"; database: string; reason: string };
+  | { state: "handed-over"; database: string; reason: string }
+  | { state: "unresolved"; database: string; reason: string };
 
 const NAME = /^[a-z][a-z0-9_]{0,62}$/;
 const SERVER = /^[0-9]{1,20}$/;
@@ -195,8 +196,8 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
  *   const record = recordedRunDatabase(output, TAG);
  *   cleanups.push(() => record.finish());
  *   const absent = (name, server) => databaseAbsent(base, name, server);
- *   db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, absent)), prefix, record.given, record.onCreated, undefined, record.beforeDrop);
- *   record.bindServer(await fixtureServer(db.pool));
+ *   db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, absent)), prefix, record.given, record.onCreated, undefined, record.hooks);
+ *   // record.hooks: the intent is published before the CREATE, and the binding made right after it, before migrations.
  *   // after the bounded cleanup, before the report:
  *   const settled = await record.settle(DROP_SETTLE_MS, absent);
  */
@@ -298,7 +299,10 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
      */
     async settle(waitMs: number, absent: (name: string, server: string | undefined) => Promise<boolean>): Promise<RunDatabaseSettlement> {
       if (!Number.isSafeInteger(waitMs) || waitMs <= 0) throw new Error("settle bound must be a positive whole number of milliseconds");
-      if (!record) return { state: "none" };
+      // A published intent with no committed record: the CREATE was sent (or about to be) and its outcome is unknown. The
+      // database may exist, and is not proved the run's, so the run reports it and its pending record stays as evidence;
+      // nothing is dropped on it.
+      if (!record) return intended === undefined ? { state: "none" } : { state: "unresolved", database: intended, reason: "the CREATE's outcome is unknown; its pending record is left for investigation" };
       const database = record.database;
       let outcome: RunDatabaseSettlement;
       if (dropped) outcome = { state: "dropped", database };

@@ -56,9 +56,10 @@ const chosen = process.argv.slice(2).length ? process.argv.slice(2) : ["list-exp
 for (const name of chosen) assert.ok(Object.hasOwn(RUNNERS, name), `unknown runner ${name}`);
 const DEADLINE_MS = 600_000;
 // A check of the control itself: COMMS_DROP_CONTROL_SIGNAL_AT=decoy-connect makes it send itself a SIGTERM the moment
-// the first decoy's connection opens, to prove a signal there leaves nothing behind.
+// the first decoy's connection opens, to prove a signal there leaves nothing behind. COMMS_DROP_CONTROL_SIGNAL_AT=
+// probe-created sends it right after the teardown probe's first CREATE commits, before its stamp is set.
 let SIGNAL_AT = process.env.COMMS_DROP_CONTROL_SIGNAL_AT;
-assert.ok(SIGNAL_AT === undefined || SIGNAL_AT === "decoy-connect", "COMMS_DROP_CONTROL_SIGNAL_AT is decoy-connect");
+assert.ok(SIGNAL_AT === undefined || SIGNAL_AT === "decoy-connect" || SIGNAL_AT === "probe-created", "COMMS_DROP_CONTROL_SIGNAL_AT is decoy-connect or probe-created");
 
 const root = process.cwd();
 const output = path.resolve(process.env.COMMS_DROP_CONTROL_ARTIFACTS || "artifacts/comms-drop-control");
@@ -69,8 +70,6 @@ assertLoopbackDatabase(base);
 const { freshRunDirectory } = await load("dist/tools/browser-acceptance/src/run-directory.js");
 const { databaseAbsent, serverIdentity } = await load("dist/tools/browser-acceptance/src/run-database.js");
 const { onceCleanup, superviseRun, cleanupFailed, describeCleanup } = await load("dist/tools/browser-acceptance/src/supervised-run.js");
-const { dropRunDatabase } = await load("packages/db/test/helpers/owned-run-database.mjs");
-process.env.DATABASE_URL = base; // the admin connection of dropRunDatabase (bounded on the client side)
 const run = await freshRunDirectory(output);
 const preload = pathToFileURL(path.join(root, "tools/browser-acceptance/controls/run-drop-delayed.mjs")).href;
 const token = randomBytes(8).toString("hex");
@@ -107,11 +106,37 @@ const records = (folder, prefix) => {
 // The databases this control may drop, kept in memory and never read back from a folder: the decoys it created itself,
 // and the runs' databases it verified as theirs (adopt). A record in the artifacts folder is only a lead: nothing is
 // dropped because a file names it.
-const owned = new Set();
+// name -> the stamp the database must carry when it is dropped (`null`: created by this control before its stamp was set).
+const owned = new Map();
 const decoyFiles = new Set(); // the control's own decoy records, which adopt never treats as a run's
-const uncertain = new Set(); // decoys whose CREATE failed with an unknown outcome: reported if they exist, never dropped
+const createdEver = new Set(); // every database this control's own CREATE committed, for the signal self-checks
+const uncertain = new Set(); // CREATEs of this control that failed with an unknown outcome: always reported, never dropped
 let realServer;
 const markOf = (secret) => `comms-browser-run sha256:${createHash("sha256").update(secret).digest("hex")}`;
+const maintenanceClient = () => {
+  const maintenance = new URL(base); maintenance.pathname = "/postgres";
+  const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
+  client.on("error", () => undefined);
+  return client;
+};
+// A verified drop: on one session, the server identity is rechecked and the database's stamp compared with the one
+// expected, and only then are its backends ended and it dropped, and its absence checked on that same session.
+// `expected` null accepts only a database this control created itself whose stamp was not set yet (no comment at all).
+const verifiedDrop = async (database, expected) => {
+  realServer ??= await serverIdentity(base);
+  const client = maintenanceClient();
+  await client.connect();
+  try {
+    const { rows: [identity] } = await client.query("SELECT system_identifier::text AS id FROM pg_control_system()");
+    if (identity?.id !== realServer) throw new Error(`dropping ${database}: the session reaches server ${identity?.id}, not ${realServer}`);
+    const { rows: [stamp] } = await client.query("SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1", [database]);
+    if (!stamp) return; // already gone on this server
+    if (stamp.mark !== expected) throw new Error(`dropping ${database}: its stamp is not the one this control holds, so it is left in place`);
+    await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", [database]);
+    await client.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`);
+    if ((await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [database])).rowCount) throw new Error(`dropping ${database}: it still exists after the drop`);
+  } finally { await client.end().catch(() => undefined); }
+};
 // Verifies the runs' records in `folder`: a record whose database exists on the server this control runs against
 // (identity rechecked on the same session) and carries the stamp that the record's secret hashes to was created by a
 // run of this control, so it joins `owned`. Anything else (pending, unbound, another server, another stamp) is left.
@@ -119,9 +144,7 @@ const adopt = async (folder, prefix) => {
   const leads = records(folder, prefix).filter((record) => !decoyFiles.has(record.file) && !owned.has(record.database));
   if (!leads.length) return;
   realServer ??= await serverIdentity(base);
-  const maintenance = new URL(base); maintenance.pathname = "/postgres";
-  const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
-  client.on("error", () => undefined);
+  const client = maintenanceClient();
   await client.connect();
   try {
     for (const record of leads) {
@@ -129,7 +152,7 @@ const adopt = async (folder, prefix) => {
       const { rows: [identity] } = await client.query("SELECT system_identifier::text AS id FROM pg_control_system()");
       if (identity?.id !== realServer) throw new Error(`adopting run databases: the session reaches server ${identity?.id}, not ${realServer}`);
       const { rows: [stamp] } = await client.query("SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1", [record.database]);
-      if (stamp?.mark === markOf(record.owner)) owned.add(record.database);
+      if (stamp?.mark === markOf(record.owner)) owned.set(record.database, stamp.mark);
     }
   } finally { await client.end().catch(() => undefined); }
 };
@@ -141,19 +164,23 @@ const cleanupFor = (folder, prefix) => onceCleanup({
     await Promise.allSettled([...decoysInFlight]);
     let adoptFailure;
     try { await adopt(folder, prefix); } catch (error) { adoptFailure = error; }
-    for (const database of owned) await dropRunDatabase(database);
+    const dropFailures = [];
+    for (const [database, expected] of owned) {
+      try { await verifiedDrop(database, expected); } catch (error) { dropFailures.push(String(error?.message ?? error).split("\n")[0]); }
+    }
     if (adoptFailure) throw adoptFailure;
+    if (dropFailures.length) throw new Error(dropFailures.join("; "));
     // A database a record names that is not proved this control's is reported, never dropped: a run killed while its
     // CREATE was pending leaves a pending record, and that database's ownership is unresolved.
     realServer ??= await serverIdentity(base);
-    // A pending intent stays unresolved whatever the catalog says: a CREATE still running on the server can commit after
-    // any catalog check, so its absence now proves nothing.
+    // A pending intent, and a CREATE of this control with an unknown outcome, stay unresolved whatever the catalog says:
+    // a CREATE still running on the server can commit after any catalog check, so its absence now proves nothing.
     const unresolved = [];
     const leads = records(folder, prefix);
     const pendingNames = new Set(leads.filter((record) => record.pending === true).map((record) => record.database));
     for (const database of new Set([...leads.map((record) => record.database), ...uncertain])) {
       if (owned.has(database)) continue;
-      if (pendingNames.has(database) || !(await databaseAbsent(base, database, realServer))) unresolved.push(database);
+      if (pendingNames.has(database) || uncertain.has(database) || !(await databaseAbsent(base, database, realServer))) unresolved.push(database);
     }
     if (unresolved.length) throw new Error(`unresolved ownership, left in place for investigation: ${unresolved.join(", ")}`);
   },
@@ -168,8 +195,15 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
     if (stopping) { process.stdout.write(`Comms drop control: ${signal} again, still cleaning up\n`); return; }
     stopping = true;
     process.stdout.write(`Comms drop control: ${signal}, stopping\n`);
-    (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then((report) => {
+    (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then(async (report) => {
       process.stdout.write(`Comms drop control: cleanup after ${signal}: ${describeCleanup(report)}\n`);
+      // Under a signal self-check, also prove it: every database this control created is gone before it exits.
+      if (process.env.COMMS_DROP_CONTROL_SIGNAL_AT && createdEver.size) {
+        realServer ??= await serverIdentity(base);
+        const left = [];
+        for (const database of createdEver) if (!(await databaseAbsent(base, database, realServer))) left.push(database);
+        if (left.length) { process.stdout.write(`Comms drop control: left behind after ${signal}: ${left.join(", ")}\n`); process.exit(1); }
+      }
       process.exit(cleanupFailed(report) ? 1 : code);
     });
   });
@@ -204,8 +238,10 @@ const decoy = (folder, prefix, server, owner = "own") => {
         throw stoppingNow();
       }
       try { await client.query(`CREATE DATABASE "${database}"`); } catch (error) { if (error?.code !== "42P04") uncertain.add(database); throw error; }
-      owned.add(database); // created by this control: its own, so its cleanup drops it
+      createdEver.add(database);
+      owned.set(database, null); // created by this control: its own, so its cleanup drops it (no stamp yet)
       await client.query(`COMMENT ON DATABASE "${database}" IS 'comms-browser-run sha256:${createHash("sha256").update(secret).digest("hex")}'`);
+      owned.set(database, markOf(secret)); // from now on it must carry its stamp to be dropped
     } finally { await client.end().catch(() => undefined); }
     return { database, file, text: readFileSync(path.join(folder, file), "utf8") };
   })();
@@ -323,34 +359,71 @@ const control = async (name) => {
     // whose database is absent right now: a CREATE still in flight could commit later, so it is reported too.
     const probe = path.join(run, `${name}-teardown`);
     await mkdir(probe);
-    const planted = [];
+    // The probe's own creations, kept apart from `owned` (the cleanup under test must not see them as the control's):
+    // name -> stamp once set (null before). A signal during the probe runs the probe's cleanup first: it waits for the
+    // setup to settle, and drops exactly its confirmed creations with a verified drop.
+    const planted = new Map(), plantedUncertain = new Set();
+    let probeCleaned;
+    const probeCleanup = () => (probeCleaned ??= (async () => {
+      await Promise.allSettled([probeSetup]);
+      const problems = [];
+      for (const [database, expected] of planted) {
+        try { await verifiedDrop(database, expected); } catch (error) { problems.push(String(error?.message ?? error).split("\n")[0]); }
+      }
+      for (const database of plantedUncertain) problems.push(`the probe's CREATE of ${database} has an unknown outcome`);
+      return problems;
+    })()); // once: the signal cleanup and the probe's own finally share it
+    const outer = current;
+    current = async () => {
+      const problems = await probeCleanup();
+      const report = await outer();
+      return problems.length ? { ...report, database: report.database === "ok" ? problems.join("; ") : `${report.database}; ${problems.join("; ")}` } : report;
+    };
+    let probeSetup;
     try {
-      const maintenance = new URL(base); maintenance.pathname = "/postgres";
-      const client = new pg.Client({ connectionString: maintenance.toString(), connectionTimeoutMillis: 10_000, query_timeout: 30_000 });
-      client.on("error", () => undefined);
-      await client.connect();
-      try {
-        for (const kind of ["foreign", "pending"]) {
-          const database = `${prefix}run_${kind}_${randomBytes(6).toString("hex")}`;
-          planted.push(database);
-          await client.query(`CREATE DATABASE "${database}"`);
-          await client.query(`COMMENT ON DATABASE "${database}" IS '${markOf(randomBytes(32).toString("hex"))}'`);
-          const record = kind === "pending" ? { database, createdAt: new Date().toISOString(), pending: true } : { database, createdAt: new Date().toISOString(), dropped: false, server: real, owner: randomBytes(32).toString("hex") };
-          writeFileSync(path.join(probe, `run-database-${kind}.json`), JSON.stringify(record) + "\n", { flag: "wx" });
-        }
-      } finally { await client.end().catch(() => undefined); }
+      probeSetup = (async () => {
+        const client = maintenanceClient();
+        await client.connect();
+        try {
+          for (const kind of ["foreign", "pending"]) {
+            if (stopping) throw stoppingNow();
+            const database = `${prefix}run_${kind}_${randomBytes(6).toString("hex")}`;
+            try { await client.query(`CREATE DATABASE "${database}"`); } catch (error) { if (error?.code !== "42P04") plantedUncertain.add(database); throw error; }
+            planted.set(database, null); createdEver.add(database);
+            if (SIGNAL_AT === "probe-created") { SIGNAL_AT = undefined; process.kill(process.pid, "SIGTERM"); for (let i = 0; i < 200 && !stopping; i++) await new Promise((resolve) => setTimeout(resolve, 10)); }
+            if (stopping) { process.stdout.write(`Comms drop control: teardown probe stopped after creating ${database}\n`); throw stoppingNow(); }
+            const mark = markOf(randomBytes(32).toString("hex"));
+            await client.query(`COMMENT ON DATABASE "${database}" IS '${mark}'`);
+            planted.set(database, mark);
+            const record = kind === "pending" ? { database, createdAt: new Date().toISOString(), pending: true } : { database, createdAt: new Date().toISOString(), dropped: false, server: real, owner: randomBytes(32).toString("hex") };
+            writeFileSync(path.join(probe, `run-database-${kind}.json`), JSON.stringify(record) + "\n", { flag: "wx" });
+          }
+        } finally { await client.end().catch(() => undefined); }
+      })();
+      await probeSetup;
+      const names = [...planted.keys()];
       const absentPending = `${prefix}run_pendingabsent_${randomBytes(6).toString("hex")}`;
       writeFileSync(path.join(probe, "run-database-pendingabsent.json"), JSON.stringify({ database: absentPending, createdAt: new Date().toISOString(), pending: true }) + "\n", { flag: "wx" });
-      const report = await cleanupFor(probe, prefix)();
+      // And a CREATE of this control whose outcome is unknown (a client-side timeout), whose name is absent right now.
+      const uncertainAbsent = `${prefix}run_uncertain_${randomBytes(6).toString("hex")}`;
+      uncertain.add(uncertainAbsent);
+      let report;
+      try { report = await cleanupFor(probe, prefix)(); } finally { uncertain.delete(uncertainAbsent); }
       assert.equal(report.processes, "ok", `${name}: the teardown probe reaped nothing unexpected`);
-      assert.match(String(report.database), new RegExp(`unresolved ownership, left in place for investigation: ${planted[0]}, ${planted[1]}, ${absentPending}$`), `${name}: the teardown reports both databases it cannot prove its own, and the pending intent whose database is absent`);
-      for (const database of planted) assert.equal(await databaseAbsent(base, database, real), false, `${name}: the teardown left ${database} in place`);
+      assert.match(String(report.database), new RegExp(`unresolved ownership, left in place for investigation: ${names[0]}, ${names[1]}, ${absentPending}, ${uncertainAbsent}$`), `${name}: the teardown reports both databases it cannot prove its own, the pending intent and the unknown CREATE whose databases are absent`);
+      // The verified drop itself refuses a database whose stamp is not the one it expects, and leaves it in place.
+      await assert.rejects(verifiedDrop(names[0], markOf(randomBytes(32).toString("hex"))), /its stamp is not the one this control holds/, `${name}: a verified drop refuses another stamp`);
+      for (const database of names) assert.equal(await databaseAbsent(base, database, real), false, `${name}: the teardown left ${database} in place`);
     } finally {
-      // The probe's databases were made just above by this control, which drops exactly those names itself.
-      for (const database of planted) await dropRunDatabase(database);
+      // The probe's databases were made just above by this control, which drops exactly those names itself (verified).
+      const problems = await probeCleanup();
+      current = outer;
+      if (problems.length) throw new Error(`${name}: the teardown probe's own cleanup: ${problems.join("; ")}`);
     }
   } catch (error) { failure = error; }
   const report = await cleanup();
+  // After a signal, the signal's cleanup reports and exits with the signal's code; this run's failure is only its echo.
+  if (stopping) await stopped();
   current = undefined;
   if (cleanupFailed(report)) throw new Error(`${name}: the control's cleanup failed (${describeCleanup(report)})${failure ? `; before it: ${String(failure?.message ?? failure).split("\n")[0]}` : ""}`);
   if (failure) throw failure;
