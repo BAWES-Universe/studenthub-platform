@@ -1448,7 +1448,13 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       if (last?.invocation === write && last.status === "ok") {
         const handoff = await target.accessHandoff();
         if (handoff.reconciled !== write) return refuse("accessNotReconciled");
-        if (handoff.activated !== write) await target.activateAccess(write);
+        // A new activation needs durable evidence that the write was accepted: its own ok receipt, checked above. The
+        // ok stamp alone is committed before any receipt, so without the receipt only an activation the handoff row
+        // already records is confirmed; none is started.
+        if (handoff.activated !== write) {
+          if (!prior) return refuse("accessWriteUnaccepted");
+          await target.activateAccess(write);
+        }
         access = "activated";
       } else access = "superseded";
       if (!await target.stillHeld()) throw new Error("m4.writerLost");

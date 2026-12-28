@@ -762,6 +762,42 @@ test("ACCESS_HANDOFF_COMMITTED a failure after the activation commits leaves a p
   } finally { cleanup(h); }
 });
 
+test("ACCESS_HANDOFF_EVIDENCE without the write's own ok receipt, accessstatus confirms an activation already recorded but never starts one", async () => {
+  const expected = await planId();
+  // Unactivated, and the write's receipt is gone: the ok stamp alone is no evidence the write was accepted.
+  const db = { ...fakeDb(), activationFails: true };
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    assert.equal(await main(["write"], h.deps), 1);
+    assert.deepEqual([db.lastWrite, db.reconciled, db.activated], [{ invocation: h.invocation, status: "ok" }, h.invocation, undefined]);
+    db.activationFails = false;
+    rmSync(path.join(h.dir, "out", `${h.invocation}.write.receipt.json`));
+    const s = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+    assert.equal(await main(["accessstatus"], s.deps), 2, "no new activation without the write's receipt");
+    assert.deepEqual([s.receipt("accessstatus").status, s.receipt("accessstatus").code], ["refused", "accessWriteUnaccepted"]);
+    assert.equal(db.activated, undefined, "access stays off");
+    assert.ok(!existsSync(path.join(h.dir, "out", `${h.invocation}.write.receipt.json`)), "and no write receipt is invented");
+    cleanup(s);
+  } finally { cleanup(h); }
+  // Activated, and the write's receipt is gone: accessstatus confirms the recorded activation and changes nothing.
+  const db2 = fakeDb();
+  const w = harness({ env: { M4_EXPECTED_PLAN: expected }, db: db2 });
+  try {
+    assert.equal(await main(["write"], w.deps), 0);
+    assert.equal(db2.activated, w.invocation);
+    rmSync(path.join(w.dir, "out", `${w.invocation}.write.receipt.json`));
+    let activations = 0;
+    const activate = db2.beforeActivate;
+    db2.beforeActivate = () => { activations++; activate?.(); };
+    const s = harness({ dir: w.dir, db: db2, env: { M4_ACCESS_WRITE: w.invocation } });
+    assert.equal(await main(["accessstatus"], s.deps), 0, "a recorded activation is confirmed");
+    assert.deepEqual([s.receipt("accessstatus").access, s.receipt("accessstatus").accessWrite, activations, db2.activated],
+      ["activated", w.invocation, 0, w.invocation], "confirmed from the handoff row, with no activation run");
+    assert.ok(s.out.includes(`m4 accessstatus write=${w.invocation} access=activated receipt=absent`));
+    cleanup(s);
+  } finally { cleanup(w); }
+});
+
 test("ACCESS_HANDOFF_BOUNDARIES a write that stops at any receipt boundary leaves no ok receipt without an access state, and promote and dispose stay closed until accessstatus", async () => {
   const expected = await planId();
   // Each boundary: from that point on, every receipt write of the write fails, as if the process had ended there.
