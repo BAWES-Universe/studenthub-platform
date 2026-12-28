@@ -138,6 +138,13 @@ test("a write target is schema-ready only once migration 0656 is recorded and th
     assert.equal(await older.accessReady(), false, "0414 without the offer expiry (0415) is insufficient");
     await old.query("INSERT INTO schema_migrations VALUES ('0415_legacy_access_offer_expiry')");
     assert.equal(await older.accessReady(), false, "a migration entry without its tables is insufficient");
+    // Every prerequisite table present, migrations recorded only through 0414: the required migration alone decides.
+    await old.query("DELETE FROM schema_migrations WHERE version = '0415_legacy_access_offer_expiry'");
+    for (const table of ["legacy_access_current", "legacy_access_offers", "legacy_access_review", "legacy_access_key", "legacy_access_decisions"])
+      await old.query(`CREATE TABLE ${table} (id text PRIMARY KEY)`);
+    assert.equal(await older.accessReady(), false, "every access table present but migrations only through 0414: not ready");
+    await old.query("INSERT INTO schema_migrations VALUES ('0415_legacy_access_offer_expiry')");
+    assert.equal(await older.accessReady(), true, "0415 recorded with every access table: ready");
   } finally {
     await older.close();
     await old.end();
