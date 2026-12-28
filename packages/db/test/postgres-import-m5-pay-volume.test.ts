@@ -287,6 +287,11 @@ test("M5_PAY_VOLUME_RUN at legacy volume the pay history run plans what an oracl
   // read model analyzed while empty, a cached generic plan scanned them all (160 M rows here). A few early scans while
   // the table is small are fine; a quadratic count is not.
   assert.ok(scans.transfers!.seqRows < 20 * expected.lines, `the transfers are not rescanned per line (${scans.transfers!.seqRows} rows read by sequential scans)`);
+  // The reconciliation reads every child once, grouped by transfer, not once per transfer: a correlated subquery
+  // scanned all children for each of the 5,293 transfers (2.9 M rows here). It is read at least once, and its
+  // sequential scans read a small multiple of the children, never children times transfers.
+  assert.ok(scans.children!.seq >= 1, `the children are read (${JSON.stringify(scans.children)})`);
+  assert.ok(scans.children!.seqRows <= 10 * expected.children, `the children are not rescanned per transfer (${scans.children!.seqRows} rows read by sequential scans)`);
   const { rows: [kids] } = await w.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_pay_history_children");
   assert.equal(kids!.n, expected.children, "every planned split transfer's child is stored under it");
 

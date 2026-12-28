@@ -62,3 +62,10 @@ insert with savepoints and 0.7 to 3.3 ms without; not analyzed, flat at about 0.
 
 The suite now pins the fix: rows read by sequential scans of `legacy_pay_history_transfers` during the run stay under
 20 per planned line (576,446 with the fix, against 160 M without it).
+
+## stored() children read (fixed in 8a956090)
+
+`stored()` built each transfer's children with a correlated subquery, which scanned every child once per transfer:
+5,295 sequential scans reading 2,884,685 rows at this volume, growing with transfers times children. The importer's
+8a956090 reads them once, grouped by transfer, in a LEFT JOIN: 3 scans, 545 rows. `M5_PAY_VOLUME_RUN` now pins it:
+the children are read at least once, and sequential scans of them read at most 10 rows per stored child.
