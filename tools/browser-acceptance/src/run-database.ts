@@ -164,6 +164,7 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
         // made on one session, and FORCE ends every other session first.
         const { rows: [stamp] } = await client.query<{ mark: string | null }>("SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1", [name]);
         if (stamp && stamp.mark !== mark) { elsewhere = true; return; }
+        if (!stamp) return; // already gone on its creating server: nothing to end or drop
         await client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", [name]);
         await client.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
         if ((await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [name])).rowCount) throw new Error("it still exists after the drop");
@@ -194,7 +195,7 @@ export async function honourHandedOverDatabases(output: string, base: string, pr
  *   const record = recordedRunDatabase(output, TAG);
  *   cleanups.push(() => record.finish());
  *   const absent = (name, server) => databaseAbsent(base, name, server);
- *   db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, absent)), prefix, record.given, record.onCreated);
+ *   db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, absent)), prefix, record.given, record.onCreated, undefined, record.beforeDrop);
  *   record.bindServer(await fixtureServer(db.pool));
  *   // after the bounded cleanup, before the report:
  *   const settled = await record.settle(DROP_SETTLE_MS, absent);
@@ -233,6 +234,19 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
       write({ ...record, dropped });
     },
     get server(): string | undefined { return record?.server ?? undefined; },
+    /**
+     * The drop's precondition, for isolatedImportDatabase's `beforeDrop`: it runs on the drop's own admin session before
+     * that session ends a backend or drops anything. Once the CREATE committed, the record's binding must be there, the
+     * session must reach the creating server, and the database must carry the creator's stamp (or be gone already).
+     * Otherwise it throws, so the drop changes nothing and the run hands its database over.
+     */
+    beforeDrop: async (session: pg.Client): Promise<void> => {
+      if (!record) return; // the CREATE never committed (or the record is not this run's): there is nothing of ours to guard
+      if (typeof record.server !== "string" || typeof record.owner !== "string") throw new Error("the drop: the run database's binding is missing, so nothing is dropped");
+      await sameServer(session, record.server, "the drop");
+      const { rows: [stamp] } = await session.query<{ mark: string | null }>("SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1", [record.database]);
+      if (stamp && stamp.mark !== ownerMark(record.owner)) throw new Error("the drop: the database does not carry this run's creator stamp, so nothing is dropped");
+    },
     get dropped(): boolean { return dropped; },
     /**
      * The cleanup step for the helper's drop. It starts the drop once and keeps its promise, so a bound that ends the

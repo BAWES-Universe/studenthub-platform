@@ -5,9 +5,9 @@
  * - CONTROL_DROP_MODE=slow|hang holds back the runner's own DROP DATABASE of a database starting with
  *   CONTROL_DROP_MATCH: slow sends it CONTROL_DROP_DELAY_MS late, hang never sends it.
  * - CONTROL_OTHER_SERVER=1 makes every connection to the maintenance database `postgres` look like another server, as an
- *   endpoint that changed after the fixture was created would: the identity query answers "1", a catalog lookup of a
- *   database starting with CONTROL_DROP_MATCH answers that it is gone, and the runner's own DROP DATABASE of such a
- *   database returns normally without reaching the real server (the name is absent "there"), so the fixture survives. The fixture's own pool (on its own database) is
+ *   endpoint that changed after the fixture was created would: the identity query answers "1", and a catalog lookup of a
+ *   database starting with CONTROL_DROP_MATCH answers that it is gone. Statements that change anything still reach the
+ *   real server, so a drop issued in spite of the changed identity really removes the fixture (and the control sees it). The fixture's own pool (on its own database) is
  *   left alone, so the identity bound at creation is the real one.
  * - CONTROL_QUERY_LOG=<file> appends one JSON line per identity query, backend termination or DROP DATABASE, naming the
  *   client it ran on (a serial number per pg.Client), so the control can see which connection did what.
@@ -37,7 +37,6 @@ pg.Client.prototype.query = function (text, ...rest) {
     if (IDENTITY.test(sql)) return Promise.resolve({ rows: [{ id: "1" }], rowCount: 1 });
     const values = Array.isArray(rest[0]) ? rest[0] : [];
     if (/FROM pg_database WHERE datname = \$1/.test(sql) && typeof values[0] === "string" && values[0].startsWith(match)) return Promise.resolve({ rows: [], rowCount: 0 });
-    if (sql.startsWith(statement)) return Promise.resolve({ rows: [], rowCount: 0 });
   }
   if (mode && sql.startsWith(statement)) {
     if (mode === "hang") return new Promise(() => {});

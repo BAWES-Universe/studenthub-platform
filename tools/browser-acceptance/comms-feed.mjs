@@ -123,7 +123,7 @@ try {
   if (!record.given) { const honoured = await honourHandedOverDatabases(output, base, "comms_feed_browser_"); if (honoured.length) evidence.honouredHandoffs = honoured; }
   settleRunDatabase = () => record.settle(DROP_SETTLE_MS, (name, server) => databaseAbsent(base, name, server));
   cleanups.push(() => record.finish());
-  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, (name, server) => databaseAbsent(base, name, server))), "comms_feed_browser_", record.given, record.onCreated); } finally { console.log = log; }
+  try { db = await isolatedImportDatabase(base, "run", (drop) => cleanups.push(record.dropStep(drop, (name, server) => databaseAbsent(base, name, server))), "comms_feed_browser_", record.given, record.onCreated, undefined, record.beforeDrop); } finally { console.log = log; }
   // The server that created the run's database, read on the fixture's own connection: every later check and recovery
   // compares against it (run-database.ts).
   record.bindServer(await fixtureServer(db.pool));

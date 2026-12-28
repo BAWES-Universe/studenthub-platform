@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import { recordedRunDatabase } from "../src/run-database.js";
 
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
@@ -146,4 +147,51 @@ test("RUN_DATABASE_SETTLE_NEEDS_PROOF a run never records its database dropped w
   assert.deepEqual(await none.settle(200, notAsked), { state: "none" }, "a run whose CREATE never committed has nothing to settle");
   await assert.rejects(none.settle(0, notAsked), /positive whole number/);
   assert.deepEqual(readdirSync(output).filter((file) => file.endsWith(".tmp")), [], "no temporary file is left");
+});
+
+test("RUN_DATABASE_DROP_PRECONDITION the drop's session changes nothing unless the recorded binding holds on it", async () => {
+  const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
+  const SERVER = "7720037829725451721", OWNER = "cd".repeat(32);
+  const MARK = `comms-browser-run sha256:${createHash("sha256").update(OWNER).digest("hex")}`;
+  // A stubbed driver session: it answers the identity and stamp reads, and records every statement it is sent.
+  const session = (server: string, mark: string | null | undefined) => {
+    const sent: string[] = [];
+    return {
+      sent,
+      query: async (text: string) => {
+        sent.push(text);
+        if (/system_identifier/.test(text)) return { rows: [{ id: server }], rowCount: 1 };
+        if (/shobj_description/.test(text)) return mark === undefined ? { rows: [], rowCount: 0 } : { rows: [{ mark }], rowCount: 1 };
+        throw new Error(`unexpected statement: ${text}`);
+      },
+    };
+  };
+  const mutates = (sent: string[]) => sent.filter((text) => /pg_terminate_backend|DROP DATABASE/.test(text));
+  const bound = (tag: string, bind = true) => {
+    const record = recordedRunDatabase(output, tag, {});
+    record.onCreated(`comms_x_run_${tag}`);
+    if (bind) record.bindServer({ server: SERVER, owner: OWNER });
+    return record;
+  };
+
+  const ok = session(SERVER, MARK);
+  await bound("p1").beforeDrop(ok as never);
+  assert.deepEqual(mutates(ok.sent), [], "the precondition itself only reads");
+  const gone = session(SERVER, undefined);
+  await bound("p2").beforeDrop(gone as never); // already gone on its creating server: the drop may go ahead (IF EXISTS)
+
+  const missing = session(SERVER, MARK);
+  await assert.rejects(bound("p3", false).beforeDrop(missing as never), /binding is missing/);
+  assert.deepEqual(missing.sent, [], "with no binding the session is sent nothing at all");
+  const moved = session("1", MARK);
+  await assert.rejects(bound("p4").beforeDrop(moved as never), /reaches server 1, not 7720037829725451721/);
+  assert.equal(moved.sent.length, 1, "on another server only the identity is read");
+  const forged = session(SERVER, "comms-browser-run sha256:" + "0".repeat(64));
+  await assert.rejects(bound("p5").beforeDrop(forged as never), /creator stamp/);
+  const unstamped = session(SERVER, null);
+  await assert.rejects(bound("p6").beforeDrop(unstamped as never), /creator stamp/);
+  for (const s of [missing, moved, forged, unstamped]) assert.deepEqual(mutates(s.sent), [], "a failed precondition never ends a backend or drops");
+
+  // Before the CREATE committed there is nothing of the run's to guard.
+  await recordedRunDatabase(output, "p7", {}).beforeDrop(session(SERVER, MARK) as never);
 });

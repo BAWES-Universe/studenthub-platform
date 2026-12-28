@@ -12,9 +12,9 @@
  *      says `handoff: true`, `dropped: false` and the server identity read on the fixture's own connection at creation.
  *      The database really is still there.
  *   3. moved (identity changed between phases), on the ordinary cleanup path with nothing held back: every later
- *      maintenance connection reaches "another server", where the helper's drop by name returns normally and the
- *      catalog says the database is gone, while the real fixture survives. The run must still hand it over: the check
- *      after its drop, and its catalog check, each recheck the creating server on their own connection.
+ *      maintenance connection reaches "another server" whose catalog says the database is gone. The drop's own session
+ *      rechecks the binding before it changes anything, so the run must issue no backend termination and no DROP for
+ *      its fixture (from a query log), hand it over, and leave it really still there.
  *   Then three decoys, real databases of the runner's prefix: one handed over on another server (identity changed), one
  *   with no server (identity missing), one whose secret does not hash to its stamp (no proof of creation). The catalog
  *   check refuses a missing or changed identity outright.
@@ -221,7 +221,13 @@ const control = async (name) => {
     // created, every maintenance connection reaches "another server": the helper's ordinary drop by name returns normally
     // there, and the catalog says the name is gone. Taking either as proof would leave the real fixture behind; the run
     // must recheck the creating server and hand its database over instead.
-    const moved = await handOver("moved-endpoint", { CONTROL_OTHER_SERVER: "1" });
+    const movedQueries = path.join(run, `${name}-moved-queries.jsonl`);
+    const moved = await handOver("moved-endpoint", { CONTROL_OTHER_SERVER: "1", CONTROL_QUERY_LOG: movedQueries });
+    // The precondition held the mutation back: the drop's own session checked the identity, and no backend was ended and
+    // nothing dropped for the fixture, on any connection of that run.
+    const movedLog = readFileSync(movedQueries, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.ok(movedLog.some((entry) => /system_identifier/.test(entry.sql) && entry.database === "postgres"), `${name}: the moved run's drop session read the server identity`);
+    assert.deepEqual(movedLog.filter((entry) => !/system_identifier/.test(entry.sql) && (entry.sql.includes(moved.database) || entry.values.includes(moved.database))), [], `${name}: the moved run never ended a backend of, or dropped, its fixture`);
     assert.match(moved.result.evidence.cleanupFailure, /reaches server 1, not [0-9]+, where the run database was created/, `${name}: the moved run says the catalog check reached another server`);
 
     // Identity missing or changed on the record: decoys that only a person may resolve.
