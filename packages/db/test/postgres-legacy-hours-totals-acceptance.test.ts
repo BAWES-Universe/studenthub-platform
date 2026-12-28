@@ -73,7 +73,7 @@ before(async () => {
     await pool.query("INSERT INTO legacy_id_maps(legacy_table,legacy_id,entity,platform_id,outcome,digest) VALUES ('store',$1,'store',$2,'imported',$3)", [legacy, id, "b".repeat(64)]);
     STORES.set(legacy, { storeId: id, orgId: org });
   }
-  outcome = await runCandidateWork(new PostgresWorkImportStore(pool), planCandidateWork(SOURCES, LINKS, STORES));
+  outcome = await runCandidateWork(new PostgresWorkImportStore(pool, { links: null }), planCandidateWork(SOURCES, LINKS, STORES));
   const accepted = new Set(outcome.acceptedSessions);
   held = Object.entries(outcome.refs.work_sessions.issues).flatMap(([code, refs]) => (refs ?? []).filter((r) => !accepted.has(r)).map((legacyRef) => ({ legacyRef, code })));
   // An hour logged in StudentHub itself, after the import: not legacy history, so never in these totals.

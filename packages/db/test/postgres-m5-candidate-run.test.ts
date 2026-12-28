@@ -37,7 +37,7 @@ async function linked(legacyCandidateId: string) {
 
 test("CAND_M5_PG_RUN the lookups and the run through the real store: placements, sessions, decisions, a re-run unchanged, an unlinked candidate skipped", async () => {
   const target = postgresTarget(URL, "a".repeat(64), "root", null);
-  const store = new PostgresWorkImportStore(pool);
+  const store = new PostgresWorkImportStore(pool, { links: null });
   try {
     // Legacy ids unique to this run: links and the store map are keyed by them database-wide.
     const base = Date.now() * 10;
