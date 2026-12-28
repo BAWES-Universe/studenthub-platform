@@ -372,7 +372,10 @@ export interface CandidateWorkOutcome {
   }>>;
   /** Every table strictly clean: nothing skipped, missing, extra or held. */
   readonly clean: boolean;
-  /** Nothing unexplained: no table has a missing, extra or held row. */
+  /**
+   * Nothing unexplained: no table has a missing, extra or held row, and the store refused no row `linkChanged` (a link
+   * that moved during the run makes the run's plan stale, so it never completes).
+   */
   readonly complete: boolean;
 }
 
@@ -497,5 +500,6 @@ export async function runCandidateWork(store: ImportStore, plan: CandidateWorkPl
   const people = new Set(plan.placements.filter((x) => !placementHeld.has(x.legacyRef)).map((x) => x.personId)).size;
   const acceptedSessions = sessionsToSend.map((x) => x.legacyRef).filter((r) => !notAccepted.has(r)).sort();
   return { tables, refs, people, acceptedSessions, clean: TABLES.every((t) => tables[t].clean),
-    complete: TABLES.every((t) => tables[t].missing === 0 && tables[t].extra === 0 && tables[t].held === 0 && tables[t].unaccounted === 0) };
+    complete: TABLES.every((t) => tables[t].missing === 0 && tables[t].extra === 0 && tables[t].held === 0 && tables[t].unaccounted === 0
+      && !results[t].refused.some((x) => x.code === "linkChanged")) };
 }

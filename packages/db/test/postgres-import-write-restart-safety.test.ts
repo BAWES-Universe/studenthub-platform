@@ -589,8 +589,8 @@ test("STAFF_RESTART_PARTIAL m4 staffwork: a sessions call that commits its first
 
   // Run 1: questions commit; the sessions store commits the first session as its own call, then the write fails.
   let committed: string[] = [];
-  const first = await cli.run({ wrap: (target) => ({ ...target, workImport: () => {
-    const store = target.workImport();
+  const first = await cli.run({ wrap: (target) => ({ ...target, workImport: (links) => {
+    const store = target.workImport(links);
     return override(store, { importStaffSessions: async (rows) => {
       const done = await store.importStaffSessions(rows.slice(0, 1));
       committed = rows.slice(0, 1).map((x) => x.legacyRef);
@@ -622,8 +622,8 @@ test("STAFF_RESTART_KILLED m4 staffwork: a writer session terminated while its a
   let killer: ReturnType<typeof terminateWriterWhenBlocked> | undefined;
   let first;
   try {
-    first = await cli.run({ wrap: (target) => ({ ...target, workImport: () => {
-      const store = target.workImport();
+    first = await cli.run({ wrap: (target) => ({ ...target, workImport: (links) => {
+      const store = target.workImport(links);
       return override(store, { importStandupAnswers: async (rows) => {
         await client.query("BEGIN");
         await client.query("SELECT 1 FROM work_standup_questions WHERE legacy_ref = $1 FOR UPDATE", [Q1]);

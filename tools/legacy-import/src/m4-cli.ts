@@ -680,8 +680,11 @@ export interface WriteTarget {
   staffWorkReady(): Promise<boolean>;
   /** Matches legacy staff addresses to principals by the one address key; ids and flags come back. */
   staffMatcher(): StaffMatcher;
-  /** The work lane's import store on the lock-holding session; only after claimWriter. */
-  workImport(): Pick<PostgresWorkImportStore, "importStandupQuestions" | "importStaffSessions" | "importStandupAnswers" | "importStaffHours" | "reconcileStaffImport"
+  /**
+   * The work lane's import store on the lock-holding session; only after claimWriter. `links` is the candidatework
+   * run's people map, rechecked per person inside each candidate write; the staff imports pass none.
+   */
+  workImport(links?: ReadonlyMap<string, string>): Pick<PostgresWorkImportStore, "importStandupQuestions" | "importStaffSessions" | "importStandupAnswers" | "importStaffHours" | "reconcileStaffImport"
     | "importPlacements" | "importSessions" | "importDecisions" | "reconcileCandidateImport" | "candidateSessionTotals">;
   /** Whether the work tables and import digests (0500 to 0504), the account links (0215) and the id maps (0650) are migrated. */
   candidateWorkReady(): Promise<boolean>;
@@ -1127,9 +1130,9 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       const { rows } = await pool.query<{ legacy_id: string; store_id: string; org_id: string }>(STORE_MAP_SQL, [[...ids]]);
       return new Map<string, MappedStore>(rows.map((r) => [r.legacy_id, { storeId: r.store_id, orgId: r.org_id }]));
     },
-    workImport: () => {
+    workImport: (links) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      return new PostgresWorkImportStore(writer);
+      return new PostgresWorkImportStore(writer, links === undefined ? {} : { links });
     },
     payHistoryReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(PAY_HISTORY_READY_SQL, [M5_PAY_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
@@ -2372,11 +2375,11 @@ async function candidateWorkRun(deps: CliDeps, revision: string, targetId: strin
   // Recorded before the first write: a failure from here lists every table as unconfirmed.
   trackOrder(M5_CANDIDATE_TABLES);
   let outcome: CandidateWorkOutcome;
-  try { outcome = await runCandidateWork(target.workImport(), plan); } catch { return fail(await target.stillHeld() ? "m5.candidate.write" : "m4.writerLost"); }
+  try { outcome = await runCandidateWork(target.workImport(links), plan); } catch { return fail(await target.stillHeld() ? "m5.candidate.write" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");
   // Reads only: legacy day totals against the imported sessions now in force.
   let days: Awaited<ReturnType<typeof checkCandidateDays>>;
-  try { days = await checkCandidateDays(target.workImport(), plan, outcome.acceptedSessions); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
+  try { days = await checkCandidateDays(target.workImport(links), plan, outcome.acceptedSessions); } catch { return fail(await target.stillHeld() ? "m5.candidate.days" : "m4.writerLost"); }
   // The read-back is part of this invocation's evidence: it counts only while this run still holds the writer.
   if (!await target.stillHeld()) return fail("m4.writerLost");
   // Legacy's hours, read independently of the planner from the same hour rows, against the imported sessions' totals
@@ -2674,6 +2677,9 @@ async function recruitRun(deps: CliDeps, revision: string, targetId: string,
   // The run's evidence counts only while its people read still holds the links. Each write rechecked its person's link
   // in its own transaction (linkChanged), so a lost hold leaves no stale row; the private report above names any refusal.
   if (!await maps.peopleHeld()) return fail("recruit.linksLost");
+  // The people probe waits on its own session, so the writer is checked again at the receipt boundary: a writer lost
+  // during that wait fails the run, never an ok receipt. Fencing and the receipt file are still not one atomic step.
+  if (!await target.stillHeld()) return fail("m4.writerLost");
   bind(bound, counts);
   publish(outcome.complete ? "ok" : "incomplete");
   for (const k of RECRUIT_SLICES) {
