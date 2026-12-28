@@ -122,6 +122,8 @@ const RANDOMIZED: Record<string, string[]> = {
   "public.legacy_import_target": ["civil_key_check", "civil_key_check_set_at"],
   // The latest write's invocation (0665): each database's own accepted write; its status stays in the comparison.
   "public.legacy_import_last_write": ["invocation"],
+  // The legacy access handoff (0417) names the same invocation, and when it was reconciled and activated.
+  "public.legacy_access_handoff": ["reconciled_invocation", "reconciled_at", "activated_invocation", "activated_at"],
   "public.person_civil_ids": ["number_ciphertext"],
   "public.person_profiles": ["phone_written_at", "profile_handle_written_at"],
 };
