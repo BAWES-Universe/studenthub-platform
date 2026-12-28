@@ -6,7 +6,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import pg from "pg";
 import { runMigrations } from "@studenthub/db";
-import { main, m4Writers, M4_LAST_WRITE_MIGRATION, M4_REQUIRED_MIGRATION, postgresTarget, WRITER_LOCK_SQL, WRITER_SESSION_LIMITS_SQL, WriterSessionPool, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { main, m4Writers, M4_ACCESS_HANDOFF_MIGRATION, M4_LAST_WRITE_MIGRATION, M4_REQUIRED_MIGRATION, postgresTarget, WRITER_LOCK_SQL, WRITER_SESSION_LIMITS_SQL, WriterSessionPool, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { CivilIdVault } from "../../profile/src/index.js";
 import { legacyCivilIdRef } from "@studenthub/db/import";
 import { M4_SOURCES, runM4, planM4, type M4Sources, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
@@ -138,6 +138,17 @@ test("a write target is schema-ready only once migration 0656 is recorded and th
     assert.equal(await older.accessReady(), false, "0414 without the offer expiry (0415) is insufficient");
     await old.query("INSERT INTO schema_migrations VALUES ('0415_legacy_access_offer_expiry')");
     assert.equal(await older.accessReady(), false, "a migration entry without its tables is insufficient");
+    // Every prerequisite table present, migrations recorded only through 0414: the required migration alone decides.
+    await old.query("DELETE FROM schema_migrations WHERE version = '0415_legacy_access_offer_expiry'");
+    for (const table of ["legacy_access_current", "legacy_access_offers", "legacy_access_review", "legacy_access_key", "legacy_access_decisions"])
+      await old.query(`CREATE TABLE ${table} (id text PRIMARY KEY)`);
+    assert.equal(await older.accessReady(), false, "every access table present but migrations only through 0414: not ready");
+    await old.query("INSERT INTO schema_migrations VALUES ('0415_legacy_access_offer_expiry')");
+    assert.equal(await older.accessReady(), false, "0415 recorded with every access table, but without the handoff (0417): not ready");
+    await old.query("CREATE TABLE legacy_access_handoff (singleton boolean PRIMARY KEY)");
+    assert.equal(await older.accessReady(), false, "the handoff table without its migration entry: not ready");
+    await old.query(`INSERT INTO schema_migrations VALUES ('${M4_ACCESS_HANDOFF_MIGRATION}')`);
+    assert.equal(await older.accessReady(), true, "0415 and 0417 recorded with every access table: ready");
   } finally {
     await older.close();
     await old.end();
