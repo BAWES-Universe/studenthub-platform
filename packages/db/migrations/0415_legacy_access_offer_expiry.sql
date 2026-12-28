@@ -9,3 +9,20 @@ ALTER TABLE legacy_access_offers
 ALTER TABLE legacy_access_review DROP CONSTRAINT legacy_access_review_reason_check,
   ADD CONSTRAINT legacy_access_review_reason_check CHECK (reason IN
     ('access.unverified','access.unnormalisable','access.emailDuplicate','access.staffOnlyPolicy','access.pointerOnly','access.offerExpired'));
+-- The expiry is a recorded fact about the source row it was offered from, not a property of whichever item is
+-- current: a later change of queue reason (policy, duplicate group) must not let the same source become an offer
+-- again. One row per expired offer, written in the M-4 write that saw it expire, append-only. Only a different
+-- source (digest, company or store) is new evidence.
+CREATE TABLE legacy_access_expiries (
+  offer_id uuid PRIMARY KEY REFERENCES legacy_access_offers(id),
+  legacy_table text NOT NULL,
+  legacy_id text NOT NULL,
+  org_id text NOT NULL,
+  store_id uuid,
+  digest text NOT NULL CHECK (digest ~ '^[0-9a-f]{64}$'),
+  invocation text NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX legacy_access_expiries_source ON legacy_access_expiries(legacy_table, legacy_id);
+CREATE TRIGGER legacy_access_expiries_append_only BEFORE UPDATE OR DELETE ON legacy_access_expiries
+  FOR EACH ROW EXECUTE FUNCTION reject_authorization_audit_mutation();
