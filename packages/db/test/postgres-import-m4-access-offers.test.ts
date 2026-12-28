@@ -112,7 +112,14 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
   const receipts = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".receipt.json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
   /** Every receipt and report the CLI wrote in this journey, by name. */
   const outputs = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  return { once, write, receipts, outputs, selects };
+  /** Rewrites one receipt the CLI wrote, as a lost or interrupted publish would have left it. */
+  const setReceipt = (name: string, change: (r: Record<string, unknown>) => void) => {
+    const file = path.join(dir, "out", name);
+    const r = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    change(r);
+    writeFileSync(file, JSON.stringify(r));
+  };
+  return { once, write, receipts, outputs, selects, setReceipt };
 }
 
 /** Every public table, each as its rows' whole text, sorted. */
@@ -391,6 +398,28 @@ test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", asy
   await h.sql("UPDATE legacy_import_last_write SET status='ok'");
   assert.equal(await activateLegacyAccess(h.db.pool, latest), true, "the latest ok, reconciled write is activated");
   assert.equal(await activateLegacyAccess(h.db.pool, latest), true, "activating it again changes nothing");
+  // Reconciled from the durable row by `m4 accessstatus`, never by replaying the write. An activation that committed
+  // but whose receipt still says pending: the row is kept as it is and the receipt is rewritten.
+  const receiptName = `${latest}.write.receipt.json`;
+  const handoff = async () => (await h.sql("SELECT activated_invocation::text AS a, activated_at FROM legacy_access_handoff"))[0];
+  const committed = await handoff();
+  h.setReceipt(receiptName, (r) => { r.access = "pending"; });
+  const written = (await h.sql("SELECT invocation::text AS invocation, status FROM legacy_import_last_write"))[0];
+  const status = await h.once("accessstatus", { M4_ACCESS_WRITE: latest });
+  assert.deepEqual([status.exit, status.receipt.access, status.receipt.accessWrite], [0, "activated", latest], "accessstatus reads the committed activation");
+  assert.deepEqual(await handoff(), committed, "the committed activation is kept as it is");
+  assert.equal(JSON.parse(h.receipts().find((r) => r.name === receiptName)!.text).access, "activated", "and the write receipt says so");
+  // An activation that never committed (the write failed with access unknown): accessstatus finishes it.
+  await h.sql("UPDATE legacy_access_handoff SET activated_invocation=NULL, activated_at=NULL");
+  h.setReceipt(receiptName, (r) => { r.access = "unknown"; r.code = "m4.accessActivation"; });
+  assert.equal((await h.once("accessstatus", { M4_ACCESS_WRITE: latest })).exit, 0);
+  assert.equal((await handoff())?.a, latest, "accessstatus activates the reconciled write");
+  assert.deepEqual((await h.sql("SELECT invocation::text AS invocation, status FROM legacy_import_last_write"))[0], written, "no write was replayed");
+  assert.equal(JSON.parse(h.receipts().find((r) => r.name === receiptName)!.text).access, "activated");
+  // A write that is no longer the latest can never be activated: accessstatus says superseded and changes nothing.
+  const older = randomUUID();
+  assert.equal((await h.once("accessstatus", { M4_ACCESS_WRITE: older })).receipt.access, "superseded", "another write is superseded");
+  assert.equal((await handoff())?.a, latest, "and the active write is unchanged");
   assert.deepEqual(await h.grantCount(), none, "no automatic grant");
   // A failure after the grant and both audit inserts must roll all three back.
   await h.sql(`CREATE FUNCTION reject_fixture_claim() RETURNS trigger LANGUAGE plpgsql AS $$

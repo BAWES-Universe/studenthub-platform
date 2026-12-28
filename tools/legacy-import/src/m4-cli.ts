@@ -216,10 +216,17 @@ export function receipt(report: M4Report): string[] {
 export interface M4Receipt {
   readonly schemaVersion: 2;
   readonly invocation: string;
-  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose" | "accessdecision";
+  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose" | "accessdecision" | "accessstatus";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
-  /** A write whose legacy access was activated after this `ok` receipt (0417); absent means access stays off. */
-  readonly access?: "activated";
+  /**
+   * Legacy access for an `ok` write (0417). `activated`: the handoff row names this write. `pending` (published just
+   * before the activation) and `unknown` (the activation or its receipt failed): unknown until reconciled with
+   * `m4 accessstatus`, which reads the durable handoff row, the authority, and never replays the write.
+   * `superseded`: a later write replaced it, so it can never be activated. An `ok` write receipt is never "off".
+   */
+  readonly access?: "activated" | "pending" | "unknown" | "superseded";
+  /** For `accessstatus`: the write whose access was reconciled. */
+  readonly accessWrite?: string;
   readonly at: string;
   /** Set once the run got as far as computing them. */
   readonly revision?: string;
@@ -644,6 +651,8 @@ export interface WriteTarget {
    * throws unless this invocation is the latest write, is `ok`, and reconciled legacy access.
    */
   activateAccess(invocation: string): Promise<void>;
+  /** The durable handoff row (0417) and the latest write stamp, read under the writer lock. */
+  accessHandoff(): Promise<{ reconciled: string | null; activated: string | null }>;
   /** The latest write's invocation and status (0665), on the lock-holding session, or null when none ran. */
   lastWrite(): Promise<{ readonly invocation: string; readonly status: string } | null>;
   /** Every id map row of the given legacy tables, on the lock-holding session; only after claimWriter. */
@@ -1020,6 +1029,12 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       if (!writer) throw new Error("m4.writerNotClaimed");
       if (!await activateLegacyAccess(writer, invocation)) throw new Error("m4.accessActivation");
     },
+    accessHandoff: async () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const { rows } = await writer.query<{ reconciled: string | null; activated: string | null }>(
+        "SELECT reconciled_invocation::text AS reconciled, activated_invocation::text AS activated FROM legacy_access_handoff WHERE singleton FOR SHARE");
+      return rows[0] ?? { reconciled: null, activated: null };
+    },
     lastWrite: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
       const { rows } = await writer.query<{ invocation: string; status: string }>("SELECT invocation::text AS invocation, status FROM legacy_import_last_write");
@@ -1295,8 +1310,8 @@ class Refusal extends Error {}
 export async function main(argv: readonly string[], deps: CliDeps): Promise<number> {
   const { env } = deps;
   const mode = argv[0];
-  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose" && mode !== "accessdecision") { deps.error("m4: refused.usage"); return 2; }
-  if (mode === "accessdecision" && argv.length !== 1) { deps.error("m4: refused.usage"); return 2; }
+  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose" && mode !== "accessdecision" && mode !== "accessstatus") { deps.error("m4: refused.usage"); return 2; }
+  if ((mode === "accessdecision" || mode === "accessstatus") && argv.length !== 1) { deps.error("m4: refused.usage"); return 2; }
   // `dispose` takes one optional flag, --confirm, and nothing else.
   if (mode === "dispose" && (argv.length > 2 || (argv.length === 2 && argv[1] !== "--confirm"))) { deps.error("m4: refused.usage"); return 2; }
   const invocation = env.M4_INVOCATION ?? "";
@@ -1323,11 +1338,14 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let stale: M4Receipt["stale"];
   let disposition: M4Receipt["disposition"];
   let access: M4Receipt["access"];
+  let accessWrite: string | undefined;
+  // Set from the activation's start until its receipt is on disk: an error then leaves access unknown, not off.
+  let activating = false;
   const publish = (status: M4Receipt["status"], code?: string, promotion?: PromotionCounts) => {
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}), ...(access ? { access } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}), ...(access ? { access } : {}), ...(accessWrite ? { accessWrite } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -1401,6 +1419,32 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       await target.recordDecision(decision, value, deskUrl, linearId);
       if (!await target.stillHeld()) throw new Error("m4.writerLost");
       publish("ok");
+      return 0;
+    }
+    if (mode === "accessstatus") {
+      // Reconciles one write's legacy access from the durable handoff row, without replaying the write: it finishes an
+      // activation the write could not confirm (the same idempotent statement), and rewrites that write's receipt.
+      const write = env.M4_ACCESS_WRITE ?? "";
+      if (!UUID.test(write) || write === invocation) return refuse("accessWrite");
+      bound = { revision, artifact, target: targetId, operator };
+      accessWrite = write;
+      target = deps.target(env);
+      await claimWriteTarget(target);
+      const last = await target.lastWrite();
+      if (last?.invocation === write && last.status === "ok") {
+        const handoff = await target.accessHandoff();
+        if (handoff.reconciled !== write) return refuse("accessNotReconciled");
+        if (handoff.activated !== write) await target.activateAccess(write);
+        access = "activated";
+      } else access = "superseded";
+      if (!await target.stillHeld()) throw new Error("m4.writerLost");
+      const writeReceipt = path.join(dir, `${write}.write.receipt.json`);
+      let prior: Partial<M4Receipt> | undefined;
+      try { prior = JSON.parse(readFileSync(writeReceipt, "utf8")) as Partial<M4Receipt>; } catch { prior = undefined; }
+      const rewrite = prior?.schemaVersion === 2 && prior.kind === "write" && prior.invocation === write && prior.status === "ok";
+      if (rewrite) writeWhole(writeReceipt, { ...prior, access });
+      publish("ok");
+      deps.log(`m4 accessstatus write=${write} access=${access} receipt=${rewrite ? "updated" : "absent"}`);
       return 0;
     }
 
@@ -1482,12 +1526,17 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     await target.recordWrite(invocation, status);
     publish(status);
     // The activation point (0417): only once the `ok` receipt is on disk does legacy access go live for this write,
-    // and the receipt is published again to say so. An interruption before this leaves access off (the pages refuse),
-    // and a receipt without `access: "activated"` tells the operator to run the write again.
+    // and the receipt is published again to say so. That receipt first says `pending`: from here until the
+    // `activated` receipt is on disk, a failure or a lost receipt means unknown until reconciled (`m4 accessstatus`
+    // reads the durable handoff row), never off and never a reason to replay the write.
     if (status === "ok") {
+      activating = true;
+      access = "pending";
+      publish(status);
       await target.activateAccess(invocation);
       access = "activated";
       publish(status);
+      activating = false;
     }
     for (const line of receipt(report)) deps.log(line);
     deps.log(`m4 write vanished=${gone} stale=${left}`);
@@ -1500,6 +1549,13 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       return 2;
     }
     const code = target?.lost() ? "m4.writerLost" : errorCode(error);
+    if (activating) {
+      // The write is stamped ok and its activation may have committed: the receipt stays `ok` and says so.
+      if (access !== "activated") access = "unknown";
+      deps.error(`m4: ${code} access=${access}`);
+      try { publish("ok", code); } catch { /* the pending receipt on disk already says unknown until reconciled */ }
+      return 1;
+    }
     deps.error(`m4: ${code}`);
     try { publish("failed", code); } catch { /* the exit code still says failed */ }
     return 1;
