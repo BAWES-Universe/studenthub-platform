@@ -341,6 +341,7 @@ const RANDOMIZED: Record<string, readonly string[]> = {
   "public.legacy_candidate_contacts": ["civil_number_ciphertext"],
   "public.legacy_import_target": ["civil_key_check", "civil_key_check_set_at"],
   "public.legacy_import_last_write": ["invocation"],
+  "public.legacy_access_handoff": ["reconciled_invocation", "reconciled_at", "activated_invocation", "activated_at"],
   "public.person_civil_ids": ["number_ciphertext"],
   "public.person_profiles": ["phone_written_at", "profile_handle_written_at"],
   "public.candidate_document_store_authority": ["first_write_at"],
@@ -492,8 +493,8 @@ async function rerunConverges(db: Db, cli: Cli, theTwin: Twin, doccopies: number
   };
   for (const [mode, r] of Object.entries(third.runs)) walk(r!.receipt, mode);
   assert.deepEqual(inserted, [], "the third pass reports nothing inserted, promoted, staged or updated");
-  assert.deepEqual(changed(before, await exact(db.pool)), ["public.legacy_document_copy_checkpoints", "public.legacy_import_last_write"],
-    "the third pass changes no table but the doccopy checkpoints and the latest-write stamp");
+  assert.deepEqual(changed(before, await exact(db.pool)), ["public.legacy_access_handoff", "public.legacy_document_copy_checkpoints", "public.legacy_import_last_write"],
+    "the third pass changes no table but the doccopy checkpoints, the latest-write stamp and its access handoff");
   assert.deepEqual(objects(cli.live.objects), theTwin.live, "and the live bucket is unchanged");
   countsOnly(cli);
   return rerun.runs;

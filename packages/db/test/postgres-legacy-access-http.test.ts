@@ -46,6 +46,8 @@ async function seed(db: IsolatedImportDatabase, digest: Buffer) {
     assert.equal(report.ok, true);
     assert.deepEqual(report.staleAccess, []);
     await target.recordWrite(invocation, "ok");
+    // As `m4 write` does once its ok receipt is published (0417).
+    await target.activateAccess(invocation);
   } finally { await target.close(); }
 }
 

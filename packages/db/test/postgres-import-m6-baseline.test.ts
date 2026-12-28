@@ -232,7 +232,7 @@ const SECOND = {
 const WRITTEN = {
   "public.candidate_document_ids": 1, "public.candidate_document_object_reservations": 1, "public.candidate_document_partitions": 1, "public.candidate_document_slots": 1,
   "public.candidate_document_store_authority": 1, "public.catalogue_items": 3, "public.grants": 3, "public.legacy_account_links": 2,
-  "public.legacy_access_key": 1, "public.legacy_candidate_contacts": 2, "public.legacy_candidate_documents": 1, "public.legacy_candidate_snapshots": 2, "public.legacy_company_snapshots": 1,
+  "public.legacy_access_handoff": 1, "public.legacy_access_key": 1, "public.legacy_candidate_contacts": 2, "public.legacy_candidate_documents": 1, "public.legacy_candidate_snapshots": 2, "public.legacy_company_snapshots": 1,
   "public.legacy_contact_promotions": 2, "public.legacy_document_copy_checkpoints": 1, "public.legacy_document_promotions": 1, "public.legacy_id_maps": 7,
   "public.legacy_import_last_write": 1, "public.legacy_import_target": 1, "public.legacy_pay_history_lines": 1, "public.legacy_pay_history_transfers": 1,
   "public.organization_stores": 1, "public.organizations": 2, "public.person_civil_ids": 2, "public.person_profiles": 2,
@@ -323,8 +323,8 @@ test("M6_BASELINE_FULL_PASS every M-1 to M-5 mode runs in PLAN order on one synt
   for (const [k, v] of Object.entries(SECOND)) assert.deepEqual(again[k as keyof typeof again], v, `second pass: ${k}`);
   assert.deepEqual([again.candidateWork!.legacyTotals.clean, again.payHistory!.legacyTotals.clean], [true, true], "the legacy totals checks are clean again");
   const afterSecond = await exact(db.pool);
-  assert.deepEqual(changed(afterFirst, afterSecond), ["public.legacy_document_copy_checkpoints", "public.legacy_import_last_write"],
-    "the second pass changes no table but the doccopy checkpoints and the latest-write stamp");
+  assert.deepEqual(changed(afterFirst, afterSecond), ["public.legacy_access_handoff", "public.legacy_document_copy_checkpoints", "public.legacy_import_last_write"],
+    "the second pass changes no table but the doccopy checkpoints, the latest-write stamp and its access handoff");
   assert.deepEqual((await db.pool.query("SELECT invocation::text AS invocation, status FROM legacy_import_last_write")).rows,
     [{ invocation: second.write!.invocation, status: "ok" }], "the stamp is the second write's, ok");
   const added = afterSecond["public.legacy_document_copy_checkpoints"]!.filter((r) => !afterFirst["public.legacy_document_copy_checkpoints"]!.includes(r));

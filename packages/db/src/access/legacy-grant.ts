@@ -22,9 +22,14 @@ export async function lockedTerms(client: pg.PoolClient) {
 
 // Each accepted run reconciles the entire current set, including unchanged
 // records made by earlier invocations. The creation invocation is immutable.
+// Accepted means the latest write is `ok` and that same invocation both reconciled legacy access and was activated
+// after its receipt (0417): an importer that skips access, or a write interrupted before its receipt, never counts.
+// 0417's CHECK makes the activated invocation the reconciled one.
 export async function accepted(client: pg.PoolClient) {
-  const result = await client.query("SELECT status FROM legacy_import_last_write WHERE singleton FOR SHARE");
-  return result.rows[0]?.status === "ok";
+  const result = await client.query(`SELECT 1 FROM legacy_import_last_write w JOIN legacy_access_handoff h ON h.singleton
+    WHERE w.singleton AND w.status = 'ok' AND h.activated_invocation = w.invocation
+    FOR SHARE OF w, h`);
+  return result.rowCount === 1;
 }
 
 export async function paused(client: pg.PoolClient, id: string) {

@@ -57,7 +57,7 @@ export class PostgresLegacyAccessOffers {
       const { rows } = await client.query(`SELECT r.id,o.name AS org,s.name AS store,r.store_id
         FROM legacy_access_offers r JOIN legacy_access_current c ON c.offer_id=r.id
         JOIN organizations o ON r.org_id=o.id LEFT JOIN organization_stores s ON r.store_id=s.id
-        WHERE r.state='open' AND r.email_hmac=$1
+        WHERE r.state='open' AND r.expires_at > clock_timestamp() AND r.email_hmac=$1
         AND NOT EXISTS (SELECT 1 FROM organization_deletions d WHERE d.org_id=o.id)
         AND (r.store_id IS NULL OR (s.org_id=o.id AND s.status='active')) ORDER BY o.name,s.name,r.id`, [hmac]);
       return rows.map((r) => ({ id: r.id, orgName: r.org, storeName: r.store, ...grantFor(r.store_id, terms),
@@ -74,13 +74,14 @@ export class PostgresLegacyAccessOffers {
       await lockAccess(client, hint.org_id, [principal]);
       const hmac = await address(client, principal, this.#key);
       if (!hmac || await paused(client, principal)) return "notFound";
-      const record = (await client.query<Placement & { state: string; claimed_by: string | null }>(`
-        SELECT r.id,r.org_id AS "orgId",r.store_id AS "storeId",r.state,r.claimed_by
+      const record = (await client.query<Placement & { state: string; claimed_by: string | null; lapsed: boolean }>(`
+        SELECT r.id,r.org_id AS "orgId",r.store_id AS "storeId",r.state,r.claimed_by,r.expires_at <= clock_timestamp() AS lapsed
         FROM legacy_access_current c JOIN legacy_access_offers r ON c.offer_id=r.id
         WHERE r.id=$1 AND r.email_hmac=$2 AND r.org_id=$3 FOR UPDATE OF c,r`, [id, hmac, hint.org_id])).rows[0];
       if (!record || !await live(client, record)) return "notFound";
       if (record.state === "claimed" && record.claimed_by === principal && action === "accept") return "alreadyAccepted";
-      if (record.state !== "open") return "notFound";
+      // An expired offer can be neither accepted nor declined; the next M-4 write hands it to staff.
+      if (record.state !== "open" || record.lapsed) return "notFound";
       if (!await accepted(client)) return "access.importNotAccepted";
       const terms = await lockedTerms(client);
       if (!terms || terms.policy !== "offer") return "access.notSignedOff";

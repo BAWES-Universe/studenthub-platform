@@ -61,8 +61,9 @@ async function writerHoldersAfterExit(pool: pg.Pool): Promise<number> {
 
 /** Every public table's rows as text, whole. */
 async function exact(pool: pg.Pool): Promise<Record<string, string[]>> {
-  // Every write stamps the latest-write row (0665) with its own invocation; callers assert that row on its own.
-  const { rows: tables } = await pool.query<{ t: string }>("SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'legacy_import_last_write' ORDER BY 1");
+  // Every write stamps the latest-write row (0665) and its legacy access handoff (0417) with its own invocation;
+  // callers assert the latest-write row on its own.
+  const { rows: tables } = await pool.query<{ t: string }>("SELECT format('%I.%I', schemaname, tablename) AS t FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('legacy_import_last_write', 'legacy_access_handoff') ORDER BY 1");
   return Object.fromEntries(await Promise.all(tables.map(async ({ t }) =>
     [t, (await pool.query<{ r: string }>(`SELECT x::text AS r FROM ${t} x ORDER BY 1`)).rows.map((x) => x.r)] as const)));
 }
@@ -106,6 +107,8 @@ const RANDOMIZED: Record<string, string[]> = {
   "public.legacy_import_target": ["civil_key_check", "civil_key_check_set_at"],
   // The latest write's invocation (0665): each database's own run; its status stays in the comparison.
   "public.legacy_import_last_write": ["invocation"],
+  // The legacy access handoff (0417) names the same invocation, and when it was reconciled and activated.
+  "public.legacy_access_handoff": ["reconciled_invocation", "reconciled_at", "activated_invocation", "activated_at"],
 };
 
 /**
