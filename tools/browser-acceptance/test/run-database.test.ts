@@ -235,3 +235,31 @@ test("RUN_DATABASE_UNRESOLVED a published intent with no committed record settle
   assert.equal(JSON.parse(readFileSync(record.file, "utf8")).pending, true, "the pending record stays as evidence");
   assert.deepEqual(await recordedRunDatabase(output, "u2", {}).settle(100, async () => true), { state: "none" }, "with no intent there is nothing to report");
 });
+
+test("RUN_DATABASE_PENDING_CLEANUP_REFUSED the cleanup path before settlement issues no termination and no DROP for a pending intent", async () => {
+  const output = path.join(mkdtempSync(path.join(tmpdir(), "run-database-")), "out");
+  const record = recordedRunDatabase(output, "q1", {});
+  // The CREATE was sent (intent published) and its outcome is unknown: no committed record, no binding.
+  record.hooks.beforeCreate("comms_x_run_q1");
+  const sent: string[] = [];
+  const session = { query: async (text: string) => { sent.push(text); return { rows: [{ id: "7720037829725451721" }], rowCount: 1 }; } };
+  // A mocked helper drop in the helper's own order: the precondition on its admin session, then terminate and DROP.
+  const drop = async () => {
+    await record.hooks.beforeDrop(session as never);
+    await session.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'comms_x_run_q1'");
+    await session.query(`DROP DATABASE IF EXISTS "comms_x_run_q1"`);
+  };
+  let asked = 0;
+  const step = record.dropStep(drop, async () => { asked++; return true; });
+  await assert.rejects(step(), /unknown outcome and no bound ownership record, so nothing is dropped/);
+  assert.deepEqual(sent, [], "the session is sent nothing: no identity read, no termination, no DROP");
+  assert.equal(asked, 0, "and no catalog check counts as proof");
+  assert.deepEqual(await record.settle(100, async () => true), { state: "unresolved", database: "comms_x_run_q1", reason: "the CREATE's outcome is unknown; its pending record is left for investigation" });
+  assert.equal(JSON.parse(readFileSync(record.file, "utf8")).pending, true, "the pending record stays");
+
+  // Positive control: with no intent published, the same path may go ahead (nothing of the run's to guard).
+  const none = recordedRunDatabase(output, "q2", {});
+  const sentNone: string[] = [];
+  await none.hooks.beforeDrop({ query: async (text: string) => { sentNone.push(text); return { rows: [], rowCount: 0 }; } } as never);
+  assert.deepEqual(sentNone, []);
+});

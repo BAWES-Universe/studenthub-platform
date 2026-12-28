@@ -262,10 +262,17 @@ export function recordedRunDatabase(output: string, tag: string, env: NodeJS.Pro
      * The drop's precondition, for isolatedImportDatabase's `beforeDrop`: it runs on the drop's own admin session before
      * that session ends a backend or drops anything. Once the CREATE committed, the record's binding must be there, the
      * session must reach the creating server, and the database must carry the creator's stamp (or be gone already).
-     * Otherwise it throws, so the drop changes nothing and the run hands its database over.
+     * Otherwise it throws, so the drop changes nothing and the run hands its database over. With an intent published and
+     * no committed record (a sent CREATE whose outcome is unknown) it also throws, so the drop changes nothing.
      */
     beforeDrop: async (session: pg.Client): Promise<void> => {
-      if (!record) return; // the CREATE never committed (or the record is not this run's): there is nothing of ours to guard
+      if (!record) {
+        // An intent published but no committed record: the CREATE was sent and its outcome is unknown. The database may
+        // exist and is not proved the run's, so the drop is refused; settle reports it unresolved, and the pending record
+        // stays for investigation.
+        if (intended !== undefined) throw new Error("the drop: the run database's CREATE has an unknown outcome and no bound ownership record, so nothing is dropped");
+        return; // no intent either: nothing was sent for this run, so there is nothing of ours to guard
+      }
       if (typeof record.server !== "string" || typeof record.owner !== "string") throw new Error("the drop: the run database's binding is missing, so nothing is dropped");
       await sameServer(session, record.server, "the drop");
       const { rows: [stamp] } = await session.query<{ mark: string | null }>("SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_database WHERE datname = $1", [record.database]);
