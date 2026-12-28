@@ -243,6 +243,9 @@ try {
     assert.equal(where(page), "/profile/edit/displayName/save", "the refusal is the form, offered again");
     // The browser moves focus to the error summary (autofocus), which links to the field; the field keeps the draft and
     // is marked invalid.
+    // The summary takes focus through `autofocus`, which Chromium applies at its next rendering update: that can come
+    // after the load event the navigation waited for, so wait (up to 5 s) for focus to arrive, then check where it is.
+    await page.waitForFunction(() => document.activeElement?.id === "profile-error-summary", null, { timeout: 5_000 }).catch(() => undefined);
     assert.equal(await page.evaluate(() => document.activeElement?.id), "profile-error-summary", "focus is on the error summary");
     const link = page.locator("#profile-error-summary a");
     assert.equal(await link.getAttribute("href"), "#field-displayName", "the summary links to the field");
@@ -426,6 +429,9 @@ try {
     await page.getByLabel("University", { exact: true }).selectOption({ label: "Retiring College" });
     await pool.query("UPDATE catalogue_items SET status = 'deleted', deleted_at = now(), updated_at = now() WHERE id = $1", [RETIRING]);
     assert.equal(await saveButton(page), 400, "a choice no longer listed is refused");
+    // The summary takes focus through `autofocus`, which Chromium applies at its next rendering update: that can come
+    // after the load event the navigation waited for, so wait (up to 5 s) for focus to arrive, then check where it is.
+    await page.waitForFunction(() => document.activeElement?.id === "profile-error-summary", null, { timeout: 5_000 }).catch(() => undefined);
     assert.equal(await page.evaluate(() => document.activeElement?.id), "profile-error-summary", "focus is on the error summary");
     assert.equal(await page.locator("#profile-error-summary a").getAttribute("href"), "#field-university", "the summary links to the field");
     assert.ok((await page.locator("main").innerText()).includes("Choose one of the available options."), "the reason");
