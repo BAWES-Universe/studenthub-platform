@@ -160,3 +160,26 @@ test("LEGACY_REVIEW_FIELDS blocks invalid previews and expired confirmations", a
   assert.equal((await request(confirm, "s", token)).status, 409);
   assert.deepEqual(data.counts(), [0, 1, 0]);
 });
+
+test("LEGACY_REVIEW_EXPIRED an offer past its deadline shows as expired before the next import, with no assignment form, and staff get that answer, not a 503", async (t) => {
+  const data = fixture();
+  const offer: LegacyReviewRow = { ...row, kind: "offer", reason: null, contactDisplay: null, expired: true };
+  data.rows.splice(0, 1, offer);
+  let searches = 0, acts = 0;
+  const reads = { ...data.access.reads, async findPeople() { searches++; return [person]; } };
+  const store: Pick<PostgresLegacyAccessReview, "act" | "list"> = {
+    list: data.legacyReview.reads.list,
+    async act() { acts++; return { kind: "refused", reason: "access.offerExpired" }; },
+  };
+  const request = await serveAccess(t, { access: { ...data.access, reads }, legacyReview: { reads: store, writes: legacyReviewWrites(store, key) } });
+  const list = await (await request(queue, "a")).text();
+  assert.match(list, /expired, waiting for the next import/);
+  const item = await (await request(`${queue}/${id}?q=Jess`, "a")).text();
+  assert.match(item, /This invitation expired unclaimed\. The next import moves it to the staff queue/);
+  assert.doesNotMatch(item, /\/legacy\/preview|Give access to/, "no assignment form");
+  assert.equal(searches, 0, "no person search for an expired offer");
+  const answer = await request(preview, "a", assign);
+  assert.equal(answer.status, 409, "a stale preview gets a conflict, not a generic 503");
+  assert.match(await answer.text(), /This invitation expired unclaimed/);
+  assert.equal(acts, 1);
+});
