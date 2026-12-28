@@ -302,6 +302,47 @@ test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff un
   assert.equal((await h.own.list("alex"))?.length, 1, "with its own new window");
 });
 
+test("OFFERS_LAPSE_SOURCE an expiry is a fact about its source: no change of queue reason renews it, only a changed source", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  await h.oidc("alex");
+  await h.write();
+  const offer = (await h.current())[0]!;
+  assert.deepEqual([offer.kind, offer.state], ["offer", "open"], "an open offer");
+  await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
+  // The policy turns staff-only in the same write that sees the offer lapse: the queue reason is staff-only, but the
+  // expiry is recorded against the source all the same.
+  await h.decide("D2", "staffOnly");
+  const lapsed = await h.write();
+  assert.equal(lapsed.step.rules["access.staffOnlyPolicy"], 1, "the lapse under a staff-only policy goes to staff");
+  assert.deepEqual(await h.sql("SELECT offer_id::text,legacy_table,legacy_id FROM legacy_access_expiries"),
+    [{ offer_id: offer.id, legacy_table: "company_contact", legacy_id: "link-alex" }], "the expiry is recorded against its source");
+  await h.replay();
+  // Back to offers: the source is unchanged, so it stays with staff, now under the expiry reason.
+  await h.decide("D2", "offer");
+  const back = await h.write();
+  assert.deepEqual([back.stats[0], back.step.rules["access.offerExpired"]], [1, 1], "a policy change back to offers does not renew the expired source");
+  assert.deepEqual((await h.current()).map((r) => [r.kind, r.state, r.reason]), [["review", "open", "access.offerExpired"]], "the staff item names the expiry");
+  assert.deepEqual(await h.own.list("alex"), [], "nothing to accept");
+  await h.replay();
+  // A duplicate peer joins and leaves: the queue reason changes twice, and the source is still the expired one.
+  src.contact.push(person("peer", "alex@example.invalid"));
+  src.company_contact.push(member("peer"));
+  assert.equal((await h.write()).step.rules["access.emailDuplicate"], 2, "the peer makes both duplicates");
+  src.contact.pop(); src.company_contact.pop();
+  const alone = await h.write();
+  assert.equal(alone.step.rules["access.offerExpired"], 1, "a duplicate group that splits again does not renew the expired source");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.reason]), [["link-alex", "review", "access.offerExpired"]], "still with staff");
+  await h.replay();
+  await assert.rejects(h.sql("DELETE FROM legacy_access_expiries"), "an expiry cannot be erased");
+  // Only the documented source change renews the invitation, with a fresh window.
+  src.contact[0]!.contact_name = "Renamed alex";
+  const renewed = await h.write();
+  assert.deepEqual([renewed.stats[0], renewed.stats[1]], [1, 1], "a changed legacy row is new evidence");
+  assert.deepEqual((await h.current()).map((r) => [r.kind, r.state]), [["offer", "open"]], "a fresh offer for the changed source");
+  assert.equal((await h.own.list("alex"))?.length, 1, "with its own new window");
+});
+
 test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", async (t) => {
   const h = await fixture(t);
   await h.sign();

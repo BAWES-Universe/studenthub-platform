@@ -21,7 +21,7 @@ const decisions = new URL("../dist/access/legacy-decisions.js", import.meta.url)
 const review = new URL("../dist/access/legacy-access-review.js", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY"];
+const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE"];
 const BASELINE_STEP = "baseline rules";
 const mutations = [
   ["deleted person included", "baseline rules", "OFFERS_BASELINE", mapper,
@@ -47,9 +47,17 @@ const mutations = [
   ["expired offer accepted", "nor accepted", "OFFERS_EXPIRY", offers,
     "if (record.state !== \"open\" || record.lapsed)", "if (record.state !== \"open\")"],
   ["lapsed offer left open", "the next write hands the lapsed offer to staff and leaves the claimed one alone", "OFFERS_EXPIRY", storeImport,
-    "(current.expired || current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived", "(current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived"],
+    "if (current?.kind === \"offer\" && current.expired && sameSource) {", "if (false) {"],
   ["expired staff item reopened as an offer", "no replacement on replay", "OFFERS_EXPIRY", storeImport,
-    "(current.expired || current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived", "(current.expired) ? \"access.offerExpired\" : derived"],
+    "FROM legacy_access_expiries ORDER BY offer_id FOR SHARE\")).rows", "FROM legacy_access_expiries WHERE false\")).rows"],
+  ["expiry kept only when the offer reason holds", "the expiry is recorded against its source", "OFFERS_LAPSE_SOURCE", storeImport,
+    "if (current?.kind === \"offer\" && current.expired && sameSource) {", "if (current?.kind === \"offer\" && current.expired && sameSource && derived === null) {"],
+  ["expiry read from the current item only", "a policy change back to offers does not renew the expired source", "OFFERS_LAPSE_SOURCE", storeImport,
+    "derived === null && row && expiries.has(expiredSource(row))", "derived === null && row && current?.kind === \"offer\" && current.expired"],
+  ["staff item keeps a stale reason", "a policy change back to offers does not renew the expired source", "OFFERS_LAPSE_SOURCE", storeImport,
+    "return current.kind === \"review\" && current.reason !== reason ? \"policy\" : null;", "return null;"],
+  ["expiry ignores a changed source", "a fresh offer for the changed source", "OFFERS_LAPSE_SOURCE", storeImport,
+    "JSON.stringify([r.legacyTable, r.legacyId, r.digest, r.orgId, r.storeId])", "JSON.stringify([r.legacyTable, r.legacyId])"],
   ["expiry withdrawn as a policy change", "the lapsed offer is withdrawn as expired", "OFFERS_EXPIRY", storeImport,
     "if (current.kind === \"offer\" && current.expired && reason === \"access.offerExpired\")\n        return \"expired\";", ""],
   ["legacy verification hidden", "legacy verification hidden", "OFFERS_IDENTITY", offers,
@@ -89,7 +97,7 @@ const mutations = [
   ["disabled policy", "disabled policy", "OFFERS_SIGNOFF", offers,
     "if (!terms || terms.policy !== \"offer\")", "if (!terms)"],
   ["policy history", "policy history", "OFFERS_SIGNOFF", storeImport,
-    "? \"policy\" : null;", "? \"changed\" : null;"],
+    "if (current.kind !== (reason ? \"review\" : \"offer\"))\n        return \"policy\";", "if (current.kind !== (reason ? \"review\" : \"offer\"))\n        return \"changed\";"],
   ["join group changes peers", "group cause", "OFFERS_GROUPS", storeImport,
     "if (group !== current.group_digest)", "if (false)"],
   ["two retained duplicates", "two retained duplicates", "OFFERS_GROUPS", storeImport,

@@ -110,7 +110,10 @@ function withdrawal(current: Previous | undefined, row: Placement | undefined, g
   if (current.digest !== row.digest || current.org_id !== row.orgId || current.store_id !== row.storeId) return "changed";
   if (current.kind === "offer" && current.expired && reason === "access.offerExpired") return "expired";
   if (group !== current.group_digest) return "group";
-  return current.kind !== (reason ? "review" : "offer") ? "policy" : null;
+  if (current.kind !== (reason ? "review" : "offer")) return "policy";
+  // A review item whose reason no longer applies (a staff-only item that is now held because its offer expired, or
+  // the reverse) is re-derived, so the item always names the reason that keeps it from being an offer.
+  return current.kind === "review" && current.reason !== reason ? "policy" : null;
 }
 
 type Issue = { rule: string; legacyId: string };
@@ -143,6 +146,12 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
     const digests = new Map([...groups].map(([group, members]) => [group, createHmac("sha256", key)
       .update(JSON.stringify(["m4-access-group-v1", members.sort()])).digest("hex")]));
     const collapsed = new Set(removed?.collapsed), unknown = new Set(removed?.unknown);
+    // Expiry facts (0415), keyed by the source they were offered from.
+    const expiredSource = (r: { legacyTable: string; legacyId: string; digest: string; orgId: string; storeId: string | null }) =>
+      JSON.stringify([r.legacyTable, r.legacyId, r.digest, r.orgId, r.storeId]);
+    const expiries = new Set((await client.query<{ legacy_table: string; legacy_id: string; digest: string; org_id: string; store_id: string | null }>(
+      "SELECT legacy_table,legacy_id,digest,org_id,store_id::text FROM legacy_access_expiries ORDER BY offer_id FOR SHARE")).rows
+      .map((e) => expiredSource({ legacyTable: e.legacy_table, legacyId: e.legacy_id, digest: e.digest, orgId: e.org_id, storeId: e.store_id })));
     for (const id of new Set([...placed.keys(), ...previous.keys()])) {
       const row = placed.get(id);
       const old = previous.get(id);
@@ -153,9 +162,16 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       const derived = !row ? null : !row.emailHmac || row.reason === "access.pointerOnly" ? row.reason : duplicate ? "access.emailDuplicate"
         : policy === "offer" ? null : "access.staffOnlyPolicy";
       // An offer left unclaimed past expires_at goes to staff, and stays there while its source is unchanged:
-      // only new legacy evidence (a changed source row) can make a fresh offer.
+      // only new legacy evidence (a changed source row) can make a fresh offer. The expiry is recorded against the
+      // source, whatever the reason this write derives, so no later change of queue reason can discard it.
       const sameSource = current && row && current.digest === row.digest && current.org_id === row.orgId && current.store_id === row.storeId;
-      const reason = derived === null && sameSource && (current.expired || current.reason === "access.offerExpired") ? "access.offerExpired" : derived;
+      if (current?.kind === "offer" && current.expired && sameSource) {
+        await client.query(`INSERT INTO legacy_access_expiries (offer_id,legacy_table,legacy_id,org_id,store_id,digest,invocation)
+          VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (offer_id) DO NOTHING`,
+          [current.id, current.legacy_table, current.legacy_id, current.org_id, current.store_id, current.digest, invocation]);
+        expiries.add(expiredSource(row));
+      }
+      const reason = derived === null && row && expiries.has(expiredSource(row)) ? "access.offerExpired" : derived;
       const cause = withdrawal(current, row, group, reason, collapsed, unknown);
       if (current?.state === "claimed" || current?.state === "assigned") {
         if (cause && cause !== "policy") stale.push(current.legacy_id);
