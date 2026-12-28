@@ -237,20 +237,23 @@ test("OFFERS_BASELINE sources, names, sub-company scope and privacy", async (t) 
   src.store_manager.push({ ...manager("store"), store_manager_uuid: "link-alex" },
     { ...manager("bad"), email_verification: 0 }, { ...manager("blank"), name: null, email_verification: 0 });
   const w = await h.write();
-  assert.deepEqual(w.step.rules, { "access.offered": 3, "access.unverified": 3, "access.personDeleted": 1 }, "baseline rules");
+  assert.deepEqual(w.step.rules, { "access.offered": 2, "access.pointerOnly": 1, "access.unverified": 3, "access.personDeleted": 1 }, "baseline rules");
+  // A verified pointer alone goes to staff (access.pointerOnly), never an offer.
   assert.deepEqual(w.stats, [6,0,0], "one record per retained source");
   assert.deepEqual(await h.grantCount(), none, "no import grant");
   assert.equal((await h.current()).filter((r) => r.legacy_id === "link-alex").length, 2, "table separates ids");
   const rows = await h.staff.list("staff");
   assert.deepEqual(rows!.map((r) => r.contactDisplay).filter(Boolean).sort(),
-    ["Synthetic Manager bad@example.invalid", "Synthetic unknown unknown@example.invalid", "blank@example.invalid"], "staff names only");
+    ["Synthetic Manager bad@example.invalid", "Synthetic pointer pointer@example.invalid", "Synthetic unknown unknown@example.invalid", "blank@example.invalid"], "staff names only");
+  assert.deepEqual(rows!.filter((r) => r.reason === "access.pointerOnly").map((r) => [r.sourceRef, r.storeName]),
+    [["store:82:pointer", "Test Store 82"]], "the pointer is a staff item on its store");
   assert.doesNotMatch(JSON.stringify(await h.sql("SELECT * FROM legacy_access_offers")), /@|Synthetic /, "offer privacy");
   assert.doesNotMatch(JSON.stringify(h.receipts()), /@|link-alex|Synthetic Manager|unknown@example|password/i, "receipt privacy");
   assert.doesNotMatch(h.selects.join(" "), /password|auth_key|reset|otp|token/i, "credential-free source projections");
   for (const id of ["alex","store","pointer"]) await h.oidc(id);
   const offer = (await h.own.list("store"))![0]!;
   assert.deepEqual([offer.orgName, offer.storeName], ["Company 72","Test Store 81"], "store belongs to child");
-  assert.equal((await h.own.list("pointer"))![0]?.storeName, "Test Store 82", "pointer gets store");
+  assert.deepEqual(await h.own.list("pointer"), [], "a pointer alone is never claimable");
   assert.equal(await h.accept(offer, "store"), "accepted", "store claim");
   assert.deepEqual(await h.grantCount(), { ...one, company: 0, store: 1 }, "store transaction");
   assert.equal((await h.actions())[0]?.scope, "store");
@@ -519,7 +522,7 @@ test("OFFERS_GROUPS pair collapse before grouping, duplicates join, move and spl
   await h.replay();
   src.store_manager.push(manager("store"));
   await h.write();
-  assert.equal((await h.sql("SELECT withdrawn_reason FROM legacy_access_offers WHERE source='store_pointer'"))[0]?.withdrawn_reason,"group","pointer collapses again");
+  assert.equal((await h.sql("SELECT withdrawn_reason FROM legacy_access_review WHERE legacy_table='store' AND state='withdrawn' ORDER BY created_at DESC"))[0]?.withdrawn_reason,"group","pointer collapses again");
   src.store_manager[0]!.email = "another@example.invalid";
   assert.deepEqual((await h.write()).stats,[2,1,1],"manager changed, pointer returns");
   await h.replay();
@@ -529,7 +532,10 @@ test("OFFERS_GROUPS pair collapse before grouping, duplicates join, move and spl
   await h.write();
   src.company_contact.pop();
   assert.deepEqual((await h.write()).stats,[1,2,2],"staff group split");
-  assert.ok((await h.current()).every((r) => r.reason === "access.staffOnlyPolicy"));
+  const staffRows = await h.current();
+  assert.ok(staffRows.some((r) => r.legacy_table === "store"), "the pointer is current");
+  assert.ok(staffRows.every((r) => r.reason === (r.legacy_table === "store" ? "access.pointerOnly" : "access.staffOnlyPolicy")),
+    "staffOnly items, and the pointer keeps its own reason under every policy");
 });
 
 test("OFFERS_RESTORE revoked source linked once on restore, unnormalisable addresses stay private", async (t) => {
