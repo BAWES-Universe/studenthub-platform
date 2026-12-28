@@ -15,7 +15,7 @@ import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, quiesceGroup } fr
 // depends on: the promotions' link recheck under FOR SHARE (contacts and documents), the pay history store's recheck of
 // each line's link as it writes, their pending walks excluding only
 // the principal's own promotions, the history modes' digests naming the person (so a relink is a conflict), the link
-// read seeing an unlink, candidatework's legacy totals holding a run whose rows went to a principal no longer linked,
+// read seeing an unlink, candidatework's write-time link recheck (placements, sessions, decisions),
 // and receipts that carry no person. The signal, timeout and cleanup handling is the document delta harness's
 // (import-doc-delta-mutations.mjs), with this suite's names.
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the link churn mutations");
@@ -55,6 +55,10 @@ const store = built("packages/private-documents/src/legacy-promotion.js");
 // The CLI loads the recruit store through @studenthub/db/recruit (packages/db/dist).
 const recruitStore = new URL("../dist/recruit/import-store.js", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-link-churn.test.js");
+// The CLI loads the work import store through @studenthub/db/work (packages/db/dist).
+const workStore = new URL("../dist/postgres-work-import.js", import.meta.url);
+const candidateRun = built("tools/legacy-import/src/m5-candidate.js");
+const LC = '                tally.refused.push({ legacyRef: row.legacyRef, code: "linkChanged" });\n                return;\n            }\n';
 const suite = fileURLToPath(suiteUrl);
 const J = (mode, kase) => `LINK_CHURN_${mode}_${kase}`;
 const FIRST = "where the person-bound rows sit after the first run", AFTER = "where the person-bound rows sit after the rerun";
@@ -110,6 +114,11 @@ const mutations = [
     [["new PostgresRecruitImportStore({ pool: writer, links })", "new PostgresRecruitImportStore({ pool: writer, links: null })"]]],
   ["a recruit run ignores a lost link hold", "recruit HOLDLOST: the run ends failed with linksLost", J("RECRUIT", "HOLDLOST_READ"), cli,
     [["if (!await maps.peopleHeld())", "if (false)"]]],
+  // The writer is checked again after the final people probe, at the receipt boundary.
+  ["a recruit run ignores a writer lost during the final people probe", "recruit WRITERLOST_PROBE: the run ends failed with writerLost, not an ok receipt",
+    J("RECRUIT", "WRITERLOST_PROBE"), cli,
+    [["fails the run, never an ok receipt. Fencing and the receipt file are still not one atomic step.\n    if (!await target.stillHeld())",
+      "fails the run, never an ok receipt. Fencing and the receipt file are still not one atomic step.\n    if (false)"]]],
   // Not mutated: peopleHeld's own query. A lost session sets linkHoldLost through its error listener first, and that
   // listener cannot go (pg throws an unheard error), so a hold-lost run never reaches the query: a layered guard.
   // The history modes' digests name the person, so a stored row on the old principal is a conflict, not unchanged.
@@ -121,9 +130,25 @@ const mutations = [
   ["an unlinked candidate still resolves to its last principal", REFS, J("PAYHISTORY", "UNLINK"), candidates,
     [["FROM legacy_account_links\n  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id",
       "FROM (SELECT legacy_candidate_id, principal_id FROM legacy_account_links UNION SELECT legacy_candidate_id, principal_id FROM legacy_account_link_events WHERE kind = 'unlinked') x\n  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id"]]],
-  // candidatework's legacy totals read back what was stored per person, so the rows written to the old principal hold the run.
-  ["candidatework completes whatever its legacy totals say", EXITS, J("CANDIDATEWORK", "MIDRUN"), cli,
-    [["const complete = outcome.complete && totalsAgree;", "const complete = outcome.complete;"]]],
+  // candidatework rechecks each row's person link FOR SHARE in the transaction that commits it (placements, sessions,
+  // decisions), before a held row counts as unchanged, and a linkChanged refusal never completes the run.
+  ["the candidatework placement write does not recheck the link", FIRST, J("CANDIDATEWORK", "MIDRUN"), workStore,
+    [[`if (!await this.#linkHolds(client, row.personId)) {\n${LC}            const digest = workImportDigest({ ...row, endDate: null });`,
+      `if (false && !await this.#linkHolds(client, row.personId)) {\n${LC}            const digest = workImportDigest({ ...row, endDate: null });`]]],
+  ["the candidatework session write does not recheck the link", "candidatework BEFORE_SESSIONS: nothing of C's is committed after the move", J("CANDIDATEWORK", "BEFORE_SESSIONS"), workStore,
+    [["if (owner[0] && !await this.#linkHolds(", "if (false && owner[0] && !await this.#linkHolds("]]],
+  ["the candidatework decision write does not recheck the link", "candidatework BEFORE_DECISIONS: nothing of C's is committed after the move", J("CANDIDATEWORK", "BEFORE_DECISIONS"), workStore,
+    [["// Before the day check and the held check: a decision is its person's history.\n            if (!await this.#linkHolds(",
+      "// Before the day check and the held check: a decision is its person's history.\n            if (false && !await this.#linkHolds("]]],
+  ["the candidatework link check matches on the candidate alone", FIRST, J("CANDIDATEWORK", "MIDRUN"), workStore,
+    [["WHERE principal_id = $1 AND legacy_candidate_id = $2 FOR SHARE", "WHERE legacy_candidate_id = $2 AND $1::text IS NOT NULL FOR SHARE"]]],
+  ["the candidatework CLI gives the work store no people map", FIRST, J("CANDIDATEWORK", "MIDRUN"), cli,
+    [["new PostgresWorkImportStore(writer, links === undefined ? {} : { links })", "new PostgresWorkImportStore(writer, { links: null })"]]],
+  ["a candidatework run with a linkChanged refusal completes", EXITS, J("CANDIDATEWORK", "MIDRUN"), candidateRun,
+    [["\n            && !results[t].refused.some((x) => x.code === \"linkChanged\")) };", ") };"]]],
+  // Not mutated here any more: `complete = outcome.complete && totalsAgree` in the CLI. It held CANDIDATEWORK_MIDRUN while
+  // the first run wrote C's history to P; the store's write-time recheck now refuses those rows, so no journey of this
+  // suite reaches a totals disagreement. It stays as a layered guard behind the recheck.
   // Receipts carry counts only.
   ["the candidatework receipt names the linked principals", "no receipt carries a person, a legacy id or a legacy ref", J("CANDIDATEWORK", "RELINK"), cli,
     [["dayDrift: days.drift, legacyTotals: totals });\n    bind(bound, counts);", 'dayDrift: days.drift, legacyTotals: totals });\n    bind({ ...bound, staging: [...links.values()].join(",") }, counts);']]],
@@ -567,7 +592,7 @@ async function harnessDatabases() {
   return withClient("the database inventory", async (client) =>
     (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'lchn\\_%' ORDER BY 1")).rows.map((r) => r.datname));
 }
-const harnessFiles = [cli, candidates, payPlan, applications, contacts, payStore, store, recruitStore, suiteUrl];
+const harnessFiles = [cli, candidates, payPlan, applications, contacts, payStore, store, recruitStore, workStore, candidateRun, suiteUrl];
 /** The built modules as this process found them, for the stop handler's check of every module (not only its own mutant). */
 const startBytes = harnessFiles.map((f) => readFileSync(f));
 /**
@@ -1753,7 +1778,7 @@ if (INTERRUPT) {
 }
 const baseline = await run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 20$/m);
+assert.match(baseline.stdout, /^# pass 24$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = await run(pattern);
@@ -1875,7 +1900,7 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = await run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 20$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 24$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} link churn mutations killed\n`);
 }
 let mainSettled = false;

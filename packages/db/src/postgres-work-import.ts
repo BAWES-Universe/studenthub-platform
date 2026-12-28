@@ -25,7 +25,8 @@ export interface WorkImportResult {
 /** `unknown_digest`: the row was imported before digests were kept (0508), so it is held, never compared or overwritten. */
 /** `paused`: a new current or future placement for a person whose account is paused (or merged away); nothing is written. */
 /** `day_mismatch`: a day decision whose day holds other imported sessions than the run named. */
-export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest" | "paused" | "day_mismatch";
+/** `linkChanged`: the person's account link no longer names the legacy candidate the run read (unlinked or moved); nothing is written. */
+export type WorkImportRefusal = "overlap" | "no_placement" | "no_session" | "no_question" | "open_twice" | "invalid" | "unknown_digest" | "paused" | "day_mismatch" | "linkChanged";
 /** One imported session's share of its day, for the day totals check. */
 export interface CandidateSessionTotal {
   readonly legacyRef: string; readonly workDate: IsoDate; readonly status: "pending" | "approved" | "rejected"; readonly seconds: number;
@@ -133,9 +134,39 @@ const lockablePrincipal = (v: unknown): v is string => typeof v === "string" && 
 const STAFF_IMPORT_TABLES: readonly StaffImportTable[] = ["work_staff_sessions", "work_standup_questions", "work_standup_answers", "work_staff_hours_per_day"];
 const CANDIDATE_IMPORT_TABLES: readonly CandidateImportTable[] = ["work_assignments", "work_sessions", "work_decisions"];
 
+const LINK_HOLDS_SQL = "SELECT 1 FROM legacy_account_links WHERE principal_id = $1 AND legacy_candidate_id = $2 FOR SHARE";
+
 export class PostgresWorkImportStore {
   readonly #db: PoolOwner;
-  constructor(poolOrConfig: PgPool | PoolConfig) { this.#db = new PoolOwner(poolOrConfig); }
+  /** Principal to the legacy candidate whose link the run read; null where no link is checked; undefined when not given. */
+  readonly #linkedCandidate: ReadonlyMap<string, string> | null | undefined;
+  /**
+   * `links` is the candidatework run's people map (legacy candidate to principal), the one its rows were planned with.
+   * The candidate history writes (placements, sessions, decisions) then reread the person's link `FOR SHARE` inside
+   * the transaction that commits the row, before a held row counts as unchanged, and refuse `linkChanged` when it no
+   * longer names the candidate the run read. They refuse to run without `links`; `null` turns the check off and is for
+   * tests of the other rules only. The staff imports never read it.
+   */
+  constructor(poolOrConfig: PgPool | PoolConfig, options: { readonly links?: ReadonlyMap<string, string> | null } = {}) {
+    this.#db = new PoolOwner(poolOrConfig);
+    this.#linkedCandidate = options.links === undefined || options.links === null ? options.links
+      : new Map([...options.links].map(([candidate, principal]) => [principal, candidate] as const));
+  }
+  /** The candidate writes' link rule; throws when the store was built without `links`. */
+  #candidateLinks(): ReadonlyMap<string, string> | null {
+    if (this.#linkedCandidate === undefined) throw new Error("work.import.linksRequired");
+    return this.#linkedCandidate;
+  }
+  /**
+   * True when principal's live link still names the candidate the run read, locked FOR SHARE to this transaction's end.
+   * Read for every row, never cached: each row runs in a savepoint, and a lock taken in one that is rolled back is gone.
+   */
+  async #linkHolds(client: PoolClient, principalId: string): Promise<boolean> {
+    const links = this.#candidateLinks();
+    if (links === null) return true;
+    const candidate = links.get(principalId);
+    return candidate !== undefined && (await client.query(LINK_HOLDS_SQL, [principalId, candidate])).rowCount === 1;
+  }
   async close(): Promise<void> { await this.#db.close(); }
 
   /**
@@ -143,9 +174,12 @@ export class PostgresWorkImportStore {
    * or merge that won it is seen by the `paused` check, and one that comes later sees the inserted row.
    */
   async importPlacements(rows: readonly WorkImportPlacement[]): Promise<WorkImportResult> {
+    this.#candidateLinks();
     return this.#batch("work_assignments", rows, async (client, row, tally) => {
       // A person id the principal lock could not take (so none was taken) is refused before any query.
       if (!lockablePrincipal(row.personId)) { tally.refused.push({ legacyRef: row.legacyRef, code: "invalid" }); return; }
+      // Before the held check: a replay counts as unchanged (or updated) only while its person's link still holds.
+      if (!await this.#linkHolds(client, row.personId)) { tally.refused.push({ legacyRef: row.legacyRef, code: "linkChanged" }); return; }
       const digest = workImportDigest({ ...row, endDate: null });
       const { rows: held } = await client.query<{ id: string; legacy_digest: string; end_date: string | null }>(
         "SELECT id, legacy_digest, to_char(end_date,'YYYY-MM-DD') AS end_date FROM work_assignments WHERE legacy_ref = $1 FOR UPDATE", [row.legacyRef]);
@@ -176,8 +210,12 @@ export class PostgresWorkImportStore {
   }
 
   async importSessions(rows: readonly WorkImportSession[]): Promise<WorkImportResult> {
+    this.#candidateLinks();
     return this.#batch("work_sessions", rows, async (client, row, tally) => {
       const digest = workImportDigest(row);
+      // A session is its placement's person's history: that person's link is rechecked before the held check.
+      const { rows: owner } = await client.query<{ person_principal_id: string }>("SELECT person_principal_id FROM work_assignments WHERE legacy_ref = $1", [row.placementLegacyRef]);
+      if (owner[0] && !await this.#linkHolds(client, owner[0].person_principal_id)) { tally.refused.push({ legacyRef: row.legacyRef, code: "linkChanged" }); return; }
       const { rows: held } = await client.query<{ legacy_digest: string }>("SELECT legacy_digest FROM work_sessions WHERE legacy_ref = $1", [row.legacyRef]);
       if (held[0]) { this.#same(tally, row.legacyRef, held[0].legacy_digest, digest); return; }
       const { rows: placement } = await client.query<{ id: string; person_principal_id: string; org_id: string; store_id: string }>(
@@ -202,8 +240,11 @@ export class PostgresWorkImportStore {
     // The sessions named by the decisions this batch accepted (written, or stored with the same content): the relink
     // below touches only these, so a session outside the batch's accepted decisions (one a run held) never changes.
     const named = new Set<string>();
+    this.#candidateLinks();
     const result = await this.#batch("work_decisions", rows, async (client, row, tally) => {
       const digest = workImportDigest(row);
+      // Before the day check and the held check: a decision is its person's history.
+      if (!await this.#linkHolds(client, row.personId)) { tally.refused.push({ legacyRef: row.legacyRef, code: "linkChanged" }); return; }
       // A day decision names exactly the imported sessions its day holds now, checked before anything else: a stored
       // decision with the same content is not accepted either while its day holds another imported session.
       if (row.scope === "day" && row.daySessionLegacyRefs !== undefined) {
