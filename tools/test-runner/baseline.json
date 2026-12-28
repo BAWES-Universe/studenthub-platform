@@ -308,6 +308,7 @@
     "dist/packages/db/test/postgres-work-staff-assignments-acceptance.test.js",
     "dist/packages/db/test/postgres-work-store-approvals-acceptance.test.js",
     "dist/packages/db/test/postgres-work-store-changes-acceptance.test.js",
+    "dist/packages/db/test/postgres-work-store-moved-worker-acceptance.test.js",
     "dist/packages/db/test/postgres-work-track-acceptance.test.js"
   ],
   "dbNodeTests": [

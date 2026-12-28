@@ -18,3 +18,7 @@ export { LINK_REPORT_RULES, LinkReportError, linkReportCounts, readLinkReport } 
 export type { LinkReport, LinkReportRule } from "./link-report.js";
 export { PostgresLegacyPayHistoryStore } from "./legacy-pay-history.js";
 export type { LegacyPayHistoryImportResult, LegacyPayHistoryRefusal, LegacyPayHistoryStored, LegacyPayHistoryTransferRow, LegacyPayStatus } from "./legacy-pay-history.js";
+export { emailDigest } from "../access/legacy-email.js";
+export { readAccessPolicy, recordAccessDecision } from "../access/legacy-decisions.js";
+export type { LegacyAccessRow } from "./legacy-access.js";
+export { importLegacyAccess } from "./legacy-access.js";

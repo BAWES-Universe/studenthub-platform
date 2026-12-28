@@ -69,7 +69,7 @@ const brand = (uuid: string, company: number | null, name: string): Row =>
   ({ brand_uuid: uuid, company_id: company, brand_name_en: name, brand_created_datetime: null, brand_updated_datetime: null });
 const legacy = (): Sources => ({
   country: [], currency: [], bank: [], tag: [], mall: [], university: [], area: [], store: [],
-  contact: [], company_contact: [], contact_email: [], contact_phone: [], candidate: [],
+  store_manager: [], contact: [], company_contact: [], contact_email: [], contact_phone: [], candidate: [],
   brand: [brand(B1, Number(A), "Synthetic Brand One"), brand(B2, Number(B), "Synthetic Brand Two")],
   company: [
     { company_id: Number(A), parent_company_id: null, deleted: 0, company_name: "Synthetic Company A" },

@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { M4_SOURCES, planM4, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
-import { acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
+import { ACCESS_DECISIONS_ENABLED, acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
 import { DocumentPromotionError, type DocumentPromotionOutcome } from "../../../packages/private-documents/src/legacy-promotion.js";
 import type { LegacyObjectReader } from "../src/m2-document-check.js";
 import type { StagedDocument, StagingObjects } from "../src/m2-copy.js";
@@ -60,6 +60,9 @@ interface FakeDb {
   schemaReady: boolean;
   /** Whether the latest-write stamp (0665) is migrated; only `write` needs it. */
   lastWriteReady?: boolean;
+  accessReady?: boolean;
+  accessPolicy?: "offer" | "staffOnly";
+  policyReads?: number;
   writer: object | null;
   /** Set when the lock-holding session is lost: the lock is gone and that session is dead. */
   sessionLost: boolean;
@@ -173,7 +176,7 @@ interface Harness {
   readonly err: string[];
   readonly state: { locked: boolean; released: number; closed: number; reads: number; receiptAtRelease: string | undefined; halted: number[] };
   readonly file: (name: string) => string;
-  readonly receipt: (mode: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => M4Receipt;
+  readonly receipt: (mode: "plan" | "write" | "accessdecision" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => M4Receipt;
 }
 
 function harness(opts: HarnessOptions = {}): Harness {
@@ -192,6 +195,13 @@ function harness(opts: HarnessOptions = {}): Harness {
     brandLinks: async (r) => { calls.push("brand_company"); return ok(r.length); },
     stores: async (r) => { calls.push("store"); return ok(r.length); },
     contacts: async (r) => { calls.push("company_contact"); return ok(r.length); },
+    legacyAccess: async (rows, id, policy) => {
+      assert.deepEqual([id, policy], [invocation, db.accessPolicy ?? "staffOnly"]);
+      calls.push("legacy_access");
+      return { ...ok(rows.length), withdrawn: 0, stale: [], issues: rows.map((row) => ({
+        rule: row.reason ?? (policy === "offer" ? "access.offered" : "access.staffOnlyPolicy"), legacyId: row.legacyId,
+      })) };
+    },
     people: async (r) => { calls.push("candidate"); return ok(r.length); },
     personContacts: async (r) => { calls.push("candidate_contact"); return ok(r.length); },
     ...opts.writers,
@@ -201,6 +211,16 @@ function harness(opts: HarnessOptions = {}): Harness {
     hasOperator: async (id) => db.operators.has(id),
     schemaReady: async () => db.schemaReady,
     lastWriteReady: async () => db.lastWriteReady ?? true,
+    accessReady: async () => db.accessReady ?? true,
+    accessPolicy: async () => {
+      assert.equal(db.writer, me, "the write reads the policy on the writer session");
+      db.policyReads = (db.policyReads ?? 0) + 1;
+      return db.accessPolicy ?? "staffOnly";
+    },
+    recordDecision: async (decision) => {
+      assert.equal(db.writer, me);
+      calls.push(`decision:${decision}`);
+    },
     civilKey: async (key) => (db.civilKeyCheck === null ? "missing" : key.toString("base64") === db.civilKeyCheck ? "ok" : "mismatch"),
     provisionCivilKeyCheck: async (key, targetId) => {
       calls.push("keycheck");
@@ -216,7 +236,7 @@ function harness(opts: HarnessOptions = {}): Harness {
         if (db.sessionLost || db.writer !== me) throw new Error("m4.writerLost");
         return f(...a);
       };
-      return { catalogue: fenced(writers.catalogue), companies: fenced(writers.companies), brandLinks: fenced(writers.brandLinks), stores: fenced(writers.stores), contacts: fenced(writers.contacts), people: fenced(writers.people), personContacts: fenced(writers.personContacts) };
+      return { catalogue: fenced(writers.catalogue), companies: fenced(writers.companies), brandLinks: fenced(writers.brandLinks), stores: fenced(writers.stores), contacts: fenced(writers.contacts), legacyAccess: fenced(writers.legacyAccess), people: fenced(writers.people), personContacts: fenced(writers.personContacts) };
     },
     promotionReady: async () => db.promotionReady,
     promoter: (exclude) => {
@@ -526,7 +546,7 @@ function harness(opts: HarnessOptions = {}): Harness {
       err.push(line);
     },
   };
-  const receipt = (mode: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
+  const receipt = (mode: "plan" | "write" | "accessdecision" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
   return { dir, invocation, deps, calls, out, err, state, file, receipt };
 }
 
@@ -549,7 +569,7 @@ test("plan publishes its own counts-only receipt bound to the invocation, revisi
       [2, "plan", "ok", h.invocation, REVISION, ARTIFACT, TARGET, OPERATOR]);
     assert.deepEqual(r.refresh, { startedAt: REFRESH.startedAt, finishedAt: REFRESH.finishedAt, totalRows: 42 });
     assert.match(r.plan!, /^[0-9a-f]{64}$/);
-    assert.equal(r.steps.length, 14);
+    assert.equal(r.steps.length, 15);
     assert.equal(r.today, "2026-11-23");
     // M-1 on the run date: exactly 16 that day, and an archived candidate reported by rule only.
     assert.deepEqual(r.steps.at(-2), { step: "candidate", legacy: 2, mapped: 1, rules: { "candidate.archived": 1 } });
@@ -625,7 +645,7 @@ test("the plan binds the reconciliation: same mapped rows and digests with other
     // A lookup row the mapped candidates never reference.
     ["unreferenced lookup row", { ...base, country: [{ country_id: 9, country_nationality_name_en: `${SECRET}ian` }] }],
   ];
-  const mapped = (rows: M4Sources) => { const p = planM4(rows, "2026-11-23"); return [p.people.people, p.personContacts.contacts, p.catalogue.map((c) => c.items), p.companies.organizations, p.brandLinks.links, p.stores.stores, p.contacts.contacts]; };
+  const mapped = (rows: M4Sources) => { const p = planM4(rows, "2026-11-23", Buffer.from(DIGEST_KEY, "base64")); return [p.people.people, p.personContacts.contacts, p.catalogue.map((c) => c.items), p.companies.organizations, p.brandLinks.links, p.stores.stores, p.contacts.contacts, p.access.rows]; };
   for (const [label, rows] of variants) {
     assert.deepEqual(mapped(rows), mapped(base), `${label}: every mapped row and digest is the same`);
     const h = harness({ env: { M4_EXPECTED_PLAN: expected }, rows });
@@ -650,13 +670,14 @@ test("write imports in order under the writer lock and its own receipt passes ac
   try {
     const code = await main(["write"], h.deps);
     assert.equal(code, 0);
-    assert.equal(h.calls.length, 16);
+    assert.equal(h.calls.length, 17);
     assert.deepEqual(h.calls.slice(-3), ["candidate_contact", "mappedLegacyIds", "stagedContactIds"], "the id map and the staged contacts are read after every write");
     const r = h.receipt("write");
     assert.deepEqual([r.kind, r.status, r.plan, r.invocation, r.code, r.unconfirmed], ["write", "ok", expected, h.invocation, undefined, undefined]);
     assert.deepEqual(r.steps.map((s) => s.step), h.calls.slice(0, -2));
     assert.ok(Object.values(r.vanished!).every((n) => n === 0) && Object.keys(r.vanished!).length === 12, "nothing imported earlier is gone from legacy");
-    assert.deepEqual(r.stale, { brand_company: 0, candidate_contact: 0, company_contact: 0 }, "nothing earlier runs wrote is left unwritten by this plan");
+    assert.equal(r.accessPolicy, "staffOnly");
+    assert.deepEqual(r.stale, { brand_company: 0, candidate_contact: 0, company_contact: 0, legacy_access: 0 }, "nothing earlier runs wrote is left unwritten by this plan");
     assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true ")), "the log reports the final status");
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the target's latest write is this one, ok");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
@@ -715,11 +736,11 @@ test("write reports brand links, staged contacts and company contacts its plan n
     const code = await main(["write"], h.deps);
     assert.equal(code, 3);
     const r = h.receipt("write");
-    assert.deepEqual([r.status, r.code, r.stale], ["incomplete", undefined, { brand_company: 1, candidate_contact: 1, company_contact: 1 }]);
+    assert.deepEqual([r.status, r.code, r.stale], ["incomplete", undefined, { brand_company: 1, candidate_contact: 1, company_contact: 1, legacy_access: 0 }]);
     assert.ok(Object.entries(r.vanished!).every(([step, n]) => n === (step === "company_contact" ? 1 : 0)), "only the deleted company contact is gone");
     assert.ok(!acceptWrite(r, h.invocation, expected, code), "a write with stale staged contacts is not accepted for promotion");
     const report = JSON.parse(readFileSync(path.join(h.file("out"), `${h.invocation}.write.report.json`), "utf8"));
-    assert.deepEqual(report.stale, { brand_company: ["brand-unlinked-5"], candidate_contact: ["990002"], company_contact: ["l-2"] }, "the private report names them by legacy id");
+    assert.deepEqual(report.stale, { brand_company: ["brand-unlinked-5"], candidate_contact: ["990002"], company_contact: ["l-2"], legacy_access: [] }, "the private report names them by legacy id");
     assert.deepEqual(report.vanished.company_contact, ["l-9"]);
     const pub = [JSON.stringify(r), h.out.join("\n"), h.err.join("\n")].join("\n");
     for (const v of ["990002", "brand-unlinked-5", "l-2", "l-9"]) assert.ok(!pub.includes(v), `the receipt and log carry no ${v}`);
@@ -896,7 +917,7 @@ test("a late failure ends failed, listing the confirmed steps and the unconfirme
     const r = h.receipt("write");
     assert.deepEqual([r.status, r.code, r.plan], ["failed", "m4.failed", expected]);
     assert.deepEqual(r.steps.map((s) => s.step), h.calls); // the failing stores writer records no call
-    assert.deepEqual(r.unconfirmed, ["store", "company_contact", "candidate", "candidate_contact"]);
+    assert.deepEqual(r.unconfirmed, ["store", "company_contact", "legacy_access", "candidate", "candidate_contact"]);
     assert.deepEqual(h.err, ["m4: m4.failed"]);
     assert.ok(!acceptWrite(r, h.invocation, expected, 1));
     const shared = readFileSync(path.join(h.file("out"), `${h.invocation}.write.receipt.json`), "utf8") + h.err.join("\n") + h.out.join("\n");
@@ -918,7 +939,7 @@ test("a step whose writer committed but whose result fails the checks is not cou
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "started" }, "a failed write stays the latest, started, so it stops any earlier accepted write's promotion");
     assert.equal(r.code, "m4.report.unsafeRefusal");
     assert.equal(r.steps.at(-1)!.step, "company");
-    assert.deepEqual(r.unconfirmed, ["brand_company", "store", "company_contact", "candidate", "candidate_contact"]);
+    assert.deepEqual(r.unconfirmed, ["brand_company", "store", "company_contact", "legacy_access", "candidate", "candidate_contact"]);
     assert.ok(!JSON.stringify(r).includes(SECRET));
   } finally { cleanup(h); }
 });
@@ -956,6 +977,7 @@ test("every refusal exits 2 before any write; after the name is claimed it publi
     { name: "operator", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), operators: new Set(["someone-else"]) } }, receipt: true, reads: true },
     { name: "schema", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), schemaReady: false } }, receipt: true, reads: true },
     { name: "schema", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), lastWriteReady: false } }, receipt: true, reads: true },
+    { name: "schema", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), accessReady: false } }, receipt: true, reads: true },
     { name: "writerBusy", argv: ["write"], opts: { env: { M4_EXPECTED_PLAN: expected }, db: { ...fakeDb(), writer: {} } }, receipt: true, reads: true },
   ];
   for (const c of cases) {
@@ -992,7 +1014,7 @@ test("losing the lock session mid-write stops further writes, fails the attempt 
     const r = h.receipt("write");
     assert.deepEqual([r.status, r.code], ["failed", "m4.writerLost"]);
     assert.equal(r.steps.at(-1)!.step, "company");
-    assert.deepEqual(r.unconfirmed, ["brand_company", "store", "company_contact", "candidate", "candidate_contact"]);
+    assert.deepEqual(r.unconfirmed, ["brand_company", "store", "company_contact", "legacy_access", "candidate", "candidate_contact"]);
     assert.ok(!h.calls.includes("store") && !h.calls.includes("company_contact"));
     assert.ok(!acceptWrite(r, h.invocation, expected, code));
   } finally { cleanup(h); }
@@ -1008,7 +1030,7 @@ test("a lock lost after the last batch still fails the attempt: exclusivity is r
     const code = await main(["write"], h.deps);
     assert.equal(code, 1);
     const r = h.receipt("write");
-    assert.deepEqual([r.status, r.code, r.steps.length, r.unconfirmed], ["failed", "m4.writerLost", 14, []]);
+    assert.deepEqual([r.status, r.code, r.steps.length, r.unconfirmed], ["failed", "m4.writerLost", 15, []]);
     assert.ok(!acceptWrite(r, h.invocation, expected, code));
   } finally { cleanup(h); }
 });
@@ -2441,4 +2463,112 @@ test("payhistory is refused before any mirror read or write without its build, o
   assert.equal(await run("refreshProvenance", { dir: plain }), 0, "a refresh without provenance is not enough");
   assert.equal(await run("generationMismatch", { markers: ["0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c3d"] }), 1);
   assert.ok(await run("inputIncomplete", { countDrift: 1 }) > 1);
+});
+
+test("plan binds manager, pointer and member verification without reading policy or disclosing personal details", async () => {
+  const base = sources();
+  const manager = { store_manager_uuid: "private-manager", store_id: 1, company_id: 7, name: "Sample Manager",
+    email: "manager@example.invalid", email_verification: 1, updated_at: "2026-10-01" };
+  const rows = { ...base, store_manager: [manager] };
+  const db = fakeDb();
+  const h = harness({ db, rows });
+  try {
+    assert.equal(await main(["plan"], h.deps), 0);
+    const plan = h.receipt("plan");
+    assert.equal(plan.accessPolicy, undefined);
+    assert.equal(db.policyReads, undefined);
+    assert.equal(h.state.closed, 0, "a plan opens no target");
+    assert.deepEqual(plan.steps.find((s) => s.step === "legacy_access")?.rules, { "access.eligible": 1, "access.unverified": 1 });
+    const publicText = JSON.stringify(plan) + h.out.join(" ");
+    const privateText = readFileSync(h.file(`out/${h.invocation}.plan.report.json`), "utf8");
+    assert.ok(!publicText.includes(manager.store_manager_uuid) && privateText.includes(manager.store_manager_uuid));
+    for (const value of [manager.name, manager.email]) assert.ok(!(publicText + privateText).includes(value));
+    for (const changed of [
+      { ...rows, store_manager: [{ ...manager, email: "other@example.invalid" }] },
+      { ...rows, store_manager: [{ ...manager, email_verification: 0 }] },
+      { ...rows, store: [{ ...base.store[0], store_manager_uuid: "p-1" }] },
+      { ...rows, contact: [{ ...base.contact[0], contact_email_verification: 1 }] },
+    ]) assert.notEqual(await planId({ rows: changed }), plan.plan);
+    for (const accessPolicy of ["staffOnly", "offer"] as const) {
+      const db = { ...fakeDb(), accessPolicy };
+      const w = harness({ db, rows, env: { M4_EXPECTED_PLAN: plan.plan } });
+      try {
+        assert.equal(await main(["write"], w.deps), 0);
+        assert.equal(db.policyReads, 1);
+        assert.equal(w.receipt("write").accessPolicy, accessPolicy);
+        assert.deepEqual(w.receipt("write").steps.find((s) => s.step === "legacy_access")?.rules,
+          { "access.unverified": 1, [accessPolicy === "offer" ? "access.offered" : "access.staffOnlyPolicy"]: 1 });
+      } finally { cleanup(w); }
+    }
+  } finally { cleanup(h); }
+});
+
+test("held access blocks promotion and disposal even if a store conflict accompanies it", async () => {
+  const expected = await planId();
+  for (const conflict of [true, false]) {
+    const db = fakeDb();
+    const w = harness({ db, env: { M4_EXPECTED_PLAN: expected }, writers: {
+      stores: async () => ({ ...ok(0), conflicts: conflict ? [{ legacyId: "1" }] : [] }),
+      legacyAccess: async () => ({ ...ok(0), withdrawn: 0, issues: [], stale: ["private-access-id"] }),
+    } });
+    try {
+      assert.equal(await main(["write"], w.deps), 3);
+      const receipt = w.receipt("write");
+      // Refused rows win: a conflict with held access is refused_rows, never the incomplete dispose and promote accept.
+      const status = conflict ? "refused_rows" : "incomplete";
+      assert.deepEqual([receipt.status, receipt.stale?.legacy_access, db.lastWrite?.status], [status, 1, status]);
+      assert.ok(!JSON.stringify(receipt).includes("private-access-id"));
+      const report = JSON.parse(readFileSync(w.file(`out/${w.invocation}.write.report.json`), "utf8"));
+      assert.deepEqual(report.stale.legacy_access, ["private-access-id"]);
+      const input = w.file("disposition.json");
+      writeFileSync(input, JSON.stringify({ entries: [{ mode: "write", bucket: "stale", step: "legacy_access", legacyId: "private-access-id",
+        kind: null, decision: "exclude", reason: "deleted_in_legacy" }] }));
+      const d = harness({ dir: w.dir, db, env: { M4_DISPOSE_WRITE: w.invocation, M4_EXPECTED_PLAN: expected, M4_DISPOSE_INPUT: input, M4_DISPOSE_OPERATOR: "op-a" } });
+      assert.equal(await main(["dispose"], d.deps), 2);
+      assert.deepEqual(d.err, [conflict ? "m4: refused.dispositionWrite" : "m4: refused.notEligible"]);
+      const p = harness({ dir: w.dir, db, env: { M4_ACCEPTED_WRITE: w.invocation, M4_EXPECTED_PLAN: expected } });
+      assert.equal(await main(["promote"], p.deps), 2);
+      assert.equal(p.receipt("promote").code, "acceptedWrite");
+    } finally { cleanup(w); }
+  }
+});
+
+test("accessdecision is dormant until a reviewed recorder design pins it", async () => {
+  assert.equal(ACCESS_DECISIONS_ENABLED, false, "no decision is recordable from the command line");
+  const env = { M4_ACCESS_DECISION: "D2", M4_ACCESS_VALUE: "offer",
+    M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10" };
+  for (const deps of [(h: Harness) => h.deps, (h: Harness) => ({ ...h.deps, accessDecisions: false })]) {
+    const db = fakeDb();
+    const h = harness({ db, env: { ...env, M4_ACCESS_DECISIONS: "1", ACCESS_DECISIONS_ENABLED: "true" } });
+    try {
+      assert.equal(await main(["accessdecision"], deps(h)), 2);
+      assert.equal(h.receipt("accessdecision").code, "decisionUnpinned");
+      assert.deepEqual(h.calls, [], "no target is claimed and no decision is recorded");
+      assert.equal(h.state.reads, 0);
+      assert.equal(db.lastWrite, undefined);
+    } finally { cleanup(h); }
+  }
+});
+
+test("accessdecision reads no legacy data and cannot bypass the write target checks", async () => {
+  const env = { M4_ACCESS_DECISION: "D2", M4_ACCESS_VALUE: "staffOnly",
+    M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10" };
+  for (const [code, db] of [
+    ["schema", { ...fakeDb(), accessReady: false }],
+    ["target", { ...fakeDb(), marker: null }],
+    ["operator", { ...fakeDb(), operators: new Set<string>() }],
+    ["writerBusy", { ...fakeDb(), writer: {} }],
+    ["civilKey", { ...fakeDb(), civilKeyCheck: null }],
+    [undefined, fakeDb()],
+  ] as const) {
+    const h = harness({ db, env });
+    try {
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), code ? 2 : 0);
+      assert.equal(h.receipt("accessdecision").code, code);
+      assert.deepEqual(h.calls, code ? [] : ["decision:D2"]);
+      assert.equal(h.state.reads, 0);
+      assert.equal(db.lastWrite, undefined);
+      assert.ok(!JSON.stringify(h.receipt("accessdecision")).includes("TEST-10"));
+    } finally { cleanup(h); }
+  }
 });

@@ -35,6 +35,13 @@ test("SHU-243 manifest derives every runtime requirement and semantic input", ()
   assert.equal(new Set(DEPLOYMENT_ENV_MANIFEST.required).size, DEPLOYMENT_ENV_MANIFEST.required.length);
 });
 
+test("Legacy access can be disabled by omitting the gateway digest key", () => {
+  const compose = readFileSync(join(repositoryRoot, "deploy/coolify/compose.yaml"), "utf8");
+  assert.match(compose, /^      M4_CONTACT_DIGEST_KEY:$/m);
+  assert.ok(!REQUIRED_COOLIFY_ENV.includes("M4_CONTACT_DIGEST_KEY"));
+  assert.ok(!REQUIRED_DEPLOYMENT_ENV.includes("M4_CONTACT_DIGEST_KEY"));
+});
+
 test("SHU-243 missing key fails with an actionable application-scoped message", async () => {
   const entries = requiredEntries.filter(({ key }) => key !== "OIDC_CLIENT_SECRET");
   await assert.rejects(
