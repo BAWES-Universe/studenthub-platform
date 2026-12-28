@@ -136,18 +136,19 @@ function legacy(s: Shape): { rows: Legacy; expected: Expected } {
   return { rows: { transfer, transfer_candidate, contract: [{ contract_uuid: "c-hour", type: "HOURLY" }] }, expected: e };
 }
 
-/** Every statement text the target's clients send while a run is captured. */
-let capture: string[] | undefined;
+/** Every statement text the target's clients send while a run is captured, and the backends that sent them. */
+let capture: string[] | undefined, sessions: Set<number> | undefined;
 const originalQuery = pg.Client.prototype.query;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-(pg.Client.prototype as any).query = function (this: pg.Client, config: unknown, ...rest: unknown[]) {
+(pg.Client.prototype as any).query = function (this: pg.Client & { processID?: number }, config: unknown, ...rest: unknown[]) {
   if (capture) capture.push(typeof config === "string" ? config : (config as { text?: string } | null)?.text ?? "");
+  if (sessions && typeof this.processID === "number") sessions.add(this.processID);
   return (originalQuery as (...a: unknown[]) => unknown).call(this, config, ...rest);
 };
 
 interface World {
   readonly db: IsolatedImportDatabase; readonly person: (candidate: number) => string;
-  readonly run: () => Promise<{ exit: number; receipt: M4Receipt; ms: number; heapMb: number; statements: string[]; reads: string[] }>;
+  readonly run: () => Promise<{ exit: number; receipt: M4Receipt; ms: number; heapMb: number; statements: string[]; reads: string[]; backends: number[] }>;
 }
 /** A database with the operator, mapped companies and stores, linked candidates, a staging marker and the CLI's deps. */
 async function world(cleanup: Cleanup, label: string, s: Shape, rows: Legacy): Promise<World> {
@@ -200,22 +201,43 @@ async function world(cleanup: Cleanup, label: string, s: Shape, rows: Legacy): P
     };
     const heap = process.memoryUsage().heapUsed;
     capture = [];
+    const ran = new Set<number>();
+    sessions = ran;
     const started = performance.now();
     let exit: number, statements: string[] = [];
-    try { exit = await main(["payhistory"], deps); } finally { statements = capture ?? []; capture = undefined; }
+    try { exit = await main(["payhistory"], deps); } finally { statements = capture ?? []; capture = undefined; sessions = undefined; }
     const ms = performance.now() - started, heapMb = (process.memoryUsage().heapUsed - heap) / 2 ** 20;
     const receipt = JSON.parse(readFileSync(path.join(dir, "out", `${deps.env.M4_INVOCATION}.payhistory.receipt.json`), "utf8")) as M4Receipt;
-    return { exit, receipt, ms, heapMb, statements, reads };
+    return { exit, receipt, ms, heapMb, statements, reads, backends: [...ran] };
   };
   return { db, person, run };
 }
 
-/** Sequential scans of the read model so far, and the rows they read, from the database's own statistics (flushed by then: the CLI's sessions have ended). */
-async function readModelScans(pool: pg.Pool) {
-  await pool.query("SELECT pg_stat_clear_snapshot()");
-  const { rows } = await pool.query<{ relname: string; seq_scan: string; seq_tup_read: string; idx_scan: string }>(
-    "SELECT relname, seq_scan::text, seq_tup_read::text, coalesce(idx_scan, 0)::text AS idx_scan FROM pg_stat_user_tables WHERE relname LIKE 'legacy\\_pay\\_history\\_%' ORDER BY relname");
-  return Object.fromEntries(rows.map((r) => [r.relname.replace("legacy_pay_history_", ""), { seq: Number(r.seq_scan), seqRows: Number(r.seq_tup_read), idx: Number(r.idx_scan) }]));
+/**
+ * Sequential and index scans of the read model so far, and the rows sequential scans read, from the database's own
+ * statistics. A backend flushes its counts when it exits, and the CLI releases its sessions without waiting for that,
+ * so this first waits, bounded, until every backend the run used has gone. The counts are only real when the server
+ * counts at all, so track_counts must be on.
+ */
+async function readModelScans(url: string, backends: readonly number[]) {
+  assert.ok(backends.length > 0, "the run's backends were seen");
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    const { rows: [counting] } = await client.query<{ track_counts: string }>("SHOW track_counts");
+    assert.equal(counting!.track_counts, "on", "the server counts table scans, or a scan count proves nothing");
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const { rows: [left] } = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ANY($1::int[])", [backends]);
+      if (left!.n === 0) break;
+      assert.ok(Date.now() < deadline, `the run's ${left!.n} backends exit within 30 s, so their scan counts are flushed`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await client.query("SELECT pg_stat_clear_snapshot()");
+    const { rows } = await client.query<{ relname: string; seq_scan: string; seq_tup_read: string; idx_scan: string }>(
+      "SELECT relname, seq_scan::text, seq_tup_read::text, coalesce(idx_scan, 0)::text AS idx_scan FROM pg_stat_user_tables WHERE relname LIKE 'legacy\\_pay\\_history\\_%' ORDER BY relname");
+    return Object.fromEntries(rows.map((r) => [r.relname.replace("legacy_pay_history_", ""), { seq: Number(r.seq_scan), seqRows: Number(r.seq_tup_read), idx: Number(r.idx_scan) }]));
+  } finally { await client.end(); }
 }
 
 const VOLUME: Shape = { companies: 300, subCompanies: 60, stores: 1_500, candidates: 10_000, unlinked: 100, transfers: 6_000, heavyLines: 2_000, seed: 20261227 };
@@ -257,7 +279,10 @@ test("M5_PAY_VOLUME_RUN at legacy volume the pay history run plans what an oracl
   const { rows: [stored] } = await w.db.pool.query<{ t: number; l: number }>("SELECT (SELECT count(*)::int FROM legacy_pay_history_transfers) AS t, (SELECT count(*)::int FROM legacy_pay_history_lines) AS l");
   assert.deepEqual([stored!.t, stored!.l], [expected.transfers, expected.lines], "the read model holds exactly the planned transfers and lines");
 
-  const scans = await readModelScans(w.db.pool);
+  const scans = await readModelScans(w.db.url, first.backends);
+  // Positive control: the writer's counts are in. Every line's foreign-key check looked its transfer up, so the
+  // transfers took at least one scan per line; a count read before the writer flushed would show next to none.
+  assert.ok(scans.transfers!.idx + scans.transfers!.seq >= expected.lines, `the writer's scan counts are flushed (${JSON.stringify(scans.transfers)})`);
   // Each line's foreign-key check finds its transfer by key, not by scanning every transfer written so far: with the
   // read model analyzed while empty, a cached generic plan scanned them all (160 M rows here). A few early scans while
   // the table is small are fine; a quadratic count is not.
