@@ -50,7 +50,7 @@ Rules for the mapper (pure, importer's `m4-access-offers.ts`):
   - `access.unverified`
   - `access.unnormalisable`, a verified address that `normaliseVerifiedEmail` turns to null. Its `email_hmac` is null, `emailDigest` is never called on it, and it is never an offer.
   - `access.emailDuplicate`, when two eligible rows on one company share an address HMAC; neither is made an offer.
-- `access.unverified`, `access.unnormalisable` and `access.emailDuplicate` rows (a live person on a live company or store, but no address a claimant may match) become **review items** instead (below). The other codes make nothing: there is nobody to give access to.
+- `access.unverified`, `access.unnormalisable`, `access.pointerOnly` and `access.emailDuplicate` rows (a live person on a live company or store, but no address a claimant may match) become **review items** instead (below). The other codes make nothing: there is nobody to give access to.
 - Planning reads no destination. It reports eligibility, binds the source digests and rules into a keyed plan identity and never predicts the claim policy. A write reads the effective policy once under the writer lock, records it as `accessPolicy` in its receipt and validates the live mappings before applying company duplicate rules. Only a current, fully signed-off `offer` permits an offer.
 - Under `staffOnly`, a row that would have been an offer (live, imported, with a verified address and no duplicate) becomes a review item with reason **`access.staffOnlyPolicy`**. No offer is written.
 
@@ -60,7 +60,7 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 |---|---|
 | `id` | uuid, from its own sequence space (it is never an offer id) |
 | `source`, `legacy_table`, `legacy_id`, `org_id`, `store_id`, `digest`, `group_digest`, `invocation` | as for an offer |
-| `reason` | `access.unverified`, `access.unnormalisable`, `access.emailDuplicate`, or `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`). Exactly one reason per item; the mapper picks the first that applies in that order |
+| `reason` | `access.unverified`, `access.unnormalisable`, `access.pointerOnly` (a verified `store_pointer` with no matching `store_manager` row: legacy managers signed in only as `store_manager` rows, so the pointer alone never becomes an offer, under any policy), `access.emailDuplicate`, or `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`). Exactly one reason per item; the mapper picks the first that applies in that order. `access.pointerOnly` needs migration 0414 |
 | `email_hmac` | **none.** The item carries no address digest, so no lookup can match it to a signed-in person |
 | `contact_display` | the legacy name and address as legacy holds them, so staff can identify the person. Readable only through the staff store below, and never hashed or compared |
 | `state` | `open`, `assigned` (with `assigned_to`, `assigned_by`, `assigned_at`, `evidence`, `grant_ref`), `dismissed` (with `dismissed_by`, reason code), `withdrawn` (with `withdrawn_at`, `withdrawn_reason` and `replaced_by`, below) |
@@ -74,7 +74,7 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
   - The database enforces it with a small table, `legacy_access_current` (`(legacy_table, legacy_id)` primary key, `kind` offer or review, `record_id`). Deferred foreign keys connect each live row to its pointer in both directions. Both changes must commit together.
   - Only a current row is actionable: a claimant sees and accepts only a current open offer, and staff may assign a current open record and dismiss only a current open review. Every action re-reads `legacy_access_current` under its row lock.
 - One person on several companies gives one offer per link, as contacts do today. There is no default company (OR-F3).
-- `store_manager` and `store.store_manager_uuid` for the same store and address give one offer. The manager wins first. The pointer contributes only `access.storeDuplicate`. Company duplicate groups are then formed from the retained sources. Repeat the collapse on every refresh, including when a manager changes address or disappears.
+- `store_manager` and `store.store_manager_uuid` for the same store and address give one offer. The manager wins first. The pointer contributes only `access.storeDuplicate`. A pointer that is retained (no matching manager) is a staff item, `access.pointerOnly`: the legacy manager app's identity is `common\models\StoreManager` and its store is `store_manager.store_id` (studenthub 55119d3, `manager/config/main.php:28`), so `store.store_manager_uuid` was never a sign-in. Company duplicate groups are then formed from the retained sources, pointers included, so a member sharing a pointer's address also goes to staff. Repeat the collapse on every refresh, including when a manager changes address or disappears.
 
 ## 3. How an offer becomes a grant (identity)
 

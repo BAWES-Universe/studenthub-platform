@@ -242,7 +242,8 @@ function baselineHolds(j: Journey) {
   assert.deepEqual(stepOf(j.baseline.report(), "company_contact"), step(2, 1, { "contact.access": [L2] }, { inserted: 1 }),
     "the baseline: l1 is inserted as a contact, l2 (allow_access = 1) is reported under contact.access and not written");
   assert.equal(j.baseline.receipt.accessPolicy, "offer");
-  assert.deepEqual(stepOf(j.baseline.report(), "legacy_access").issueIds, { "access.offered": [L2, M1, `${STORE}:${P1}`].sort() });
+  // The pointer alone (no store_manager row of p1's) is a staff item, never an offer: legacy managers signed in as store_manager rows.
+  assert.deepEqual(stepOf(j.baseline.report(), "legacy_access").issueIds, { "access.offered": [L2, M1].sort(), "access.pointerOnly": [`${STORE}:${P1}`] });
   assert.deepEqual(j.baselineAccess, BASELINE_ACCESS, "the baseline: one live contact (l1), and no grant and no store manager access at all");
 }
 /** The second write's outcome, and that a third write on the same rows reports the same and changes nothing. */
@@ -253,7 +254,7 @@ function steady(j: Journey) {
   return second;
 }
 
-test("CONTACT_ACCESS_MEMBERS a member, manager and pointer yield three offers, no principal or grant", async (t) => {
+test("CONTACT_ACCESS_MEMBERS a member and manager yield two offers and the pointer a staff item, no principal or grant", async (t) => {
   const j = await journey(t, (s) => s);
   baselineHolds(j);
   assert.deepEqual([j.baseline.exit, j.baseline.receipt.status], [0, "ok"], "the member leaves the baseline write ok (exit 0): contact.access is a report rule, not a refusal");
@@ -268,8 +269,9 @@ test("CONTACT_ACCESS_MEMBERS a member, manager and pointer yield three offers, n
     JOIN legacy_access_current c ON c.record_id=o.id ORDER BY o.source`)).rows, [
     { source: "member", legacy_id: L2, state: "open" },
     { source: "store_manager", legacy_id: M1, state: "open" },
-    { source: "store_pointer", legacy_id: `${STORE}:${P1}`, state: "open" },
-  ], "all three sources stay open across replays");
+  ], "both offers stay open across replays");
+  assert.deepEqual((await j.db.pool.query("SELECT legacy_table,legacy_id,reason,state FROM legacy_access_review")).rows,
+    [{ legacy_table: "store", legacy_id: `${STORE}:${P1}`, reason: "access.pointerOnly", state: "open" }], "the pointer waits for staff");
   assert.equal(j.baselineAccess.storeRows, 0, "the store's manager (m1, and the pointer to p1) gets no store_manager_access row");
   assert.equal((await j.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM principals")).rows[0]!.n, 0, "no legacy contact or member became a person who can sign in");
   const second = steady(j);
@@ -292,11 +294,12 @@ test("CONTACT_ACCESS_TURNED_ON a contact whose access legacy turns on stays a li
   assert.deepEqual(await mapRows(j.db.pool, "company_contact"), j.storedMaps, "l1's id map row is unchanged");
   const changes = changedTables(j.stored, j.afterSecond);
   assert.deepEqual(Object.fromEntries(Object.entries(changes).map(([name, c]) => [name, [c.added.length, c.removed.length]])), {
-    "public.legacy_access_offers": [1, 1], "public.legacy_access_current": [2, 1], "public.legacy_access_review": [2, 0],
-  }, "only the former pointer's offer and the now-duplicate pair change");
-  assert.deepEqual((await j.db.pool.query("SELECT legacy_id,reason,state FROM legacy_access_review ORDER BY legacy_id")).rows,
-    [L1, `${STORE}:${P1}`].sort().map((legacy_id) => ({ legacy_id, reason: "access.emailDuplicate", state: "open" })));
-  assert.deepEqual((await j.db.pool.query("SELECT legacy_id,withdrawn_reason FROM legacy_access_offers WHERE state='withdrawn'")).rows,
+    "public.legacy_access_current": [2, 1], "public.legacy_access_review": [3, 1],
+  }, "only the pointer's staff item and the now-duplicate pair change; no offer changes");
+  assert.deepEqual((await j.db.pool.query("SELECT legacy_id,reason,state FROM legacy_access_review WHERE state='open' ORDER BY legacy_id")).rows,
+    [{ legacy_id: L1, reason: "access.emailDuplicate", state: "open" }, { legacy_id: `${STORE}:${P1}`, reason: "access.pointerOnly", state: "open" }].sort((a, b) => a.legacy_id < b.legacy_id ? -1 : 1),
+    "l1 joins the pointer's address group; the pointer keeps its own reason");
+  assert.deepEqual((await j.db.pool.query("SELECT legacy_id,withdrawn_reason FROM legacy_access_review WHERE state='withdrawn'")).rows,
     [{ legacy_id: `${STORE}:${P1}`, withdrawn_reason: "group" }]);
   noPrivate(j);
 });
