@@ -68,7 +68,9 @@ async function heads(client: pg.PoolClient) {
   const previous = new Map<string, Previous>();
   await client.query("SELECT record_id FROM legacy_access_current ORDER BY record_id FOR UPDATE");
   for (const kind of ["offer", "review"] as const) {
-    const extra = kind === "offer" ? "(state='open' AND expires_at <= clock_timestamp()) AS expired, NULL::text AS reason" : "false AS expired, reason";
+    // One clock for the whole write: the transaction's start (now()), which is also every retirement's withdrawn_at,
+    // so an offer is lapsed exactly when it is retired at or after its deadline (and the deferred 0415 check holds).
+    const extra = kind === "offer" ? "(state='open' AND expires_at <= now()) AS expired, NULL::text AS reason" : "false AS expired, reason";
     const { rows } = await client.query<Previous>(`SELECT legacy_table,legacy_id,id,state,digest,group_digest,org_id,store_id,${extra}
       FROM ${tableFor(kind)} WHERE replaced_by IS NULL ORDER BY id FOR UPDATE`);
     for (const row of rows) {
@@ -108,7 +110,8 @@ function withdrawal(current: Previous | undefined, row: Placement | undefined, g
     return "revoked";
   }
   if (current.digest !== row.digest || current.org_id !== row.orgId || current.store_id !== row.storeId) return "changed";
-  if (current.kind === "offer" && current.expired && reason === "access.offerExpired") return "expired";
+  // A lapsed offer on an unchanged source is withdrawn as expired, whatever reason its staff item carries.
+  if (current.kind === "offer" && current.expired) return "expired";
   if (group !== current.group_digest) return "group";
   if (current.kind !== (reason ? "review" : "offer")) return "policy";
   // A review item whose reason no longer applies (a staff-only item that is now held because its offer expired, or
@@ -175,6 +178,13 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       }
       const reason = derived === null && row && expiries.has(expiredSource(row)) ? "access.offerExpired" : derived;
       const cause = withdrawal(current, row, group, reason, collapsed, unknown);
+      // A staff dismissal stands unless its own source row changes or leaves: a reason-only change (policy, group)
+      // keeps the dismissed item as it is.
+      if (current?.state === "dismissed" && row && (cause === "policy" || cause === "group")) {
+        report(row.legacyId, reason ?? "access.offered");
+        unchanged++;
+        continue;
+      }
       if (current?.state === "claimed" || current?.state === "assigned") {
         if (cause && cause !== "policy") stale.push(current.legacy_id);
         else unchanged++;
@@ -187,7 +197,7 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       if (replacement) inserted++;
       if (current) {
         await client.query(`UPDATE ${tableFor(current.kind)}
-          SET state='withdrawn',withdrawn_at=clock_timestamp(),withdrawn_reason=$2,replaced_by=$3 WHERE id=$1`,
+          SET state='withdrawn',withdrawn_at=now(),withdrawn_reason=$2,replaced_by=$3 WHERE id=$1`,
           [current.id, cause, replacement]);
         if (!replacement) await client.query("DELETE FROM legacy_access_current WHERE record_id=$1", [current.id]);
         withdrawn++;
