@@ -545,6 +545,11 @@ export function acceptWrite(receiptJson: unknown, invocation: string, expectedPl
   return r.schemaVersion === 2 && r.kind === "write" && r.invocation === invocation && r.status === "ok" && r.plan === expectedPlan;
 }
 
+/** A write receipt whose legacy access is settled: not `pending` or `unknown` (0417), and no failure code. */
+export function accessSettled(write: Partial<M4Receipt>): boolean {
+  return write.code === undefined && write.access !== "pending" && write.access !== "unknown";
+}
+
 /** Writes the whole file or nothing: a temporary file beside it, mode 600, then a rename. */
 export function writeWhole(file: string, value: unknown): void {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -1032,7 +1037,7 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     accessHandoff: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
       const { rows } = await writer.query<{ reconciled: string | null; activated: string | null }>(
-        "SELECT reconciled_invocation::text AS reconciled, activated_invocation::text AS activated FROM legacy_access_handoff WHERE singleton FOR SHARE");
+        "SELECT reconciled_invocation::text AS reconciled, activated_invocation::text AS activated FROM legacy_access_handoff WHERE singleton");
       return rows[0] ?? { reconciled: null, activated: null };
     },
     lastWrite: async () => {
@@ -1430,6 +1435,15 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       accessWrite = write;
       target = deps.target(env);
       await claimWriteTarget(target);
+      // The write's own receipt, if it is still on disk, must be this destination's and build's ok write receipt.
+      const writeReceipt = path.join(dir, `${write}.write.receipt.json`);
+      let prior: Partial<M4Receipt> | undefined;
+      try { prior = JSON.parse(readFileSync(writeReceipt, "utf8")) as Partial<M4Receipt>; } catch (error) {
+        // Only a receipt that is not there is absent; an unreadable or corrupt one is refused.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse("accessWriteReceipt");
+      }
+      if (prior && (prior.schemaVersion !== 2 || prior.kind !== "write" || prior.invocation !== write || prior.status !== "ok"
+        || prior.target !== targetId || prior.revision !== revision || prior.artifact !== artifact || typeof prior.plan !== "string")) return refuse("accessWriteReceipt");
       const last = await target.lastWrite();
       if (last?.invocation === write && last.status === "ok") {
         const handoff = await target.accessHandoff();
@@ -1438,13 +1452,13 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
         access = "activated";
       } else access = "superseded";
       if (!await target.stillHeld()) throw new Error("m4.writerLost");
-      const writeReceipt = path.join(dir, `${write}.write.receipt.json`);
-      let prior: Partial<M4Receipt> | undefined;
-      try { prior = JSON.parse(readFileSync(writeReceipt, "utf8")) as Partial<M4Receipt>; } catch { prior = undefined; }
-      const rewrite = prior?.schemaVersion === 2 && prior.kind === "write" && prior.invocation === write && prior.status === "ok";
-      if (rewrite) writeWhole(writeReceipt, { ...prior, access });
+      // Activated: the run's failure code is settled with it. Superseded: the code stays, with the receipt's history.
+      if (prior) {
+        const { code: _settled, ...rest } = prior;
+        writeWhole(writeReceipt, access === "activated" ? { ...rest, access } : { ...prior, access });
+      }
       publish("ok");
-      deps.log(`m4 accessstatus write=${write} access=${access} receipt=${rewrite ? "updated" : "absent"}`);
+      deps.log(`m4 accessstatus write=${write} access=${access} receipt=${prior ? "updated" : "absent"}`);
       return 0;
     }
 
@@ -1666,6 +1680,8 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   if (!write || write.schemaVersion !== 2 || write.kind !== "write" || write.invocation !== accepted || write.status !== wanted || write.plan !== expected
     || write.target !== targetId || write.revision !== revision || write.artifact !== artifact
     || typeof write.contacts !== "string" || !HEX64.test(write.contacts) || typeof write.digestKey !== "string") return refuse("acceptedWrite");
+  // A write whose access is not reconciled (0417), or whose run ended with a code, is never consumed: `m4 accessstatus` first.
+  if (!accessSettled(write)) return refuse("accessUnreconciled");
   bind({ revision, artifact, target: targetId, plan: expected, acceptedWrite: accepted });
   let gate: DispositionGate | undefined;
   if (gated) {
@@ -1866,6 +1882,7 @@ async function dispose(deps: CliDeps, confirm: boolean, revision: string, target
   const write = readJsonFile(path.join(dir, `${writeInvocation}.write.receipt.json`)) as Partial<M4Receipt> | undefined;
   if (!write || write.schemaVersion !== 2 || write.kind !== "write" || write.invocation !== writeInvocation || write.status !== "incomplete" || write.plan !== expected
     || write.target !== targetId || write.revision !== revision || write.artifact !== artifact || typeof write.operator !== "string" || !ORG_ID.test(write.operator)) return refuse("dispositionWrite");
+  if (!accessSettled(write)) return refuse("accessUnreconciled");
   bound = { ...bound, plan: expected, acceptedWrite: writeInvocation };
   bind(bound);
   const report = loadWriteReport(dir, write);

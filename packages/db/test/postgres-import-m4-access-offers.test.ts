@@ -415,7 +415,8 @@ test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", asy
   assert.equal((await h.once("accessstatus", { M4_ACCESS_WRITE: latest })).exit, 0);
   assert.equal((await handoff())?.a, latest, "accessstatus activates the reconciled write");
   assert.deepEqual((await h.sql("SELECT invocation::text AS invocation, status FROM legacy_import_last_write"))[0], written, "no write was replayed");
-  assert.equal(JSON.parse(h.receipts().find((r) => r.name === receiptName)!.text).access, "activated");
+  const settled = JSON.parse(h.receipts().find((r) => r.name === receiptName)!.text);
+  assert.deepEqual([settled.access, settled.code], ["activated", undefined], "activated, with the settled code dropped");
   // A write that is no longer the latest can never be activated: accessstatus says superseded and changes nothing.
   const older = randomUUID();
   assert.equal((await h.once("accessstatus", { M4_ACCESS_WRITE: older })).receipt.access, "superseded", "another write is superseded");
