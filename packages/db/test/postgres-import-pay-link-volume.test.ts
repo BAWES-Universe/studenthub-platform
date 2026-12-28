@@ -140,10 +140,11 @@ test("PAY_LINK_VOLUME_STATEMENTS: 5,000 transfers and 50,000 lines are written w
     assert.deepEqual(readCandidates(s), want, `the link read of transfer ${k} names its own candidates once each`);
   });
   assert.equal(readCandidates(reads[0]!).length, 1_000, "the largest transfer's read carries its 1,000 candidates in one array");
-  // BEGIN and the writer's advisory lock, then per transfer: its held digest, its link read, a savepoint, the transfer,
-  // its lines, the release; then COMMIT. Nothing grows with a transfer's line count.
+  // BEGIN, the writer's advisory lock and `SET LOCAL plan_cache_mode = force_custom_plan` (#1283), then per transfer:
+  // its held digest, its link read, a savepoint, the transfer, its lines, the release; then COMMIT. Nothing grows with
+  // a transfer's line count.
   const sent = seen.length;
-  assert.equal(sent, 2 + 6 * transfers.length + 1, `a fixed count of statements per transfer (${sent} sent)`);
+  assert.equal(sent, 3 + 6 * transfers.length + 1, `a fixed count of statements per transfer (${sent} sent)`);
   const { rows: [stored] } = await db.pool.query<{ transfers: number; lines: number }>(
     "SELECT (SELECT count(*)::int FROM legacy_pay_history_transfers) AS transfers, (SELECT count(*)::int FROM legacy_pay_history_lines) AS lines");
   assert.deepEqual(stored, { transfers: 5_000, lines: 50_000 }, "everything planned is stored");
@@ -159,8 +160,8 @@ test("PAY_LINK_VOLUME_STATEMENTS: 5,000 transfers and 50,000 lines are written w
   const replayReads = replayed.filter((s) => LINK_READ.test(s.text));
   assert.equal(replayReads.length, transfers.length, "the replay rechecks each transfer's links once, never once per line");
   replayReads.forEach((s, k) => assert.deepEqual(readCandidates(s), [...new Set(transfers[k]!.lines.map((l) => lineCandidates.get(l.legacyRef)!))], `the replay's link read of transfer ${k} names its own candidates once each`));
-  // BEGIN and the writer lock, then per transfer its held digest and its link read, then COMMIT.
-  assert.equal(replayed.length, 2 + 2 * transfers.length + 1, `the replay sends a fixed count of statements per transfer (${replayed.length} sent)`);
+  // BEGIN, the writer lock and the plan cache setting (#1283), then per transfer its held digest and its link read, then COMMIT.
+  assert.equal(replayed.length, 3 + 2 * transfers.length + 1, `the replay sends a fixed count of statements per transfer (${replayed.length} sent)`);
   assert.ok(!replayed.some((s) => /^\s*(INSERT|UPDATE|DELETE|SAVEPOINT)\b/.test(s.text)), "the replay writes nothing");
   t.diagnostic(`replay: ${transfers.length} unchanged, ${replayed.length} statements (${replayReads.length} link reads) in ${replayMs.toFixed(0)} ms`);
   await store.close();

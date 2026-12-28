@@ -110,6 +110,10 @@ export class PostgresLegacyPayHistoryStore {
     try {
       await client.query("BEGIN");
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended('legacy-import:pay-history', 0))");
+      // Plan each statement for its own values. A session's cached generic plan, made while the read model was
+      // analyzed empty, seq-scans the transfers for every line's foreign key check, so one run grew quadratic at
+      // legacy volume while it held the link locks (invoices lane volume run, pay-history-volume-evidence.md).
+      await client.query("SET LOCAL plan_cache_mode = force_custom_plan");
       for (const t of transfers) {
         // A ref, digest or tag the tables could never hold is refused before any query touches it.
         if (!REF.test(t.legacyRef) || !DIGEST.test(t.digest) || t.source !== "legacy" || !t.lines.every((l) => DIGEST.test(l.digest))) {
@@ -193,6 +197,8 @@ export class PostgresLegacyPayHistoryStore {
     try {
       // One snapshot for both reads, so a batch committing between them never shows lines without their transfer.
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      // The same reason as in importTransfers: never reuse a plan made over an empty read model.
+      await client.query("SET LOCAL plan_cache_mode = force_custom_plan");
       const { rows: transfers } = await client.query<LegacyPayHistoryStored["transfers"][number]>(
         `SELECT t.legacy_ref AS "legacyRef", t.digest,
            COALESCE((SELECT json_agg(json_build_object('legacyTransferId', c.legacy_transfer_id, 'orgId', c.org_id, 'legacyStatus', c.legacy_status)
