@@ -734,7 +734,7 @@ export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
  */
 export const ACCESS_DECISIONS_ENABLED: boolean = false;
 
-export const M4_ACCESS_REQUIRED_MIGRATION = "0413_legacy_access";
+export const M4_ACCESS_REQUIRED_MIGRATION = "0414_legacy_access_pointer_only";
 export const ACCESS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_access_current') IS NOT NULL
   AND to_regclass('public.legacy_access_offers') IS NOT NULL
