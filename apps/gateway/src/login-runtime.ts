@@ -75,6 +75,7 @@ export class HttpOidcTransport implements OidcTransport {
       nonce: request.nonce,
       code_challenge: request.codeChallenge,
       code_challenge_method: request.codeChallengeMethod,
+      ...(request.maxAge !== undefined ? { max_age: String(request.maxAge) } : {}),
     }).toString();
     return url.toString();
   }
@@ -353,6 +354,8 @@ export function createRuntimeLoginFromEnv(
     clientSecret: value("OIDC_CLIENT_SECRET"),
     callbackUrl,
     allowedReturnUrls,
+    // A fresh sign-in comes back only to the legacy access decision authorize page (migration 0416).
+    freshReturnUrls: [new URL("/admin/access/legacy/authorize", callbackUrl).href],
     clockSkewSeconds: 60,
     subjectPolicy: (subject) => UNIVERSE_SUBJECT_POLICY.humanSubjectPattern.test(subject),
     ...(upstream ? { upstreamCheckSeconds: upstream.checkSeconds } : {}),

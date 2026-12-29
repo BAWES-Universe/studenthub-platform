@@ -17,7 +17,7 @@
  *   tools/legacy-import/m4 candidatework  (M-5: legacy candidates' placements, hours and decisions, see `candidateWorkRun`)
  *   tools/legacy-import/m4 payhistory  (M-5: legacy pay transfers into the legacy pay history read model, see `payHistoryRun`)
  *   tools/legacy-import/m4 recruit  (M-5: the recruit import chain, requests to checklist ticks, see `recruitRun`; dormant until its activation gates)
- *   tools/legacy-import/m4 accessdecision  (dormant: refused.decisionUnpinned until a reviewed recorder design)
+ *   tools/legacy-import/m4 accessdecision  (records one authorized D1, D2 or D3; pinned off: refused.decisionUnpinned until enabled)
  *   tools/legacy-import/m4 dispose [--confirm]  (M-7: an operator disposition of an incomplete write's stale staged contacts, see `dispose`; dormant)
  * (a shell entry that clears the environment and starts Node on tools/legacy-import/m4-launch.mjs).
  * This module is not an entry point: run directly, it evaluates its imports but never calls `main`.
@@ -95,6 +95,8 @@
  * For accessdecision: write settings except M4_EXPECTED_PLAN, and:
  *   M4_ACCESS_DECISION, M4_ACCESS_VALUE  one decision key and its reviewed value
  *   M4_ACCESS_DESK_URL, M4_ACCESS_LINEAR_ID  desk comment URL and Linear issue reference
+ *   M4_ACCESS_AUTHORIZATION  the one-time token the gateway's authorize page issued for exactly this
+ *                          decision, after the operator's fresh sign-in; the recorder is its principal
  * For write only:
  *   M4_EXPECTED_PLAN       the plan identity from the reviewed plan receipt
  *   M4_DATABASE_URL        staging PostgreSQL
@@ -108,7 +110,7 @@ import { createHash, createHmac } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
-import { activateLegacyAccess, importLegacyAccess, readAccessPolicy, recordAccessDecision } from "@studenthub/db/import";
+import { activateLegacyAccess, importLegacyAccess, readAccessPolicy, recordAccessDecision, type DecisionRequest, type RecordOutcome } from "@studenthub/db/import";
 import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, ownerReportCounts, readOwnerReport, type OwnerReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, PostgresLegacyPayHistoryStore, personContactDigest } from "@studenthub/db/import";
 import { CivilIdVault, PROFILE_PARITY_REVISION } from "@studenthub/profile";
 import { ORGANIZATION_PARITY_REVISION } from "@studenthub/organizations";
@@ -235,6 +237,8 @@ export interface M4Receipt {
   readonly refresh?: RefreshIdentity;
   readonly target?: string;
   readonly operator?: string;
+  /** For `accessdecision`: the row it recorded, its recorder (the authorized principal) and the authorization used. */
+  readonly decision?: { readonly revision: string; readonly recorder: string; readonly authorization: string };
   /** The run's Kuwait date; the plan identity binds it (M-1's age rule). */
   readonly today?: string;
   /**
@@ -628,7 +632,11 @@ export interface WriteTarget {
   /** Writers bound to the lock-holding session; only after claimWriter. */
   writers(): M4Writers;
   accessPolicy(): Promise<"offer" | "staffOnly">;
-  recordDecision(decision: string, value: string, deskUrl: string, linearId: string): Promise<void>;
+  /**
+   * Records one decision from its one-time authorization on the writer session (migration 0416): the authorization
+   * names the recorder, and must match this decision, this target and operator organization exactly.
+   */
+  recordDecision(token: string, request: DecisionRequest, operatorOrgId: string): Promise<RecordOutcome>;
   /** Whether the promotion schema is migrated (M4_PROMOTE_REQUIRED_MIGRATION applied, its table present). */
   promotionReady(): Promise<boolean>;
   /**
@@ -756,19 +764,22 @@ export const OPERATOR_ADMIN_SQL = `SELECT count(*) = cardinality($1::text[]) AS 
 /** The latest-write stamp (0665) that `write` sets and `promote` checks. */
 export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
 /**
- * `m4 accessdecision` stays dormant (`refused.decisionUnpinned`) until a reviewed design says which
- * authenticated operators may record D1, D2 and D3. Until then no claim policy other than staffOnly
- * and no member role can be recorded, so no legacy grant is written.
+ * `m4 accessdecision` records a decision only from a one-time authorization (migration 0416, design
+ * docs/parity/access/legacy-access-recorder-design.md). It stays pinned off (`refused.decisionUnpinned`)
+ * until a separate enablement PR, after a staging run shows the issuer returns auth_time for max_age.
+ * Until then no claim policy other than staffOnly and no member role can be recorded, so no legacy
+ * grant is written.
  */
 export const ACCESS_DECISIONS_ENABLED: boolean = false;
 
-export const M4_ACCESS_REQUIRED_MIGRATION = "0415_legacy_access_offer_expiry";
+export const M4_ACCESS_REQUIRED_MIGRATION = "0418_legacy_access_desk_successor";
 export const ACCESS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_access_current') IS NOT NULL
   AND to_regclass('public.legacy_access_offers') IS NOT NULL
   AND to_regclass('public.legacy_access_review') IS NOT NULL
   AND to_regclass('public.legacy_access_key') IS NOT NULL
-  AND to_regclass('public.legacy_access_decisions') IS NOT NULL AS ready`;
+  AND to_regclass('public.legacy_access_decisions') IS NOT NULL
+  AND to_regclass('public.legacy_access_decision_authorizations') IS NOT NULL AS ready`;
 /** The legacy access handoff (0417), checked beside ACCESS_READY_SQL: without it the write refuses `schema`. */
 export const M4_ACCESS_HANDOFF_MIGRATION = "0417_legacy_access_handoff";
 export const ACCESS_HANDOFF_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_HANDOFF_MIGRATION}')
@@ -1031,9 +1042,9 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       if (!writer) throw new Error("m4.writerNotClaimed");
       return readAccessPolicy(writer);
     },
-    recordDecision: async (decision, value, deskUrl, linearId) => {
+    recordDecision: async (token, request, operatorOrgId) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
-      await recordAccessDecision(writer, decision, value, deskUrl, linearId);
+      return recordAccessDecision(writer, token, request, operatorOrgId);
     },
     civilKey: async (key) => {
       let check: Buffer | null | undefined;
@@ -1485,16 +1496,19 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       if (!await db.claimWriter()) refuse("writerBusy");
     };
     if (mode === "accessdecision") {
-      // Dormant: no D1, D2 or D3 is recorded until a reviewed design names who may record one (operator
-      // principals, a different D3 signer). Pinned in code, never an env setting; tests inject their own.
+      // Pinned off in code, never an env setting; tests inject their own. When on, the recorder is the
+      // principal the gateway authorized after a fresh sign-in, never a typed id.
       if (!(deps.accessDecisions ?? ACCESS_DECISIONS_ENABLED)) return refuse("decisionUnpinned");
-      const { M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value, M4_ACCESS_DESK_URL: deskUrl, M4_ACCESS_LINEAR_ID: linearId } = env;
-      if (!decision || !value || !deskUrl || !linearId) return refuse("decision");
+      const { M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value, M4_ACCESS_DESK_URL: deskUrl, M4_ACCESS_LINEAR_ID: linearId,
+        M4_ACCESS_AUTHORIZATION: token } = env;
+      if (!decision || !value || !deskUrl || !linearId || !token) return refuse("decision");
       bound = { revision, artifact, target: targetId, operator };
       target = deps.target(env);
       await claimWriteTarget(target);
-      await target.recordDecision(decision, value, deskUrl, linearId);
+      const recorded = await target.recordDecision(token, { decision, value, deskUrl, linearId }, operator);
+      if (recorded.kind === "refused") return refuse(recorded.code);
       if (!await target.stillHeld()) throw new Error("m4.writerLost");
+      bound = { ...bound, decision: { revision: recorded.revision, recorder: recorded.recorder, authorization: recorded.authorizationId } };
       publish("ok");
       return 0;
     }

@@ -20,7 +20,7 @@ const mutations = [
   ["the session cookie is readable by scripts", "callback: a host-only, HttpOnly, Secure, Lax session cookie", "U02_ACCEPT_FIRST", application,
     "__Host-studenthub_session=${sessionId}; Path=/; HttpOnly; Secure; SameSite=Lax", "__Host-studenthub_session=${sessionId}; Path=/; Secure; SameSite=Lax"],
   ["any return URL is taken", "an unlisted return URL: status", "U02_ACCEPT_REJECTED", application,
-    "if (!config.allowedReturnUrls.includes(request.returnTo))", "if (false)"],
+    "if (!config.allowedReturnUrls.includes(request.returnTo) && !(request.maxAge !== undefined && (config.freshReturnUrls ?? []).includes(request.returnTo)))", "if (false)"],
   ["a callback from another browser is taken", "another browser: status", "U02_ACCEPT_REJECTED", application,
     "loginState.browserSessionId !== request.browserSessionId", "false"],
   ["the nonce is not checked", "a wrong nonce: status", "U02_ACCEPT_REJECTED", application,

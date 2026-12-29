@@ -231,6 +231,7 @@
     "dist/packages/db/test/postgres-import-write-restart-safety.test.js",
     "dist/packages/db/test/postgres-isolation-existing-name.test.js",
     "dist/packages/db/test/postgres-isolation-hooks.test.js",
+    "dist/packages/db/test/postgres-legacy-access-authorize.test.js",
     "dist/packages/db/test/postgres-legacy-hours-totals-acceptance.test.js",
     "dist/packages/db/test/postgres-legacy-pay-totals-acceptance.test.js",
     "dist/packages/db/test/postgres-org-contracts-acceptance.test.js",
