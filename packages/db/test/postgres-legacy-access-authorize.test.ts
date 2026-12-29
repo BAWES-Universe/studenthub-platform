@@ -41,6 +41,8 @@ test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-i
   const sessions = { plain: await session("admin"), stale: await session("admin", now - 301 - 60), fresh: await session("admin", now - 5), staff: await session("staff", now - 5) };
   assert.equal((await logins.sessions.get(sessions.fresh))?.authTime, now - 5, "the login store keeps a fresh session's auth_time");
   assert.equal((await logins.sessions.get(sessions.plain))?.authTime, undefined, "and none for an ordinary one");
+  const taken = await session("admin", now - 7);
+  assert.equal((await logins.sessions.take!(taken))?.authTime, now - 7, "taking a session returns its auth_time too");
   const runtime = createRuntimeLoginFromEnv({
     DATABASE_URL: db.own(db.url), OIDC_ISSUER: "https://identity.test.invalid/", OIDC_CLIENT_ID: "synthetic", OIDC_CLIENT_SECRET: "synthetic",
     OIDC_CALLBACK_URL: origin + "/login/callback", OIDC_AUTHORIZATION_URL: "https://identity.test.invalid/authorize",
@@ -117,6 +119,7 @@ test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-i
   const d2 = { decision: "D2", value: "offer", deskUrl: SUCCESSOR_DESK_URL, linearId: LINEAR_ID };
   const next = await call("fresh", page, d2);
   assert.ok(next.html.includes(`M4_ACCESS_DESK_URL=${SUCCESSOR_DESK_URL}`), "the settings carry the #1293 link");
+  assert.ok(next.html.includes("M4_OPERATOR_ORG_ID=root\n"), "and the operator organization the authorization is bound to");
   assert.deepEqual((await db.pool.query("SELECT desk_url FROM legacy_access_decision_authorizations WHERE decision='D2'")).rows, [{ desk_url: SUCCESSOR_DESK_URL }]);
   assert.match((await call("fresh", page, { ...d2, deskUrl: "https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1" }, 400)).html,
     /a comment on desk issue #1293/, "any other issue is refused, and the page names the desk");

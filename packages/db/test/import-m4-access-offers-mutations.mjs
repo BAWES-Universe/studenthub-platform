@@ -22,9 +22,11 @@ const review = new URL("../dist/access/legacy-access-review.js", import.meta.url
 // The migrations run from source, so 0416's triggers are mutated in place (and restored like the built modules).
 const recorder = new URL("../migrations/0416_legacy_access_decision_recorder.sql", import.meta.url);
 const successor = new URL("../migrations/0418_legacy_access_desk_successor.sql", import.meta.url);
+// 0419 replaces 0416's decision insert trigger, so that trigger's guards are mutated in 0419.
+const signoffLock = new URL("../migrations/0419_legacy_access_signoff_lock.sql", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED", "OFFERS_RECORDER", "OFFERS_DESK_SUCCESSOR"];
+const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED", "OFFERS_RECORDER", "OFFERS_DESK_SUCCESSOR", "OFFERS_SIGNOFF_RACE"];
 const BASELINE_STEP = "baseline rules";
 const mutations = [
   ["deleted person included", "baseline rules", "OFFERS_BASELINE", mapper,
@@ -163,6 +165,11 @@ const mutations = [
     "AND v.email=principal_email_key(p.email)", "AND v.email=p.email"],
   ["verified bypasses staff policy", "staffOnly never offers", "OFFERS_ROUNDTRIP", storeImport,
     "policy === \"offer\" ? null", "true ? null"],
+  // 0419 and the issuer: a sign-off waits for an uncommitted D1; a sign-in that ages out while waiting is refused cleanly.
+  ["sign-off trigger reads without the lock", "the sign-off waits for the uncommitted member decision", "OFFERS_SIGNOFF_RACE", signoffLock,
+    "    LOCK TABLE legacy_access_decisions IN SHARE ROW EXCLUSIVE MODE;\n", ""],
+  ["issue inserts an aged sign-in", "a sign-in that aged out while waiting is asked to sign in again", "OFFERS_SIGNOFF_RACE", decisions,
+    "WHERE to_timestamp($5) <= t.now AND t.now - to_timestamp($5) <= make_interval(secs => $13)", "WHERE make_interval(secs => $13) IS NOT NULL"],
   // 0418: the successor desk, issue #1293, beside #393 and nothing else, in the issuer and both tables' CHECKs.
   ["issuer takes any issue", "the issuer refuses https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1", "OFFERS_DESK_SUCCESSOR", decisions,
     "(pull\\/393|issues\\/1293)#issuecomment-", "(pull\\/393|issues\\/[0-9]+)#issuecomment-"],
@@ -185,25 +192,25 @@ const mutations = [
   // 0416: decisions only from a one-time authorization. Each database check is the only guard for a row written past
   // the CLI (the journey's direct inserts); each CLI and page check is the only guard of its own (the request match,
   // the operator organization, the issue page's operator, member and signer checks, and the reader's separation).
-  ["used authorization recorded", "the database refuses a used authorization", "OFFERS_RECORDER", recorder,
+  ["used authorization recorded", "the database refuses a used authorization", "OFFERS_RECORDER", signoffLock,
     "IF NOT FOUND OR a.used_at IS NOT NULL OR", "IF NOT FOUND OR"],
-  ["expired authorization recorded", "the database refuses an expired authorization", "OFFERS_RECORDER", recorder,
+  ["expired authorization recorded", "the database refuses an expired authorization", "OFFERS_RECORDER", signoffLock,
     " OR a.expires_at <= clock_timestamp()", ""],
-  ["other target recorded", "the database refuses an authorization for another target", "OFFERS_RECORDER", recorder,
+  ["other target recorded", "the database refuses an authorization for another target", "OFFERS_RECORDER", signoffLock,
     "OR a.target_id IS DISTINCT FROM (SELECT target_id FROM legacy_import_target) THEN", "THEN"],
-  ["recorder not the authorization's", "the database refuses a recorder the authorization does not name", "OFFERS_RECORDER", recorder,
+  ["recorder not the authorization's", "the database refuses a recorder the authorization does not name", "OFFERS_RECORDER", signoffLock,
     "IF NEW.recorded_by IS DISTINCT FROM a.principal_id OR", "IF"],
-  ["value not the authorization's", "the database refuses a value the authorization does not name", "OFFERS_RECORDER", recorder,
+  ["value not the authorization's", "the database refuses a value the authorization does not name", "OFFERS_RECORDER", signoffLock,
     "OR NEW.value IS DISTINCT FROM a.value ", ""],
-  ["member revision not the authorization's", "the database refuses a member revision the authorization does not name", "OFFERS_RECORDER", recorder,
+  ["member revision not the authorization's", "the database refuses a member revision the authorization does not name", "OFFERS_RECORDER", signoffLock,
     " OR NEW.member_revision IS DISTINCT FROM a.member_revision THEN", " THEN"],
-  ["operator not rechecked at insert", "revoked at record time", "OFFERS_RECORDER", recorder,
+  ["operator not rechecked at insert", "revoked at record time", "OFFERS_RECORDER", signoffLock,
     "  IF NOT EXISTS (SELECT 1 FROM principals p", "  IF false AND NOT EXISTS (SELECT 1 FROM principals p"],
-  ["sign-off of a replaced member decision", "the database refuses a sign-off of a replaced D1", "OFFERS_RECORDER", recorder,
+  ["sign-off of a replaced member decision", "the database refuses a sign-off of a replaced D1", "OFFERS_RECORDER", signoffLock,
     "IF latest IS DISTINCT FROM NEW.member_revision OR member_value IS DISTINCT FROM NEW.value THEN", "IF false THEN"],
-  ["recorder signs own member decision", "own sign-off even past the page", "OFFERS_RECORDER", recorder,
+  ["recorder signs own member decision", "own sign-off even past the page", "OFFERS_RECORDER", signoffLock,
     "IF member_by = NEW.recorded_by THEN", "IF false THEN"],
-  ["authorization not marked used", "the authorization is used", "OFFERS_RECORDER", recorder,
+  ["authorization not marked used", "the authorization is used", "OFFERS_RECORDER", signoffLock,
     "  UPDATE legacy_access_decision_authorizations SET used_at = clock_timestamp() WHERE id = a.id;", ""],
   ["authorization rewritten as it is used", "an unused authorization is never rewritten as it is used", "OFFERS_RECORDER", recorder,
     "\n     OR (to_jsonb(NEW) - 'used_at') <> (to_jsonb(OLD) - 'used_at')", ""],
@@ -763,7 +770,7 @@ async function harnessDatabases() {
     return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'loff\\_%' OR datname LIKE 'loff\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
   } finally { await closeClient(client); }
 }
-const harnessFiles = [storeImport, mapper, offers, grant, decisions, review, recorder, successor, suiteUrl];
+const harnessFiles = [storeImport, mapper, offers, grant, decisions, review, recorder, successor, signoffLock, suiteUrl];
 /**
  * Processes (not zombies, not this one) whose LOFF_MUT_LINEAGE names `scope`, each with its own scope if it is a
  * copy, and `unknown`: whatever could not be checked. Discovery fails closed. A missing or unreadable /proc, or a process

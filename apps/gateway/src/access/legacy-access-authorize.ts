@@ -51,8 +51,11 @@ export async function handleLegacyAuthorize(req: IncomingMessage, access: Access
     return show(req.method === "POST" ? 403 : 200,
       `<p>Recording a decision needs a sign-in from the last five minutes, so StudentHub knows it is you.</p><p>${again}</p>`);
   }
-  // The first operator organization, as on every access admin page (by default root).
-  const operatorOrgId = (access.operatorOrgIds ?? DEFAULT_OPERATOR_ORG_IDS)[0];
+  // The operator organization this caller is an admin of: the request is bound to it, and the importer runs with it
+  // (M4_OPERATOR_ORG_ID), so the authorization and the run name the same organization. None: no form is offered.
+  const operatorOrgIds = access.operatorOrgIds ?? DEFAULT_OPERATOR_ORG_IDS;
+  const operatorOrgId = (await access.reads.callerGrants(caller))
+    .find((g) => g.role === "admin" && operatorOrgIds.includes(g.orgId))?.orgId;
   if (req.method === "GET") {
     const current = await decisions.current();
     const latest = (key: string) => current.find((d) => d.decision === key);
@@ -74,16 +77,17 @@ export async function handleLegacyAuthorize(req: IncomingMessage, access: Access
   }
   const form = await readForm(req);
   const known = ["decision", "value", "deskUrl", "linearId", "memberRevision"];
-  if (!form || Object.keys(form).some((k) => !known.includes(k)) || !form.decision || !form.value || !form.deskUrl || !form.linearId || !operatorOrgId) {
+  if (!form || Object.keys(form).some((k) => !known.includes(k)) || !form.decision || !form.value || !form.deskUrl || !form.linearId) {
     return show(400, `<p>${e(refusalText.decisionValue!)}</p>`);
   }
+  if (!operatorOrgId) return show(403, `<p>${e(refusalText.notOperator!)}</p>`);
   const outcome = await decisions.issue({ principalId: caller, authTime: at, operatorOrgId, decision: form.decision, value: form.value,
     deskUrl: form.deskUrl, linearId: form.linearId, ...(form.memberRevision !== undefined ? { memberRevision: form.memberRevision } : {}) });
   if (outcome.kind === "refused") {
     const status = outcome.code === "decisionValue" ? 400 : outcome.code === "notOperator" || outcome.code === "reauthStale" ? 403 : 409;
     return show(status, `<p>${e(refusalText[outcome.code] ?? "This authorization was refused.")}</p>${outcome.code === "reauthStale" ? `<p>${again}</p>` : ""}`);
   }
-  const lines = [["M4_ACCESS_DECISION", form.decision], ["M4_ACCESS_VALUE", form.value], ["M4_ACCESS_DESK_URL", form.deskUrl],
+  const lines = [["M4_OPERATOR_ORG_ID", operatorOrgId], ["M4_ACCESS_DECISION", form.decision], ["M4_ACCESS_VALUE", form.value], ["M4_ACCESS_DESK_URL", form.deskUrl],
     ["M4_ACCESS_LINEAR_ID", form.linearId], ["M4_ACCESS_AUTHORIZATION", outcome.token]].map(([k, v]) => `${k}=${v}`).join("\n");
   return show(200, `<p role="status">Authorized: ${e(DECISION_TEXT[form.decision] ?? form.decision)}, ${e(VALUE_TEXT[form.value] ?? form.value)}.</p>`
     + `<p>Run <code>tools/legacy-import/m4 accessdecision</code> on the import target within 10 minutes with these settings. The token works once and is not shown again.</p>`
