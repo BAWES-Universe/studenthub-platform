@@ -1,0 +1,368 @@
+import assert from "node:assert/strict";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { after, test } from "node:test";
+import pg from "pg";
+import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { PostgresPayHistoryReads } from "../src/billing/postgres-pay-history-reads.js";
+import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+
+// M-5 pay history (`m4 payhistory`) end to end at legacy volume and above: the CLI reads synthetic rows shaped like
+// legacy's `transfer`, `transfer_candidate` and `contract` tables, plans the history, writes it into the read model
+// (migration 0664), reconciles the stored rows to the plan, and checks legacy's own totals against the read model's.
+// The fixture is about 6,000 parent transfers (10% split over a sub-company child, one of 2,000 lines) and about
+// 72,000 lines, over 300 companies, 60 sub-companies, 1,500 stores and 10,100 candidates (100 never linked):
+//   M5_PAY_VOLUME_RUN: the first run plans exactly what an independent oracle over the same rows expects (planned
+//     transfers and lines, settled lines, held transfers and lines, excluded lines), writes every planned transfer,
+//     reconciles clean (nothing missing, extra or changed; totals agree; legacy's totals match with only the held
+//     transfers as named gaps). Statements to the target grow with transfers, by a fixed number per transfer, and the
+//     legacy copy is read whole a fixed number of times. A replay finds every transfer unchanged and writes nothing.
+//     Wall time and heap growth are reported, never asserted.
+//   M5_PAY_VOLUME_READS: on the written read model, the legacy totals read and the /pay earlier-pay page of the person
+//     with the most lines, explained (analyzed): no subplan runs once per row, the page reads that person's lines
+//     through the person index. Times are reported as diagnostics, never asserted.
+// Each world is a database of its own (helpers/isolated-import-database, prefix m5pv_<run>_, where <run> is
+// M5_PAY_VOLUME_RUN_ID or "local"), created, migrated, proven fresh and dropped afterwards; under a mutation harness it
+// is also recorded in the run's ownership ledger. Synthetic data only. Named postgres-* so test:db runs it serially.
+
+const URL = process.env.DATABASE_URL ?? "";
+const RUN = process.env.M5_PAY_VOLUME_RUN_ID ?? "local";
+assert.match(RUN, /^[a-z0-9]{1,12}$/, "M5_PAY_VOLUME_RUN_ID is a short lower-case token");
+const PREFIX = `m5pv_${RUN}_`;
+const LEDGER = process.env.M5_PAY_VOLUME_LEDGER;
+if (LEDGER !== undefined && (process.env.M5_PAY_VOLUME_RUN_ID === undefined || path.basename(LEDGER) !== `${RUN}.ledger` || !path.isAbsolute(LEDGER))) {
+  throw new Error("M5_PAY_VOLUME_LEDGER is not this run's ledger");
+}
+type Cleanup = (drop: () => Promise<void>) => void;
+function ownDatabase(cleanup: Cleanup, label: string): Promise<IsolatedImportDatabase> {
+  if (!LEDGER) return isolatedImportDatabase(URL, label, cleanup, PREFIX);
+  const name = `${PREFIX}${label}_${process.pid}_${randomBytes(6).toString("hex")}`;
+  appendFileSync(LEDGER, `INTENT ${name}\n`);
+  return isolatedImportDatabase(URL, label, cleanup, PREFIX, name, (created) => appendFileSync(LEDGER, `CREATED ${created}\n`), `${PREFIX}admin`);
+}
+
+const NOW = "2026-12-27T06:00:00.000Z";
+const MIRROR_ID = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+type Row = Record<string, unknown>;
+
+function random(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+/** Thousandths as a decimal string. */
+const money = (m: number) => `${Math.floor(m / 1000)}.${String(m % 1000).padStart(3, "0")}`;
+const STATUS_CODES = ["4", "1", "3", "5"] as const; // complete, payment sent, distributing, locked
+// Every line is 8 h 30 m at 2.000 an hour, bonus 5.000 less 0.500 commission: 21.500 to the candidate, 30.000 billed.
+const LINE_CANDIDATE = 21_500, LINE_COMPANY = 30_000;
+
+interface Legacy { readonly transfer: Row[]; readonly transfer_candidate: Row[]; readonly contract: Row[] }
+interface Shape {
+  readonly companies: number; readonly subCompanies: number; readonly stores: number; readonly candidates: number; readonly unlinked: number;
+  readonly transfers: number; readonly heavyLines: number; readonly seed: number;
+}
+interface Expected { transfers: number; lines: number; settledLines: number; heldTransfers: number; children: number; noLines: number; parentHeld: number; heldLines: number; excluded: number; heaviestPerson: number }
+
+/**
+ * The legacy rows, and what the plan must be. Companies 1..companies are parents' companies, the next subCompanies are
+ * sub-companies; each store belongs to one of either. A tenth of the parents are split: a child transfer for one
+ * sub-company, which owns the parent's lines at that sub-company's stores. 2% of lines are soft-deleted (excluded) and 5%
+ * unpaid. A live line of an unlinked candidate is held (no_person), and so is its whole transfer (lines_held); its
+ * other lines are not planned. Soft-deleted lines are excluded wherever they sit; a transfer left with none is held
+ * (no_lines). A held parent's child is held with it (parent_held). Totals are the sums of the non-deleted lines, for the parent and for each child.
+ */
+function legacy(s: Shape): { rows: Legacy; expected: Expected } {
+  const r = random(s.seed);
+  const int = (n: number) => Math.floor(r() * n);
+  const allCompanies = s.companies + s.subCompanies;
+  const storeCompany = (st: number) => 1 + ((st * 7919) % allCompanies);
+  const storesOf = new Map<number, number[]>();
+  for (let st = 1; st <= s.stores; st++) storesOf.set(storeCompany(st), [...(storesOf.get(storeCompany(st)) ?? []), 1000 + st]);
+  const transfer: Row[] = [], transfer_candidate: Row[] = [];
+  const e: Expected = { transfers: 0, lines: 0, settledLines: 0, heldTransfers: 0, children: 0, noLines: 0, parentHeld: 0, heldLines: 0, excluded: 0, heaviestPerson: 0 };
+  const perPerson = new Map<number, number>();
+  let lineId = 1_000_000;
+  for (let k = 0; k < s.transfers; k++) {
+    const id = 100_000 + k, company = 1 + int(s.companies), status = k === 0 ? "4" : STATUS_CODES[int(4)]!;
+    const month = 1 + int(12), year = 2025 + int(2);
+    const period = { start_date: `${year}-${String(month).padStart(2, "0")}-01`, end_date: `${year}-${String(month).padStart(2, "0")}-28 23:59:59` };
+    const split = k % 10 === 3 ? s.companies + 1 + int(s.subCompanies) : null;
+    const n = k === 0 ? s.heavyLines : 1 + int(23);
+    const lines: Row[] = [];
+    for (let i = 0; i < n; i++) {
+      const owner = split !== null && i % 3 === 1 ? split : company;
+      const stores = storesOf.get(owner)!;
+      // Transfer 0 is one person's: a long history of complete pay, for the earlier-pay page.
+      const candidate = k === 0 ? 1 : 1 + int(s.candidates + s.unlinked);
+      lines.push({
+        tc_id: lineId++, deleted: r() < 0.02 ? 1 : 0, transfer_id: id, candidate_id: candidate, store_id: stores[int(stores.length)], company_id: owner,
+        contract_uuid: null, candidate_hourly_rate: "2.000", hours: 8, minutes: 30, seconds: 0, bonus: "5.000", bonus_commission: "0.500",
+        candidate_total: money(LINE_CANDIDATE), company_total: money(LINE_COMPANY), currency_code: "KWD", paid: r() < 0.95 ? 1 : 0,
+      });
+    }
+    const live = lines.filter((l) => l.deleted === 0);
+    const sum = (rows: Row[]) => ({ total: money(rows.length * LINE_CANDIDATE), company_total: money(rows.length * LINE_COMPANY) });
+    transfer.push({ transfer_id: id, parent_transfer_id: null, company_id: company, currency_code: "KWD", transfer_status: Number(status), deleted: 0, ...period, ...sum(live) });
+    if (split !== null) {
+      transfer.push({ transfer_id: 200_000 + k, parent_transfer_id: id, company_id: split, currency_code: "KWD", transfer_status: Number(status), deleted: 0,
+        start_date: null, end_date: null, ...sum(live.filter((l) => l.company_id === split)) });
+    }
+    transfer_candidate.push(...lines);
+    const unlinked = live.filter((l) => (l.candidate_id as number) > s.candidates);
+    e.excluded += lines.length - live.length;
+    if (unlinked.length) {
+      e.heldTransfers++;
+      e.heldLines += unlinked.length;
+      if (split !== null) e.parentHeld++;
+    } else if (!live.length) {
+      e.noLines++;
+      if (split !== null) e.parentHeld++;
+    } else {
+      e.transfers++;
+      if (split !== null) e.children++;
+      e.lines += live.length;
+      e.settledLines += status === "4" ? live.filter((l) => l.paid === 1).length : 0;
+      for (const l of live) if (l.paid === 1 && (status === "4" || status === "3")) perPerson.set(l.candidate_id as number, (perPerson.get(l.candidate_id as number) ?? 0) + 1);
+    }
+  }
+  e.heaviestPerson = [...perPerson.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0]![0];
+  return { rows: { transfer, transfer_candidate, contract: [{ contract_uuid: "c-hour", type: "HOURLY" }] }, expected: e };
+}
+
+/** Every statement text the target's clients send while a run is captured, and the backends that sent them. */
+let capture: string[] | undefined, sessions: Set<number> | undefined;
+const originalQuery = pg.Client.prototype.query;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(pg.Client.prototype as any).query = function (this: pg.Client & { processID?: number }, config: unknown, ...rest: unknown[]) {
+  if (capture) capture.push(typeof config === "string" ? config : (config as { text?: string } | null)?.text ?? "");
+  if (sessions && typeof this.processID === "number") sessions.add(this.processID);
+  return (originalQuery as (...a: unknown[]) => unknown).call(this, config, ...rest);
+};
+
+interface World {
+  readonly db: IsolatedImportDatabase; readonly person: (candidate: number) => string;
+  readonly run: () => Promise<{ exit: number; receipt: M4Receipt; ms: number; heapMb: number; statements: string[]; reads: string[]; backends: number[] }>;
+}
+/** A database with the operator, mapped companies and stores, linked candidates, a staging marker and the CLI's deps. */
+async function world(cleanup: Cleanup, label: string, s: Shape, rows: Legacy): Promise<World> {
+  const db = await ownDatabase(cleanup, label);
+  const { pool } = db;
+  const operator = "m5pv-operator", org = (c: number) => `m5pv-org-${c}`, person = (c: number) => `m5pv-person-${c}`;
+  const companies = Array.from({ length: s.companies + s.subCompanies }, (_, i) => i + 1);
+  await pool.query("INSERT INTO organizations (id, name) SELECT unnest($1::text[]), 'Synthetic company'", [[operator, ...companies.map(org)]]);
+  await pool.query(`INSERT INTO legacy_id_maps (legacy_table, legacy_id, entity, platform_id, outcome, digest)
+    SELECT 'company', l, 'organization', p, 'imported', $3 FROM unnest($1::text[], $2::text[]) AS m(l, p)`, [companies.map(String), companies.map(org), "b".repeat(64)]);
+  const allCompanies = s.companies + s.subCompanies;
+  const stores = Array.from({ length: s.stores }, (_, i) => ({ legacy: String(1001 + i), id: randomUUID(), org: org(1 + (((i + 1) * 7919) % allCompanies)) }));
+  await pool.query(`INSERT INTO organization_stores (id, org_id, name, created_by_ref, updated_by_ref) SELECT id, o, 'Synthetic store', $3, $3 FROM unnest($1::uuid[], $2::text[]) AS s(id, o)`,
+    [stores.map((x) => x.id), stores.map((x) => x.org), "a".repeat(64)]);
+  await pool.query(`INSERT INTO legacy_id_maps (legacy_table, legacy_id, entity, platform_id, outcome, digest)
+    SELECT 'store', l, 'store', p, 'imported', $3 FROM unnest($1::text[], $2::text[]) AS m(l, p)`, [stores.map((x) => x.legacy), stores.map((x) => x.id), "b".repeat(64)]);
+  const linked = Array.from({ length: s.candidates }, (_, i) => i + 1);
+  await pool.query("INSERT INTO principals (id) SELECT unnest($1::text[])", [linked.map(person)]);
+  await pool.query(`INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) SELECT p, c, $3, 'staff' FROM unnest($1::text[], $2::text[]) AS l(p, c)`,
+    [linked.map(person), linked.map(String), "c".repeat(64)]);
+  await pool.query("ANALYZE");
+
+  const dir = mkdtempSync(path.join(tmpdir(), `m5pv-${RUN}-`));
+  cleanup(async () => rmSync(dir, { recursive: true, force: true }));
+  const generation = randomUUID(), lock = path.join(dir, "lock");
+  const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
+  writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-27T01:00:00.000Z", finishedAt: "2026-12-27T01:05:00.000Z", totalRows: 1,
+    mirror: { serverId: MIRROR_ID, schema: "legacy_mirror", generation }, lock, tables: { candidate: s.candidates + s.unlinked } }));
+  const revision = "b".repeat(40), artifact = "d".repeat(64);
+  const env = {
+    M4_OUTPUT_DIR: path.join(dir, "out"), M4_REVISION: revision, M4_ARTIFACT_DIGEST: artifact, M4_TARGET_ID: marker!.target_id, M4_OPERATOR_ORG_ID: operator,
+    LEGACY_REFRESH_REPORT: path.join(dir, "refresh.json"), LEGACY_REFRESH_LOCK: lock, M4_DATABASE_URL: db.url,
+  };
+  const run = async () => {
+    const reads: string[] = [];
+    const deps: CliDeps = {
+      env: { ...env, M4_INVOCATION: randomUUID() },
+      lock: async () => ({ held: true, release: () => undefined }),
+      reader: () => ({ rows: async (q) => {
+        reads.push(q);
+        if (q === MIRROR_IDENTITY_SQL) return [{ id: MIRROR_ID, schema: "legacy_mirror", generation, markers: 1 }];
+        const table = rows[/FROM `([a-z_]+)`$/.exec(q)![1]! as keyof Legacy];
+        return q.includes("COUNT(*)") ? [{ n: table.length }] : table;
+      } }),
+      target: (e) => postgresTarget(db.own(e.M4_DATABASE_URL), "c".repeat(64), operator, null, WRITER_SESSION_LIMITS_SQL),
+      provenance: () => ({ head: revision, clean: true, artifact }),
+      now: () => new Date(NOW),
+      log: () => undefined,
+      error: () => undefined,
+    };
+    const heap = process.memoryUsage().heapUsed;
+    capture = [];
+    const ran = new Set<number>();
+    sessions = ran;
+    const started = performance.now();
+    let exit: number, statements: string[] = [];
+    try { exit = await main(["payhistory"], deps); } finally { statements = capture ?? []; capture = undefined; sessions = undefined; }
+    const ms = performance.now() - started, heapMb = (process.memoryUsage().heapUsed - heap) / 2 ** 20;
+    const receipt = JSON.parse(readFileSync(path.join(dir, "out", `${deps.env.M4_INVOCATION}.payhistory.receipt.json`), "utf8")) as M4Receipt;
+    return { exit, receipt, ms, heapMb, statements, reads, backends: [...ran] };
+  };
+  return { db, person, run };
+}
+
+/**
+ * Sequential and index scans of the read model so far, and the rows sequential scans read, from the database's own
+ * statistics. A backend flushes its counts when it exits, and the CLI releases its sessions without waiting for that,
+ * so this first waits, bounded, until every backend the run used has gone. The counts are only real when the server
+ * counts at all, so track_counts must be on.
+ */
+async function readModelScans(url: string, backends: readonly number[]) {
+  assert.ok(backends.length > 0, "the run's backends were seen");
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  try {
+    const { rows: [counting] } = await client.query<{ track_counts: string }>("SHOW track_counts");
+    assert.equal(counting!.track_counts, "on", "the server counts table scans, or a scan count proves nothing");
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const { rows: [left] } = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ANY($1::int[])", [backends]);
+      if (left!.n === 0) break;
+      assert.ok(Date.now() < deadline, `the run's ${left!.n} backends exit within 30 s, so their scan counts are flushed`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await client.query("SELECT pg_stat_clear_snapshot()");
+    const { rows } = await client.query<{ relname: string; seq_scan: string; seq_tup_read: string; idx_scan: string }>(
+      "SELECT relname, seq_scan::text, seq_tup_read::text, coalesce(idx_scan, 0)::text AS idx_scan FROM pg_stat_user_tables WHERE relname LIKE 'legacy\\_pay\\_history\\_%' ORDER BY relname");
+    return Object.fromEntries(rows.map((r) => [r.relname.replace("legacy_pay_history_", ""), { seq: Number(r.seq_scan), seqRows: Number(r.seq_tup_read), idx: Number(r.idx_scan) }]));
+  } finally { await client.end(); }
+}
+
+const VOLUME: Shape = { companies: 300, subCompanies: 60, stores: 1_500, candidates: 10_000, unlinked: 100, transfers: 6_000, heavyLines: 2_000, seed: 20261227 };
+const SMALL: Shape = { companies: 3, subCompanies: 1, stores: 6, candidates: 20, unlinked: 1, transfers: 30, heavyLines: 5, seed: 99 };
+let shared: Promise<{ w: World; expected: Expected; rows: Legacy }> | undefined;
+const drops: (() => Promise<void>)[] = [];
+after(async () => { for (const drop of drops.reverse()) await drop(); });
+/** The volume world, written once by its first run, for both tests. */
+function volume() {
+  shared ??= (async () => { const { rows, expected } = legacy(VOLUME); return { w: await world((d) => drops.push(d), "volume", VOLUME, rows), expected, rows }; })();
+  return shared;
+}
+let firstRun: Promise<Awaited<ReturnType<World["run"]>>> | undefined;
+async function written() { const v = await volume(); firstRun ??= v.w.run(); return { ...v, first: await firstRun }; }
+
+/** The target statements of one run, grouped by their text's first line (values and ids differ only in parameters). */
+const shapes = (statements: string[]) => statements.reduce((m, s) => m.set(s, (m.get(s) ?? 0) + 1), new Map<string, number>());
+
+test("M5_PAY_VOLUME_RUN at legacy volume the pay history run plans what an oracle expects, writes it, reconciles clean, and a replay writes nothing", async (t) => {
+  const { w, expected, rows, first } = await written();
+  assert.ok(rows.transfer_candidate.length >= 70_000 && expected.transfers >= 5_000, `legacy scale or above (${rows.transfer_candidate.length} lines)`);
+  assert.ok(expected.heldTransfers > 100 && expected.excluded > 100, "the fixture holds and excludes many");
+  assert.deepEqual([first.exit, first.receipt.status], [0, "ok"], "the run completes");
+  const c = first.receipt.payHistory!;
+  assert.deepEqual([c.plan.transfers, c.plan.lines, c.plan.settledLines, c.plan.excluded], [expected.transfers, expected.lines, expected.settledLines, expected.excluded],
+    "planned transfers, lines, settled lines and excluded lines equal the oracle's");
+  assert.deepEqual(c.plan.held, {
+    transfers: { lines_held: expected.heldTransfers, no_lines: expected.noLines, parent_held: expected.parentHeld },
+    lines: { no_person: expected.heldLines },
+  }, "transfers with an unlinked candidate's line, transfers left with no line, and their children are held, and nothing else");
+  assert.deepEqual(c.write, { inserted: expected.transfers, unchanged: 0, conflicts: 0, refused: {} }, "every planned transfer is written");
+  assert.deepEqual([c.reconciliation.transfers, c.reconciliation.lines], [
+    { missing: 0, extra: 0, changed: 0, duplicated: 0, childrenDiffer: 0 },
+    { missing: 0, extra: 0, changed: 0, duplicated: 0, badAmount: 0, amountDiffers: 0, settlementDiffers: 0, groupingDiffers: 0 },
+  ], "the stored read model reconciles to the plan");
+  assert.deepEqual([c.reconciliation.totalsAgree, c.reconciliation.storeMatchesPlan, c.complete], [true, true, true], "totals agree, and the store matches the plan");
+  assert.deepEqual([c.legacyTotals.unexplained, c.legacyTotals.unreadable, c.legacyTotals.orphanLines, c.legacyTotals.clean], [0, 0, 0, true],
+    "legacy's own totals match the read model's, with only named gaps");
+  const { rows: [stored] } = await w.db.pool.query<{ t: number; l: number }>("SELECT (SELECT count(*)::int FROM legacy_pay_history_transfers) AS t, (SELECT count(*)::int FROM legacy_pay_history_lines) AS l");
+  assert.deepEqual([stored!.t, stored!.l], [expected.transfers, expected.lines], "the read model holds exactly the planned transfers and lines");
+
+  const scans = await readModelScans(w.db.url, first.backends);
+  // Positive control: the writer's counts are in. Every line's foreign-key check looked its transfer up, so the
+  // transfers took at least one scan per line; a count read before the writer flushed would show next to none.
+  assert.ok(scans.transfers!.idx + scans.transfers!.seq >= expected.lines, `the writer's scan counts are flushed (${JSON.stringify(scans.transfers)})`);
+  // Each line's foreign-key check finds its transfer by key, not by scanning every transfer written so far: with the
+  // read model analyzed while empty, a cached generic plan scanned them all (160 M rows here). A few early scans while
+  // the table is small are fine; a quadratic count is not.
+  assert.ok(scans.transfers!.seqRows < 20 * expected.lines, `the transfers are not rescanned per line (${scans.transfers!.seqRows} rows read by sequential scans)`);
+  const { rows: [kids] } = await w.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_pay_history_children");
+  assert.equal(kids!.n, expected.children, "every planned split transfer's child is stored under it");
+
+  // The same run on 30 transfers. The write is six statements per written transfer (its digest read, the FOR SHARE link
+  // recheck, a savepoint, the transfer, its lines in one statement, the release) and one more for a transfer with
+  // children; everything else is the same fixed set at both sizes. The legacy copy is read the same number of times.
+  const small = legacy(SMALL);
+  const sw = await world((d) => t.after(d), "small", SMALL, small.rows);
+  const s1 = await sw.run();
+  assert.deepEqual([s1.exit, s1.receipt.payHistory!.write.inserted], [0, small.expected.transfers], "the small run writes its plan");
+  const fixed = s1.statements.length - 6 * small.expected.transfers - small.expected.children;
+  assert.equal(first.statements.length, fixed + 6 * expected.transfers + expected.children,
+    "statements grow by six per written transfer and one per child set, never with lines");
+  const big = shapes(first.statements), little = shapes(s1.statements);
+  const grows = [...big].filter(([q, n]) => n !== little.get(q)).map(([q, n]) => [q.split("\n")[0]!.trim(), little.get(q), n] as const);
+  for (const [q, l, n] of grows) {
+    assert.ok((l === small.expected.transfers && n === expected.transfers) || (l === small.expected.children && n === expected.children),
+      `only per-transfer and per-child statements grow with the history (${q}: ${l} to ${n})`);
+  }
+  assert.equal(grows.length, 7, "six per transfer and one per child set");
+  assert.deepEqual([...shapes(first.statements).keys()].sort(), [...shapes(s1.statements).keys()].sort(), "the same statement texts at both sizes");
+  assert.equal(first.reads.length, s1.reads.length, "the legacy copy is read the same number of times at both sizes");
+
+  const replay = await w.run();
+  assert.deepEqual([replay.exit, replay.receipt.payHistory!.write], [0, { inserted: 0, unchanged: expected.transfers, conflicts: 0, refused: {} }], "a replay finds every transfer unchanged");
+  const writes = replay.statements.filter((q) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(q) && !/legacy_import_(target|runs?|last_write)/.test(q));
+  assert.deepEqual(writes, [], "and writes nothing to the read model");
+  t.diagnostic(`payhistory at volume: ${rows.transfer.length} legacy transfer rows, ${rows.transfer_candidate.length} lines; planned ${expected.transfers} transfers / ${expected.lines} lines ` +
+    `(held ${expected.heldTransfers}, excluded ${expected.excluded}); first run ${first.ms.toFixed(0)} ms, ${first.statements.length} statements (${fixed} fixed, 6 per transfer, 1 per child set), ` +
+    `heap +${first.heapMb.toFixed(0)} MB; read-model scans ${JSON.stringify(scans)}; replay ${replay.ms.toFixed(0)} ms, ${replay.statements.length} statements; small run ${s1.ms.toFixed(0)} ms, ${s1.statements.length} statements`);
+});
+
+interface PlanNode { "Node Type": string; "Relation Name"?: string; "Index Name"?: string; "Parent Relationship"?: string; "Subplan Name"?: string; "Actual Loops": number; Plans?: PlanNode[] }
+/** A statement's plan, analyzed: its time, the scans it made, and every subplan that ran more than once. */
+async function explain(client: pg.PoolClient | pg.Pool, text: string, values: unknown[] = []) {
+  const { rows: [row] } = await client.query<{ "QUERY PLAN": [{ Plan: PlanNode; "Execution Time": number }] }>(`EXPLAIN (ANALYZE, FORMAT JSON) ${text}`, values);
+  const [top] = row!["QUERY PLAN"];
+  const scans: string[] = [], perRow: string[] = [];
+  const walk = (n: PlanNode, sub: string | undefined) => {
+    const inSub = n["Parent Relationship"] === "SubPlan" ? n["Subplan Name"] : sub;
+    if (n["Relation Name"] || n["Index Name"]) scans.push(`${n["Node Type"]}${n["Relation Name"] ? ` on ${n["Relation Name"]}` : ""}${n["Index Name"] ? ` using ${n["Index Name"]}` : ""}`);
+    // Any node of a subplan that loops counts, a Result, Function Scan or CTE Scan as much as a table scan.
+    if (inSub && n["Actual Loops"] > 1) perRow.push(`${inSub}: ${n["Relation Name"] ?? n["Node Type"]} x${n["Actual Loops"]}`);
+    for (const c of n.Plans ?? []) walk(c, inSub);
+  };
+  walk(top.Plan, undefined);
+  return { ms: top["Execution Time"], scans, perRow };
+}
+
+test("M5_PAY_VOLUME_READS the legacy totals read and the heaviest person's earlier-pay page, explained on the written read model", async (t) => {
+  const { w, expected, first } = await written();
+  assert.equal(first.exit, 0, "the read model is written");
+  const totals = first.statements.find((q) => q.includes("FROM legacy_pay_history_transfers t") && q.includes("GROUP BY"));
+  assert.ok(totals, "the legacy totals read was captured from the run");
+  const tot = await explain(w.db.pool, totals);
+  assert.deepEqual(tot.perRow, [], "the totals read runs no subplan once per row");
+
+  // The earlier-pay page (PostgresPayHistoryReads.legacyList), as /pay runs it, for the person with the most lines.
+  const person = w.person(expected.heaviestPerson);
+  const reads = new PostgresPayHistoryReads({ pool: w.db.pool });
+  const pageStatements: string[] = [];
+  capture = pageStatements;
+  const started = performance.now();
+  const page = await reads.legacyList(person, 1).finally(() => { capture = undefined; });
+  const pageMs = performance.now() - started;
+  assert.ok(page.total >= 1_500 && page.entries.length === 10, `the heaviest person has pages of history (${page.total} lines)`);
+  const last = await reads.legacyList(person, page.pageCount);
+  assert.ok(last.entries.length >= 1, "and the last page is read too");
+  const [count, list] = pageStatements.filter((q) => q.includes("FROM legacy_pay_history_lines lp"));
+  assert.ok(count && list, "both page statements were captured");
+  const plans = [await explain(w.db.pool, count, [person]), await explain(w.db.pool, list, [person, 0]), await explain(w.db.pool, list, [person, (page.pageCount - 1) * 10])];
+  for (const [i, p] of plans.entries()) {
+    assert.ok(p.scans.some((s) => s.includes("using legacy_pay_history_lines_person")), `page statement ${i}: the person's lines through the person index (${p.scans.join("; ")})`);
+    assert.ok(!p.scans.includes("Seq Scan on legacy_pay_history_lines"), `page statement ${i}: no scan of every line`);
+    assert.deepEqual(p.perRow.filter((x) => x.startsWith("SubPlan")), [], `page statement ${i}: no subplan once per row`);
+  }
+  t.diagnostic(`totals read ${tot.ms.toFixed(0)} ms (${tot.scans.join("; ")}); earlier-pay page for a person with ${page.total} lines: ${pageMs.toFixed(0)} ms ` +
+    `(count ${plans[0]!.ms.toFixed(1)} ms, first page ${plans[1]!.ms.toFixed(1)} ms, last page ${plans[2]!.ms.toFixed(1)} ms; ${plans[1]!.scans.join("; ")})`);
+});

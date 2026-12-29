@@ -10,6 +10,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 
 
 import { PostgresLegacyAccessOffers } from "@studenthub/db/legacy-access-offers";
+import { activateLegacyAccess } from "@studenthub/db/import";
 import { PostgresLegacyAccessReview, type LegacyReviewRequest } from "@studenthub/db/legacy-access-review";
 import { PostgresAccessPausesStore, principalAuditRef, requestAuditRef } from "@studenthub/db/access";
 import { mayOpenAccessAdmin } from "../../access/src/grant-catalogue.js";
@@ -111,7 +112,14 @@ async function harness(t: TestContext, db: IsolatedImportDatabase & { operator: 
   const receipts = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".receipt.json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
   /** Every receipt and report the CLI wrote in this journey, by name. */
   const outputs = () => readdirSync(path.join(dir, "out")).filter((name) => name.endsWith(".json")).map((name) => ({ name, text: readFileSync(path.join(dir, "out", name), "utf8") }));
-  return { once, write, receipts, outputs, selects };
+  /** Rewrites one receipt the CLI wrote, as a lost or interrupted publish would have left it. */
+  const setReceipt = (name: string, change: (r: Record<string, unknown>) => void) => {
+    const file = path.join(dir, "out", name);
+    const r = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    change(r);
+    writeFileSync(file, JSON.stringify(r));
+  };
+  return { once, write, receipts, outputs, selects, setReceipt };
 }
 
 /** Every public table, each as its rows' whole text, sorted. */
@@ -130,7 +138,8 @@ function diff(before: Record<string, string[]>, after: Record<string, string[]>)
   return out;
 }
 /** The latest-write stamp every write updates whatever legacy holds; journey() checks it apart, against each receipt. */
-const BOOKKEEPING = new Set(["public.legacy_import_last_write"]);
+// The latest write and its access handoff (0417) name each invocation, so they change on every replay.
+const BOOKKEEPING = new Set(["public.legacy_import_last_write", "public.legacy_access_handoff"]);
 function changedTables(before: Record<string, string[]>, after: Record<string, string[]>) {
   return Object.fromEntries(Object.entries(diff(before, after)).filter(([t]) => !BOOKKEEPING.has(t)));
 }
@@ -282,7 +291,7 @@ test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff un
   const offer = (await h.own.list("alex"))![0]!;
   await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
   assert.deepEqual(await h.own.list("alex"), [], "an expired offer is not listed");
-  assert.equal(await h.accept(offer), "notFound", "nor accepted");
+  assert.equal(await h.accept(offer).catch((e: Error) => e.message), "notFound", "nor accepted");
   assert.equal(await h.own.respond("alex", offer.id, "decline", offer.version), "notFound", "nor declined");
   const lapsed = await h.write();
   assert.deepEqual([lapsed.stats[0], lapsed.stats[1], lapsed.step.rules["access.offerExpired"], lapsed.step.rules["access.claimed"]], [1, 1, 1, 1],
@@ -298,6 +307,153 @@ test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff un
   const reopened = (await h.current()).find((r) => r.legacy_id === "link-alex")!;
   assert.deepEqual([reopened.kind, reopened.state], ["offer", "open"]);
   assert.equal((await h.own.list("alex"))?.length, 1, "with its own new window");
+});
+
+test("OFFERS_LAPSE_SOURCE an expiry is a fact about its source: no change of queue reason renews it, only a changed source", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  await h.oidc("alex");
+  await h.write();
+  const offer = (await h.current())[0]!;
+  assert.deepEqual([offer.kind, offer.state], ["offer", "open"], "an open offer");
+  await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
+  // The policy turns staff-only in the same write that sees the offer lapse: the queue reason is staff-only, but the
+  // expiry is recorded against the source all the same.
+  await h.decide("D2", "staffOnly");
+  const lapsed = await h.write();
+  assert.equal(lapsed.step.rules["access.staffOnlyPolicy"], 1, "the lapse under a staff-only policy goes to staff");
+  assert.deepEqual(await h.sql("SELECT withdrawn_reason FROM legacy_access_offers WHERE id=$1", offer.id), [{ withdrawn_reason: "expired" }],
+    "the lapsed offer is withdrawn as expired, though its staff item carries the policy reason");
+  assert.deepEqual(await h.sql("SELECT offer_id::text,legacy_table,legacy_id FROM legacy_access_expiries"),
+    [{ offer_id: offer.id, legacy_table: "company_contact", legacy_id: "link-alex" }], "the expiry is recorded against its source");
+  await h.replay();
+  // Back to offers: the source is unchanged, so it stays with staff, now under the expiry reason.
+  await h.decide("D2", "offer");
+  const back = await h.write();
+  assert.deepEqual([back.stats[0], back.step.rules["access.offerExpired"]], [1, 1], "a policy change back to offers does not renew the expired source");
+  assert.deepEqual((await h.current()).map((r) => [r.kind, r.state, r.reason]), [["review", "open", "access.offerExpired"]], "the staff item names the expiry");
+  assert.deepEqual(await h.own.list("alex"), [], "nothing to accept");
+  await h.replay();
+  // A duplicate peer joins and leaves: the queue reason changes twice, and the source is still the expired one.
+  src.contact.push(person("peer", "alex@example.invalid"));
+  src.company_contact.push(member("peer"));
+  assert.equal((await h.write()).step.rules["access.emailDuplicate"], 2, "the peer makes both duplicates");
+  src.contact.pop(); src.company_contact.pop();
+  const alone = await h.write();
+  assert.equal(alone.step.rules["access.offerExpired"], 1, "a duplicate group that splits again does not renew the expired source");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.reason]), [["link-alex", "review", "access.offerExpired"]], "still with staff");
+  await h.replay();
+  await assert.rejects(h.sql("DELETE FROM legacy_access_expiries"), "an expiry cannot be erased");
+  // Only the documented source change renews the invitation, with a fresh window.
+  src.contact[0]!.contact_name = "Renamed alex";
+  const renewed = await h.write();
+  assert.deepEqual([renewed.stats[0], renewed.stats[1]], [1, 1], "a changed legacy row is new evidence");
+  assert.deepEqual((await h.current()).map((r) => [r.kind, r.state]), [["offer", "open"]], "a fresh offer for the changed source");
+  assert.equal((await h.own.list("alex"))?.length, 1, "with its own new window");
+});
+
+test("OFFERS_LAPSE_RESTORE a lapse seen together with a source change is recorded from the offer, so restoring that source stays with staff", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  src.contact.push(person("other"));
+  src.company_contact.push(member("other"));
+  await h.write();
+  for (const id of ["alex", "other"]) await h.oidc(id);
+  const kept = (await h.own.list("other"))![0]!;
+  assert.equal(await h.accept(kept, "other"), "accepted", "a claim inside the window");
+  const offer = (await h.own.list("alex"))![0]!;
+  const original = { ...src.contact[0]! };
+  await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
+  // The first reconciliation after the lapse already sees a different source.
+  src.contact[0]!.contact_name = "Renamed alex";
+  const changed = await h.write();
+  assert.deepEqual([changed.stats[0], changed.stats[1]], [1, 1], "the changed source is new evidence");
+  assert.deepEqual(await h.sql("SELECT offer_id::text,legacy_id FROM legacy_access_expiries"), [{ offer_id: offer.id, legacy_id: "link-alex" }],
+    "the lapse is recorded from the lapsed offer, though the source changed in the same write");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.state]), [["link-alex", "offer", "open"], ["link-other", "offer", "claimed"]],
+    "a fresh offer for the changed source, and the claim untouched");
+  await h.replay();
+  // Restoring the original source is not new evidence: it was offered and lapsed.
+  Object.assign(src.contact[0]!, original);
+  const restored = await h.write();
+  assert.equal(restored.step.rules["access.offerExpired"], 1, "the restored source goes back to staff");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.state, r.reason]),
+    [["link-alex", "review", "open", "access.offerExpired"], ["link-other", "offer", "claimed", null]], "held with staff, and the claim still untouched");
+  assert.deepEqual(await h.own.list("alex"), [], "nothing to accept");
+  assert.deepEqual(await h.grantCount(), one, "the claimed grant is unchanged");
+  await h.replay();
+});
+
+test("OFFERS_LAPSE_GATES the database keeps a lapse whatever build reads it: no claim, no unrecorded retirement, no fresh offer, and old offers count from when they were written", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  await h.oidc("alex");
+  await h.write();
+  const offer = (await h.current())[0]!;
+  // Offers written before 0415 count from when they were written: the migration's own backfill statement.
+  const migration = readFileSync(new globalThis.URL("../../../../packages/db/migrations/0415_legacy_access_offer_expiry.sql", import.meta.url), "utf8");
+  const backfill = /^UPDATE legacy_access_offers SET expires_at = created_at \+ interval '30 days' WHERE state = 'open';$/m.exec(migration)?.[0];
+  assert.ok(backfill, "0415 backfills open offers from created_at");
+  await h.db.pool.query("ALTER TABLE legacy_access_offers DISABLE TRIGGER legacy_offer_history_guard");
+  await h.sql("UPDATE legacy_access_offers SET created_at = clock_timestamp() - interval '40 days' WHERE id=$1", offer.id);
+  await h.db.pool.query("ALTER TABLE legacy_access_offers ENABLE TRIGGER legacy_offer_history_guard");
+  await h.sql(backfill!);
+  assert.deepEqual(await h.sql("SELECT expires_at <= clock_timestamp() AS lapsed FROM legacy_access_offers WHERE id=$1", offer.id), [{ lapsed: true }],
+    "an offer written 40 days before the migration is already lapsed");
+  // An older gateway that never reads expires_at still cannot claim or decline it.
+  await assert.rejects(h.sql("UPDATE legacy_access_offers SET state='declined' WHERE id=$1", offer.id), /legacy access offer lapsed/, "no decline after the deadline");
+  await assert.rejects(h.sql("UPDATE legacy_access_offers SET state='claimed' WHERE id=$1", offer.id), /legacy access offer lapsed/, "no claim after the deadline");
+  // An older importer that never writes the ledger cannot retire it lapsed.
+  const client = await h.db.pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET CONSTRAINTS legacy_offer_lapse_recorded IMMEDIATE");
+    await assert.rejects(client.query("UPDATE legacy_access_offers SET state='withdrawn',withdrawn_at=now(),withdrawn_reason='changed' WHERE id=$1", [offer.id]),
+      /retired lapsed without its lapse recorded/, "no retirement past the deadline without a lapse entry");
+  } finally { await client.query("ROLLBACK"); client.release(); }
+  // This build records it, and withdraws it as expired.
+  await h.write();
+  assert.deepEqual(await h.sql("SELECT withdrawn_reason FROM legacy_access_offers WHERE id=$1", offer.id), [{ withdrawn_reason: "expired" }]);
+  // An older importer that never reads the ledger cannot offer the same source again.
+  await assert.rejects(h.sql(`INSERT INTO legacy_access_offers (id,legacy_table,legacy_id,org_id,store_id,invocation,digest,group_digest,state,email_hmac)
+    SELECT $2::uuid,legacy_table,legacy_id,org_id,store_id,invocation,digest,group_digest,'open',email_hmac FROM legacy_access_offers WHERE id=$1`, offer.id, randomUUID()),
+    /legacy access offer source lapsed/, "no fresh offer for a lapsed source");
+  assert.deepEqual(await h.sql(`SELECT count(*)::int AS n FROM legacy_access_offers o WHERE o.state='withdrawn' AND o.declined_by IS NULL
+    AND o.withdrawn_at >= o.expires_at AND NOT EXISTS (SELECT 1 FROM legacy_access_expiries e WHERE e.offer_id=o.id)`), [{ n: 0 }], "every lapsed retirement is recorded");
+  // A changed source is new evidence, and its fresh offer is allowed.
+  src.contact[0]!.contact_name = "Renamed alex";
+  await h.write();
+  assert.deepEqual((await h.current()).map((r) => [r.kind, r.state]), [["offer", "open"]]);
+});
+
+test("OFFERS_LAPSE_DISMISSED a staff dismissal of a lapsed source stands through a reason-only change, and ends only when its source changes", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  await h.oidc("alex");
+  await h.write();
+  await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
+  await h.write();
+  const item = (await h.current())[0]!;
+  assert.deepEqual([item.kind, item.reason], ["review", "access.offerExpired"]);
+  const dismissal = { id: item.id, action: "dismiss", reason: "notConfirmed" };
+  const d = await h.review("staff", dismissal, false);
+  assert.ok(d.kind === "preview");
+  assert.equal((await h.review("staff", { ...dismissal, ...d.token }, true)).kind, "applied");
+  // The policy turns staff-only: a reason-only change, so the dismissal stands.
+  await h.decide("D2", "staffOnly");
+  const policy = await h.write();
+  assert.deepEqual([policy.stats[0], policy.stats[1]], [0, 0], "a reason-only change keeps the dismissed item");
+  assert.deepEqual((await h.current()).map((r) => [r.id, r.state]), [[item.id, "dismissed"]], "dismissal kept on a reason-only change");
+  await h.replay();
+  await h.decide("D2", "offer");
+  assert.deepEqual((await h.current()).map((r) => [r.id, r.state]), [[item.id, "dismissed"]]);
+  assert.deepEqual((await h.write()).stats.slice(0, 2), [0, 0], "and back again");
+  // Its own source changes: re-derived, and the dismissal stays in history.
+  src.contact[0]!.contact_name = "Renamed alex";
+  await h.write();
+  const now = (await h.current())[0]!;
+  assert.deepEqual([now.kind, now.state], ["offer", "open"], "a changed source is re-derived");
+  assert.equal((await h.staff.list("staff", item.id))!.find((r) => r.id === item.id)?.staffReason, "notConfirmed", "the dismissal stays in history");
 });
 
 test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", async (t) => {
@@ -330,7 +486,47 @@ test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", asy
     assert.equal(await h.accept(offer), "access.importNotAccepted", "pending run blocks claim");
     assert.deepEqual(await h.staff.act("admin",h.request(id)), { kind: "refused", reason: "access.importNotAccepted" }, "pending run blocks staff");
   }
+  // 0417: an importer that never reconciles legacy access (an older build) still stamps its own write ok. That write
+  // is not the one that reconciled access, so offers stay hidden, claims and staff refused.
+  await h.sql("UPDATE legacy_import_last_write SET invocation=$1, status='ok'", randomUUID());
+  assert.equal(await h.own.list("alex"), null, "a write that skipped access hides offers");
+  assert.equal(await h.accept(offer), "access.importNotAccepted", "a write that skipped access blocks claim");
+  assert.deepEqual(await h.staff.act("admin",h.request(id)), { kind: "refused", reason: "access.importNotAccepted" }, "a write that skipped access blocks staff");
   await h.write();
+  // A write stamped ok and reconciled, but interrupted before its activation (after the ok, before the receipt):
+  // access stays off until that same invocation is activated, and only while it is the latest ok write.
+  const [{ invocation: latest }] = await h.sql("SELECT invocation::text AS invocation FROM legacy_import_last_write") as [{ invocation: string }];
+  await h.sql("UPDATE legacy_access_handoff SET activated_invocation=NULL, activated_at=NULL");
+  assert.equal(await h.accept(offer), "access.importNotAccepted", "an ok write not yet activated blocks claim");
+  assert.equal(await activateLegacyAccess(h.db.pool, randomUUID()), false, "another invocation cannot activate it");
+  await h.sql("UPDATE legacy_import_last_write SET status='incomplete'");
+  assert.equal(await activateLegacyAccess(h.db.pool, latest), false, "an incomplete write cannot be activated");
+  await h.sql("UPDATE legacy_import_last_write SET status='ok'");
+  assert.equal(await activateLegacyAccess(h.db.pool, latest), true, "the latest ok, reconciled write is activated");
+  assert.equal(await activateLegacyAccess(h.db.pool, latest), true, "activating it again changes nothing");
+  // Reconciled from the durable row by `m4 accessstatus`, never by replaying the write. An activation that committed
+  // but whose receipt still says pending: the row is kept as it is and the receipt is rewritten.
+  const receiptName = `${latest}.write.receipt.json`;
+  const handoff = async () => (await h.sql("SELECT activated_invocation::text AS a, activated_at FROM legacy_access_handoff"))[0];
+  const committed = await handoff();
+  h.setReceipt(receiptName, (r) => { r.access = "pending"; });
+  const written = (await h.sql("SELECT invocation::text AS invocation, status FROM legacy_import_last_write"))[0];
+  const status = await h.once("accessstatus", { M4_ACCESS_WRITE: latest });
+  assert.deepEqual([status.exit, status.receipt.access, status.receipt.accessWrite], [0, "activated", latest], "accessstatus reads the committed activation");
+  assert.deepEqual(await handoff(), committed, "the committed activation is kept as it is");
+  assert.equal(JSON.parse(h.receipts().find((r) => r.name === receiptName)!.text).access, "activated", "and the write receipt says so");
+  // An activation that never committed (the write failed with access unknown): accessstatus finishes it.
+  await h.sql("UPDATE legacy_access_handoff SET activated_invocation=NULL, activated_at=NULL");
+  h.setReceipt(receiptName, (r) => { r.access = "unknown"; r.code = "m4.accessActivation"; });
+  assert.equal((await h.once("accessstatus", { M4_ACCESS_WRITE: latest })).exit, 0);
+  assert.equal((await handoff())?.a, latest, "accessstatus activates the reconciled write");
+  assert.deepEqual((await h.sql("SELECT invocation::text AS invocation, status FROM legacy_import_last_write"))[0], written, "no write was replayed");
+  const settled = JSON.parse(h.receipts().find((r) => r.name === receiptName)!.text);
+  assert.deepEqual([settled.access, settled.code], ["activated", undefined], "activated, with the settled code dropped");
+  // A write that is no longer the latest can never be activated: accessstatus says superseded and changes nothing.
+  const older = randomUUID();
+  assert.equal((await h.once("accessstatus", { M4_ACCESS_WRITE: older })).receipt.access, "superseded", "another write is superseded");
+  assert.equal((await handoff())?.a, latest, "and the active write is unchanged");
   assert.deepEqual(await h.grantCount(), none, "no automatic grant");
   // A failure after the grant and both audit inserts must roll all three back.
   await h.sql(`CREATE FUNCTION reject_fixture_claim() RETURNS trigger LANGUAGE plpgsql AS $$

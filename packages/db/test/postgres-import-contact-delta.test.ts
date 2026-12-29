@@ -145,8 +145,10 @@ async function exact(pool: pg.Pool): Promise<Record<string, string[]>> {
 }
 /** The latest-write stamp every write updates whatever legacy holds; it is checked apart, against each write's receipt. */
 const STAMP = "public.legacy_import_last_write";
+// The legacy access handoff (0417) names the latest write too, so it changes with every write.
+const HANDOFF = "public.legacy_access_handoff";
 const changed = (a: Record<string, string[]>, b: Record<string, string[]>) =>
-  Object.keys(b).filter((n) => n !== STAMP && JSON.stringify(a[n]) !== JSON.stringify(b[n])).sort();
+  Object.keys(b).filter((n) => n !== STAMP && n !== HANDOFF && JSON.stringify(a[n]) !== JSON.stringify(b[n])).sort();
 /** The tables a promotion writes. */
 const PROMOTION_TABLES = ["public.legacy_contact_promotions", "public.person_civil_ids", "public.person_profiles", "public.principal_email_verifications"];
 /** What the person holds: profile phone and handle, a civil ID row, the address answer, and the promotion record's outcomes. */

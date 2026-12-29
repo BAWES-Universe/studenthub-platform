@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
@@ -26,12 +26,18 @@ const NATION = `Nation${letters()}`;
 // Two more people the list shows, for the positive name cases: one with a written Arabic name, and one with no written
 // name, whose shown name is the Universe name.
 const ARABIC_LETTERS = "ابتثجحخدذرزسشصضطظعغفقكلمنهوي";
-const ARABIC = [...randomUUID().replaceAll("-", "").slice(0, 7)].map((c) => ARABIC_LETTERS[parseInt(c, 16)]).join("");
+// The suites and their mutation harness share one database and leave their rows, so the name and the prefix searched
+// must be unique per run: ten letters drawn from all 28, and a six-letter prefix (28^6 choices). A three-letter prefix
+// (16^3 choices before) matched an earlier run's person; DECOY below pins that a row sharing a short prefix stays out.
+const ARABIC = [...randomBytes(10)].map((b) => ARABIC_LETTERS[b % ARABIC_LETTERS.length]).join("");
+const ARABIC_PREFIX = ARABIC.slice(0, 6);
+// Shares the first three letters with ARABIC and differs at the fourth, so a short prefix finds both people.
+const DECOY_ARABIC = `${ARABIC.slice(0, 3)}${ARABIC_LETTERS[(ARABIC_LETTERS.indexOf(ARABIC[3]!) + 1) % ARABIC_LETTERS.length]}${ARABIC.slice(4)}`;
 const SPOKEN = `Spoken${letters()}`;
 const FALLBACK = `Fallback${letters()}`;
 const READER_FIELDS = ["arabicName", "civilState", "detailsMissing", "employeeId", "imported", "name", "nationality", "phoneLast4", "workStatus"];
 const STAFF_FIELDS = ["arabicName", "civilState", "detailsMissing", "employeeId", "imported", "name", "nationality", "phoneLast4", "principalId", "universeName", "workStatus"];
-let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore, nationId: string, arabicId: string, fallbackId: string;
+let pool: pg.Pool, authz: PostgresAuthzStore, logins: PostgresLoginStore, nationId: string, arabicId: string, decoyId: string, fallbackId: string;
 const who: Record<"staff" | "reader" | "dual" | "paused" | "revoked" | "nobody" | "pausedNobody" | "subject" | "admin", string> = {} as never;
 const sessions: Partial<Record<keyof typeof who, string>> = {};
 
@@ -70,6 +76,10 @@ before(async () => {
   await authz.registerPrincipal(createPrincipal({ id: arabicId, pbuuids: [], displayName: "Person arabic", email: `${arabicId}@example.invalid` }));
   await pool.query(`INSERT INTO person_profiles(principal_id,display_name,display_name_written_at,arabic_name,arabic_name_written_at,job_search_status,job_search_status_written_at)
     VALUES($1,$2,now(),$3,now(),'active',now())`, [arabicId, `${SPOKEN} Person`, `${ARABIC} نور`]);
+  decoyId = `a20ev-decoy-${randomUUID()}`;
+  await authz.registerPrincipal(createPrincipal({ id: decoyId, pbuuids: [], displayName: "Person decoy", email: `${decoyId}@example.invalid` }));
+  await pool.query(`INSERT INTO person_profiles(principal_id,display_name,display_name_written_at,arabic_name,arabic_name_written_at,job_search_status,job_search_status_written_at)
+    VALUES($1,$2,now(),$3,now(),'active',now())`, [decoyId, `Decoy${letters()} Person`, `${DECOY_ARABIC} نور`]);
   fallbackId = `a20ev-fallback-${randomUUID()}`;
   await authz.registerPrincipal(createPrincipal({ id: fallbackId, pbuuids: [], displayName: `Universe ${FALLBACK}`, email: `${fallbackId}@example.invalid` }));
   await pool.query("INSERT INTO person_profiles(principal_id,job_search_status,job_search_status_written_at) VALUES($1,'active',now())", [fallbackId]);
@@ -220,7 +230,11 @@ test("A20_EVIDENCE_SEARCH switched on, the reader searches only what the list sh
 test("A20_EVIDENCE_SHOWN_NAMES switched on, the reader finds a person by the shown Arabic name and by the Universe name the list shows when no name is written", async (t) => {
   const call = await gateway(t, "people");
   // The Arabic name, whole and as a prefix: the reader's row carries it, and staff find the same person.
-  for (const q of [ARABIC, ARABIC.slice(0, 3), `${ARABIC} نور`]) {
+  // Control: a person whose Arabic name shares a short prefix is a real collision, and the searches below still find one.
+  const short = await people(call, "staff", { q: ARABIC.slice(0, 3) });
+  const shortIds = short.rows.map((row) => row.principalId);
+  assert.ok(shortIds.includes(arabicId) && shortIds.includes(decoyId), "a three-letter prefix finds the person and the colliding decoy");
+  for (const q of [ARABIC, ARABIC_PREFIX, `${ARABIC} نور`]) {
     const json = await people(call, "reader", { q });
     assert.equal(json.readerOnly, true, `reader ${q}`);
     assert.equal(json.total, 1, `reader finds one person by the Arabic name ${q}`);

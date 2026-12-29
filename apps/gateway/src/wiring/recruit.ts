@@ -1,6 +1,6 @@
 import pg from "pg";
 import { PostgresRecruitChecklistStore, PostgresRecruitFulltimersStore, PostgresRecruitInterviewsStore, PostgresRecruitInvitationsStore, PostgresRecruitJobsStore, PostgresRecruitPeopleSearchStore, PostgresRecruitPipelineStore, PostgresRecruitRequestApplicationsStore, PostgresRecruitRequestsStore, type RecruitPlacementPort } from "@studenthub/db/recruit";
-import { PostgresAccessPausesStore, PostgresAccessStoreManagersStore } from "@studenthub/db/access";
+import { PostgresAccessPausesStore, PostgresAccessStoreManagersStore, PostgresEmployerPlacementStore } from "@studenthub/db/access";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
 import { OPEN_REQUEST_PAGE_SIZE, requestApplicationOutbox, requestApplicationTransitionAllowed, requestTakesApplications, FULLTIMER_PAGE_SIZE, JOB_PAGE_SIZE, PEOPLE_SEARCH_PAGE_SIZE, fulltimerNameKey, fulltimerStaffDecision, acceptCardEffect, applicationOutbox, applicationTransitionAllowed, jobAcceptsApplications, jobCandidateDecision, jobStaffDecision, evaluationAllowed, internalNoteDecision, interviewCompanyDecision, interviewOutbox, interviewStageAllowed, interviewTransitionAllowed, checklistAdminDecision, invitationOutbox, invitationTransitionAllowed, peopleSearchDecision, searchTokens, pipelineAssignDecision, recruitNotesDecision, pipelineAuthority, pipelineLeadDecision, pipelineRecruiterEligible, pipelineTransitionAllowed, recruitStaffDecision, requestAcceptsCards, requestCreateDecision, requestReadDecision, requestStatusAfterPipeline, requestTransitionAllowed, requestTransitionDecision } from "../../../../packages/recruit/src/index.js";
 import { createRecruitChecklist } from "../recruit/checklist-http.js";
@@ -39,6 +39,8 @@ export function wireRecruit(settings: WiringSettings, access: Access, placement:
   // The access lane's read ports, on the same pool: the stores a person manages now (A4) and who is paused (A6).
   const storeManagers = new PostgresAccessStoreManagersStore({ pool });
   const pauses = new PostgresAccessPausesStore({ pool });
+  // Who works for a request's company now (Work assignments), for civil ID sight on the employer view (SHU-200, B3).
+  const employerPlacement = new PostgresEmployerPlacementStore({ pool });
   const paused = (principalIds: readonly string[]) => pauses.paused(principalIds);
   const requests = new PostgresRecruitRequestsStore({
     pool,
@@ -133,7 +135,7 @@ export function wireRecruit(settings: WiringSettings, access: Access, placement:
       recruitPeopleSearch: createRecruitPeopleSearch({ sessions: access.loginStore.sessions, store: people }),
       recruitInvitations: createRecruitInvitations({ sessions: access.loginStore.sessions, store: invitations }),
       // Employer document links come from the documents area once it issues them; until then the page says so.
-      recruitEmployerView: createRecruitEmployerView({ sessions: access.loginStore.sessions, store: requests }),
+      recruitEmployerView: createRecruitEmployerView({ sessions: access.loginStore.sessions, store: requests, placement: employerPlacement }),
       recruitInterviews: createRecruitInterviews({ sessions: access.loginStore.sessions, store: interviews }),
       recruitJobs: createRecruitJobs({ sessions: access.loginStore.sessions, store: jobs }),
       recruitFulltimers: createRecruitFulltimers({ sessions: access.loginStore.sessions, store: fulltimers }),

@@ -15,6 +15,7 @@ on:
       - 'tools/browser-acceptance/comms-civil-id.mjs'
       - 'tools/browser-acceptance/comms-arabic-profile.mjs'
       - 'tools/browser-acceptance/comms-close-control.mjs'
+      - 'tools/browser-acceptance/comms-drop-control.mjs'
       - 'tools/browser-acceptance/controls/**'
       - 'packages/db/test/helpers/owned-run-database.mjs'
       - 'packages/db/test/helpers/isolated-import-database.ts'
@@ -265,8 +266,20 @@ jobs:
           # The second control: a failure page that sends the session cookie back must fail every error pages case.
           - { runner: error-pages, control: failure-sets-cookie, control-minutes: 12, job-minutes: 49 }
           # The third control: a context close that never settles must end at the runner's bound and still clean up.
+          - { runner: admin, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: feed, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: reports, control: context-close-hangs, control-minutes: 23, job-minutes: 60 }
+          - { runner: platform, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: id-cards, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: list-exports, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: self-edit, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: error-pages, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          - { runner: background, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
           - { runner: civil-id, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
           - { runner: arabic-profile, control: context-close-hangs, control-minutes: 12, job-minutes: 49 }
+          # The fourth control, on direct runs (no supervisor): a late drop is proved, a stuck one is handed over by exact
+          # name, and the next direct run honours it (comms-drop-control.mjs; three short runs of the list exports runner).
+          - { runner: list-exports, control: direct-drop, control-minutes: 12, job-minutes: 49 }
     # The sum of the step limits: setup 3 + 3 + 8 + 8 + 8 + 2, the control, upload 5.
     timeout-minutes: ${{ matrix.job-minutes }}
     services:
@@ -287,6 +300,7 @@ jobs:
       COMMS_BROWSER_DATABASE_URL: postgresql://postgres:comms-browser-acceptance-only@127.0.0.1:55433/comms_browser_acceptance
       BROWSER_ACCEPTANCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       COMMS_CLOSE_CONTROL_ARTIFACTS: ${{ github.workspace }}/comms-close-control-artifacts
+      COMMS_DROP_CONTROL_ARTIFACTS: ${{ github.workspace }}/comms-close-control-artifacts
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.comms-browser-acceptance-browsers
     steps:
       - uses: actions/checkout@v4
@@ -316,7 +330,12 @@ jobs:
         run: node tools/browser-acceptance/prepare-tls.mjs
       - name: Check the ${{ matrix.control || 'context-close' }} control fails the ${{ matrix.runner }} run
         timeout-minutes: ${{ matrix.control-minutes }}
-        run: node tools/browser-acceptance/comms-close-control.mjs --control ${{ matrix.control || 'context-close' }} ${{ matrix.runner }}
+        run: |
+          if [ "${{ matrix.control }}" = "direct-drop" ]; then
+            node tools/browser-acceptance/comms-drop-control.mjs ${{ matrix.runner }}
+          else
+            node tools/browser-acceptance/comms-close-control.mjs --control ${{ matrix.control || 'context-close' }} ${{ matrix.runner }}
+          fi
       - name: Upload the close control evidence
         if: always()
         timeout-minutes: 5
@@ -326,5 +345,7 @@ jobs:
           path: |
             comms-close-control-artifacts/run-*/*/close-control.json
             comms-close-control-artifacts/run-*/*/runner/evidence.json
+            comms-close-control-artifacts/run-*/*/evidence.json
+            comms-close-control-artifacts/run-*/*/run-database-*.json
           if-no-files-found: warn
           retention-days: 7

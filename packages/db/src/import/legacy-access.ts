@@ -68,7 +68,9 @@ async function heads(client: pg.PoolClient) {
   const previous = new Map<string, Previous>();
   await client.query("SELECT record_id FROM legacy_access_current ORDER BY record_id FOR UPDATE");
   for (const kind of ["offer", "review"] as const) {
-    const extra = kind === "offer" ? "(state='open' AND expires_at <= clock_timestamp()) AS expired, NULL::text AS reason" : "false AS expired, reason";
+    // One clock for the whole write: the transaction's start (now()), which is also every retirement's withdrawn_at,
+    // so an offer is lapsed exactly when it is retired at or after its deadline (and the deferred 0415 check holds).
+    const extra = kind === "offer" ? "(state='open' AND expires_at <= now()) AS expired, NULL::text AS reason" : "false AS expired, reason";
     const { rows } = await client.query<Previous>(`SELECT legacy_table,legacy_id,id,state,digest,group_digest,org_id,store_id,${extra}
       FROM ${tableFor(kind)} WHERE replaced_by IS NULL ORDER BY id FOR UPDATE`);
     for (const row of rows) {
@@ -108,9 +110,13 @@ function withdrawal(current: Previous | undefined, row: Placement | undefined, g
     return "revoked";
   }
   if (current.digest !== row.digest || current.org_id !== row.orgId || current.store_id !== row.storeId) return "changed";
-  if (current.kind === "offer" && current.expired && reason === "access.offerExpired") return "expired";
+  // A lapsed offer on an unchanged source is withdrawn as expired, whatever reason its staff item carries.
+  if (current.kind === "offer" && current.expired) return "expired";
   if (group !== current.group_digest) return "group";
-  return current.kind !== (reason ? "review" : "offer") ? "policy" : null;
+  if (current.kind !== (reason ? "review" : "offer")) return "policy";
+  // A review item whose reason no longer applies (a staff-only item that is now held because its offer expired, or
+  // the reverse) is re-derived, so the item always names the reason that keeps it from being an offer.
+  return current.kind === "review" && current.reason !== reason ? "policy" : null;
 }
 
 type Issue = { rule: string; legacyId: string };
@@ -143,6 +149,12 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
     const digests = new Map([...groups].map(([group, members]) => [group, createHmac("sha256", key)
       .update(JSON.stringify(["m4-access-group-v1", members.sort()])).digest("hex")]));
     const collapsed = new Set(removed?.collapsed), unknown = new Set(removed?.unknown);
+    // Expiry facts (0415), keyed by the source they were offered from.
+    const expiredSource = (r: { legacyTable: string; legacyId: string; digest: string; orgId: string; storeId: string | null }) =>
+      JSON.stringify([r.legacyTable, r.legacyId, r.digest, r.orgId, r.storeId]);
+    const expiries = new Set((await client.query<{ legacy_table: string; legacy_id: string; digest: string; org_id: string; store_id: string | null }>(
+      "SELECT legacy_table,legacy_id,digest,org_id,store_id::text FROM legacy_access_expiries ORDER BY offer_id FOR SHARE")).rows
+      .map((e) => expiredSource({ legacyTable: e.legacy_table, legacyId: e.legacy_id, digest: e.digest, orgId: e.org_id, storeId: e.store_id })));
     for (const id of new Set([...placed.keys(), ...previous.keys()])) {
       const row = placed.get(id);
       const old = previous.get(id);
@@ -153,10 +165,26 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       const derived = !row ? null : !row.emailHmac || row.reason === "access.pointerOnly" ? row.reason : duplicate ? "access.emailDuplicate"
         : policy === "offer" ? null : "access.staffOnlyPolicy";
       // An offer left unclaimed past expires_at goes to staff, and stays there while its source is unchanged:
-      // only new legacy evidence (a changed source row) can make a fresh offer.
-      const sameSource = current && row && current.digest === row.digest && current.org_id === row.orgId && current.store_id === row.storeId;
-      const reason = derived === null && sameSource && (current.expired || current.reason === "access.offerExpired") ? "access.offerExpired" : derived;
+      // only new legacy evidence (a changed source row) can make a fresh offer. The lapse is recorded from the offer's
+      // own source, before this write's result is applied and whatever that result is (a changed or removed source, a
+      // reason change), so a later restoration of that source is held too. Only open offers lapse: a claimed or
+      // assigned record, and its grant, are never touched here.
+      if (current?.kind === "offer" && current.expired) {
+        await client.query(`INSERT INTO legacy_access_expiries (offer_id,legacy_table,legacy_id,org_id,store_id,digest,invocation)
+          VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (offer_id) DO NOTHING`,
+          [current.id, current.legacy_table, current.legacy_id, current.org_id, current.store_id, current.digest, invocation]);
+        expiries.add(expiredSource({ legacyTable: current.legacy_table, legacyId: current.legacy_id, digest: current.digest,
+          orgId: current.org_id, storeId: current.store_id }));
+      }
+      const reason = derived === null && row && expiries.has(expiredSource(row)) ? "access.offerExpired" : derived;
       const cause = withdrawal(current, row, group, reason, collapsed, unknown);
+      // A staff dismissal stands unless its own source row changes or leaves: a reason-only change (policy, group)
+      // keeps the dismissed item as it is.
+      if (current?.state === "dismissed" && row && (cause === "policy" || cause === "group")) {
+        report(row.legacyId, reason ?? "access.offered");
+        unchanged++;
+        continue;
+      }
       if (current?.state === "claimed" || current?.state === "assigned") {
         if (cause && cause !== "policy") stale.push(current.legacy_id);
         else unchanged++;
@@ -169,7 +197,7 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       if (replacement) inserted++;
       if (current) {
         await client.query(`UPDATE ${tableFor(current.kind)}
-          SET state='withdrawn',withdrawn_at=clock_timestamp(),withdrawn_reason=$2,replaced_by=$3 WHERE id=$1`,
+          SET state='withdrawn',withdrawn_at=now(),withdrawn_reason=$2,replaced_by=$3 WHERE id=$1`,
           [current.id, cause, replacement]);
         if (!replacement) await client.query("DELETE FROM legacy_access_current WHERE record_id=$1", [current.id]);
         withdrawn++;
@@ -178,6 +206,24 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
         await client.query(`UPDATE ${tableFor(old.kind)} SET replaced_by=$2 WHERE id=$1`, [old.id, replacement]);
       }
     }
+    // 0417: this invocation reconciled legacy access. Any earlier activation is cleared; M-4 activates again only
+    // after this write's `ok` receipt is published.
+    await client.query(`INSERT INTO legacy_access_handoff (singleton, reconciled_invocation) VALUES (true, $1)
+      ON CONFLICT (singleton) DO UPDATE SET reconciled_invocation = EXCLUDED.reconciled_invocation, reconciled_at = clock_timestamp(),
+        activated_invocation = NULL, activated_at = NULL`, [invocation]);
     return { inserted, unchanged, withdrawn, conflicts: [], refused: [], stale: stale.sort(), issues };
   });
+}
+
+/**
+ * The activation point (0417): marks legacy access live for `invocation`, once its `ok` receipt is published. It
+ * succeeds only while that invocation is the latest write, is `ok`, and is the one that reconciled access; a second
+ * call for the same invocation is a no-op. Returns false when nothing matched, so the caller reports it.
+ */
+export async function activateLegacyAccess(db: { query: pg.Pool["query"] }, invocation: string): Promise<boolean> {
+  const { rowCount } = await db.query(`UPDATE legacy_access_handoff h SET activated_invocation = $1::uuid,
+      activated_at = COALESCE(h.activated_at, clock_timestamp())
+    WHERE h.singleton AND h.reconciled_invocation = $1::uuid AND (h.activated_invocation IS NULL OR h.activated_invocation = $1::uuid)
+      AND EXISTS (SELECT 1 FROM legacy_import_last_write w WHERE w.singleton AND w.invocation = $1::uuid AND w.status = 'ok')`, [invocation]);
+  return rowCount === 1;
 }

@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { M4_SOURCES, planM4, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
-import { ACCESS_DECISIONS_ENABLED, acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
+import { ACCESS_DECISIONS_ENABLED, accessSettled, acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
 import { DocumentPromotionError, type DocumentPromotionOutcome } from "../../../packages/private-documents/src/legacy-promotion.js";
 import type { LegacyObjectReader } from "../src/m2-document-check.js";
 import type { StagedDocument, StagingObjects } from "../src/m2-copy.js";
@@ -106,6 +106,15 @@ interface FakeDb {
   candidateFailOn?: "totals";
   /** The target's latest-write stamp (0665), as `recordWrite` leaves it. */
   lastWrite?: { invocation: string; status: string } | null;
+  /** The invocation whose legacy access was activated (0417), and a switch that makes activation fail. */
+  activated?: string;
+  activationFails?: boolean;
+  /** The write whose access the import step reconciled (0417), and a hook run once the activation has committed. */
+  reconciled?: string;
+  afterActivate?: () => void;
+  /** Hooks run when a write is stamped and when an activation starts (before it commits). */
+  onRecordWrite?: (status: string) => void;
+  beforeActivate?: () => void;
   /** Documents earlier runs promoted, as `promotedDocuments` reads them (M-7). */
   /** Earlier promotions; principalId defaults to PERSON, the person the accepted copy's pairs are linked to. */
   promotedDocs?: { principalId?: string; legacyId: string; kind: string; sha256: string }[];
@@ -179,7 +188,7 @@ interface Harness {
   readonly err: string[];
   readonly state: { locked: boolean; released: number; closed: number; reads: number; receiptAtRelease: string | undefined; halted: number[] };
   readonly file: (name: string) => string;
-  readonly receipt: (mode: "plan" | "write" | "accessdecision" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => M4Receipt;
+  readonly receipt: (mode: "plan" | "write" | "accessdecision" | "accessstatus" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => M4Receipt;
 }
 
 function harness(opts: HarnessOptions = {}): Harness {
@@ -201,6 +210,8 @@ function harness(opts: HarnessOptions = {}): Harness {
     legacyAccess: async (rows, id, policy) => {
       assert.deepEqual([id, policy], [invocation, db.accessPolicy ?? "staffOnly"]);
       calls.push("legacy_access");
+      // Like importLegacyAccess: this write is reconciled, and any earlier activation is cleared.
+      db.reconciled = id; db.activated = undefined;
       return { ...ok(rows.length), withdrawn: 0, stale: [], issues: rows.map((row) => ({
         rule: row.reason ?? (policy === "offer" ? "access.offered" : "access.staffOnlyPolicy"), legacyId: row.legacyId,
       })) };
@@ -266,6 +277,19 @@ function harness(opts: HarnessOptions = {}): Harness {
       if (status === "started") { db.lastWrite = { invocation, status }; return; }
       if (db.lastWrite?.invocation !== invocation || db.lastWrite.status !== "started") throw new Error("m4.lastWrite");
       db.lastWrite = { invocation, status };
+      db.onRecordWrite?.(status);
+    },
+    activateAccess: async (invocation) => {
+      assert.equal(db.writer, me, "access is activated only by the lock holder");
+      // Like 0417: only the latest write, once ok.
+      db.beforeActivate?.();
+      if (db.lastWrite?.invocation !== invocation || db.lastWrite.status !== "ok" || db.reconciled !== invocation || db.activationFails) throw new Error("m4.accessActivation");
+      db.activated = invocation;
+      db.afterActivate?.();
+    },
+    accessHandoff: async () => {
+      assert.equal(db.writer, me, "the handoff row is read under the writer lock");
+      return { reconciled: db.reconciled ?? null, activated: db.activated ?? null };
     },
     lastWrite: async () => { assert.equal(db.writer, me, "the latest write is read under the writer lock"); return db.lastWrite ?? null; },
     mappedLegacyIds: async (tables) => {
@@ -557,7 +581,7 @@ function harness(opts: HarnessOptions = {}): Harness {
       err.push(line);
     },
   };
-  const receipt = (mode: "plan" | "write" | "accessdecision" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
+  const receipt = (mode: "plan" | "write" | "accessdecision" | "accessstatus" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
   return { dir, invocation, deps, calls, out, err, state, file, receipt };
 }
 
@@ -674,6 +698,173 @@ test("the plan binds the reconciliation: same mapped rows and digests with other
   try { assert.equal(await main(["write"], h.deps), 0); } finally { cleanup(h); }
 });
 
+test("ACCESS_HANDOFF a failed activation leaves the ok write's access unknown until reconciled, never off", async () => {
+  const expected = await planId();
+  const db = { ...fakeDb(), activationFails: true };
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    assert.equal(await main(["write"], h.deps), 1, "a write whose activation fails exits 1");
+    const r = h.receipt("write");
+    assert.deepEqual([r.status, r.code, r.access, db.activated], ["ok", "m4.accessActivation", "unknown", undefined],
+      "the receipt keeps the ok stamp and says access is unknown until reconciled");
+    assert.ok(h.err.some((l) => l === "m4: m4.accessActivation access=unknown"), "and so does the error line");
+    assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the write itself was stamped ok before the receipt");
+    assert.ok(!acceptWrite(r, h.invocation, expected, 1), "and the operator has no passing receipt");
+    // Reconciled from the durable row, without replaying the write.
+    db.activationFails = false;
+    const stamp = db.lastWrite;
+    const s = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+    assert.equal(await main(["accessstatus"], s.deps), 0, "accessstatus reconciles the write");
+    assert.equal(db.activated, h.invocation, "it finishes the activation");
+    assert.deepEqual([s.calls, db.lastWrite], [[], stamp], "no write step ran again and the stamp is unchanged");
+    assert.deepEqual([s.receipt("accessstatus").access, s.receipt("accessstatus").accessWrite], ["activated", h.invocation]);
+    assert.deepEqual([h.receipt("write").status, h.receipt("write").access, h.receipt("write").code], ["ok", "activated", undefined],
+      "the write's own receipt is rewritten, and the settled code is dropped");
+    assert.ok(s.out.includes(`m4 accessstatus write=${h.invocation} access=activated receipt=updated`));
+    cleanup(s);
+  } finally { cleanup(h); }
+});
+
+test("ACCESS_HANDOFF_COMMITTED a failure after the activation commits leaves a pending receipt, and accessstatus recovers it", async () => {
+  const expected = await planId();
+  const db = fakeDb();
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  // Once the activation has committed, the next receipt write fails: its temporary file's path is taken by a directory.
+  db.afterActivate = () => {
+    const temp = path.join(h.dir, "out", `${h.invocation}.write.receipt.json.${process.pid}.tmp`);
+    mkdirSync(temp); writeFileSync(path.join(temp, "x"), "");
+  };
+  try {
+    assert.equal(await main(["write"], h.deps), 1, "a write whose final receipt fails exits 1");
+    assert.equal(db.activated, h.invocation, "the activation committed");
+    const r = h.receipt("write");
+    assert.deepEqual([r.status, r.access], ["ok", "pending"], "the receipt on disk says pending: unknown until reconciled, not off");
+    assert.ok(h.err.some((l) => l.endsWith(" access=activated")), "the error line says what the process knew");
+    assert.ok(!acceptWrite(r, h.invocation, expected, 1));
+    rmSync(path.join(h.dir, "out", `${h.invocation}.write.receipt.json.${process.pid}.tmp`), { recursive: true });
+    const stamp = db.lastWrite;
+    const s = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+    assert.equal(await main(["accessstatus"], s.deps), 0);
+    assert.deepEqual([s.calls, db.lastWrite], [[], stamp], "no write step ran again and the stamp is unchanged");
+    assert.deepEqual([h.receipt("write").access, s.receipt("accessstatus").access], ["activated", "activated"], "the durable row decides");
+    // A later write supersedes it: the earlier write can never be activated again, and accessstatus says so.
+    db.afterActivate = undefined;
+    const later = harness({ dir: h.dir, db, env: { M4_EXPECTED_PLAN: expected } });
+    assert.equal(await main(["write"], later.deps), 0);
+    const writeFile = path.join(h.dir, "out", `${h.invocation}.write.receipt.json`), text = readFileSync(writeFile, "utf8");
+    // A receipt from another destination or build is never rewritten.
+    for (const change of [{ target: randomUUID() }, { revision: "0".repeat(40) }, { artifact: "0".repeat(64) }, { plan: undefined }]) {
+      writeFileSync(writeFile, JSON.stringify({ ...JSON.parse(text), ...change }));
+      const foreign = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+      assert.equal(await main(["accessstatus"], foreign.deps), 2, `foreign receipt ${JSON.stringify(change)}`);
+      assert.equal(foreign.receipt("accessstatus").code, "accessWriteReceipt");
+    }
+    writeFileSync(writeFile, "{");
+    const corrupt = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+    assert.equal(await main(["accessstatus"], corrupt.deps), 2, "a corrupt receipt is refused, not treated as absent");
+    writeFileSync(writeFile, JSON.stringify({ ...JSON.parse(text), code: "m4.accessActivation" }));
+    const again = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+    assert.equal(await main(["accessstatus"], again.deps), 0);
+    assert.deepEqual([h.receipt("write").access, h.receipt("write").code, db.activated], ["superseded", "m4.accessActivation", later.invocation],
+      "superseded keeps the code, and the later write stays the active one");
+    const bad = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: "not-a-uuid" } });
+    assert.equal(await main(["accessstatus"], bad.deps), 2, "a malformed write id is refused");
+    for (const x of [s, later, again, bad]) cleanup(x);
+  } finally { cleanup(h); }
+});
+
+test("ACCESS_HANDOFF_EVIDENCE without the write's own ok receipt, accessstatus confirms an activation already recorded but never starts one", async () => {
+  const expected = await planId();
+  // Unactivated, and the write's receipt is gone: the ok stamp alone is no evidence the write was accepted.
+  const db = { ...fakeDb(), activationFails: true };
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  try {
+    assert.equal(await main(["write"], h.deps), 1);
+    assert.deepEqual([db.lastWrite, db.reconciled, db.activated], [{ invocation: h.invocation, status: "ok" }, h.invocation, undefined]);
+    db.activationFails = false;
+    rmSync(path.join(h.dir, "out", `${h.invocation}.write.receipt.json`));
+    const s = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+    assert.equal(await main(["accessstatus"], s.deps), 2, "no new activation without the write's receipt");
+    assert.deepEqual([s.receipt("accessstatus").status, s.receipt("accessstatus").code], ["refused", "accessWriteUnaccepted"]);
+    assert.equal(db.activated, undefined, "access stays off");
+    assert.ok(!existsSync(path.join(h.dir, "out", `${h.invocation}.write.receipt.json`)), "and no write receipt is invented");
+    cleanup(s);
+  } finally { cleanup(h); }
+  // Activated, and the write's receipt is gone: accessstatus confirms the recorded activation and changes nothing.
+  const db2 = fakeDb();
+  const w = harness({ env: { M4_EXPECTED_PLAN: expected }, db: db2 });
+  try {
+    assert.equal(await main(["write"], w.deps), 0);
+    assert.equal(db2.activated, w.invocation);
+    rmSync(path.join(w.dir, "out", `${w.invocation}.write.receipt.json`));
+    let activations = 0;
+    const activate = db2.beforeActivate;
+    db2.beforeActivate = () => { activations++; activate?.(); };
+    const s = harness({ dir: w.dir, db: db2, env: { M4_ACCESS_WRITE: w.invocation } });
+    assert.equal(await main(["accessstatus"], s.deps), 0, "a recorded activation is confirmed");
+    assert.deepEqual([s.receipt("accessstatus").access, s.receipt("accessstatus").accessWrite, activations, db2.activated],
+      ["activated", w.invocation, 0, w.invocation], "confirmed from the handoff row, with no activation run");
+    assert.ok(s.out.includes(`m4 accessstatus write=${w.invocation} access=activated receipt=absent`));
+    cleanup(s);
+  } finally { cleanup(w); }
+});
+
+test("ACCESS_HANDOFF_BOUNDARIES a write that stops at any receipt boundary leaves no ok receipt without an access state, and promote and dispose stay closed until accessstatus", async () => {
+  const expected = await planId();
+  // Each boundary: from that point on, every receipt write of the write fails, as if the process had ended there.
+  type Stop = "stamped ok" | "first ok receipt on disk" | "activation not committed" | "activation committed";
+  const stops: [Stop, string, boolean][] = [["stamped ok", "started", false], ["first ok receipt on disk", "pending", true],
+    ["activation not committed", "pending", false], ["activation committed", "pending", true]];
+  for (const [stop, onDisk, committed] of stops) {
+    const db = fakeDb();
+    const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+    const block = () => {
+      const temp = path.join(h.dir, "out", `${h.invocation}.write.receipt.json.${process.pid}.tmp`);
+      if (!existsSync(temp)) { mkdirSync(temp); writeFileSync(path.join(temp, "x"), ""); }
+    };
+    if (stop === "stamped ok") db.onRecordWrite = (status) => { if (status === "ok") block(); };
+    if (stop === "activation not committed") db.beforeActivate = () => { block(); throw new Error("m4.accessActivation"); };
+    if (stop === "activation committed") db.afterActivate = block;
+    // Right after the first ok receipt is written: every publish reads the clock first, so the stop is armed at the
+    // stamp and fires on the publish after the first one.
+    let publishes = -1;
+    if (stop === "first ok receipt on disk") db.onRecordWrite = (status) => { if (status === "ok") publishes = 0; };
+    const deps: CliDeps = { ...h.deps, now: () => { if (publishes >= 0 && ++publishes === 2) block(); return h.deps.now(); } };
+    try {
+      assert.equal(await main(["write"], deps), 1, `${stop}: the write exits 1`);
+      const r = h.receipt("write");
+      assert.deepEqual([r.status === "ok" ? r.access : r.status, db.activated === h.invocation], [onDisk, committed], `${stop}: on disk`);
+      assert.ok(r.status !== "ok" || r.access !== undefined, `${stop}: no ok receipt without an access state`);
+      assert.ok(!acceptWrite(r, h.invocation, expected, 0) || !accessSettled(r), `${stop}: not a settled, accepted write`);
+      const p = harness({ dir: h.dir, db, env: { M4_ACCEPTED_WRITE: h.invocation, M4_EXPECTED_PLAN: expected } });
+      assert.equal(await main(["promote"], p.deps), 2, `${stop}: promote refuses`);
+      assert.equal(p.receipt("promote").code, onDisk === "started" ? "acceptedWrite" : "accessUnreconciled", `${stop}: promote's reason`);
+      rmSync(path.join(h.dir, "out", `${h.invocation}.write.receipt.json.${process.pid}.tmp`), { recursive: true, force: true });
+      db.onRecordWrite = undefined; db.beforeActivate = undefined; db.afterActivate = undefined;
+      if (onDisk === "pending") {
+        const s = harness({ dir: h.dir, db, env: { M4_ACCESS_WRITE: h.invocation } });
+        assert.equal(await main(["accessstatus"], s.deps), 0, `${stop}: accessstatus reconciles`);
+        assert.equal(db.activated, h.invocation, `${stop}: activated`);
+        const settled = h.receipt("write");
+        assert.ok(accessSettled(settled) && acceptWrite(settled, h.invocation, expected, 0), `${stop}: settled only after reconciliation`);
+        cleanup(s);
+      }
+      cleanup(p);
+    } finally { cleanup(h); }
+  }
+});
+
+test("ACCESS_HANDOFF_ORDER a write publishes ok, then pending, then activated", async () => {
+  const expected = await planId();
+  const db = fakeDb();
+  const h = harness({ env: { M4_EXPECTED_PLAN: expected }, db });
+  const seen: (string | undefined)[] = [];
+  db.afterActivate = () => { seen.push(h.receipt("write").access); };
+  try {
+    assert.equal(await main(["write"], h.deps), 0);
+    assert.deepEqual([...seen, h.receipt("write").access], ["pending", "activated"], "pending is on disk when the activation commits");
+  } finally { cleanup(h); }
+});
 test("write imports in order under the writer lock and its own receipt passes acceptWrite with exit 0", async () => {
   const expected = await planId();
   const db = fakeDb();
@@ -691,6 +882,8 @@ test("write imports in order under the writer lock and its own receipt passes ac
     assert.deepEqual(r.stale, { brand_company: 0, candidate_contact: 0, company_contact: 0, legacy_access: 0 }, "nothing earlier runs wrote is left unwritten by this plan");
     assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true ")), "the log reports the final status");
     assert.deepEqual(db.lastWrite, { invocation: h.invocation, status: "ok" }, "the target's latest write is this one, ok");
+    assert.deepEqual([db.activated, r.access], [h.invocation, "activated"], "legacy access is activated for this write, after its ok receipt");
+    assert.ok(h.out.some((l) => l.startsWith("m4 write ok ok=true access=activated ")), "and the log says so");
     assert.ok(acceptWrite(r, h.invocation, expected, code));
     assert.ok(!acceptWrite(r, h.invocation, expected, 1));
     assert.ok(!acceptWrite(r, randomUUID(), expected, 0));
@@ -1246,6 +1439,10 @@ test("promote is refused before any promotion without an accepted same-target wr
     ["a write to another target", () => ({ receipt: (r) => { r.target = "22222222-2222-4222-8222-222222222222"; } }), "acceptedWrite"],
     ["a write by another build", () => ({ receipt: (r) => { r.artifact = "d".repeat(64); } }), "acceptedWrite"],
     ["a write receipt without the contact set", () => ({ receipt: (r) => { delete r.contacts; } }), "acceptedWrite"],
+    // Legacy access not reconciled (0417): pending, unknown, or a run that ended with a code, even if it says activated.
+    ["a write whose access is pending", () => ({ receipt: (r) => { r.access = "pending"; } }), "accessUnreconciled"],
+    ["a write whose access is unknown", () => ({ receipt: (r) => { r.access = "unknown"; r.code = "m4.accessActivation"; } }), "accessUnreconciled"],
+    ["a write that ended with a code", () => ({ receipt: (r) => { r.access = "activated"; r.code = "m4.failed"; } }), "accessUnreconciled"],
     ["a different digest key", () => ({ env: { M4_CONTACT_DIGEST_KEY: otherDigest } }), "digestKey"],
     ["staged rows not from that write", () => ({ db: { staged: "1".repeat(64) } }), "stagedInput"],
     // A later write on the target, with the staged set unchanged: it found rows legacy no longer has, is still
@@ -2586,6 +2783,17 @@ test("held access blocks promotion and disposal even if a store conflict accompa
       const d = harness({ dir: w.dir, db, env: { M4_DISPOSE_WRITE: w.invocation, M4_EXPECTED_PLAN: expected, M4_DISPOSE_INPUT: input, M4_DISPOSE_OPERATOR: "op-a" } });
       assert.equal(await main(["dispose"], d.deps), 2);
       assert.deepEqual(d.err, [conflict ? "m4: refused.dispositionWrite" : "m4: refused.notEligible"]);
+      if (!conflict) {
+        // An incomplete write never activates access, but a receipt that says pending, unknown or carries a code is refused.
+        const file = w.file(`out/${w.invocation}.write.receipt.json`), text = readFileSync(file, "utf8");
+        for (const change of [{ access: "pending" }, { access: "unknown" }, { code: "m4.failed" }]) {
+          writeFileSync(file, JSON.stringify({ ...JSON.parse(text), ...change }));
+          const u = harness({ dir: w.dir, db, env: { M4_DISPOSE_WRITE: w.invocation, M4_EXPECTED_PLAN: expected, M4_DISPOSE_INPUT: input, M4_DISPOSE_OPERATOR: "op-a" } });
+          assert.equal(await main(["dispose"], u.deps), 2);
+          assert.deepEqual(u.err, ["m4: refused.accessUnreconciled"], `dispose ${JSON.stringify(change)}`);
+        }
+        writeFileSync(file, text);
+      }
       const p = harness({ dir: w.dir, db, env: { M4_ACCEPTED_WRITE: w.invocation, M4_EXPECTED_PLAN: expected } });
       assert.equal(await main(["promote"], p.deps), 2);
       assert.equal(p.receipt("promote").code, "acceptedWrite");
