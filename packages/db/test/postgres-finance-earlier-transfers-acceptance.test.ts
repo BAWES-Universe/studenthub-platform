@@ -277,7 +277,18 @@ test("EARLIER_TRANSFERS_ACCEPT_VOLUME the list picks its page before counting li
         // A long-lived pool runs a generic plan once a statement is prepared and reused; both must keep the shape.
         await client.query(`SET plan_cache_mode = ${mode}`);
         for (const [i, q] of lineReads.entries()) {
-          const plan = (await client.query<{ "QUERY PLAN": [{ Plan: Node }] }>({ text: `EXPLAIN (FORMAT JSON) ${q.text}`, values: q.values })).rows[0]!["QUERY PLAN"][0].Plan;
+          // EXPLAIN of a statement with its values plans for those values, so each read is prepared and its plan explained
+          // through EXECUTE: under force_generic_plan that is the generic plan a reused statement runs.
+          const name = `plan_${mode}_${i}`;
+          await client.query(`PREPARE ${name} AS ${q.text}`);
+          // EXECUTE takes no bind parameters: each value goes as an untyped literal, which takes the statement's parameter type.
+          const literal = (v: unknown): string => v === null || v === undefined ? "NULL"
+            : client.escapeLiteral(Array.isArray(v) ? `{${v.map((x) => `"${String(x).replace(/["\\]/g, "\\$&")}"`).join(",")}}` : String(v));
+          const plan = (await client.query<{ "QUERY PLAN": [{ Plan: Node }] }>(`EXPLAIN (FORMAT JSON) EXECUTE ${name}(${q.values.map(literal).join(", ")})`)).rows[0]!["QUERY PLAN"][0].Plan;
+          const kind = (await client.query<{ generic_plans: string; custom_plans: string }>("SELECT generic_plans::text, custom_plans::text FROM pg_prepared_statements WHERE name = $1", [name])).rows[0]!;
+          assert.deepEqual(mode === "force_generic_plan" ? [kind.generic_plans !== "0", kind.custom_plans] : [kind.custom_plans !== "0", kind.generic_plans], [true, "0"],
+            `${mode} statement ${i} was explained as a ${mode === "force_generic_plan" ? "generic" : "custom"} plan`);
+          await client.query(`DEALLOCATE ${name}`);
           const all = nodes(plan), lineScans = all.filter(([n]) => n["Relation Name"] === "legacy_pay_history_lines");
           assert.ok(lineScans.length > 0, `${mode} statement ${i} reads lines`);
           for (const [n] of lineScans) assert.notEqual(n["Node Type"], "Seq Scan", `${mode} statement ${i}: lines are read by transfer, never by scanning every line`);
