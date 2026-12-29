@@ -21,7 +21,7 @@ const decisions = new URL("../dist/access/legacy-decisions.js", import.meta.url)
 const review = new URL("../dist/access/legacy-access-review.js", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART"];
+const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY"];
 const BASELINE_STEP = "baseline rules";
 const mutations = [
   ["deleted person included", "baseline rules", "OFFERS_BASELINE", mapper,
@@ -42,6 +42,16 @@ const mutations = [
     "!normalised ? \"access.unnormalisable\"", "!normalised ? \"access.unverified\""],
   ["unverified to staff", "unverified to staff", "OFFERS_ASSIGN", mapper,
     "const normalised = on(verification) ?", "const normalised = true ?"],
+  ["expired offer listed", "an expired offer is not listed", "OFFERS_EXPIRY", offers,
+    "WHERE r.state='open' AND r.expires_at > clock_timestamp() AND r.email_hmac=$1", "WHERE r.state='open' AND r.email_hmac=$1"],
+  ["expired offer accepted", "nor accepted", "OFFERS_EXPIRY", offers,
+    "if (record.state !== \"open\" || record.lapsed)", "if (record.state !== \"open\")"],
+  ["lapsed offer left open", "the next write hands the lapsed offer to staff and leaves the claimed one alone", "OFFERS_EXPIRY", storeImport,
+    "(current.expired || current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived", "(current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived"],
+  ["expired staff item reopened as an offer", "no replacement on replay", "OFFERS_EXPIRY", storeImport,
+    "(current.expired || current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived", "(current.expired) ? \"access.offerExpired\" : derived"],
+  ["expiry withdrawn as a policy change", "the lapsed offer is withdrawn as expired", "OFFERS_EXPIRY", storeImport,
+    "if (current.kind === \"offer\" && current.expired && reason === \"access.offerExpired\")\n        return \"expired\";", ""],
   ["legacy verification hidden", "legacy verification hidden", "OFFERS_IDENTITY", offers,
     "v.source='oidc'", "true"],
   ["negative oidc hidden", "negative oidc hidden", "OFFERS_IDENTITY", offers,
@@ -97,7 +107,7 @@ const mutations = [
   ["new address replaces staff item", "new address replaces staff item", "OFFERS_ROUNDTRIP", storeImport,
     "current.digest !== row.digest", "current.digest !== row.digest && current.group_digest !== group"],
   ["decline hidden", "decline hidden", "OFFERS_ROUNDTRIP", offers,
-    "WHERE r.state='open' AND r.email_hmac", "WHERE r.state IN ('open','declined') AND r.email_hmac"],
+    "WHERE r.state='open' AND r.expires_at", "WHERE r.state IN ('open','declined') AND r.expires_at"],
   ["no held claim reported", "write exit 3", "OFFERS_HELD", storeImport,
     "stale.push(current.legacy_id);", "unchanged++;"],
   ["no held assignment reported", "write exit 3", "OFFERS_ASSIGN", storeImport,

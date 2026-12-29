@@ -23,8 +23,9 @@ const reasonText: Readonly<Record<string, string>> = {
   "access.emailDuplicate": "Several records at this company share an email.",
   "access.staffOnlyPolicy": "This access needs staff approval.",
   "access.pointerOnly": "Only an older store link names this manager, not a manager account.",
+  "access.offerExpired": "The invitation expired unclaimed after 30 days.",
   changed: "Original details changed", revoked: "Original access ended",
-  group: "Matching records changed", policy: "Claim policy changed",
+  group: "Matching records changed", policy: "Claim policy changed", expired: "Invitation expired",
 };
 const hidden = (name: string, value: string) => `<input type="hidden" name="${e(name)}" value="${e(value)}">`;
 const personLabel = (p: AccessPerson) => [p.displayName, p.email, p.principalId].filter(Boolean).join(" · ");

@@ -268,6 +268,38 @@ test("OFFERS_BASELINE sources, names, sub-company scope and privacy", async (t) 
   for (const o of outputs) assert.doesNotMatch(o.text, /@example[.]invalid|Synthetic |"(alex|store|pointer|gone|unknown|bad|blank)@/, "no fixture name or address in " + o.name);
 });
 
+test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff until legacy changes", async (t) => {
+  const h = await fixture(t), { src } = h;
+  await h.sign();
+  src.contact.push(person("other"));
+  src.company_contact.push(member("other"));
+  await h.write();
+  const windows = await h.sql("SELECT DISTINCT round(extract(epoch FROM expires_at - created_at))::int AS seconds FROM legacy_access_offers");
+  assert.deepEqual(windows, [{ seconds: 30 * 86400 }], "offers are written with a 30-day window");
+  for (const id of ["alex", "other"]) await h.oidc(id);
+  const kept = (await h.own.list("other"))![0]!;
+  assert.equal(await h.accept(kept, "other"), "accepted", "a claim inside the window");
+  const offer = (await h.own.list("alex"))![0]!;
+  await h.sql("UPDATE legacy_access_offers SET expires_at=clock_timestamp() - interval '1 second' WHERE state='open'");
+  assert.deepEqual(await h.own.list("alex"), [], "an expired offer is not listed");
+  assert.equal(await h.accept(offer), "notFound", "nor accepted");
+  assert.equal(await h.own.respond("alex", offer.id, "decline", offer.version), "notFound", "nor declined");
+  const lapsed = await h.write();
+  assert.deepEqual([lapsed.stats[0], lapsed.stats[1], lapsed.step.rules["access.offerExpired"], lapsed.step.rules["access.claimed"]], [1, 1, 1, 1],
+    "the next write hands the lapsed offer to staff and leaves the claimed one alone");
+  assert.deepEqual(await h.sql("SELECT legacy_id,withdrawn_reason FROM legacy_access_offers WHERE state='withdrawn'"), [{ legacy_id: "link-alex", withdrawn_reason: "expired" }], "the lapsed offer is withdrawn as expired");
+  assert.deepEqual((await h.current()).map((r) => [r.legacy_id, r.kind, r.state, r.reason]),
+    [["link-alex", "review", "open", "access.offerExpired"], ["link-other", "offer", "claimed", null]], "staff item for the lapsed offer");
+  assert.deepEqual(await h.grantCount(), one, "only the claim inside the window granted");
+  await h.replay(); await h.replay();
+  src.contact[0]!.contact_name = "Renamed alex";
+  const renewed = await h.write();
+  assert.deepEqual([renewed.stats[0], renewed.stats[1]], [1, 1], "a changed legacy row is new evidence: a fresh offer");
+  const reopened = (await h.current()).find((r) => r.legacy_id === "link-alex")!;
+  assert.deepEqual([reopened.kind, reopened.state], ["offer", "open"]);
+  assert.equal((await h.own.list("alex"))?.length, 1, "with its own new window");
+});
+
 test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", async (t) => {
   const h = await fixture(t);
   await h.sign();

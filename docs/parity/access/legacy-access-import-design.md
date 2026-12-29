@@ -32,6 +32,7 @@ New table `legacy_access_offers`. Migration from the access lane's range, owned 
 | `email_hmac` | the HMAC of the legacy address, only when legacy marks it verified. It uses the same digest key and the same normalisation as M-1's verified address (`normaliseVerifiedEmail`, `emailDigest`). It is never the address itself |
 | `digest`, `group_digest` | domain-separated HMACs of source fields and of sorted retained identities respectively |
 | `invocation` | the import write that created this row |
+| `expires_at` | 30 days after the offer is written (migration 0415). An open offer past it is neither listed, accepted nor declined, and the next M-4 write hands it to staff (§4) |
 | `state` | `open`, `claimed` (with `claimed_by`, `claimed_at`, `grant_ref`), `declined` (with `declined_by` and `declined_at`), `withdrawn` (with `withdrawn_at`, `withdrawn_reason` and `replaced_by`, below) |
 
 Rules for the mapper (pure, importer's `m4-access-offers.ts`):
@@ -60,14 +61,14 @@ New table `legacy_access_review`, a **staff-only queue**, separate from the offe
 |---|---|
 | `id` | uuid, from its own sequence space (it is never an offer id) |
 | `source`, `legacy_table`, `legacy_id`, `org_id`, `store_id`, `digest`, `group_digest`, `invocation` | as for an offer |
-| `reason` | `access.unverified`, `access.unnormalisable`, `access.pointerOnly` (a verified `store_pointer` with no matching `store_manager` row: legacy managers signed in only as `store_manager` rows, so the pointer alone never becomes an offer, under any policy), `access.emailDuplicate`, or `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`). Exactly one reason per item; the mapper picks the first that applies in that order. `access.pointerOnly` needs migration 0414 |
+| `reason` | `access.unverified`, `access.unnormalisable`, `access.pointerOnly` (a verified `store_pointer` with no matching `store_manager` row: legacy managers signed in only as `store_manager` rows, so the pointer alone never becomes an offer, under any policy), `access.emailDuplicate`, `access.staffOnlyPolicy` (a verified row routed to staff because the claim policy is `staffOnly`), or `access.offerExpired` (an offer left unclaimed past `expires_at`, §4; it takes the place of an offer only, so every other reason wins). Exactly one reason per item; the mapper picks the first that applies in that order. `access.pointerOnly` needs migration 0414 |
 | `email_hmac` | **none.** The item carries no address digest, so no lookup can match it to a signed-in person |
 | `contact_display` | the legacy name and address as legacy holds them, so staff can identify the person. Readable only through the staff store below, and never hashed or compared |
 | `state` | `open`, `assigned` (with `assigned_to`, `assigned_by`, `assigned_at`, `evidence`, `grant_ref`), `dismissed` (with `dismissed_by`, reason code), `withdrawn` (with `withdrawn_at`, `withdrawn_reason` and `replaced_by`, below) |
 
 - Its store lives in `packages/db/src/access/legacy-access-review.ts` and is exported only to staff server actions on the Access pages, behind the staff gate those pages already use. No role, scope or capability is added. Nothing in the "Your access" page, the offers store or any claimant action imports it, and a check in the suite fails if one does.
 - **History and the current record.** Neither table ever deletes a row. A `withdrawn` offer or review item is history:
-  - `withdrawn_reason` is `changed` (its source changed), `policy` (the claim policy changed), `group` (its duplicate group changed) or `revoked` (legacy no longer gives the access);
+  - `withdrawn_reason` is `changed` (its source changed), `policy` (the claim policy changed), `group` (its duplicate group changed), `revoked` (legacy no longer gives the access) or, for an offer only, `expired` (unclaimed past `expires_at`);
   - `replaced_by` names the offer or review item inserted in its place, in either table. A `revoked` row has none at first, because nothing replaces it. If legacy later gives the access back (`allow_access` 1 → 0 → 1, say), the write that inserts the new current row also sets the revoked row's `replaced_by` to it, in the same transaction. That is the only change ever made to a withdrawn row.
   - So a source row's history can be followed from its first record to its current one by `replaced_by`. The same rows are also read by `(legacy_table, legacy_id)` in `created_at` order, which is how the staff page and the proof read them.
 - **Exactly one current record per source row.** For each `(legacy_table, legacy_id)`, at most one row across both tables is *current*. That means an offer that is `open`, `declined` or `claimed`, or a review item that is `open`, `assigned` or `dismissed`. Withdrawn rows are not current, and any number of them may exist.
@@ -101,6 +102,8 @@ The offer is set to `claimed`, or the review item to `assigned`, in the same tra
 **No notices.** The import and every re-run write no outbox row, email or notification. An offer is visible only to a signed-in person whose verified address matches, and to staff. A review item is visible to staff only. Whether to tell legacy members before cutover is a comms decision, outside this design.
 
 ## 4. Refreshes (M-7) and idempotency
+
+- **Expiry.** An open offer past `expires_at` is withdrawn (`expired`) and replaced by a review item with reason `access.offerExpired`. That item stays while the source row is unchanged, whatever the policy, so an expired offer never reopens by itself; a changed legacy row is new evidence and is re-derived by §2 with a fresh 30-day window. Claimed, declined and withdrawn offers never expire. A pending invitation that never lapsed would let a reassigned mailbox claim years later (independent Opus review, condition 5.1).
 
 The ledger is `legacy_access_current` plus the keyed source and group digests on each record. `legacy_id_maps` resolves companies and stores only for this step. A contact may already occupy the member link key there. The following transitions run under the M-4 writer lock.
 
