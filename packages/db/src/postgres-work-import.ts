@@ -480,6 +480,11 @@ export class PostgresWorkImportStore {
     const refused = rows.filter((r) => !LEGACY_REF.test(r.legacyRef));
     rows = rows.filter((r) => LEGACY_REF.test(r.legacyRef));
     return this.#db.transaction(async (client) => {
+      // Plan every statement for its own values, here and in the work triggers (0500/0501) it fires. A writer
+      // session reuses cached generic plans, and a generic plan made while the work tables were analyzed empty is a
+      // sequential scan for each overlap check, so a legacy-volume import reads the whole table per row written.
+      // The pay history import does the same (importTransfers).
+      await client.query("SET LOCAL plan_cache_mode = force_custom_plan");
       // Two batches naming the same legacy_ref would both miss it on lookup and one insert would fail,
       // rolling back its whole batch. Lock every ref of the batch first, in one global order (so two
       // batches can't deadlock); a second batch then waits and finds the row as unchanged or a conflict.
