@@ -104,9 +104,12 @@ export class PostgresLockedGenerationReads {
     });
   }
 
-  /** Of these lineage roots, the ones Finance has settled as late hours (migration 0563): paid already, never generated. */
+  /**
+   * Of these lineage roots, the ones Finance has decided as late hours (migration 0563), at any version: paid outside
+   * generation already, so never generated. One whose Work changed since is listed as late hours again, and holds.
+   */
   async settledRoots(rootIds: readonly string[]): Promise<readonly string[]> {
-    const { rows } = await this.#c.query<{ root_id: string }>("SELECT root_id FROM pay_late_hours_dispositions WHERE root_id = ANY($1::text[]) ORDER BY root_id", [sorted(rootIds)]);
+    const { rows } = await this.#c.query<{ root_id: string }>("SELECT DISTINCT root_id FROM pay_late_hours_dispositions WHERE root_id = ANY($1::text[]) ORDER BY root_id", [sorted(rootIds)]);
     return rows.map(r => r.root_id);
   }
 
