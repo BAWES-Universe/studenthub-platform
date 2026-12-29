@@ -6,6 +6,7 @@ import type { FinanceGenerationPreview } from "@studenthub/db/billing";
 import { createFinanceGenerateHttp, fieldsOf, handleFinanceGenerate, type FinanceGeneratePorts } from "../src/billing/finance-generate-http.js";
 
 // A-18 Staff Generate: /finance/generate and /finance/generate/:id over fake ports. Synthetic companies, people and amounts only.
+const CMD = "33333333-3333-4333-8333-333333333333", CMD2 = "44444444-4444-4444-8444-444444444444";
 const FIN = "f".repeat(43), OTHER = "o".repeat(43);
 const ID = "0b5c6d7e-1111-4222-8333-944455556666";
 const KEY = "a".repeat(64), REV = "b".repeat(64);
@@ -21,7 +22,7 @@ async function rig(t: TestContext, ports: Partial<FinanceGeneratePorts> = {}) {
   const calls: string[] = [];
   const base: FinanceGeneratePorts = {
     async companies(who) { calls.push(`companies:${who}`); return who === "fin" ? [{ orgId: "P", name: "Sultan <Co>" }, { orgId: "C", name: "Sultan Kids" }] : null; },
-    async create(who, input) { calls.push(`create:${who}:${input.companyId}:${input.periodStart}:${input.periodEnd}`); return who === "fin" && input.companyId === "P" ? { kind: "created", transferId: ID } : { kind: "refused", code: "not_found" }; },
+    async create(who, input) { calls.push(`create:${who}:${input.companyId}:${input.periodStart}:${input.periodEnd}:${input.command}`); return who === "fin" && input.companyId === "P" ? { kind: "created", transferId: ID, replayed: input.command === CMD2 } : { kind: "refused", code: "not_found" }; },
     async preview(who, id) { calls.push(`preview:${who}:${id}`); return who === "fin" && id === ID ? PREVIEW : null; },
     async commit(who, id, c) { calls.push(`commit:${who}:${id}:${c.expectedVersion}:${c.batchKey === KEY}:${c.expectedRevision === REV}`); return { kind: "committed", receipt: { resultingVersion: 1, lineIds: ["l-1", "l-2"] } }; },
   };
@@ -46,11 +47,18 @@ test("FINANCE_GENERATE_FORM Finance sees the companies it settles, and creating 
   const html = await page.text();
   for (const text of ['<form method="post" action="/finance/generate">', '<option value="P">Sultan &lt;Co&gt;</option>', '<input type="date" name="start" required>', '<input type="date" name="end" required>'])
     assert.ok(html.includes(text), text);
-  const created = await x.call("/finance/generate", FIN, "text/html", "POST", "company=P&start=2026-11-01&end=2026-11-30");
+  const created = await x.call("/finance/generate", FIN, "text/html", "POST", `company=P&start=2026-11-01&end=2026-11-30&command=${CMD}`);
   assert.equal(created.status, 303); assert.equal(created.headers.get("location"), `/finance/generate/${ID}`);
-  const api = await x.call("/finance/generate", FIN, "application/json", "POST", JSON.stringify({ company: "P", start: "2026-11-01", end: "2026-11-30" }), undefined, "application/json");
-  assert.equal(api.status, 201); assert.deepEqual(await api.json(), { kind: "created", transferId: ID });
-  assert.deepEqual(x.calls, ["companies:fin", "companies:fin", "companies:fin", "create:fin:P:2026-11-01:2026-11-30", "companies:fin", "create:fin:P:2026-11-01:2026-11-30"]);
+  const api = await x.call("/finance/generate", FIN, "application/json", "POST", JSON.stringify({ company: "P", start: "2026-11-01", end: "2026-11-30", command: CMD }), undefined, "application/json");
+  assert.equal(api.status, 201); assert.deepEqual(await api.json(), { kind: "created", transferId: ID, replayed: false });
+  // The same form again: the store found the draft it already made, so this is 200, not a second create.
+  const replay = await x.call("/finance/generate", FIN, "application/json", "POST", JSON.stringify({ company: "P", start: "2026-11-01", end: "2026-11-30", command: CMD2 }), undefined, "application/json");
+  assert.equal(replay.status, 200); assert.deepEqual(await replay.json(), { kind: "created", transferId: ID, replayed: true });
+  const create = `create:fin:P:2026-11-01:2026-11-30:${CMD}`;
+  assert.deepEqual(x.calls, ["companies:fin", "companies:fin", "companies:fin", create, "companies:fin", create, "companies:fin", `create:fin:P:2026-11-01:2026-11-30:${CMD2}`]);
+  // Each showing of the form carries a new command id.
+  const ids = [html, await (await x.call("/finance/generate", FIN, "text/html")).text()].map((h) => /<input type="hidden" name="command" value="([0-9a-f-]{36})">/.exec(h)?.[1]);
+  assert.ok(ids[0] && ids[1] && ids[0] !== ids[1], "a fresh command id each time the form is shown");
 });
 
 test("FINANCE_GENERATE_PREVIEW the preview lists each line, the totals and the add button with the preview's identity, and only when nothing blocks it", async (t) => {
@@ -97,18 +105,18 @@ test("FINANCE_GENERATE_COMMIT adding sends the preview's version, key and revisi
 
 test("FINANCE_GENERATE_DENIED cross-site posts, other readers, bad forms and other paths never reach a write", async (t) => {
   const x = await rig(t);
-  const cross = await x.call("/finance/generate", FIN, "application/json", "POST", "company=P&start=2026-11-01&end=2026-11-30", "https://elsewhere.invalid");
+  const cross = await x.call("/finance/generate", FIN, "application/json", "POST", `company=P&start=2026-11-01&end=2026-11-30&command=${CMD}`, "https://elsewhere.invalid");
   assert.equal(cross.status, 403);
   assert.equal((await x.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`, "https://elsewhere.invalid")).status, 403);
   assert.equal(x.calls.length, 0, "refused before the session or any port is read");
   assert.equal((await x.call("/finance/generate")).status, 401);
   assert.equal((await x.call("/finance/generate", OTHER)).status, 404, "a company's own finance user gets not found");
-  assert.equal((await x.call("/finance/generate", OTHER, "application/json", "POST", "company=P&start=2026-11-01&end=2026-11-30")).status, 404);
+  assert.equal((await x.call("/finance/generate", OTHER, "application/json", "POST", `company=P&start=2026-11-01&end=2026-11-30&command=${CMD}`)).status, 404);
   assert.equal((await x.call(`/finance/generate/${ID}`, OTHER)).status, 404);
-  for (const form of ["company=P&start=2026-11-01", "company=P&start=2026-11-01&end=2026-11-30&extra=1", "company=P&company=C&start=2026-11-01&end=2026-11-30"])
+  for (const form of ["company=P&start=2026-11-01", `company=P&start=2026-11-01&end=2026-11-30&command=${CMD}&extra=1`, `company=P&company=C&start=2026-11-01&end=2026-11-30&command=${CMD}`, "company=P&start=2026-11-01&end=2026-11-30", "company=P&start=2026-11-01&end=2026-11-30&command=not-a-uuid"])
     assert.equal((await x.call("/finance/generate", FIN, "application/json", "POST", form)).status, 400, form);
   const invalid = await rig(t, { create: async () => ({ kind: "refused", code: "invalid_period" }) });
-  assert.equal((await invalid.call("/finance/generate", FIN, "application/json", "POST", "company=P&start=2026-11-30&end=2026-11-01")).status, 400);
+  assert.equal((await invalid.call("/finance/generate", FIN, "application/json", "POST", `company=P&start=2026-11-30&end=2026-11-01&command=${CMD}`)).status, 400);
   const before = x.calls.length;
   for (const form of [`key=${KEY}&revision=${REV}`, `key=nothex&revision=${REV}&version=0`, `key=${KEY}&revision=${REV}&version=-1`, `key=${KEY}&revision=${REV}&version=01`])
     assert.equal((await x.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", form)).status, 400, form);
