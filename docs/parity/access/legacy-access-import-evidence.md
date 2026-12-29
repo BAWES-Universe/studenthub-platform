@@ -15,7 +15,7 @@ The journeys use synthetic data on an isolated PostgreSQL database. They exercis
 | `OFFERS_GROUPS` | A matching manager wins before company grouping. The group grows from one to two to three, shrinks, moves and splits. The pointer can return. |
 | `OFFERS_RESTORE` | Removing access withdraws the offer. Restoration links the old tail. The independent contact hold blocks use. Invalid and long addresses never enter matching. |
 | `OFFERS_HELD` | Source, address, flag, placement, group, deletion and revocation changes hold the write with exit 3. Replay compares every public table except the separately checked invocation stamp. |
-| `OFFERS_SERIAL` | Concurrent accounts with the same verified address and double-clicked accepts serialize. A wider existing grant is preserved. |
+| `OFFERS_SERIAL` | Concurrent accounts with the same verified address and double-clicked accepts serialize. A wider existing grant is preserved. When a parent grant already covers a child, the child’s direct grant stays unchanged. |
 | `OFFERS_LOCKS` | Two orphan inserts fail. Removing the pointer of a live offer fails. A pause, removal of a store and deletion of an organization block grants. |
 | `OFFERS_RESTART` | A terminated writer between two pointer inserts leaves no partial state. A new invocation recovers both records. A concurrent withdrawal prevents a claim. |
 

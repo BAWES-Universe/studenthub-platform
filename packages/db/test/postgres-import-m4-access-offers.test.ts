@@ -277,6 +277,7 @@ test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", asy
   assert.equal(await h.accept(offer), "notFound", "changed address invalidates preview");
   await h.sql("UPDATE principals SET email=' ALEX@EXAMPLE.invalid ' WHERE id='alex'");
   await h.oidc("alex");
+  assert.equal((await h.own.list("alex"))?.[0]?.id, id, "current email uses the canonical key");
   const bad = h.offers(randomBytes(32));
   assert.equal(await bad.list("alex"), null, "wrong key hidden");
   assert.equal(await bad.respond("alex",id,"accept",offer.version), "unavailable", "wrong key refused");
@@ -288,6 +289,15 @@ test("OFFERS_IDENTITY OIDC only, one explicit accept and one coupled audit", asy
   }
   await h.write();
   assert.deepEqual(await h.grantCount(), none, "no automatic grant");
+  // A failure after the grant and both audit inserts must roll all three back.
+  await h.sql(`CREATE FUNCTION reject_fixture_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture claim failed'; END; $$;
+    CREATE TRIGGER reject_fixture_claim BEFORE UPDATE ON legacy_access_offers
+    FOR EACH ROW EXECUTE FUNCTION reject_fixture_claim()`);
+  await assert.rejects(h.accept(offer), /fixture claim failed/, "claim cannot skip final transition");
+  assert.deepEqual(await h.grantCount(), none, "failed claim rolls back grant and audit");
+  assert.equal((await h.current())[0]?.state, "open");
+  await h.sql("DROP TRIGGER reject_fixture_claim ON legacy_access_offers");
   assert.equal(await h.accept(offer), "accepted", "explicit claim succeeds");
   assert.equal(await h.accept(offer), "alreadyAccepted", "duplicate claim");
   assert.deepEqual(await h.grantCount(), one, "one grant with both audit rows");
@@ -357,6 +367,11 @@ test("OFFERS_ASSIGN unverified person stays with staff, confirmed evidence and g
   await h.sql("UPDATE grants SET scope='self' WHERE principal_id='staff'");
   assert.deepEqual(await h.review("staff",body,true), {kind:"refused",reason:"not_allowed"}, "permission rechecked");
   await h.sql("UPDATE grants SET scope='subtree' WHERE principal_id='staff'");
+  await h.sql("UPDATE principals SET email='updated@example.invalid' WHERE id='alex'");
+  assert.deepEqual(await h.review("staff",body,true), {kind:"refused",reason:"state_changed"}, "changed target needs another preview");
+  const fresh = await h.review("staff",form,false);
+  assert.ok(fresh.kind === "preview");
+  Object.assign(body, fresh.token);
   assert.deepEqual(await h.grantCount(), none, "preview is read only");
   assert.equal((await h.review("staff",body,true)).kind, "applied", "confirmed staff assignment");
   assert.deepEqual(await h.review("staff",body,true), {kind:"refused",reason:"token_already_used"}, "single use");
@@ -412,8 +427,9 @@ test("OFFERS_ROUNDTRIP re-derive without patching, under each policy, preserve d
   const a = (await h.current())[0]!;
   alex.contact_email_verification = 1;
   assert.deepEqual((await h.write()).stats,[1,1,0],"verification replaces review");
-  await h.replay();
   const b = (await h.own.list("alex"))![0]!;
+  assert.equal((await h.staff.list("staff", a.id))![0]?.replacedBy, b.id, "first replacement link");
+  await h.replay();
   alex.contact_email_verification = 0;
   assert.deepEqual((await h.write()).stats,[1,1,0],"lost verification replaces offer");
   const c = (await h.current())[0]!;
@@ -574,6 +590,24 @@ test("OFFERS_SERIAL concurrent claimants, double submit and existing wider grant
   assert.deepEqual(doubled.sort(),["accepted","alreadyAccepted"],"duplicate accept is idempotent");
   assert.equal((await h.sql("SELECT scope FROM grants WHERE org_id=$1",child.org))[0]?.scope,"subtree","wider grant not narrowed");
   assert.equal((await h.actions()).length,1,"no spurious event for already held access");
+
+  // Direct self and inherited subtree overlap. Accept must not make the
+  // inherited access permanent by widening the direct grant.
+  await h.sign("offer", "org-owner/subtree");
+  h.src.contact.push(person("pointer"));
+  h.src.company_contact.push(member("pointer", 72));
+  await h.write();
+  await h.oidc("pointer");
+  const parent = (await h.current()).find((r) => r.id === a!.id)!;
+  const existing = await h.sql(`INSERT INTO grants (principal_id,org_id,role,scope)
+    VALUES ('pointer',$1,'org-owner','subtree'),('pointer',$2,'org-owner','self') RETURNING id,org_id,scope`, parent.org, child.org);
+  const [covered] = (await h.own.list("pointer"))!;
+  assert.equal(await h.accept(covered!, "pointer"), "accepted");
+  assert.deepEqual(await h.sql("SELECT id,org_id,scope FROM grants WHERE principal_id='pointer' ORDER BY scope DESC"),
+    existing.sort((x,y) => y.scope.localeCompare(x.scope)), "inherited grant leaves direct scope alone");
+  assert.equal((await h.sql("SELECT grant_ref FROM legacy_access_offers WHERE id=$1", covered!.id))[0]?.grant_ref,
+    existing.find((g) => g.org_id === parent.org)!.id, "reference the grant providing subtree access");
+  assert.equal((await h.actions()).length, 1, "no new grant event for inherited access");
 });
 
 test("OFFERS_LOCKS concurrent pointer integrity, pause, store removal and company deletion", async (t) => {
