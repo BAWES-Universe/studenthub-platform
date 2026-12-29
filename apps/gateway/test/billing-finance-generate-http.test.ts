@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import test, { type TestContext } from "node:test";
+import type { FinanceGenerationPreview } from "@studenthub/db/billing";
+import { createFinanceGenerateHttp, fieldsOf, handleFinanceGenerate, type FinanceGeneratePorts } from "../src/billing/finance-generate-http.js";
+
+// A-18 Staff Generate: /finance/generate and /finance/generate/:id over fake ports. Synthetic companies, people and amounts only.
+const FIN = "f".repeat(43), OTHER = "o".repeat(43);
+const ID = "0b5c6d7e-1111-4222-8333-944455556666";
+const KEY = "a".repeat(64), REV = "b".repeat(64);
+const PREVIEW: FinanceGenerationPreview = { transferId: ID, orgId: "P", companyName: "Sultan <Co>", periodStart: "2026-11-01", periodEnd: "2026-11-30", currencyCode: "KWD", version: 0,
+  batchKey: KEY, revision: REV, totals: { KWD: { candidateTotal: "10.875", companyTotal: "17.500" } }, blocked: [],
+  lines: [
+    { id: "l-1", personId: "w1", personName: "Amal <Synthetic>", storeId: "s1", storeName: "Avenues", currencyCode: "KWD", candidateTotal: "6.875", companyTotal: "11.500", note: "F2 generated preview",
+      calculation: { input: { hours: "5", minutes: 30, seconds: 0 } } },
+    { id: "l-2", personId: "w2", personName: "Badr", storeId: "s1", storeName: "Avenues", currencyCode: "KWD", candidateTotal: "4.000", companyTotal: "6.000", note: "F2 generated preview",
+      calculation: { input: { hours: "4", minutes: 0, seconds: 0 } } }] };
+
+async function rig(t: TestContext, ports: Partial<FinanceGeneratePorts> = {}) {
+  const calls: string[] = [];
+  const base: FinanceGeneratePorts = {
+    async companies(who) { calls.push(`companies:${who}`); return who === "fin" ? [{ orgId: "P", name: "Sultan <Co>" }, { orgId: "C", name: "Sultan Kids" }] : null; },
+    async create(who, input) { calls.push(`create:${who}:${input.companyId}:${input.periodStart}:${input.periodEnd}`); return who === "fin" && input.companyId === "P" ? { kind: "created", transferId: ID } : { kind: "refused", code: "not_found" }; },
+    async preview(who, id) { calls.push(`preview:${who}:${id}`); return who === "fin" && id === ID ? PREVIEW : null; },
+    async commit(who, id, c) { calls.push(`commit:${who}:${id}:${c.expectedVersion}:${c.batchKey === KEY}:${c.expectedRevision === REV}`); return { kind: "committed", receipt: { resultingVersion: 1, lineIds: ["l-1", "l-2"] } }; },
+  };
+  let service: ReturnType<typeof createFinanceGenerateHttp> | undefined;
+  const server = createServer(async (req, res) => { if (!await handleFinanceGenerate(req, res, service)) { res.writeHead(418); res.end(); } });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>((r) => server.close(() => r())));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  service = createFinanceGenerateHttp({ ...base, ...ports, origin,
+    sessions: { get: async (id: string) => ({ [FIN]: { personId: "fin" }, [OTHER]: { personId: "company-fin" } } as Record<string, { personId: string }>)[id] as never } });
+  const call = (path: string, session?: string, accept = "application/json", method = "GET", body?: string, from = origin, type = "application/x-www-form-urlencoded") =>
+    fetch(origin + path, { method, redirect: "manual", headers: { ...(session ? { cookie: `__Host-studenthub_session=${session}` } : {}), accept, origin: from,
+      "sec-fetch-site": from === origin ? "same-origin" : "cross-site", ...(body === undefined ? {} : { "content-type": type }) }, ...(body === undefined ? {} : { body }) });
+  return { call, calls };
+}
+
+test("FINANCE_GENERATE_FORM Finance sees the companies it settles, and creating a draft opens its preview", async (t) => {
+  const x = await rig(t);
+  assert.deepEqual(await (await x.call("/finance/generate", FIN)).json(), { companies: [{ orgId: "P", name: "Sultan <Co>" }, { orgId: "C", name: "Sultan Kids" }] });
+  const page = await x.call("/finance/generate", FIN, "text/html");
+  assert.equal(page.status, 200); assert.equal(page.headers.get("cache-control"), "no-store");
+  const html = await page.text();
+  for (const text of ['<form method="post" action="/finance/generate">', '<option value="P">Sultan &lt;Co&gt;</option>', '<input type="date" name="start" required>', '<input type="date" name="end" required>'])
+    assert.ok(html.includes(text), text);
+  const created = await x.call("/finance/generate", FIN, "text/html", "POST", "company=P&start=2026-11-01&end=2026-11-30");
+  assert.equal(created.status, 303); assert.equal(created.headers.get("location"), `/finance/generate/${ID}`);
+  const api = await x.call("/finance/generate", FIN, "application/json", "POST", JSON.stringify({ company: "P", start: "2026-11-01", end: "2026-11-30" }), undefined, "application/json");
+  assert.equal(api.status, 201); assert.deepEqual(await api.json(), { kind: "created", transferId: ID });
+  assert.deepEqual(x.calls, ["companies:fin", "companies:fin", "companies:fin", "create:fin:P:2026-11-01:2026-11-30", "companies:fin", "create:fin:P:2026-11-01:2026-11-30"]);
+});
+
+test("FINANCE_GENERATE_PREVIEW the preview lists each line, the totals and the add button with the preview's identity, and only when nothing blocks it", async (t) => {
+  const x = await rig(t);
+  const json = await (await x.call(`/finance/generate/${ID}`, FIN)).json();
+  assert.deepEqual(json, { ...PREVIEW, ready: true });
+  const html = await (await x.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
+  for (const text of ["<h1>Generate: Sultan &lt;Co&gt;</h1>", "<td>Amal &lt;Synthetic&gt;</td><td>Avenues</td><td>5h 30m 0s</td><td>6.875</td><td>11.500</td>",
+    "the people are paid 10.875 KWD; the company is billed 17.500 KWD", `<form method="post" action="/finance/generate/${ID}">`,
+    `<input type="hidden" name="key" value="${KEY}">`, `<input type="hidden" name="revision" value="${REV}">`, '<input type="hidden" name="version" value="0">', "<button>Add these 2 lines</button>",
+    `<a href="/finance/transfers/${ID}">The draft transfer</a>`]) assert.ok(html.includes(text), text);
+  const blocked = await rig(t, { preview: async () => ({ ...PREVIEW, blocked: [{ key: "w3", reason: "legacy_pay_overlaps_period" }, { key: "x", reason: "something_new" }] }) });
+  const shown = await (await blocked.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
+  assert.ok(shown.includes("<li>The old system already paid this person for part of this period.</li><li>something_new</li>"));
+  assert.ok(!shown.includes("<form"), "no add button while anything blocks");
+  assert.equal((await (await blocked.call(`/finance/generate/${ID}`, FIN)).json()).ready, false);
+  const empty = await rig(t, { preview: async () => ({ ...PREVIEW, lines: [], totals: {} }) });
+  const none = await (await empty.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
+  assert.ok(none.includes("No approved hours with a pay contract are waiting in this period.") && !none.includes("<form"));
+});
+
+test("FINANCE_GENERATE_COMMIT adding sends the preview's version, key and revision, then opens the transfer; a refusal writes nothing and shows the fresh preview", async (t) => {
+  const x = await rig(t);
+  const done = await x.call(`/finance/generate/${ID}`, FIN, "text/html", "POST", `key=${KEY}&revision=${REV}&version=0`);
+  assert.equal(done.status, 303); assert.equal(done.headers.get("location"), `/finance/transfers/${ID}`);
+  assert.deepEqual(x.calls, [`commit:fin:${ID}:0:true:true`]);
+  const api = await x.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", JSON.stringify({ key: KEY, revision: REV, version: 0 }), undefined, "application/json");
+  assert.equal(api.status, 201); assert.deepEqual(await api.json(), { kind: "committed", resultingVersion: 1, lineIds: ["l-1", "l-2"] });
+  for (const [thrown, code] of [["generation_snapshot_changed", "snapshot_changed"], ["generation_work_changed", "snapshot_changed"], ["generation_not_ready", "not_ready"],
+    ["generation_claim_conflict", "claim_conflict"], ["generation_retry_conflict", "retry_conflict"], ["version_conflict", "version_conflict"]] as const) {
+    const r = await rig(t, { commit: async () => { throw new Error(thrown); } });
+    const res = await r.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`);
+    assert.equal(res.status, 409, thrown); assert.deepEqual(await res.json(), { error: code, preview: { ...PREVIEW, ready: true } });
+    const page = await r.call(`/finance/generate/${ID}`, FIN, "text/html", "POST", `key=${KEY}&revision=${REV}&version=0`);
+    assert.equal(page.status, 409); assert.ok((await page.text()).includes("Nothing was added"));
+  }
+  const draft = await rig(t, { commit: async () => { throw new Error("generation_transfer_not_draft"); } });
+  assert.equal((await draft.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`)).status, 409);
+  const gone = await rig(t, { commit: async () => { throw new Error("not_found"); } });
+  assert.equal((await gone.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`)).status, 404);
+  const broken = await rig(t, { commit: async () => { throw new Error("generation_receipt_mismatch"); } });
+  assert.equal((await broken.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`)).status, 503, "an unexpected error is not shown as a refusal");
+});
+
+test("FINANCE_GENERATE_DENIED cross-site posts, other readers, bad forms and other paths never reach a write", async (t) => {
+  const x = await rig(t);
+  const cross = await x.call("/finance/generate", FIN, "application/json", "POST", "company=P&start=2026-11-01&end=2026-11-30", "https://elsewhere.invalid");
+  assert.equal(cross.status, 403);
+  assert.equal((await x.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`, "https://elsewhere.invalid")).status, 403);
+  assert.equal(x.calls.length, 0, "refused before the session or any port is read");
+  assert.equal((await x.call("/finance/generate")).status, 401);
+  assert.equal((await x.call("/finance/generate", OTHER)).status, 404, "a company's own finance user gets not found");
+  assert.equal((await x.call("/finance/generate", OTHER, "application/json", "POST", "company=P&start=2026-11-01&end=2026-11-30")).status, 404);
+  assert.equal((await x.call(`/finance/generate/${ID}`, OTHER)).status, 404);
+  for (const form of ["company=P&start=2026-11-01", "company=P&start=2026-11-01&end=2026-11-30&extra=1", "company=P&company=C&start=2026-11-01&end=2026-11-30"])
+    assert.equal((await x.call("/finance/generate", FIN, "application/json", "POST", form)).status, 400, form);
+  const invalid = await rig(t, { create: async () => ({ kind: "refused", code: "invalid_period" }) });
+  assert.equal((await invalid.call("/finance/generate", FIN, "application/json", "POST", "company=P&start=2026-11-30&end=2026-11-01")).status, 400);
+  const before = x.calls.length;
+  for (const form of [`key=${KEY}&revision=${REV}`, `key=nothex&revision=${REV}&version=0`, `key=${KEY}&revision=${REV}&version=-1`, `key=${KEY}&revision=${REV}&version=01`])
+    assert.equal((await x.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", form)).status, 400, form);
+  assert.ok(!x.calls.slice(before).some((c) => c.startsWith("commit")), "a bad form never commits");
+  assert.equal((await x.call("/finance/generate/not-a-uuid", FIN)).status, 404);
+  assert.equal((await x.call(`/finance/generate/${ID}/x`, FIN)).status, 404);
+  assert.equal((await x.call("/finance/generate?x=1", FIN)).status, 404);
+  assert.equal((await x.call("/finance/generate", FIN, "application/json", "DELETE")).status, 405);
+  assert.equal((await x.call("/finance/generator", FIN)).status, 418, "another path is not this handler's");
+  assert.equal((await handleFinanceGenerate({ url: "/finance/generate", method: "GET", headers: {}, resume() {} } as never, { writeHead() { return this; }, end() {}, headersSent: false } as never, undefined)), true);
+});
+
+test("FINANCE_GENERATE_FIELDS form and JSON bodies carry exactly the named fields", () => {
+  assert.deepEqual(fieldsOf("a=1&b=2", "application/x-www-form-urlencoded", ["a", "b"]), { a: "1", b: "2" });
+  assert.deepEqual(fieldsOf('{"key":"k","revision":"r","version":3}', "application/json", ["key", "revision", "version"]), { key: "k", revision: "r", version: "3" });
+  assert.equal(fieldsOf('{"key":1,"revision":"r","version":3}', "application/json", ["key", "revision", "version"]), undefined);
+  assert.equal(fieldsOf("[1]", "application/json", ["a"]), undefined);
+  assert.equal(fieldsOf("a=1", "text/plain", ["a"]), undefined);
+  assert.equal(fieldsOf(undefined, "application/x-www-form-urlencoded", ["a"]), undefined);
+});
