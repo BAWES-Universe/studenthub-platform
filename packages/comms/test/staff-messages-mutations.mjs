@@ -14,7 +14,7 @@ const mutations=[
  ['volume levels step past each multiple','Math.floor((sentCount - 1) / threshold)','Math.floor(sentCount / threshold)','COMMS_EMAIL_VOLUME','packages/notifications/test/email-classes.test.js','packages/notifications/src/email-volume.js'],
  ['a failed run keeps its own error','throw failed ? failure : error','throw error','COMMS_EMAIL_VOLUME','packages/notifications/test/email-classes.test.js','packages/notifications/src/email-volume.js'],
  ['delivery log page is bounded','^[1-9][0-9]{0,5}$','^[0-9]{1,7}$','COMMS_EMAIL_DELIVERY_LOG_HTTP','apps/gateway/test/staff-messages-http.test.js','apps/gateway/src/comms/staff-messages-http.js'],
- ['feed renders the stored body','renderStaffMessage(message.kind, message.body)','renderStaffMessage(message.kind, null)','COMMS_FEED_STAFF','packages/notifications/test/notifications.test.js','packages/notifications/src/notifications.js'],
+ ['feed renders the stored body','renderStaffMessage(message.kind, message.body, language)','renderStaffMessage(message.kind, null, language)','COMMS_FEED_STAFF','packages/notifications/test/notifications.test.js','packages/notifications/src/notifications.js'],
 ];
 const root=new URL('../../../',import.meta.url);
 for(const[name,from,to,token,suite,file]of mutations){

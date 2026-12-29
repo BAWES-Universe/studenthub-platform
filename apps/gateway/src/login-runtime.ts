@@ -358,7 +358,8 @@ export function createRuntimeLoginFromEnv(
     ...(upstream ? { upstreamCheckSeconds: upstream.checkSeconds } : {}),
   });
   const notificationStore=PostgresNotificationsStore.connect({connectionString:value("DATABASE_URL")});
-  const notifications=createNotificationsHttp(application,new NotificationsService(notificationStore,notificationStore,access.services.authzStore));
+  // The feed follows the person's own language choice, read from their profile as the profile and documents pages do.
+  const notifications=createNotificationsHttp(application,new NotificationsService(notificationStore,notificationStore,access.services.authzStore),async(personId)=>{const own=await profile.services.web.profiles.readOwn({requesterPrincipalId:personId,targetPersonId:personId});return own.kind==="found"&&own.profile.fields.language.state==="available"&&own.profile.fields.language.value==="ar"?"ar":"en"});
   const staffMessages=wireStaffMessages({connectionString:value("DATABASE_URL"),authzStore:access.services.authzStore,env,idCardVerifyKey:idCardVerifyKey(env),organizations:organizationArea.services.organizations});
   const runtimeApplication={
       ...application,
