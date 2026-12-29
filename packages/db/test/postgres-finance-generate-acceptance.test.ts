@@ -321,4 +321,10 @@ test("GENERATE_ACCEPT_LATE_HOURS hours approved after a period was generated hol
   const after = await preview(call, april);
   assert.deepEqual([after.ready, after.blocked, after.lines.map((l) => [l.personName, l.candidateTotal])], [true, [], [["Amal Synthetic", "1.250"]]]);
   assert.deepEqual((await pool.query("SELECT id, candidate_total FROM pay_transfer_lines WHERE transfer_id=$1", [march])).rows, [{ id: generated, candidate_total: "2.500" }]);
+  // Staff then correct the paid session into June: June holds on it, since Finance's May line already pays it.
+  await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by,corrects_session_id) VALUES($1,$2,'amal','P',$3,'2027-06-02','2027-06-02T06:00:00Z','2027-06-02T07:30:00Z','correction','approved','fin',$4)",
+    [randomUUID(), amal.id, amal.store_id, paidRoot]);
+  const june = await draft(call, "2027-06-01", "2027-06-30");
+  assert.deepEqual((await preview(call, june)).blocked, [{ key: paidRoot, reason: "settled_late_hours_in_period" }]);
+  assert.ok((await (await call("finance", `${PATH}/${june}`, undefined, "text/html")).text()).includes("They can&#39;t be paid again."), "the hold is explained");
 });
