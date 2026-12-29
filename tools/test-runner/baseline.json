@@ -212,6 +212,7 @@
     "dist/packages/db/test/postgres-import-m4-dispose.test.js",
     "dist/packages/db/test/postgres-import-m4-dry-run.test.js",
     "dist/packages/db/test/postgres-import-m5-candidate-dry-run.test.js",
+    "dist/packages/db/test/postgres-import-m5-candidatework-volume.test.js",
     "dist/packages/db/test/postgres-import-m5-pay-dry-run.test.js",
     "dist/packages/db/test/postgres-import-m5-pay-volume.test.js",
     "dist/packages/db/test/postgres-import-m5-staff-dry-run.test.js",
