@@ -154,7 +154,8 @@ function diff(before: Record<string, string[]>, after: Record<string, string[]>)
   return out;
 }
 /** The latest-write stamp every write updates whatever legacy holds; journey() checks it apart, against each receipt. */
-const BOOKKEEPING = new Set(["public.legacy_import_last_write"]);
+// The latest write and its access handoff (0417) name each invocation, so they change on every replay.
+const BOOKKEEPING = new Set(["public.legacy_import_last_write", "public.legacy_access_handoff"]);
 function changedTables(before: Record<string, string[]>, after: Record<string, string[]>) {
   return Object.fromEntries(Object.entries(diff(before, after)).filter(([t]) => !BOOKKEEPING.has(t)));
 }

@@ -636,7 +636,7 @@ test("W6_PG a staff correction replaces the original in totals and in pay input;
 
 test("LEGACY_PG import takes the person's principal lock and gives a paused person no current placement", async () => {
   const w = await world();
-  const imports = new PostgresWorkImportStore(pool);
+  const imports = new PostgresWorkImportStore(pool, { links: null });
   const tag = randomUUID().slice(0, 8);
   const placement = { legacyRef: `cand:${tag}:L`, personId: w.person, orgId: w.company, storeId: w.store, startDate: "2026-01-01", endDate: null, payContractId: null };
   // A pause (or merge) holding the person's lock: the import waits for it, then sees the pause and writes nothing.
@@ -676,7 +676,7 @@ test("LEGACY_PG import takes the person's principal lock and gives a paused pers
 
 test("LEGACY_PG import is keyed by legacy ref: re-runs write nothing, changes are conflicts, rule breaks are reported", async () => {
   const w = await world();
-  const imports = new PostgresWorkImportStore(pool);
+  const imports = new PostgresWorkImportStore(pool, { links: null });
   const tag = randomUUID().slice(0, 8);
   const placement = { legacyRef: `cand:${tag}:A`, personId: w.person, orgId: w.company, storeId: w.store, startDate: "2026-01-01", endDate: null, payContractId: null };
   assert.deepEqual(await imports.importPlacements([placement]), { inserted: 1, unchanged: 0, updated: 0, conflicts: [], refused: [] });

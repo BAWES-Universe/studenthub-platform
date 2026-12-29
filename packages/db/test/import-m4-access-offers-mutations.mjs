@@ -23,7 +23,7 @@ const review = new URL("../dist/access/legacy-access-review.js", import.meta.url
 const recorder = new URL("../migrations/0416_legacy_access_decision_recorder.sql", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_RECORDER"];
+const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED", "OFFERS_RECORDER"];
 const BASELINE_STEP = "baseline rules";
 const mutations = [
   ["deleted person included", "baseline rules", "OFFERS_BASELINE", mapper,
@@ -48,12 +48,28 @@ const mutations = [
     "WHERE r.state='open' AND r.expires_at > clock_timestamp() AND r.email_hmac=$1", "WHERE r.state='open' AND r.email_hmac=$1"],
   ["expired offer accepted", "nor accepted", "OFFERS_EXPIRY", offers,
     "if (record.state !== \"open\" || record.lapsed)", "if (record.state !== \"open\")"],
-  ["lapsed offer left open", "the next write hands the lapsed offer to staff and leaves the claimed one alone", "OFFERS_EXPIRY", storeImport,
-    "(current.expired || current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived", "(current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived"],
-  ["expired staff item reopened as an offer", "no replacement on replay", "OFFERS_EXPIRY", storeImport,
-    "(current.expired || current.reason === \"access.offerExpired\") ? \"access.offerExpired\" : derived", "(current.expired) ? \"access.offerExpired\" : derived"],
+  ["lapsed offer left unrecorded (the database refuses the write)", "write exit 0 m4.failed", "OFFERS_EXPIRY", storeImport,
+    "if (current?.kind === \"offer\" && current.expired) {", "if (false) {"],
+  ["expired staff item reopened as an offer (the database refuses the write)", "write exit 0 m4.failed", "OFFERS_EXPIRY", storeImport,
+    "FROM legacy_access_expiries ORDER BY offer_id FOR SHARE\")).rows", "FROM legacy_access_expiries WHERE false\")).rows"],
+  ["expiry kept only when the offer reason holds (the database refuses the write)", "write exit 0 m4.failed", "OFFERS_LAPSE_SOURCE", storeImport,
+    "if (current?.kind === \"offer\" && current.expired) {", "if (current?.kind === \"offer\" && current.expired && derived === null) {"],
+  ["lapse recorded only for an unchanged source (the database refuses the write)", "write exit 0 m4.failed", "OFFERS_LAPSE_RESTORE", storeImport,
+    "if (current?.kind === \"offer\" && current.expired) {", "if (current?.kind === \"offer\" && current.expired && row?.digest === current.digest) {"],
+  ["lapse recorded under the current source", "a fresh offer for the changed source, and the claim untouched", "OFFERS_LAPSE_RESTORE", storeImport,
+    "expiries.add(expiredSource({ legacyTable: current.legacy_table, legacyId: current.legacy_id, digest: current.digest,", "expiries.add(expiredSource({ legacyTable: current.legacy_table, legacyId: current.legacy_id, digest: row?.digest ?? current.digest,"],
+  ["expiry read from the current item only (the database refuses the write)", "write exit 0 m4.failed", "OFFERS_LAPSE_SOURCE", storeImport,
+    "derived === null && row && expiries.has(expiredSource(row))", "derived === null && row && current?.kind === \"offer\" && current.expired"],
+  ["staff item keeps a stale reason", "a policy change back to offers does not renew the expired source", "OFFERS_LAPSE_SOURCE", storeImport,
+    "return current.kind === \"review\" && current.reason !== reason ? \"policy\" : null;", "return null;"],
+  ["expiry ignores a changed source", "a fresh offer for the changed source", "OFFERS_LAPSE_SOURCE", storeImport,
+    "JSON.stringify([r.legacyTable, r.legacyId, r.digest, r.orgId, r.storeId])", "JSON.stringify([r.legacyTable, r.legacyId])"],
   ["expiry withdrawn as a policy change", "the lapsed offer is withdrawn as expired", "OFFERS_EXPIRY", storeImport,
-    "if (current.kind === \"offer\" && current.expired && reason === \"access.offerExpired\")\n        return \"expired\";", ""],
+    "if (current.kind === \"offer\" && current.expired)\n        return \"expired\";", ""],
+  ["expiry withdrawn under the staff item's reason", "the lapsed offer is withdrawn as expired, though its staff item carries the policy reason", "OFFERS_LAPSE_SOURCE", storeImport,
+    "if (current.kind === \"offer\" && current.expired)\n        return \"expired\";", "if (current.kind === \"offer\" && current.expired && reason === \"access.offerExpired\")\n        return \"expired\";"],
+  ["dismissal lost on a reason-only change", "a reason-only change keeps the dismissed item", "OFFERS_LAPSE_DISMISSED", storeImport,
+    "if (current?.state === \"dismissed\" && row && (cause === \"policy\" || cause === \"group\")) {", "if (false) {"],
   ["legacy verification hidden", "legacy verification hidden", "OFFERS_IDENTITY", offers,
     "v.source='oidc'", "true"],
   ["negative oidc hidden", "negative oidc hidden", "OFFERS_IDENTITY", offers,
@@ -91,7 +107,7 @@ const mutations = [
   ["disabled policy", "disabled policy", "OFFERS_SIGNOFF", offers,
     "if (!terms || terms.policy !== \"offer\")", "if (!terms)"],
   ["policy history", "policy history", "OFFERS_SIGNOFF", storeImport,
-    "? \"policy\" : null;", "? \"changed\" : null;"],
+    "if (current.kind !== (reason ? \"review\" : \"offer\"))\n        return \"policy\";", "if (current.kind !== (reason ? \"review\" : \"offer\"))\n        return \"changed\";"],
   ["join group changes peers", "group cause", "OFFERS_GROUPS", storeImport,
     "if (group !== current.group_digest)", "if (false)"],
   ["two retained duplicates", "two retained duplicates", "OFFERS_GROUPS", storeImport,
@@ -142,6 +158,11 @@ const mutations = [
     "AND v.email=principal_email_key(p.email)", "AND v.email=p.email"],
   ["verified bypasses staff policy", "staffOnly never offers", "OFFERS_ROUNDTRIP", storeImport,
     "policy === \"offer\" ? null", "true ? null"],
+  // 0417: the access pages trust only the latest ok write that reconciled access and was activated after its receipt.
+  ["access live without activation", "a write that skipped access hides offers", "OFFERS_IDENTITY", grant,
+    "AND h.activated_invocation = w.invocation", ""],
+  ["incomplete write activated", "an incomplete write cannot be activated", "OFFERS_IDENTITY", storeImport,
+    "AND w.status = 'ok'", ""],
   // 0416: decisions only from a one-time authorization. Each database check is the only guard for a row written past
   // the CLI (the journey's direct inserts); each CLI and page check is the only guard of its own (the request match,
   // the operator organization, the issue page's operator, member and signer checks, and the reader's separation).

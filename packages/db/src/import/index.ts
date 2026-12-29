@@ -24,4 +24,4 @@ export { emailDigest } from "../access/legacy-email.js";
 export { readAccessPolicy, recordAccessDecision } from "../access/legacy-decisions.js";
 export type { DecisionRequest, RecordOutcome } from "../access/legacy-decisions.js";
 export type { LegacyAccessRow } from "./legacy-access.js";
-export { importLegacyAccess } from "./legacy-access.js";
+export { activateLegacyAccess, importLegacyAccess } from "./legacy-access.js";

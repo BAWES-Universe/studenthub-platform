@@ -18,8 +18,8 @@
  * request's own session cookie back unchanged. The run must exit 1 with every case failed on its Set-Cookie check,
  * while the run stays valid (no blocker, no cleanup failure) and its database is dropped.
  *
- * `--control context-close-hangs civil-id arabic-profile` runs the third control, for the runners whose cleanup waits are
- * bounded: with the preload controls/context-close-hangs.mjs, every context close never settles. The child gets a 1 s
+ * `--control context-close-hangs [runner ...]` runs the third control, for every runner (each bounds its cleanup
+ * waits): with the preload controls/context-close-hangs.mjs, every context close never settles. The child gets a 1 s
  * bound (COMMS_BROWSER_CLEANUP_BOUND_MS). The run must exit 1, invalid, with the bounded close named as its cleanup
  * failure, every case itself passed, the browser closed and its database dropped.
  */
@@ -53,6 +53,12 @@ const RUNNERS = {
 };
 // The controls: the preload each loads and what it requires of the run's evidence. The context close control applies to
 // every runner; the failure-page cookie control only to the error pages runner.
+// The cases that did not pass, with the first line of each error, for a failure message the CI log shows on its own
+// (the run's evidence is uploaded too, but the log is what a reader without the artifact sees).
+const notPassed = (evidence) => {
+  const failed = evidence.cases.filter((c) => c.status !== "PASS");
+  return failed.length ? ` (not passed: ${failed.map((c) => `${c.name} ${c.status}${c.error ? `: ${String(c.error).split("\n")[0].slice(0, 200)}` : ""}`).join("; ")})` : "";
+};
 const CONTROLS = {
   "context-close": {
     preload: "context-close-rejects.mjs",
@@ -63,25 +69,25 @@ const CONTROLS = {
       assert.equal(evidence.valid, false, `${name}: the run is invalid`);
       assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
       assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: synthetic context close failure$/, `${name}: the cleanup failure names the context close`);
-      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
+      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone${notPassed(evidence)}`);
       assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were closed`);
       assert.equal(state.browserClosed, true, `${name}: the browser still closed, and its close resolved`);
     },
   },
   // A close that never settles (a hung Chromium): the runner's bound must end the wait, record the cleanup failure, and
-  // still drop the database, close the browser and write the report. Only runners with bounded cleanup waits take it;
-  // the child gets a 1 s bound so the control stays short.
+  // still drop the database, close the browser and write the report. Every runner takes it; the child
+  // gets a 1 s bound so the control stays short.
   "context-close-hangs": {
     preload: "context-close-hangs.mjs",
-    runners: ["civil-id", "arabic-profile"],
+    runners: Object.keys(RUNNERS),
     env: { COMMS_BROWSER_CLEANUP_BOUND_MS: "1000" },
     verdict: (name, evidence) => `run invalid with "${evidence.cleanupFailure}"; browser closed`,
     summary: "end a hung context close at the bound and still clean up",
     check: (name, evidence, state) => {
       assert.equal(evidence.valid, false, `${name}: the run is invalid`);
       assert.equal(evidence.blocker, undefined, `${name}: no blocker, only cleanup failed`);
-      assert.match(evidence.cleanupFailure ?? "", /^closing a browser context in [a-z0-9-]+: the close did not finish within 1 s$/, `${name}: the cleanup failure names the bounded close`);
-      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone`);
+      assert.match(evidence.cleanupFailure ?? "", /^closing a browser context (in|after) [a-z0-9-]+: the close did not finish within 1 s$/, `${name}: the cleanup failure names the bounded close`);
+      assert.deepEqual(evidence.cases.map((c) => c.status), evidence.cases.map(() => "PASS"), `${name}: every case itself passed, so the failure is the cleanup alone${notPassed(evidence)}`);
       assert.ok(state.contextCloses >= evidence.cases.length, `${name}: every case's contexts were asked to close`);
       assert.equal(state.browserClosed, true, `${name}: the browser still closed, after the hung closes`);
     },
@@ -205,7 +211,10 @@ const cleanupFor = (database, marker) => onceCleanup({
 // 143, or 1 if the cleanup failed. The control loop then starts nothing new and prints no verdict.
 let current, stopping = false;
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.once(signal, () => {
+  // process.on, not once: a second SIGINT or SIGTERM while the cleanup runs is ignored instead of falling through to
+  // Node's default, which would kill the control before the cleanup finishes.
+  process.on(signal, () => {
+    if (stopping) { process.stdout.write(`Comms close control: ${signal} again, still cleaning up\n`); return; }
     stopping = true;
     process.stdout.write(`Comms close control: ${signal}, stopping\n`);
     (current ? current() : Promise.resolve({ processes: "ok", database: "ok" })).then((report) => {
