@@ -16,7 +16,7 @@ Before access from legacy is enabled, an operator needs to know which imported c
 | --- | --- | --- |
 | `owner.company` | an `org-owner` or `recruiter` grant on the company; a `subtree` grant of either role on a parent above it; an open, unexpired company offer; an open or assigned company review item | the company's legacy id |
 | `owner.store` | a live store manager on the store; an open, unexpired offer for that store; an open or assigned review item for that store. A company-level grant or offer does not count | the store's legacy id (active stores only) |
-| `owner.storeAndCompany` | (an `owner.store` store whose company is also `owner.company`) | the store's legacy id |
+| `owner.storeAndCompany` | never covered on its own: it is the subset of `owner.store` | the store's legacy id, when the store is reported under `owner.store` and every legacy company merged into its organization is reported under `owner.company` |
 
 ## Journeys
 
