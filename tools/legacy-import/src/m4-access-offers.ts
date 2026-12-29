@@ -76,7 +76,9 @@ export function mapLegacyAccess(sources: Sources, digestKey: Buffer,
     const name = text(manager ? person.name : person.contact_name);
     const digest = createHmac("sha256", digestKey).update(JSON.stringify([
       "m4-access-source-v1", legacyTable, legacyId, companyLegacyId, storeLegacyId, contactId,
-      raw, verification, name, row.updated_at, manager ? row.company_id : null,
+      // A pointer's row is the store: its store_updated_at moves on any store edit, so it is deliberately not
+      // bound (a rename must not hold a claimed grant). The pointer is bound by store, company, contact and address.
+      raw, verification, name, legacyTable === "store" ? null : row.updated_at, manager ? row.company_id : null,
     ])).digest("hex");
     const contactDisplay = [name, raw].filter(Boolean).join(" ").replaceAll("\u0000", "\ufffd");
     const entry: LegacyAccessRow = {

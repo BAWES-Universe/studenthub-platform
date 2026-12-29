@@ -16,7 +16,7 @@
  *   tools/legacy-import/m4 candidatework  (M-5: legacy candidates' placements, hours and decisions, see `candidateWorkRun`)
  *   tools/legacy-import/m4 payhistory  (M-5: legacy pay transfers into the legacy pay history read model, see `payHistoryRun`)
  *   tools/legacy-import/m4 recruit  (M-5: the recruit import chain, requests to checklist ticks, see `recruitRun`; dormant until its activation gates)
- *   tools/legacy-import/m4 accessdecision  (record one referenced D1, D2 or D3, under the write target checks)
+ *   tools/legacy-import/m4 accessdecision  (dormant: refused.decisionUnpinned until a reviewed recorder design)
  *   tools/legacy-import/m4 dispose [--confirm]  (M-7: an operator disposition of an incomplete write's stale staged contacts, see `dispose`; dormant)
  * (a shell entry that clears the environment and starts Node on tools/legacy-import/m4-launch.mjs).
  * This module is not an entry point: run directly, it evaluates its imports but never calls `main`.
@@ -724,6 +724,13 @@ export const OPERATOR_ADMIN_SQL = `SELECT count(*) = cardinality($1::text[]) AS 
     AND EXISTS (SELECT 1 FROM grants g WHERE g.principal_id = p.id AND g.org_id = $2 AND g.role = 'admin')`;
 /** The latest-write stamp (0665) that `write` sets and `promote` checks. */
 export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
+/**
+ * `m4 accessdecision` stays dormant (`refused.decisionUnpinned`) until a reviewed design says which
+ * authenticated operators may record D1, D2 and D3. Until then no claim policy other than staffOnly
+ * and no member role can be recorded, so no legacy grant is written.
+ */
+export const ACCESS_DECISIONS_ENABLED: boolean = false;
+
 export const M4_ACCESS_REQUIRED_MIGRATION = "0413_legacy_access";
 export const ACCESS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_access_current') IS NOT NULL
@@ -1205,6 +1212,8 @@ export interface CliDeps {
    */
   readonly halt?: (code: number) => void;
   readonly provenance: () => Provenance;
+  /** Whether `m4 accessdecision` may record (default ACCESS_DECISIONS_ENABLED, pinned off in code); tests inject true. Not an env setting. */
+  readonly accessDecisions?: boolean;
   /** The K-6 signers the promotion gate trusts (default K6_SIGNERS, pinned in code); tests inject their own. Not an env setting. */
   readonly k6Signers?: readonly string[];
   readonly now: () => Date;
@@ -1359,6 +1368,9 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       if (!await db.claimWriter()) refuse("writerBusy");
     };
     if (mode === "accessdecision") {
+      // Dormant: no D1, D2 or D3 is recorded until a reviewed design names who may record one (operator
+      // principals, a different D3 signer). Pinned in code, never an env setting; tests inject their own.
+      if (!(deps.accessDecisions ?? ACCESS_DECISIONS_ENABLED)) return refuse("decisionUnpinned");
       const { M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value, M4_ACCESS_DESK_URL: deskUrl, M4_ACCESS_LINEAR_ID: linearId } = env;
       if (!decision || !value || !deskUrl || !linearId) return refuse("decision");
       bound = { revision, artifact, target: targetId, operator };
@@ -1442,8 +1454,9 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     // The lock is checked once more immediately before the outcome is published.
     if (!await target.stillHeld()) throw new Error("m4.writerLost");
     writeWhole(reportPath, { ...report, schemaVersion: 2, invocation, ...bound, vanished: vanishedIds, stale: staleIds });
-    // A changed grant needs review even when its removed store also had a digest conflict.
-    const status = !report.ok && stale.legacy_access === 0 ? "refused_rows" : gone > 0 || left > 0 ? "incomplete" : "ok";
+    // Refused rows win over every finding, held access included: a write with a conflict or a refusal is never
+    // `incomplete`, so neither dispose nor promote accepts it. Its stale ids stay in the report for the re-run.
+    const status = !report.ok ? "refused_rows" : gone > 0 || left > 0 ? "incomplete" : "ok";
     await target.recordWrite(invocation, status);
     publish(status);
     for (const line of receipt(report)) deps.log(line);

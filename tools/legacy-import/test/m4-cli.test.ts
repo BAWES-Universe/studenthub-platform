@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { M4_SOURCES, planM4, type M4Sources, type M4Table, type M4Writers } from "../src/m4-run.js";
-import { acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
+import { ACCESS_DECISIONS_ENABLED, acceptWrite, acquireSharedLock, contactSetDigest, digestKeyFingerprint, documentSetDigest, main, PROMOTE_BATCH, promotionDestinationFingerprint, type CliDeps, type DocumentPromoter, type M4Receipt, type Provenance, type WriteTarget } from "../src/m4-cli.js";
 import { DocumentPromotionError, type DocumentPromotionOutcome } from "../../../packages/private-documents/src/legacy-promotion.js";
 import type { LegacyObjectReader } from "../src/m2-document-check.js";
 import type { StagedDocument, StagingObjects } from "../src/m2-copy.js";
@@ -2514,7 +2514,9 @@ test("held access blocks promotion and disposal even if a store conflict accompa
     try {
       assert.equal(await main(["write"], w.deps), 3);
       const receipt = w.receipt("write");
-      assert.deepEqual([receipt.status, receipt.stale?.legacy_access, db.lastWrite?.status], ["incomplete", 1, "incomplete"]);
+      // Refused rows win: a conflict with held access is refused_rows, never the incomplete dispose and promote accept.
+      const status = conflict ? "refused_rows" : "incomplete";
+      assert.deepEqual([receipt.status, receipt.stale?.legacy_access, db.lastWrite?.status], [status, 1, status]);
       assert.ok(!JSON.stringify(receipt).includes("private-access-id"));
       const report = JSON.parse(readFileSync(w.file(`out/${w.invocation}.write.report.json`), "utf8"));
       assert.deepEqual(report.stale.legacy_access, ["private-access-id"]);
@@ -2523,11 +2525,28 @@ test("held access blocks promotion and disposal even if a store conflict accompa
         kind: null, decision: "exclude", reason: "deleted_in_legacy" }] }));
       const d = harness({ dir: w.dir, db, env: { M4_DISPOSE_WRITE: w.invocation, M4_EXPECTED_PLAN: expected, M4_DISPOSE_INPUT: input, M4_DISPOSE_OPERATOR: "op-a" } });
       assert.equal(await main(["dispose"], d.deps), 2);
-      assert.deepEqual(d.err, ["m4: refused.notEligible"]);
+      assert.deepEqual(d.err, [conflict ? "m4: refused.dispositionWrite" : "m4: refused.notEligible"]);
       const p = harness({ dir: w.dir, db, env: { M4_ACCEPTED_WRITE: w.invocation, M4_EXPECTED_PLAN: expected } });
       assert.equal(await main(["promote"], p.deps), 2);
       assert.equal(p.receipt("promote").code, "acceptedWrite");
     } finally { cleanup(w); }
+  }
+});
+
+test("accessdecision is dormant until a reviewed recorder design pins it", async () => {
+  assert.equal(ACCESS_DECISIONS_ENABLED, false, "no decision is recordable from the command line");
+  const env = { M4_ACCESS_DECISION: "D2", M4_ACCESS_VALUE: "offer",
+    M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10" };
+  for (const deps of [(h: Harness) => h.deps, (h: Harness) => ({ ...h.deps, accessDecisions: false })]) {
+    const db = fakeDb();
+    const h = harness({ db, env: { ...env, M4_ACCESS_DECISIONS: "1", ACCESS_DECISIONS_ENABLED: "true" } });
+    try {
+      assert.equal(await main(["accessdecision"], deps(h)), 2);
+      assert.equal(h.receipt("accessdecision").code, "decisionUnpinned");
+      assert.deepEqual(h.calls, [], "no target is claimed and no decision is recorded");
+      assert.equal(h.state.reads, 0);
+      assert.equal(db.lastWrite, undefined);
+    } finally { cleanup(h); }
   }
 });
 
@@ -2544,7 +2563,7 @@ test("accessdecision reads no legacy data and cannot bypass the write target che
   ] as const) {
     const h = harness({ db, env });
     try {
-      assert.equal(await main(["accessdecision"], h.deps), code ? 2 : 0);
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), code ? 2 : 0);
       assert.equal(h.receipt("accessdecision").code, code);
       assert.deepEqual(h.calls, code ? [] : ["decision:D2"]);
       assert.equal(h.state.reads, 0);
