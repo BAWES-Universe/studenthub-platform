@@ -11,6 +11,7 @@
  *   tools/legacy-import/m4 keycheck   (once per target: the civil ID key check)
  *   tools/legacy-import/m4 promote    (after a write: linked people's staged contacts, see `promote`)
  *   tools/legacy-import/m4 linkreport (M-3: the identity link report for staff, see `linkReport`)
+ *   tools/legacy-import/m4 ownerreport (legacy access: imported companies and stores nobody can run, see `ownerReport`)
  *   tools/legacy-import/m4 doccheck   (M-2: each imported person's legacy documents, read-only, see `docCheck`)
  *   tools/legacy-import/m4 staffwork  (M-5: legacy staff time, stand-up and hours per day, see `staffWorkRun`)
  *   tools/legacy-import/m4 candidatework  (M-5: legacy candidates' placements, hours and decisions, see `candidateWorkRun`)
@@ -108,7 +109,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import path from "node:path";
 import pg from "pg";
 import { importLegacyAccess, readAccessPolicy, recordAccessDecision } from "@studenthub/db/import";
-import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, PostgresLegacyPayHistoryStore, personContactDigest } from "@studenthub/db/import";
+import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, ownerReportCounts, readOwnerReport, type OwnerReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, PostgresLegacyPayHistoryStore, personContactDigest } from "@studenthub/db/import";
 import { CivilIdVault, PROFILE_PARITY_REVISION } from "@studenthub/profile";
 import { ORGANIZATION_PARITY_REVISION } from "@studenthub/organizations";
 import { copyCounts, copyLegacyDocuments, M2_DOCUMENT_COPY_REVISION, M2CopyError, selectApproved, type CopyCheckpointStore, type CopyRule, type DocumentStagingStore, type StagingObjects } from "./m2-copy.js";
@@ -216,7 +217,7 @@ export function receipt(report: M4Report): string[] {
 export interface M4Receipt {
   readonly schemaVersion: 2;
   readonly invocation: string;
-  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose" | "accessdecision";
+  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose" | "accessdecision" | "ownerreport";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
   readonly at: string;
   /** Set once the run got as far as computing them. */
@@ -279,6 +280,8 @@ export interface M4Receipt {
     readonly decisions: Readonly<Record<DispositionDecision, number>>; readonly digest: string; readonly k6?: string };
   /** For `linkreport`: totals and counts per rule only; the ids are in the private report. */
   readonly links?: ReturnType<typeof linkReportCounts>;
+  /** For `ownerreport`: imported totals and counts per rule only; the legacy ids are in the private report. */
+  readonly owners?: ReturnType<typeof ownerReportCounts>;
   /** For `doccheck`: counts only and the checked set's digest; ids, kinds and hashes are in the private report. */
   readonly documents?: DocCheckCounts;
   /** For `doccopy`: the accepted doccheck it consumed. */
@@ -645,6 +648,10 @@ export interface WriteTarget {
   linkReportReady(): Promise<boolean>;
   /** The M-3 link report, read in one read-only snapshot; needs no writer lock. */
   linkReport(): Promise<LinkReport>;
+  /** Whether the no-owner report's tables are migrated (OWNER_REPORT_READY_SQL). */
+  ownerReportReady(): Promise<boolean>;
+  /** The no-owner report, read in one read-only snapshot; needs no writer lock. */
+  ownerReport(): Promise<OwnerReport>;
   /** Whether the document staging schema is migrated (M4_DOCCOPY_REQUIRED_MIGRATION applied, its table present). */
   documentsReady(): Promise<boolean>;
   /** The staging document account and bucket recorded on the staging marker row, or null when none is recorded. */
@@ -752,6 +759,53 @@ export const LAST_WRITE_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrati
 export const M4_PROMOTE_REQUIRED_MIGRATION = "0659_drop_principal_email_rekey";
 /** The newest migration `doccopy` needs: the staging table and the target's document bucket (0660). */
 export const M4_DOCCOPY_REQUIRED_MIGRATION = "0660_legacy_candidate_documents";
+/**
+ * `ownerreport` (legacy access, before-enable item 5): the imported companies and stores nobody can run once
+ * the write and the legacy access step are done (readOwnerReport): a company with no org-owner or recruiter
+ * grant (its own, or a subtree grant above it), no open unexpired company offer and no open or assigned staff
+ * item; a store with no live store manager grant, no open unexpired store offer and no open or assigned store
+ * item; and those stores whose company is ownerless too. It reads the target only, in one read-only snapshot,
+ * takes no lock and writes nothing to the database. The private report holds legacy company and store ids by
+ * rule; the receipt holds totals and counts per rule only. Exit 0 when the report was written (ownerless
+ * companies are findings for staff, not a failure), 2 when refused, 1 when the read failed (`m4.owner.reportFailed`).
+ */
+async function ownerReport(deps: CliDeps, revision: string, targetId: string,
+  publish: (status: M4Receipt["status"], code?: string) => void, reportPath: string,
+  bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, owners?: M4Receipt["owners"]) => void,
+  track: (target: WriteTarget) => void): Promise<number> {
+  const { env } = deps;
+  const refuse = (code: string): number => {
+    deps.error(`m4: refused.${code}`);
+    try { publish("refused", code); } catch { return 1; }
+    return 2;
+  };
+  if (!UUID.test(targetId)) return refuse("destination");
+  if (!env.M4_DATABASE_URL) return refuse("writeConfig");
+  const artifact = env.M4_ARTIFACT_DIGEST ?? "";
+  const built = deps.provenance();
+  if (!HEX64.test(artifact) || built.head !== revision || !built.clean || built.artifact !== artifact) return refuse("provenance");
+  const bound = { revision, artifact, target: targetId };
+  bind(bound);
+  const target = deps.target(env);
+  track(target);
+  const marker = await target.marker();
+  if (marker?.environment !== "staging" || marker.targetId !== targetId) return refuse("target");
+  if (!await target.ownerReportReady()) return refuse("schema");
+  let report: OwnerReport;
+  try { report = await target.ownerReport(); } catch {
+    deps.error("m4: m4.owner.reportFailed");
+    try { publish("failed", "m4.owner.reportFailed"); } catch { /* the exit code still says failed */ }
+    return 1;
+  }
+  const counts = ownerReportCounts(report);
+  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "ownerreport", at: deps.now().toISOString(), ...bound, ...report });
+  bind(bound, counts);
+  publish("ok");
+  deps.log(`owners companies=${counts.imported.companies} stores=${counts.imported.stores} ${Object.entries(counts.rules).map(([k, n]) => `${k}=${n}`).join(" ")}`);
+  deps.log(`m4 ownerreport ok invocation=${env.M4_INVOCATION} target=${targetId} revision=${revision} artifact=${artifact}`);
+  return 0;
+}
+
 export const DOCUMENTS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_DOCCOPY_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_candidate_documents') IS NOT NULL AS ready`;
 export const PROMOTION_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_PROMOTE_REQUIRED_MIGRATION}')
@@ -768,6 +822,16 @@ export const LINK_REPORT_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrat
   AND to_regclass('public.legacy_account_links') IS NOT NULL
   AND to_regclass('public.legacy_account_link_events') IS NOT NULL
   AND to_regclass('public.legacy_contact_promotions') IS NOT NULL AS ready`;
+/**
+ * What `ownerreport` reads: the id maps (0650), stores (0202), store manager grants (0403) and the legacy
+ * access offers and review items at the schema the write needs (M4_ACCESS_REQUIRED_MIGRATION, with expiry).
+ */
+export const OWNER_REPORT_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_REQUIRED_MIGRATION}')
+  AND to_regclass('public.legacy_id_maps') IS NOT NULL
+  AND to_regclass('public.organization_stores') IS NOT NULL
+  AND to_regclass('public.store_manager_access') IS NOT NULL
+  AND to_regclass('public.legacy_access_offers') IS NOT NULL
+  AND to_regclass('public.legacy_access_review') IS NOT NULL AS ready`;
 /** What `docpromote` needs: the promotion record (0662) on the per-owner document store (0661), with its digest index (0666) for the one-person check. */
 export const M4_DOCPROMOTE_REQUIRED_MIGRATION = "0666_legacy_document_promotion_digest";
 /** The migrations `staffwork` needs: the work lane's staff tables and import digests, and the address key. */
@@ -1032,6 +1096,10 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       try { return (await pool.query<{ ready: boolean }>(LINK_REPORT_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
     linkReport: () => readLinkReport(pool),
+    ownerReportReady: async () => {
+      try { return (await pool.query<{ ready: boolean }>(OWNER_REPORT_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
+    },
+    ownerReport: () => readOwnerReport(pool),
     documentsReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(DOCUMENTS_READY_SQL)).rows[0]?.ready === true; } catch { return false; }
     },
@@ -1274,7 +1342,7 @@ class Refusal extends Error {}
 export async function main(argv: readonly string[], deps: CliDeps): Promise<number> {
   const { env } = deps;
   const mode = argv[0];
-  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose" && mode !== "accessdecision") { deps.error("m4: refused.usage"); return 2; }
+  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose" && mode !== "accessdecision" && mode !== "ownerreport") { deps.error("m4: refused.usage"); return 2; }
   if (mode === "accessdecision" && argv.length !== 1) { deps.error("m4: refused.usage"); return 2; }
   // `dispose` takes one optional flag, --confirm, and nothing else.
   if (mode === "dispose" && (argv.length > 2 || (argv.length === 2 && argv[1] !== "--confirm"))) { deps.error("m4: refused.usage"); return 2; }
@@ -1291,6 +1359,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   const confirmed: M4Step[] = [];
   let order: readonly string[] = [];
   let links: M4Receipt["links"];
+  let owners: M4Receipt["owners"];
   let documents: M4Receipt["documents"];
   let copy: M4Receipt["copy"];
   let docPromotion: M4Receipt["docPromotion"];
@@ -1305,7 +1374,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(owners ? { owners } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -1318,6 +1387,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const targetId = env.M4_TARGET_ID ?? "";
     if (mode === "keycheck") return await keycheck(deps, revision, targetId, publish, (b) => { bound = b; }, (t) => { target = t; });
     if (mode === "linkreport") return await linkReport(deps, revision, targetId, publish, reportPath, (b, l) => { bound = b; links = l; }, (t) => { target = t; });
+    if (mode === "ownerreport") return await ownerReport(deps, revision, targetId, publish, reportPath, (b, o) => { bound = b; owners = o; }, (t) => { target = t; });
     if (mode === "doccheck") {
       return await docCheck(deps, revision, publish, reportPath, (b, d) => { bound = b; documents = d; }, (l) => { lock = l; });
     }

@@ -256,7 +256,7 @@ Q14-L gives each person a self-service link (legacy sign-in) and staff a manual 
   - The pinned digest comes from an independent build. The workflow "M-4 importer build pin" checks out the exact commit (the pull request head, or the pushed `main` commit), installs the pinned runtime, runs `npm ci --ignore-scripts` and `npm run build` with it, with nothing run first, and prints `m4 provenance source=<push|pull_request> head=<commit> clean=<…> platform=<os-arch-nodeN> node=<version> runtime=pinned artifact=<digest>`. The step passes only for a clean, complete build whose HEAD is the declared commit, made by the pinned runtime, with every link resolving to a hashed file (`links=inside`), so a pin is never issued for a build the launcher would refuse. Every run then packages that build and smoke-tests the package credential-free the way staging runs it: check the sum, unpack it as root under `/srv` with `--no-same-owner`, `chmod -R a-w`, and run `tools/legacy-import/m4 plan` as `nobody` with the pin's revision and digest. It must verify and stop at the importer's `refused.invocation`, before any connection.
   - For a `main` push the same run keeps that exact build as the artifact `m4-runtime-<commit>` (30 days): the whole checkout as a tarball, its sha256 and the pin line. The build is fully determined by the commit: the pinned runtime, the lockfile and the platform. Independent builds match: at `a16205aa` and `6655bfbd`, fresh local builds gave the same digests as the hosted runs.
 - **Reading.** It reads only the tables and columns listed in `M4_SOURCES`, one `SELECT JSON_OBJECT(...)` per table, through the walker's read-only mirror reader. It refuses unless the last refresh says ok.
-- **Plan identity.** A sha256 over:
+- **Plan identity.** An HMAC-SHA256 under `M4_CONTACT_DIGEST_KEY`, domain-separated by the prefix `m4-plan-v2\0` (`planIdentity` in `tools/legacy-import/src/m4-run.ts`), over:
   - the stated revision (`M4_REVISION`);
   - the runtime digest the launcher verified (the whole checkout outside `.git`, with platform and Node major version);
   - the refresh identity;
@@ -277,6 +277,12 @@ Q14-L gives each person a self-service link (legacy sign-in) and staff a manual 
   - no other writer holds the database (`writerBusy`).
 
   Then it publishes `started` and imports in dependency order: catalogues, companies, brand links, stores, contacts, people, person contacts. Each step is idempotent.
+- **`ownerreport` (legacy access, before enabling access).** Read-only; it is run after a write. It lists the imported companies and stores nobody could run once access is enabled, in one `REPEATABLE READ READ ONLY` transaction (`readOwnerReport`, `packages/db/src/import/owner-report.ts`). Its refusals (`destination`, `writeConfig`, `provenance`, `target`, `schema`) come before any read; `schema` needs migration `0415_legacy_access_offer_expiry` and the id map, store, store manager, offer and review tables. A read failure is `failed` with `m4.owner.reportFailed`. Three rules:
+  - `owner.company`: an imported company with no `org-owner` or `recruiter` grant on it, no `subtree` grant of either role on a parent above it, no open unexpired company offer and no open or assigned company review item;
+  - `owner.store`: an imported active store with no live store manager, no open unexpired offer for that store and no open or assigned review item for it. A company offer or grant does not count for a store;
+  - `owner.storeAndCompany`: an `owner.store` store whose company is also `owner.company`, so nobody can reach it at all.
+
+  The receipt carries only `owners` counts (imported companies and stores, and a count per rule). The private report lists the legacy ids by rule. It writes nothing; the suite compares every table before and after. Evidence: `docs/parity/cutover/owner-report-evidence.md`.
 - **Receipts.** Counts and rule codes only, never a legacy id or value. Each file is written whole (temporary file, then rename) with mode 600. The status is one of:
   - `started`;
   - `ok`;
