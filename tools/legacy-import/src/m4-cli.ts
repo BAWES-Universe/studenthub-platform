@@ -1507,8 +1507,10 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       await claimWriteTarget(target);
       const recorded = await target.recordDecision(token, { decision, value, deskUrl, linearId }, operator);
       if (recorded.kind === "refused") return refuse(recorded.code);
-      if (!await target.stillHeld()) throw new Error("m4.writerLost");
+      // The decision is committed and its authorization used: bind it before the lock check, so even a failed
+      // (m4.writerLost) receipt names it and nobody retries with an authorization that is already spent.
       bound = { ...bound, decision: { revision: recorded.revision, recorder: recorded.recorder, authorization: recorded.authorizationId } };
+      if (!await target.stillHeld()) throw new Error("m4.writerLost");
       publish("ok");
       return 0;
     }

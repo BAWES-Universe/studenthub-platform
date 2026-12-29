@@ -2879,6 +2879,19 @@ test("accessdecision records only from a one-time authorization, names its recor
       assert.deepEqual(db.decisionAsked, ["A".repeat(43), { decision: "D3", value: "recruiter/self", deskUrl: env.M4_ACCESS_DESK_URL, linearId: "TEST-10" }, receipt.operator]);
     } finally { cleanup(h); }
   }
+  // Recorded, then the writer session is lost before the run confirms its lock: the run fails (m4.writerLost),
+  // and its receipt still names the committed decision, whose one-time authorization is spent.
+  {
+    const db = fakeDb();
+    Object.defineProperty(db, "decisionOutcome", { get() { db.sessionLost = true; return { kind: "recorded", revision: "8", recorder: "operator-b", authorizationId: "00000000-0000-4000-8000-000000000002" }; } });
+    const h = harness({ db, env });
+    try {
+      assert.notEqual(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), 0);
+      const receipt = h.receipt("accessdecision");
+      assert.deepEqual([receipt.status, receipt.code, receipt.decision], ["failed", "m4.writerLost",
+        { revision: "8", recorder: "operator-b", authorization: "00000000-0000-4000-8000-000000000002" }], "a lost lock after the commit still names the decision");
+    } finally { cleanup(h); }
+  }
   // Every refusal the store gives is the run's refusal, with no decision bound.
   for (const code of ["decision", "decisionAuthorization", "decisionOperator", "decisionSigner", "decisionValue"] as const) {
     const db = { ...fakeDb(), decisionOutcome: { kind: "refused", code } as RecordOutcome };

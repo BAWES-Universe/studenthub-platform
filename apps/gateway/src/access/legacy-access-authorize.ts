@@ -51,6 +51,13 @@ export async function handleLegacyAuthorize(req: IncomingMessage, access: Access
     return show(req.method === "POST" ? 403 : 200,
       `<p>Recording a decision needs a sign-in from the last five minutes, so StudentHub knows it is you.</p><p>${again}</p>`);
   }
+  // A sign-in stamped up to a minute ahead of this server's clock is clock skew, not a stale sign-in. The database
+  // accepts no future auth_time, so offer no form until the clock catches up: a short wait, never "sign in again".
+  if (at > now()) {
+    if (req.method === "POST") req.resume();
+    return show(req.method === "POST" ? 409 : 200,
+      `<p role="status">Your sign-in is a few seconds ahead of StudentHub's clock. Wait ${at - now()} seconds, then reload this page.</p>`);
+  }
   // The operator organization this caller is an admin of: the request is bound to it, and the importer runs with it
   // (M4_OPERATOR_ORG_ID), so the authorization and the run name the same organization. None: no form is offered.
   const operatorOrgIds = access.operatorOrgIds ?? DEFAULT_OPERATOR_ORG_IDS;
