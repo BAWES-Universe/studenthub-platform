@@ -10,6 +10,7 @@ import { createBankResultsHttp, type BankResultsHttp } from "../billing/bank-res
 import { createFinanceContractsHttp, type FinanceContractsHttp } from "../billing/finance-contracts-http.js";
 import { createFinanceSettledHttp, type FinanceSettledHttp } from "../billing/finance-settled-http.js";
 import { createFinanceTransfersHttp, type FinanceTransfersHttp } from "../billing/finance-transfers-http.js";
+import { BANK_FILE_DEBIT_ACCOUNT_ENV, createFinanceBankFileWritesHttp, type FinanceBankFileWritesHttp } from "../billing/finance-bank-file-writes-http.js";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
 import { transferInvoiceReadDecision, transferInvoiceVoidDecision } from "../../../../packages/billing/src/transfer-invoice-access.js";
 import { createInvoicesHttp, type InvoicesHttp } from "../billing/invoices-http.js";
@@ -26,7 +27,7 @@ type Access = ReturnType<typeof wireAccess>["services"];
  * AUB/KFH files are checked). BILLING_BANK_INFO (JSON) adds the bank block to unpaid invoices. StudentHub's finance users
  * void invoices with credit notes (F4.7) through same-origin posts from the gateway origin. All share one pool.
  */
-export function wireBilling(settings: WiringSettings, access: Access, env: Readonly<Record<string, string | undefined>>): Wired<{ readonly invoices: InvoicesHttp; readonly payHistory: PayHistoryHttp; readonly bankResults: BankResultsHttp; readonly financeTransfers: FinanceTransfersHttp; readonly financeSettled: FinanceSettledHttp; readonly financeContracts: FinanceContractsHttp; readonly financeGenerate: FinanceGenerateHttp }> {
+export function wireBilling(settings: WiringSettings, access: Access, env: Readonly<Record<string, string | undefined>>): Wired<{ readonly invoices: InvoicesHttp; readonly payHistory: PayHistoryHttp; readonly bankResults: BankResultsHttp; readonly financeTransfers: FinanceTransfersHttp; readonly financeSettled: FinanceSettledHttp; readonly financeContracts: FinanceContractsHttp; readonly financeGenerate: FinanceGenerateHttp; readonly financeBankFileWrites: FinanceBankFileWritesHttp }> {
   const bank = invoiceBankInfo(env.BILLING_BANK_INFO);
   const pool = new pg.Pool({ connectionString: settings.databaseUrl });
   const reads = new PostgresTransferInvoiceReads({ pool,
@@ -54,6 +55,7 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
   };
   // A-18 Staff Generate: the same gate and settle rule, checked again by the pay lines and generation stores on their
   // own transactions; each request rebuilds the batch for its own actor from rows the generation transaction locks.
+  const bankFiles = new PostgresBankFileBatchStore(pool, fileGate, voidDecision);
   const generation = new PostgresFinanceGeneration(pool, fileGate, voidDecision, validatePayLine);
   const rebuildFor = (actor: string) => lockedStaffRebuild(actor, (client: pg.PoolClient) => new PostgresLockedGenerationReads(client));
   return {
@@ -64,9 +66,13 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
         // Off until native AUB/KFH result files are checked (see bank-results-http.ts); only the exact value "on" enables it.
         applyEnabled: env.BILLING_BANK_RESULTS_APPLY === "on" }),
       // A-18: StudentHub finance's transfers, behind the same central gate and per-company settle rule as the bank result files.
-      // A-19 reads the prepared bank file manifests through the same gate and rule; nothing here writes them.
+      // A-19 reads the prepared bank file manifests through the same gate and rule.
       financeTransfers: createFinanceTransfersHttp({ sessions: access.loginStore.sessions, reads: new PostgresFinanceTransferReads(pool, fileGate, voidDecision),
-        bankFiles: new PostgresBankFileBatchStore(pool, fileGate, voidDecision) }),
+        bankFiles }),
+      // A-19 writes through the same store, which decides access again and renders with the canonical approved formats
+      // only (none yet, so every facts freeze and download holds). The debit account is the deploy's secret alone.
+      financeBankFileWrites: createFinanceBankFileWritesHttp({ sessions: access.loginStore.sessions, store: bankFiles, origin,
+        debitAccount: () => env[BANK_FILE_DEBIT_ACCOUNT_ENV] }),
       // A-20: StudentHub finance's invoices and balances across companies, behind the same gate and rule as A-18.
       financeSettled: createFinanceSettledHttp({ sessions: access.loginStore.sessions, reads: new PostgresFinanceSettledReads(pool, fileGate, voidDecision) }),
       // A-17: StudentHub finance's contracts across companies, read only, company projection; same gate and rule as A-18.
