@@ -1862,12 +1862,23 @@ function spawnSleeper() {
   }
   return sleeper;
 }
+/**
+ * A self-check the stop handler cancels (it kills the check's sleeper, so the check sees an unexpected state) is the
+ * stop itself, not a failure: its sleeper is reaped, then Stopped propagates. Any other rejection is the check's own.
+ */
+async function cancellable(check) {
+  try { return await check(spawnSleeper); } catch (error) {
+    if (!pending.stopping) throw error;
+    for (let i = 0; i < 200 && pending.sleepers.size; i++) await sleep(25);
+    throw new Stopped("the harness is stopping (a quiesce self-check was cancelled)");
+  }
+}
 async function quiesceSelfChecks() {
   checkpoint();
-  const seen = await checkQuiesceDeadline(spawnSleeper);
+  const seen = await cancellable(checkQuiesceDeadline);
   process.stdout.write(`CONTROL quiesceGroup past its deadline: settled in ${seen.settledMs} ms, ${seen.signals} signal sent (the first stop), none after\n`);
   checkpoint();
-  const near = await checkQuiesceResumeNearDeadline(spawnSleeper);
+  const near = await cancellable(checkQuiesceResumeNearDeadline);
   process.stdout.write(`CONTROL quiesceGroup near its deadline: no resume it could not stop again in time, the group left stopped (${near.states.join(", ")})\n`);
   // Each check killed its sleeper; it is reaped (its exit seen) before the harness goes on.
   for (let i = 0; i < 200 && pending.sleepers.size; i++) await sleep(25);
@@ -1908,6 +1919,8 @@ async function exitBeforeCloseControl() {
     const control = { deadlineMs: 10_000, probeDelayMs: 1_500, signals: [], kills: [] };
     pending.quiesceControl = control;
     let exitAt, result, outside;
+    // A stop that came after the first child's exit (while its pipes were still open) starts no second child.
+    checkpoint();
     try {
       const running = suiteChild(newRun(), child(12_000, 60_000), env, 500, false, (at) => { exitAt = at; });
       // The child is still unreaped (stopped by the quiesce), so its pid is still its own.
