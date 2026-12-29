@@ -70,19 +70,37 @@ export class PostgresLateHoursDispositions {
       || (input.kind === "paid" ? !input.lineId : input.kind !== "waived" || typeof input.reason !== "string" || !input.reason.trim() || input.reason.length > 500)) {
       return { kind: "refused", code: "invalid_input" };
     }
+    try { return await this.#decide(actorId, companyId, input); }
+    catch (error) {
+      // The command lock makes this unreachable; should a command id still meet its unique index, it is a conflict, not an outage.
+      const e = error as { code?: string; constraint?: string };
+      if (e.code === "23505" && e.constraint === "pay_late_hours_dispositions_command_id_key") return { kind: "refused", code: "command_conflict" };
+      throw error;
+    }
+  }
+
+  async #decide(actorId: string, companyId: string, input: { readonly rootId: string; readonly command: string } &
+    ({ readonly kind: "paid"; readonly lineId: string } | { readonly kind: "waived"; readonly reason: string })): Promise<LateHoursDecision> {
     return this.#transaction(async (c): Promise<LateHoursDecision> => {
       if (!await this.#policy(c, actorId, companyId)) return { kind: "refused", code: "not_found" };
-      // One decision at a time per lineage; a replay is answered from the stored row.
-      await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 563))", [input.rootId]);
-      const replay = (await c.query<{ root_id: string; kind: "paid" | "waived"; decided_by: string }>(
-        "SELECT root_id, kind, decided_by FROM pay_late_hours_dispositions WHERE command_id = $1", [input.command])).rows[0];
+      // One use of a command id at a time, then one decision at a time per lineage (the lock generation's root
+      // reservation also takes, migration 0563). A replay is answered from the stored row, and only when it is the
+      // same decision in every detail.
+      await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5631))", [input.command]);
+      await c.query("SELECT pay_late_hours_lineage_lock($1::text)", [input.rootId]);
+      const replay = (await c.query<{ root_id: string; kind: "paid" | "waived"; decided_by: string; paid_line_id: string | null; reason: string | null }>(
+        "SELECT root_id, kind, decided_by, paid_line_id, reason FROM pay_late_hours_dispositions WHERE command_id = $1", [input.command])).rows[0];
       if (replay) return replay.root_id === input.rootId && replay.decided_by === actorId && replay.kind === input.kind
+        && replay.paid_line_id === (input.kind === "paid" ? input.lineId : null) && replay.reason === (input.kind === "waived" ? input.reason.trim() : null)
         ? { kind: "decided", rootId: replay.root_id, disposition: replay.kind } : { kind: "refused", code: "command_conflict" };
       const late = (await lateHoursOf(c, companyId, input.rootId))[0];
       if (!late) return { kind: "refused", code: "not_late" };
       if (input.kind === "paid") {
+        // The line and its transfer are held FOR SHARE until COMMIT: an edit or a cancel waits, then meets the
+        // disposition (migration 0563 keeps a paying line's amounts and its transfer). A line that pays nothing pays nothing.
         const ok = (await c.query(`SELECT 1 FROM pay_transfer_lines l JOIN pay_transfers t ON t.id = l.transfer_id
-          WHERE l.id = $1 AND l.person_id = $2 AND t.company_id = $3 AND NOT t.deleted AND NOT EXISTS (SELECT 1 FROM pay_generation_claims g WHERE g.line_id = l.id)`,
+          WHERE l.id = $1 AND l.person_id = $2 AND t.company_id = $3 AND NOT t.deleted AND t.status <> 'cancelled' AND l.candidate_total > 0
+            AND NOT EXISTS (SELECT 1 FROM pay_generation_claims g WHERE g.line_id = l.id) FOR SHARE OF l, t`,
         [input.lineId, late.personId, companyId])).rowCount;
         if (!ok) return { kind: "refused", code: "invalid_line" };
       }

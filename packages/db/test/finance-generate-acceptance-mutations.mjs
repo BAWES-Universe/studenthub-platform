@@ -29,6 +29,8 @@ const mutations = [
   ["list late hours without the write rule", "GENERATE_ACCEPT_LATE_HOURS", late, "await this.#policy(c, actorId, companyId) ? lateHoursOf(c, companyId) : null", "lateHoursOf(c, companyId)"],
   ["record late hours without the write rule", "GENERATE_ACCEPT_LATE_HOURS", late, "if (!await this.#policy(c, actorId, companyId))", "if (false)"],
   ["accept a cross-site late hours post", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, "if (post && (!service.origin || !sameOrigin(req, service.origin)))", "if (false)"],
+  ["show a settled lineage's hold without saying why", "GENERATE_ACCEPT_LATE_HOURS", http, "settled_late_hours_in_period: ", "settled_late_hours_unexplained: "],
+  ["generate a lineage Finance already settled", "GENERATE_ACCEPT_LATE_HOURS", rebuild, '...settled.map(key => ({ key, reason: "settled_late_hours_in_period" })),', ""],
   ["refuse a resent late hours form", "GENERATE_ACCEPT_LATE_HOURS", late, "replay.root_id === input.rootId && replay.decided_by === actorId", "false"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",

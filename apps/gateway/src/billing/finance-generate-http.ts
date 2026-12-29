@@ -77,6 +77,7 @@ const BLOCKED: Readonly<Record<string, string>> = {
   finalized_lineage_unresolved: "Hours already paid can no longer be found in Work.",
   ambiguous_company: "These hours belong to more than one company.",
   late_hours_after_generation: "Hours were approved in this period after it was generated, and no line pays them. Record each one on the late hours page first.",
+  settled_late_hours_in_period: "Some of these hours were recorded as late hours and are already paid by a line Finance added, or waived. They can't be paid again.",
   undecided_hours_in_period: "Some of this person's hours in the period are still waiting for a decision or still running. Approve or reject them first.",
   month_confirmation_port_required: "These hours have no confirmation.",
   month_unconfirmed_or_changed: "These hours changed since they were confirmed.",

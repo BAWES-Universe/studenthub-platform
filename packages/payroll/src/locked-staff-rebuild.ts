@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { resolveEffectiveRate } from "../../pay-contracts/src/resolution.js";
 import type { PayContract } from "../../pay-contracts/src/types.js";
 import type { PayableInput, PayableLineage, PayableWorkSource } from "../../work/src/payable.js";
-import type { FinalizedRoot, LineClaim, Period } from "./generation.js";
+import { acknowledgedWorkBasis, type FinalizedRoot, type LineClaim, type Period } from "./generation.js";
 import type { GenerationValuationPort, ValuedGenerationBatch } from "./generation-valuation.js";
 import { buildScopedStaffGeneration } from "./staff-generation.js";
 
@@ -16,7 +16,10 @@ export interface LockedStaffReads {
   payableInputs(orgId: string, period: Period): Promise<readonly PayableInput[]>;
   lineage(rootIds: readonly string[]): Promise<readonly PayableLineage[]>;
   claims(personIds: readonly string[]): Promise<readonly LineClaim[]>;
-  finalizedRoots(rootIds: readonly string[]): Promise<readonly FinalizedRoot[]>;
+  /** Paid history: these roots wherever paid, and these people's paid roots at this company whatever their sessions are now. */
+  finalizedRoots(rootIds: readonly string[], personIds: readonly string[], companyId: string): Promise<readonly FinalizedRoot[]>;
+  /** Of these roots, the ones Finance has settled as late hours. */
+  settledRoots(rootIds: readonly string[]): Promise<readonly string[]>;
   legacyPayOverlaps(personIds: readonly string[], period: Period): Promise<readonly string[]>;
   /** Approved hours behind an earlier claim of the company that no line pays and Finance has not settled. */
   lateHours(companyId: string): Promise<readonly { readonly personId: string; readonly contractId: string; readonly period: Period; readonly rootId: string }[]>;
@@ -27,6 +30,10 @@ export type LockedStaffBatch = Omit<ValuedGenerationBatch, "adjustmentReviews"> 
 
 const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
+const lineRoots = (line: { readonly calculation: unknown }): string[] => {
+  const roots = (line.calculation as { provenance?: { roots?: unknown } }).provenance?.roots;
+  return Array.isArray(roots) ? roots.filter((r): r is string => typeof r === "string") : [];
+};
 
 /** A contract's whole rate-bearing state; any change gives a new revision, so a preview can't commit stale rates. */
 function contractRevision(c: PayContract, currencyCode: string): string {
@@ -49,10 +56,14 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
     const inputs = await reads.payableInputs(orgId, period);
     const people = sorted(inputs.map(i => i.personId));
     const roots = sorted(inputs.flatMap(i => i.sessions.map(s => s.lineageRootId)));
-    // Claims and finalized roots are this generation's own people and roots: F2 matches claims
-    // exactly and blocks any finalized root a session carries, so other people's history can't change the batch.
+    // Claims are this generation's own people: F2 matches them exactly. Paid history is complete for them at this
+    // company (F2's contract), so a paid root whose session was since rejected, discarded or moved still reaches
+    // the planner, which reviews it when its Work changed from what the paying line acknowledged.
     const claims = await reads.claims(people);
-    const finalizedRoots = await reads.finalizedRoots(roots);
+    const finalizedRoots = await reads.finalizedRoots(roots, people, orgId);
+    // Lineages Finance settled as late hours are paid already; one that reappears (say, corrected into this period)
+    // holds the batch, and reservation refuses it too.
+    const settled = await reads.settledRoots(roots);
     const legacy = await reads.legacyPayOverlaps(people, period);
     // Hours approved after an earlier generation of any period of this company: no run may go ahead until Finance
     // has recorded what became of each (paid by a line it added, or waived), so none is left unpaid unseen.
@@ -91,13 +102,25 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
       .filter(i => inputs.some(o => o.personId === i.personId && o.payContractId === i.payContractId && o.sessions.length > 0))
       .map(i => JSON.stringify([i.personId, i.payContractId, period.start, period.end])));
     const extra = [
+      ...settled.map(key => ({ key, reason: "settled_late_hours_in_period" })),
       ...undecided.map(key => ({ key, reason: "undecided_hours_in_period" })),
       ...sorted(late.map(l => JSON.stringify([l.personId, l.contractId, l.period.start, l.period.end]))).map(key => ({ key, reason: "late_hours_after_generation" })),
       // Imported legacy pay is not in pay_transfer_lines, so F2's claims can't see it.
       ...legacy.filter(p => inputs.some(i => i.personId === p && i.sessions.length > 0)).map(p => ({ key: p, reason: "legacy_pay_overlaps_period" })),
       ...batch.adjustmentReviews.map(r => ({ key: r.finalized.rootId, reason: "finalized_lineage_adjustment_review" })),
     ];
-    return Object.freeze({ ...batch, blocked: [...batch.blocked, ...extra], adjustmentReviews: [] as never[],
-      revision: extra.length ? hash(["f2-staff-locked-v1", batch.revision, extra]) : batch.revision });
+    // Each line records the Work state it acknowledges for each root it pays, so a later run reviews only what changed.
+    const lineage = new Map((await reads.lineage(sorted(batch.lines.flatMap(lineRoots)))).map(l => [l.rootId, l]));
+    const lines = batch.lines.map(line => {
+      const acknowledgedWork = lineRoots(line).map(rootId => {
+        const current = lineage.get(rootId);
+        if (!current) throw Error("generation_lineage_unavailable");
+        return { rootId, ...acknowledgedWorkBasis(current) };
+      });
+      const calculation = line.calculation as { provenance?: Record<string, unknown> };
+      return { ...line, calculation: { ...line.calculation, provenance: { ...calculation.provenance, acknowledgedWork } } };
+    });
+    return Object.freeze({ ...batch, lines, blocked: [...batch.blocked, ...extra], adjustmentReviews: [] as never[],
+      revision: hash(["f2-staff-locked-v2", batch.revision, lines.map(l => (l.calculation as { provenance: unknown }).provenance), extra]) });
   };
 }
