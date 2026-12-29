@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { before, test, type TestContext } from "node:test";
-import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
+import { main, OWNER_REPORT_REQUIRED_MIGRATION, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // Synthetic journeys for `m4 ownerreport` (legacy access, before-enable item 5): which imported companies and
@@ -188,7 +188,7 @@ test("OWNER_REPORT_REFUSED the report is refused on a target that is not the sta
   await w.company("301");
   const other = await w.run({ M4_TARGET_ID: randomUUID() });
   assert.deepEqual([other.exit, other.receipt.status, other.receipt.code, other.receipt.owners], [2, "refused", "target", undefined], "another target is refused");
-  await w.sql("DELETE FROM schema_migrations WHERE version = '0415_legacy_access_offer_expiry'");
+  await w.sql("DELETE FROM schema_migrations WHERE version = $1", OWNER_REPORT_REQUIRED_MIGRATION);
   const schema = await w.run();
   assert.deepEqual([schema.exit, schema.receipt.status, schema.receipt.code, schema.receipt.owners], [2, "refused", "schema", undefined], "a target without the access schema is refused");
 });
