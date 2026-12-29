@@ -19,6 +19,9 @@ The journeys use synthetic data on an isolated PostgreSQL database. They exercis
 | `OFFERS_SERIAL` | Concurrent accounts with the same verified address and double-clicked accepts serialize. A wider existing grant is preserved. When a parent grant already covers a child, the child’s direct grant stays unchanged. |
 | `OFFERS_LOCKS` | Two orphan inserts fail. Removing the pointer of a live offer fails. A pause, removal of a store and deletion of an organization block grants. |
 | `OFFERS_RESTART` | A terminated writer between two pointer inserts leaves no partial state. A new invocation recovers both records. A concurrent withdrawal prevents a claim. |
+| `OFFERS_RECORDER` | Migration 0416: a decision row comes only from a one-time authorization. Issuing one needs a sign-in from the last five minutes (on the database clock, never in the future), an operator admin with an OIDC-verified current address, the import target and, for D3, the exact latest D1 and its value, signed by someone other than the D1's recorder. Recording refuses a missing, unknown, expired, used or replayed token, a mismatched decision, value, desk link or Linear id, another target, another operator organization and an admin grant removed before or during the recording transaction. Of two racing runs on one token, one records. The authorization rows never change except to be used once. The insert trigger repeats every check for a row written past the CLI, and the reader treats a same-person sign-off as no terms. Revision 11 is later than revision 9. |
+
+`postgres-legacy-access-authorize.test.ts` runs the real gateway and login runtime over PostgreSQL. A session without a fresh sign-in is offered `Sign in again`, whose link asks the issuer for `max_age=300`; its post issues nothing. `fresh=1` is accepted only for the authorize page. A fresh operator admin session gets one token per decision, shown once and never cached, with only its hash stored and bound to that sign-in's principal and `auth_time`. A cross-origin post, an extra field, a wrong value or a desk link outside #393 issues nothing. A staff member who may open the access pages gets no token, and the D1's recorder cannot authorize its sign-off. `login-application.test.ts` runs the fresh sign-in conformance scenarios (a missing, stale or future `auth_time` is refused).
 
 `postgres-legacy-access-http.test.ts` exercises the gateway on loopback with real PostgreSQL sessions and HTML forms. It checks cross-account access, the second accept, a signed staff assignment, changed target, replay, events and staff-only evidence. OIDC facts are synthetic. No external identity provider is contacted.
 
@@ -31,7 +34,7 @@ Use Node 22.6 or later and PostgreSQL 17. Point `DATABASE_URL` and `TEST_DISPOSA
 ```sh
 node --test dist/tools/legacy-import/test/m4-{access-offers,cli,dispose,run}.test.js
 node --test dist/apps/gateway/test/legacy-access-{offers,review}.test.js dist/packages/db/test/legacy-email.test.js
-node --test --test-concurrency=1 dist/packages/db/test/postgres-import-m4-access-offers.test.js dist/packages/db/test/postgres-legacy-access-http.test.js
+node --test --test-concurrency=1 dist/packages/db/test/postgres-import-m4-access-offers.test.js dist/packages/db/test/postgres-legacy-access-{http,authorize}.test.js
 node apps/gateway/test/legacy-access-mutations.mjs
 node packages/db/test/import-m4-access-offers-mutations.mjs
 ```
@@ -41,5 +44,7 @@ Run each mutation harness alone in its build directory. The database harness req
 ## Operational limits
 
 The source schema was checked against the public PHP migrations and data map. No live mirror was queried. The manager migration [defines no soft-delete or status field](https://github.com/BAWES-Universe/studenthub/blob/55119d36b87b9255eec51ecb865398c04bccbda0/console/migrations/m240422_190025_manager.php#L21-L38). Verify the cutover schema against that assumption before rehearsal.
+
+The recorder is built with `ACCESS_DECISIONS_ENABLED` still pinned `false`, so no target can record a decision. Enabling it is a separate change with two preconditions. First, the active issuer must be shown on staging to return `auth_time` when asked for `max_age`; without it no session is fresh, and the page only offers a new sign-in. Second, D3 needs two operator admins, and the default operator organization `root` allows exactly one admin grant (`one_root_admin_grant`). The operator organization for decisions must be settled before enablement.
 
 The effective policy remains staff-only while any approval is missing. Even staff cannot assign until D2 is explicitly recorded and D3 matches the current D1 revision. Rehearsal must use an accepted write. Contact promotion does not activate access. A held assignment needs operator investigation. The existing disposition command cannot waive it. The importer refuses a changed digest key to preserve the meaning of existing HMACs. Rotating keys would require a separately reviewed migration.

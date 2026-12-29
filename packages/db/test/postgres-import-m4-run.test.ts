@@ -137,6 +137,8 @@ test("a write target is schema-ready only once migration 0656 is recorded and th
     await old.query("INSERT INTO schema_migrations VALUES ('0414_legacy_access_pointer_only')");
     assert.equal(await older.accessReady(), false, "0414 without the offer expiry (0415) is insufficient");
     await old.query("INSERT INTO schema_migrations VALUES ('0415_legacy_access_offer_expiry')");
+    assert.equal(await older.accessReady(), false, "0415 without the decision recorder (0416) is insufficient");
+    await old.query("INSERT INTO schema_migrations VALUES ('0416_legacy_access_decision_recorder')");
     assert.equal(await older.accessReady(), false, "a migration entry without its tables is insufficient");
   } finally {
     await older.close();

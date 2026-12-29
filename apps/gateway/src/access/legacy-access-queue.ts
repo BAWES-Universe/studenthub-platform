@@ -6,10 +6,13 @@ import {
   accessLayout, escapeHtml as e, legacyAccessEffect, readForm, ROLE_NAMES, SCOPE_NAMES, sessionCookie,
   type AccessPageWriter, type AccessPorts,
 } from "./admin-access.js";
+import { AUTHORIZE_PATH, handleLegacyAuthorize, type LegacyDecisionPorts } from "./legacy-access-authorize.js";
 
 export interface LegacyReviewPorts {
   readonly reads: Pick<PostgresLegacyAccessReview, "list">;
   readonly writes?: ReturnType<typeof legacyReviewWrites>;
+  /** The decision authorize page (migration 0416). Absent: the page is not answered. */
+  readonly decisions?: LegacyDecisionPorts;
 }
 
 const queue = "/admin/access/legacy";
@@ -102,12 +105,23 @@ export async function handleLegacyReview(req: IncomingMessage, res: ServerRespon
   const url = new URL(req.url ?? "/", "http://gateway.invalid");
   const path = url.pathname;
   const id = detail.exec(path)?.[1];
+  const authorize = path === AUTHORIZE_PATH;
   const confirm = path === queue + "/confirm";
   const post = req.method === "POST" && (confirm || path === queue + "/preview") && !url.search;
-  if (!post && (req.method !== "GET" || (!id && path !== queue && path !== history))) return false;
+  if (!authorize && !post && (req.method !== "GET" || (!id && path !== queue && path !== history))) return false;
   const session = sessionCookie(req.headers.cookie);
   const caller = session && (await access.sessions.get(session))?.personId;
   if (!caller || !mayOpenAccessAdmin(await access.reads.callerGrants(caller), access.operatorOrgIds)) return false;
+  if (authorize) {
+    try {
+      const page = await handleLegacyAuthorize(req, access, ports.decisions, origin, caller);
+      if (!page) return false;
+      write(page.status, "Authorize an access decision", page.body);
+    } catch {
+      write(503, "Authorize an access decision", accessLayout(`<h1>Authorize an access decision</h1><p>We couldn’t authorize the decision. Please try again.</p>`, "access"));
+    }
+    return true;
+  }
   const show = (code: number, body: string) => {
     write(code, "Imported access", accessLayout(`<h1>Imported access</h1>${body}`, "access"));
     return true;
