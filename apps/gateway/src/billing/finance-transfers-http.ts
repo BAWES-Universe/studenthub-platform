@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
-import { FINANCE_TRANSFER_STATUSES, type BankFileManifestSummaryPage, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage, type WrongHourlyPage } from "@studenthub/db/billing";
+import { FINANCE_TRANSFER_STATUSES, LEGACY_TRANSFER_STATUSES, type BankFileManifestSummaryPage, type FinanceLegacyTransferDetail, type FinanceLegacyTransferPage, type LegacyTransferStatus, type CompanyTransferStatus, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage, type WrongHourlyPage } from "@studenthub/db/billing";
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { sessionCookie } from "../recruit/http-common.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
@@ -15,6 +15,11 @@ import { TRANSFER_STATUS_NAME, transferStatus } from "./invoices-http.js";
  * GET /finance/transfers/<id> shows the transfer and each line: person, store, what the person is paid, what
  * the company is billed, and whether the line is paid, with a link to the transfer's bank result record.
  *
+ * GET /finance/transfers/earlier lists the transfers imported from the old system (the M-5 legacy pay history), with
+ * legacy's own status and totals, newest period first, 100 a page, optionally of one legacy status; GET
+ * /finance/transfers/earlier/<legacy id> shows one with its sub-companies and every line. Nothing on them is actionable:
+ * no bank file, bank result, invoice or settlement acts on an earlier transfer.
+ *
  * Only StudentHub's own finance users reach these pages (the same central gate as the bank result files, and
  * the same per-company rule as settling a transfer). Everyone else, a company's own finance users included,
  * gets not found, and a transfer outside the reader's companies reads exactly like a missing one.
@@ -26,6 +31,11 @@ export interface FinanceTransferReads {
   /** Transfers with wrong hourly; optional so a read port without it leaves that page unavailable. */
   wrongHourly?(principalId: string, filter: { status?: CompanyTransferStatus; page?: number }): Promise<WrongHourlyPage | null>;
 }
+/** The transfers imported from the old system, read through the same gate and per-company rule. */
+export interface FinanceLegacyTransferReads {
+  list(principalId: string, filter: { status?: LegacyTransferStatus; page?: number }): Promise<FinanceLegacyTransferPage | null>;
+  transfer(principalId: string, legacyTransferId: string): Promise<FinanceLegacyTransferDetail | null>;
+}
 export interface FinanceTransfersHttp {
   viewer(sessionId: string | undefined): Promise<string | undefined>;
   list(viewer: string, filter: { status?: CompanyTransferStatus; page: number }): Promise<FinanceTransferPage | null>;
@@ -34,17 +44,23 @@ export interface FinanceTransfersHttp {
   manifests(viewer: string, transferId: string, after: string | undefined): Promise<BankFileManifestSummaryPage | null>;
   /** Transfers with wrong hourly as Finance's page shows them; null when not the viewer's; undefined when not wired. */
   wrongHourly(viewer: string, filter: { status?: CompanyTransferStatus; page: number }): Promise<WrongHourlyPage | null | undefined>;
+  /** Earlier transfers as Finance's page shows them; null when not the viewer's; undefined when not wired. */
+  earlier(viewer: string, filter: { status?: LegacyTransferStatus; page: number }): Promise<FinanceLegacyTransferPage | null | undefined>;
+  /** One earlier transfer; null when missing or not the viewer's; undefined when not wired. */
+  earlierTransfer(viewer: string, legacyTransferId: string): Promise<FinanceLegacyTransferDetail | null | undefined>;
 }
 /** The A-19 store's read the bank files page uses; the store itself decides access again. */
 export interface BankFileManifestReads { summaries(principalId: string, transferId: string, after?: string): Promise<BankFileManifestSummaryPage | null> }
 
-export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore, "get">; reads: FinanceTransferReads; bankFiles?: BankFileManifestReads }): FinanceTransfersHttp {
+export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore, "get">; reads: FinanceTransferReads; bankFiles?: BankFileManifestReads; legacy?: FinanceLegacyTransferReads }): FinanceTransfersHttp {
   return {
     async viewer(sessionId) { return sessionId ? (await ports.sessions.get(sessionId))?.personId : undefined; },
     list: (viewer, filter) => ports.reads.list(viewer, filter),
     transfer: (viewer, id) => ports.reads.transfer(viewer, id),
     manifests: async (viewer, id, after) => ports.bankFiles ? ports.bankFiles.summaries(viewer, id, after) : null,
     wrongHourly: async (viewer, filter) => ports.reads.wrongHourly ? ports.reads.wrongHourly(viewer, filter) : undefined,
+    earlier: async (viewer, filter) => ports.legacy ? ports.legacy.list(viewer, filter) : undefined,
+    earlierTransfer: async (viewer, id) => ports.legacy ? ports.legacy.transfer(viewer, id) : undefined,
   };
 }
 
@@ -58,6 +74,18 @@ export function filterOf(query: URLSearchParams): { status?: CompanyTransferStat
   return { page: rawPage === null ? 1 : Number(rawPage), ...(rawStatus === null ? {} : { status: rawStatus as CompanyTransferStatus }) };
 }
 
+/** `page` absent is 1 and `status` absent is every legacy status; any other parameter, or a value outside these, is undefined. */
+export function earlierFilterOf(query: URLSearchParams): { status?: LegacyTransferStatus; page: number } | undefined {
+  const keys = [...query.keys()];
+  if (new Set(keys).size !== keys.length || keys.some((k) => k !== "page" && k !== "status")) return undefined;
+  const rawPage = query.get("page"), rawStatus = query.get("status");
+  if (rawPage !== null && !/^[1-9][0-9]{0,5}$/.test(rawPage)) return undefined;
+  if (rawStatus !== null && !LEGACY_TRANSFER_STATUSES.includes(rawStatus as LegacyTransferStatus)) return undefined;
+  return { page: rawPage === null ? 1 : Number(rawPage), ...(rawStatus === null ? {} : { status: rawStatus as LegacyTransferStatus }) };
+}
+
+export const FINANCE_EARLIER_TRANSFERS_PATH = `${FINANCE_TRANSFERS_PATH}/earlier`;
+const EARLIER_DETAIL = /^\/finance\/transfers\/earlier\/([1-9][0-9]{0,18})$/;
 const DETAIL = /^\/finance\/transfers\/([^/]+)$/;
 const LINE_DETAIL = /^\/finance\/transfers\/([^/]+)\/lines\/([^/]+)$/;
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -70,6 +98,42 @@ const listHref = (filter: { status?: CompanyTransferStatus; page: number }) => {
   return s ? `${FINANCE_TRANSFERS_PATH}?${s}` : FINANCE_TRANSFERS_PATH;
 };
 
+/** Legacy's own transfer statuses, in the words the native list uses for the same states. */
+const LEGACY_STATUS_NAME: Readonly<Record<LegacyTransferStatus, string>> = { locked: TRANSFER_STATUS_NAME.locked, payment_sent: TRANSFER_STATUS_NAME.payment_sent,
+  distributing: TRANSFER_STATUS_NAME.distributing, complete: TRANSFER_STATUS_NAME.complete };
+const earlierHref = (filter: { status?: LegacyTransferStatus; page: number }) => {
+  const q = new URLSearchParams();
+  if (filter.status) q.set("status", filter.status);
+  if (filter.page > 1) q.set("page", String(filter.page));
+  const s = q.toString();
+  return s ? `${FINANCE_EARLIER_TRANSFERS_PATH}?${s}` : FINANCE_EARLIER_TRANSFERS_PATH;
+};
+const earlierDetailHref = (id: string) => `${FINANCE_EARLIER_TRANSFERS_PATH}/${encodeURIComponent(id)}`;
+const FROM_OLD_SYSTEM = "Imported from the old system as it recorded them. They are read only: no bank file, payment or invoice can be made from them here.";
+
+function earlierListHtml(result: FinanceLegacyTransferPage, status: LegacyTransferStatus | undefined): string {
+  const filters = [`<a href="${FINANCE_EARLIER_TRANSFERS_PATH}"${status ? "" : ' aria-current="page"'}>All</a>`,
+    ...LEGACY_TRANSFER_STATUSES.map((s) => `<a href="${esc(earlierHref({ status: s, page: 1 }))}"${status === s ? ' aria-current="page"' : ""}>${esc(LEGACY_STATUS_NAME[s])}</a>`)].join(" · ");
+  const rows = result.transfers.map((t) => `<tr><td><a href="${esc(earlierDetailHref(t.legacyTransferId))}">${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}</a></td>`
+    + `<td>${esc(t.companyName)}</td><td>${t.personCount}</td><td>${esc(t.currencyCode)} ${esc(t.companyTotal)}</td><td>${esc(LEGACY_STATUS_NAME[t.status])}</td></tr>`).join("");
+  const nav = [result.page > 1 ? `<a href="${esc(earlierHref({ ...(status ? { status } : {}), page: result.page - 1 }))}">Newer</a>` : "",
+    result.more ? `<a href="${esc(earlierHref({ ...(status ? { status } : {}), page: result.page + 1 }))}">Older</a>` : ""].filter(Boolean).join(" ");
+  return `<main><h1>Earlier transfers</h1><p>Salary transfers made before StudentHub moved to this system, newest period first. ${esc(FROM_OLD_SYSTEM)}</p><p>${filters}</p>${result.transfers.length
+    ? `<table><thead><tr><th>Period</th><th>Company</th><th>People</th><th>Amount</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`
+    : "<p>No earlier transfers here.</p>"}${nav ? `<p>${nav}</p>` : ""}<p><a href="${FINANCE_TRANSFERS_PATH}">Transfers</a></p></main>`;
+}
+
+function earlierDetailHtml(t: FinanceLegacyTransferDetail): string {
+  const rows = t.lines.map((l) => `<tr id="line-${esc(l.legacyLineId)}"><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(l.companyName)}</td>`
+    + `<td>${esc(t.currencyCode)} ${esc(l.candidateTotal)}</td><td>${esc(t.currencyCode)} ${esc(l.companyTotal)}</td><td>${l.paid ? "Paid" : "Not paid"}</td></tr>`).join("");
+  const children = t.children.length ? `<p>Split with ${t.children.map((c) => `${esc(c.companyName)} (${esc(LEGACY_STATUS_NAME[c.status])})`).join(", ")}.</p>` : "";
+  return `<main><h1>Earlier transfer</h1><p>${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}. ${esc(LEGACY_STATUS_NAME[t.status])}.</p>`
+    + `<p>Billed to the company: ${esc(t.currencyCode)} ${esc(t.companyTotal)}. Salaries for ${t.personCount} ${t.personCount === 1 ? "person" : "people"}: ${esc(t.currencyCode)} ${esc(t.candidateTotal)}, `
+    + `${t.lineCount} ${t.lineCount === 1 ? "line" : "lines"}.</p>${children}<p>${esc(FROM_OLD_SYSTEM)}</p>`
+    + (t.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Company</th><th>Salary</th><th>Billed</th><th>Paid</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>This transfer has no lines.</p>")
+    + `<p><a href="${FINANCE_EARLIER_TRANSFERS_PATH}">All earlier transfers</a></p></main>`;
+}
+
 function listHtml(result: FinanceTransferPage, status: CompanyTransferStatus | undefined): string {
   const filters = [`<a href="${FINANCE_TRANSFERS_PATH}"${status ? "" : ' aria-current="page"'}>All</a>`,
     ...FINANCE_TRANSFER_STATUSES.map((s) => `<a href="${esc(listHref({ status: s, page: 1 }))}"${status === s ? ' aria-current="page"' : ""}>${esc(TRANSFER_STATUS_NAME[s])}</a>`)].join(" · ");
@@ -79,7 +143,7 @@ function listHtml(result: FinanceTransferPage, status: CompanyTransferStatus | u
     result.more ? `<a href="${esc(listHref({ ...(status ? { status } : {}), page: result.page + 1 }))}">Older</a>` : ""].filter(Boolean).join(" ");
   return `<main><h1>Transfers</h1><p>Salary transfers of every company, newest period first.</p><p>${filters}</p>${result.transfers.length
     ? `<table><thead><tr><th>Period</th><th>Company</th><th>People</th><th>Amount</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`
-    : "<p>No transfers here.</p>"}${nav ? `<p>${nav}</p>` : ""}<p><a href="${BANK_RESULTS_PATH}">Bank result files</a></p></main>`;
+    : "<p>No transfers here.</p>"}${nav ? `<p>${nav}</p>` : ""}<p><a href="${FINANCE_EARLIER_TRANSFERS_PATH}">Earlier transfers (from the old system)</a> · <a href="${BANK_RESULTS_PATH}">Bank result files</a></p></main>`;
 }
 
 function detailHtml(t: FinanceTransferDetail): string {
@@ -120,16 +184,35 @@ const notFound = (req: IncomingMessage, res: ServerResponse) => reply(req, res, 
 
 export async function handleFinanceTransfers(req: IncomingMessage, res: ServerResponse, service: FinanceTransfersHttp | undefined): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://gateway.invalid"), path = url.pathname;
-  const list = path === FINANCE_TRANSFERS_PATH, detail = list ? null : DETAIL.exec(path);
-  const lineDetail = list || detail ? null : LINE_DETAIL.exec(path);
+  const earlierList = path === FINANCE_EARLIER_TRANSFERS_PATH, earlierDetail = EARLIER_DETAIL.exec(path);
+  const earlier = earlierList || earlierDetail !== null || path.startsWith(`${FINANCE_EARLIER_TRANSFERS_PATH}/`);
+  const list = path === FINANCE_TRANSFERS_PATH, detail = list || earlier ? null : DETAIL.exec(path);
+  const lineDetail = list || detail || earlier ? null : LINE_DETAIL.exec(path);
   if (!list && !detail && !lineDetail && !path.startsWith(`${FINANCE_TRANSFERS_PATH}/`)) return false;
   req.resume();
   try {
     if (!service) return reply(req, res, 503, "transfers_unavailable", "Transfers unavailable", "Transfers are not available right now.");
-    if (!list && !detail && !lineDetail) return notFound(req, res);
+    if (!list && !detail && !lineDetail && !earlierList && !earlierDetail) return notFound(req, res);
     if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
     const viewer = await service.viewer(sessionCookie(req.headers.cookie));
     if (!viewer) return reply(req, res, 401, "unauthorized", "Sign in", "Sign in to see transfers.");
+    if (earlierList) {
+      const filter = earlierFilterOf(url.searchParams);
+      if (!filter) return notFound(req, res);
+      const result = await service.earlier(viewer, filter);
+      if (result === undefined) return reply(req, res, 503, "transfers_unavailable", "Transfers unavailable", "Transfers are not available right now.");
+      if (!result) return notFound(req, res);
+      if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
+      writeHtml(res, 200, pageDocument("Earlier transfers", earlierListHtml(result, filter.status)), { "cache-control": "no-store" }); return true;
+    }
+    if (earlierDetail) {
+      if ([...url.searchParams.keys()].length) return notFound(req, res);
+      const result = await service.earlierTransfer(viewer, earlierDetail[1]!);
+      if (result === undefined) return reply(req, res, 503, "transfers_unavailable", "Transfers unavailable", "Transfers are not available right now.");
+      if (!result) return notFound(req, res);
+      if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
+      writeHtml(res, 200, pageDocument("Earlier transfer", earlierDetailHtml(result)), { "cache-control": "no-store" }); return true;
+    }
     if (list) {
       const filter = filterOf(url.searchParams);
       if (!filter) return notFound(req, res);

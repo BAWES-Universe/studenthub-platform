@@ -1430,12 +1430,22 @@
           "route": "/finance/wrong-hourly",
           "test": "apps/gateway/test/billing-finance-wrong-hourly-http.test.ts",
           "via": "handler"
+        },
+        {
+          "route": "/finance/transfers/earlier",
+          "test": "packages/db/test/postgres-finance-earlier-transfers-acceptance.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/finance/transfers/earlier/:id",
+          "test": "packages/db/test/postgres-finance-earlier-transfers-acceptance.test.ts",
+          "via": "gateway"
         }
       ],
       "gates": {
         "built": {
           "state": "done",
-          "evidence": "read-only Finance transfers list and detail with tests, proven by checkServed; PR #748 at 524c65d4. Transfers with wrong hourly (legacy suspicious-transfer-list) added read only at /finance/wrong-hourly"
+          "evidence": "read-only Finance transfers list and detail with tests, proven by checkServed; PR #748 at 524c65d4. Transfers with wrong hourly (legacy suspicious-transfer-list) added read only at /finance/wrong-hourly. Transfers imported from the old system (M-5 legacy pay history) added read only at /finance/transfers/earlier and /:id, acceptance suite postgres-finance-earlier-transfers-acceptance"
         },
         "verified": {
           "state": "open"
