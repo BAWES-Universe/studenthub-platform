@@ -3,6 +3,7 @@ import type pg from "pg";
 import type { PayContract } from "@studenthub/pay-contracts";
 import { PostgresWorkPayableSource, type WorkPayableInputRecord, type WorkPayableLineageRecord } from "../postgres-work-appeals.js";
 import { transactionFor } from "../postgres-pay-contract-store.js";
+import { lateHoursOf, type LateHours } from "./postgres-late-hours.js";
 
 /**
  * The reads behind the F2 locked rebuild (LockedGenerationRebuild), all on the
@@ -96,6 +97,12 @@ export class PostgresLockedGenerationReads {
       [sorted(personIds), period.start, period.end]);
     return rows.map(r => r.person_id);
   }
+
+  /**
+   * The company's late hours (postgres-late-hours.ts): approved hours behind an earlier claim that no line pays and
+   * Finance has not settled. Read as they stand, so hours that became late after any earlier lock are found here.
+   */
+  lateHours(companyId: string): Promise<readonly LateHours[]> { return lateHoursOf(this.#c, companyId); }
 
   /** The contracts, locked FOR UPDATE in id order (the contract editor's own lock), with their currency code. */
   async contracts(ids: readonly string[]): Promise<readonly LockedRateContract[]> {

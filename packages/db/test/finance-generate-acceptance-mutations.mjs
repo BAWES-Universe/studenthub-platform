@@ -11,6 +11,9 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const generation = new URL("../dist/payroll/postgres-finance-generation.js", import.meta.url);
 const reads = new URL("../dist/payroll/postgres-locked-generation-reads.js", import.meta.url);
 const http = built("apps/gateway/src/billing/finance-generate-http.js");
+const lateHttp = built("apps/gateway/src/billing/finance-late-hours-http.js");
+const late = new URL("../dist/payroll/postgres-late-hours.js", import.meta.url);
+const rebuild = built("packages/payroll/src/locked-staff-rebuild.js");
 const suite = fileURLToPath(built("packages/db/test/postgres-finance-generate-acceptance.test.js"));
 const mutations = [
   ["generate for a company outside the settle rule", "GENERATE_ACCEPT_DENIED", generation, "return decision(grants, companyId, after.slice(1));", "return true;"],
@@ -21,6 +24,12 @@ const mutations = [
   ["make a new draft each time the same form is sent", "GENERATE_ACCEPT_LOST_REPLY", generation, "const transferId = generationDraftId(actorId, command, companyId, periodStart, periodEnd);", "const transferId = globalThis.crypto.randomUUID();"],
   ["share one draft id between people", "GENERATE_ACCEPT_LOST_REPLY", generation, '"f2-generate-draft-v1", actorId, command,', '"f2-generate-draft-v1", command,'],
   ["show a changed preview as an outage", "GENERATE_ACCEPT_CHANGED", http, "generation_snapshot_changed: \"snapshot_changed\", ", ""],
+  ["generate past hours approved after their period was generated", "GENERATE_ACCEPT_LATE_HOURS", rebuild, "const late = await reads.lateHours(orgId);", "const late = [];"],
+  ["hold on late hours without pointing to them", "GENERATE_ACCEPT_LATE_HOURS", http, 'p.blocked.some((b) => b.reason === "late_hours_after_generation")', "false"],
+  ["list late hours without the write rule", "GENERATE_ACCEPT_LATE_HOURS", late, "await this.#policy(c, actorId, companyId) ? lateHoursOf(c, companyId) : null", "lateHoursOf(c, companyId)"],
+  ["record late hours without the write rule", "GENERATE_ACCEPT_LATE_HOURS", late, "if (!await this.#policy(c, actorId, companyId))", "if (false)"],
+  ["accept a cross-site late hours post", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, "if (post && (!service.origin || !sameOrigin(req, service.origin)))", "if (false)"],
+  ["refuse a resent late hours form", "GENERATE_ACCEPT_LATE_HOURS", late, "replay.root_id === input.rootId && replay.decided_by === actorId", "false"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000 });
@@ -55,7 +64,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 5$/m);
 // Harness check: a fixture that fails in setup (its first company insert names a parent that does not exist, so before()
 // throws) fails the named test as a hook failure. That must not count as a kill.
 const control = await mutate(suite, "('P','P legal','root')", "('P','P legal','missing')", () => run("GENERATE_ACCEPT_NORMAL"));
@@ -72,5 +81,5 @@ for (const [name, pattern, file, from, to] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every test");
+assert.match(restored.stdout, /^# pass 5$/m, "the restored suite runs every test");
 process.stdout.write(`${mutations.length}/${mutations.length} finance generate acceptance mutations killed\n`);

@@ -5,6 +5,7 @@ import { handleFinanceBankFiles } from "../billing/finance-bank-files-http.js";
 import { handleFinanceBankFileWrites } from "../billing/finance-bank-file-writes-http.js";
 import { handleFinanceContracts } from "../billing/finance-contracts-http.js";
 import { handleFinanceGenerate } from "../billing/finance-generate-http.js";
+import { handleFinanceLateHours } from "../billing/finance-late-hours-http.js";
 import { handleFinanceSettled } from "../billing/finance-settled-http.js";
 import { handleFinanceTransfers } from "../billing/finance-transfers-http.js";
 import { handleFinanceWrongHourly } from "../billing/finance-wrong-hourly-http.js";
@@ -16,6 +17,7 @@ export const invoicesRoute: GatewayRoute = {
   handle: async (ctx) => await handleInvoices(ctx.request, ctx.response, ctx.login?.invoices)
     || await handlePayHistory(ctx.request, ctx.response, ctx.login?.payHistory)
     || await handleBankResults(ctx.request, ctx.response, ctx.login?.bankResults)
+    || await handleFinanceLateHours(ctx.request, ctx.response, ctx.login?.financeLateHours)
     || await handleFinanceGenerate(ctx.request, ctx.response, ctx.login?.financeGenerate)
     || await handleFinanceTransfers(ctx.request, ctx.response, ctx.login?.financeTransfers)
     || await handleFinanceBankFileWrites(ctx.request, ctx.response, ctx.login?.financeBankFileWrites)

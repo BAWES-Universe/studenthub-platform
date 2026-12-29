@@ -1,9 +1,10 @@
 import pg from "pg";
-import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceGeneration, PostgresLockedGenerationReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, operatorFinanceGate } from "@studenthub/db/billing";
+import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceGeneration, PostgresLateHoursDispositions, PostgresLockedGenerationReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, financeCompanyWritePolicy, operatorFinanceGate } from "@studenthub/db/billing";
 import { TransferLifecycleService } from "../../../../packages/payroll/src/transfer-lifecycle.js";
 import { commitGeneration } from "../../../../packages/payroll/src/generation-transaction.js";
 import { lockedStaffRebuild } from "../../../../packages/payroll/src/locked-staff-rebuild.js";
 import { validatePayLine } from "../../../../packages/payroll/src/pay-lines.js";
+import { createFinanceLateHoursHttp, type FinanceLateHoursHttp } from "../billing/finance-late-hours-http.js";
 import { createFinanceGenerateHttp, type FinanceGenerateHttp } from "../billing/finance-generate-http.js";
 import { TRANSFER_INVOICE_VOID_ROLE } from "../../../../packages/billing/src/transfer-invoice-access.js";
 import { createBankResultsHttp, type BankResultsHttp } from "../billing/bank-results-http.js";
@@ -27,7 +28,7 @@ type Access = ReturnType<typeof wireAccess>["services"];
  * AUB/KFH files are checked). BILLING_BANK_INFO (JSON) adds the bank block to unpaid invoices. StudentHub's finance users
  * void invoices with credit notes (F4.7) through same-origin posts from the gateway origin. All share one pool.
  */
-export function wireBilling(settings: WiringSettings, access: Access, env: Readonly<Record<string, string | undefined>>): Wired<{ readonly invoices: InvoicesHttp; readonly payHistory: PayHistoryHttp; readonly bankResults: BankResultsHttp; readonly financeTransfers: FinanceTransfersHttp; readonly financeSettled: FinanceSettledHttp; readonly financeContracts: FinanceContractsHttp; readonly financeGenerate: FinanceGenerateHttp; readonly financeBankFileWrites: FinanceBankFileWritesHttp }> {
+export function wireBilling(settings: WiringSettings, access: Access, env: Readonly<Record<string, string | undefined>>): Wired<{ readonly invoices: InvoicesHttp; readonly payHistory: PayHistoryHttp; readonly bankResults: BankResultsHttp; readonly financeTransfers: FinanceTransfersHttp; readonly financeSettled: FinanceSettledHttp; readonly financeContracts: FinanceContractsHttp; readonly financeGenerate: FinanceGenerateHttp; readonly financeBankFileWrites: FinanceBankFileWritesHttp; readonly financeLateHours: FinanceLateHoursHttp }> {
   const bank = invoiceBankInfo(env.BILLING_BANK_INFO);
   const pool = new pg.Pool({ connectionString: settings.databaseUrl });
   const reads = new PostgresTransferInvoiceReads({ pool,
@@ -56,6 +57,7 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
   // A-18 Staff Generate: the same gate and settle rule, checked again by the pay lines and generation stores on their
   // own transactions; each request rebuilds the batch for its own actor from rows the generation transaction locks.
   const bankFiles = new PostgresBankFileBatchStore(pool, fileGate, voidDecision);
+  const lateHours = new PostgresLateHoursDispositions(pool, financeCompanyWritePolicy(fileGate, voidDecision));
   const generation = new PostgresFinanceGeneration(pool, fileGate, voidDecision, validatePayLine);
   const rebuildFor = (actor: string) => lockedStaffRebuild(actor, (client: pg.PoolClient) => new PostgresLockedGenerationReads(client));
   return {
@@ -81,6 +83,9 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
         companies: (viewer) => generation.companies(viewer), create: (viewer, input) => generation.create(viewer, input),
         preview: (viewer, id) => generation.preview(viewer, id, rebuildFor(viewer)),
         commit: (viewer, id, command) => commitGeneration(generation.store(rebuildFor(viewer)), { actorId: viewer, transferId: id, ...command }) }),
+      // A-18 late hours: the same write rule, decided again by the store on its own transaction.
+      financeLateHours: createFinanceLateHoursHttp({ sessions: access.loginStore.sessions, origin,
+        list: (viewer, company) => lateHours.list(viewer, company), decide: (viewer, company, input) => lateHours.decide(viewer, company, input) }),
       payHistory: createPayHistoryHttp({ sessions: access.loginStore.sessions, reads: new PostgresPayHistoryReads({ pool }) }),
     },
     async close() { await pool.end(); },
