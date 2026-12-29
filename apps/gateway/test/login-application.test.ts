@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSyntheticLoginRig, FakeUpstreamSessions, runLoginConformance, runUpstreamSessionConformance, UPSTREAM_SESSION_SCENARIOS } from "@studenthub/login-contract";
+import { createSyntheticLoginRig, FakeUpstreamSessions, FRESH_SIGN_IN_SCENARIOS, runFreshSignInConformance, runLoginConformance, runUpstreamSessionConformance, UPSTREAM_SESSION_SCENARIOS } from "@studenthub/login-contract";
 import type { AuthorizationStore, UpstreamSessionEvent } from "@studenthub/login-contract";
 
 import { createLoginApplication, upstreamCheckSeconds } from "../src/login-application.js";
@@ -409,3 +409,15 @@ test("EMAIL_VERIFIED_PAIRED a store that records but cannot veto gets no session
   }
   assert.deepEqual(warned, [JSON.stringify({ event: "email_verification_not_recorded" }), JSON.stringify({ event: "email_verification_not_vetoed" })]);
 });
+
+// Migration 0416: a fresh sign-in (OIDC max_age) for the legacy access decision authorize page.
+test("FRESH_SIGN_IN the gateway login passes the fresh sign-in scenarios, and the HTTP transport sends max_age only when asked", () => runFresh());
+async function runFresh() {
+  const report = await runFreshSignInConformance(createLoginApplication);
+  assert.equal(report.ok, true, report.results.filter((result) => !result.ok).map((result) => `${result.name}: ${result.detail}`).join("\n"));
+  assert.equal(report.results.length, FRESH_SIGN_IN_SCENARIOS.length);
+  const transport = new HttpOidcTransport("https://issuer.test.invalid/", "https://issuer.test.invalid/authorize", "https://issuer.test.invalid/token");
+  const base = { issuer: "https://issuer.test.invalid/", clientId: "c", redirectUri: "https://studenthub.test.invalid/login/callback", state: "s", nonce: "n", codeChallenge: "x", codeChallengeMethod: "S256" as const };
+  assert.equal(new URL(transport.authorizationUrl({ ...base, maxAge: 300 })).searchParams.get("max_age"), "300");
+  assert.equal(new URL(transport.authorizationUrl(base)).searchParams.has("max_age"), false);
+}

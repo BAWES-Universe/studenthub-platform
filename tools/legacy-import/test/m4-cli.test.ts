@@ -11,7 +11,7 @@ import { ACCESS_DECISIONS_ENABLED, accessSettled, acceptWrite, acquireSharedLock
 import { DocumentPromotionError, type DocumentPromotionOutcome } from "../../../packages/private-documents/src/legacy-promotion.js";
 import type { LegacyObjectReader } from "../src/m2-document-check.js";
 import type { StagedDocument, StagingObjects } from "../src/m2-copy.js";
-import { ContactPromotionError, LinkReportError, OwnerReportError, type OwnerReport, type ContactPromotionResult, type LegacyPayHistoryTransferRow, type LinkReport } from "@studenthub/db/import";
+import { ContactPromotionError, LinkReportError, OwnerReportError, type OwnerReport, type ContactPromotionResult, type LegacyPayHistoryTransferRow, type LinkReport, type RecordOutcome } from "@studenthub/db/import";
 
 // Synthetic legacy rows only. SECRET marks every value that must never reach a receipt or a log.
 const SECRET = "Secret";
@@ -55,6 +55,10 @@ const ok = (n: number) => ({ inserted: n, unchanged: 0, conflicts: [], refused: 
 /** A target database shared by every harness built on it: one marker, one writer lock. */
 interface FakeDb {
   marker: { environment: string; targetId: string } | null;
+  /** What recordDecision answers (default: recorded). */
+  decisionOutcome?: RecordOutcome;
+  /** What recordDecision was asked: token, request, operator organization. */
+  decisionAsked?: unknown[];
   operators: Set<string>;
   /** Whether migration 0653 (the people snapshot table) is applied. */
   schemaReady: boolean;
@@ -231,9 +235,11 @@ function harness(opts: HarnessOptions = {}): Harness {
       db.policyReads = (db.policyReads ?? 0) + 1;
       return db.accessPolicy ?? "staffOnly";
     },
-    recordDecision: async (decision) => {
+    recordDecision: async (token, request, operatorOrgId) => {
       assert.equal(db.writer, me);
-      calls.push(`decision:${decision}`);
+      calls.push(`decision:${request.decision}`);
+      db.decisionAsked = [token, request, operatorOrgId];
+      return db.decisionOutcome ?? { kind: "recorded", revision: "7", recorder: "operator-a", authorizationId: "00000000-0000-4000-8000-000000000001" };
     },
     civilKey: async (key) => (db.civilKeyCheck === null ? "missing" : key.toString("base64") === db.civilKeyCheck ? "ok" : "mismatch"),
     provisionCivilKeyCheck: async (key, targetId) => {
@@ -2826,7 +2832,7 @@ test("accessdecision is dormant until a reviewed recorder design pins it", async
 });
 
 test("accessdecision reads no legacy data and cannot bypass the write target checks", async () => {
-  const env = { M4_ACCESS_DECISION: "D2", M4_ACCESS_VALUE: "staffOnly",
+  const env = { M4_ACCESS_DECISION: "D2", M4_ACCESS_VALUE: "staffOnly", M4_ACCESS_AUTHORIZATION: "A".repeat(43),
     M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10" };
   for (const [code, db] of [
     ["schema", { ...fakeDb(), accessReady: false }],
@@ -2844,6 +2850,43 @@ test("accessdecision reads no legacy data and cannot bypass the write target che
       assert.equal(h.state.reads, 0);
       assert.equal(db.lastWrite, undefined);
       assert.ok(!JSON.stringify(h.receipt("accessdecision")).includes("TEST-10"));
+      assert.ok(!JSON.stringify(h.receipt("accessdecision")).includes("A".repeat(43)), "the token never reaches the receipt");
+    } finally { cleanup(h); }
+  }
+});
+
+test("accessdecision records only from a one-time authorization, names its recorder, and passes every refusal through", async () => {
+  const env = { M4_ACCESS_DECISION: "D3", M4_ACCESS_VALUE: "recruiter/self", M4_ACCESS_AUTHORIZATION: "A".repeat(43),
+    M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10" };
+  // No token: refused before any target is claimed. A typed operator setting is not read.
+  {
+    const { M4_ACCESS_AUTHORIZATION: _, ...rest } = env;
+    const h = harness({ db: fakeDb(), env: { ...rest, M4_ACCESS_OPERATOR: "operator-a" } });
+    try {
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), 2);
+      assert.equal(h.receipt("accessdecision").code, "decision");
+      assert.deepEqual(h.calls, []);
+    } finally { cleanup(h); }
+  }
+  // Recorded: the receipt names the row, its recorder and the authorization; the store got exactly the settings.
+  {
+    const db = fakeDb();
+    const h = harness({ db, env });
+    try {
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), 0);
+      const receipt = h.receipt("accessdecision");
+      assert.deepEqual([receipt.status, receipt.decision], ["ok", { revision: "7", recorder: "operator-a", authorization: "00000000-0000-4000-8000-000000000001" }]);
+      assert.deepEqual(db.decisionAsked, ["A".repeat(43), { decision: "D3", value: "recruiter/self", deskUrl: env.M4_ACCESS_DESK_URL, linearId: "TEST-10" }, receipt.operator]);
+    } finally { cleanup(h); }
+  }
+  // Every refusal the store gives is the run's refusal, with no decision bound.
+  for (const code of ["decision", "decisionAuthorization", "decisionOperator", "decisionSigner", "decisionValue"] as const) {
+    const db = { ...fakeDb(), decisionOutcome: { kind: "refused", code } as RecordOutcome };
+    const h = harness({ db, env });
+    try {
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), 2, code);
+      const receipt = h.receipt("accessdecision");
+      assert.deepEqual([receipt.status, receipt.code, receipt.decision], ["refused", code, undefined], code);
     } finally { cleanup(h); }
   }
 });

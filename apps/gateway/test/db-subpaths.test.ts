@@ -22,11 +22,12 @@ async function moduleFor(specifier: string): Promise<Record<string, unknown>> {
 
 test("PREP_EXPORTS explicit database area exports resolve with their assigned values", async () => {
   const manifest = JSON.parse(await readFile(resolve("packages/db/package.json"), "utf8")) as { exports: Record<string, Record<string, string>> };
-  assert.deepEqual(Object.keys(manifest.exports).sort(), [".", ...areas.map(area => `./${area}`), "./assertions", "./billing", "./comms", "./import", "./legacy-access-offers", "./legacy-access-review", "./reports", "./universe", "./work"].sort());
+  assert.deepEqual(Object.keys(manifest.exports).sort(), [".", ...areas.map(area => `./${area}`), "./assertions", "./billing", "./comms", "./import", "./legacy-access-decisions", "./legacy-access-offers", "./legacy-access-review", "./reports", "./universe", "./work"].sort());
   // Keep staff-only records outside the claimant store, the access barrel and the root.
-  for (const [path, name] of [["legacy-access-offers", "PostgresLegacyAccessOffers"], ["legacy-access-review", "PostgresLegacyAccessReview"]]) {
+  // The decisions subpath also carries the two calls its database suites and mutation harness use.
+  for (const [path, ...names] of [["legacy-access-decisions", "PostgresLegacyAccessDecisions", "accessTerms", "issueDecisionAuthorization"], ["legacy-access-offers", "PostgresLegacyAccessOffers"], ["legacy-access-review", "PostgresLegacyAccessReview"]]) {
     assert.deepEqual(manifest.exports[`./${path}`], { types: `./dist/access/${path}.d.ts`, import: `./dist/access/${path}.js` });
-    assert.deepEqual(Object.keys(await moduleFor(`@studenthub/db/${path}`)), [name]);
+    assert.deepEqual(Object.keys(await moduleFor(`@studenthub/db/${path}`)).sort(), names.sort());
   }
   assert.equal(JSON.stringify(manifest.exports).includes("*"), false);
   for (const area of areas) {

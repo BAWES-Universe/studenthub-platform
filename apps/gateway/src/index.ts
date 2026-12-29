@@ -338,9 +338,17 @@ export function createGatewayServer(
       }
       const browserSessionId = cookieValue(request.headers.cookie, "__Host-studenthub_browser")
         ?? randomBytes(32).toString("base64url");
+      // fresh=1 asks the issuer for a sign-in within the last five minutes (OIDC max_age); the login application
+      // allows it only back to its fresh return URLs.
+      const fresh = url.searchParams.get("fresh");
+      if (fresh !== null && fresh !== "1") {
+        if (html) { writeHtml(response, 400, renderError(400, login)); return; }
+        writeBrowserResponseSafely(response, { status: 400, body: { error: "login_rejected" } });
+        return;
+      }
       let result: import("@studenthub/login-contract").BrowserResponse;
       try {
-        result = await login.start({ browserSessionId, returnTo });
+        result = await login.start({ browserSessionId, returnTo, ...(fresh === "1" ? { maxAge: 300 } : {}) });
       } catch {
         fault = 'dependency_unavailable';
         result = { status: 503, body: { error: "login_unavailable" } };
