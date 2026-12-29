@@ -20,3 +20,4 @@ export { PostgresBankFileBatchStore, bankFileManifestDigest, bankFilePayeesDiges
 export { PostgresLegacyPayTotalsReads } from "./postgres-legacy-pay-totals.js";
 export { PostgresFinanceGeneration, financeCompanyWritePolicy, type FinanceGenerationCompany, type FinanceGenerationCreate, type FinanceGenerationLine, type FinanceGenerationPreview } from "../payroll/postgres-finance-generation.js";
 export { PostgresLockedGenerationReads } from "../payroll/postgres-locked-generation-reads.js";
+export { PostgresLateHoursDispositions, type LateHours, type LateHoursDecision } from "../payroll/postgres-late-hours.js";

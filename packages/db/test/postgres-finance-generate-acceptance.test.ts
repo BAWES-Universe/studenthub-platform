@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import pg from "pg";
 import { PostgresLoginStore, runMigrations } from "@studenthub/db";
+import { PostgresPayLinesStore } from "../src/payroll/postgres-pay-lines-store.js";
+import { validatePayLine } from "../../payroll/src/pay-lines.js";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
 
@@ -19,7 +21,7 @@ const ORIGIN = "https://studenthub.test.invalid";
 const PATH = "/finance/generate";
 const SCHEMA = `generate_acceptance_${randomUUID().replaceAll("-", "")}`;
 // Everything generating may write, hashed before and after each refusal.
-const WRITE_TABLES = ["pay_transfers", "pay_transfer_lines", "pay_line_audit", "pay_generation_claims", "pay_generation_roots", "pay_generation_receipts"] as const;
+const WRITE_TABLES = ["pay_transfers", "pay_transfer_lines", "pay_line_audit", "pay_generation_claims", "pay_generation_roots", "pay_generation_receipts", "pay_late_hours_dispositions"] as const;
 type Persona = "finance" | "finance2" | "financeCompany" | "staff" | "person" | "unknown";
 let admin: pg.Pool, pool: pg.Pool, logins: PostgresLoginStore, url: string;
 const sessions = {} as Record<Persona, string>;
@@ -251,4 +253,72 @@ test("GENERATE_ACCEPT_LOST_REPLY the same form sent again opens the draft it mad
   const before = await snapshot();
   assert.equal((await call("finance", PATH, "company=P&start=2027-01-01&end=2027-01-31")).status, 400);
   assert.deepEqual(await snapshot(), before);
+});
+
+test("GENERATE_ACCEPT_LATE_HOURS hours approved after a period was generated hold the next Generate until Finance records them paid by its own line or waived", async (t) => {
+  const call = await gateway(t);
+  const amal = (await pool.query<{ id: string; store_id: string }>("SELECT id, store_id FROM work_assignments WHERE person_principal_id='amal'")).rows[0]!;
+  const work = async (day: string, minutes: number) => {
+    const id = randomUUID();
+    await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by) VALUES($1,$2,'amal','P',$3,$4,$5,$6,'manual','approved','fin')",
+      [id, amal.id, amal.store_id, day, new Date(`${day}T06:00:00Z`), new Date(Date.parse(`${day}T06:00:00Z`) + minutes * 60000)]);
+    return id;
+  };
+  // March is generated with Amal's 2h; then two more of her March sessions are approved.
+  await work("2027-03-02", 120);
+  const march = await draft(call, "2027-03-01", "2027-03-31");
+  const shown = await preview(call, march);
+  assert.deepEqual([shown.ready, shown.lines.map((l) => [l.personName, l.candidateTotal])], [true, [["Amal Synthetic", "2.500"]]]);
+  assert.equal((await call("finance", `${PATH}/${march}`, add(shown), "text/html")).status, 303);
+  const [paidRoot, waivedRoot] = [await work("2027-03-20", 90), await work("2027-03-21", 30)];
+  // April holds: no transfer of the company can be generated while March's late hours are unrecorded.
+  const april = await draft(call, "2027-04-01", "2027-04-30");
+  const held = await preview(call, april);
+  assert.deepEqual([held.ready, held.blocked], [false, [{ key: JSON.stringify(["amal", contract.amal, "2027-03-01", "2027-03-31"]), reason: "late_hours_after_generation" }]]);
+  const page = await (await call("finance", `${PATH}/${april}`, undefined, "text/html")).text();
+  assert.ok(page.includes("Hours were approved in this period after it was generated"), "the hold is explained");
+  assert.ok(page.includes(`href="/finance/generate/late?company=P"`), "and links to the late hours");
+  // Finance lists them.
+  const listed = await call("finance", "/finance/generate/late?company=P");
+  assert.equal(listed.status, 200);
+  const late = (await listed.json() as { late: { personId: string; rootId: string; workDate: string; durationSeconds: number; period: { start: string } }[] }).late;
+  assert.deepEqual(late.map((l) => [l.personId, l.rootId, l.workDate, l.durationSeconds, l.period.start]).sort(),
+    [["amal", paidRoot, "2027-03-20", 5400, "2027-03-01"], ["amal", waivedRoot, "2027-03-21", 1800, "2027-03-01"]].sort());
+  const html = await (await call("finance", "/finance/generate/late?company=P", undefined, "text/html")).text();
+  assert.ok(html.includes("<td>1h 30m</td>") && html.includes(`<code>${paidRoot}</code>`));
+  // Nobody else sees or records them, and nothing is written by a refusal.
+  const before = await snapshot();
+  for (const persona of ["financeCompany", "staff", "person"] as const) assert.equal((await call(persona, "/finance/generate/late?company=P")).status, 404, persona);
+  assert.equal((await call("unknown", "/finance/generate/late?company=P")).status, 401);
+  assert.equal((await call("finance", "/finance/generate/late?company=X")).status, 404, "outside the settle rule");
+  const decide = (persona: Persona, form: string, origin = ORIGIN) => call(persona, "/finance/generate/late", form, "application/json", origin);
+  assert.equal((await decide("staff", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=x`)).status, 404);
+  assert.equal((await decide("financeCompany", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=x`)).status, 404);
+  assert.equal((await decide("finance", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=x`, "https://elsewhere.invalid")).status, 403);
+  // March's generated line can't be said to pay them.
+  const generated = (await pool.query<{ id: string }>("SELECT id FROM pay_transfer_lines WHERE transfer_id=$1", [march])).rows[0]!.id;
+  const refused = await decide("finance", `company=P&root=${paidRoot}&command=${randomUUID()}&line=${generated}`);
+  assert.deepEqual([refused.status, await refused.json()], [409, { error: "invalid_line" }]);
+  assert.deepEqual(await snapshot(), before);
+  // Finance adds a line of its own for Amal on May's draft and records the 1h30m as paid by it; the other half hour is waived.
+  const may = await draft(call, "2027-05-01", "2027-05-31"), line = randomUUID();
+  await new PostgresPayLinesStore(pool, async () => true, validatePayLine).appendLines("fin", may, 0,
+    [{ id: line, personId: "amal", storeId: shop.P!, currencyCode: "KWD", candidateTotal: "1.875", companyTotal: "3.000", note: "synthetic late March hours", calculation: { source: "manual" } }]);
+  const command = randomUUID();
+  const paid = await decide("finance", `company=P&root=${paidRoot}&command=${command}&line=${line}`);
+  assert.deepEqual([paid.status, await paid.json()], [201, { kind: "decided", rootId: paidRoot, disposition: "paid" }]);
+  const replay = await decide("finance", `company=P&root=${paidRoot}&command=${command}&line=${line}`);
+  assert.deepEqual([replay.status, await replay.json()], [201, { kind: "decided", rootId: paidRoot, disposition: "paid" }], "the same form replays");
+  const twice = await decide("finance", `company=P&root=${paidRoot}&command=${randomUUID()}&reason=again`);
+  assert.deepEqual([twice.status, await twice.json()], [409, { error: "not_late" }]);
+  const waived = await decide("finance", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=${encodeURIComponent("entered twice by the store")}`);
+  assert.deepEqual([waived.status, await waived.json()], [201, { kind: "decided", rootId: waivedRoot, disposition: "waived" }]);
+  assert.deepEqual((await pool.query("SELECT root_id, kind, paid_line_id, reason, decided_by FROM pay_late_hours_dispositions WHERE root_id = ANY($1) ORDER BY kind", [[paidRoot, waivedRoot]])).rows,
+    [{ root_id: paidRoot, kind: "paid", paid_line_id: line, reason: null, decided_by: "fin" }, { root_id: waivedRoot, kind: "waived", paid_line_id: null, reason: "entered twice by the store", decided_by: "fin" }]);
+  // Nothing is late now, April generates Amal's April hour, and March's line is the one it was.
+  assert.deepEqual((await (await call("finance", "/finance/generate/late?company=P")).json() as { late: unknown[] }).late, []);
+  await work("2027-04-02", 60);
+  const after = await preview(call, april);
+  assert.deepEqual([after.ready, after.blocked, after.lines.map((l) => [l.personName, l.candidateTotal])], [true, [], [["Amal Synthetic", "1.250"]]]);
+  assert.deepEqual((await pool.query("SELECT id, candidate_total FROM pay_transfer_lines WHERE transfer_id=$1", [march])).rows, [{ id: generated, candidate_total: "2.500" }]);
 });
