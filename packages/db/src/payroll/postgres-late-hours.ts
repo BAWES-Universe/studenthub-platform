@@ -104,6 +104,14 @@ const record = (r: Record<string, string>): LateHoursRecord => Object.freeze({ c
   kind: r.kind as "paid" | "waived", lineId: r.line ?? null, amount: r.amount ?? null, reason: r.reason ?? null, decidedBy: r.by!, decidedAt: r.at! });
 
 /** Finance's list of a company's late hours and its record of what became of each, under the A-18 write rule. */
+/** The insert check's named refusals (migration 0563), each the refusal decide gives when it checked the same thing first. */
+const TRIGGER_REFUSALS: ReadonlyMap<string, Extract<LateHoursDecision, { kind: "refused" }>["code"]> = new Map([
+  ["pay_late_hours_generated", "not_late"],
+  ["pay_late_hours_stale", "stale"],
+  ["pay_late_hours_invalid_line", "invalid_line"],
+  ["pay_late_hours_over_allocated", "over_allocated"],
+]);
+
 export class PostgresLateHoursDispositions {
   readonly #pool: pg.Pool;
   readonly #policy: PayLineWritePolicy;
@@ -161,6 +169,9 @@ export class PostgresLateHoursDispositions {
       // The command lock makes this unreachable; should a command id still meet its unique index, it is a conflict, not an outage.
       const e = error as { code?: string; constraint?: string };
       if (e.code === "23505" && e.constraint === "pay_late_hours_dispositions_pkey") return { kind: "refused", code: "command_conflict" };
+      // The insert check (0563) names each refusal. The transaction is rolled back by now, so nothing was recorded.
+      const refused = e.code === "23514" && e.constraint ? TRIGGER_REFUSALS.get(e.constraint) : undefined;
+      if (refused) return { kind: "refused", code: refused };
       throw error;
     }
   }
@@ -184,15 +195,22 @@ export class PostgresLateHoursDispositions {
       // Finance decided on what it saw; if the Work changed since, it must look again.
       if (late.version !== input.version) return { kind: "refused", code: "stale" };
       if (lineId !== null) {
-        // The line is held FOR UPDATE and its transfer FOR SHARE until COMMIT: another decision on the line waits and
-        // is allocated after this one, and an edit or a cancel waits, then meets the disposition (0563 keeps both).
-        const line = (await c.query<{ fits: boolean }>(`SELECT $4::numeric <= l.candidate_total - COALESCE((SELECT sum(d.amount) FROM pay_late_hours_dispositions d WHERE d.paid_line_id = l.id), 0) AS fits
-          FROM pay_transfer_lines l JOIN pay_transfers t ON t.id = l.transfer_id
-          WHERE l.id = $1 AND l.person_id = $2 AND t.company_id = $3 AND NOT t.deleted AND t.status <> 'cancelled' AND l.candidate_total > 0
-            AND NOT EXISTS (SELECT 1 FROM pay_generation_claims g WHERE g.line_id = l.id) FOR UPDATE OF l FOR SHARE OF t`,
-        [lineId, late.personId, companyId, amount])).rows[0];
+        // The transfer first, FOR SHARE, then the line FOR UPDATE: the order every line edit takes them in
+        // (PostgresPayLinesStore), so an edit and a decision wait for each other instead of deadlocking. Both are held
+        // until COMMIT: another decision on the line waits and is allocated after this one, and an edit or a cancel
+        // waits, then meets the disposition (0563 keeps both).
+        const transfer = (await c.query<{ id: string }>(`SELECT t.id FROM pay_transfers t WHERE t.id = (SELECT l.transfer_id FROM pay_transfer_lines l WHERE l.id = $1)
+          AND t.company_id = $2 AND NOT t.deleted AND t.status <> 'cancelled' FOR SHARE OF t`, [lineId, companyId])).rows[0];
+        const line = transfer && (await c.query<{ candidate_total: string }>(`SELECT l.candidate_total::text FROM pay_transfer_lines l
+          WHERE l.id = $1 AND l.transfer_id = $2 AND l.person_id = $3 AND l.candidate_total > 0
+            AND NOT EXISTS (SELECT 1 FROM pay_generation_claims g WHERE g.line_id = l.id) FOR UPDATE OF l`,
+        [lineId, transfer.id, late.personId])).rows[0];
         if (!line) return { kind: "refused", code: "invalid_line" };
-        if (!line.fits) return { kind: "refused", code: "over_allocated" };
+        // What the line has left, read in its own statement now that the line is held, so decisions on it that
+        // committed while this one waited are counted.
+        const fits = (await c.query<{ fits: boolean }>(`SELECT $2::numeric <= $3::numeric - COALESCE(sum(d.amount), 0) AS fits
+          FROM pay_late_hours_dispositions d WHERE d.paid_line_id = $1`, [lineId, amount, line.candidate_total])).rows[0]!;
+        if (!fits.fits) return { kind: "refused", code: "over_allocated" };
       }
       await c.query(`INSERT INTO pay_late_hours_dispositions(command_id, root_id, work_version, claim_line_id, kind, paid_line_id, amount, reason, decided_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [input.command, input.rootId, input.version, late.claimLineId, input.kind, lineId, amount, reason, actorId]);

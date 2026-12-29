@@ -53,24 +53,27 @@ DECLARE line record; allocated numeric;
 BEGIN
  PERFORM pay_late_hours_lineage_lock(NEW.root_id);
  IF EXISTS (SELECT 1 FROM pay_generation_roots r WHERE r.root_id = NEW.root_id) THEN
-  RAISE EXCEPTION 'a generated line pays these hours' USING ERRCODE = '23514';
+  RAISE EXCEPTION 'a generated line pays these hours' USING ERRCODE = '23514', CONSTRAINT = 'pay_late_hours_generated';
  END IF;
  IF NEW.work_version IS DISTINCT FROM pay_late_hours_work_version(NEW.root_id::uuid) THEN
-  RAISE EXCEPTION 'the hours changed since they were reviewed' USING ERRCODE = '23514';
+  RAISE EXCEPTION 'the hours changed since they were reviewed' USING ERRCODE = '23514', CONSTRAINT = 'pay_late_hours_stale';
  END IF;
  IF NEW.paid_line_id IS NOT NULL THEN
-  -- The line is locked, so two decisions on one line are allocated one after the other.
+  -- The paying transfer FOR SHARE, then the line FOR UPDATE: the order a line edit takes them in, so the two wait for
+  -- each other and never deadlock. The line is locked, so two decisions on one line are allocated one after the other,
+  -- and what it has left is read afterwards, in its own statement.
+  PERFORM 1 FROM pay_transfers lt WHERE lt.id = (SELECT l.transfer_id FROM pay_transfer_lines l WHERE l.id = NEW.paid_line_id) FOR SHARE;
   SELECT l.candidate_total INTO line FROM pay_transfer_lines l JOIN pay_generation_claims c ON c.line_id = NEW.claim_line_id
     JOIN pay_transfers lt ON lt.id = l.transfer_id JOIN pay_transfers ct ON ct.id = c.transfer_id
    WHERE l.id = NEW.paid_line_id AND l.person_id = c.person_id AND lt.company_id = ct.company_id AND l.candidate_total > 0
      AND NOT lt.deleted AND lt.status <> 'cancelled' AND NOT EXISTS (SELECT 1 FROM pay_generation_claims g WHERE g.line_id = l.id)
    FOR UPDATE OF l;
   IF NOT FOUND THEN
-   RAISE EXCEPTION 'late hours are paid by a standing line Finance added for the same person and company' USING ERRCODE = '23514';
+   RAISE EXCEPTION 'late hours are paid by a standing line Finance added for the same person and company' USING ERRCODE = '23514', CONSTRAINT = 'pay_late_hours_invalid_line';
   END IF;
   SELECT COALESCE(sum(d.amount), 0) INTO allocated FROM pay_late_hours_dispositions d WHERE d.paid_line_id = NEW.paid_line_id;
   IF allocated + NEW.amount > line.candidate_total THEN
-   RAISE EXCEPTION 'the line does not pay that much more' USING ERRCODE = '23514';
+   RAISE EXCEPTION 'the line does not pay that much more' USING ERRCODE = '23514', CONSTRAINT = 'pay_late_hours_over_allocated';
   END IF;
  END IF;
  RETURN NEW;
