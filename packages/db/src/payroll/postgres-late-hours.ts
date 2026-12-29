@@ -17,7 +17,7 @@ import type { PayLineWritePolicy } from "./postgres-pay-lines-store.js";
  */
 export interface LateHours {
   /** The claim the hours fall behind: its line, person, contract and period. */
-  readonly claimLineId: string; readonly personId: string; readonly contractId: string;
+  readonly claimLineId: string; readonly personId: string; readonly personName: string | null; readonly contractId: string;
   readonly period: { readonly start: string; readonly end: string };
   /** The session lineage (its first session's id), and the version of its Work that a decision must name. */
   readonly rootId: string; readonly version: string;
@@ -27,7 +27,7 @@ export interface LateHours {
   readonly previous: LateHoursRecord | null;
 }
 export interface LateHoursRecord {
-  readonly command: string; readonly rootId: string; readonly version: string; readonly personId: string;
+  readonly command: string; readonly rootId: string; readonly version: string; readonly personId: string; readonly personName: string | null;
   readonly kind: "paid" | "waived"; readonly lineId: string | null; readonly amount: string | null; readonly reason: string | null;
   readonly decidedBy: string; readonly decidedAt: string;
 }
@@ -60,7 +60,7 @@ export function lateHoursAmount(value: string): string | undefined {
  * `root` narrows it to one lineage.
  */
 export async function lateHoursOf(client: Pick<pg.PoolClient, "query">, companyId: string, root?: string): Promise<readonly LateHours[]> {
-  const { rows } = await client.query<{ claim_line_id: string; person_id: string; contract_id: string; period_start: string; period_end: string;
+  const { rows } = await client.query<{ claim_line_id: string; person_id: string; person_name: string | null; contract_id: string; period_start: string; period_end: string;
     root_id: string; version: string; session: { id: string; work_date: string; duration_seconds: number | null; status: string } | null; previous: Record<string, string> | null }>(
     `WITH behind AS (
        SELECT c.line_id, c.person_id, c.contract_id, c.period_start, c.period_end, root.id AS root_id, 0 AS rank
@@ -80,12 +80,12 @@ export async function lateHoursOf(client: Pick<pg.PoolClient, "query">, companyI
      lineages AS (
        SELECT DISTINCT ON (root_id) *, pay_late_hours_work_version(root_id) AS version FROM behind
        WHERE $2::text IS NULL OR root_id::text = $2 ORDER BY root_id, rank, period_start, line_id)
-     SELECT l.line_id AS claim_line_id, l.person_id, l.contract_id, to_char(l.period_start,'YYYY-MM-DD') AS period_start,
+     SELECT l.line_id AS claim_line_id, l.person_id, (SELECT p.display_name FROM principals p WHERE p.id = l.person_id) AS person_name, l.contract_id, to_char(l.period_start,'YYYY-MM-DD') AS period_start,
        to_char(l.period_end,'YYYY-MM-DD') AS period_end, l.root_id::text AS root_id, l.version,
        (WITH RECURSIVE chain(id) AS (SELECT l.root_id UNION ALL SELECT n.id FROM work_sessions n JOIN chain ON n.corrects_session_id = chain.id)
         SELECT jsonb_build_object('id', s.id, 'work_date', to_char(s.work_date,'YYYY-MM-DD'), 'duration_seconds', s.duration_seconds, 'status', s.status)
         FROM chain JOIN work_sessions s ON s.id = chain.id WHERE s.deleted_at IS NULL AND work_session_in_force(s.id)) AS session,
-       (SELECT jsonb_build_object('command', d.command_id, 'root', d.root_id, 'version', d.work_version, 'person', l.person_id, 'kind', d.kind,
+       (SELECT jsonb_build_object('command', d.command_id, 'root', d.root_id, 'version', d.work_version, 'person', l.person_id, 'name', (SELECT p.display_name FROM principals p WHERE p.id = l.person_id), 'kind', d.kind,
           'line', d.paid_line_id, 'amount', d.amount::text, 'reason', d.reason, 'by', d.decided_by, 'at', d.decided_at)
         FROM pay_late_hours_dispositions d WHERE d.root_id = l.root_id::text ORDER BY d.decided_at DESC, d.command_id LIMIT 1) AS previous
      FROM lineages l
@@ -95,12 +95,12 @@ export async function lateHoursOf(client: Pick<pg.PoolClient, "query">, companyI
   const day = (r: (typeof rows)[number]) => r.session?.work_date ?? "9999-12-31";
   rows.sort((x, y) => x.period_start.localeCompare(y.period_start) || x.person_id.localeCompare(y.person_id) || x.contract_id.localeCompare(y.contract_id)
     || day(x).localeCompare(day(y)) || x.root_id.localeCompare(y.root_id));
-  return rows.map(r => Object.freeze({ claimLineId: r.claim_line_id, personId: r.person_id, contractId: r.contract_id,
+  return rows.map(r => Object.freeze({ claimLineId: r.claim_line_id, personId: r.person_id, personName: r.person_name, contractId: r.contract_id,
     period: Object.freeze({ start: r.period_start, end: r.period_end }), rootId: r.root_id, version: r.version,
     session: r.session ? Object.freeze({ id: r.session.id, workDate: r.session.work_date, durationSeconds: r.session.duration_seconds, status: r.session.status }) : null,
     previous: r.previous ? record(r.previous) : null }));
 }
-const record = (r: Record<string, string>): LateHoursRecord => Object.freeze({ command: r.command!, rootId: r.root!, version: r.version!, personId: r.person!,
+const record = (r: Record<string, string>): LateHoursRecord => Object.freeze({ command: r.command!, rootId: r.root!, version: r.version!, personId: r.person!, personName: r.name ?? null,
   kind: r.kind as "paid" | "waived", lineId: r.line ?? null, amount: r.amount ?? null, reason: r.reason ?? null, decidedBy: r.by!, decidedAt: r.at! });
 
 /** Finance's list of a company's late hours and its record of what became of each, under the A-18 write rule. */
@@ -136,7 +136,7 @@ export class PostgresLateHoursDispositions {
     return this.#transaction(async (c) => {
       if (!await this.#policy(c, actorId, companyId)) return null;
       const { rows } = await c.query<{ r: Record<string, string> }>(
-        `SELECT jsonb_build_object('command', d.command_id, 'root', d.root_id, 'version', d.work_version, 'person', g.person_id, 'kind', d.kind,
+        `SELECT jsonb_build_object('command', d.command_id, 'root', d.root_id, 'version', d.work_version, 'person', g.person_id, 'name', (SELECT p.display_name FROM principals p WHERE p.id = g.person_id), 'kind', d.kind,
            'line', d.paid_line_id, 'amount', d.amount::text, 'reason', d.reason, 'by', d.decided_by, 'at', d.decided_at) AS r
          FROM pay_late_hours_dispositions d JOIN pay_generation_claims g ON g.line_id = d.claim_line_id JOIN pay_transfers t ON t.id = g.transfer_id
          WHERE d.command_id = $1 AND d.decided_by = $2 AND t.company_id = $3`, [command, actorId, companyId]);
