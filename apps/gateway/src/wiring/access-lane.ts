@@ -1,3 +1,7 @@
+import { PostgresLegacyAccessReview } from "@studenthub/db/legacy-access-review";
+import { mayOpenAccessAdmin } from "../../../../packages/access/src/grant-catalogue.js";
+import { legacyReviewWrites, mayAssignLegacyAccess } from "../../../../packages/access/src/legacy-access-review.js";
+import type { LegacyReviewPorts } from "../access/legacy-access-queue.js";
 import { PostgresLegacyAccessOffers } from "@studenthub/db/legacy-access-offers";
 import type { ReferenceDataWrites } from "../reference-data-page.js";
 import { PostgresAccessAbuseStore, PostgresAccessContactsStore, PostgresAccessGrantsStore, PostgresAccessInvitationsStore, PostgresAccessPausesStore, PostgresAccessRegistrationsStore, PostgresAccessSessionsStore, PostgresAccessStaffViewsStore, PostgresAccessStoreManagersStore, PostgresStoreDocumentViewsStore } from "@studenthub/db/access";
@@ -31,9 +35,12 @@ import type { Wired, WiringSettings } from "./context.js";
  * write's transaction, so they run with or without the key.
  */
 export function wireAccessLane(settings: WiringSettings, access: ReturnType<typeof wireAccess>["services"], env: NodeJS.ProcessEnv = {}): Wired<{
-  readonly application: { readonly access: AccessPorts; readonly team: CompanyTeamPorts; readonly contacts: CompanyContactsPorts; readonly storeManager: StoreManagerPorts; readonly abuse: AbuseGatePorts; readonly staffView: StaffViewPorts; readonly registrations: CompanyRegistrationPorts; readonly storeDocumentViews: PostgresStoreDocumentViewsStore; readonly referenceData: ReferenceDataWrites };
+  readonly application: { readonly access: AccessPorts; readonly legacyReview: LegacyReviewPorts; readonly team: CompanyTeamPorts; readonly contacts: CompanyContactsPorts; readonly storeManager: StoreManagerPorts; readonly abuse: AbuseGatePorts; readonly staffView: StaffViewPorts; readonly registrations: CompanyRegistrationPorts; readonly storeDocumentViews: PostgresStoreDocumentViewsStore; readonly referenceData: ReferenceDataWrites };
   readonly pauses: PostgresAccessPausesStore;
 }> {
+  const reviews = new PostgresLegacyAccessReview({
+    connectionString: settings.databaseUrl, mayOpen: mayOpenAccessAdmin, mayAssign: mayAssignLegacyAccess,
+  });
   const offers = settings.contactDigestKey ? new PostgresLegacyAccessOffers({
     connectionString: settings.databaseUrl, key: settings.contactDigestKey,
     log: () => console.warn("access.digestKeyMismatch"),
@@ -59,6 +66,7 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
   return {
     services: { application: {
       access: { sessions: access.loginStore.sessions, reads: store, ...(offers ? { offers } : {}), ...(writes ? { writes } : {}), pauses: { reads: pauses, ...(pauseWrites ? { writes: pauseWrites } : {}) }, views, account: accountSessions, stores: { reads: store, ...(storeWrites ? { writes: storeWrites } : {}) }, readers: { reads: store, ...(readerWrites ? { writes: readerWrites } : {}) } },
+      legacyReview: { reads: reviews, ...(settings.safeWriteKey ? { writes: legacyReviewWrites(reviews, settings.safeWriteKey) } : {}) },
       team: { sessions: access.loginStore.sessions, team: createCompanyTeamService({ store: invitations }), contacts },
       contacts: { sessions: access.loginStore.sessions, contacts },
       storeManager: { sessions: access.loginStore.sessions, stores: storeManagers },
@@ -71,6 +79,6 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
       // (writes only with SAFE_WRITE_SIGNING_KEY); the catalogue decides what may be written.
       referenceData: { sessions: access.loginStore.sessions, ...(settings.safeWriteKey ? { secret: settings.safeWriteKey } : {}) },
     }, pauses },
-    async close() { await Promise.all([offers?.close(), store.close(), invitations.close(), contactStore.close(), storeManagers.close(), pauses.close(), abuse.close(), views.close(), registrations.close(), accountSessions.close(), storeDocumentViews.close()]); },
+    async close() { await Promise.all([reviews.close(), offers?.close(), store.close(), invitations.close(), contactStore.close(), storeManagers.close(), pauses.close(), abuse.close(), views.close(), registrations.close(), accountSessions.close(), storeDocumentViews.close()]); },
   };
 }

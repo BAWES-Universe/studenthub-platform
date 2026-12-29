@@ -22,6 +22,7 @@ export interface LegacyReviewRequest {
   evidence: string;
 }
 export interface LegacyReviewRow {
+  sourceRef?: string;
   id: string;
   kind: "offer" | "review";
   orgName: string;
@@ -67,9 +68,9 @@ async function staffRows(client: pg.PoolClient, terms: Terms | null, history: bo
       : history ? "true" : "r.state='open' AND EXISTS (SELECT 1 FROM legacy_access_current c WHERE c.record_id=r.id)"}
     ORDER BY r.created_at,r.id`, id ? [id] : []);
   return rows.map((r): LegacyReviewRow => {
-    const proposed = terms ? grantFor(r.store_id, terms) : null;
+    const proposed = terms && r.state === "open" ? grantFor(r.store_id, terms) : null;
     return {
-      id: r.id, kind: r.kind, orgName: r.org_name, storeName: r.store_name,
+      id: r.id, sourceRef: r.legacy_table + ":" + r.legacy_id, kind: r.kind, orgName: r.org_name, storeName: r.store_name,
       role: r.role ?? proposed?.role ?? null, scope: r.scope ?? proposed?.scope ?? null,
       contactDisplay: r.contact_display, reason: r.reason, state: r.state, createdAt: r.created_at.toISOString(),
       replacedBy: r.replaced_by, withdrawnReason: r.withdrawn_reason, actor: r.staff_actor ?? r.actor,

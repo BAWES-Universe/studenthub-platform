@@ -224,6 +224,7 @@ const personHref = (principalId: string, extra: Record<string, string> = {}): st
 
 const brand = `<a class="brand" href="/" aria-label="StudentHub home"><span class="brand-mark" aria-hidden="true">s</span>studenthub<span class="brand-dot" aria-hidden="true">.</span></a>`;
 
+export { layout as accessLayout };
 function layout(main: string, current: "access" | "own" | "account", controls = true): string {
   const nav = current === "own"
     ? `<a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/access" aria-current="page">Your access</a><a class="nav-item" href="/account">Account</a><a class="nav-item" href="/workspace">Workspaces</a>`
@@ -274,7 +275,7 @@ export function renderGrantRole(view: GrantCatalogueView, role: string): string 
   return layout(`<p><a class="text-link" href="/admin/access/catalogue">← Grant catalogue</a></p><div class="profile-heading"><div><div class="eyebrow">CATALOGUE VERSION ${e(String(view.version))}</div><h1>${e(name)}<span class="accent">.</span></h1><p>Every scope of this role: who can give it here, and what it opens.</p></div><span class="badge">Read-only</span></div><section><h2>On StudentHub</h2>${table("operator", `${name} on StudentHub itself`)}</section><section><h2>On a company</h2>${table("company", `${name} on a company`)}</section>`, "access", false);
 }
 
-export function renderAccessSearch(query: string, people: readonly AccessPerson[] | undefined): string {
+export function renderAccessSearch(query: string, people: readonly AccessPerson[] | undefined, queueAvailable = false): string {
   const e = escapeHtml;
   const form = `<form class="directory-filters" method="get" action="/admin/access" role="search"><label>Email address or name<input type="search" name="q" minlength="3" maxlength="254" value="${e(query)}" required></label><button class="sign-out" type="submit">Find</button></form>`;
   const hint = `<p>Enter a full email address, or the first 3 or more letters of a name.</p>`;
@@ -282,7 +283,7 @@ export function renderAccessSearch(query: string, people: readonly AccessPerson[
     : people.length === 0 ? `<p class="empty-contexts" role="status">No one matches “${e(query)}”.</p>`
       : `<div class="directory-table"><table><caption>People (${people.length}${people.length === 25 ? ", first 25" : ""})</caption><thead><tr><th>Name</th><th>Email address</th></tr></thead><tbody>${people.map((person) =>
         `<tr><th scope="row"><a class="text-link" href="${e(personHref(person.principalId))}">${e(personName(person))}</a></th><td>${e(person.email ?? "Not recorded")}</td></tr>`).join("")}</tbody></table></div>`;
-  return layout(`<div class="profile-heading"><h1>Access<span class="accent">.</span></h1></div><p>Find a person to see and change the roles they hold.</p>${form}${hint}${results}<p><a class="text-link" href="/admin/access/catalogue">See what each role opens →</a></p>`, "access");
+  return layout(`<div class="profile-heading"><h1>Access<span class="accent">.</span></h1></div><p>Find a person to see and change the roles they hold.</p>${form}${hint}${results}${queueAvailable ? '<p><a class="text-link" href="/admin/access/legacy">Review imported access →</a></p>' : ""}<p><a class="text-link" href="/admin/access/catalogue">See what each role opens →</a></p>`, "access");
 }
 
 export interface PersonPageModel {
@@ -704,6 +705,7 @@ export async function handleAccess(
   ports: AccessPorts | undefined,
   origin: string | undefined,
   write: AccessPageWriter,
+  queueAvailable = false,
 ): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://gateway.invalid");
   const path = url.pathname;
@@ -768,7 +770,7 @@ export async function handleAccess(
     if (req.method !== "GET") return false;
     const raw = url.searchParams.get("q") ?? "";
     const query = parsePeopleQuery(raw);
-    write(200, "Access", renderAccessSearch(raw.trim(), query ? await ports.reads.findPeople(query) : undefined));
+    write(200, "Access", renderAccessSearch(raw.trim(), query ? await ports.reads.findPeople(query) : undefined, queueAvailable));
     return true;
   }
 
