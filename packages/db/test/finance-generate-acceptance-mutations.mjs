@@ -31,7 +31,9 @@ const mutations = [
   ["accept a cross-site late hours post", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, "if (post && (!service.origin || !sameOrigin(req, service.origin)))", "if (false)"],
   ["show a changed settlement's hold without saying why", "GENERATE_ACCEPT_LATE_HOURS", http, "settled_late_hours_changed: ", "settled_late_hours_unexplained: "],
   ["point the hold to the late hours without the draft", "GENERATE_ACCEPT_LATE_HOURS", http, "&transfer=${encodeURIComponent(p.transferId)}", ""],
-  ["record a decision for hours that changed since they were shown", "GENERATE_ACCEPT_LATE_HOURS", late, 'if (late.version !== input.version)\n                return { kind: "refused", code: "stale" };', ""],
+  // decide checks the version, and the insert check refuses it too (mapped to stale), so both go.
+  ["record a decision for hours that changed since they were shown", "GENERATE_ACCEPT_LATE_HOURS", late, 'if (late.version !== input.version)\n                return { kind: "refused", code: "stale" };', "",
+    [['    ["pay_late_hours_stale", "stale"],\n', ""]]],
   ["send the form without the version it showed", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, '<input type="hidden" name="version" value="${esc(l.version)}">', ""],
   ["record without the confirmation", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, 'f.confirm !== "yes" || ', ""],
   ["send the receipt back somewhere other than the draft", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, "const generate = transfer ? `${FINANCE_GENERATE_PATH}/${encodeURIComponent(transfer)}` : FINANCE_GENERATE_PATH;", "const generate = FINANCE_GENERATE_PATH;"],
@@ -79,8 +81,10 @@ assert.match(control.stdout, /failureType: 'hookFailed'/, "the broken fixture is
 assert.notEqual(verdict(control, "GENERATE_ACCEPT_NORMAL"), "killed", "a setup failure is never counted as a kill");
 process.stdout.write(`CONTROL a failing fixture is not counted: ${verdict(control, "GENERATE_ACCEPT_NORMAL").split("\n")[0]}\n`);
 
-for (const [name, pattern, file, from, to] of mutations) {
-  const result = await mutate(file, from, to, () => run(pattern));
+/** One mutation, with any further edits of the same module that must go with it. */
+const mutateAll = (file, edits, work) => edits.length ? mutate(file, edits[0][0], edits[0][1], () => mutateAll(file, edits.slice(1), work)) : work();
+for (const [name, pattern, file, from, to, also = []] of mutations) {
+  const result = await mutateAll(file, [[from, to], ...also], () => run(pattern));
   const outcome = verdict(result, pattern);
   assert.equal(outcome, "killed", `${name}: not killed (${outcome})\n${result.stdout}${result.stderr}`);
   process.stdout.write(`KILLED ${name} -> ${pattern}\n`);
