@@ -46,7 +46,7 @@ const COMPANIES = `
       EXISTS (SELECT 1 FROM chain ch JOIN grants g ON g.org_id = ch.up
         WHERE ch.org_id = c.org_id AND g.role IN ('org-owner', 'recruiter') AND (ch.depth = 0 OR g.scope = 'subtree'))
       OR EXISTS (SELECT 1 FROM legacy_access_offers f WHERE f.org_id = c.org_id AND f.store_id IS NULL
-        AND f.replaced_by IS NULL AND f.state = 'open' AND f.expires_at > clock_timestamp())
+        AND f.replaced_by IS NULL AND f.state = 'open' AND f.expires_at > now())
       OR EXISTS (SELECT 1 FROM legacy_access_review r WHERE r.org_id = c.org_id AND r.store_id IS NULL
         AND r.replaced_by IS NULL AND r.state IN ('open', 'assigned'))
     ) AS covered
@@ -57,7 +57,7 @@ const STORES = `
   SELECT m.legacy_id, s.org_id, (
       EXISTS (SELECT 1 FROM store_manager_access a WHERE a.store_id = s.id AND a.revoked_at IS NULL)
       OR EXISTS (SELECT 1 FROM legacy_access_offers f WHERE f.store_id = s.id
-        AND f.replaced_by IS NULL AND f.state = 'open' AND f.expires_at > clock_timestamp())
+        AND f.replaced_by IS NULL AND f.state = 'open' AND f.expires_at > now())
       OR EXISTS (SELECT 1 FROM legacy_access_review r WHERE r.store_id = s.id
         AND r.replaced_by IS NULL AND r.state IN ('open', 'assigned'))
     ) AS covered
@@ -78,6 +78,10 @@ export async function readOwnerReport(pool: PgPool): Promise<OwnerReport> {
   let broken = false;
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    // One moment for the whole report: `now()` is this transaction's start, so an offer is expired or not against the
+    // same instant in both queries, and, being stable, it lets the planner hash the offer EXISTS instead of running it
+    // per row (a volatile clock made the store query quadratic at legacy volume). A report that still runs long fails.
+    await client.query("SET LOCAL statement_timeout = '120s'");
     const { rows: companies } = await client.query<{ legacy_id: string; covered: boolean }>(COMPANIES);
     // The company rows give each organization's legacy company id; a store's company is that organization.
     const companyOrgs = await client.query<{ legacy_id: string; org_id: string }>(
