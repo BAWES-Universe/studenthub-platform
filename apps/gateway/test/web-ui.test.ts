@@ -631,3 +631,13 @@ test("NOTIFY_BELL_LANGUAGE the bell follows the page's language", async () => {
   // A body that merely mentions lang="ar" further down does not switch the bell.
   assert.match(addNotificationBell(page("en") + `<p lang="ar">مرحبا</p>`, 0), /aria-label="Notifications">Notifications<\/a>/);
 });
+test("COMMS_FEED_ARABIC an Arabic reader gets the page right to left with Arabic chrome; English is byte for byte the default",async()=>{const {renderNotifications}=await import("../src/web-ui.js");const page={page:1,unreadCount:1,items:[{id:"opaque-id",text:"تم تحويل KWD 12.500 عن Avenues، Acme إلى حسابك المصرفي.",href:"/pay",createdAt:"2026-01-01T00:00:00.000Z",read:false}]};
+ const ar=renderNotifications(page,"ar");
+ assert.match(ar,/^<!doctype html><html lang="ar" dir="rtl">/);assert.match(ar,/<title>الإشعارات · StudentHub<\/title>/);assert.match(ar,/<h1>الإشعارات<span class="accent">\.<\/span><\/h1>/);
+ assert.match(ar,/<button type="submit">تحديد الكل كمقروء<\/button>/);assert.match(ar,/<button type="submit">تحديد كمقروء<\/button>/);assert.match(ar,/<button class="sign-out" type="submit">تسجيل الخروج<\/button>/);
+ assert.match(ar,/aria-label="الإشعارات \(1 غير مقروءة\)"/,"the bell follows the page language");assert.match(ar,/script-src|<script/,"the same workspace history guard as the English page");
+ assert.doesNotMatch(ar,/Mark read|Mark all read|Sign out|>Notifications</);
+ assert.equal(renderNotifications(page,"en"),renderNotifications(page),"English is the default");
+ const en=renderNotifications(page);assert.match(en,/^<!doctype html><html lang="en">/);assert.match(en,/Mark all read/);
+ assert.equal(ar.includes("history")||ar.includes("pageshow"),en.includes("history")||en.includes("pageshow"),"both carry the back/forward guard alike");
+});

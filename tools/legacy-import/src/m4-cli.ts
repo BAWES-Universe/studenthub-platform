@@ -1510,9 +1510,16 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       // The write's own receipt, if it is still on disk, must be this destination's and build's ok write receipt.
       const writeReceipt = path.join(dir, `${write}.write.receipt.json`);
       let prior: Partial<M4Receipt> | undefined;
-      try { prior = JSON.parse(readFileSync(writeReceipt, "utf8")) as Partial<M4Receipt>; } catch (error) {
+      let parsed: unknown, present = true;
+      try { parsed = JSON.parse(readFileSync(writeReceipt, "utf8")); } catch (error) {
         // Only a receipt that is not there is absent; an unreadable or corrupt one is refused.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse("accessWriteReceipt");
+        present = false;
+      }
+      // A file that is there must hold a receipt object: null, false, 0, "" or an array is refused, never read as absent.
+      if (present) {
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return refuse("accessWriteReceipt");
+        prior = parsed as Partial<M4Receipt>;
       }
       if (prior && (prior.schemaVersion !== 2 || prior.kind !== "write" || prior.invocation !== write || prior.status !== "ok"
         || prior.target !== targetId || prior.revision !== revision || prior.artifact !== artifact || typeof prior.plan !== "string")) return refuse("accessWriteReceipt");

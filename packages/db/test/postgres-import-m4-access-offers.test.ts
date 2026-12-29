@@ -293,6 +293,16 @@ test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff un
   assert.deepEqual(await h.own.list("alex"), [], "an expired offer is not listed");
   assert.equal(await h.accept(offer).catch((e: Error) => e.message), "notFound", "nor accepted");
   assert.equal(await h.own.respond("alex", offer.id, "decline", offer.version), "notFound", "nor declined");
+  // Before the next write, staff see it as expired and get that answer, not a preview the database would refuse to confirm.
+  const queued = (await h.staff.list("admin"))!.filter((r) => r.kind === "offer").map((r) => [r.id, r.state, r.expired ?? false]);
+  assert.deepEqual(queued, [[offer.id, "open", true]], "the staff queue marks the lapsed offer expired");
+  assert.equal((await h.staff.list("admin", kept.id))!.find((r) => r.id === kept.id)?.expired, undefined, "a claimed offer is not expired");
+  const expiredAnswer = { kind: "refused", reason: "access.offerExpired" };
+  assert.deepEqual(await h.staff.act("admin", h.request(offer.id)), expiredAnswer, "no assignment preview for an expired offer");
+  assert.deepEqual(await h.staff.act("admin", h.request(offer.id), { tokenId: "a".repeat(64), version: "b".repeat(64), expiresAt: Date.now() + 60_000 }),
+    expiredAnswer, "nor a confirmation");
+  assert.deepEqual(await h.sql("SELECT count(*)::int AS n FROM legacy_access_actions WHERE record_id=$1", offer.id), [{ n: 0 }], "and no staff action is recorded");
+  assert.deepEqual(await h.grantCount(), one, "nothing granted");
   const lapsed = await h.write();
   assert.deepEqual([lapsed.stats[0], lapsed.stats[1], lapsed.step.rules["access.offerExpired"], lapsed.step.rules["access.claimed"]], [1, 1, 1, 1],
     "the next write hands the lapsed offer to staff and leaves the claimed one alone");

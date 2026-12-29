@@ -83,13 +83,16 @@ export class StaffMessagesService {
 }
 
 /** The person-facing line for a stored staff message, built at read time. */
-export function renderStaffMessage(kind: StaffMessageKind, body: string | null): { readonly text: string; readonly href: string } {
+/** The feed line of a staff message, in the reader's language (`ar`, else English). A message's own text is shown as staff wrote it. */
+export function renderStaffMessage(kind: StaffMessageKind, body: string | null, language: "en" | "ar" = "en"): { readonly text: string; readonly href: string } {
+  const ar = language === "ar";
   switch (kind) {
     case "profile_photo_request":
-      return { text: "StudentHub asked you to add a profile photo.", href: "/profile/documents" };
+      return { text: ar ? "طلبت StudentHub منك إضافة صورة شخصية." : "StudentHub asked you to add a profile photo.", href: "/profile/documents" };
     case "civil_id_request":
-      return { text: "StudentHub asked you to add your civil ID.", href: "/profile/civil-id" };
+      return { text: ar ? "طلبت StudentHub منك إضافة بطاقتك المدنية." : "StudentHub asked you to add your civil ID.", href: "/profile/civil-id" };
     case "message":
-      return { text: `Message from StudentHub: ${body ?? ""}`, href: "/notifications" };
+      // In Arabic the staff's own text is a first-strong isolate: it keeps its own direction, whatever language staff wrote in.
+      return { text: ar ? `رسالة من StudentHub: \u2068${body ?? ""}\u2069` : `Message from StudentHub: ${body ?? ""}`, href: "/notifications" };
   }
 }
