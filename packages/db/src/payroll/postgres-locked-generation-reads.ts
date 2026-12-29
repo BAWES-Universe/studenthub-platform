@@ -39,16 +39,20 @@ export class PostgresLockedGenerationReads {
   }
 
   /**
-   * Work payable v1 for exactly this company, no sub-companies. The assignments and the
-   * approved sessions read are then held FOR SHARE: every Work writer that could change
-   * them (decisions, corrections, deletes) locks the session FOR UPDATE first, so it waits
-   * for this transaction. The rows are read again under those locks and must not differ.
+   * Work payable v1 for exactly this company, no sub-companies. The assignments read, and
+   * every session of the company in the period whatever its status (approved, pending,
+   * rejected or still open), are then held FOR SHARE: every Work writer that could change
+   * one (a decision, a correction, a close or a delete) locks the session first, so it waits
+   * for this transaction. A pending session approved meanwhile is therefore approved after
+   * COMMIT, never between this read and the claim. The rows are read again under those
+   * locks and must not differ. The rebuild holds any claim with undecided hours, so a
+   * late approval can never land behind a claim this batch made.
    */
   async payableInputs(orgId: string, period: { readonly start: string; readonly end: string }): Promise<readonly WorkPayableInputRecord[]> {
     const query = { orgId, period, includeSubtree: false } as const;
     const first = await this.#work.payableInputs(query);
     await this.#c.query("SELECT 1 FROM work_assignments WHERE id = ANY($1::uuid[]) ORDER BY id FOR SHARE", [sorted(first.map(i => i.assignmentId))]);
-    await this.#c.query("SELECT 1 FROM work_sessions WHERE id = ANY($1::uuid[]) ORDER BY id FOR SHARE", [sorted(first.flatMap(i => i.sessions.map(s => s.sessionId)))]);
+    await this.#c.query("SELECT 1 FROM work_sessions WHERE org_id = $1 AND work_date BETWEEN $2::date AND $3::date ORDER BY id FOR SHARE", [orgId, period.start, period.end]);
     const held = await this.#work.payableInputs(query);
     if (!isDeepStrictEqual(first, held)) throw new Error("generation_work_changed");
     return held;

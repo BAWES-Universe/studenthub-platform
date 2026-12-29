@@ -79,7 +79,14 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
       work, claims, finalizedRoots, rates,
       authorize: async s => s.actorId === actorId && s.transferId === transferId && s.orgId === orgId && s.period.start === period.start && s.period.end === period.end,
     });
+    // A person and contract with hours in the period that are still pending or open can't be claimed yet: the claim
+    // covers the whole period, so hours approved after it would be left unpaid behind it. Held until every hour is
+    // decided (the reads keep those sessions from changing until COMMIT). A person with no approved hours makes no claim.
+    const undecided = sorted(inputs.filter(i => i.pendingSeconds > 0 || i.openSessions > 0)
+      .filter(i => inputs.some(o => o.personId === i.personId && o.payContractId === i.payContractId && o.sessions.length > 0))
+      .map(i => JSON.stringify([i.personId, i.payContractId, period.start, period.end])));
     const extra = [
+      ...undecided.map(key => ({ key, reason: "undecided_hours_in_period" })),
       // Imported legacy pay is not in pay_transfer_lines, so F2's claims can't see it.
       ...legacy.filter(p => inputs.some(i => i.personId === p && i.sessions.length > 0)).map(p => ({ key: p, reason: "legacy_pay_overlaps_period" })),
       ...batch.adjustmentReviews.map(r => ({ key: r.finalized.rootId, reason: "finalized_lineage_adjustment_review" })),

@@ -81,7 +81,7 @@ const reasons=(b:LockedStaffBatch)=>b.blocked.map(x=>x.reason).sort();
 test("F2_LOCKED_PG commits the company's approved contracted hours once, from locked rows, and replays the receipt",async()=>{
  const w=await world();
  const a=await w.person({candidate:"1.250",company:"2.000",cost:"0.500"}),b=await w.person({candidate:"1.000",company:"1.500"});
- await a.work("2026-11-03",3*3600);await a.work("2026-11-04",2.5*3600);await a.work("2026-11-05",3600,"pending");
+ await a.work("2026-11-03",3*3600);await a.work("2026-11-04",2.5*3600);await a.work("2026-11-05",3600,"rejected");
  await b.work("2026-11-10",4*3600);await b.work("2026-11-11",3600,"rejected");
  const branch=await w.person({candidate:"9.000",company:"9.000"},w.child,w.childStore);await branch.work("2026-11-12",3600);
  await a.work("2026-12-01",3600); // outside the period
@@ -90,7 +90,8 @@ test("F2_LOCKED_PG commits the company's approved contracted hours once, from lo
  const r=await commitGeneration(w.generation(),w.command(id,shown));
  assert.equal(r.kind,"committed");assert.equal(r.receipt.resultingVersion,1);
  const rows=await w.lines(id);
- // 5h30m at 1.250 = 6.875; company 5h30m at 2.000 + 0.500 transfer cost = 11.500. B: 4h, rejected hour unpaid.
+ // 5h30m at 1.250 = 6.875; company 5h30m at 2.000 + 0.500 transfer cost = 11.500. Rejected hours are unpaid.
+ // (A pending hour holds its person: see the undecided hours tests.)
  const expected=new Map([[a.id,["6.875","11.500",a.contract]],[b.id,["4.000","6.000",b.contract]]]);
  assert.deepEqual(new Map(rows.map(l=>[l.person_id,[l.candidate_total,l.company_total,l.calculation.contractId]])),expected);
  assert.ok(!rows.some(l=>l.person_id===branch.id),"a sub-company's hours stay out of the company's transfer");
@@ -193,4 +194,51 @@ test("F2_LOCKED_PG every unsafe case stays blocked or refused and nothing is wri
  const w5=await world(),p=await w5.person({candidate:"1.000",company:"2.000"});await p.work("2026-11-09",3600);
  id=await w5.transfer();shown=await w5.preview(id);w5.deny();
  await assert.rejects(commitGeneration(w5.generation(),w5.command(id,shown)),/not_found/);assert.equal((await w5.lines(id)).length,0);
+});
+
+test("F2_LOCKED_PG a pending session approved while the rebuild runs waits for COMMIT, and its person is held, so no approved hour is left behind a claim",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.000",company:"2.000"});await a.work("2026-11-03",2*3600);const pending=await a.work("2026-11-04",3600,"pending");
+ const b=await w.person({candidate:"1.000",company:"2.000"});await b.work("2026-11-05",3600);
+ const id=await w.transfer(),shown=await w.preview(id);
+ const key=JSON.stringify([a.id,a.contract,NOV.start,NOV.end]);
+ assert.deepEqual(shown.blocked,[{key,reason:"undecided_hours_in_period"}],"the person with a pending hour can't be claimed yet");
+ const other=await pool.connect();other.on("error",()=>{});
+ try{
+  const pid=(await other.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+  let approve:Promise<unknown>|undefined,waited=false;
+  // The hook runs after the second payable read, inside the commit's transaction.
+  const store=w.generation(hooked(async()=>{
+   approve=other.query("UPDATE work_sessions SET status='approved' WHERE id=$1",[pending]);
+   for(let i=0;i<200&&!waited;i++){
+    waited=(await pool.query("SELECT wait_event_type='Lock' AS waiting FROM pg_stat_activity WHERE pid=$1",[pid])).rows[0]?.waiting===true;
+    if(!waited)await new Promise(r=>setTimeout(r,25));
+   }
+  }));
+  await assert.rejects(commitGeneration(store,w.command(id,shown)),/generation_not_ready/);
+  assert.ok(waited,"the approval waited on the generation's lock on the pending session");
+  await approve;
+ }finally{other.release();}
+ assert.equal((await pool.query("SELECT status FROM work_sessions WHERE id=$1",[pending])).rows[0].status,"approved");
+ assert.deepEqual([(await w.lines(id)).length,await w.claims([a.id,b.id])],[0,0],"nothing was claimed or written while an hour was undecided");
+ // Now every hour is decided: the next run pays all three of a's hours and b's one.
+ const now=await w.preview(id);
+ assert.deepEqual(now.blocked,[]);
+ assert.equal((await commitGeneration(w.generation(),w.command(id,now))).kind,"committed");
+ assert.deepEqual((await w.lines(id)).map(l=>[l.person_id,l.candidate_total]).sort(),[[a.id,"3.000"],[b.id,"1.000"]].sort());
+});
+
+test("F2_LOCKED_PG an open session holds its person too; a person with only undecided hours makes no claim and holds nothing",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.000",company:"2.000"});await a.work("2026-11-03",3600);
+ const openId=randomUUID();
+ await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by,start_latitude,start_longitude) VALUES($1,$2,$3,$4,$5,'2026-11-06','2026-11-06T06:00:00Z',NULL,'timer','pending',$6,29.37,47.98)",
+  [openId,a.assignment,a.id,w.company,w.store,w.actor]);
+ const c=await w.person({candidate:"1.000",company:"2.000"});await c.work("2026-11-07",3600,"pending");
+ const d=await w.person({candidate:"1.000",company:"2.000"});await d.work("2026-11-08",3600);
+ const id=await w.transfer(),shown=await w.preview(id);
+ assert.deepEqual(shown.blocked,[{key:JSON.stringify([a.id,a.contract,NOV.start,NOV.end]),reason:"undecided_hours_in_period"}]);
+ assert.deepEqual(shown.lines.map(l=>l.personId).sort(),[a.id,d.id].sort(),"c has no approved hour, so no line and no hold");
+ await assert.rejects(commitGeneration(w.generation(),w.command(id,shown)),/generation_not_ready/);
+ assert.equal((await w.lines(id)).length,0);
 });
