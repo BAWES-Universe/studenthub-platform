@@ -48,7 +48,7 @@ never analyzed:
   - the insert;
   - for the refused overlap, 2 rollbacks.
 
-  Per batch: BEGIN, COMMIT, the ref locks and the writer fence; one principal lock per person per placement batch; one
+  Per batch: BEGIN, its plan mode (custom plans), COMMIT, the ref locks and the writer fence; one principal lock per person per placement batch; one
   relink per decision batch. What is left is one fixed set of statement texts, with the same counts at 30 candidates as
   at volume. The legacy copy is read the same number of times at both sizes.
 - The plan reads every link in one statement (`CANDIDATE_LINK_SQL`). One id is read through
@@ -56,7 +56,9 @@ never analyzed:
 - No work table is rescanned per row. Sequential-scan rows read stay under 20 per row written, from pg_stat_user_tables
   once the run's backends have exited, with track_counts on. The positive control is the index scans of
   `work_assignments`, at least one per placement and per session.
-- A replay finds every row unchanged and sends no insert or update to the work tables. Its relink changes no session.
+- A replay finds every row unchanged and leaves the work tables unchanged, row for row: its only writes are the
+  overlapping sessions the first run refused, tried again and rolled back alone, and each decision batch's relink, which
+  changes no row.
 - A rerun after legacy changed 25 written hour rows holds exactly those 25 as conflicts, and holds every decision on
   them or on their day. It writes nothing and does not complete.
 
@@ -67,7 +69,7 @@ at this size.
 
 Wall time and heap growth are diagnostics, never asserted.
 
-## Findings (sent to the importer; not fixed here)
+## Findings (sent to the importer)
 
 ### 1. Quadratic trigger checks when the work tables were analyzed while empty
 
@@ -90,12 +92,12 @@ Each insert then scans every row written so far:
 | never analyzed, store as on main | 14,531 | all | 14,531 | 278,200 |
 
 Projected over the full run, the sessions alone would read about 10 billion rows. With autovacuum on, an autoanalyze
-replans after about a minute, so the cost depends on timing. The likely fix is the same as for pay history (b1055b7e):
+replans after about a minute, so the cost depends on timing. FIXED by the importer in #1304 (b0ccc544), the same fix as for pay history (b1055b7e):
 `SET LOCAL plan_cache_mode = force_custom_plan` at the start of `PostgresWorkImportStore.#batch`'s transaction
-(packages/db/src/postgres-work-import.ts). The bound is pinned (`M5_CANDIDATE_VOLUME_ANALYZED_EMPTY`, a third of the
-volume, work tables analyzed while empty): on main it fails, at 11,674,866 rows read by sequential scans for 4,830
-placements, after 7 min 45 s. With the fix tried on a local dist patch it passes in 88 s, reading 18,396 rows
-(placements) and 108,316 rows (46,910 sessions).
+(packages/db/src/postgres-work-import.ts); the suite's statement book counts it once per batch ("batch plan mode").
+The bound is pinned (`M5_CANDIDATE_VOLUME_ANALYZED_EMPTY`, a third of the volume, work tables analyzed while empty).
+Before the fix it failed, at 11,674,866 rows read by sequential scans for 4,830 placements, after 7 min 45 s. With the
+fix it passes, reading 18,396 rows (placements) and 108,316 rows (46,910 sessions) on the local dist patch that preceded it.
 
 ### 2. Each batch overflows the writer's subtransaction cache
 
@@ -109,7 +111,7 @@ options are the importer's: smaller batches (30 rows or fewer), or no per-row sa
 ## Run
 
 ```
-. /tmp/lc/env.sh   # DATABASE_URL to a local PG17
+# Prerequisite: DATABASE_URL names a local, disposable PostgreSQL 17 the suite may create and drop databases on.
 npm run build
 node --test dist/packages/db/test/postgres-import-m5-candidatework-volume.test.js
 ```

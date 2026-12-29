@@ -445,6 +445,7 @@ function account(statements: readonly Sent[], e: Expected) {
     ["decision insert", starts("INSERT INTO work_decisions"), D],
     // Per batch: its transaction, its ref locks, its people's principal locks (placements only), the relink (decisions only).
     ["batch begin", is("BEGIN"), batchCount],
+    ["batch plan mode", is("SET LOCAL plan_cache_mode = force_custom_plan"), batchCount],
     // and one more: the hour totals read runs in a read-only transaction of its own.
     ["batch commit", is("COMMIT"), batchCount + 1],
     ["batch ref locks", starts("SELECT pg_advisory_xact_lock(k)"), batchCount],
@@ -553,7 +554,10 @@ test("M5_CANDIDATE_VOLUME_RUN at legacy volume the candidate hours run does what
     `SELECT '${t}' AS t, count(*)::int AS n, md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) AS d FROM ${t} x`).join(" UNION ALL ") + " ORDER BY 1")).rows;
   const stored = await digest();
   const replay = await w.run();
-  const rc = replay.receipt.candidateWork!.tables;
+  const rw = replay.receipt.candidateWork!;
+  assert.deepEqual([replay.exit, replay.receipt.status, rw.complete], [0, "ok", true], "the replay completes");
+  assert.deepEqual([rw.days, rw.legacyTotals], [r.receipt.candidateWork!.days, r.receipt.candidateWork!.legacyTotals], "and compares the same day and hour totals as the first run");
+  const rc = rw.tables;
   assert.deepEqual([rc.work_assignments.unchanged, rc.work_sessions.unchanged, rc.work_decisions.unchanged, rc.work_assignments.inserted + rc.work_sessions.inserted + rc.work_decisions.inserted, rc.work_sessions.refused],
     [e.placements, e.sessions.inserted, e.decisions.inserted, 0, e.sessions.refused], "a replay finds every written row unchanged, and refuses the same overlaps again");
   const writes = (s: readonly Sent[]) => s.filter((q) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(q.text) || /^\s*WITH\b[\s\S]*\bUPDATE\b/i.test(q.text))
