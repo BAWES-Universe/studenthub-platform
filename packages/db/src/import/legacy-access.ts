@@ -91,6 +91,22 @@ async function insert(client: pg.PoolClient, row: Placement, invocation: string,
   return id;
 }
 
+// Removal from the plan may mean a merge into a manager, an
+// unrecognised access flag, or a genuine revocation. Preserve that
+// distinction in history even when there is no successor yet.
+function withdrawal(current: Previous | undefined, row: Placement | undefined, group: string | null,
+  reason: string | null, collapsed: Set<string>, unknown: Set<string>) {
+  if (!current) return null;
+  if (!row) {
+    if (current.legacy_table === "store" && collapsed.has(current.legacy_id)) return "group";
+    if (current.legacy_table === "company_contact" && unknown.has(current.legacy_id)) return "changed";
+    return "revoked";
+  }
+  if (current.digest !== row.digest || current.org_id !== row.orgId || current.store_id !== row.storeId) return "changed";
+  if (group !== current.group_digest) return "group";
+  return current.kind !== (reason ? "review" : "offer") ? "policy" : null;
+}
+
 type Issue = { rule: string; legacyId: string };
 export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAccessRow[], invocation: string,
   policy: "offer" | "staffOnly", key: Buffer, removed?: { collapsed: readonly string[]; unknown: readonly string[] }) {
@@ -129,11 +145,7 @@ export async function importLegacyAccess(pool: pg.Pool, rows: readonly LegacyAcc
       const duplicate = row && (groups.get(groupOf(row))?.length ?? 0) > 1;
       const reason = !row ? null : !row.emailHmac ? row.reason : duplicate ? "access.emailDuplicate"
         : policy === "offer" ? null : "access.staffOnlyPolicy";
-      const changed = row && current && (current.digest !== row.digest || current.org_id !== row.orgId || current.store_id !== row.storeId);
-      const disappearance = current?.legacy_table === "store" && collapsed.has(current.legacy_id) ? "group"
-        : current?.legacy_table === "company_contact" && unknown.has(current.legacy_id) ? "changed" : "revoked";
-      const cause = !row ? disappearance : !current ? null : changed ? "changed" : group !== current.group_digest ? "group"
-        : current.kind !== (reason ? "review" : "offer") ? "policy" : null;
+      const cause = withdrawal(current, row, group, reason, collapsed, unknown);
       if (current?.state === "claimed" || current?.state === "assigned") {
         if (cause && cause !== "policy") stale.push(current.legacy_id);
         else unchanged++;
