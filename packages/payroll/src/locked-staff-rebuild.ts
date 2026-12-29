@@ -18,11 +18,11 @@ export interface LockedStaffReads {
   claims(personIds: readonly string[]): Promise<readonly LineClaim[]>;
   /** Paid history: these roots wherever paid, and these people's paid roots at this company whatever their sessions are now. */
   finalizedRoots(rootIds: readonly string[], personIds: readonly string[], companyId: string): Promise<readonly FinalizedRoot[]>;
-  /** Of these roots, the ones Finance has settled as late hours. */
+  /** Of these roots, the ones Finance has decided as late hours, at any version of their Work. */
   settledRoots(rootIds: readonly string[]): Promise<readonly string[]>;
   legacyPayOverlaps(personIds: readonly string[], period: Period): Promise<readonly string[]>;
-  /** Approved hours behind an earlier claim of the company that no line pays and Finance has not settled. */
-  lateHours(companyId: string): Promise<readonly { readonly personId: string; readonly contractId: string; readonly period: Period; readonly rootId: string }[]>;
+  /** Late hours of the company that no decision covers at their current Work: new ones, and settled ones that changed since (`previous`). */
+  lateHours(companyId: string): Promise<readonly { readonly personId: string; readonly contractId: string; readonly period: Period; readonly rootId: string; readonly previous: unknown }[]>;
   contracts(ids: readonly string[]): Promise<readonly { readonly contract: PayContract; readonly currencyCode: string | null }[]>;
 }
 /** The store refuses adjustment plans, so a review need is reported as blocked instead. */
@@ -53,7 +53,14 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
     if (!transfer) throw Error("not_found");
     if (transfer.status !== "draft" || transfer.deleted) throw Error("generation_transfer_not_draft");
     const orgId = transfer.companyId, period = Object.freeze({ start: transfer.period.start, end: transfer.period.end });
-    const inputs = await reads.payableInputs(orgId, period);
+    const read = await reads.payableInputs(orgId, period);
+    // Lineages Finance decided as late hours are paid (or waived) outside generation: they are left out of the batch, and
+    // reservation refuses them too. One whose Work changed since its decision holds below, as late hours again.
+    const settled = new Set(await reads.settledRoots(read.flatMap(i => i.sessions.map(s => s.lineageRootId))));
+    const inputs = read.map(i => {
+      const sessions = i.sessions.filter(s => !settled.has(s.lineageRootId));
+      return sessions.length === i.sessions.length ? i : Object.freeze({ ...i, sessions, approvedSeconds: sessions.reduce((n, s) => n + s.durationSeconds, 0) });
+    });
     const people = sorted(inputs.map(i => i.personId));
     const roots = sorted(inputs.flatMap(i => i.sessions.map(s => s.lineageRootId)));
     // Claims are this generation's own people: F2 matches them exactly. Paid history is complete for them at this
@@ -61,12 +68,9 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
     // the planner, which reviews it when its Work changed from what the paying line acknowledged.
     const claims = await reads.claims(people);
     const finalizedRoots = await reads.finalizedRoots(roots, people, orgId);
-    // Lineages Finance settled as late hours are paid already; one that reappears (say, corrected into this period)
-    // holds the batch, and reservation refuses it too.
-    const settled = await reads.settledRoots(roots);
     const legacy = await reads.legacyPayOverlaps(people, period);
-    // Hours approved after an earlier generation of any period of this company: no run may go ahead until Finance
-    // has recorded what became of each (paid by a line it added, or waived), so none is left unpaid unseen.
+    // Hours approved after an earlier generation of any period of this company, and settled ones whose Work changed
+    // since their decision: no run may go ahead until Finance has recorded what became of each at its current Work.
     const late = await reads.lateHours(orgId);
     const contracts = new Map((await reads.contracts(sorted(inputs.flatMap(i => i.payContractId === null ? [] : [i.payContractId])))).map(c => [c.contract.id, c]));
     const work: PayableWorkSource = {
@@ -102,9 +106,9 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
       .filter(i => inputs.some(o => o.personId === i.personId && o.payContractId === i.payContractId && o.sessions.length > 0))
       .map(i => JSON.stringify([i.personId, i.payContractId, period.start, period.end])));
     const extra = [
-      ...settled.map(key => ({ key, reason: "settled_late_hours_in_period" })),
       ...undecided.map(key => ({ key, reason: "undecided_hours_in_period" })),
-      ...sorted(late.map(l => JSON.stringify([l.personId, l.contractId, l.period.start, l.period.end]))).map(key => ({ key, reason: "late_hours_after_generation" })),
+      ...sorted(late.filter(l => !l.previous).map(l => JSON.stringify([l.personId, l.contractId, l.period.start, l.period.end]))).map(key => ({ key, reason: "late_hours_after_generation" })),
+      ...sorted(late.filter(l => l.previous).map(l => l.rootId)).map(key => ({ key, reason: "settled_late_hours_changed" })),
       // Imported legacy pay is not in pay_transfer_lines, so F2's claims can't see it.
       ...legacy.filter(p => inputs.some(i => i.personId === p && i.sessions.length > 0)).map(p => ({ key: p, reason: "legacy_pay_overlaps_period" })),
       ...batch.adjustmentReviews.map(r => ({ key: r.finalized.rootId, reason: "finalized_lineage_adjustment_review" })),

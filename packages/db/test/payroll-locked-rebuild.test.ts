@@ -6,7 +6,7 @@ import {runMigrations} from "@studenthub/db";
 import {PostgresPayLinesStore} from "../src/payroll/postgres-pay-lines-store.js";
 import {PostgresGenerationStore} from "../src/payroll/postgres-generation-store.js";
 import {PostgresLockedGenerationReads} from "../src/payroll/postgres-locked-generation-reads.js";
-import {PostgresLateHoursDispositions} from "../src/payroll/postgres-late-hours.js";
+import {PostgresLateHoursDispositions,type LateHoursDecision} from "../src/payroll/postgres-late-hours.js";
 import {validatePayLine} from "../../payroll/src/pay-lines.js";
 import {commitGeneration} from "../../payroll/src/generation-transaction.js";
 import {lockedStaffRebuild,type LockedStaffBatch,type LockedStaffReads} from "../../payroll/src/locked-staff-rebuild.js";
@@ -80,6 +80,18 @@ async function world(){
 /** The reads' methods as a plain object, so a test can replace one. */
 const bind=(r:PostgresLockedGenerationReads):LockedStaffReads=>({transfer:id=>r.transfer(id),payableInputs:(o,p)=>r.payableInputs(o,p),lineage:x=>r.lineage(x),claims:x=>r.claims(x),
  finalizedRoots:(x,p,o)=>r.finalizedRoots(x,p,o),settledRoots:x=>r.settledRoots(x),legacyPayOverlaps:(x,p)=>r.legacyPayOverlaps(x,p),lateHours:x=>r.lateHours(x),contracts:x=>r.contracts(x)});
+/**
+ * Finance's decide, as its page sends it: the version of the lineage's Work as Finance's list shows it (remembered per
+ * root, as an open page would), and an amount for a paid decision unless the test names one.
+ */
+const decider=(w:{actor:string;company:string},finance:PostgresLateHoursDispositions)=>{
+ const seen=new Map<string,string>();
+ return async(input:{rootId:string;command:string;version?:string}&({kind:"paid";lineId:string;amount?:string}|{kind:"waived";reason:string})):Promise<LateHoursDecision>=>{
+  let version=input.version??seen.get(input.rootId);
+  if(!version){version=((await finance.list(w.actor,w.company))??[]).find(l=>l.rootId===input.rootId)?.version??`lhv1:${"0".repeat(32)}`;seen.set(input.rootId,version);}
+  return finance.decide(w.actor,w.company,input.kind==="paid"?{...input,version,amount:input.amount??"0.500"}:{...input,version});
+ };
+};
 const reasons=(b:LockedStaffBatch)=>b.blocked.map(x=>x.reason).sort();
 
 test("F2_LOCKED_PG commits the company's approved contracted hours once, from locked rows, and replays the receipt",async()=>{
@@ -275,11 +287,11 @@ test("F2_LOCKED_PG hours created behind a claim, during the run or after it, are
  assert.deepEqual((await w.lines(nov)).map(l=>[l.person_id,l.candidate_total]),[[a.id,"2.000"]],"the claim paid the 2h it read");
  // After the commit: another session in the claimed period, created pending, then approved.
  const after=await a.work("2026-11-21",3600,"pending");
- const finance=new PostgresLateHoursDispositions(pool,w.policy);
+ const finance=new PostgresLateHoursDispositions(pool,w.policy),decide=decider(w,finance);
  assert.deepEqual((await finance.list(w.actor,w.company))!.map(l=>l.rootId),[during],"a pending hour is not late yet");
  await pool.query("UPDATE work_sessions SET status='approved' WHERE id=$1",[after]);
  const late=(await finance.list(w.actor,w.company))!;
- assert.deepEqual(late.map(l=>[l.rootId,l.personId,l.contractId,l.period.start,l.period.end,l.workDate,l.durationSeconds]),
+ assert.deepEqual(late.map(l=>[l.rootId,l.personId,l.contractId,l.period.start,l.period.end,l.session?.workDate,l.session?.durationSeconds]),
   [[during,a.id,a.contract,NOV.start,NOV.end,"2026-11-20",5400],[after,a.id,a.contract,NOV.start,NOV.end,"2026-11-21",3600]]);
  const key=JSON.stringify([a.id,a.contract,NOV.start,NOV.end]);
  // Every later run of the company holds on them, with their own reason: December's, and November again.
@@ -293,13 +305,13 @@ test("F2_LOCKED_PG hours created behind a claim, during the run or after it, are
  const extra=await w.transfer({start:"2027-01-01",end:"2027-01-31"}),line=randomUUID();
  await w.writer.appendLines(w.actor,extra,0,[{id:line,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.500",companyTotal:"3.000",note:"synthetic late November hours",calculation:{source:"manual"}}]);
  const generated=(await pool.query("SELECT line_id FROM pay_generation_claims WHERE transfer_id=$1",[nov])).rows[0].line_id;
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:during,command:randomUUID(),kind:"paid",lineId:generated}),{kind:"refused",code:"invalid_line"},"the generated line can't be said to pay them");
+ assert.deepEqual(await decide({rootId:during,command:randomUUID(),kind:"paid",lineId:generated}),{kind:"refused",code:"invalid_line"},"the generated line can't be said to pay them");
  const paid=randomUUID();
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:during,command:paid,kind:"paid",lineId:line}),{kind:"decided",rootId:during,disposition:"paid"});
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:during,command:paid,kind:"paid",lineId:line}),{kind:"decided",rootId:during,disposition:"paid"},"the same command replays");
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:during,command:randomUUID(),kind:"waived",reason:"twice"}),{kind:"refused",code:"not_late"},"settled once");
+ assert.deepEqual(await decide({rootId:during,command:paid,kind:"paid",lineId:line}),{kind:"decided",rootId:during,disposition:"paid"});
+ assert.deepEqual(await decide({rootId:during,command:paid,kind:"paid",lineId:line}),{kind:"decided",rootId:during,disposition:"paid"},"the same command replays");
+ assert.deepEqual(await decide({rootId:during,command:randomUUID(),kind:"waived",reason:"twice"}),{kind:"refused",code:"not_late"},"settled once");
  assert.equal((await w.preview(dec)).blocked.length,1,"one late hour is still unsettled");
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:after,command:randomUUID(),kind:"waived",reason:"entered in error, agreed with the store"}),{kind:"decided",rootId:after,disposition:"waived"});
+ assert.deepEqual(await decide({rootId:after,command:randomUUID(),kind:"waived",reason:"entered in error, agreed with the store"}),{kind:"decided",rootId:after,disposition:"waived"});
  assert.deepEqual(await finance.list(w.actor,w.company),[]);
  const clear=await w.preview(dec);
  assert.deepEqual(clear.blocked,[]);
@@ -310,7 +322,7 @@ test("F2_LOCKED_PG hours created behind a claim, during the run or after it, are
  // Only the company's own finance may see or settle them.
  w.deny();
  assert.equal(await finance.list(w.actor,w.company),null);
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:after,command:randomUUID(),kind:"waived",reason:"x"}),{kind:"refused",code:"not_found"});
+ assert.deepEqual(await decide({rootId:after,command:randomUUID(),kind:"waived",reason:"x"}),{kind:"refused",code:"not_found"});
 });
 
 test("F2_LOCKED_PG a lineage Finance settled is never generated again, its paying line keeps its amounts, and a command id means one decision",async()=>{
@@ -322,21 +334,21 @@ test("F2_LOCKED_PG a lineage Finance settled is never generated again, its payin
  const jan=await w.transfer({start:"2027-01-01",end:"2027-01-31"}),line=randomUUID(),spare=randomUUID();
  await w.writer.appendLines(w.actor,jan,0,[{id:line,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic late hours",calculation:{source:"manual"}},
   {id:spare,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"0.500",companyTotal:"1.000",note:"synthetic other",calculation:{source:"manual"}}]);
- const finance=new PostgresLateHoursDispositions(pool,w.policy);
+ const finance=new PostgresLateHoursDispositions(pool,w.policy),decide=decider(w,finance);
  // The same command with another line or another reason is another decision: a conflict, never the first one's success.
  const cmd=randomUUID();
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:r1,command:cmd,kind:"paid",lineId:line}),{kind:"decided",rootId:r1,disposition:"paid"});
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:r1,command:cmd,kind:"paid",lineId:spare}),{kind:"refused",code:"command_conflict"});
+ assert.deepEqual(await decide({rootId:r1,command:cmd,kind:"paid",lineId:line}),{kind:"decided",rootId:r1,disposition:"paid"});
+ assert.deepEqual(await decide({rootId:r1,command:cmd,kind:"paid",lineId:spare}),{kind:"refused",code:"command_conflict"});
  const wcmd=randomUUID();
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:r2,command:wcmd,kind:"waived",reason:" duplicate "}),{kind:"decided",rootId:r2,disposition:"waived"});
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:r2,command:wcmd,kind:"waived",reason:"duplicate"}),{kind:"decided",rootId:r2,disposition:"waived"},"the stored reason is trimmed, so this is the same form");
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:r2,command:wcmd,kind:"waived",reason:"another reason"}),{kind:"refused",code:"command_conflict"});
+ assert.deepEqual(await decide({rootId:r2,command:wcmd,kind:"waived",reason:" duplicate "}),{kind:"decided",rootId:r2,disposition:"waived"});
+ assert.deepEqual(await decide({rootId:r2,command:wcmd,kind:"waived",reason:"duplicate"}),{kind:"decided",rootId:r2,disposition:"waived"},"the stored reason is trimmed, so this is the same form");
+ assert.deepEqual(await decide({rootId:r2,command:wcmd,kind:"waived",reason:"another reason"}),{kind:"refused",code:"command_conflict"});
  // One command id sent for two lineages at the same moment records one decision; the other is a conflict, not an error.
  const r4=await a.work("2026-11-23",600),shared=randomUUID();
- const raced=await Promise.all([r3,r4].map(rootId=>finance.decide(w.actor,w.company,{rootId,command:shared,kind:"waived",reason:"raced"})));
+ const raced=await Promise.all([r3,r4].map(rootId=>decide({rootId,command:shared,kind:"waived",reason:"raced"})));
  assert.deepEqual(raced.map(r=>r.kind).sort(),["decided","refused"]);
  assert.deepEqual(raced.find(r=>r.kind==="refused"),{kind:"refused",code:"command_conflict"});
- for(const r of [r3,r4])if(!raced.some(x=>x.kind==="decided"&&x.rootId===r))await finance.decide(w.actor,w.company,{rootId:r,command:randomUUID(),kind:"waived",reason:"raced"});
+ for(const r of [r3,r4])if(!raced.some(x=>x.kind==="decided"&&x.rootId===r))await decide({rootId:r,command:randomUUID(),kind:"waived",reason:"raced"});
  // The line that pays r1 keeps paying it: its amounts can't be edited, its transfer can't be cancelled or deleted.
  await assert.rejects(w.writer.editLine(w.actor,jan,1,{id:line,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"0.000",companyTotal:"2.000",note:"synthetic late hours",calculation:{source:"manual"}}),/its amounts are kept/);
  /** A lifecycle change with the history row its guard requires, on one transaction. */
@@ -347,23 +359,100 @@ test("F2_LOCKED_PG a lineage Finance settled is never generated again, its payin
  await assert.rejects(change("delete"),/so it is kept/);
  await assert.rejects(change("cancel"),/so it is kept/);
  assert.equal(await w.writer.editLine(w.actor,jan,1,{id:spare,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"0.000",companyTotal:"1.000",note:"synthetic other",calculation:{source:"manual"}}),2,"a line that pays nothing late is edited as before");
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:randomUUID(),command:randomUUID(),kind:"paid",lineId:spare}),{kind:"refused",code:"not_late"});
+ assert.deepEqual(await decide({rootId:randomUUID(),command:randomUUID(),kind:"paid",lineId:spare}),{kind:"refused",code:"not_late"});
  const r5=await a.work("2026-11-24",600);
- assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:r5,command:randomUUID(),kind:"paid",lineId:spare}),{kind:"refused",code:"invalid_line"},"a line that pays nothing can't pay late hours");
- await finance.decide(w.actor,w.company,{rootId:r5,command:randomUUID(),kind:"waived",reason:"x"});
+ assert.deepEqual(await decide({rootId:r5,command:randomUUID(),kind:"paid",lineId:spare}),{kind:"refused",code:"invalid_line"},"a line that pays nothing can't pay late hours");
+ await decide({rootId:r5,command:randomUUID(),kind:"waived",reason:"x"});
  // Staff correct r1 into December. December holds on it, since Finance's January line already pays it.
  const moved=randomUUID();
  await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by,corrects_session_id) VALUES($1,$2,$3,$4,$5,'2026-12-05','2026-12-05T06:00:00Z','2026-12-05T07:00:00Z','correction','approved',$6,$7)",
   [moved,a.assignment,a.id,w.company,w.store,w.actor,r1]);
  const dec=await w.transfer({start:"2026-12-01",end:"2026-12-31"}),held=await w.preview(dec);
- assert.deepEqual(held.blocked,[{key:r1,reason:"settled_late_hours_in_period"}]);
+ assert.deepEqual(held.blocked,[{key:r1,reason:"settled_late_hours_changed"}],"its Work changed after it was settled, so it holds as changed");
+ assert.equal(held.lines.length,0,"and it is never in December's batch");
  await assert.rejects(commitGeneration(w.generation(),w.command(dec,held)),/generation_not_ready/);
  // Reservation refuses it too, even for a rebuild that didn't see the settlement, and so does the database.
- const blind=(c:pg.PoolClient):LockedStaffReads=>{const r=new PostgresLockedGenerationReads(c);return {...bind(r),settledRoots:async()=>[]};};
+ const blind=(c:pg.PoolClient):LockedStaffReads=>{const r=new PostgresLockedGenerationReads(c);return {...bind(r),settledRoots:async()=>[],lateHours:async()=>[]};};
  const store=w.generation(blind),c=await pool.connect();let b:LockedStaffBatch;
  try{await c.query("BEGIN");b=await lockedStaffRebuild(w.actor,blind)(c,dec);}finally{await c.query("ROLLBACK");c.release();}
- assert.deepEqual(b.blocked,[]);
+ assert.deepEqual([b.blocked,b.lines.length],[[],1]);
  await assert.rejects(commitGeneration(store,w.command(dec,b)),/generation_claim_conflict/);
  assert.equal((await w.lines(dec)).length,0);
  await assert.rejects(pool.query("INSERT INTO pay_generation_roots(root_id,line_id) VALUES($1,$2)",[r1,generated]),/Finance has settled these hours/);
+ // Finance looks again: the moved hour is the one January already pays, so it records that at the new version.
+ const changed=(await finance.list(w.actor,w.company))!.find(l=>l.rootId===r1)!;
+ assert.deepEqual([changed.session?.id,changed.session?.workDate,changed.previous?.kind,changed.previous?.lineId],[moved,"2026-12-05","paid",line]);
+ assert.deepEqual(await decide({rootId:r1,version:changed.version,command:randomUUID(),kind:"waived",reason:"moved to December; the January line already pays it"}),{kind:"decided",rootId:r1,disposition:"waived"});
+ // December's other hour generates; the moved one is left out, paid already.
+ await a.work("2026-12-09",7200);
+ const clear=await w.preview(dec);
+ assert.deepEqual([clear.blocked,clear.lines.map(l=>l.candidateTotal)],[[],["2.000"]]);
+ assert.equal((await commitGeneration(w.generation(),w.command(dec,clear))).kind,"committed");
+ assert.ok(!(await w.lines(dec))[0]!.calculation.provenance||!JSON.stringify((await w.lines(dec))[0]!.calculation).includes(r1),"December's line doesn't carry the settled lineage");
+});
+
+test("F2_LOCKED_PG a late hours decision binds the Work it reviewed: a stale one is refused, a correction after it (paid or waived) holds again until decided anew, and a line pays no more than it has",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.000",company:"2.000"});await a.work("2026-11-03",3600);
+ const nov=await w.transfer();assert.equal((await commitGeneration(w.generation(),w.command(nov,await w.preview(nov)))).kind,"committed");
+ const novLine=(await w.lines(nov))[0]!;
+ const [paidRoot,waivedRoot]=[await a.work("2026-11-20",3600),await a.work("2026-11-21",1800)];
+ const jan=await w.transfer({start:"2027-01-01",end:"2027-01-31"}),line=randomUUID(),topUp=randomUUID();
+ await w.writer.appendLines(w.actor,jan,0,[{id:line,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic late hours",calculation:{source:"manual"}},
+  {id:topUp,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic top-up",calculation:{source:"manual"}}]);
+ const finance=new PostgresLateHoursDispositions(pool,w.policy);
+ const listed=async(root:string)=>(await finance.list(w.actor,w.company))!.find(l=>l.rootId===root);
+ const decisions=async()=>Number((await pool.query("SELECT count(*) FROM pay_late_hours_dispositions WHERE root_id=ANY($1)",[[paidRoot,waivedRoot]])).rows[0].count);
+ const correct=async(of:string,day:string,minutes:number)=>{const id=randomUUID();
+  await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by,corrects_session_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'correction','approved',$9,$10)",
+   [id,a.assignment,a.id,w.company,w.store,day,new Date(`${day}T06:00:00Z`),new Date(Date.parse(`${day}T06:00:00Z`)+minutes*60000),w.actor,of]);return id;};
+ const dec=await w.transfer({start:"2026-12-01",end:"2026-12-31"});await a.work("2026-12-02",3600);
+ const holds=async()=>(await w.preview(dec)).blocked;
+ // A stale decision: Finance reviewed the 1h, staff corrected it to 1h30 before Finance sent the form.
+ const reviewed=(await listed(paidRoot))!;
+ const fixed=await correct(paidRoot,"2026-11-20",90);
+ const decide=(i:Parameters<PostgresLateHoursDispositions["decide"]>[2])=>finance.decide(w.actor,w.company,i);
+ assert.deepEqual(await decide({rootId:paidRoot,version:reviewed.version,command:randomUUID(),kind:"paid",lineId:line,amount:"1.000"}),{kind:"refused",code:"stale"});
+ assert.equal(await decisions(),0,"nothing recorded");
+ const now=(await listed(paidRoot))!;
+ assert.notEqual(now.version,reviewed.version);assert.deepEqual([now.session?.id,now.session?.durationSeconds,now.previous],[fixed,5400,null]);
+ // Paid: 1.000 of the January line for the 1h30 as it now stands, the other half hour's 0.500 later.
+ const paidCmd=randomUUID();
+ assert.deepEqual(await decide({rootId:paidRoot,version:now.version,command:paidCmd,kind:"paid",lineId:line,amount:"1"}),{kind:"decided",rootId:paidRoot,disposition:"paid"});
+ assert.deepEqual(await decide({rootId:paidRoot,version:now.version,command:paidCmd,kind:"paid",lineId:line,amount:"1.000"}),{kind:"decided",rootId:paidRoot,disposition:"paid"},"the same form replays");
+ assert.deepEqual(await decide({rootId:paidRoot,version:reviewed.version,command:paidCmd,kind:"paid",lineId:line,amount:"1.000"}),{kind:"refused",code:"command_conflict"},"for another version it is another decision");
+ assert.deepEqual(await decide({rootId:paidRoot,version:now.version,command:paidCmd,kind:"paid",lineId:line,amount:"0.900"}),{kind:"refused",code:"command_conflict"},"or another amount");
+ const waivedSeen=(await listed(waivedRoot))!;
+ // One line pays no more than it has: the January line is fully allocated now.
+ assert.deepEqual(await decide({rootId:waivedRoot,version:waivedSeen.version,command:randomUUID(),kind:"paid",lineId:line,amount:"0.001"}),{kind:"refused",code:"over_allocated"});
+ assert.deepEqual((await finance.payingLines(w.actor,w.company,[a.id]))!.map(l=>[l.lineId,l.unallocated]).sort(),[[line,"0.000"],[topUp,"1.000"]].sort());
+ assert.deepEqual(await decide({rootId:waivedRoot,version:waivedSeen.version,command:randomUUID(),kind:"waived",reason:"entered twice"}),{kind:"decided",rootId:waivedRoot,disposition:"waived"});
+ assert.deepEqual(await holds(),[],"both decided at the Work they reviewed");
+ // Corrected in November after it was paid: listed again beside the paid decision, and every run holds on it as changed.
+ const again=await correct(fixed,"2026-11-20",120);
+ const paidChanged=(await listed(paidRoot))!;
+ assert.deepEqual([paidChanged.session?.id,paidChanged.session?.durationSeconds,paidChanged.previous?.kind,paidChanged.previous?.amount,paidChanged.previous?.version],[again,7200,"paid","1.000",now.version]);
+ assert.deepEqual(await holds(),[{key:paidRoot,reason:"settled_late_hours_changed"}]);
+ // Corrected in November after it was waived, too.
+ await correct(waivedRoot,"2026-11-21",45);
+ assert.deepEqual((await listed(waivedRoot))!.previous?.kind,"waived");
+ assert.deepEqual((await holds()).map(b=>b.key).sort(),[paidRoot,waivedRoot].sort());
+ // The first decisions stand as recorded; Finance decides each again for the Work as it is now.
+ assert.equal(await decisions(),2);
+ assert.deepEqual(await decide({rootId:paidRoot,version:paidChanged.version,command:randomUUID(),kind:"paid",lineId:topUp,amount:"0.500"}),{kind:"decided",rootId:paidRoot,disposition:"paid"});
+ assert.deepEqual(await decide({rootId:waivedRoot,version:(await listed(waivedRoot))!.version,command:randomUUID(),kind:"waived",reason:"still entered twice"}),{kind:"decided",rootId:waivedRoot,disposition:"waived"});
+ assert.equal(await decisions(),4);
+ // Rejected after it was waived: listed and held once more; a removed session the same.
+ const inForce=(await listed(waivedRoot));assert.equal(inForce,undefined);
+ const waivedNow=(await pool.query("SELECT id FROM work_sessions WHERE corrects_session_id=$1",[waivedRoot])).rows[0].id;
+ await pool.query("UPDATE work_sessions SET status='rejected' WHERE id=$1",[waivedNow]);
+ assert.deepEqual([(await listed(waivedRoot))!.session?.status,(await holds()).map(b=>b.reason)],["rejected",["settled_late_hours_changed"]]);
+ assert.deepEqual(await decide({rootId:waivedRoot,version:(await listed(waivedRoot))!.version,command:randomUUID(),kind:"waived",reason:"rejected; nothing was paid for it"}),{kind:"decided",rootId:waivedRoot,disposition:"waived"});
+ // December now generates its own hour only; November's line is the one it was.
+ const clear=await w.preview(dec);
+ assert.deepEqual([clear.blocked,clear.lines.map(l=>l.candidateTotal)],[[],["1.000"]]);
+ assert.equal((await commitGeneration(w.generation(),w.command(dec,clear))).kind,"committed");
+ assert.deepEqual((await w.lines(nov)).map(l=>l.candidate_total),[novLine.candidate_total]);
+ // The record is append-only.
+ await assert.rejects(pool.query("UPDATE pay_late_hours_dispositions SET reason='x' WHERE root_id=$1",[waivedRoot]),/append-only/);
 });

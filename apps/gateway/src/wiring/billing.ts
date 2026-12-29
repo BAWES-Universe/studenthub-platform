@@ -85,7 +85,13 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
         commit: (viewer, id, command) => commitGeneration(generation.store(rebuildFor(viewer)), { actorId: viewer, transferId: id, ...command }) }),
       // A-18 late hours: the same write rule, decided again by the store on its own transaction.
       financeLateHours: createFinanceLateHoursHttp({ sessions: access.loginStore.sessions, origin,
-        list: (viewer, company) => lateHours.list(viewer, company), decide: (viewer, company, input) => lateHours.decide(viewer, company, input) }),
+        list: async (viewer, company) => {
+          const late = await lateHours.list(viewer, company);
+          if (!late) return null;
+          return { late, lines: await lateHours.payingLines(viewer, company, late.map((l) => l.personId)) ?? [] };
+        },
+        decide: (viewer, company, input) => lateHours.decide(viewer, company, input),
+        receipt: (viewer, company, command) => lateHours.receipt(viewer, company, command) }),
       payHistory: createPayHistoryHttp({ sessions: access.loginStore.sessions, reads: new PostgresPayHistoryReads({ pool }) }),
     },
     async close() { await pool.end(); },
