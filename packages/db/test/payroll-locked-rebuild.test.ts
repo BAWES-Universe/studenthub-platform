@@ -1,0 +1,196 @@
+import {test,before,after} from "node:test";
+import assert from "node:assert/strict";
+import {randomInt,randomUUID} from "node:crypto";
+import pg from "pg";
+import {runMigrations} from "@studenthub/db";
+import {PostgresPayLinesStore} from "../src/payroll/postgres-pay-lines-store.js";
+import {PostgresGenerationStore} from "../src/payroll/postgres-generation-store.js";
+import {PostgresLockedGenerationReads} from "../src/payroll/postgres-locked-generation-reads.js";
+import {validatePayLine} from "../../payroll/src/pay-lines.js";
+import {commitGeneration} from "../../payroll/src/generation-transaction.js";
+import {lockedStaffRebuild,type LockedStaffBatch,type LockedStaffReads} from "../../payroll/src/locked-staff-rebuild.js";
+// F2 locked rebuild on a disposable PostgreSQL: the staff Generate batch is valued from
+// Work, contract and claim rows held on the generation store's own transaction.
+// Synthetic data only. Same plain-local DATABASE_URL rule as payroll-generation.test.ts.
+const connectionString=process.env.DATABASE_URL;
+if(!connectionString)throw Error("F2 tests require explicit local disposable DATABASE_URL (no default)");
+const databaseUrl=new URL(connectionString);
+if(!["postgres:","postgresql:"].includes(databaseUrl.protocol)||
+   !["localhost","127.0.0.1","[::1]"].includes(databaseUrl.hostname)||
+   databaseUrl.search||databaseUrl.hash||databaseUrl.pathname.length<2||databaseUrl.port==="0"){
+ throw Error("F2 tests require a plain local DATABASE_URL with an explicit database name");
+}
+const pool=new pg.Pool({
+ host:databaseUrl.hostname==="[::1]"?"::1":"127.0.0.1",
+ port:Number(databaseUrl.port||"5432"),
+ user:decodeURIComponent(databaseUrl.username),
+ password:decodeURIComponent(databaseUrl.password),
+ database:decodeURIComponent(databaseUrl.pathname.slice(1)),
+});
+before(async()=>{await runMigrations(pool);});
+after(()=>pool.end());
+
+const REF="a".repeat(64),NOV={start:"2026-11-01",end:"2026-11-30"};
+const reads=(c:pg.PoolClient):LockedStaffReads=>new PostgresLockedGenerationReads(c);
+/** The real reads, with a hook that runs inside the commit transaction after Work is locked. */
+const hooked=(hook:()=>Promise<void>)=>(c:pg.PoolClient):LockedStaffReads=>{
+ const r=new PostgresLockedGenerationReads(c);
+ return {transfer:id=>r.transfer(id),payableInputs:(o,p)=>r.payableInputs(o,p),lineage:x=>r.lineage(x),claims:x=>r.claims(x),
+  finalizedRoots:x=>r.finalizedRoots(x),legacyPayOverlaps:(x,p)=>r.legacyPayOverlaps(x,p),contracts:async x=>{await hook();return r.contracts(x);}};
+};
+
+async function world(){
+ const company=randomUUID(),child=randomUUID(),actor=randomUUID(),store=randomUUID(),childStore=randomUUID();
+ await pool.query("INSERT INTO organizations(id,name) VALUES($1,'Synthetic company')",[company]);
+ await pool.query("INSERT INTO organizations(id,name,parent_org_id) VALUES($1,'Synthetic branch',$2)",[child,company]);
+ await pool.query("INSERT INTO principals(id) VALUES($1)",[actor]);
+ for(const [id,org] of [[store,company],[childStore,child]])await pool.query("INSERT INTO organization_stores(id,org_id,name,created_by_ref,updated_by_ref) VALUES($1,$2,'Synthetic store',$3,$3)",[id,org,REF]);
+ const currency=async(code:string)=>{const id=randomUUID();await pool.query("INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,code,status,created_by_ref,updated_by_ref,created_at,updated_at) VALUES($1,'currency',$2,$3,$4,'active',$5,$5,now(),now())",[id,`Synthetic ${code} ${id}`,`synthetic ${code.toLowerCase()} ${id}`,code,REF]);return id;};
+ const kwd=await currency("KWD"),usd=await currency("USD");
+ /** A person placed at a store, with an hourly contract unless rates is null. */
+ const person=async(rates:{candidate:string;company:string;cost?:string;currency?:string}|null,org=company,storeId=store)=>{
+  const id=randomUUID(),assignment=randomUUID(),contract=rates?randomUUID():null;await pool.query("INSERT INTO principals(id) VALUES($1)",[id]);
+  if(rates)await pool.query(`INSERT INTO pay_contracts(id,candidate_principal_id,company_org_id,store_id,pay_model,start_date,currency_id,transfer_cost,auto_generate,status,
+    candidate_hourly_rate,company_hourly_rate,created_at,updated_at) VALUES($1,$2,$3,$4,'hourly','2026-10-01',$5,$6,false,'active',$7,$8,now(),now())`,
+   [contract,id,org,storeId,rates.currency??kwd,rates.cost??"0",rates.candidate,rates.company]);
+  await pool.query("INSERT INTO work_assignments(id,person_principal_id,org_id,store_id,pay_contract_id,contract_resolution,start_date,end_date,source,created_by) VALUES($1,$2,$3,$4,$5,'{}','2026-11-01',NULL,'staff',$6)",[assignment,id,org,storeId,contract,actor]);
+  const sessions:string[]=[];
+  /** One closed manual session, started at 06:00Z on that day. */
+  const work=async(day:string,seconds:number,status="approved")=>{const s=randomUUID();const start=new Date(`${day}T06:00:00Z`);
+   await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'manual',$9,$10)",
+    [s,assignment,id,org,storeId,day,start,new Date(start.getTime()+seconds*1000),status,actor]);sessions.push(s);return s;};
+  return {id,assignment,contract,sessions,work};
+ };
+ let allowed=true;const policy=async(_c:pg.PoolClient,a:string,co:string)=>allowed&&a===actor&&co===company;
+ const writer=new PostgresPayLinesStore(pool,policy,validatePayLine);
+ const transfer=async(period=NOV)=>{const id=randomUUID();await writer.create(actor,{id,companyId:company,periodStart:period.start,periodEnd:period.end,currencyCode:"KWD"});return id;};
+ const generation=(open=reads)=>new PostgresGenerationStore(pool,policy,validatePayLine,lockedStaffRebuild(actor,open));
+ /** The read-only preview: the same rebuild on its own transaction, rolled back. */
+ const preview=async(id:string):Promise<LockedStaffBatch>=>{const c=await pool.connect();try{await c.query("BEGIN");return await lockedStaffRebuild(actor,reads)(c,id);}finally{await c.query("ROLLBACK");c.release();}};
+ const command=(id:string,b:LockedStaffBatch)=>({actorId:actor,transferId:id,expectedVersion:0,batchKey:b.key,expectedRevision:b.revision});
+ const lines=async(id:string)=>(await pool.query<{person_id:string;candidate_total:string;company_total:string;calculation:Record<string,unknown>}>("SELECT person_id,candidate_total::text,company_total::text,calculation FROM pay_transfer_lines WHERE transfer_id=$1 ORDER BY person_id",[id])).rows;
+ const claims=async(personIds:string[])=>Number((await pool.query("SELECT count(*) FROM pay_generation_claims WHERE person_id=ANY($1)",[personIds])).rows[0].count);
+ /** draft -> locked through the F-3 lifecycle history the guard requires. */
+ const lock=async(id:string)=>{const c=await pool.connect();try{await c.query("BEGIN");const v=(await c.query("SELECT version FROM pay_transfers WHERE id=$1 FOR UPDATE",[id])).rows[0].version;
+  await c.query("INSERT INTO pay_transfer_lifecycle_history(transfer_id,actor_id,action,from_status,to_status,deleted,occurred_at,source_version) VALUES($1,$2,'lock','draft','locked',false,now(),$3)",[id,actor,v]);
+  await c.query("UPDATE pay_transfers SET status='locked',version=version+1 WHERE id=$1",[id]);await c.query("COMMIT");}finally{c.release();}};
+ return {company,child,childStore,actor,store,usd,person,writer,transfer,generation,preview,command,lines,claims,lock,deny:()=>{allowed=false;}};
+}
+const reasons=(b:LockedStaffBatch)=>b.blocked.map(x=>x.reason).sort();
+
+test("F2_LOCKED_PG commits the company's approved contracted hours once, from locked rows, and replays the receipt",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.250",company:"2.000",cost:"0.500"}),b=await w.person({candidate:"1.000",company:"1.500"});
+ await a.work("2026-11-03",3*3600);await a.work("2026-11-04",2.5*3600);await a.work("2026-11-05",3600,"pending");
+ await b.work("2026-11-10",4*3600);await b.work("2026-11-11",3600,"rejected");
+ const branch=await w.person({candidate:"9.000",company:"9.000"},w.child,w.childStore);await branch.work("2026-11-12",3600);
+ await a.work("2026-12-01",3600); // outside the period
+ const id=await w.transfer(),shown=await w.preview(id);
+ assert.deepEqual(shown.blocked,[]);assert.equal(shown.lines.length,2);
+ const r=await commitGeneration(w.generation(),w.command(id,shown));
+ assert.equal(r.kind,"committed");assert.equal(r.receipt.resultingVersion,1);
+ const rows=await w.lines(id);
+ // 5h30m at 1.250 = 6.875; company 5h30m at 2.000 + 0.500 transfer cost = 11.500. B: 4h, rejected hour unpaid.
+ const expected=new Map([[a.id,["6.875","11.500",a.contract]],[b.id,["4.000","6.000",b.contract]]]);
+ assert.deepEqual(new Map(rows.map(l=>[l.person_id,[l.candidate_total,l.company_total,l.calculation.contractId]])),expected);
+ assert.ok(!rows.some(l=>l.person_id===branch.id),"a sub-company's hours stay out of the company's transfer");
+ const roots=(await pool.query("SELECT root_id FROM pay_generation_roots WHERE root_id=ANY($1) ORDER BY root_id",[[...a.sessions,...b.sessions]])).rows.map(x=>x.root_id);
+ assert.deepEqual(roots,[a.sessions[0],a.sessions[1],b.sessions[0]].sort());
+ assert.equal(await w.claims([a.id,b.id]),2);
+ const again=await commitGeneration(w.generation(),w.command(id,shown));
+ assert.equal(again.kind,"replayed");assert.deepEqual(again.receipt,r.receipt);assert.equal((await w.lines(id)).length,2);
+});
+
+test("F2_LOCKED_PG a contract or Work change after the preview refuses the commit and writes nothing",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.250",company:"2.000"});await a.work("2026-11-03",3*3600);await a.work("2026-11-04",3600);
+ const id=await w.transfer();let shown=await w.preview(id);
+ // An edit that leaves the amounts alone still changes the rate snapshot the lines record.
+ await pool.query("UPDATE pay_contracts SET end_date='2026-12-31',updated_at=now() WHERE id=$1",[a.contract]);
+ await assert.rejects(commitGeneration(w.generation(),w.command(id,shown)),/generation_snapshot_changed/);
+ const edited=await w.preview(id);assert.deepEqual(edited.lines.map(l=>l.candidateTotal),shown.lines.map(l=>l.candidateTotal));
+ shown=edited;
+ await pool.query("UPDATE pay_contracts SET candidate_hourly_rate=1.500,updated_at=now() WHERE id=$1",[a.contract]);
+ await assert.rejects(commitGeneration(w.generation(),w.command(id,shown)),/generation_snapshot_changed/);
+ const second=await w.preview(id);assert.notEqual(second.revision,shown.revision);assert.equal(second.key,shown.key);
+ await pool.query("UPDATE work_sessions SET status='rejected' WHERE id=$1",[a.sessions[1]]);
+ await assert.rejects(commitGeneration(w.generation(),w.command(id,second)),/generation_snapshot_changed/);
+ assert.equal((await w.lines(id)).length,0);assert.equal(await w.claims([a.id]),0);
+});
+
+test("F2_LOCKED_PG a manual line committed while the rebuild runs is a claim conflict, not a second payment",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.250",company:"2.000"});await a.work("2026-11-03",3*3600);
+ const id=await w.transfer(),manual=await w.transfer(),shown=await w.preview(id);
+ let ran=false;
+ const store=w.generation(hooked(async()=>{if(ran)return;ran=true;
+  await w.writer.appendLines(w.actor,manual,0,[{id:randomUUID(),personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic manual",calculation:{source:"manual"}}]);}));
+ await assert.rejects(commitGeneration(store,w.command(id,shown)),/generation_claim_conflict/);
+ assert.ok(ran);assert.equal((await w.lines(id)).length,0);assert.equal((await w.lines(manual)).length,1);assert.equal(await w.claims([a.id]),0);
+});
+
+test("F2_LOCKED_PG Work writers wait for the generation's COMMIT on the sessions it pays",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.000",company:"2.000"});await a.work("2026-11-03",2*3600);
+ const id=await w.transfer(),shown=await w.preview(id);
+ const other=await pool.connect();other.on("error",()=>{});
+ try{
+  const pid=(await other.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+  let reject:Promise<unknown>|undefined,waited=false;
+  const store=w.generation(hooked(async()=>{
+   reject=other.query("UPDATE work_sessions SET status='rejected' WHERE id=$1",[a.sessions[0]]);
+   for(let i=0;i<200&&!waited;i++){
+    waited=(await pool.query("SELECT wait_event_type='Lock' AS waiting FROM pg_stat_activity WHERE pid=$1",[pid])).rows[0]?.waiting===true;
+    if(!waited)await new Promise(r=>setTimeout(r,25));
+   }
+  }));
+  const r=await commitGeneration(store,w.command(id,shown));
+  assert.equal(r.kind,"committed");assert.ok(waited,"the session update waited on the generation's FOR SHARE lock");
+  await reject;
+  // The writer went through after COMMIT: the paid hours are now a finalized-lineage matter, never silently repriced.
+  assert.equal((await pool.query("SELECT status FROM work_sessions WHERE id=$1",[a.sessions[0]])).rows[0].status,"rejected");
+  assert.deepEqual((await w.lines(id)).map(l=>l.candidate_total),["2.000"]);
+ }finally{other.release();}
+});
+
+test("F2_LOCKED_PG every unsafe case stays blocked or refused and nothing is written",async()=>{
+ const w=await world();
+ // Contract-less hours need the manual valuation path.
+ const manual=await w.person(null);await manual.work("2026-11-03",3600);
+ let id=await w.transfer(),shown=await w.preview(id);
+ assert.deepEqual(reasons(shown),["explicit_manual_valuation_required"]);
+ await assert.rejects(commitGeneration(w.generation(),w.command(id,shown)),/generation_not_ready/);
+ assert.equal((await w.lines(id)).length,0);
+
+ // Legacy already paid this person for an overlapping period.
+ const w2=await world(),paid=await w2.person({candidate:"1.000",company:"2.000"});await paid.work("2026-11-05",3600);
+ const lt=String(randomInt(1,2**47)),ll=String(randomInt(1,2**47));
+ await pool.query("INSERT INTO legacy_pay_history_transfers(legacy_ref,legacy_transfer_id,org_id,period_start,period_end,currency_code,legacy_status,candidate_total,company_total,digest) VALUES($1,$2,$3,'2026-11-01','2026-11-15','KWD','complete',1,2,$4)",[`lht:${lt}`,lt,w2.company,"b".repeat(64)]);
+ await pool.query("INSERT INTO legacy_pay_history_lines(legacy_ref,legacy_line_id,transfer_ref,person_id,store_id,org_id,currency_code,candidate_total,company_total,contract_type,paid,settled,arithmetic,digest) VALUES($1,$2,$3,$4,$5,$6,'KWD',1,2,'HOURLY',true,true,'formula',$7)",[`lhl:${ll}`,ll,`lht:${lt}`,paid.id,w2.store,w2.company,"c".repeat(64)]);
+ id=await w2.transfer();shown=await w2.preview(id);
+ assert.deepEqual(shown.blocked,[{key:paid.id,reason:"legacy_pay_overlaps_period"}]);assert.equal(shown.lines.length,1);
+ await assert.rejects(commitGeneration(w2.generation(),w2.command(id,shown)),/generation_not_ready/);
+ const later=await w2.preview(await w2.transfer({start:"2026-11-16",end:"2026-11-30"}));
+ assert.deepEqual(later.blocked,[]);assert.equal(later.lines.length,0,"no hours after the legacy period");
+
+ // Hours already on a locked transfer: the same period again is a claim, and the root needs an adjustment review.
+ const w3=await world(),done=await w3.person({candidate:"1.000",company:"2.000"});await done.work("2026-11-07",3600);
+ const first=await w3.transfer();await commitGeneration(w3.generation(),w3.command(first,await w3.preview(first)));await w3.lock(first);
+ id=await w3.transfer();shown=await w3.preview(id);
+ assert.deepEqual(reasons(shown),["existing_line_including_manual","finalized_lineage_adjustment_review"]);
+ assert.deepEqual(shown.blocked.find(x=>x.reason==="finalized_lineage_adjustment_review")?.key,done.sessions[0]);
+ await assert.rejects(commitGeneration(w3.generation(),w3.command(id,shown)),/generation_not_ready/);
+ // ...and a transfer that left draft is never rebuilt.
+ await assert.rejects(w3.preview(first),/generation_transfer_not_draft/);
+ await assert.rejects(commitGeneration(w3.generation(),{...w3.command(first,shown),batchKey:"other"}),/generation_transfer_not_draft/);
+ assert.equal((await w3.lines(id)).length,0);
+
+ // A contract in another currency than the transfer is refused, never relabelled.
+ const w4=await world(),usd=await w4.person({candidate:"1.000",company:"2.000",currency:w4.usd});await usd.work("2026-11-09",3600);
+ await assert.rejects(w4.preview(await w4.transfer()),/generation_currency_mismatch/);
+
+ // Authority stays the store's: a denied actor sees not_found before any rebuild.
+ const w5=await world(),p=await w5.person({candidate:"1.000",company:"2.000"});await p.work("2026-11-09",3600);
+ id=await w5.transfer();shown=await w5.preview(id);w5.deny();
+ await assert.rejects(commitGeneration(w5.generation(),w5.command(id,shown)),/not_found/);assert.equal((await w5.lines(id)).length,0);
+});

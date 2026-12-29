@@ -314,6 +314,7 @@
     "dist/packages/db/test/postgres-work-track-acceptance.test.js"
   ],
   "dbNodeTests": [
+    "dist/packages/db/test/payroll-locked-rebuild.test.js",
     "dist/packages/db/test/safe-write-store.test.js"
   ],
   "dbMutationTests": [

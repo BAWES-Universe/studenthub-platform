@@ -1,0 +1,90 @@
+/** F2 locked rebuild for the staff Generate action: the authoritative batch the
+ * generation store appends, computed from rows the reads hold until COMMIT.
+ * It neither authorizes nor persists; PostgresGenerationStore does both.
+ */
+import { createHash } from "node:crypto";
+import { resolveEffectiveRate } from "../../pay-contracts/src/resolution.js";
+import type { PayContract } from "../../pay-contracts/src/types.js";
+import type { PayableInput, PayableLineage, PayableWorkSource } from "../../work/src/payable.js";
+import type { FinalizedRoot, LineClaim, Period } from "./generation.js";
+import type { GenerationValuationPort, ValuedGenerationBatch } from "./generation-valuation.js";
+import { buildScopedStaffGeneration } from "./staff-generation.js";
+
+/** What the rebuild reads, all on one client inside the store's transaction (PostgresLockedGenerationReads). */
+export interface LockedStaffReads {
+  transfer(id: string): Promise<{ readonly companyId: string; readonly period: Period; readonly currencyCode: string; readonly status: string; readonly deleted: boolean } | undefined>;
+  payableInputs(orgId: string, period: Period): Promise<readonly PayableInput[]>;
+  lineage(rootIds: readonly string[]): Promise<readonly PayableLineage[]>;
+  claims(personIds: readonly string[]): Promise<readonly LineClaim[]>;
+  finalizedRoots(rootIds: readonly string[]): Promise<readonly FinalizedRoot[]>;
+  legacyPayOverlaps(personIds: readonly string[], period: Period): Promise<readonly string[]>;
+  contracts(ids: readonly string[]): Promise<readonly { readonly contract: PayContract; readonly currencyCode: string | null }[]>;
+}
+/** The store refuses adjustment plans, so a review need is reported as blocked instead. */
+export type LockedStaffBatch = Omit<ValuedGenerationBatch, "adjustmentReviews"> & { readonly adjustmentReviews: readonly never[] };
+
+const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
+
+/** A contract's whole rate-bearing state; any change gives a new revision, so a preview can't commit stale rates. */
+function contractRevision(c: PayContract, currencyCode: string): string {
+  return hash(["f2-contract-rate-v1", c.id, c.candidateId, c.companyId, c.storeId, c.startDate, c.endDate ?? null, currencyCode,
+    c.transferCost, c.status, c.terms, c.updatedAt, c.deletedAt ?? null]);
+}
+
+/**
+ * One actor's rebuild, shaped as LockedGenerationRebuild: `(client, transferId, batchKey)`.
+ * The same function makes the read-only preview, so its key and revision are the ones commit checks.
+ */
+export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => LockedStaffReads) {
+  if (!actorId) throw Error("invalid_staff_generation_scope");
+  return async (client: C, transferId: string, _batchKey?: string): Promise<LockedStaffBatch> => {
+    const reads = open(client);
+    const transfer = await reads.transfer(transferId);
+    if (!transfer) throw Error("not_found");
+    if (transfer.status !== "draft" || transfer.deleted) throw Error("generation_transfer_not_draft");
+    const orgId = transfer.companyId, period = Object.freeze({ start: transfer.period.start, end: transfer.period.end });
+    const inputs = await reads.payableInputs(orgId, period);
+    const people = sorted(inputs.map(i => i.personId));
+    const roots = sorted(inputs.flatMap(i => i.sessions.map(s => s.lineageRootId)));
+    // Claims and finalized roots are this generation's own people and roots: F2 matches claims
+    // exactly and blocks any finalized root a session carries, so other people's history can't change the batch.
+    const claims = await reads.claims(people);
+    const finalizedRoots = await reads.finalizedRoots(roots);
+    const legacy = await reads.legacyPayOverlaps(people, period);
+    const contracts = new Map((await reads.contracts(sorted(inputs.flatMap(i => i.payContractId === null ? [] : [i.payContractId])))).map(c => [c.contract.id, c]));
+    const work: PayableWorkSource = {
+      payableInputs: async q => {
+        if (q.orgId !== orgId || q.includeSubtree !== false || q.period.start !== period.start || q.period.end !== period.end || q.personId !== undefined || q.payContractId !== undefined) throw Error("payable_query_scope_mismatch");
+        return inputs;
+      },
+      lineage: ids => reads.lineage(ids),
+    };
+    const rates: GenerationValuationPort = {
+      resolve: async candidate => {
+        if (candidate.kind !== "hourly" || candidate.contractId === null) throw Error("generation_rate_scope_mismatch");
+        const held = contracts.get(candidate.contractId);
+        if (!held) throw Error("generation_contract_unavailable");
+        const { contract, currencyCode } = held;
+        if (contract.companyId !== candidate.orgId || contract.candidateId !== candidate.personId) throw Error("generation_contract_scope_mismatch");
+        if (currencyCode !== transfer.currencyCode) throw Error("generation_currency_mismatch");
+        const storeId = candidate.inputs[0]!.storeId;
+        const rate = resolveEffectiveRate({ candidateId: candidate.personId, storeId, contracts: [contract], period: candidate.period, today: candidate.period.end, contractId: contract.id });
+        // Staff Generate enters no bonus; the contract's transfer cost is charged once per line, as legacy does.
+        return { personId: candidate.personId, contractId: contract.id, orgId: candidate.orgId, storeId, currencyCode, revision: contractRevision(contract, currencyCode),
+          rate, bonus: "0.000", bonusCommissionPercent: "0.000", transferCost: contract.transferCost };
+      },
+    };
+    const batch = await buildScopedStaffGeneration({ actorId, transferId, orgId, period }, {
+      work, claims, finalizedRoots, rates,
+      authorize: async s => s.actorId === actorId && s.transferId === transferId && s.orgId === orgId && s.period.start === period.start && s.period.end === period.end,
+    });
+    const extra = [
+      // Imported legacy pay is not in pay_transfer_lines, so F2's claims can't see it.
+      ...legacy.filter(p => inputs.some(i => i.personId === p && i.sessions.length > 0)).map(p => ({ key: p, reason: "legacy_pay_overlaps_period" })),
+      ...batch.adjustmentReviews.map(r => ({ key: r.finalized.rootId, reason: "finalized_lineage_adjustment_review" })),
+    ];
+    return Object.freeze({ ...batch, blocked: [...batch.blocked, ...extra], adjustmentReviews: [] as never[],
+      revision: extra.length ? hash(["f2-staff-locked-v1", batch.revision, extra]) : batch.revision });
+  };
+}
