@@ -15,7 +15,7 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // unknown (null), or hard-deletes the contact's link. For each, the second and third `plan` + `write` pin the exit code,
 // the receipt status, the company_contact step's counts, rule codes and write outcomes, the vanished and stale counts,
 // and the company contacts, the grants, the store manager access and the contact id map rows; every other public table
-// is compared row for row too. It is a characterization of today's CLI, not a change to it.
+// is compared row for row too. The fixture decisions apply only in the scratch database.
 //
 // Each journey runs in a database of its own (helpers/isolated-import-database, prefix cacc_<run>_, where <run> is
 // CONTACT_ACCESS_RUN or "local"), created, migrated and proven fresh before any write, used by every CLI connection, and
@@ -56,8 +56,7 @@ const NOW = "2026-12-22T06:00:00.000Z";
 const KEYS = { digest: randomBytes(32), civilId: randomBytes(32) };
 const KEY_ENV = { M4_CONTACT_DIGEST_KEY: KEYS.digest.toString("base64"), M4_CIVIL_ID_ENCRYPTION_KEY: KEYS.civilId.toString("base64") };
 type Row = Record<string, unknown>;
-/** M-4's legacy tables, plus the legacy store_manager table, which M-4 does not read: the fixture holds one row to show it. */
-type Sources = Record<M4Table, Row[]> & { store_manager: Row[] };
+type Sources = Record<M4Table, Row[]>;
 
 before(() => {
   assert.ok(URL, "DATABASE_URL is required for the contact access delta journeys");
@@ -74,10 +73,10 @@ const legacy = (): Sources => ({
   company: [{ company_id: Number(COMPANY), parent_company_id: null, deleted: 0, company_name: "Synthetic Company" }],
   // The store names p1 as its manager (the older pointer), and the store_manager table has a manager of its own (m1).
   store: [{ store_id: Number(STORE), company_id: Number(COMPANY), brand_uuid: null, mall_uuid: null, store_name: "Synthetic Store", store_location: null, store_created_at: null, store_updated_at: null, deleted: 0, store_manager_uuid: P1 }],
-  store_manager: [{ store_manager_uuid: M1, store_id: Number(STORE), company_id: Number(COMPANY), name: "Synthetic Manager", email: "m1@store.example", email_verification: 1, created_at: null, updated_at: null }],
+  store_manager: [{ store_manager_uuid: M1, store_id: Number(STORE), company_id: Number(COMPANY), name: "Synthetic Manager", email: "m1@store.invalid", email_verification: 1, created_at: null, updated_at: null }],
   contact: [
-    { contact_uuid: P1, contact_name: "Synthetic Contact One", contact_email: "one@contact.example", deleted: 0 },
-    { contact_uuid: P2, contact_name: "Synthetic Member Two", contact_email: "two@contact.example", deleted: 0 },
+    { contact_uuid: P1, contact_name: "Synthetic Contact One", contact_email: "one@contact.invalid", contact_email_verification: 1, deleted: 0 },
+    { contact_uuid: P2, contact_name: "Synthetic Member Two", contact_email: "two@contact.invalid", contact_email_verification: 1, deleted: 0 },
   ],
   company_contact: [link(L1, P1, 0), link(L2, P2, 1)],
 });
@@ -193,6 +192,13 @@ async function journey(t: TestContext, change: (s: Sources) => Sources) {
   let sources = legacy();
   const h = await harness(t, db, () => sources);
   assert.equal((await h.once("keycheck")).exit, 0, "the key check is provisioned");
+  for (const [decision, value] of [["D1", "recruiter/self"], ["D2", "offer"], ["D3", "recruiter/self"]] as const) {
+    const run = await h.once("accessdecision", {
+      M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value,
+      M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10",
+    });
+    assert.deepEqual([run.exit, run.receipt.status], [0, "ok"], "a referenced decision is recorded in this scratch database");
+  }
   const baseline = await h.write();
   assert.deepEqual([baseline.exit, baseline.receipt.status, vanishedOf(baseline.receipt), staleOf(baseline.receipt)], [0, "ok", {}, {}], "the baseline write completes");
   const baselineAccess = await access(db.pool);
@@ -228,11 +234,13 @@ function noPrivate(j: Journey) {
 const write = (w: Partial<Record<"inserted" | "adopted" | "unchanged", number>>) => ({ inserted: 0, merged: 0, adopted: 0, unchanged: 0, conflicts: [], refused: {}, ...w });
 const step = (legacy: number, mapped: number, issueIds: Record<string, string[]>, w: Parameters<typeof write>[0]) =>
   ({ legacy, mapped, rules: Object.fromEntries(Object.entries(issueIds).map(([rule, ids]) => [rule, ids.length])), issueIds, write: write(w) });
-/** The baseline every journey starts from: l1 is a live contact; l2, the member, is only reported, with no grant or store access. */
+/** The baseline every journey starts from: l1 is a live contact; l2 is a member with an offer, with no grant or store access. */
 const BASELINE_ACCESS = { contacts: [[L1, "Synthetic Contact One", false]], unmapped: 0, grants: [], stores: [], grantRows: 0, storeRows: 0 };
 function baselineHolds(j: Journey) {
   assert.deepEqual(stepOf(j.baseline.report(), "company_contact"), step(2, 1, { "contact.access": [L2] }, { inserted: 1 }),
     "the baseline: l1 is inserted as a contact, l2 (allow_access = 1) is reported under contact.access and not written");
+  assert.equal(j.baseline.receipt.accessPolicy, "offer");
+  assert.deepEqual(stepOf(j.baseline.report(), "legacy_access").issueIds, { "access.offered": [L2, M1, `${STORE}:${P1}`].sort() });
   assert.deepEqual(j.baselineAccess, BASELINE_ACCESS, "the baseline: one live contact (l1), and no grant and no store manager access at all");
 }
 /** The second write's outcome, and that a third write on the same rows reports the same and changes nothing. */
@@ -243,16 +251,23 @@ function steady(j: Journey) {
   return second;
 }
 
-test("CONTACT_ACCESS_MEMBERS a legacy member (allow_access = 1) is only reported: no grant, no person, and no store manager access is imported; the write is ok", async (t) => {
+test("CONTACT_ACCESS_MEMBERS a member, manager and pointer yield three offers, no principal or grant", async (t) => {
   const j = await journey(t, (s) => s);
   baselineHolds(j);
   assert.deepEqual([j.baseline.exit, j.baseline.receipt.status], [0, "ok"], "the member leaves the baseline write ok (exit 0): contact.access is a report rule, not a refusal");
-  // M-4 reads no legacy store manager at all: neither the store_manager table nor store.store_manager_uuid.
-  assert.equal(Object.hasOwn(M4_SOURCES, "store_manager"), false, "M-4 reads no store_manager table");
-  assert.equal((M4_SOURCES.store as readonly string[]).includes("store_manager_uuid"), false, "M-4 reads no store's manager");
-  // The fixture's store_manager row (m1) and the store's pointer to p1 are never selected, and give no store access.
-  assert.ok(j.h.selects.length > 0, "the writes read legacy");
-  assert.deepEqual(j.h.selects.filter((sql) => /store_manager/.test(sql)), [], "no legacy SELECT names store_manager or store_manager_uuid");
+  assert.equal(Object.hasOwn(M4_SOURCES, "store_manager"), true, "M-4 reads the manager table");
+  assert.ok(M4_SOURCES.store.includes("store_manager_uuid"), "M-4 reads the store pointer");
+  assert.ok(M4_SOURCES.contact.includes("contact_email_verification"));
+  // Each of the three plans and three writes reads the two manager sources once.
+  assert.equal(j.h.selects.filter((sql) => sql.endsWith("FROM `store_manager`")).length, 6);
+  assert.equal(j.h.selects.filter((sql) => sql.endsWith("FROM `store`") && sql.includes("store_manager_uuid")).length, 6);
+  assert.ok(j.h.selects.every((sql) => !/password|token|auth_key|reset|otp|one_time/i.test(sql)));
+  assert.deepEqual((await j.db.pool.query(`SELECT o.source, o.legacy_id, o.state FROM legacy_access_offers o
+    JOIN legacy_access_current c ON c.record_id=o.id ORDER BY o.source`)).rows, [
+    { source: "member", legacy_id: L2, state: "open" },
+    { source: "store_manager", legacy_id: M1, state: "open" },
+    { source: "store_pointer", legacy_id: `${STORE}:${P1}`, state: "open" },
+  ], "all three sources stay open across replays");
   assert.equal(j.baselineAccess.storeRows, 0, "the store's manager (m1, and the pointer to p1) gets no store_manager_access row");
   assert.equal((await j.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM principals")).rows[0]!.n, 0, "no legacy contact or member became a person who can sign in");
   const second = steady(j);
@@ -273,7 +288,14 @@ test("CONTACT_ACCESS_TURNED_ON a contact whose access legacy turns on stays a li
   assert.deepEqual(second.contacts, step(2, 0, { "contact.access": [L1, L2] }, {}), "both links are reported under contact.access, and nothing is written");
   assert.deepEqual(await access(j.db.pool), BASELINE_ACCESS, "l1 stays a live contact with the name it had, and no grant is made");
   assert.deepEqual(await mapRows(j.db.pool, "company_contact"), j.storedMaps, "l1's id map row is unchanged");
-  assert.deepEqual(changedTables(j.stored, j.afterSecond), {}, "no table changes, row for row");
+  const changes = changedTables(j.stored, j.afterSecond);
+  assert.deepEqual(Object.fromEntries(Object.entries(changes).map(([name, c]) => [name, [c.added.length, c.removed.length]])), {
+    "public.legacy_access_offers": [1, 1], "public.legacy_access_current": [2, 1], "public.legacy_access_review": [2, 0],
+  }, "only the former pointer's offer and the now-duplicate pair change");
+  assert.deepEqual((await j.db.pool.query("SELECT legacy_id,reason,state FROM legacy_access_review ORDER BY legacy_id")).rows,
+    [L1, `${STORE}:${P1}`].sort().map((legacy_id) => ({ legacy_id, reason: "access.emailDuplicate", state: "open" })));
+  assert.deepEqual((await j.db.pool.query("SELECT legacy_id,withdrawn_reason FROM legacy_access_offers WHERE state='withdrawn'")).rows,
+    [{ legacy_id: `${STORE}:${P1}`, withdrawn_reason: "group" }]);
   noPrivate(j);
 });
 
@@ -285,8 +307,12 @@ test("CONTACT_ACCESS_TURNED_OFF a member whose access legacy turns off is insert
   assert.deepEqual(second.contacts, step(2, 2, {}, { inserted: 1, unchanged: 1 }), "l2 is inserted as a contact and l1 is unchanged");
   assert.deepEqual((await access(j.db.pool)).contacts, [[L1, "Synthetic Contact One", false], [L2, "Synthetic Member Two", false]], "l2 is now a live contact too");
   const changed = changedTables(j.stored, j.afterSecond);
-  assert.deepEqual(Object.keys(changed).sort(), ["public.company_contact_channels", "public.company_contacts", "public.legacy_id_maps"], "only l2's contact, its channel and its id map row are added");
-  assert.ok(Object.values(changed).every((c) => c.removed.length === 0 && c.added.length === 1), "one row each, and nothing removed or changed");
+  assert.deepEqual(Object.fromEntries(Object.entries(changed).map(([name, c]) => [name, [c.added.length, c.removed.length]])), {
+    "public.company_contact_channels": [1, 0], "public.company_contacts": [1, 0], "public.legacy_id_maps": [1, 0],
+    "public.legacy_access_current": [0, 1], "public.legacy_access_offers": [1, 1],
+  }, "l2 gains a contact, channel and id map row and loses its current offer");
+  assert.deepEqual((await j.db.pool.query("SELECT legacy_id,withdrawn_reason FROM legacy_access_offers WHERE state='withdrawn'")).rows,
+    [{ legacy_id: L2, withdrawn_reason: "revoked" }]);
   const third = outcome(j.third);
   assert.deepEqual([third.exit, third.status, third.contacts], [0, "ok", step(2, 2, {}, { unchanged: 2 })], "a third write finds both unchanged");
   assert.deepEqual(changedTables(j.afterSecond, j.afterThird), {}, "and changes nothing");

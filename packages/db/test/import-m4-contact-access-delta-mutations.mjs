@@ -9,8 +9,8 @@ import { checkQuiesceDeadline, checkQuiesceResumeNearDeadline, dropRecordedDatab
 
 // M-7 company contact access deltas (characterization of today's CLI): after a complete first write, legacy turns a
 // contact's access on, turns a member's access off, makes a contact's access unknown or hard-deletes a contact link, and
-// the second and third `m4 write` are pinned in a database of each journey's own; a member and a store manager are never
-// imported as access. Each mutation rewrites one built module in place (the contact import store, the contact mapper,
+// the second and third `m4 write` are pinned in a database of each journey's own; members and managers get offers with no
+// grant until accepted. Each mutation rewrites one built module in place (the contact import store, the contact mapper,
 // the M-4 run or the CLI, in the build only); the named journey must fail by its own assertion with the pinned message,
 // and the module is restored before the next. Before any mutant, every journey runs alone, unmutated, and must pass.
 // The lifecycle, sweep, interruption and ownership controls are those of import-m4-brand-delta-mutations.mjs (a renamed
@@ -50,7 +50,7 @@ const mutations = [
   ["a vanished contact counts as stale too", DELETED_STATUS, "CONTACT_ACCESS_DELETED", cli,
     "&& !contactGone.has(m.legacyId) && !contactsPlanned.has(m.legacyId))", "&& !contactsPlanned.has(m.legacyId))"],
   ["a stale company contact leaves the write ok", "the write is incomplete (exit 3): l1 needs an operator disposition", "CONTACT_ACCESS_TURNED_ON", cli,
-    "const left = stale.brand_company + stale.candidate_contact + stale.company_contact;", "const left = stale.brand_company + stale.candidate_contact;"],
+    "const left = stale.brand_company + stale.candidate_contact + stale.company_contact + stale.legacy_access;", "const left = stale.brand_company + stale.candidate_contact + stale.legacy_access;"],
 ];
 
 /**

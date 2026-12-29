@@ -1,7 +1,7 @@
 // M-4 contacts: legacy `company_contact` links without access become the company's extra contacts
 // (migration 0402), with the person's name, position, email addresses and phone numbers. Pure.
 // The access contract decides the split: a link with `allow_access = 1` is a member who signs in,
-// and imports as a grant once the person is linked (M-3), never as a contact. A link with
+// and goes to M-4 legacy access for eligibility, never to the contact list. A link with
 // `allow_access = 0` is a contact only. Any other value is quarantined and copies nothing.
 // One legacy person on several companies gives one contact per link.
 // Values are normalized with the contacts screen's own rules, so an imported contact is one the
@@ -29,7 +29,7 @@ export interface ContactImportRow {
 export type ContactIssueRule =
   | "contact.badId"
   | "contact.duplicateId"
-  | "contact.access" // allow_access = 1: a member, imported as a grant through M-3; not a contact
+  | "contact.access" // allow_access = 1: a member, assessed by m4-access-offers
   | "contact.badAccess" // allow_access null, missing or not 0/1: quarantined; neither a contact nor a member, no channels copied
   | "contact.noCompany" // no usable company_id; not imported
   | "contact.noPerson" // the link names no legacy contact row; not imported
