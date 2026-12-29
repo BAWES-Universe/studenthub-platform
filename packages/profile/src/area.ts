@@ -23,7 +23,7 @@ export function nearestArea(areas:readonly AreaChoice[],latitude:number,longitud
 export interface AreaGroup { readonly governorate:string; readonly areas:readonly Readonly<{id:string;name:string}>[] }
 export function groupAreasByGovernorate(areas:readonly AreaChoice[],language:"en"|"ar"):readonly AreaGroup[]{
   const groups=new Map<string,{id:string;name:string}[]>();
-  for(const area of areas){const governorate=(language==="ar"?area.governorateAr:area.governorateEn)??"Other areas";const name=language==="ar"&&area.nameAr?area.nameAr:area.nameEn;const values=groups.get(governorate)??[];values.push({id:area.id,name});groups.set(governorate,values);}
+  for(const area of areas){const governorate=(language==="ar"?area.governorateAr:area.governorateEn)??(language==="ar"?"مناطق أخرى":"Other areas");const name=language==="ar"&&area.nameAr?area.nameAr:area.nameEn;const values=groups.get(governorate)??[];values.push({id:area.id,name});groups.set(governorate,values);}
   return [...groups].sort(([a],[b])=>a.localeCompare(b,"en")).map(([governorate,values])=>Object.freeze({governorate,areas:Object.freeze(values.sort((a,b)=>a.name.localeCompare(b.name,"en")||a.id.localeCompare(b.id)).map(value=>Object.freeze(value)))}));
 }
 export class InMemoryLocationStore implements LocationStore{
