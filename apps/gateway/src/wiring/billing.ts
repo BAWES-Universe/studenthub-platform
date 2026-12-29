@@ -1,5 +1,5 @@
 import pg from "pg";
-import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, operatorFinanceGate } from "@studenthub/db/billing";
+import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceLegacyTransferReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, operatorFinanceGate } from "@studenthub/db/billing";
 import { TransferLifecycleService } from "../../../../packages/payroll/src/transfer-lifecycle.js";
 import { TRANSFER_INVOICE_VOID_ROLE } from "../../../../packages/billing/src/transfer-invoice-access.js";
 import { createBankResultsHttp, type BankResultsHttp } from "../billing/bank-results-http.js";
@@ -58,7 +58,9 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
       // A-18: StudentHub finance's transfers, behind the same central gate and per-company settle rule as the bank result files.
       // A-19 reads the prepared bank file manifests through the same gate and rule; nothing here writes them.
       financeTransfers: createFinanceTransfersHttp({ sessions: access.loginStore.sessions, reads: new PostgresFinanceTransferReads(pool, fileGate, voidDecision),
-        bankFiles: new PostgresBankFileBatchStore(pool, fileGate, voidDecision) }),
+        bankFiles: new PostgresBankFileBatchStore(pool, fileGate, voidDecision),
+        // The transfers imported from the old system (M-5 legacy pay history), read only, same gate and rule.
+        legacy: new PostgresFinanceLegacyTransferReads(pool, fileGate, voidDecision) }),
       // A-20: StudentHub finance's invoices and balances across companies, behind the same gate and rule as A-18.
       financeSettled: createFinanceSettledHttp({ sessions: access.loginStore.sessions, reads: new PostgresFinanceSettledReads(pool, fileGate, voidDecision) }),
       // A-17: StudentHub finance's contracts across companies, read only, company projection; same gate and rule as A-18.
