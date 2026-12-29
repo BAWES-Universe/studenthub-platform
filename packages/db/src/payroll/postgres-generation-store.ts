@@ -55,6 +55,8 @@ export class PostgresGenerationStore {
        AND (NULLIF(l.calculation->>'contractId','') IS NULL OR l.calculation->>'contractId'=$4))
        OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(l.calculation->'provenance'->'roots')='array' THEN l.calculation->'provenance'->'roots' ELSE '[]'::jsonb END) r WHERE r.value=ANY($5::text[]))) LIMIT 1`,[i.personId,i.periodStart,i.periodEnd,i.contractId,i.lineageRoots]);
       if(existing.rowCount)return false;
+      // A lineage Finance settled as late hours is paid already (migration 0563 refuses its root too, under the same lock).
+      if((await c.query("SELECT 1 FROM pay_late_hours_dispositions WHERE root_id=ANY($1::text[]) LIMIT 1",[i.lineageRoots])).rowCount)return false;
       const reserved=await c.query(`INSERT INTO pay_generation_claims(line_id,transfer_id,person_id,contract_id,period_start,period_end,candidate_key)
        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING line_id`,[line.id,id,i.personId,i.contractId,i.periodStart,i.periodEnd,i.candidateKey]);
       if(!reserved.rowCount)return false;

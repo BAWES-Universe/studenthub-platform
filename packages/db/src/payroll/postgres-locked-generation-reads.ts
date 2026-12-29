@@ -18,11 +18,16 @@ export interface LockedGenerationTransfer {
   readonly currencyCode: string; readonly status: string; readonly deleted: boolean;
 }
 export interface LockedGenerationClaim { readonly personId: string; readonly contractId: string | null; readonly period: { readonly start: string; readonly end: string } }
-export interface LockedFinalizedRoot { readonly rootId: string; readonly personId: string; readonly recognizedRevision: string }
+export interface LockedFinalizedRoot {
+  readonly rootId: string; readonly personId: string; readonly recognizedRevision: string;
+  /** The Work state the paying line acknowledged when it was generated (its provenance), when it recorded one. */
+  readonly acknowledgedWork?: { readonly version: "studenthub.payroll.acknowledged-work.v1"; readonly fingerprint: string };
+}
 export interface LockedRateContract { readonly contract: PayContract; readonly currencyCode: string | null }
 
 // A line's roots are paid, or on their way to it, once its transfer leaves draft.
 const FINALIZED = ["locked", "payment_sent", "distributing", "complete"];
+const ACKNOWLEDGED = "studenthub.payroll.acknowledged-work.v1" as const;
 const sorted = (values: Iterable<string>): string[] => [...new Set(values)].sort();
 
 export class PostgresLockedGenerationReads {
@@ -72,21 +77,37 @@ export class PostgresLockedGenerationReads {
   }
 
   /**
-   * Of these lineage roots, the ones a line outside draft already carries. Pay keeps no
-   * acknowledged Work basis yet, so each comes back without one and F2 sends it to review.
+   * Paid history the planner must see (F2 wants it complete, not only this period's): every lineage root a line outside
+   * draft carries, for these roots wherever they are paid, and for these people's lines at this company whatever their
+   * sessions are now (rejected, discarded, or moved out of the period). Each comes with the Work state its line
+   * acknowledged when generated, so the planner reviews only roots whose Work changed since; a root without one
+   * (a line generated before it was recorded) is always reviewed.
    */
-  async finalizedRoots(rootIds: readonly string[]): Promise<readonly LockedFinalizedRoot[]> {
-    const { rows } = await this.#c.query<{ root_id: string; person_ids: string[]; line_ids: string[] }>(
-      `SELECT r.value AS root_id, array_agg(DISTINCT l.person_id ORDER BY l.person_id) AS person_ids, array_agg(l.id ORDER BY l.id) AS line_ids
+  async finalizedRoots(rootIds: readonly string[], personIds: readonly string[], companyId: string): Promise<readonly LockedFinalizedRoot[]> {
+    const { rows } = await this.#c.query<{ root_id: string; person_ids: string[]; line_ids: string[]; acknowledged: string[] }>(
+      `SELECT r.value AS root_id, array_agg(DISTINCT l.person_id ORDER BY l.person_id) AS person_ids, array_agg(l.id ORDER BY l.id) AS line_ids,
+         array_agg(DISTINCT COALESCE(a.fingerprint, '')) AS acknowledged
        FROM pay_transfer_lines l JOIN pay_transfers t ON t.id = l.transfer_id
        CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(l.calculation->'provenance'->'roots')='array'
          THEN l.calculation->'provenance'->'roots' ELSE '[]'::jsonb END) r
-       WHERE t.status = ANY($2::text[]) AND r.value = ANY($1::text[])
-       GROUP BY r.value ORDER BY r.value`, [sorted(rootIds), FINALIZED]);
+       LEFT JOIN LATERAL (SELECT e->>'fingerprint' AS fingerprint FROM jsonb_array_elements(CASE WHEN jsonb_typeof(l.calculation->'provenance'->'acknowledgedWork')='array'
+         THEN l.calculation->'provenance'->'acknowledgedWork' ELSE '[]'::jsonb END) e
+         WHERE e->>'rootId' = r.value AND e->>'version' = $5) a ON true
+       WHERE t.status = ANY($2::text[]) AND (r.value = ANY($1::text[]) OR (l.person_id = ANY($3::text[]) AND t.company_id = $4))
+       GROUP BY r.value ORDER BY r.value`, [sorted(rootIds), FINALIZED, sorted(personIds), companyId, ACKNOWLEDGED]);
     return rows.map(r => {
       if (r.person_ids.length !== 1) throw new Error("finalized_root_owner_ambiguous");
-      return { rootId: r.root_id, personId: r.person_ids[0]!, recognizedRevision: `lines:${r.line_ids.join(",")}` };
+      // Two lines that acknowledged different states, or one that recorded none, leave nothing to trust: review.
+      const fingerprint = r.acknowledged.length === 1 && r.acknowledged[0] ? r.acknowledged[0] : undefined;
+      return { rootId: r.root_id, personId: r.person_ids[0]!, recognizedRevision: `lines:${r.line_ids.join(",")}`,
+        ...(fingerprint ? { acknowledgedWork: { version: ACKNOWLEDGED, fingerprint } } : {}) };
     });
+  }
+
+  /** Of these lineage roots, the ones Finance has settled as late hours (migration 0563): paid already, never generated. */
+  async settledRoots(rootIds: readonly string[]): Promise<readonly string[]> {
+    const { rows } = await this.#c.query<{ root_id: string }>("SELECT root_id FROM pay_late_hours_dispositions WHERE root_id = ANY($1::text[]) ORDER BY root_id", [sorted(rootIds)]);
+    return rows.map(r => r.root_id);
   }
 
   /** People with an imported legacy pay line in a transfer whose period overlaps this one. */
