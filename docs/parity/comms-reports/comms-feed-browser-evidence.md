@@ -48,7 +48,7 @@ This is synthetic evidence that the staff send page and a person's notifications
    - No cookies, session values, HTML, traces or HAR are recorded.
    - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked or a cleanup step fails, including a browser context that will not close after a case.
 8. **Still needed:**
-   - an Arabic reading of the feed;
+   - an Arabic reader's review of the feed's wording (the Arabic feed itself is now in `comms-arabic-profile-browser-evidence.md`, synthetic);
    - legacy parity on real rows and the imported data shape (as in the acceptance note);
    - the operator's sign-off for the release row.
 

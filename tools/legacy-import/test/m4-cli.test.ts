@@ -811,7 +811,14 @@ test("ACCESS_HANDOFF_EVIDENCE without the write's own ok receipt, accessstatus c
     assert.deepEqual([s.receipt("accessstatus").access, s.receipt("accessstatus").accessWrite, activations, db2.activated],
       ["activated", w.invocation, 0, w.invocation], "confirmed from the handoff row, with no activation run");
     assert.ok(s.out.includes(`m4 accessstatus write=${w.invocation} access=activated receipt=absent`));
-    cleanup(s);
+    // A receipt file that parses to something other than a receipt object is refused, never read as absent.
+    for (const text of ["null", "false", "0", '""', "[]", "true", "7"]) {
+      writeFileSync(path.join(w.dir, "out", `${w.invocation}.write.receipt.json`), text);
+      const odd = harness({ dir: w.dir, db: db2, env: { M4_ACCESS_WRITE: w.invocation } });
+      assert.equal(await main(["accessstatus"], odd.deps), 2, `receipt ${text} is refused`);
+      assert.equal(odd.receipt("accessstatus").code, "accessWriteReceipt", `receipt ${text}: accessWriteReceipt`);
+      assert.equal(readFileSync(path.join(w.dir, "out", `${w.invocation}.write.receipt.json`), "utf8"), text, `receipt ${text} is left as it is`);
+    }
   } finally { cleanup(w); }
 });
 

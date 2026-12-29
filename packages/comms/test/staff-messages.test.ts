@@ -58,3 +58,10 @@ test("COMMS_STAFF_MSG_RENDER each kind points the person at the page that resolv
   assert.deepEqual(renderStaffMessage("civil_id_request", null), { text: "StudentHub asked you to add your civil ID.", href: "/profile/civil-id" });
   assert.deepEqual(renderStaffMessage("message", "Hello"), { text: "Message from StudentHub: Hello", href: "/notifications" });
 });
+
+test("COMMS_STAFF_ARABIC the fixed requests have Arabic lines; a message's own text is never translated", () => {
+  assert.deepEqual(renderStaffMessage("profile_photo_request", null, "ar"), { text: "طلبت StudentHub منك إضافة صورة شخصية.", href: "/profile/documents" });
+  assert.deepEqual(renderStaffMessage("civil_id_request", null, "ar"), { text: "طلبت StudentHub منك إضافة بطاقتك المدنية.", href: "/profile/civil-id" });
+  assert.deepEqual(renderStaffMessage("message", "Hello", "ar"), { text: "رسالة من StudentHub: \u2068Hello\u2069", href: "/notifications" });
+  assert.deepEqual(renderStaffMessage("message", "Hello", "en"), renderStaffMessage("message", "Hello"));
+});

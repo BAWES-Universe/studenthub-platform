@@ -58,7 +58,7 @@ function historyEntry(row: LegacyReviewRow): string {
 function listPage(rows: readonly LegacyReviewRow[], path: string, page: number): string {
   const start = (page - 1) * pageSize;
   const entries = rows.slice(start, start + pageSize).map((row) =>
-    `<li class="profile-card">${description(row)}${sourceRef(row)}<p>${e(row.state)} · ${e(row.createdAt)}</p>`
+    `<li class="profile-card">${description(row)}${sourceRef(row)}<p>${e(row.expired ? "expired, waiting for the next import" : row.state)} · ${e(row.createdAt)}</p>`
     + `<a class="text-link" href="${queue}/${e(row.id)}">${row.state === "open" ? "Review item" : "See history"}</a></li>`);
   const link = (n: number, text: string) => `<a class="text-link" href="${path}?page=${n}">${text}</a>`;
   return `<p>${path === history ? back : `<a class="text-link" href="${history}">See all records and decisions</a>`}</p>`
@@ -69,6 +69,7 @@ function listPage(rows: readonly LegacyReviewRow[], path: string, page: number):
 
 function actions(row: LegacyReviewRow, matches: readonly AccessPerson[] | undefined, writable: boolean): string {
   if (row.state !== "open") return "";
+  if (row.expired) return `<p role="status">${e(refusal["access.offerExpired"]!)}</p>`;
   if (!writable) return `<p role="status">Changes are switched off. You can still read the history.</p>`;
   const search = `<form method="get" action="${queue}/${e(row.id)}"><label>Full email or start of name`
     + `<input type="search" name="q" minlength="3" maxlength="254" required></label><button class="sign-out">Find a person</button></form>`;
@@ -91,6 +92,7 @@ function actions(row: LegacyReviewRow, matches: readonly AccessPerson[] | undefi
 const refusal: Readonly<Record<string, string>> = {
   "access.notSignedOff": "The access decisions are still pending. You can’t assign this yet.",
   "access.importNotAccepted": "The latest import is still awaiting acceptance.",
+  "access.offerExpired": "This invitation expired unclaimed. The next import moves it to the staff queue, where you can assign it.",
   self_change: "Another staff member must review your own access.",
   unknown_person: "Find the person again. The account is no longer available.",
   paused: "This account is paused.",
@@ -140,7 +142,7 @@ export async function handleLegacyReview(req: IncomingMessage, res: ServerRespon
       const row = rows.find((item) => item.id === id);
       if (!row) return false;
       const query = parsePeopleQuery(url.searchParams.get("q") ?? "");
-      const matches = query && row.role && row.state === "open" && ports.writes
+      const matches = query && row.role && row.state === "open" && !row.expired && ports.writes
         ? (await access.reads.findPeople(query)).filter((p) => p.principalId !== caller) : undefined;
       return show(200, `<p>${back}</p>${description(row)}${sourceRef(row)}${actions(row, matches, !!ports.writes)}`
         + `<h2>History</h2><ol>${rows.map(historyEntry).join("")}</ol>`);
