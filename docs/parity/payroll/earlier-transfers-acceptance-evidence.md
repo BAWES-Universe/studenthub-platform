@@ -55,7 +55,7 @@ Before this change, the M-5 legacy pay history (migration 0664, written by the i
 ## Output and run
 
 - Test: `packages/db/test/postgres-finance-earlier-transfers-acceptance.test.ts` (tokens `EARLIER_TRANSFERS_ACCEPT_*`), in the `test:db` group by its name.
-- Mutations: `packages/db/test/finance-earlier-transfers-acceptance-mutations.mjs`. The kill rule and the hook-failure control are the same as A-17's. The control uses a legacy status the read model refuses. The baseline and restored runs must report `# pass 3`. The 14 mutants:
+- Mutations: `packages/db/test/finance-earlier-transfers-acceptance-mutations.mjs`. The kill rule and the hook-failure control are the same as A-17's. The control uses a legacy status the read model refuses. The baseline and restored runs must report `# pass 3`. The 15 mutants:
   - let anyone through the central finance gate;
   - show a company outside StudentHub;
   - order legacy ids as text;
@@ -65,6 +65,7 @@ Before this change, the M-5 legacy pay history (migration 0664, written by the i
   - ignore the status filter;
   - accept a query string on an earlier transfer;
   - accept page 0;
+  - accept an unknown query parameter;
   - drop the link from the transfers list;
   - lose the status on the next page;
   - lose the status on the previous page;
@@ -73,5 +74,6 @@ Before this change, the M-5 legacy pay history (migration 0664, written by the i
 - Commands, with a disposable local PostgreSQL:
   - `npm run build`
   - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-finance-earlier-transfers-acceptance.test.js`: 3/3
-  - `DATABASE_URL=… node packages/db/test/finance-earlier-transfers-acceptance-mutations.mjs`: 14/14 killed, control not counted
+  - `DATABASE_URL=… node packages/db/test/finance-earlier-transfers-acceptance-mutations.mjs`: 15/15 killed, control not counted
+- The existing mutant scripts over the same modules still bind each pattern exactly once and kill every mutant: `apps/gateway/test/billing-finance-transfers-mutations.mjs` 8/8, `billing-finance-transfer-line-detail-mutations.mjs` 5/5, and in `packages/db/test/` `billing-finance-transfers-mutations.mjs` 21/21, `finance-transfers-acceptance-mutations.mjs` 12/12, `finance-bank-files-acceptance-mutations.mjs` 16/16 and `finance-settled-acceptance-mutations.mjs` 14/14. The new HTML builds its rows through one helper, so no literal of the native pages is repeated.
 - No migration, pay lane or importer file changed. No production data, credentials or hosts are used.

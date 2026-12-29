@@ -74,12 +74,14 @@ export function filterOf(query: URLSearchParams): { status?: CompanyTransferStat
   return { page: rawPage === null ? 1 : Number(rawPage), ...(rawStatus === null ? {} : { status: rawStatus as CompanyTransferStatus }) };
 }
 
+const EARLIER_PARAMETERS: ReadonlySet<string> = new Set(["page", "status"]);
+const PAGE_NUMBER = /^[1-9][0-9]{0,5}$/;
 /** `page` absent is 1 and `status` absent is every legacy status; any other parameter, or a value outside these, is undefined. */
 export function earlierFilterOf(query: URLSearchParams): { status?: LegacyTransferStatus; page: number } | undefined {
   const keys = [...query.keys()];
-  if (new Set(keys).size !== keys.length || keys.some((k) => k !== "page" && k !== "status")) return undefined;
+  if (new Set(keys).size !== keys.length || !keys.every((k) => EARLIER_PARAMETERS.has(k))) return undefined;
   const rawPage = query.get("page"), rawStatus = query.get("status");
-  if (rawPage !== null && !/^[1-9][0-9]{0,5}$/.test(rawPage)) return undefined;
+  if (rawPage !== null && !PAGE_NUMBER.test(rawPage)) return undefined;
   if (rawStatus !== null && !LEGACY_TRANSFER_STATUSES.includes(rawStatus as LegacyTransferStatus)) return undefined;
   return { page: rawPage === null ? 1 : Number(rawPage), ...(rawStatus === null ? {} : { status: rawStatus as LegacyTransferStatus }) };
 }
@@ -109,13 +111,17 @@ const earlierHref = (filter: { status?: LegacyTransferStatus; page: number }) =>
   return s ? `${FINANCE_EARLIER_TRANSFERS_PATH}?${s}` : FINANCE_EARLIER_TRANSFERS_PATH;
 };
 const earlierDetailHref = (id: string) => `${FINANCE_EARLIER_TRANSFERS_PATH}/${encodeURIComponent(id)}`;
+/** One table row of already escaped cells. */
+const row = (...cells: string[]) => `<tr>${cells.map((c) => `<td>${c}</td>`).join("")}</tr>`;
+/** Legacy marked a line paid or not; an earlier transfer is never "not paid yet", nothing will pay it here. */
+const LEGACY_PAID = { true: "Paid", false: "Not paid" } as const;
 const FROM_OLD_SYSTEM = "Imported from the old system as it recorded them. They are read only: no bank file, payment or invoice can be made from them here.";
 
 function earlierListHtml(result: FinanceLegacyTransferPage, status: LegacyTransferStatus | undefined): string {
   const filters = [`<a href="${FINANCE_EARLIER_TRANSFERS_PATH}"${status ? "" : ' aria-current="page"'}>All</a>`,
     ...LEGACY_TRANSFER_STATUSES.map((s) => `<a href="${esc(earlierHref({ status: s, page: 1 }))}"${status === s ? ' aria-current="page"' : ""}>${esc(LEGACY_STATUS_NAME[s])}</a>`)].join(" · ");
-  const rows = result.transfers.map((t) => `<tr><td><a href="${esc(earlierDetailHref(t.legacyTransferId))}">${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}</a></td>`
-    + `<td>${esc(t.companyName)}</td><td>${t.personCount}</td><td>${esc(t.currencyCode)} ${esc(t.companyTotal)}</td><td>${esc(LEGACY_STATUS_NAME[t.status])}</td></tr>`).join("");
+  const rows = result.transfers.map((t) => row(`<a href="${esc(earlierDetailHref(t.legacyTransferId))}">${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}</a>`,
+    esc(t.companyName), String(t.personCount), `${esc(t.currencyCode)} ${esc(t.companyTotal)}`, esc(LEGACY_STATUS_NAME[t.status]))).join("");
   const nav = [result.page > 1 ? `<a href="${esc(earlierHref({ ...(status ? { status } : {}), page: result.page - 1 }))}">Newer</a>` : "",
     result.more ? `<a href="${esc(earlierHref({ ...(status ? { status } : {}), page: result.page + 1 }))}">Older</a>` : ""].filter(Boolean).join(" ");
   return `<main><h1>Earlier transfers</h1><p>Salary transfers made before StudentHub moved to this system, newest period first. ${esc(FROM_OLD_SYSTEM)}</p><p>${filters}</p>${result.transfers.length
@@ -124,8 +130,8 @@ function earlierListHtml(result: FinanceLegacyTransferPage, status: LegacyTransf
 }
 
 function earlierDetailHtml(t: FinanceLegacyTransferDetail): string {
-  const rows = t.lines.map((l) => `<tr id="line-${esc(l.legacyLineId)}"><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(l.companyName)}</td>`
-    + `<td>${esc(t.currencyCode)} ${esc(l.candidateTotal)}</td><td>${esc(t.currencyCode)} ${esc(l.companyTotal)}</td><td>${l.paid ? "Paid" : "Not paid"}</td></tr>`).join("");
+  const rows = t.lines.map((l) => row(esc(l.personName), esc(l.storeName), esc(l.companyName), `${esc(t.currencyCode)} ${esc(l.candidateTotal)}`,
+    `${esc(t.currencyCode)} ${esc(l.companyTotal)}`, LEGACY_PAID[String(l.paid) as "true" | "false"]).replace("<tr>", `<tr id="line-${esc(l.legacyLineId)}">`)).join("");
   const children = t.children.length ? `<p>Split with ${t.children.map((c) => `${esc(c.companyName)} (${esc(LEGACY_STATUS_NAME[c.status])})`).join(", ")}.</p>` : "";
   return `<main><h1>Earlier transfer</h1><p>${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}. ${esc(LEGACY_STATUS_NAME[t.status])}.</p>`
     + `<p>Billed to the company: ${esc(t.currencyCode)} ${esc(t.companyTotal)}. Salaries for ${t.personCount} ${t.personCount === 1 ? "person" : "people"}: ${esc(t.currencyCode)} ${esc(t.candidateTotal)}, `
