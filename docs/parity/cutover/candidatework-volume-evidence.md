@@ -92,8 +92,10 @@ Each insert then scans every row written so far:
 Projected over the full run, the sessions alone would read about 10 billion rows. With autovacuum on, an autoanalyze
 replans after about a minute, so the cost depends on timing. The likely fix is the same as for pay history (b1055b7e):
 `SET LOCAL plan_cache_mode = force_custom_plan` at the start of `PostgresWorkImportStore.#batch`'s transaction
-(packages/db/src/postgres-work-import.ts). The bound is pinned separately for when that lands: an analyzed-empty world
-with the same scan bound, which fails on main (and would run for hours).
+(packages/db/src/postgres-work-import.ts). The bound is pinned (`M5_CANDIDATE_VOLUME_ANALYZED_EMPTY`, a third of the
+volume, work tables analyzed while empty): on main it fails, at 11,674,866 rows read by sequential scans for 4,830
+placements, after 7 min 45 s. With the fix tried on a local dist patch it passes in 88 s, reading 18,396 rows
+(placements) and 108,316 rows (46,910 sessions).
 
 ### 2. Each batch overflows the writer's subtransaction cache
 

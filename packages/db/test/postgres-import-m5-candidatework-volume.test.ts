@@ -30,8 +30,8 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 //   M5_CANDIDATE_VOLUME_LOCKS: a staff unlink of a person waits while the batch that reread that person's link is still
 //     open, and goes through once that batch commits: the FOR SHARE hold lasts one batch (at most 500 rows), not the run.
 //     The batch's open subtransactions are reported as a diagnostic.
-// With the work tables analyzed while empty, the store's trigger checks run cached generic plans that scan every row
-// written so far (docs/parity/cutover/candidatework-volume-evidence.md); that bound is pinned once the store is fixed.
+//   M5_CANDIDATE_VOLUME_ANALYZED_EMPTY: at a third of the volume, into work tables analyzed while empty (as an operator
+//     who runs ANALYZE after loading M-4 leaves them), the same book holds and no work table is rescanned per row.
 // Wall time and heap growth are reported, never asserted.
 // Each world is a database of its own (helpers/isolated-import-database, prefix m5cv_<run>_, where <run> is
 // M5_CANDIDATE_VOLUME_RUN_ID or "local"), created, migrated, proven fresh and dropped afterwards; under a mutation
@@ -603,6 +603,26 @@ async function explainScans(pool: IsolatedImportDatabase["pool"], text: string, 
     return out;
   } finally { await client.query("ROLLBACK"); client.release(); }
 }
+
+test("M5_CANDIDATE_VOLUME_ANALYZED_EMPTY with the work tables analyzed while empty, the store's checks never rescan the rows written so far", async (t) => {
+  // A third of the volume: enough that a check scanning every earlier row reads far past the bound, small enough that
+  // the run is short once each check reads by key.
+  const shape: Shape = { candidates: 1_000, unlinked: 30, idle: 10, bystanders: 5_000, stores: 100, unmapped: 4, heavy: true, seed: 20261230 };
+  const { rows, expected: e } = legacy(shape);
+  const w = await world((d) => t.after(d), "analyzed", shape, rows, true);
+  const { rows: stats } = await w.db.pool.query<{ n: number; tuples: number }>(
+    "SELECT (coalesce(s.analyze_count, 0))::int AS n, c.reltuples::int AS tuples FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = s.relid WHERE s.relname = ANY($1::text[]) ORDER BY s.relname", [[...WORK_TABLES]]);
+  assert.deepEqual(stats, [{ n: 1, tuples: 0 }, { n: 1, tuples: 0 }, { n: 1, tuples: 0 }], "the work tables were analyzed once, while empty");
+  const r = await w.run();
+  await checkFirstRun(w, rows, e, r);
+  const sc = await scans(w.db.url, r.backends);
+  assert.ok(sc.work_assignments!.idx >= e.placements + e.sessions.inserted, `the writer's scan counts are flushed (${JSON.stringify(sc.work_assignments)})`);
+  // On a cached generic plan each trigger check scans every row written so far: 105.6 M rows for 14,531 placements at volume.
+  for (const [table, rowsOf] of [["work_assignments", e.placements], ["work_sessions", e.sessions.inserted], ["work_decisions", e.decisions.inserted]] as const) {
+    assert.ok(sc[table]!.seqRows < 20 * rowsOf, `${table} is not rescanned per row (${sc[table]!.seqRows} rows read by sequential scans for ${rowsOf} rows)`);
+  }
+  t.diagnostic(`analyzed while empty: ${e.placements} placements, ${e.sessions.inserted} sessions; first run ${r.ms.toFixed(0)} ms; scans ${JSON.stringify(sc)}`);
+});
 
 test("M5_CANDIDATE_VOLUME_LOCKS a staff unlink waits for the batch that reread the person's link, and only for that batch", async (t) => {
   const shape: Shape = { candidates: 400, unlinked: 5, idle: 2, bystanders: 50, stores: 40, unmapped: 2, heavy: false, seed: 11 };
