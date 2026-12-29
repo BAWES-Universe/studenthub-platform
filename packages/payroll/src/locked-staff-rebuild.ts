@@ -18,6 +18,8 @@ export interface LockedStaffReads {
   claims(personIds: readonly string[]): Promise<readonly LineClaim[]>;
   finalizedRoots(rootIds: readonly string[]): Promise<readonly FinalizedRoot[]>;
   legacyPayOverlaps(personIds: readonly string[], period: Period): Promise<readonly string[]>;
+  /** Approved hours behind an earlier claim of the company that no line pays and Finance has not settled. */
+  lateHours(companyId: string): Promise<readonly { readonly personId: string; readonly contractId: string; readonly period: Period; readonly rootId: string }[]>;
   contracts(ids: readonly string[]): Promise<readonly { readonly contract: PayContract; readonly currencyCode: string | null }[]>;
 }
 /** The store refuses adjustment plans, so a review need is reported as blocked instead. */
@@ -52,6 +54,9 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
     const claims = await reads.claims(people);
     const finalizedRoots = await reads.finalizedRoots(roots);
     const legacy = await reads.legacyPayOverlaps(people, period);
+    // Hours approved after an earlier generation of any period of this company: no run may go ahead until Finance
+    // has recorded what became of each (paid by a line it added, or waived), so none is left unpaid unseen.
+    const late = await reads.lateHours(orgId);
     const contracts = new Map((await reads.contracts(sorted(inputs.flatMap(i => i.payContractId === null ? [] : [i.payContractId])))).map(c => [c.contract.id, c]));
     const work: PayableWorkSource = {
       payableInputs: async q => {
@@ -87,6 +92,7 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
       .map(i => JSON.stringify([i.personId, i.payContractId, period.start, period.end])));
     const extra = [
       ...undecided.map(key => ({ key, reason: "undecided_hours_in_period" })),
+      ...sorted(late.map(l => JSON.stringify([l.personId, l.contractId, l.period.start, l.period.end]))).map(key => ({ key, reason: "late_hours_after_generation" })),
       // Imported legacy pay is not in pay_transfer_lines, so F2's claims can't see it.
       ...legacy.filter(p => inputs.some(i => i.personId === p && i.sessions.length > 0)).map(p => ({ key: p, reason: "legacy_pay_overlaps_period" })),
       ...batch.adjustmentReviews.map(r => ({ key: r.finalized.rootId, reason: "finalized_lineage_adjustment_review" })),
