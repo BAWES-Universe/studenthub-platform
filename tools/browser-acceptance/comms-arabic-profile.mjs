@@ -30,7 +30,7 @@ const TAG = `ar${randomUUID().slice(0, 8)}`;
 const WORD = `W${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
 const names = [
   "switch-to-arabic-390", "arabic-profile-1280", "edit-name-arabic-390", "back-to-english-1280",
-  "arabic-feed-390", "arabic-feed-1280",
+  "arabic-feed-390", "arabic-feed-1280", "arabic-area-390", "arabic-area-1280",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -213,7 +213,13 @@ try {
     await logins.sessions.put({ id: session, personId: id });
     return { id, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
   };
-  const [noor, sara, lina, dana, rana, huda] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana"), await persona("rana"), await persona("huda")];
+  const [noor, sara, lina, dana, rana, huda, maha, reem] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana"), await persona("rana"), await persona("huda"), await persona("maha"), await persona("reem")];
+  // Two areas in the run's own catalogue: Bayan with its Arabic names and coordinates, and one with no details.
+  const BAYAN = randomUUID(), PLAIN = randomUUID();
+  for (const [id, name] of [[BAYAN, "Bayan"], [PLAIN, `Plain ${WORD}`]]) await pool.query("INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,status,created_by_ref,updated_by_ref,created_at,updated_at) VALUES($1,'area',$2,lower($2),'active',$3,$3,now(),now())", [id, name, "a".repeat(64)]);
+  await pool.query("INSERT INTO catalogue_area_details(area_id,name_ar,governorate_en,governorate_ar,latitude,longitude,created_at,updated_at) VALUES($1,'بيان','Hawalli','حولي',29.303,48.048,now(),now())", [BAYAN]);
+  /** The area a person has saved: its id and coordinates as stored. */
+  const savedArea = async (who) => (await pool.query("SELECT area_id::text AS area, latitude::text AS lat, longitude::text AS lon FROM person_locations WHERE principal_id = $1", [who.id])).rows[0] ?? null;
   /** Two hours decisions in the person's feed (kinds that read no other table), newest last. */
   const feedFor = async (who) => {
     for (const [kind, workDate] of [["work.session_approved", "2026-11-10"], ["work.session_rejected", "2026-11-11"]]) {
@@ -382,6 +388,57 @@ try {
     assert.equal(api.status, 200);
     assert.deepEqual(api.body.items.map((i) => i.text), FEED_AR, "the API's text is Arabic too");
     assert.deepEqual(Object.keys(api.body).sort(), ["items", "page", "unreadCount"], "the API's shape is unchanged");
+    return saved;
+  });
+  await run("arabic-area-390", async () => {
+    const context = await open(maha, 390);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page, status } = await visit(context, "/profile/area");
+    assert.equal(status, 200, "the area page opens");
+    const saved = await layoutRtl(page, "تغيير المنطقة", "arabic-area-390");
+    assert.equal(await page.title(), "تغيير المنطقة", "the Arabic title");
+    assert.deepEqual(await page.locator("select[name=area_id] optgroup").evaluateAll((groups) => groups.map((g) => [g.label, [...g.querySelectorAll("option")].map((o) => o.textContent)])), [["حولي", ["بيان"]], ["مناطق أخرى", [`Plain ${WORD}`]]], "Arabic governorate and area names, and an Arabic heading for areas without details");
+    assert.equal(await page.locator("select[name=area_id] option[value='']").textContent(), "غير مسجّلة", "the empty choice in Arabic");
+    assert.equal(await page.locator("main").getByText(/Change area|Not recorded|Use my location|Save/).count(), 0, "no English chrome is left");
+    // Choosing Bayan by keyboard and saving returns to the profile, still in Arabic, with the area stored.
+    await page.getByLabel("المنطقة").selectOption(BAYAN);
+    await page.getByRole("button", { name: "حفظ", exact: true }).focus();
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 200, "the area is saved");
+    assert.equal(new URL(page.url()).pathname, "/profile", "back on the profile");
+    assert.deepEqual(await direction(page), RTL, "the profile is still Arabic");
+    assert.deepEqual(await savedArea(maha), { area: BAYAN, lat: null, lon: null }, "the area is stored, with no coordinates");
+    // The location page is Arabic too, and asks for nothing until its button is pressed.
+    const location = await visit(context, "/profile/area/location");
+    assert.equal(location.status, 200, "the location page opens");
+    await layoutRtl(location.page, "استخدام موقعي", "arabic-area-location-390");
+    assert.equal(await location.page.locator("main p").first().textContent(), "لن يطلب المتصفح الإذن إلا بعد أن تضغط على الزر.", "the Arabic note");
+    return saved;
+  });
+
+  await run("arabic-area-1280", async () => {
+    const context = await open(reem, 1280);
+    await context.grantPermissions(["geolocation"], { origin: baseURL });
+    await context.setGeolocation({ latitude: 29.3031, longitude: 48.0479 });
+    await toArabic((await visit(context, "/profile")).page);
+    const { page } = await visit(context, "/profile/area/location");
+    await layoutRtl(page, "استخدام موقعي", "arabic-area-location-1280");
+    // Pressing the button shares the location; the confirm page suggests Bayan, in Arabic.
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "استخدام موقعي", exact: true }).click()), 200, "the location is sent");
+    const saved = await layoutRtl(page, "تأكيد المنطقة", "arabic-area-confirm-1280");
+    assert.equal(await page.locator("main p").first().textContent(), "وجدنا منطقة قريبة. يُرجى تأكيدها.", "the Arabic suggestion");
+    assert.equal(await page.locator("select[name=area_id] option:checked").textContent(), "بيان", "Bayan is chosen, by its Arabic name");
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "حفظ", exact: true }).click()), 200, "the area is saved");
+    assert.deepEqual(await savedArea(reem), { area: BAYAN, lat: "29.303100", lon: "48.047900" }, "the area and coordinates are stored together");
+    // Back on the area page, the saved coordinates read left to right inside the Arabic sentence.
+    const again = await visit(context, "/profile/area");
+    await layoutRtl(again.page, "تغيير المنطقة", "arabic-area-saved-1280");
+    assert.equal(await again.page.locator("main form p").textContent(), "إحداثياتك المحفوظة: 29.303100, 48.047900", "the saved coordinates sentence");
+    assert.equal(await again.page.locator("main form p bdi").evaluate((b) => getComputedStyle(b).direction), "ltr", "the coordinates read left to right");
+    // A stale form is refused in Arabic, with a way back.
+    await pool.query("UPDATE person_locations SET revision = revision + 1 WHERE principal_id = $1", [reem.id]);
+    assert.equal(await follow(again.page, () => again.page.getByRole("button", { name: "حفظ", exact: true }).click()), 409, "the stale save is refused");
+    await layoutRtl(again.page, "تغيّرت المنطقة", "arabic-area-stale-1280");
+    assert.equal(await again.page.getByRole("link", { name: "العودة إلى المنطقة", exact: true }).count(), 1, "the Arabic way back");
     return saved;
   });
 } catch (error) {

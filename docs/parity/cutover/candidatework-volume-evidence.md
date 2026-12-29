@@ -1,8 +1,10 @@
 # M-5 candidate hours at legacy volume: `m4 candidatework` end to end
 
-Suite: `packages/db/test/postgres-import-m5-candidatework-volume.test.ts` (2 tests; prefix `m5cv_<run>_`, env
-`M5_CANDIDATE_VOLUME_RUN_ID` / `M5_CANDIDATE_VOLUME_LEDGER`). Synthetic data only; no legacy copy is read. Asked for by
-the importer lane; test and evidence only, nothing in the importer's paths or the work lane's store is changed.
+Suite: `packages/db/test/postgres-import-m5-candidatework-volume.test.ts` (3 tests: the run, the analyzed-empty bound
+and the lock; prefix `m5cv_<run>_`, env `M5_CANDIDATE_VOLUME_RUN_ID` / `M5_CANDIDATE_VOLUME_LEDGER`). Synthetic data
+only; no legacy copy is read. Asked for by the importer lane. The suite and this evidence are the invoices lane's; the one
+store change it carries is the importer's own fix for finding 1 (#1304: `SET LOCAL plan_cache_mode = force_custom_plan`
+at the start of each batch in `packages/db/src/postgres-work-import.ts`).
 
 ## Fixture
 

@@ -76,6 +76,11 @@ export async function readOwnerReport(pool: PgPool): Promise<OwnerReport> {
   let client;
   try { client = await pool.connect(); } catch { throw new OwnerReportError(); }
   let broken = false;
+  // While checked out, a dropped connection emits `error` on the client, not the pool: without a listener it would end
+  // the process before the CLI could publish `failed` (m4.owner.reportFailed). The query then rejects, and the broken
+  // client is destroyed on release.
+  const onError = () => { broken = true; };
+  client.on("error", onError);
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     // One moment for the whole report: `now()` is this transaction's start, so an offer is expired or not against the
@@ -102,9 +107,10 @@ export async function readOwnerReport(pool: PgPool): Promise<OwnerReport> {
     return { imported: { companies: companies.length, stores: stores.length },
       ids: { "owner.company": company, "owner.store": store, "owner.storeAndCompany": storeAndCompany } };
   } catch {
-    try { await client.query("ROLLBACK"); } catch { broken = true; }
+    if (!broken) { try { await client.query("ROLLBACK"); } catch { broken = true; } }
     throw new OwnerReportError();
   } finally {
+    client.off("error", onError);
     client.release(broken);
   }
 }

@@ -302,6 +302,9 @@ test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff un
   const queued = (await h.staff.list("admin"))!.filter((r) => r.kind === "offer").map((r) => [r.id, r.state, r.expired ?? false]);
   assert.deepEqual(queued, [[offer.id, "open", true]], "the staff queue marks the lapsed offer expired");
   assert.equal((await h.staff.list("admin", kept.id))!.find((r) => r.id === kept.id)?.expired, undefined, "a claimed offer is not expired");
+  // The exact-id preview's records CTE is inlined (no volatile function inside it), so it reads by id, not whole tables.
+  const plan = JSON.stringify((await h.sql(`EXPLAIN (FORMAT JSON) ${PostgresLegacyAccessReview.staffRowsSql(false, offer.id, true)}`, offer.id))[0]);
+  assert.ok(!plan.includes('"CTE Scan"') && !plan.includes('"Subplan Name":"CTE records"'), "the exact-id staff query inlines its records CTE");
   const expiredAnswer = { kind: "refused", reason: "access.offerExpired" };
   assert.deepEqual(await h.staff.act("admin", h.request(offer.id)), expiredAnswer, "no assignment preview for an expired offer");
   assert.deepEqual(await h.staff.act("admin", h.request(offer.id), { tokenId: "a".repeat(64), version: "b".repeat(64), expiresAt: Date.now() + 60_000 }),

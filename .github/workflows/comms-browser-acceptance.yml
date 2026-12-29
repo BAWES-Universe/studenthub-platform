@@ -33,6 +33,8 @@ on:
       - 'apps/gateway/src/language-preference.ts'
       - 'apps/gateway/src/ui/profile-copy.ts'
       - 'apps/gateway/src/notifications-http.ts'
+      - 'apps/gateway/src/area-http.ts'
+      - 'packages/profile/src/area.ts'
       - 'packages/comms/**'
       - 'packages/notifications/**'
       - 'packages/db/src/postgres-notifications-store.ts'
