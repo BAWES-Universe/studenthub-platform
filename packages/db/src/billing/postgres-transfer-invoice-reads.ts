@@ -2,6 +2,7 @@ import pg from "pg";
 import { databaseUrl } from "../connection.js";
 import { organizationLive } from "../organization-liveness.js";
 import { candidateWorked } from "./postgres-pay-history-reads.js";
+import type { LegacyTransferStatus } from "./postgres-finance-legacy-transfer-reads.js";
 
 /**
  * Read side of transfer invoices for the company invoices page and the invoice/receipt PDF (I3).
@@ -102,6 +103,50 @@ export interface CompanyTransferLine {
   readonly paid: boolean;
 }
 export interface CompanyTransferDetail extends CompanyTransferEntry { readonly lines: readonly CompanyTransferLine[] }
+
+/**
+ * O-13, earlier transfers: the company's salary transfers imported from the old system (the M-5 legacy pay history,
+ * migration 0664), as the company sees them. Same reader rule and tree as the native transfers. A transfer legacy made
+ * for the company itself is the company's; a sub-company's share of a split transfer (legacy's child transfer) is the
+ * sub-company's own entry when the reader does not see the parent. Each shows only the lines billed to companies the
+ * reader sees, and only the company side: what the company was billed, never the person's amount.
+ */
+export interface CompanyEarlierTransferEntry {
+  /** Legacy's own transfer id, digits only: the transfer's, or for a sub-company's share, its child transfer's. */
+  readonly legacyTransferId: string;
+  readonly orgId: string; readonly companyName: string;
+  readonly periodStart: string; readonly periodEnd: string; readonly currencyCode: string; readonly status: LegacyTransferStatus;
+  readonly lineCount: number; readonly personCount: number;
+  /** What the company was billed: the sum of the shown lines' company totals. */
+  readonly companyTotal: string;
+}
+export interface CompanyEarlierTransferPage { readonly orgId: string; readonly name: string; readonly transfers: readonly CompanyEarlierTransferEntry[]; readonly page: number; readonly more: boolean }
+export interface CompanyEarlierTransferLine {
+  readonly legacyLineId: string; readonly personName: string; readonly storeName: string;
+  readonly orgId: string; readonly companyName: string; readonly companyTotal: string; readonly paid: boolean;
+}
+export interface CompanyEarlierTransferDetail extends CompanyEarlierTransferEntry {
+  /** The sub-companies the reader sees that shared a transfer of the company's own. */
+  readonly children: readonly { readonly legacyTransferId: string; readonly orgId: string; readonly companyName: string; readonly status: LegacyTransferStatus }[];
+  readonly lines: readonly CompanyEarlierTransferLine[];
+}
+const LEGACY_ID = /^[1-9][0-9]{0,18}$/u;
+/** The earlier transfers inside the visible companies ($1): each own transfer, and each child whose parent is not visible. */
+const EARLIER = `WITH e AS (
+    SELECT t.legacy_ref AS ref, t.legacy_transfer_id AS id, t.org_id, t.legacy_status AS status, t.period_start, t.period_end, t.currency_code, $1::text[] AS scope, true AS own
+    FROM legacy_pay_history_transfers t WHERE t.org_id = ANY($1::text[])
+    UNION ALL
+    SELECT t.legacy_ref, c.legacy_transfer_id, c.org_id, c.legacy_status, t.period_start, t.period_end, t.currency_code, ARRAY[c.org_id], false
+    FROM legacy_pay_history_children c JOIN legacy_pay_history_transfers t ON t.legacy_ref = c.transfer_ref
+    WHERE c.org_id = ANY($1::text[]) AND NOT t.org_id = ANY($1::text[]))`;
+const EARLIER_ORDER = (a: string) => `ORDER BY ${a}.period_end DESC, ${a}.period_start DESC, length(${a}.id) DESC, ${a}.id DESC`;
+const EARLIER_ENTRY = `x.id AS "legacyTransferId", x.org_id AS "orgId", COALESCE(NULLIF(btrim(p.name_en), ''), o.name) AS "companyName",
+  x.period_start::text AS "periodStart", x.period_end::text AS "periodEnd", x.currency_code AS "currencyCode", x.status,
+  shown.lines AS "lineCount", shown.people AS "personCount", shown.billed AS "companyTotal"`;
+/** The lines billed to the entry's companies (`scope`), counted once per shown entry through the transfer index. */
+const EARLIER_FROM = `JOIN organizations o ON o.id = x.org_id LEFT JOIN organization_profiles p ON p.org_id = x.org_id
+  CROSS JOIN LATERAL (SELECT count(*)::int AS lines, count(DISTINCT h.person_id)::int AS people, COALESCE(sum(h.company_total), 0)::numeric(40,3)::text AS billed
+    FROM legacy_pay_history_lines h WHERE h.transfer_ref = x.ref AND h.org_id = ANY(x.scope)) shown`;
 
 export const NAME = (alias: string, profile: string) => `COALESCE(NULLIF(btrim(${profile}.name_en), ''), ${alias}.name)`;
 export const ENTRY = `i.invoice_number AS "invoiceNumber", i.transfer_id AS "transferId", i.org_id AS "orgId", ${NAME("o", "p")} AS "companyName",
@@ -270,6 +315,56 @@ export class PostgresTransferInvoiceReads {
       const worked = candidateWorked(calculation);
       return { ...line, worked: worked && { hours: worked.hours, minutes: worked.minutes } };
     }) };
+  }
+
+  /** One page of the company's earlier transfers (100 a page), newest period first; null when the reader may not see the company. */
+  async companyEarlierTransfers(principalId: string, orgId: string, page = 1, size = 100): Promise<CompanyEarlierTransferPage | null> {
+    if (!Number.isSafeInteger(page) || page < 1) return null;
+    const visible = await this.#visible(principalId, orgId);
+    if (!visible) return null;
+    const limit = Math.min(Math.max(1, size), 500);
+    return this.#snapshot(async (client) => {
+      const name = (await client.query<{ name: string }>(`SELECT ${NAME("o", "p")} AS name FROM organizations o LEFT JOIN organization_profiles p ON p.org_id = o.id WHERE o.id = $1`, [orgId])).rows[0]?.name ?? orgId;
+      // The page is chosen from the transfers alone; only its transfers' lines are counted.
+      const rows = (await client.query<CompanyEarlierTransferEntry>(`${EARLIER}, x AS (SELECT * FROM e ${EARLIER_ORDER("e")} LIMIT $2 OFFSET $3)
+        SELECT ${EARLIER_ENTRY} FROM x ${EARLIER_FROM} ${EARLIER_ORDER("x")}`, [visible, limit + 1, (page - 1) * limit])).rows;
+      const more = rows.length > limit; rows.length = Math.min(rows.length, limit);
+      return { orgId, name, transfers: rows, page, more };
+    });
+  }
+
+  /** One earlier transfer of the company or a sub-company the reader sees, with its lines' company side; null otherwise. */
+  async companyEarlierTransfer(principalId: string, orgId: string, legacyTransferId: string): Promise<CompanyEarlierTransferDetail | null> {
+    if (!LEGACY_ID.test(legacyTransferId)) return null;
+    const visible = await this.#visible(principalId, orgId);
+    if (!visible) return null;
+    return this.#snapshot(async (client) => {
+      const found = (await client.query<CompanyEarlierTransferEntry & { ref: string; own: boolean; scope: string[] }>(
+        `${EARLIER}, x AS (SELECT * FROM e WHERE e.id = $2) SELECT x.ref, x.own, x.scope, ${EARLIER_ENTRY} FROM x ${EARLIER_FROM}`, [visible, legacyTransferId])).rows[0];
+      if (!found) return null;
+      const { ref, own, scope, ...entry } = found;
+      const children = own ? (await client.query<CompanyEarlierTransferDetail["children"][number]>(
+        `SELECT c.legacy_transfer_id AS "legacyTransferId", c.org_id AS "orgId", ${NAME("o", "p")} AS "companyName", c.legacy_status AS status
+         FROM legacy_pay_history_children c JOIN organizations o ON o.id = c.org_id LEFT JOIN organization_profiles p ON p.org_id = c.org_id
+         WHERE c.transfer_ref = $1 AND c.org_id = ANY($2::text[]) ORDER BY length(c.legacy_transfer_id), c.legacy_transfer_id`, [ref, visible])).rows : [];
+      const lines = (await client.query<CompanyEarlierTransferLine>(
+        `SELECT h.legacy_line_id AS "legacyLineId", COALESCE(NULLIF(btrim(pp.display_name), ''), NULLIF(btrim(pr.display_name), ''), h.person_id) AS "personName",
+           s.name AS "storeName", h.org_id AS "orgId", ${NAME("o", "p")} AS "companyName", h.paid, h.company_total::text AS "companyTotal"
+         FROM legacy_pay_history_lines h JOIN principals pr ON pr.id = h.person_id LEFT JOIN person_profiles pp ON pp.principal_id = h.person_id
+           JOIN organization_stores s ON s.id = h.store_id JOIN organizations o ON o.id = h.org_id LEFT JOIN organization_profiles p ON p.org_id = h.org_id
+         WHERE h.transfer_ref = $1 AND h.org_id = ANY($2::text[]) ORDER BY "personName", length(h.legacy_line_id), h.legacy_line_id`, [ref, scope])).rows;
+      return { ...entry, children, lines };
+    });
+  }
+
+  async #snapshot<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.#pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const result = await work(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) { await client.query("ROLLBACK").catch(() => undefined); throw error; } finally { client.release(); }
   }
 
   /** One live, paid, payable or credited invoice billed inside what the reader may see, with its transfer's period; null otherwise. */
