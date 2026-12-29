@@ -115,10 +115,17 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
     ];
     // Each line records the Work state it acknowledges for each root it pays, so a later run reviews only what changed.
     const lineage = new Map((await reads.lineage(sorted(batch.lines.flatMap(lineRoots)))).map(l => [l.rootId, l]));
+    // The basis must describe the session the line was valued on. Sessions of the chain outside this company and period
+    // aren't held, so a correction committed since the payable read would put another session in force: that is Work
+    // that changed under the rebuild, not something to acknowledge.
+    const valued = new Map(inputs.flatMap(i => i.sessions.map(s => [s.lineageRootId, s] as const)));
     const lines = batch.lines.map(line => {
       const acknowledgedWork = lineRoots(line).map(rootId => {
         const current = lineage.get(rootId);
         if (!current) throw Error("generation_lineage_unavailable");
+        // The valued session is held FOR SHARE, so while it is in force its state can't differ from what was valued.
+        const session = valued.get(rootId);
+        if (!session || current.inForce?.sessionId !== session.sessionId) throw Error("generation_work_changed");
         return { rootId, ...acknowledgedWorkBasis(current) };
       });
       const calculation = line.calculation as { provenance?: Record<string, unknown> };

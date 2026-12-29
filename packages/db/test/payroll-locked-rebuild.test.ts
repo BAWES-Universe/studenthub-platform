@@ -456,3 +456,46 @@ test("F2_LOCKED_PG a late hours decision binds the Work it reviewed: a stale one
  // The record is append-only.
  await assert.rejects(pool.query("UPDATE pay_late_hours_dispositions SET reason='x' WHERE root_id=$1",[waivedRoot]),/append-only/);
 });
+
+test("F2_LOCKED_PG a late hours decision that waits on its paying line meets what happened meanwhile: allocations, a line edit, a Work change, and a generation whose Work moved",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.000",company:"2.000"});await a.work("2026-11-03",3600);
+ const nov=await w.transfer();assert.equal((await commitGeneration(w.generation(),w.command(nov,await w.preview(nov)))).kind,"committed");
+ const claim=(await pool.query("SELECT line_id FROM pay_generation_claims WHERE transfer_id=$1",[nov])).rows[0].line_id as string;
+ const [r1,r2,r3,r4]=[await a.work("2026-11-20",3600),await a.work("2026-11-21",3600),await a.work("2026-11-22",3600),await a.work("2026-11-23",3600)];
+ const jan=await w.transfer({start:"2027-01-01",end:"2027-01-31"}),line=randomUUID();
+ await w.writer.appendLines(w.actor,jan,0,[{id:line,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic late hours",calculation:{source:"manual"}}]);
+ const finance=new PostgresLateHoursDispositions(pool,w.policy);
+ const version=async(root:string)=>(await finance.list(w.actor,w.company))!.find(l=>l.rootId===root)!.version;
+ const decide=async(root:string,amount:string)=>finance.decide(w.actor,w.company,{rootId:root,version:await version(root),command:randomUUID(),kind:"paid",lineId:line,amount});
+ /** Resolves once a backend waits on a row lock of the paying transfer or line. */
+ const waiting=async()=>{for(let i=0;i<200;i++){if(Number((await pool.query("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query ~ 'pay_transfer'")).rows[0].count)>0)return;await new Promise(r=>setTimeout(r,25));}throw Error("no decision waited");};
+ const held=async<T>(locks:string[],meanwhile:(c:pg.PoolClient)=>Promise<void>,decision:()=>Promise<T>)=>{
+  const c=await pool.connect();try{await c.query("BEGIN");for(const q of locks)await c.query(q,[line,jan]);
+   const pending=decision();await waiting();await meanwhile(c);await c.query("COMMIT");return await pending;}
+  catch(e){await c.query("ROLLBACK");throw e;}finally{c.release();}
+ };
+ const lockLine="SELECT 1 FROM pay_transfer_lines WHERE id=$1 AND transfer_id=$2 FOR UPDATE";
+ // 1. Another decision on the line commits while this one waits for it: what is left is read after the wait, so this
+ //    one is refused as over-allocated, not failed by the insert check.
+ assert.deepEqual(await held([lockLine],async c=>{await c.query("INSERT INTO pay_late_hours_dispositions(command_id,root_id,work_version,claim_line_id,kind,paid_line_id,amount,decided_by) VALUES($1,$2,$3,$4,'paid',$5,'0.600',$6)",
+  [randomUUID(),r1,await version(r1),claim,line,w.actor]);},()=>decide(r2,"0.600")),{kind:"refused",code:"over_allocated"});
+ // 2. A line edit holds the transfer, then takes the line: the decision waits for the transfer before it touches the
+ //    line, as the edit does, so neither deadlocks and the decision goes through after the edit commits.
+ assert.deepEqual(await held(["SELECT 1 FROM pay_transfers WHERE id=$2 AND $1::text IS NOT NULL FOR UPDATE"],async c=>{
+  await c.query("SET LOCAL lock_timeout='5s'");await c.query(lockLine,[line,jan]);},()=>decide(r2,"0.300")),{kind:"decided",rootId:r2,disposition:"paid"});
+ // 3. The Work changes while the decision waits on its line: the insert check sees the new Work, and the answer is
+ //    stale, with nothing recorded.
+ const stale=await held([lockLine],async()=>{await pool.query("UPDATE work_sessions SET status='rejected' WHERE id=$1",[r3]);},()=>decide(r3,"0.001"));
+ assert.deepEqual(stale,{kind:"refused",code:"stale"});
+ assert.equal(Number((await pool.query("SELECT count(*) FROM pay_late_hours_dispositions WHERE root_id=$1",[r3])).rows[0].count),0);
+ // 4. A correction outside the company's period, committed after the rebuild read the Work, puts another session in
+ //    force for a lineage the batch values: the basis would describe Work the line didn't price, so it is refused.
+ await finance.decide(w.actor,w.company,{rootId:r4,version:await version(r4),command:randomUUID(),kind:"waived",reason:"synthetic: entered twice"});
+ const b=await w.person({candidate:"1.000",company:"2.000"});const priced=await b.work("2026-12-05",3600);
+ const dec=await w.transfer({start:"2026-12-01",end:"2026-12-31"});
+ const moved=w.generation(hooked(async()=>{await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by,corrects_session_id) VALUES($1,$2,$3,$4,$5,'2027-01-04',$6,$7,'correction','approved',$8,$9)",
+  [randomUUID(),b.assignment,b.id,w.company,w.store,new Date("2027-01-04T06:00:00Z"),new Date("2027-01-04T08:00:00Z"),w.actor,priced]);}));
+ await assert.rejects(commitGeneration(moved,w.command(dec,await w.preview(dec))),/generation_work_changed/);
+ assert.deepEqual(await w.lines(dec),[]);assert.equal(await w.claims([b.id]),0);
+});
