@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type pg from "pg";
 import { centralFinanceCompanies, type FinanceTransferDecision } from "../billing/postgres-finance-transfer-reads.js";
 import type { BankResultFileGate } from "../billing/postgres-bank-result-store.js";
@@ -22,8 +22,19 @@ export interface FinanceGenerationPreview {
   readonly totals: LockedGenerationBatch["totals"];
   readonly blocked: LockedGenerationBatch["blocked"];
 }
-export type FinanceGenerationCreate = { readonly kind: "created"; readonly transferId: string } | { readonly kind: "refused"; readonly code: "not_found" | "invalid_period" };
+/** `replayed`: this actor already created this draft from this same form (its command and inputs); nothing new was made. */
+export type FinanceGenerationCreate = { readonly kind: "created"; readonly transferId: string; readonly replayed: boolean }
+  | { readonly kind: "refused"; readonly code: "not_found" | "invalid_period" | "invalid_command" };
+/**
+ * The draft's id, from the actor, the form's command id and the form's immutable inputs: the same form sent again
+ * (a lost reply, a double click) names the same draft, and a new form (a new command id) a new one. UUID-shaped.
+ */
+export function generationDraftId(actorId: string, command: string, companyId: string, periodStart: string, periodEnd: string): string {
+  const h = createHash("sha256").update(JSON.stringify(["f2-generate-draft-v1", actorId, command, companyId, periodStart, periodEnd, "KWD"])).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${((parseInt(h[16]!, 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
+const COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const TRANSFER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 /** The A-18 write rule on the writer's own client: central finance, and the settle decision for this company. */
@@ -67,17 +78,38 @@ export class PostgresFinanceGeneration {
     });
   }
 
-  /** A new KWD draft transfer for the company and inclusive period; the pay lines store decides access again. */
-  async create(actorId: string, input: { readonly companyId: string; readonly periodStart: string; readonly periodEnd: string }): Promise<FinanceGenerationCreate> {
-    const { companyId, periodStart, periodEnd } = input;
+  /**
+   * A KWD draft transfer for the company and inclusive period, once per form: `command` is the id the form was given
+   * when it was shown. The same actor sending the same form again gets the same draft back (`replayed`), even when the
+   * first reply was lost; a new form makes a new draft, even for the same company and period. The pay lines store
+   * decides access again, and so does the replay.
+   */
+  async create(actorId: string, input: { readonly companyId: string; readonly periodStart: string; readonly periodEnd: string; readonly command: string }): Promise<FinanceGenerationCreate> {
+    const { companyId, periodStart, periodEnd, command } = input;
     if (![companyId, periodStart, periodEnd].every((v) => typeof v === "string" && v.length > 0)) return { kind: "refused", code: "not_found" };
+    if (typeof command !== "string" || !COMMAND.test(command)) return { kind: "refused", code: "invalid_command" };
     if (!DATE.test(periodStart) || !DATE.test(periodEnd) || periodEnd < periodStart || new Date(`${periodStart}T00:00:00Z`).toISOString().slice(0, 10) !== periodStart
       || new Date(`${periodEnd}T00:00:00Z`).toISOString().slice(0, 10) !== periodEnd) return { kind: "refused", code: "invalid_period" };
-    const transferId = randomUUID();
+    const transferId = generationDraftId(actorId, command, companyId, periodStart, periodEnd);
     try { await this.#lines.create(actorId, { id: transferId, companyId, periodStart, periodEnd, currencyCode: "KWD" }); }
-    // The store refuses with "forbidden"; an unknown company fails the policy's chain check the same way, so both read as missing.
-    catch (error) { if (error instanceof Error && error.message === "forbidden") return { kind: "refused", code: "not_found" }; throw error; }
-    return { kind: "created", transferId };
+    catch (error) {
+      // The store refuses with "forbidden"; an unknown company fails the policy's chain check the same way, so both read as missing.
+      if (error instanceof Error && error.message === "forbidden") return { kind: "refused", code: "not_found" };
+      // The id exists: this form was sent before. It is this actor's draft of these inputs only if this actor created it.
+      if ((error as { code?: string }).code === "23505") return this.#replay(actorId, transferId, input);
+      throw error;
+    }
+    return { kind: "created", transferId, replayed: false };
+  }
+
+  async #replay(actorId: string, transferId: string, input: { readonly companyId: string; readonly periodStart: string; readonly periodEnd: string }): Promise<FinanceGenerationCreate> {
+    return this.#read(async (client) => {
+      if (!await this.#policy(client, actorId, input.companyId)) return { kind: "refused", code: "not_found" };
+      const { rows } = await client.query<{ ok: boolean }>(`SELECT t.company_id = $3 AND t.period_start = $4::date AND t.period_end = $5::date AND t.currency_code = 'KWD' AS ok
+        FROM pay_transfers t WHERE t.id = $1 AND EXISTS (SELECT 1 FROM pay_line_audit a WHERE a.transfer_id = t.id AND a.operation = 'create_transfer' AND a.actor_id = $2)`,
+      [transferId, actorId, input.companyId, input.periodStart, input.periodEnd]);
+      return rows[0]?.ok === true ? { kind: "created", transferId, replayed: true } : { kind: "refused", code: "not_found" };
+    });
   }
 
   /**

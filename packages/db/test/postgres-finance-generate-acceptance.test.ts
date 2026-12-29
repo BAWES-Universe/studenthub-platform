@@ -20,7 +20,7 @@ const PATH = "/finance/generate";
 const SCHEMA = `generate_acceptance_${randomUUID().replaceAll("-", "")}`;
 // Everything generating may write, hashed before and after each refusal.
 const WRITE_TABLES = ["pay_transfers", "pay_transfer_lines", "pay_line_audit", "pay_generation_claims", "pay_generation_roots", "pay_generation_receipts"] as const;
-type Persona = "finance" | "financeCompany" | "staff" | "person" | "unknown";
+type Persona = "finance" | "finance2" | "financeCompany" | "staff" | "person" | "unknown";
 let admin: pg.Pool, pool: pg.Pool, logins: PostgresLoginStore, url: string;
 const sessions = {} as Record<Persona, string>;
 const shop: Record<string, string> = {};
@@ -53,17 +53,17 @@ before(async () => {
     shop[org] = randomUUID();
     await pool.query("INSERT INTO organization_stores(id,org_id,name,created_by_ref,updated_by_ref) VALUES($1,$2,$3,$4,$4)", [shop[org], org, name, "a".repeat(64)]);
   }
-  const people = { finance: "fin", financeCompany: "fco", staff: "stf", person: "nobody" } as const;
+  const people = { finance: "fin", finance2: "fin2", financeCompany: "fco", staff: "stf", person: "nobody" } as const;
   for (const id of Object.values(people)) await pool.query("INSERT INTO principals(id) VALUES($1)", [id]);
-  await pool.query("INSERT INTO grants(principal_id,org_id,role,scope) VALUES ('fin','root','finance','subtree'),('fco','P','finance','subtree'),('stf','root','staff','subtree')");
+  await pool.query("INSERT INTO grants(principal_id,org_id,role,scope) VALUES ('fin','root','finance','subtree'),('fin2','root','finance','subtree'),('fco','P','finance','subtree'),('stf','root','staff','subtree')");
   for (const [persona, id] of Object.entries(people)) { sessions[persona as Persona] = token(); await logins.sessions.put({ id: sessions[persona as Persona], personId: id }); }
   sessions.unknown = token();
   const kwd = randomUUID();
   await pool.query("INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,code,status,created_by_ref,updated_by_ref,created_at,updated_at) VALUES($1,'currency','Kuwaiti dinar','kuwaiti dinar','KWD','active',$2,$2,now(),now())", [kwd, "a".repeat(64)]);
-  // Amal: Avenues, 1.250 an hour, billed 2.000 plus 0.500 a line; 3h and 2h30m approved, 1h pending. Badr: Avenues, 1.000 / 1.500;
+  // Amal: Avenues, 1.250 an hour, billed 2.000 plus 0.500 a line; 3h and 2h30m approved, 1h rejected. Badr: Avenues, 1.000 / 1.500;
   // 4h approved, 1h rejected. Dana works at Sultan Kids (a sub-company, its own transfers) and Outside Co is outside StudentHub.
   const hours: [person: string, org: string, candidate: string, company: string, cost: string, sessions: [day: string, seconds: number, status: string][]][] = [
-    ["amal", "P", "1.250", "2.000", "0.500", [["2026-11-03", 3 * 3600, "approved"], ["2026-11-04", 9000, "approved"], ["2026-11-05", 3600, "pending"]]],
+    ["amal", "P", "1.250", "2.000", "0.500", [["2026-11-03", 3 * 3600, "approved"], ["2026-11-04", 9000, "approved"], ["2026-11-05", 3600, "rejected"]]],
     ["badr", "P", "1.000", "1.500", "0", [["2026-11-10", 4 * 3600, "approved"], ["2026-11-11", 3600, "rejected"]]],
     ["dana", "C", "2.000", "3.000", "0", [["2026-11-12", 3600, "approved"]]],
     ["omar", "X", "2.000", "3.000", "0", [["2026-11-12", 3600, "approved"]]],
@@ -102,16 +102,21 @@ async function gateway(t: TestContext) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  return (persona: Persona | null, path: string, form?: string, accept = "application/json", origin = ORIGIN) => fetch(base + path, { method: form === undefined ? "GET" : "POST", redirect: "manual",
+  return (persona: Persona | null, path: string, form?: string, accept = "application/json", origin = ORIGIN, type = "application/x-www-form-urlencoded") => fetch(base + path, { method: form === undefined ? "GET" : "POST", redirect: "manual",
     headers: { accept, ...(persona ? { cookie: `__Host-studenthub_session=${sessions[persona]}` } : {}), origin, "sec-fetch-site": origin === ORIGIN ? "same-origin" : "cross-site",
-      ...(form === undefined ? {} : { "content-type": "application/x-www-form-urlencoded" }) }, ...(form === undefined ? {} : { body: form }) });
+      ...(form === undefined ? {} : { "content-type": type }) }, ...(form === undefined ? {} : { body: form }) });
 }
 type Call = Awaited<ReturnType<typeof gateway>>;
 interface Preview { transferId: string; orgId: string; companyName: string; version: number; batchKey: string; revision: string; ready: boolean;
   lines: { personId: string; personName: string; storeName: string; candidateTotal: string; companyTotal: string; calculation: { contractId: string } }[];
   totals: Record<string, { candidateTotal: string; companyTotal: string }>; blocked: { key: string; reason: string }[] }
-async function draft(call: Call, start = "2026-11-01", end = "2026-11-30"): Promise<string> {
-  const res = await call("finance", PATH, `company=P&start=${start}&end=${end}`, "text/html");
+/** The command id the form carries each time it is shown, as Finance's browser would send it back. */
+async function formCommand(call: Call, persona: Persona = "finance"): Promise<string> {
+  const html = await (await call(persona, PATH, undefined, "text/html")).text();
+  return /<input type="hidden" name="command" value="([0-9a-f-]{36})">/u.exec(html)?.[1] ?? assert.fail("the form carries a command id");
+}
+async function draft(call: Call, start = "2026-11-01", end = "2026-11-30", command?: string): Promise<string> {
+  const res = await call("finance", PATH, `company=P&start=${start}&end=${end}&command=${command ?? await formCommand(call)}`, "text/html");
   assert.equal(res.status, 303, "creating the draft opens its preview");
   const location = res.headers.get("location") ?? "";
   assert.match(location, /^\/finance\/generate\/[0-9a-f-]{36}$/u);
@@ -134,7 +139,7 @@ test("GENERATE_ACCEPT_NORMAL central Finance creates a company's draft, previews
   const id = await draft(call);
   const shown = await preview(call, id);
   assert.deepEqual([shown.companyName, shown.orgId, shown.version, shown.ready, shown.blocked], ["Sultan Co", "P", 0, true, []]);
-  // Amal 5h30m: 6.875 paid, 11.000 + 0.500 billed. Badr 4h: 4.000 and 6.000. Pending and rejected hours, and Dana's at the sub-company, are not in it.
+  // Amal 5h30m: 6.875 paid, 11.000 + 0.500 billed. Badr 4h: 4.000 and 6.000. Rejected hours, and Dana's at the sub-company, are not in it.
   assert.deepEqual(shown.lines.map((l) => [l.personName, l.storeName, l.candidateTotal, l.companyTotal, l.calculation.contractId]),
     [["Amal Synthetic", "Avenues", "6.875", "11.500", contract.amal], ["Badr Synthetic", "Avenues", "4.000", "6.000", contract.badr]]);
   assert.deepEqual(shown.totals, { KWD: { candidateTotal: "10.875", companyTotal: "17.500" } });
@@ -185,16 +190,16 @@ test("GENERATE_ACCEPT_DENIED only central Finance reaches any of it, a company o
   const stored = await snapshot();
   for (const persona of ["financeCompany", "staff", "person"] as const) {
     assert.equal((await call(persona, PATH)).status, 404, `${persona}: the form`);
-    assert.equal((await call(persona, PATH, "company=P&start=2026-10-01&end=2026-10-31")).status, 404, `${persona}: creating`);
+    assert.equal((await call(persona, PATH, `company=P&start=2026-10-01&end=2026-10-31&command=${randomUUID()}`)).status, 404, `${persona}: creating`);
     assert.equal((await call(persona, `${PATH}/${id}`)).status, 404, `${persona}: the preview`);
     assert.equal((await call(persona, `${PATH}/${id}`, add(shown))).status, 404, `${persona}: adding`);
   }
   for (const persona of ["unknown", null] as const) assert.equal((await call(persona, PATH)).status, 401);
-  assert.equal((await call("finance", PATH, "company=X&start=2026-10-01&end=2026-10-31")).status, 404, "Outside Co reads like a missing company");
-  assert.equal((await call("finance", PATH, "company=root&start=2026-10-01&end=2026-10-31")).status, 404, "StudentHub itself is never settled");
-  assert.equal((await call("finance", PATH, "company=nope&start=2026-10-01&end=2026-10-31")).status, 404);
-  assert.equal((await call("finance", PATH, "company=P&start=2026-10-31&end=2026-10-01")).status, 400);
-  assert.equal((await call("finance", PATH, "company=P&start=2026-10-01&end=2026-10-31", "application/json", "https://elsewhere.invalid")).status, 403);
+  assert.equal((await call("finance", PATH, `company=X&start=2026-10-01&end=2026-10-31&command=${randomUUID()}`)).status, 404, "Outside Co reads like a missing company");
+  assert.equal((await call("finance", PATH, `company=root&start=2026-10-01&end=2026-10-31&command=${randomUUID()}`)).status, 404, "StudentHub itself is never settled");
+  assert.equal((await call("finance", PATH, `company=nope&start=2026-10-01&end=2026-10-31&command=${randomUUID()}`)).status, 404);
+  assert.equal((await call("finance", PATH, `company=P&start=2026-10-31&end=2026-10-01&command=${randomUUID()}`)).status, 400);
+  assert.equal((await call("finance", PATH, `company=P&start=2026-10-01&end=2026-10-31&command=${randomUUID()}`, "application/json", "https://elsewhere.invalid")).status, 403);
   assert.equal((await call("finance", `${PATH}/${id}`, add(shown), "application/json", "https://elsewhere.invalid")).status, 403);
   assert.equal((await call("finance", `${PATH}/${randomUUID()}`)).status, 404);
   // A draft of Outside Co (made here directly, as fixture) is not Finance's to preview or add to.
@@ -205,4 +210,45 @@ test("GENERATE_ACCEPT_DENIED only central Finance reaches any of it, a company o
   assert.equal((await call("finance", `${PATH}/${outside}`, add(shown))).status, 404);
   assert.deepEqual(await snapshot(), fixture, "no refusal wrote anything");
   assert.notDeepEqual(fixture, stored, "the snapshot sees a write");
+});
+
+test("GENERATE_ACCEPT_LOST_REPLY the same form sent again opens the draft it made; a new form, or another person's, makes a new one", async (t) => {
+  const call = await gateway(t);
+  const drafts = async () => (await pool.query<{ id: string }>("SELECT id FROM pay_transfers WHERE company_id='P' AND period_start='2027-01-01' ORDER BY id")).rows.map((r) => r.id);
+  const command = await formCommand(call);
+  const form = `company=P&start=2027-01-01&end=2027-01-31&command=${command}`;
+  const json = (body: string) => JSON.stringify(Object.fromEntries(new URLSearchParams(body)));
+  const api = (persona: Persona, body: string) => call(persona, PATH, json(body), "application/json", ORIGIN, "application/json");
+  const first = await api("finance", form);
+  assert.equal(first.status, 201);
+  const made = await first.json() as { kind: string; transferId: string; replayed: boolean };
+  assert.deepEqual([made.kind, made.replayed], ["created", false]);
+  const stored = await snapshot();
+  // The reply was lost and the form is sent again, once and then twice at the same moment: the same draft, nothing written.
+  const again = await api("finance", form);
+  assert.deepEqual([again.status, await again.json()], [200, { kind: "created", transferId: made.transferId, replayed: true }]);
+  const racing = await Promise.all([call("finance", PATH, form, "text/html"), call("finance", PATH, form, "text/html")]);
+  assert.deepEqual(racing.map((r) => [r.status, r.headers.get("location")]), [[303, `${PATH}/${made.transferId}`], [303, `${PATH}/${made.transferId}`]], "the browser opens the first draft");
+  assert.deepEqual(await snapshot(), stored, "a resent form writes nothing");
+  assert.deepEqual(await drafts(), [made.transferId], "one draft");
+  // A new form for the same company and period is a deliberate new draft.
+  const second = await api("finance", `company=P&start=2027-01-01&end=2027-01-31&command=${await formCommand(call)}`);
+  const other = await second.json() as { transferId: string; replayed: boolean };
+  assert.deepEqual([second.status, other.replayed], [201, false]);
+  // Another Finance user sending the same command id gets a draft of their own, never the first person's.
+  const theirs = await api("finance2", form);
+  const own = await theirs.json() as { transferId: string; replayed: boolean };
+  assert.deepEqual([theirs.status, own.replayed], [201, false]);
+  // The same command with other inputs is another form: another draft, never the first one relabelled.
+  const changed = await api("finance", `company=P&start=2027-01-01&end=2027-01-30&command=${command}`);
+  assert.equal(changed.status, 201);
+  const relabelled = ((await changed.json()) as { transferId: string }).transferId;
+  assert.notEqual(relabelled, made.transferId);
+  assert.deepEqual((await drafts()).sort(), [made.transferId, other.transferId, own.transferId, relabelled].sort(), "four drafts, one per form and person");
+  assert.deepEqual((await pool.query("SELECT actor_id FROM pay_line_audit WHERE transfer_id = ANY($1) AND operation='create_transfer' ORDER BY actor_id", [[made.transferId, other.transferId, own.transferId]])).rows.map((r) => r.actor_id),
+    ["fin", "fin", "fin2"], "each draft created once, by the person whose form it was");
+  // Without a command id, nothing is created.
+  const before = await snapshot();
+  assert.equal((await call("finance", PATH, "company=P&start=2027-01-01&end=2027-01-31")).status, 400);
+  assert.deepEqual(await snapshot(), before);
 });

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
 import type { FinanceGenerationCompany, FinanceGenerationCreate, FinanceGenerationPreview } from "@studenthub/db/billing";
@@ -11,7 +12,9 @@ import { FINANCE_TRANSFERS_PATH } from "./finance-transfers-http.js";
  * draft salary transfer from the Work hours approved in a period, valued from each person's contract.
  *
  * GET /finance/generate shows the form: one company the reader settles, and the first and last day of the period.
- * POST /finance/generate (`company`, `start`, `end`) creates the KWD draft transfer and opens its preview.
+ * POST /finance/generate (`company`, `start`, `end`, `command`) creates the KWD draft transfer and opens its preview.
+ * `command` is a UUID the form is given each time it is shown: the same form sent again (a lost reply, a second
+ * click) opens the draft it already made, and a new form makes a new draft, even for the same company and period.
  * GET /finance/generate/<id> previews the lines generating would add now, with anything that blocks it. It is the
  * same locked rebuild as the commit, rolled back, so it writes nothing.
  * POST /finance/generate/<id> (`key`, `revision`, `version` of the preview shown) adds exactly those lines once. If
@@ -22,12 +25,13 @@ import { FINANCE_TRANSFERS_PATH } from "./finance-transfers-http.js";
  * again on the writing transaction). Everyone else gets not found. Posts must come from the gateway origin.
  * Nothing here locks, sends or pays a transfer: the bank file and lifecycle are their own steps.
  */
+const COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 export const FINANCE_GENERATE_PATH = "/finance/generate";
 export type GenerateRefusal = "not_found" | "snapshot_changed" | "not_ready" | "claim_conflict" | "retry_conflict" | "version_conflict" | "not_draft";
 export type GenerateCommit = { readonly kind: "committed" | "replayed"; readonly resultingVersion: number; readonly lineIds: readonly string[] } | { readonly kind: "refused"; readonly code: GenerateRefusal };
 export interface FinanceGeneratePorts {
   companies(viewer: string): Promise<readonly FinanceGenerationCompany[] | null>;
-  create(viewer: string, input: { readonly companyId: string; readonly periodStart: string; readonly periodEnd: string }): Promise<FinanceGenerationCreate>;
+  create(viewer: string, input: { readonly companyId: string; readonly periodStart: string; readonly periodEnd: string; readonly command: string }): Promise<FinanceGenerationCreate>;
   preview(viewer: string, transferId: string): Promise<FinanceGenerationPreview | null>;
   /** Throws the generation errors; the service maps them. */
   commit(viewer: string, transferId: string, command: { readonly expectedVersion: number; readonly batchKey: string; readonly expectedRevision: string }): Promise<{ readonly kind: "committed" | "replayed"; readonly receipt: { readonly resultingVersion: number; readonly lineIds: readonly string[] } }>;
@@ -72,6 +76,7 @@ const BLOCKED: Readonly<Record<string, string>> = {
   finalized_lineage_adjustment_review: "Hours already paid have changed since; that needs an adjustment review.",
   finalized_lineage_unresolved: "Hours already paid can no longer be found in Work.",
   ambiguous_company: "These hours belong to more than one company.",
+  undecided_hours_in_period: "Some of this person's hours in the period are still waiting for a decision or still running. Approve or reject them first.",
   month_confirmation_port_required: "These hours have no confirmation.",
   month_unconfirmed_or_changed: "These hours changed since they were confirmed.",
   explicit_manual_valuation_required: "This person has no pay contract for these hours; add a line by hand.",
@@ -90,7 +95,7 @@ function formHtml(companies: readonly FinanceGenerationCompany[]): string {
   if (!companies.length) return `<main><h1>Generate a transfer</h1><p>There are no companies you can generate transfers for.</p></main>`;
   return `<main><h1>Generate a transfer</h1><p>Creates a draft transfer of the hours approved in the period, valued from each person's contract. You see every line before anything is added.</p>`
     + `<form method="post" action="${FINANCE_GENERATE_PATH}"><p><label>Company <select name="company" required>${companies.map((c) => `<option value="${esc(c.orgId)}">${esc(c.name)}</option>`).join("")}</select></label></p>`
-    + `<p><label>First day <input type="date" name="start" required></label> <label>Last day <input type="date" name="end" required></label></p><p><button>Create the draft and preview it</button></p></form>`
+    + `<p><label>First day <input type="date" name="start" required></label> <label>Last day <input type="date" name="end" required></label></p><input type="hidden" name="command" value="${randomUUID()}"><p><button>Create the draft and preview it</button></p></form>`
     + `<p><a href="${FINANCE_TRANSFERS_PATH}">All transfers</a></p></main>`;
 }
 function previewHtml(p: FinanceGenerationPreview, notice?: string): string {
@@ -157,13 +162,14 @@ export async function handleFinanceGenerate(req: IncomingMessage, res: ServerRes
         if (!wantsHtml(req.headers.accept)) return json(res, 200, { companies });
         writeHtml(res, 200, pageDocument("Generate a transfer", formHtml(companies)), { "cache-control": "no-store" }); return true;
       }
-      const form = fieldsOf(await body(req), req.headers["content-type"], ["company", "start", "end"] as const);
-      if (!form) return reply(req, res, 400, "invalid_request", "Check the form", "Choose a company and the first and last day of the period.");
-      const created = await service.create(viewer, { companyId: form.company, periodStart: form.start, periodEnd: form.end });
+      const form = fieldsOf(await body(req), req.headers["content-type"], ["company", "start", "end", "command"] as const);
+      if (!form || !COMMAND.test(form.command)) return reply(req, res, 400, "invalid_request", "Check the form", "Choose a company and the first and last day of the period.");
+      const created = await service.create(viewer, { companyId: form.company, periodStart: form.start, periodEnd: form.end, command: form.command });
       if (created.kind === "refused") return created.code === "invalid_period"
-        ? reply(req, res, 400, "invalid_period", "Check the dates", "The period needs a first and a last day, the last one not before the first.") : notFound(req, res);
+        ? reply(req, res, 400, "invalid_period", "Check the dates", "The period needs a first and a last day, the last one not before the first.")
+        : created.code === "invalid_command" ? reply(req, res, 400, "invalid_request", "Check the form", "Choose a company and the first and last day of the period.") : notFound(req, res);
       if (wantsHtml(req.headers.accept) || req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded")) return seeOther(res, `${FINANCE_GENERATE_PATH}/${created.transferId}`);
-      return json(res, 201, created);
+      return json(res, created.replayed ? 200 : 201, created);
     }
     const id = preview![1]!;
     if (!post) {

@@ -18,6 +18,8 @@ const mutations = [
   ["show the form to anyone signed in", "GENERATE_ACCEPT_DENIED", generation, "if (!ids)\n                return null;", "if (!ids)\n                return [];"],
   ["accept a cross-site post", "GENERATE_ACCEPT_DENIED", http, "if (post && (!service.origin || !sameOrigin(req, service.origin)))", "if (false)"],
   ["pay a sub-company's hours on the company's transfer", "GENERATE_ACCEPT_NORMAL", reads, "includeSubtree: false }", "includeSubtree: true }"],
+  ["make a new draft each time the same form is sent", "GENERATE_ACCEPT_LOST_REPLY", generation, "const transferId = generationDraftId(actorId, command, companyId, periodStart, periodEnd);", "const transferId = globalThis.crypto.randomUUID();"],
+  ["share one draft id between people", "GENERATE_ACCEPT_LOST_REPLY", generation, '"f2-generate-draft-v1", actorId, command,', '"f2-generate-draft-v1", command,'],
   ["show a changed preview as an outage", "GENERATE_ACCEPT_CHANGED", http, "generation_snapshot_changed: \"snapshot_changed\", ", ""],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
@@ -53,7 +55,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 3$/m);
+assert.match(baseline.stdout, /^# pass 4$/m);
 // Harness check: a fixture that fails in setup (its first company insert names a parent that does not exist, so before()
 // throws) fails the named test as a hook failure. That must not count as a kill.
 const control = await mutate(suite, "('P','P legal','root')", "('P','P legal','missing')", () => run("GENERATE_ACCEPT_NORMAL"));
@@ -70,5 +72,5 @@ for (const [name, pattern, file, from, to] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every test");
+assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every test");
 process.stdout.write(`${mutations.length}/${mutations.length} finance generate acceptance mutations killed\n`);
