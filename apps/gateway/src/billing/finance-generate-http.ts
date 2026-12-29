@@ -77,7 +77,7 @@ const BLOCKED: Readonly<Record<string, string>> = {
   finalized_lineage_unresolved: "Hours already paid can no longer be found in Work.",
   ambiguous_company: "These hours belong to more than one company.",
   late_hours_after_generation: "Hours were approved in this period after it was generated, and no line pays them. Record each one on the late hours page first.",
-  settled_late_hours_in_period: "Some of these hours were recorded as late hours and are already paid by a line Finance added, or waived. They can't be paid again.",
+  settled_late_hours_changed: "Hours recorded as late hours (paid by a line Finance added, or waived) changed since. Record them again on the late hours page for the hours as they are now.",
   undecided_hours_in_period: "Some of this person's hours in the period are still waiting for a decision or still running. Approve or reject them first.",
   month_confirmation_port_required: "These hours have no confirmation.",
   month_unconfirmed_or_changed: "These hours changed since they were confirmed.",
@@ -105,7 +105,8 @@ function previewHtml(p: FinanceGenerationPreview, notice?: string): string {
   const rows = p.lines.map((l) => `<tr><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(time(l))}</td><td>${esc(l.candidateTotal)}</td><td>${esc(l.companyTotal)}</td></tr>`).join("");
   const totals = Object.entries(p.totals).map(([currency, t]) => `<p>Total: the people are paid ${esc(t.candidateTotal)} ${esc(currency)}; the company is billed ${esc(t.companyTotal)} ${esc(currency)}.</p>`).join("");
   const blocked = p.blocked.length ? `<h2>Not ready</h2><p>Nothing can be generated until each of these is resolved.</p><ul>${p.blocked.map((b) => `<li>${esc(BLOCKED[b.reason] ?? b.reason)}</li>`).join("")}</ul>`
-    + (p.blocked.some((b) => b.reason === "late_hours_after_generation") ? `<p><a href="${esc(`${FINANCE_GENERATE_PATH}/late?company=${encodeURIComponent(p.orgId)}`)}">Late hours</a></p>` : "") : "";
+    + (p.blocked.some((b) => b.reason === "late_hours_after_generation" || b.reason === "settled_late_hours_changed")
+      ? `<p><a href="${esc(`${FINANCE_GENERATE_PATH}/late?company=${encodeURIComponent(p.orgId)}&transfer=${encodeURIComponent(p.transferId)}`)}">Record the late hours</a></p>` : "") : "";
   const action = ready(p)
     ? `<form method="post" action="${esc(href)}"><input type="hidden" name="key" value="${esc(p.batchKey)}"><input type="hidden" name="revision" value="${esc(p.revision)}"><input type="hidden" name="version" value="${p.version}"><button>Add these ${p.lines.length} lines</button></form>`
     : p.lines.length || p.blocked.length ? "" : "<p>No approved hours with a pay contract are waiting in this period.</p>";

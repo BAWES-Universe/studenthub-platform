@@ -255,76 +255,110 @@ test("GENERATE_ACCEPT_LOST_REPLY the same form sent again opens the draft it mad
   assert.deepEqual(await snapshot(), before);
 });
 
-test("GENERATE_ACCEPT_LATE_HOURS hours approved after a period was generated hold the next Generate until Finance records them paid by its own line or waived", async (t) => {
+/** The late hours page's form for one lineage, filled in as Finance's browser would send it. */
+function lateForm(html: string, root: string, fill: { kind: "paid"; line: string; amount: string } | { kind: "waived"; reason: string }, confirm = true): string {
+  const at = html.indexOf(`name="root" value="${root}"`);
+  assert.ok(at >= 0, `the page has a form for ${root}`);
+  const form = html.slice(html.lastIndexOf("<form", at), html.indexOf("</form>", at));
+  const fields = new URLSearchParams();
+  for (const m of form.matchAll(/<input type="hidden" name="([a-z]+)" value="([^"]*)">/gu)) fields.append(m[1]!, m[2]!.replaceAll("&amp;", "&"));
+  fields.append("kind", fill.kind);
+  if (form.includes('<select name="line">')) {
+    if (fill.kind === "paid") assert.ok(form.includes(`<option value="${fill.line}">`), "the line is offered");
+    fields.append("line", fill.kind === "paid" ? fill.line : "");
+    fields.append("amount", fill.kind === "paid" ? fill.amount : "");
+  }
+  fields.append("reason", fill.kind === "waived" ? fill.reason : "");
+  if (confirm) fields.append("confirm", "yes");
+  return fields.toString();
+}
+const href = (html: string, text: string) => ([...html.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/gu)].find((m) => m[2] === text)?.[1]?.replaceAll("&amp;", "&")) ?? assert.fail(`a link "${text}"`);
+
+test("GENERATE_ACCEPT_LATE_HOURS Finance follows a held Generate to the late hours page, records each lineage for the Work it reviewed, and comes back to a fresh preview", async (t) => {
   const call = await gateway(t);
   const amal = (await pool.query<{ id: string; store_id: string }>("SELECT id, store_id FROM work_assignments WHERE person_principal_id='amal'")).rows[0]!;
-  const work = async (day: string, minutes: number) => {
+  const work = async (day: string, minutes: number, corrects?: string) => {
     const id = randomUUID();
-    await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by) VALUES($1,$2,'amal','P',$3,$4,$5,$6,'manual','approved','fin')",
-      [id, amal.id, amal.store_id, day, new Date(`${day}T06:00:00Z`), new Date(Date.parse(`${day}T06:00:00Z`) + minutes * 60000)]);
+    await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by,corrects_session_id) VALUES($1,$2,'amal','P',$3,$4,$5,$6,$7,'approved','fin',$8)",
+      [id, amal.id, amal.store_id, day, new Date(`${day}T06:00:00Z`), new Date(Date.parse(`${day}T06:00:00Z`) + minutes * 60000), corrects ? "correction" : "manual", corrects ?? null]);
     return id;
   };
+  const page = async (path: string, persona: Persona = "finance") => { const r = await call(persona, path, undefined, "text/html"); assert.equal(r.status, 200, path); return r.text(); };
+  const send = (form: string, origin = ORIGIN) => call("finance", "/finance/generate/late", form, "text/html", origin);
   // March is generated with Amal's 2h; then two more of her March sessions are approved.
   await work("2027-03-02", 120);
   const march = await draft(call, "2027-03-01", "2027-03-31");
   const shown = await preview(call, march);
   assert.deepEqual([shown.ready, shown.lines.map((l) => [l.personName, l.candidateTotal])], [true, [["Amal Synthetic", "2.500"]]]);
   assert.equal((await call("finance", `${PATH}/${march}`, add(shown), "text/html")).status, 303);
+  const generated = (await pool.query<{ id: string }>("SELECT id FROM pay_transfer_lines WHERE transfer_id=$1", [march])).rows[0]!.id;
   const [paidRoot, waivedRoot] = [await work("2027-03-20", 90), await work("2027-03-21", 30)];
-  // April holds: no transfer of the company can be generated while March's late hours are unrecorded.
+  // April holds: the preview says why and links to the late hours for this draft.
   const april = await draft(call, "2027-04-01", "2027-04-30");
   const held = await preview(call, april);
   assert.deepEqual([held.ready, held.blocked], [false, [{ key: JSON.stringify(["amal", contract.amal, "2027-03-01", "2027-03-31"]), reason: "late_hours_after_generation" }]]);
-  const page = await (await call("finance", `${PATH}/${april}`, undefined, "text/html")).text();
-  assert.ok(page.includes("Hours were approved in this period after it was generated"), "the hold is explained");
-  assert.ok(page.includes(`href="/finance/generate/late?company=P"`), "and links to the late hours");
-  // Finance lists them.
-  const listed = await call("finance", "/finance/generate/late?company=P");
-  assert.equal(listed.status, 200);
-  const late = (await listed.json() as { late: { personId: string; rootId: string; workDate: string; durationSeconds: number; period: { start: string } }[] }).late;
-  assert.deepEqual(late.map((l) => [l.personId, l.rootId, l.workDate, l.durationSeconds, l.period.start]).sort(),
-    [["amal", paidRoot, "2027-03-20", 5400, "2027-03-01"], ["amal", waivedRoot, "2027-03-21", 1800, "2027-03-01"]].sort());
-  const html = await (await call("finance", "/finance/generate/late?company=P", undefined, "text/html")).text();
-  assert.ok(html.includes("<td>1h 30m</td>") && html.includes(`<code>${paidRoot}</code>`));
-  // Nobody else sees or records them, and nothing is written by a refusal.
-  const before = await snapshot();
-  for (const persona of ["financeCompany", "staff", "person"] as const) assert.equal((await call(persona, "/finance/generate/late?company=P")).status, 404, persona);
-  assert.equal((await call("unknown", "/finance/generate/late?company=P")).status, 401);
-  assert.equal((await call("finance", "/finance/generate/late?company=X")).status, 404, "outside the settle rule");
-  const decide = (persona: Persona, form: string, origin = ORIGIN) => call(persona, "/finance/generate/late", form, "application/json", origin);
-  assert.equal((await decide("staff", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=x`)).status, 404);
-  assert.equal((await decide("financeCompany", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=x`)).status, 404);
-  assert.equal((await decide("finance", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=x`, "https://elsewhere.invalid")).status, 403);
-  // March's generated line can't be said to pay them.
-  const generated = (await pool.query<{ id: string }>("SELECT id FROM pay_transfer_lines WHERE transfer_id=$1", [march])).rows[0]!.id;
-  const refused = await decide("finance", `company=P&root=${paidRoot}&command=${randomUUID()}&line=${generated}`);
-  assert.deepEqual([refused.status, await refused.json()], [409, { error: "invalid_line" }]);
-  assert.deepEqual(await snapshot(), before);
-  // Finance adds a line of its own for Amal on May's draft and records the 1h30m as paid by it; the other half hour is waived.
+  const aprilPage = await page(`${PATH}/${april}`);
+  assert.ok(aprilPage.includes("Hours were approved in this period after it was generated"), "the hold is explained");
+  const latePath = href(aprilPage, "Record the late hours");
+  assert.equal(latePath, `/finance/generate/late?company=P&transfer=${april}`);
+  // Finance adds a line of its own for Amal on May's draft to pay the 1h30.
   const may = await draft(call, "2027-05-01", "2027-05-31"), line = randomUUID();
   await new PostgresPayLinesStore(pool, async () => true, validatePayLine).appendLines("fin", may, 0,
-    [{ id: line, personId: "amal", storeId: shop.P!, currencyCode: "KWD", candidateTotal: "1.875", companyTotal: "3.000", note: "synthetic late March hours", calculation: { source: "manual" } }]);
-  const command = randomUUID();
-  const paid = await decide("finance", `company=P&root=${paidRoot}&command=${command}&line=${line}`);
-  assert.deepEqual([paid.status, await paid.json()], [201, { kind: "decided", rootId: paidRoot, disposition: "paid" }]);
-  const replay = await decide("finance", `company=P&root=${paidRoot}&command=${command}&line=${line}`);
-  assert.deepEqual([replay.status, await replay.json()], [201, { kind: "decided", rootId: paidRoot, disposition: "paid" }], "the same form replays");
-  const twice = await decide("finance", `company=P&root=${paidRoot}&command=${randomUUID()}&reason=again`);
-  assert.deepEqual([twice.status, await twice.json()], [409, { error: "not_late" }]);
-  const waived = await decide("finance", `company=P&root=${waivedRoot}&command=${randomUUID()}&reason=${encodeURIComponent("entered twice by the store")}`);
-  assert.deepEqual([waived.status, await waived.json()], [201, { kind: "decided", rootId: waivedRoot, disposition: "waived" }]);
-  assert.deepEqual((await pool.query("SELECT root_id, kind, paid_line_id, reason, decided_by FROM pay_late_hours_dispositions WHERE root_id = ANY($1) ORDER BY kind", [[paidRoot, waivedRoot]])).rows,
-    [{ root_id: paidRoot, kind: "paid", paid_line_id: line, reason: null, decided_by: "fin" }, { root_id: waivedRoot, kind: "waived", paid_line_id: null, reason: "entered twice by the store", decided_by: "fin" }]);
-  // Nothing is late now, April generates Amal's April hour, and March's line is the one it was.
-  assert.deepEqual((await (await call("finance", "/finance/generate/late?company=P")).json() as { late: unknown[] }).late, []);
+    [{ id: line, personId: "amal", storeId: shop.P!, currencyCode: "KWD", candidateTotal: "2.200", companyTotal: "3.500", note: "synthetic late March hours", calculation: { source: "manual" } }]);
+  let late = await page(latePath);
+  for (const text of ["Amal Synthetic: 2027-03-01 to 2027-03-31", "Session now: 2027-03-20, 1h 30m, approved.", "Session now: 2027-03-21, 0h 30m, approved.",
+    "line pays 2.200 KWD, 2.200 KWD not yet allocated"]) assert.ok(late.includes(text), text);
+  // Nobody else sees or records them, and nothing is written by a refusal.
+  const before = await snapshot();
+  for (const persona of ["financeCompany", "staff", "person"] as const) assert.equal((await call(persona, latePath, undefined, "text/html")).status, 404, persona);
+  assert.equal((await call("unknown", latePath)).status, 401);
+  assert.equal((await call("finance", "/finance/generate/late?company=X", undefined, "text/html")).status, 404, "outside the settle rule");
+  const filled = lateForm(late, paidRoot, { kind: "paid", line, amount: "1.875" });
+  for (const persona of ["staff", "financeCompany"] as const) assert.equal((await call(persona, "/finance/generate/late", filled, "text/html")).status, 404, persona);
+  assert.equal((await send(filled, "https://elsewhere.invalid")).status, 403);
+  // March's generated line can't be said to pay them.
+  const refused = await send(lateForm(late, paidRoot, { kind: "paid", line, amount: "1.875" }).replace(`line=${line}`, `line=${generated}`));
+  assert.equal(refused.status, 409);
+  // A stale form: staff corrected the 1h30 to 1h45 after Finance opened the page. Nothing is recorded; Finance looks again.
+  const corrected = await work("2027-03-20", 105, paidRoot);
+  const stale = await send(filled);
+  const stalePage = await stale.text();
+  assert.equal(stale.status, 409);
+  assert.ok(stalePage.includes("These hours changed since you looked at them. Nothing was recorded."));
+  assert.deepEqual(await snapshot(), before);
+  late = await page(href(stalePage, "Review the late hours again"));
+  assert.ok(late.includes("Session now: 2027-03-20, 1h 45m, approved."), "the page shows the hours as they are now");
+  // Paid: Finance allocates 1.875 of the May line to the 1h45, confirms, and gets the receipt.
+  const paidForm = lateForm(late, paidRoot, { kind: "paid", line, amount: "1.875" });
+  const recorded = await send(paidForm);
+  assert.equal(recorded.status, 303);
+  const resent = await send(paidForm);
+  assert.deepEqual([resent.status, resent.headers.get("location")], [303, recorded.headers.get("location")], "the same form sent again opens the same receipt");
+  const receipt = await page(recorded.headers.get("location")!);
+  for (const text of ["Recorded", "Amal Synthetic's hours", "paid 1.875 KWD from line", "line pays 2.200 KWD, 0.325 KWD not yet allocated"]) assert.ok(receipt.includes(text), text);
+  assert.equal(href(receipt, "Back to the Generate preview"), `${PATH}/${april}`);
+  // Waived: a form without the confirmation records nothing; the confirmed one does.
+  assert.equal((await send(lateForm(receipt, waivedRoot, { kind: "waived", reason: "entered twice by the store" }, false))).status, 400);
+  const waived = await send(lateForm(receipt, waivedRoot, { kind: "waived", reason: "entered twice by the store" }));
+  assert.equal(waived.status, 303);
+  const done = await page(waived.headers.get("location")!);
+  assert.ok(done.includes("waived: entered twice by the store") && done.includes("There are no late hours for this company."));
+  assert.deepEqual((await pool.query("SELECT root_id, kind, paid_line_id, amount::text, reason, decided_by FROM pay_late_hours_dispositions WHERE root_id = ANY($1) ORDER BY kind", [[paidRoot, waivedRoot]])).rows,
+    [{ root_id: paidRoot, kind: "paid", paid_line_id: line, amount: "1.875", reason: null, decided_by: "fin" }, { root_id: waivedRoot, kind: "waived", paid_line_id: null, amount: null, reason: "entered twice by the store", decided_by: "fin" }]);
+  // Back to a fresh April preview: April generates its own hour, and March's line is the one it was.
   await work("2027-04-02", 60);
+  const fresh = await page(href(done, "Back to the Generate preview"));
+  assert.ok(fresh.includes("Add these 1 lines") && !fresh.includes("Not ready"), "the fresh preview is ready");
   const after = await preview(call, april);
   assert.deepEqual([after.ready, after.blocked, after.lines.map((l) => [l.personName, l.candidateTotal])], [true, [], [["Amal Synthetic", "1.250"]]]);
   assert.deepEqual((await pool.query("SELECT id, candidate_total FROM pay_transfer_lines WHERE transfer_id=$1", [march])).rows, [{ id: generated, candidate_total: "2.500" }]);
-  // Staff then correct the paid session into June: June holds on it, since Finance's May line already pays it.
-  await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by,corrects_session_id) VALUES($1,$2,'amal','P',$3,'2027-06-02','2027-06-02T06:00:00Z','2027-06-02T07:30:00Z','correction','approved','fin',$4)",
-    [randomUUID(), amal.id, amal.store_id, paidRoot]);
+  void corrected;
+  // Staff then correct the waived session after it was settled: June holds on it as changed, and the page shows the earlier decision.
+  await work("2027-03-21", 45, waivedRoot);
   const june = await draft(call, "2027-06-01", "2027-06-30");
-  assert.deepEqual((await preview(call, june)).blocked, [{ key: paidRoot, reason: "settled_late_hours_in_period" }]);
-  assert.ok((await (await call("finance", `${PATH}/${june}`, undefined, "text/html")).text()).includes("They can&#39;t be paid again."), "the hold is explained");
+  assert.deepEqual((await preview(call, june)).blocked, [{ key: waivedRoot, reason: "settled_late_hours_changed" }]);
+  const junePage = await page(`${PATH}/${june}`);
+  assert.ok(junePage.includes("changed since. Record them again"), "the hold is explained");
+  const again = await page(href(junePage, "Record the late hours"));
+  assert.ok(again.includes("Changed since it was recorded as waived: entered twice by the store") && again.includes("Session now: 2027-03-21, 0h 45m, approved."));
 });
