@@ -10,6 +10,7 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
    - They edit their display name at `/profile/edit/displayName`.
    - They switch back the same way, from the Arabic page.
    - After switching to Arabic, they open their notifications feed at `/notifications` and mark lines read.
+   - After switching to Arabic, they change their area at `/profile/area`, and share their location at `/profile/area/location`.
 2. **Revision:** `main` at the time of writing. CI runs it at the PR head.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `createGatewayServer(…, createRuntimeLoginFromEnv(env).application)`, with a random `SAFE_WRITE_SIGNING_KEY` for each run. It is served over HTTPS on `localhost` with the disposable certificate from `tools/browser-acceptance/prepare-tls.mjs`.
@@ -63,6 +64,18 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
      - The same Arabic lines appear, with the same links as in English (`/work/history/<date>`).
      - "تحديد الكل كمقروء" leaves nothing unread, both on the page and in storage. The bell then has no count.
      - The JSON feed, read with the context's cookies, has the same Arabic text, and its shape (`items`, `page`, `unreadCount`) is unchanged.
+   - **`arabic-area-390`:**
+     - The run's own catalogue has two areas: Bayan, with its Arabic names and coordinates, and one with no details.
+     - `/profile/area` opens (200) in Arabic, right to left, titled and headed "تغيير المنطقة".
+     - The choices are grouped "حولي" (بيان) and "مناطق أخرى" (the area with no details, by its only name). The empty choice reads "غير مسجّلة". No English chrome is left.
+     - Choosing بيان and pressing "حفظ" by keyboard returns to the Arabic profile. The area is stored with no coordinates.
+     - `/profile/area/location` is Arabic too ("استخدام موقعي", "لن يطلب المتصفح الإذن إلا بعد أن تضغط على الزر.").
+   - **`arabic-area-1280`:**
+     - Geolocation is granted to the run's origin, at 29.3031, 48.0479.
+     - Pressing "استخدام موقعي" sends the location. The confirm page reads "وجدنا منطقة قريبة. يُرجى تأكيدها." with بيان chosen.
+     - "حفظ" stores the area and the coordinates together (29.303100, 48.047900).
+     - Back on `/profile/area`, the sentence reads "إحداثياتك المحفوظة: 29.303100, 48.047900". The coordinates sit in a left-to-right isolate.
+     - After the stored revision moves on, "حفظ" is refused (409) with the Arabic page "تغيّرت المنطقة" and its link "العودة إلى المنطقة".
 6. **Finding fixed by this check:**
    - The header's notifications link stayed in English, as text and label, on every Arabic page.
    - `addNotificationBell` in `apps/gateway/src/web-ui.ts` now reads the page's own `<html lang>`. An Arabic page gets "الإشعارات" and "(N غير مقروءة)". English pages are unchanged byte for byte, and the bell's position and count are unchanged. A new unit test, `NOTIFY_BELL_LANGUAGE` in `apps/gateway/test/web-ui.test.ts`, covers Arabic with and without unread items, English, and a body that only mentions `lang="ar"`.
@@ -76,10 +89,18 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
      - `renderNotifications(page, language)` gives Arabic chrome on `lang="ar" dir="rtl"`. English output is byte for byte what it was before.
      - Unit tests: `COMMS_FEED_ARABIC` (every kind in both languages, the same links, English unchanged, anything but `ar` is English; in `notifications.test`, `notifications-http.test` and `web-ui.test`) and `COMMS_STAFF_ARABIC`.
      - **Negative checks:** with the language dropped in the built service, or the Arabic page reverted to the English document, both feed cases failed. With the person's language ignored, or the English fallback broken, `notifications-http.test` failed.
+   - The area pages were English only, for a person who chose Arabic, although My profile links to them in Arabic.
+     - `/profile/area`, `/profile/area/location` and every result page (confirm, refused, invalid, stale, not saved) now follow the person's own language choice. `AreaHttp.languageOf` is wired in `wiring/profile.ts` with one preferences read. Anything but `ar`, a missing reader or an unreadable preference is English, and a signed-out visit never reads it.
+     - Arabic pages are `lang="ar" dir="rtl"`, with Arabic area and governorate names. Areas with no governorate group under "مناطق أخرى" (`groupAreasByGovernorate`, `packages/profile/src/area.ts`). Saved coordinates sit in a left-to-right isolate.
+     - Unit tests: three `COMMS_AREA_ARABIC` tests in `area-http.test` and one in `packages/profile/test/area.test`. The `Q14_5` mutation script's needle for the confirm call now names `language`; it still kills 8 of 8.
+     - **Negative checks:** with the language fixed to English in the built wiring, both area cases failed. In the built `area-http.js`, ignoring the language, dropping `dir="rtl"`, reading English area names, dropping the coordinates' isolate, breaking the English fallback, or reading the language for a signed-out visit each failed a unit test.
+   - The area pages linked `/assets/web.css`, which the gateway does not serve, so they had no styles in either language (no page margin). They now link `/assets/studenthub.css`, as every other page does. Their two links ("Use my location" and "Back to area") were 20 pixels tall; they are now `class="button"`, as on the other error-page layouts. No CSS changes.
+     - English output is otherwise unchanged: 13 page states rendered by the old and new module were byte for byte the same (with the language unset, English, and unreadable), before these two fixes.
    - Each feed line's link was 20 pixels tall, below the 24-pixel tap size. A rule in the shared style sheet now makes it at least 24 pixels (`main.profile-main>ol>li.profile-card>a`). The E1 golden rows 36 and 37 (`/assets/studenthub.css`) are re-pinned, with a comment. The English feed runner still passes 13/13.
 7. **Observed, not changed:**
    - For a person with no stored language, the English review page reads "Language: Unavailable → Arabic", although the page itself is shown in English.
    - The civil ID page is English only, also when reached from the Arabic profile.
+   - A probe of other pages after switching to Arabic found these still English: `/profile/background`, `/pay`, `/recruit/invitations`, `/recruit/my-interviews`, `/workspace` and the hours page `/work/history/<date>`.
    - Neither is asserted.
 8. **Output:** `evidence.json` and `evidence.md`, plus PNGs.
    - Each case records its status, screenshots and first error line.
@@ -92,6 +113,8 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
 9. **Still needed:**
    - the other profile fields' forms in Arabic;
    - education and experience, and civil ID pages in Arabic;
+   - the pages listed under "Observed, not changed" in Arabic;
+   - the area pages' form controls use the browser's default look (unchanged by this check);
    - the feed's other kinds (organization, staff, placement, pay and recruit) in an Arabic browser run (their Arabic lines are unit-tested);
    - an Arabic reader's review of the wording;
    - the operator's sign-off.
@@ -102,7 +125,7 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
 - **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`, after the civil ID checks. It also runs when earlier checks fail, as long as the TLS step passed. Its evidence goes to `comms-browser-acceptance-artifacts/arabic-profile/`.
   - The main job's limit goes from 100 to 105 minutes, the sum of its steps.
   - The close control gets an `arabic-profile` entry in `RUNNERS` and in the `comms-close-control` matrix (12 and 49 minutes, as for the others).
-  - The workflow now also runs on changes to `apps/gateway/src/language-preference.ts` and `apps/gateway/src/ui/profile-copy.ts`.
+  - The workflow now also runs on changes to `apps/gateway/src/language-preference.ts` and `apps/gateway/src/ui/profile-copy.ts`, and (with the area pages) `apps/gateway/src/area-http.ts` and `packages/profile/src/area.ts`.
 - **Local runs (author):**
   - The runner passed 4/4 twice against PostgreSQL 17, with the preinstalled Chromium (`pinnedChromium: false`; CI runs the pinned build). Each run's record ended `"dropped": true`.
   - `comms-close-control.mjs arabic-profile` passed. The run was invalid with "closing a browser context in switch-to-arabic-390" and exited 1. The browser closed and the run database was dropped.
@@ -110,10 +133,11 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
   - **Review follow-up (amend 1):**
     - The runner passed 4/4 again.
     - **Control:** the built form handler was made to answer the objective form with its Arabic 503 failure page. The runner from before this follow-up still passed 4/4. The amended runner failed `arabic-profile-1280` on "the edit form opens".
+  - **Area pages:** the runner passed 8/8 against PostgreSQL 17. All gateway tests passed (1229/1229), `packages/profile` 85/85, and `area-mutations.mjs` killed 8 of 8.
   - Gateway suites after the fix: `web-ui` 30/30 (with the new test), `universe-embed-http` 8/8, `notifications-http` 3/3, `language-preference` 28/28, `profile-kit` 14/14. `tsc --noEmit` is clean.
 - **Commands:** as in `comms-feed-browser-evidence.md`, with `node tools/browser-acceptance/comms-arabic-profile.mjs` as the runner and `COMMS_ARABIC_PROFILE_BROWSER_ARTIFACTS` for the output folder.
   - **After an interrupted run:** as in `comms-error-pages-browser-evidence.md`. Drop only the exact name in a `run-database-<tag>.json` record not marked dropped, on the checked loopback server, and never by prefix. A `comms_arabic_browser_…` database with no readable record is reported and left in place.
 - **Scope:**
-  - **Changed:** the runner, its workflow step and close-control entry, the bell's language in `web-ui.ts`, and its unit test.
+  - **Changed:** the runner, its workflow step and close-control entry, the bell's language in `web-ui.ts`, and its unit test. With the area pages: `area-http.ts`, its wiring, the Arabic heading for areas with no governorate, their tests and the mutation needle.
   - **Not changed:** CSS, routes, copy tables, migrations, matrix rows, production data, credentials and outside hosts.
   - Universe is untouched.
