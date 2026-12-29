@@ -868,12 +868,22 @@
           "route": "/organization/:orgId/transfers",
           "test": "apps/gateway/test/billing-transfers-http.test.ts",
           "via": "handler"
+        },
+        {
+          "route": "/organization/:orgId/transfers/earlier",
+          "test": "packages/db/test/postgres-company-earlier-transfers-acceptance.test.ts",
+          "via": "gateway"
+        },
+        {
+          "route": "/organization/:orgId/transfers/earlier/:id",
+          "test": "packages/db/test/postgres-company-earlier-transfers-acceptance.test.ts",
+          "via": "gateway"
         }
       ],
       "gates": {
         "built": {
           "state": "done",
-          "evidence": "page and test on main, proven by checkServed; PR #689 at 33b4f3e9"
+          "evidence": "page and test on main, proven by checkServed; PR #689 at 33b4f3e9. Transfers imported from the old system (M-5 legacy pay history) added read only at /organization/:orgId/transfers/earlier and /:id, company side only, acceptance suite postgres-company-earlier-transfers-acceptance"
         },
         "verified": {
           "state": "open"
