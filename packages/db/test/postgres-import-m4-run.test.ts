@@ -133,6 +133,8 @@ test("a write target is schema-ready only once migration 0656 is recorded and th
     assert.equal(await older.lastWriteReady(), true);
     assert.equal(await older.accessReady(), false, "the write also needs the access schema");
     await old.query("INSERT INTO schema_migrations VALUES ('0413_legacy_access')");
+    assert.equal(await older.accessReady(), false, "0413 alone, without the pointer-only reason (0414), is insufficient");
+    await old.query("INSERT INTO schema_migrations VALUES ('0414_legacy_access_pointer_only')");
     assert.equal(await older.accessReady(), false, "a migration entry without its tables is insufficient");
   } finally {
     await older.close();
