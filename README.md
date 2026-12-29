@@ -19,6 +19,16 @@ comma-separated `PLATFORM_DATABASE_HOSTS` allowlist for dedicated platform
 database hosts. Validation errors never include credentials or secrets. Tokens
 and client secrets never enter browser responses.
 
+The optional gateway secret `M4_CONTACT_DIGEST_KEY` enables matching on
+`/profile/access`. Use the **same** canonical base64 encoding of 32 random
+bytes as the M-4 importer. Supply it as a runtime secret. Omit it to hide
+offers and disable responses. An empty or malformed value stops startup.
+If the fingerprint differs from the importer’s, the gateway logs only
+`access.digestKeyMismatch` and withholds offers. Check both secret
+configurations before retrying. The separate `SAFE_WRITE_SIGNING_KEY`
+enables staff previews and confirmations. Neither key approves a role or
+allows a claim without the recorded decisions and an accepted import.
+
 The StudentHub platform is a **planned** modular monolith: web/iframe panels, HTTP API, MCP gateway, worker, domain packages, and a PostgreSQL schema. This README separates what **exists** at the current commit from what is **planned** — every row in the table below is checkable against the tree.
 
 **Program:** ratified execution plan v1.2. See the delivery board (Linear, team `StudentHub Universe`) for task contracts.
