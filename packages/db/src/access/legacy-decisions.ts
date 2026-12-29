@@ -45,7 +45,9 @@ export type DecisionKey = (typeof DECISIONS)[number];
 const VALUES: Readonly<Record<DecisionKey, readonly string[]>> = {
   D1: ["org-owner/subtree", "recruiter/self"], D2: ["staffOnly", "offer"], D3: ["org-owner/subtree", "recruiter/self"],
 };
-const DESK = /^https:\/\/github[.]com\/BAWES-Universe\/studenthub-platform\/pull\/393#issuecomment-[1-9][0-9]*$/;
+// The evidence desk: a comment on issue #1293, the canonical successor of the full desk PR #393, or on #393 for
+// decisions taken before the move. Kept equal to the CHECKs in 0418.
+const DESK = /^https:\/\/github[.]com\/BAWES-Universe\/studenthub-platform\/(pull\/393|issues\/1293)#issuecomment-[1-9][0-9]*$/;
 const LINEAR = /^([A-Z]+-[1-9][0-9]*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const tokenHash = (token: string) => createHash("sha256").update(token, "utf8").digest("hex");

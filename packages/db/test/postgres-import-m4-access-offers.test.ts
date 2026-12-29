@@ -7,7 +7,7 @@ import { before, test, type TestContext } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { type M4Report, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
-import { authorizeDecision, decisionEnv, decisionOperators, DESK_URL, LINEAR_ID } from "./helpers/legacy-decision-operators.js";
+import { authorizeDecision, decisionEnv, decisionOperators, DESK_URL, LINEAR_ID, SUCCESSOR_DESK_URL } from "./helpers/legacy-decision-operators.js";
 // The package's own build (as the CLI and the stores use it), so the mutation harness's mutants reach these calls.
 import { accessTerms, issueDecisionAuthorization } from "@studenthub/db/legacy-access-decisions";
 import { recordAccessDecision } from "@studenthub/db/import";
@@ -966,6 +966,46 @@ test("OFFERS_RESTART kill inside access step, replay then race a withdrawal", as
     assert.deepEqual([gone.stats,answer],[[0,1,1],"notFound"],"withdrawal wins race");
     assert.deepEqual(await h.grantCount(),none);
   } finally { lock.release(true); }
+});
+
+test("OFFERS_DESK_SUCCESSOR a decision backed by a comment on issue #1293 is issued, authorized and recorded end to end; #393 stays valid; no other link is accepted", async (t) => {
+  const h = await fixture(t), { db, sql, recorders: [a] } = h;
+  const operator = db.operator;
+  const issue = (deskUrl: string, value = "offer") => issueDecisionAuthorization(db.pool, { principalId: a, authTime: Math.floor(Date.now() / 1000) - 1,
+    operatorOrgId: operator, decision: "D2", value, deskUrl, linearId: LINEAR_ID });
+  // Issue: the page's check takes the successor desk and the earlier one, and nothing else.
+  const issued = await issue(SUCCESSOR_DESK_URL);
+  assert.equal(issued.kind, "issued", "an issue #1293 comment is accepted by the issuer");
+  for (const other of ["https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1",
+    "https://github.com/BAWES-Universe/studenthub-platform/pull/1293#issuecomment-1",
+    "https://github.com/BAWES-Universe/studenthub-platform/issues/393#issuecomment-1",
+    "https://github.com/BAWES-Universe/studenthub-platform/issues/1293#issuecomment-0",
+    "https://github.com/BAWES-Universe/studenthub-platform/issues/1293"])
+    // The issuer refuses it cleanly, before the table's CHECK would.
+    assert.deepEqual(await issue(other).catch((e: Error) => ({ thrown: e.message })), { kind: "refused", code: "decisionValue" }, `the issuer refuses ${other}`);
+  // Authorize and record: m4 accessdecision with the same link writes the row, and the database keeps the link.
+  const token = issued.kind === "issued" ? issued.token : "";
+  const recorded = await h.once("accessdecision", { ...decisionEnv("D2", "offer", token), M4_ACCESS_DESK_URL: SUCCESSOR_DESK_URL });
+  assert.deepEqual([recorded.exit, recorded.receipt.status, recorded.receipt.decision?.recorder], [0, "ok", a], "recorded from the #1293 authorization");
+  assert.deepEqual(await sql("SELECT decision,value,desk_url FROM legacy_access_decisions ORDER BY revision"),
+    [{ decision: "D2", value: "offer", desk_url: SUCCESSOR_DESK_URL }], "the decision row carries the #1293 link");
+  // The earlier desk stays valid for new and existing rows alike.
+  const earlier = await authorizeDecision(db.pool, a, operator, "D2", "staffOnly");
+  assert.equal((await h.once("accessdecision", decisionEnv("D2", "staffOnly", earlier))).exit, 0, "a #393 comment is still recorded");
+  assert.deepEqual((await sql("SELECT desk_url FROM legacy_access_decisions ORDER BY revision")).map((r) => r.desk_url), [SUCCESSOR_DESK_URL, DESK_URL]);
+  // Every persisted check: a link to anything else is refused by both tables' constraints (0418), past the CLI.
+  const bad = "https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1";
+  await assert.rejects(sql(`INSERT INTO legacy_access_decision_authorizations
+      (id,token_hash,principal_id,operator_org_id,auth_time,target_id,decision,value,desk_url,linear_id,issued_at,expires_at)
+    SELECT $1,repeat('a',64),$2,$3,now() - interval '1 second',target_id,'D2','offer',$4,$5,now(),now() + interval '10 minutes' FROM legacy_import_target`,
+  randomUUID(), a, operator, bad, LINEAR_ID), /legacy_access_decision_authorizations_desk_url_check/, "an authorization for another link");
+  await sql("ALTER TABLE legacy_access_decisions DISABLE TRIGGER USER");
+  try {
+    await assert.rejects(sql(`INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,recorded_by,authorization_id)
+      SELECT 'D2','offer',$1,$2,recorded_by,authorization_id FROM legacy_access_decisions ORDER BY revision LIMIT 1`, bad, LINEAR_ID),
+      /legacy_access_decisions_desk_url_check/, "a decision row with another link, even with its triggers off");
+  } finally { await sql("ALTER TABLE legacy_access_decisions ENABLE TRIGGER USER"); }
+  assert.deepEqual(await accessTerms(db.pool), null, "no terms without D1 and a sign-off");
 });
 
 test("OFFERS_RECORDER decisions come only from one-time authorizations after a fresh sign-in: replay, races, revocation, mismatch and same-person sign-off are refused", async (t) => {

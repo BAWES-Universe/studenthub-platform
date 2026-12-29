@@ -8,6 +8,8 @@ import { issueDecisionAuthorization, type DecisionKey } from "@studenthub/db/leg
 // the D3 sign-off by the second.
 
 export const DESK_URL = "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1";
+/** A comment on issue #1293, the successor of the full desk PR #393 (0418). */
+export const SUCCESSOR_DESK_URL = "https://github.com/BAWES-Universe/studenthub-platform/issues/1293#issuecomment-8168749797";
 export const LINEAR_ID = "TEST-10";
 
 /** Two new operator admins on `orgId`. */

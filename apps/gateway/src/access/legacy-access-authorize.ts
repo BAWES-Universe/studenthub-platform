@@ -20,7 +20,7 @@ const DECISION_TEXT: Readonly<Record<string, string>> = {
   D1: "Access level for imported members (D1)", D2: "How imported access is claimed (D2)", D3: "Sign-off of the access level (D3)",
 };
 const refusalText: Readonly<Record<string, string>> = {
-  decisionValue: "Check the form. The desk link must be a comment on desk #393, and the Linear reference an issue id.",
+  decisionValue: "Check the form. The desk link must be a comment on desk issue #1293 (or, for an earlier decision, desk #393), and the Linear reference an issue id.",
   notOperator: "Only an operator administrator with a verified email can authorize a decision.",
   reauthStale: "Your sign-in is more than five minutes old. Sign in again, then authorize.",
   noTarget: "This database is not the import target, so nothing can be recorded here.",

@@ -21,9 +21,10 @@ const decisions = new URL("../dist/access/legacy-decisions.js", import.meta.url)
 const review = new URL("../dist/access/legacy-access-review.js", import.meta.url);
 // The migrations run from source, so 0416's triggers are mutated in place (and restored like the built modules).
 const recorder = new URL("../migrations/0416_legacy_access_decision_recorder.sql", import.meta.url);
+const successor = new URL("../migrations/0418_legacy_access_desk_successor.sql", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED", "OFFERS_RECORDER"];
+const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED", "OFFERS_RECORDER", "OFFERS_DESK_SUCCESSOR"];
 const BASELINE_STEP = "baseline rules";
 const mutations = [
   ["deleted person included", "baseline rules", "OFFERS_BASELINE", mapper,
@@ -158,6 +159,20 @@ const mutations = [
     "AND v.email=principal_email_key(p.email)", "AND v.email=p.email"],
   ["verified bypasses staff policy", "staffOnly never offers", "OFFERS_ROUNDTRIP", storeImport,
     "policy === \"offer\" ? null", "true ? null"],
+  // 0418: the successor desk, issue #1293, beside #393 and nothing else, in the issuer and both tables' CHECKs.
+  ["issuer takes any issue", "the issuer refuses https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1", "OFFERS_DESK_SUCCESSOR", decisions,
+    "(pull\\/393|issues\\/1293)#issuecomment-", "(pull\\/393|issues\\/[0-9]+)#issuecomment-"],
+  ["issuer keeps only the old desk", "an issue #1293 comment is accepted by the issuer", "OFFERS_DESK_SUCCESSOR", decisions,
+    "(pull\\/393|issues\\/1293)#issuecomment-", "(pull\\/393)#issuecomment-"],
+  ["authorization check takes any issue", "an authorization for another link", "OFFERS_DESK_SUCCESSOR", successor,
+    "legacy_access_decision_authorizations_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/1293)",
+    "legacy_access_decision_authorizations_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/[0-9]+)"],
+  ["decision check takes any issue", "a decision row with another link, even with its triggers off", "OFFERS_DESK_SUCCESSOR", successor,
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/1293)",
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/[0-9]+)"],
+  ["decision check keeps only the old desk", "recorded from the #1293 authorization", "OFFERS_DESK_SUCCESSOR", successor,
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/1293)",
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393)"],
   // 0417: the access pages trust only the latest ok write that reconciled access and was activated after its receipt.
   ["access live without activation", "a write that skipped access hides offers", "OFFERS_IDENTITY", grant,
     "AND h.activated_invocation = w.invocation", ""],
@@ -744,7 +759,7 @@ async function harnessDatabases() {
     return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'loff\\_%' OR datname LIKE 'loff\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
   } finally { await closeClient(client); }
 }
-const harnessFiles = [storeImport, mapper, offers, grant, decisions, review, recorder, suiteUrl];
+const harnessFiles = [storeImport, mapper, offers, grant, decisions, review, recorder, successor, suiteUrl];
 /**
  * Processes (not zombies, not this one) whose LOFF_MUT_LINEAGE names `scope`, each with its own scope if it is a
  * copy, and `unknown`: whatever could not be checked. Discovery fails closed. A missing or unreadable /proc, or a process

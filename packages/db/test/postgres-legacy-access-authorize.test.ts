@@ -6,7 +6,7 @@ import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
 import { fields } from "../../../apps/gateway/test/legacy-access-http.js";
 import { isolatedImportDatabase } from "./helpers/isolated-import-database.js";
-import { DESK_URL, LINEAR_ID } from "./helpers/legacy-decision-operators.js";
+import { DESK_URL, LINEAR_ID, SUCCESSOR_DESK_URL } from "./helpers/legacy-decision-operators.js";
 
 // The legacy access decision authorize page (migration 0416) through the real gateway and login runtime, over a database
 // of its own. The operator admin (root's one admin, with an OIDC-verified address) gets a token only with a session from
@@ -112,4 +112,13 @@ test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-i
   assert.equal(signoff.decision, "D3");
   assert.match((await call("fresh", page, { ...signoff, deskUrl: DESK_URL, linearId: LINEAR_ID }, 409)).html, /another operator must sign it off/);
   assert.equal((await issued()).length, 1, "no sign-off token for the recorder");
+
+  // The successor desk (issue #1293, 0418): the page issues a token bound to that link and names it in the settings.
+  const d2 = { decision: "D2", value: "offer", deskUrl: SUCCESSOR_DESK_URL, linearId: LINEAR_ID };
+  const next = await call("fresh", page, d2);
+  assert.ok(next.html.includes(`M4_ACCESS_DESK_URL=${SUCCESSOR_DESK_URL}`), "the settings carry the #1293 link");
+  assert.deepEqual((await db.pool.query("SELECT desk_url FROM legacy_access_decision_authorizations WHERE decision='D2'")).rows, [{ desk_url: SUCCESSOR_DESK_URL }]);
+  assert.match((await call("fresh", page, { ...d2, deskUrl: "https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1" }, 400)).html,
+    /a comment on desk issue #1293/, "any other issue is refused, and the page names the desk");
+  assert.equal((await issued()).length, 2);
 });
