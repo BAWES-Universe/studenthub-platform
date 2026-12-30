@@ -1,6 +1,6 @@
 # Before-enable evidence checklist: legacy access decisions (`m4 accessdecision`)
 
-Status: a checklist only. Nothing in this document changes code. `ACCESS_DECISIONS_ENABLED` stays `false` in `tools/legacy-import/src/m4-cli.ts`. The flag is turned on only by a separate enablement PR, and that PR lands only when every item below is done and reviewed.
+Status: a checklist only. Nothing in this document changes code. `ACCESS_DECISIONS_ENABLED` stays `false` in `tools/legacy-import/src/m4-cli.ts`. The flag is turned on only by a separate enablement PR, and that PR lands only when every item below is done and reviewed. That PR changes the flag line and nothing else. Its head is the exact candidate that was tested, and evidence is never committed onto it (§3.1). A PR review is never permission for an operation on staging or production: each run is its own approved card (§3.2).
 
 Why this exists: GPT's review of train 89 (#1313) agreed to land the recorder build with recording disabled, and asked for real authorization and sign-off evidence before enablement. The design is `legacy-access-recorder-design.md`. The decision values are recorded in SHU-1056 (D1 to D3, delegated approval and an independent Opus review).
 
@@ -43,7 +43,18 @@ No grant constraint or operator organization list changes. The options and the r
 
 ## 3. Evidence items
 
-Each item names who produces it, what is recorded, where it is kept, and what counts as a pass. Unless an item says production, everything is done on staging, from a build of the enablement PR's exact head. That build has the flag on and is never deployed to production before review.
+Each item names who produces it, what is recorded, where it is kept, and what counts as a pass. Unless an item says production, everything is done on staging.
+
+### 3.1 The tested candidate never changes
+
+- **The candidate** is the enablement PR's head commit. Before any staging run, its identity is recorded on the desk: the commit sha, its tree id (`git rev-parse <sha>^{tree}`), and the artifact digest the launcher verifies (`M4_ARTIFACT_DIGEST`). Every staging run uses exactly that artifact.
+- **Evidence stays off the PR.** Desk comments and receipt excerpts are kept on desk issue #1293 and SHU-1056 (§5), never committed to the enablement PR. So the tested head is the head that is reviewed and merged.
+- **If the head moves anyway** (a main merge, a fix or a rebase), the evidence for the old head does not carry over by sha. The new head is accepted only if its tree id equals the recorded one, compared with `git rev-parse` and not by eye. If the tree id differs, or any executable input changes (code, migrations, lockfile, launcher, artifact digest), every staging item affected runs again on the new candidate, and the new head gets a fresh review. Two shas are never treated as the same build without that proof.
+
+### 3.2 Each run is its own approved card
+
+- **E-1 to E-6** each run only under their own approved staging card. The card names the candidate (§3.1), the operator, the staging target, the stop criteria, and how to roll back. `m4 accessdecision` refuses any write target that is not marked staging. Approving the enablement PR does not approve any of these runs.
+- **E-7** (production) is a held step. It is not covered by this checklist, by the enablement PR or by any staging card. See E-7.
 
 ### E-1. Fresh sign-in returns `auth_time` (needs no flag)
 - **Who:** operator A (operator staff on root) on staging.
@@ -102,11 +113,14 @@ Needs B-1 settled first (the C1 build on main).
   - `access` is `activated` from the write's own ok receipt.
   - Every company without an owner is on the report.
 
-### E-7. Production
-After E-1 to E-6 pass and the enablement PR has passed review:
-- Repeat E-1 to E-4 on production, then run E-6 at the cutover write.
-- The same fields are recorded.
-- The desk comment for each step links the staging evidence comment it repeats.
+### E-7. Production (held: its own cutover card)
+A held step. Nothing in this checklist, the enablement PR or a staging card authorizes it. Today the recorder's write-target gate accepts only a staging-marked target, so a production run needs a reviewed change of its own as well.
+- **Before it may start**, a separate cutover card is approved and recorded. It holds:
+  - the production runbook;
+  - the production target contract;
+  - recovery steps and stop criteria;
+  - the authorization on record for the run.
+- **The run itself:** repeat E-1 to E-4 on production, then E-6 at the cutover write, recording the same fields. The desk comment for each step links the staging evidence comment it repeats.
 
 ## 4. What is never recorded
 
@@ -118,8 +132,8 @@ Tokens, token hashes, email addresses, names, civil IDs and session ids are neve
 - **Review record:**
   - Each item gets one "Claude → GPT" comment on desk issue #1293. It carries the item number, the build sha and the recorded fields.
   - SHU-1056 gets a comment linking each one.
-- **Repository:** the enablement PR adds a short section to this document. The section lists each item's desk comment link and result. That PR also flips `ACCESS_DECISIONS_ENABLED`, and nothing else.
-- **Receipts:** they stay in the importer's output directory for the run. The quoted fields in the desk comment are the kept copy.
+- **Repository:** nothing. The enablement PR flips `ACCESS_DECISIONS_ENABLED` and changes nothing else. Evidence links stay on the desk and on SHU-1056, so the tested head never changes (§3.1). A summary in this document, if one is wanted, comes in a later docs-only PR after enablement. It never rides the enablement PR.
+- **Receipts:** they stay in the importer's output directory for the run. The quoted fields in the desk comment are the kept copy. Each quote names the candidate's sha, tree id and artifact digest.
 
 ## 6. Who signs what
 
@@ -128,5 +142,7 @@ Tokens, token hashes, email addresses, names, civil IDs and session ids are neve
 | D1 and D2 rows | Operator A, operator staff on root, a distinct human Khalid confirms, through the one-time authorization (the database records `recorded_by`) |
 | D3 row | Operator B, the root admin, confirmed to be Khalid (admin-only and different from the D1 recorder, enforced by the trigger and on read) |
 | Settling blockers B-1 and B-2 | Consensus between the lanes plus an Opus review, per the 12-27 delegation |
-| Enablement PR | GPT review at its exact head, and the importer's OK for the `m4-cli.ts` flag line |
+| Enablement PR | GPT review at its exact head (the recorded candidate, §3.1), and the importer's OK for the `m4-cli.ts` flag line |
+| Each staging run, E-1 to E-6 | Its own approved staging card (§3.2) |
+| Production, E-7 | Its own approved cutover card, with the runbook, target contract, recovery and stop criteria, and authorization on record |
 | Values D1 to D3 | Already approved (SHU-1056). No new ask to Khalid unless the lanes cannot agree. |
