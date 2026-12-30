@@ -1216,11 +1216,11 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       if (!writer) throw new Error("m4.writerNotClaimed");
       // legacy_account_links is unique on legacy_candidate_id: at most one current person per promotion row. A row whose
       // every value is none, taken, personWritten or another non-promoted outcome holds nothing of the candidate's.
-      const { rows } = await writer.query<{ principal_id: string; legacy_candidate_id: string; linked_to: string | null }>(
-        `SELECT p.principal_id, p.legacy_candidate_id, l.principal_id AS linked_to
+      const { rows } = await writer.query<{ principal_id: string; legacy_candidate_id: string; linked_principal: string | null }>(
+        `SELECT p.principal_id, p.legacy_candidate_id, l.principal_id AS linked_principal
            FROM legacy_contact_promotions p LEFT JOIN legacy_account_links l ON l.legacy_candidate_id = p.legacy_candidate_id
           WHERE 'promoted' IN (p.phone, p.handle, p.civil_id, p.email)`);
-      return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, linkedTo: r.linked_to }));
+      return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, linkedTo: r.linked_principal }));
     },
     promotedDocuments: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
