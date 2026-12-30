@@ -178,15 +178,20 @@ export interface WorkPayableInputRecord {
  * Never computes money.
  */
 export class PostgresWorkPayableSource {
-  readonly #db: PoolOwner;
-  constructor(poolOrConfig: PgPool | PoolConfig) { this.#db = new PoolOwner(poolOrConfig); }
-  async close(): Promise<void> { await this.#db.close(); }
+  readonly #db: PoolOwner | undefined;
+  readonly #q: Pick<PoolClient, "query">;
+  /** `{ client }` reads on that client inside its caller's transaction (the F2 locked rebuild); close() then leaves it alone. */
+  constructor(poolOrConfig: PgPool | PoolConfig | { readonly client: PoolClient }) {
+    if ("client" in poolOrConfig) { this.#db = undefined; this.#q = poolOrConfig.client; return; }
+    this.#db = new PoolOwner(poolOrConfig); this.#q = this.#db.pool;
+  }
+  async close(): Promise<void> { await this.#db?.close(); }
 
   async payableInputs(query: { readonly period: { readonly start: IsoDate; readonly end: IsoDate }; readonly orgId?: string; readonly includeSubtree?: boolean;
     readonly personId?: string; readonly payContractId?: string }): Promise<readonly WorkPayableInputRecord[]> {
     const { start, end } = query.period;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || end < start) throw new RangeError("payable period must be two ISO dates, start first");
-    const { rows } = await this.#db.pool.query<{
+    const { rows } = await this.#q.query<{
       assignment_id: string; person_principal_id: string; org_id: string; store_id: string; pay_contract_id: string | null;
       approved: string; pending: string; rejected: string; open: number;
       sessions: { id: string; work_date: string; duration_seconds: number; source: WorkPayableSessionRecord["source"]; corrects_session_id: string | null; lineage_root_id: string; decision_id: string | null; changed_at: string }[] | null;
@@ -228,7 +233,7 @@ export class PostgresWorkPayableSource {
     const roots = [...new Set(rootIds.map((id) => String(id).toLowerCase()))];
     if (roots.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) throw new RangeError("lineage roots must be session ids");
     if (roots.length === 0) return Object.freeze([]);
-    const { rows } = await this.#db.pool.query<{
+    const { rows } = await this.#q.query<{
       root_id: string; session_ids: string[];
       in_force: { id: string; assignment_id: string; org_id: string; work_date: string; duration_seconds: number | null; status: "pending" | "approved" | "rejected";
         decision_id: string | null; changed_at: string } | null;
