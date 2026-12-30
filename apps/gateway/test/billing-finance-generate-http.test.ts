@@ -70,11 +70,13 @@ test("FINANCE_GENERATE_PREVIEW the preview lists each line, the totals and the a
     "the people are paid 10.875 KWD; the company is billed 17.500 KWD", `<form method="post" action="/finance/generate/${ID}">`,
     `<input type="hidden" name="key" value="${KEY}">`, `<input type="hidden" name="revision" value="${REV}">`, '<input type="hidden" name="version" value="0">', "<button>Add these 2 lines</button>",
     `<a href="/finance/transfers/${ID}">The draft transfer</a>`]) assert.ok(html.includes(text), text);
-  const blocked = await rig(t, { preview: async () => ({ ...PREVIEW, blocked: [{ key: "w3", reason: "legacy_pay_overlaps_period", personName: "Dana <Synthetic>" }, { key: "x", reason: "something_new", personName: null },
-    { key: "y", reason: "contract_currency_mismatch", personName: "Sam" }] }) });
+  const blocked = await rig(t, { preview: async () => ({ ...PREVIEW, blocked: [{ key: "w3", reason: "legacy_pay_overlaps_period", personName: "Dana <Synthetic>", detail: null }, { key: "x", reason: "something_new", personName: null, detail: null },
+    { key: "y", reason: "contract_currency_mismatch", personName: "Sam", detail: "contract from 2026-10-01 at Avenues" },
+    { key: "z", reason: "contract_currency_mismatch", personName: "Sam", detail: "contract from 2026-12-01 at <Marina>" }] }) });
   const shown = await (await blocked.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
-  // Each hold names its person (escaped) when there is one.
-  assert.ok(shown.includes("<li>Dana &lt;Synthetic&gt;: The old system already paid this person for part of this period.</li><li>something_new</li><li>Sam: This person&#39;s contract is in another currency than the transfer.</li>"), shown);
+  // Each hold names its person and, when it is about one of them, the contract or session (escaped), so two read apart.
+  assert.ok(shown.includes("<li>Dana &lt;Synthetic&gt;: The old system already paid this person for part of this period.</li><li>something_new</li><li>Sam (contract from 2026-10-01 at Avenues): This person&#39;s contract is in another currency than the transfer.</li>"
+    + "<li>Sam (contract from 2026-12-01 at &lt;Marina&gt;): This person&#39;s contract is in another currency than the transfer.</li>"), shown);
   assert.ok(!shown.includes("<form"), "no add button while anything blocks");
   assert.equal((await (await blocked.call(`/finance/generate/${ID}`, FIN)).json()).ready, false);
   const empty = await rig(t, { preview: async () => ({ ...PREVIEW, lines: [], totals: {} }) });

@@ -107,7 +107,7 @@ function previewHtml(p: FinanceGenerationPreview, notice?: string): string {
   const href = `${FINANCE_GENERATE_PATH}/${p.transferId}`;
   const rows = p.lines.map((l) => `<tr><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(time(l))}</td><td>${esc(l.candidateTotal)}</td><td>${esc(l.companyTotal)}</td></tr>`).join("");
   const totals = Object.entries(p.totals).map(([currency, t]) => `<p>Total: the people are paid ${esc(t.candidateTotal)} ${esc(currency)}; the company is billed ${esc(t.companyTotal)} ${esc(currency)}.</p>`).join("");
-  const blocked = p.blocked.length ? `<h2>Not ready</h2><p>Nothing can be generated until each of these is resolved.</p><ul>${p.blocked.map((b) => `<li>${b.personName ? `${esc(b.personName)}: ` : ""}${esc(BLOCKED[b.reason] ?? b.reason)}</li>`).join("")}</ul>`
+  const blocked = p.blocked.length ? `<h2>Not ready</h2><p>Nothing can be generated until each of these is resolved.</p><ul>${p.blocked.map((b) => `<li>${b.personName ? `${esc(b.personName)}${b.detail ? ` (${esc(b.detail)})` : ""}: ` : ""}${esc(BLOCKED[b.reason] ?? b.reason)}</li>`).join("")}</ul>`
     + (p.blocked.some((b) => b.reason === "late_hours_after_generation" || b.reason === "settled_late_hours_changed")
       ? `<p><a href="${esc(`${FINANCE_GENERATE_PATH}/late?company=${encodeURIComponent(p.orgId)}&transfer=${encodeURIComponent(p.transferId)}`)}">Record the late hours</a></p>` : "") : "";
   const action = ready(p)

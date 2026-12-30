@@ -301,7 +301,7 @@ test("GENERATE_ACCEPT_LATE_HOURS Finance follows a held Generate to the late hou
   // April holds: the preview says why and links to the late hours for this draft.
   const april = await draft(call, "2027-04-01", "2027-04-30");
   const held = await preview(call, april);
-  assert.deepEqual([held.ready, held.blocked], [false, [{ key: JSON.stringify(["amal", contract.amal, "2027-03-01", "2027-03-31"]), reason: "late_hours_after_generation", personName: "Amal Synthetic" }]]);
+  assert.deepEqual([held.ready, held.blocked], [false, [{ key: JSON.stringify(["amal", contract.amal, "2027-03-01", "2027-03-31"]), reason: "late_hours_after_generation", personName: "Amal Synthetic", detail: "contract from 2026-10-01 at Avenues" }]]);
   const aprilPage = await page(`${PATH}/${april}`);
   assert.ok(aprilPage.includes("Hours were approved in this period after it was generated"), "the hold is explained");
   const latePath = href(aprilPage, "Record the late hours");
@@ -361,7 +361,7 @@ test("GENERATE_ACCEPT_LATE_HOURS Finance follows a held Generate to the late hou
   // Staff then correct the waived session after it was settled: June holds on it as changed, and the page shows the earlier decision.
   await work("2027-03-21", 45, waivedRoot);
   const june = await draft(call, "2027-06-01", "2027-06-30");
-  assert.deepEqual((await preview(call, june)).blocked, [{ key: waivedRoot, reason: "settled_late_hours_changed", personName: "Amal Synthetic" }]);
+  assert.deepEqual((await preview(call, june)).blocked, [{ key: waivedRoot, reason: "settled_late_hours_changed", personName: "Amal Synthetic", detail: "session on 2027-03-21" }]);
   const junePage = await page(`${PATH}/${june}`);
   assert.ok(junePage.includes("changed since. Record them again"), "the hold is explained");
   const again = await page(href(junePage, "Record the late hours"));
@@ -388,7 +388,7 @@ test("GENERATE_ACCEPT_LATE_HOURS_KWD a line in another currency is never offered
   assert.equal((await call("finance", `${PATH}/${july}`, add(await preview(call, july)), "text/html")).status, 303);
   const root = await work("2027-07-20", 60);
   const august = await draftC("2027-08-01", "2027-08-31");
-  const hold = [{ key: JSON.stringify(["dana", contract.dana, "2027-07-01", "2027-07-31"]), reason: "late_hours_after_generation", personName: "Dana Synthetic" }];
+  const hold = [{ key: JSON.stringify(["dana", contract.dana, "2027-07-01", "2027-07-31"]), reason: "late_hours_after_generation", personName: "Dana Synthetic", detail: "contract from 2026-10-01 at Marina" }];
   assert.deepEqual((await preview(call, august)).blocked, hold);
   // Finance has a USD line for Dana on a USD transfer of the company.
   const lines = new PostgresPayLinesStore(pool, async () => true, validatePayLine);
