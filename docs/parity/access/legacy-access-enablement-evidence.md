@@ -17,6 +17,7 @@ Why this exists: GPT's review of train 89 (#1313) agreed to land the recorder bu
 | Recorder build (migrations 0416 to 0418, authorize page, CLI) | #1299 (train 89, #1313) |
 | Recorder follow-up (operator org binding, 0419 sign-off lock, freshness, skew, receipts) | #1314 (open) |
 | Lapsed offers in the staff records | #1311 (train 89, #1313) |
+| Operator staff proposes, the root admin signs off (migration 0420, B-1 option C1) | follow-up to #1314 (not yet open) |
 
 Each row is checked against main by commit, not by PR state, when the enablement PR is opened.
 
@@ -28,7 +29,15 @@ These are not decided here. Per Khalid's delegation (12-27), the lanes settle th
 - The operator organizations are fixed to `["root"]` (`DEFAULT_OPERATOR_ORG_IDS`, `packages/organizations/src/organizations.ts`). Every gateway wiring uses that list.
 - Migration 0002 (`one_root_admin_grant`) allows exactly one `admin` grant at `root`.
 
-So only one person can ever pass the operator admin check, and no D3 can be recorded. The options include a second operator organization, or a different rule for who may sign off. Both touch areas the access lane does not change on its own: the grant constraints and the operator organization list. Each option needs a design note, GPT review and Opus agreement before it is built.
+So only one person can ever pass the operator admin check, and no D3 can be recorded.
+
+**Proposed resolution: option C1.** An independent Opus review passed it with conditions, and GPT has been asked. It changes only the recorder's own rule (migration 0420):
+- operator staff (a verified staff grant at subtree scope on `root`) may record D1 and D2;
+- only the root admin signs D3, never of their own D1;
+- authorizations are on `root` only;
+- D3 also names the latest D2.
+
+No grant constraint or operator organization list changes. The options and the review are in the access lane's B-1 options note. Until that build lands, B-1 stays open.
 
 **B-2. The identity provider must return `auth_time`.** The authorize page shows forms only for a session whose sign-in carries an `auth_time` from the last five minutes. If the staging provider does not return `auth_time` for a `max_age=300` request, the recorder stays off. The access lane then writes a generic capability brief for Khalid ("any app needs proof of a fresh sign-in"), with no Universe change. That brief is evidence item E-1's failure path.
 
@@ -37,14 +46,14 @@ So only one person can ever pass the operator admin check, and no D3 can be reco
 Each item names who produces it, what is recorded, where it is kept, and what counts as a pass. Unless an item says production, everything is done on staging, from a build of the enablement PR's exact head. That build has the flag on and is never deployed to production before review.
 
 ### E-1. Fresh sign-in returns `auth_time` (needs no flag)
-- **Who:** operator A, an operator admin on staging.
+- **Who:** operator A (operator staff on root) on staging.
 - **Steps:** open `/admin/access/legacy/authorize` and choose "Sign in again".
 - **Recorded:** the time of the run (Kuwait time), the gateway build sha, and whether the authorize page then showed the forms. Also the result of `SELECT auth_time IS NOT NULL FROM login_sessions WHERE id = <that session>`, as true or false only.
 - **Pass:** the forms show after the round trip, and `auth_time` is present and within 300 seconds.
 - **Fail:** the generic capability brief (B-2), and the flag stays off.
 
 ### E-2. Member decision D1 recorded from a real authorization
-- **Who:** operator A.
+- **Who:** operator A, operator staff on root. Before any step, record that operator A is a distinct human, not a second account of the root admin, and that Khalid confirms who it is. Also record operator A's grant: its time, and the id of its `authorization_mutation_audit` row (role `staff`, scope `subtree`, org `root`).
 - **Steps:** issue a D1 authorization (`recruiter/self`) on the authorize page, then run `tools/legacy-import/m4 accessdecision` with the printed settings within 10 minutes.
   - The desk link is the comment on desk issue #1293 that records this step. The Linear id is SHU-1056.
 - **Recorded:**
@@ -56,19 +65,19 @@ Each item names who produces it, what is recorded, where it is kept, and what co
   - The row's `recorded_by` is operator A's principal id, its authorization is used, and `M4_OPERATOR_ORG_ID` names the org operator A administers.
 
 ### E-3. Claim policy D2 recorded
-- **Who:** operator A, or any operator admin.
+- **Who:** operator A (operator staff), or the root admin.
 - **Steps and record:** as E-2, with `D2` = `offer`.
 - **Pass:** as E-2.
 
 ### E-4. Sign-off D3 by a second person
-Needs B-1 settled first.
-- **Who:** operator B, an operator admin who is not operator A.
+Needs B-1 settled first (the C1 build on main).
+- **Who:** operator B, the root admin. Record a confirmation that the root admin is Khalid: the principal id of the one `admin` grant on `root`, and Khalid's confirmation that it is his. That principal must differ from operator A's.
 - **Steps:**
-  - Operator A first tries to authorize the sign-off. The page must refuse with "signerIsRecorder", and nothing is issued.
-  - Operator B then issues a D3 authorization for A's D1 revision and records it.
+  - Operator A first opens the page. No sign-off form is offered ("Only an operator administrator can sign off"), and a posted sign-off is refused (`signerNotAdmin`). Nothing is issued.
+  - Operator B then issues a D3 authorization for A's D1 and D2 revisions and records it.
 - **Recorded:**
   - The refusal text, with nothing issued (a count of authorizations before and after).
-  - B's receipt and D3 row (`member_revision` = A's D1 revision, `recorded_by` = B).
+  - B's receipt and D3 row (`member_revision` = A's D1 revision, `claim_revision` = A's D2 revision, `recorded_by` = B).
   - The terms read back through `accessTerms`: the values only.
 - **Pass:** the terms read `recruiter/self` with policy `offer`, and the D1 and D3 recorders differ.
 
@@ -116,8 +125,8 @@ Tokens, token hashes, email addresses, names, civil IDs and session ids are neve
 
 | Step | Signs |
 |---|---|
-| D1 and D2 rows | Operator A, through the one-time authorization (the database records `recorded_by`) |
-| D3 row | Operator B, a different operator admin (enforced by the trigger and on read) |
+| D1 and D2 rows | Operator A, operator staff on root, a distinct human Khalid confirms, through the one-time authorization (the database records `recorded_by`) |
+| D3 row | Operator B, the root admin, confirmed to be Khalid (admin-only and different from the D1 recorder, enforced by the trigger and on read) |
 | Settling blockers B-1 and B-2 | Consensus between the lanes plus an Opus review, per the 12-27 delegation |
 | Enablement PR | GPT review at its exact head, and the importer's OK for the `m4-cli.ts` flag line |
 | Values D1 to D3 | Already approved (SHU-1056). No new ask to Khalid unless the lanes cannot agree. |
