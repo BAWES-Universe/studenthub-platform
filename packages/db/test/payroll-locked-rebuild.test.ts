@@ -211,9 +211,19 @@ test("F2_LOCKED_PG every unsafe case stays blocked or refused and nothing is wri
  await assert.rejects(commitGeneration(w3.generation(),{...w3.command(first,shown),batchKey:"other"}),/generation_transfer_not_draft/);
  assert.equal((await w3.lines(id)).length,0);
 
- // A contract in another currency than the transfer is refused, never relabelled.
+ // A contract in another currency than the transfer is never relabelled, and one that no longer covers the period is
+ // never valued: each holds its own person and contract, with the reason, while everyone else's lines still show; the
+ // commit refuses while any hold stands.
  const w4=await world(),usd=await w4.person({candidate:"1.000",company:"2.000",currency:w4.usd});await usd.work("2026-11-09",3600);
- await assert.rejects(w4.preview(await w4.transfer()),/generation_currency_mismatch/);
+ const ended=await w4.person({candidate:"1.000",company:"2.000"});await ended.work("2026-11-10",3600);
+ const fine=await w4.person({candidate:"1.000",company:"2.000"});await fine.work("2026-11-11",3600);
+ await pool.query("UPDATE pay_contracts SET end_date='2026-10-31' WHERE id=$1",[ended.contract]);
+ const w4t=await w4.transfer(),held=await w4.preview(w4t);
+ assert.deepEqual(held.blocked.filter(b=>b.reason.startsWith("contract_")).sort((a,b)=>a.reason.localeCompare(b.reason)),[
+  {key:JSON.stringify([usd.id,usd.contract,NOV.start,NOV.end]),reason:"contract_currency_mismatch"},
+  {key:JSON.stringify([ended.id,ended.contract,NOV.start,NOV.end]),reason:"contract_not_applicable"}]);
+ assert.deepEqual(held.lines.map(l=>l.personId),[fine.id],"the others' lines still show");
+ await assert.rejects(commitGeneration(w4.generation(),w4.command(w4t,held)),/generation_not_ready/);assert.equal((await w4.lines(w4t)).length,0);
 
  // Authority stays the store's: a denied actor sees not_found before any rebuild.
  const w5=await world(),p=await w5.person({candidate:"1.000",company:"2.000"});await p.work("2026-11-09",3600);
@@ -572,8 +582,15 @@ test("F2_LOCKED_PG a late hours version is the same whatever the session's time 
   // Finance reviews under UTC and decides under Asia/Kuwait: the decision is current, not stale, and the hold clears.
   const reviewed=(await new PostgresLateHoursDispositions(utc,w.policy).list(w.actor,w.company))!.find(l=>l.rootId===root)!;
   assert.equal(reviewed.version,versions[0]);
-  const decided=await new PostgresLateHoursDispositions(kuwait,w.policy).decide(w.actor,w.company,{rootId:root,version:reviewed.version,command:randomUUID(),kind:"paid",lineId:line,amount:"1.000"});
+  const same={rootId:root,version:reviewed.version,command:randomUUID(),kind:"paid" as const,lineId:line,amount:"1.000"};
+  const decided=await new PostgresLateHoursDispositions(kuwait,w.policy).decide(w.actor,w.company,same);
   assert.deepEqual(decided,{kind:"decided",rootId:root,disposition:"paid"});
+  // A replay is the same decision only for the claim's own company: Finance that may settle another company too gets a
+  // conflict there, never a "decided" whose receipt it can't open. The same replay for the claim's company still is.
+  const other=randomUUID();await pool.query("INSERT INTO organizations(id,name) VALUES($1,'Synthetic other company')",[other]);
+  const anywhere=new PostgresLateHoursDispositions(utc,async()=>true);
+  assert.deepEqual(await anywhere.decide(w.actor,other,same),{kind:"refused",code:"command_conflict"});
+  assert.deepEqual(await anywhere.decide(w.actor,w.company,same),{kind:"decided",rootId:root,disposition:"paid"});
   assert.equal((await new PostgresLateHoursDispositions(pacific,w.policy).list(w.actor,w.company))!.some(l=>l.rootId===root),false,"settled under any zone");
  }finally{await Promise.all([utc.end(),kuwait.end(),pacific.end()]);}
 });

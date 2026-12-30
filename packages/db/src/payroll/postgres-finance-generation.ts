@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
+import { isCalendarDate } from "@studenthub/pay-contracts";
 import { centralFinanceCompanies, type FinanceTransferDecision } from "../billing/postgres-finance-transfer-reads.js";
 import type { BankResultFileGate } from "../billing/postgres-bank-result-store.js";
 import { PostgresGenerationStore, type LockedGenerationBatch, type LockedGenerationRebuild } from "./postgres-generation-store.js";
@@ -20,7 +21,8 @@ export interface FinanceGenerationPreview {
   readonly batchKey: string; readonly revision: string;
   readonly lines: readonly FinanceGenerationLine[];
   readonly totals: LockedGenerationBatch["totals"];
-  readonly blocked: LockedGenerationBatch["blocked"];
+  /** Each hold, with the person it is about when there is one (null for a hold on no one person). */
+  readonly blocked: readonly (LockedGenerationBatch["blocked"][number] & { readonly personName: string | null })[];
 }
 /** `replayed`: this actor already created this draft from this same form (its command and inputs); nothing new was made. */
 export type FinanceGenerationCreate = { readonly kind: "created"; readonly transferId: string; readonly replayed: boolean }
@@ -88,8 +90,8 @@ export class PostgresFinanceGeneration {
     const { companyId, periodStart, periodEnd, command } = input;
     if (![companyId, periodStart, periodEnd].every((v) => typeof v === "string" && v.length > 0)) return { kind: "refused", code: "not_found" };
     if (typeof command !== "string" || !COMMAND.test(command)) return { kind: "refused", code: "invalid_command" };
-    if (!DATE.test(periodStart) || !DATE.test(periodEnd) || periodEnd < periodStart || new Date(`${periodStart}T00:00:00Z`).toISOString().slice(0, 10) !== periodStart
-      || new Date(`${periodEnd}T00:00:00Z`).toISOString().slice(0, 10) !== periodEnd) return { kind: "refused", code: "invalid_period" };
+    // Real calendar days first (2026-13-01 or 2026-02-30 is refused, never thrown on), then their order.
+    if (!isCalendarDate(periodStart) || !isCalendarDate(periodEnd) || periodEnd < periodStart) return { kind: "refused", code: "invalid_period" };
     const transferId = generationDraftId(actorId, command, companyId, periodStart, periodEnd);
     try { await this.#lines.create(actorId, { id: transferId, companyId, periodStart, periodEnd, currencyCode: "KWD" }); }
     catch (error) {
@@ -130,15 +132,25 @@ export class PostgresFinanceGeneration {
          WHERE t.id = $1 FOR UPDATE OF t`, [transferId])).rows[0];
       if (!t || !await this.#policy(client, actorId, t.company_id)) return null;
       const batch = await rebuild(client, transferId, "");
+      // A hold's key names its person in one of three shapes: a [person, contract, start, end] claim key, a Work lineage
+      // root (late or reviewed hours), or the person id itself (old system pay).
+      const roots = new Map((await client.query<{ id: string; person: string }>("SELECT id::text, person_principal_id AS person FROM work_sessions WHERE id::text = ANY($1::text[])",
+        [batch.blocked.map((b) => b.key)])).rows.map((r) => [r.id, r.person]));
+      const holder = (key: string): string => {
+        if (key.startsWith("[")) { try { const k: unknown = JSON.parse(key); if (Array.isArray(k) && typeof k[0] === "string") return k[0]; } catch { /* not a claim key */ } }
+        return roots.get(key) ?? key;
+      };
       const names = new Map((await client.query<{ id: string; name: string }>(
         `SELECT pr.id, COALESCE(NULLIF(btrim(pp.display_name), ''), NULLIF(btrim(pr.display_name), ''), pr.id) AS name
-         FROM principals pr LEFT JOIN person_profiles pp ON pp.principal_id = pr.id WHERE pr.id = ANY($1::text[])`, [[...new Set(batch.lines.map((l) => l.personId))]])).rows.map((r) => [r.id, r.name]));
+         FROM principals pr LEFT JOIN person_profiles pp ON pp.principal_id = pr.id WHERE pr.id = ANY($1::text[])`,
+        [[...new Set([...batch.lines.map((l) => l.personId), ...batch.blocked.map((b) => holder(b.key))])]])).rows.map((r) => [r.id, r.name]));
+      const blocked = batch.blocked.map((b) => ({ ...b, personName: names.get(holder(b.key)) ?? null }));
       const stores = new Map((await client.query<{ id: string; name: string }>("SELECT id::text, name FROM organization_stores WHERE id = ANY($1::uuid[])",
         [[...new Set(batch.lines.map((l) => l.storeId))]])).rows.map((r) => [r.id, r.name]));
       const lines = batch.lines.map((l) => ({ ...l, personName: names.get(l.personId) ?? l.personId, storeName: stores.get(l.storeId) ?? l.storeId }))
         .sort((a, b) => a.personName.localeCompare(b.personName) || a.id.localeCompare(b.id));
       return { transferId, orgId: t.company_id, companyName: t.company_name, periodStart: t.period_start, periodEnd: t.period_end, currencyCode: t.currency_code,
-        version: t.version, batchKey: batch.key, revision: batch.revision, lines, totals: batch.totals, blocked: batch.blocked };
+        version: t.version, batchKey: batch.key, revision: batch.revision, lines, totals: batch.totals, blocked };
     } finally {
       await client.query("ROLLBACK").catch(() => { broken = true; });
       client.release(broken);
