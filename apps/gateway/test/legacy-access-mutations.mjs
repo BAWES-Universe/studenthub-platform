@@ -35,6 +35,7 @@ const cases = [
   ["REVIEW_CONFIRM", staff, "token.tokenId, token.version, token.expiresAt,", "token.tokenId, token.version,"],
   ["AUTHORIZE_OPERATOR_ORG", authorize, '.find((g) => g.role === "admin" && operatorOrgIds.includes(g.orgId))', ".find((g) => operatorOrgIds.includes(g.orgId))"],
   ["AUTHORIZE_OPERATOR_ORG", authorize, '["M4_OPERATOR_ORG_ID", operatorOrgId], ', ""],
+  ["AUTHORIZE_OPERATOR_ORG", authorize, "if (!operatorOrgId)\n            return show(403,", "if (false)\n            return show(403,"],
   ["AUTHORIZE_SKEW", authorize, "if (at > now())", "if (false)"],
   ["AUTHORIZE_SKEW", authorize, "at <= now() + 60 &&", "at <= now() + 120 &&"],
 ];

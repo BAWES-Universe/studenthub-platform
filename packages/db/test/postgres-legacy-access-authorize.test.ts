@@ -102,7 +102,10 @@ test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-i
   assert.equal(JSON.stringify((await db.pool.query("SELECT * FROM legacy_access_decision_authorizations")).rows).includes(token), false);
 
   // A staff member who may open the access pages is no operator admin: no token.
-  await call("staff", page);
+  const refused = await call("staff", page, undefined, 403);
+  assert.match(refused.html, /Only an operator administrator/, "the page refuses before any form");
+  assert.ok(!refused.html.includes(`action="${page}"`) && !/name="decision"|Authorize( sign-off)?<\/button>/.test(refused.html), "and offers no Authorize action");
+  await call("staff", "/admin/access/legacy");
   assert.match((await call("staff", page, d1, 403)).html, /Only an operator administrator/);
 
   // Once the member decision is recorded (from that token, through the insert trigger), its recorder cannot authorize its sign-off.

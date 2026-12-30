@@ -45,6 +45,18 @@ test("LEGACY_AUTHORIZE_OPERATOR_ORG the request and the importer settings name t
   assert.equal(refused?.status, 403);
   assert.match(refused!.body, /Only an operator administrator/);
   assert.deepEqual(none.issued, [], "nothing is issued");
+  // And the page itself: a fresh caller with no operator admin grant gets the refusal, with no Authorize action anywhere.
+  const get = Object.assign(Readable.from([]), { url: AUTHORIZE_PATH, method: "GET", headers: { cookie: "__Host-studenthub_session=s" } }) as unknown as IncomingMessage;
+  const refusal = await handleLegacyAuthorize(get, none.access, none.decisions, origin, "caller", () => now);
+  assert.equal(refusal?.status, 403);
+  assert.match(refusal!.body, /Only an operator administrator/);
+  assert.ok(!refusal!.body.includes(`action="${AUTHORIZE_PATH}"`), "no form posts to the authorize page");
+  assert.ok(!/Authorize( sign-off)?<\/button>|name="decision"|name="deskUrl"/.test(refusal!.body), "and no Authorize button or decision field is offered");
+  assert.deepEqual(none.issued, [], "the page issues nothing");
+  // The operator admin still gets the forms.
+  const ops = await handleLegacyAuthorize(get, second.access, second.decisions, origin, "caller", () => now);
+  assert.equal(ops?.status, 200);
+  assert.ok(ops!.body.includes(`action="${AUTHORIZE_PATH}"`), "an operator admin is offered the forms");
 });
 
 test("LEGACY_AUTHORIZE_SKEW a sign-in stamped ahead of this server's clock shows a short wait and no form, never a request the database refuses", async () => {

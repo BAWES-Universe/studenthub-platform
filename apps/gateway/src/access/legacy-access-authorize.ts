@@ -64,6 +64,8 @@ export async function handleLegacyAuthorize(req: IncomingMessage, access: Access
   const operatorOrgId = (await access.reads.callerGrants(caller))
     .find((g) => g.role === "admin" && operatorOrgIds.includes(g.orgId))?.orgId;
   if (req.method === "GET") {
+    // No operator organization to bind to: the same refusal as a POST, before any form, so no unusable Authorize is offered.
+    if (!operatorOrgId) return show(403, `<p>${e(refusalText.notOperator!)}</p>`);
     const current = await decisions.current();
     const latest = (key: string) => current.find((d) => d.decision === key);
     const facts = current.length ? `<ul>${current.map((d) => `<li>${e(DECISION_TEXT[d.decision] ?? d.decision)}: ${e(VALUE_TEXT[d.value] ?? d.value)}`
