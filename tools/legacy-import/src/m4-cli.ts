@@ -772,7 +772,7 @@ export const M4_LAST_WRITE_MIGRATION = "0665_legacy_import_last_write";
  */
 export const ACCESS_DECISIONS_ENABLED: boolean = false;
 
-export const M4_ACCESS_REQUIRED_MIGRATION = "0418_legacy_access_desk_successor";
+export const M4_ACCESS_REQUIRED_MIGRATION = "0419_legacy_access_signoff_lock";
 export const ACCESS_READY_SQL = `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '${M4_ACCESS_REQUIRED_MIGRATION}')
   AND to_regclass('public.legacy_access_current') IS NOT NULL
   AND to_regclass('public.legacy_access_offers') IS NOT NULL
@@ -1507,8 +1507,10 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
       await claimWriteTarget(target);
       const recorded = await target.recordDecision(token, { decision, value, deskUrl, linearId }, operator);
       if (recorded.kind === "refused") return refuse(recorded.code);
-      if (!await target.stillHeld()) throw new Error("m4.writerLost");
+      // The decision is committed and its authorization used: bind it before the lock check, so even a failed
+      // (m4.writerLost) receipt names it and nobody retries with an authorization that is already spent.
       bound = { ...bound, decision: { revision: recorded.revision, recorder: recorded.recorder, authorization: recorded.authorizationId } };
+      if (!await target.stillHeld()) throw new Error("m4.writerLost");
       publish("ok");
       return 0;
     }

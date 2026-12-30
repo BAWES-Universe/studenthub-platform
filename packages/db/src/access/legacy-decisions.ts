@@ -114,11 +114,15 @@ export async function issueDecisionAuthorization(pool: pg.Pool, request: IssueRe
       if (member.recorded_by === request.principalId) return refuse("signerIsRecorder");
     }
     const id = randomUUID(), token = randomBytes(32).toString("base64url");
-    await client.query(`WITH t AS (SELECT clock_timestamp() AS now) INSERT INTO legacy_access_decision_authorizations
+    // Freshness again at the insert's own timestamp: the sign-in may have aged past the limit while this request
+    // waited for the lock above. Then nothing is inserted (never a CHECK violation) and the page asks for a new sign-in.
+    const inserted = await client.query(`WITH t AS (SELECT clock_timestamp() AS now) INSERT INTO legacy_access_decision_authorizations
         (id, token_hash, principal_id, operator_org_id, auth_time, target_id, decision, value, member_revision, desk_url, linear_id, issued_at, expires_at)
-      SELECT $1,$2,$3,$4,to_timestamp($5),$6,$7,$8,$9,$10,$11,t.now,t.now + make_interval(mins => $12) FROM t`,
+      SELECT $1,$2,$3,$4,to_timestamp($5),$6,$7,$8,$9,$10,$11,t.now,t.now + make_interval(mins => $12) FROM t
+      WHERE to_timestamp($5) <= t.now AND t.now - to_timestamp($5) <= make_interval(secs => $13)`,
     [id, tokenHash(token), request.principalId, request.operatorOrgId, request.authTime, target, request.decision, request.value,
-      request.memberRevision ?? null, request.deskUrl, request.linearId, AUTHORIZATION_MINUTES]);
+      request.memberRevision ?? null, request.deskUrl, request.linearId, AUTHORIZATION_MINUTES, FRESH_SIGN_IN_SECONDS]);
+    if (inserted.rowCount !== 1) return refuse("reauthStale");
     return { kind: "issued", id, token, targetId: target };
   });
 }

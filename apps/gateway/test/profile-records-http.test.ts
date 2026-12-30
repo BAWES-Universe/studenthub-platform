@@ -479,7 +479,7 @@ test("COMMS_BACKGROUND_ARABIC the page, its lines and its forms are Arabic, with
   assert.equal(page.language, "ar", "the document is asked for in Arabic");
   assert.match(page.html, /<h1>التعليم والخبرة<span class="accent">.<\/span><\/h1><p>أضف مكان دراستك/);
   assert.match(page.html, /<h2 id="education-title">التعليم<\/h2>/);
-  assert.match(page.html, /<small>Synthetic Degree · Synthetic Major · تخرّجت عام \u20662024\u2069<\/small>/);
+  assert.match(page.html, /<small>\u2068Synthetic Degree\u2069 · \u2068Synthetic Major\u2069 · تخرّجت عام \u20662024\u2069<\/small>/, "the degree and the major are each isolated");
   assert.match(page.html, /<strong>\u2068Cashier\u2069 لدى \u2068Shop\u2069<\/strong><small>\u20662020\u2069 – حتى الآن<\/small>/);
   assert.match(page.html, /<p class="form-message" role="status">تم الحفظ.<\/p>/);
   assert.match(page.html, /<summary>إضافة مهارة<\/summary>/);
