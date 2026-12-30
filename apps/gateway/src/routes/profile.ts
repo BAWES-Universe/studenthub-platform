@@ -2,7 +2,7 @@ import { handleProfileEdit, handleProfileEditPage, shownProfileValue } from "../
 import { handleProfileBrowserEdit } from "../profile-browser-edit-http.js";
 import { handleLanguagePreference, handleLanguagePreferencePage } from "../language-preference.js";
 import { handleBankDetails, handleBankDetailsPage } from "../bank-details.js";
-import { handleProfileRecords } from "../profile-records-http.js";
+import { BACKGROUND_TITLE, handleProfileRecords } from "../profile-records-http.js";
 import type { GatewayRoute } from "./context.js";
 import { renderPeopleDirectory, renderPersonDetail, renderPersonDocuments, wantsHtml } from "../web-ui.js";
 import { openPersonDocument, personDocuments } from "../person-documents.js";
@@ -57,7 +57,14 @@ export const bankDetailsRoute: GatewayRoute = { name: "bank-details", handle: as
   || handleBankDetails(ctx.request, ctx.response, ctx.login?.bankDetails, ctx.login?.web?.origin) };
 export const profileRecordsRoute: GatewayRoute = { name: "profile-records", handle: (ctx) =>
   handleProfileRecords(ctx.request, ctx.response, ctx.profileRecords,
-    (status, body) => ctx.writeHtml(ctx.response, status, ctx.pageDocument("Education and experience", body))) };
+    (status, body, language) => ctx.writeHtml(ctx.response, status, language === "ar" ? ctx.pageDocument(BACKGROUND_TITLE.ar, body, "ar") : ctx.pageDocument("Education and experience", body)),
+    // The person's own language choice, read from their profile as the profile page does; English when unavailable.
+    async (personId) => {
+      if (!ctx.login?.web) return "en";
+      const result = await ctx.login.web.profiles.readOwn({ requesterPrincipalId: personId, targetPersonId: personId });
+      const field = result.kind === "found" ? result.profile.fields.language : undefined;
+      return field?.state === "available" && field.value === "ar" ? "ar" : "en";
+    }) };
 const PERSON_PAGE=/^\/workspace\/people\/([^/]+)$/;
 /** GET /workspace/people/<person>: one person for operator staff and admin; everyone else gets the unknown-path 404. */
 export const personDetailRoute:GatewayRoute={name:"person-detail",handle:async ctx=>{

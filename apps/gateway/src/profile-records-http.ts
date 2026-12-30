@@ -137,7 +137,8 @@ export async function handleProfileRecords(
   request: IncomingMessage,
   response: ServerResponse,
   runtime: ProfileRecordsRuntime | undefined,
-  renderPage: (status: number, body: string) => void,
+  renderPage: (status: number, body: string, language?: BackgroundLanguage) => void,
+  languageOf?: (personId: string) => Promise<BackgroundLanguage>,
 ): Promise<boolean> {
   const raw = request.url ?? "";
   const url = new URL(raw, "http://gateway.invalid");
@@ -166,11 +167,17 @@ export async function handleProfileRecords(
     else renderPage(401, signedOutPage());
     return true;
   }
+  // The page follows the person's own language choice; anything but `ar`, a missing reader or a failed read is English.
+  // The JSON routes never read it.
+  let language: BackgroundLanguage = "en";
+  if (!json && languageOf) { try { language = await languageOf(ownerId) === "ar" ? "ar" : "en"; } catch { language = "en"; } }
+  const t = COPY[language];
+  const show = (status: number, body: string): void => language === "ar" ? renderPage(status, body, "ar") : renderPage(status, body);
 
   const write = request.method !== "GET";
   if (write && !sameOrigin(request, runtime.origin)) {
     if (json) sendJson(response, 403, { error: "forbidden" });
-    else renderPage(403, deniedPage());
+    else show(403, deniedPage(t));
     return true;
   }
 
@@ -187,21 +194,21 @@ export async function handleProfileRecords(
         runtime.options("degree").catch(() => []),
         runtime.options("major").catch(() => []),
       ]);
-      renderPage(200, backgroundPage(background, { universities, degrees, majors }, url.searchParams));
+      show(200, backgroundPage(background, { universities, degrees, majors }, url.searchParams, undefined, language));
       return true;
     }
     if (request.method === "GET" && parts.length === 2 && isProfileRecordKind(parts[0])) {
       const kind = parts[0];
       const id = parts[1];
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
-        renderPage(404, deniedPage());
+        show(404, deniedPage(t));
         return true;
       }
       const background = await runtime.service.background(ownerId);
       const record = [...background[kind], ...background.removed.filter((item) => item.kind === kind)]
         .find((item) => item.id === id.toLowerCase());
       if (!record) {
-        renderPage(404, deniedPage());
+        show(404, deniedPage(t));
         return true;
       }
       const options: Options = kind === "education" ? await Promise.all([
@@ -210,7 +217,7 @@ export async function handleProfileRecords(
         runtime.options("major").catch(() => []),
       ]).then(([universities, degrees, majors]) => ({ universities, degrees, majors }))
         : { universities: [], degrees: [], majors: [] };
-      renderPage(200, recordDetailPage(record, options));
+      show(200, recordDetailPage(record, options, t));
       return true;
     }
     if (request.method === "POST" && parts.length === 1 && isProfileRecordKind(parts[0])) {
@@ -236,7 +243,7 @@ export async function handleProfileRecords(
       redirect(response, `?${parts[2] === "remove" ? "removed" : "restored"}=${parts[0]}#${parts[0]}`);
       return true;
     }
-    renderPage(404, deniedPage());
+    show(404, deniedPage(t));
   } catch (error) {
     const { status, code } = errorCode(error);
     if (json) { sendJson(response, status, { error: code }); return true; }
@@ -254,12 +261,12 @@ export async function handleProfileRecords(
           renderPage(401, signedOutPage());
           return true;
         }
-        renderPage(status, backgroundPage(background, { universities, degrees, majors }, new URLSearchParams({ error: code, on: recovery.kind }), recovery));
-      } catch { renderPage(503, unavailablePage()); }
+        show(status, backgroundPage(background, { universities, degrees, majors }, new URLSearchParams({ error: code, on: recovery.kind }), recovery, language));
+      } catch { show(503, unavailablePage(t)); }
     } else if (status === 400 || status === 409) {
       const kind = parts[0] && isProfileRecordKind(parts[0]) ? parts[0] : "education";
       redirect(response, `?error=${encodeURIComponent(code)}&on=${kind}#${kind}`);
-    } else renderPage(status === 404 ? 404 : 503, status === 404 ? deniedPage() : unavailablePage());
+    } else show(status === 404 ? 404 : 503, status === 404 ? deniedPage(t) : unavailablePage(t));
   }
   return true;
 }
@@ -290,8 +297,11 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
 }
 
-const KIND_TITLES: Readonly<Record<ProfileRecordKind, string>> = {
-  education: "Education", experience: "Experience", skill: "Skills", link: "Links",
+export type BackgroundLanguage = "en" | "ar";
+
+const KIND_TITLES_BY_LANGUAGE: Readonly<Record<BackgroundLanguage, Readonly<Record<ProfileRecordKind, string>>>> = {
+  en: { education: "Education", experience: "Experience", skill: "Skills", link: "Links" },
+  ar: { education: "التعليم", experience: "الخبرة", skill: "المهارات", link: "الروابط" },
 };
 
 const ERROR_TEXT: Readonly<Record<string, string>> = {
@@ -316,30 +326,116 @@ const ERROR_TEXT: Readonly<Record<string, string>> = {
   profile_record_too_large: "That was too much text to save.",
 };
 
+const ERROR_TEXT_AR: Readonly<Record<string, string>> = {
+  invalid_education_type: "اختر نوع هذه الدراسة.",
+  invalid_institution: "اختر جامعة من القائمة، أو اكتب اسم جهتك التعليمية إن لم تكن مدرجة.",
+  invalid_institution_name: "اسم الجهة التعليمية طويل جدًا أو يحتوي على أحرف غير معتادة.",
+  invalid_university: "لم تعد هذه الجامعة في القائمة. يُرجى اختيار جامعة أخرى.",
+  invalid_degree: "لم تعد هذه الدرجة العلمية في القائمة. يُرجى اختيار درجة أخرى.",
+  invalid_major: "اختر تخصصًا من القائمة أو اكتب تخصصك، وليس الاثنين معًا.",
+  invalid_custom_major: "التخصص طويل جدًا أو يحتوي على أحرف غير معتادة.",
+  invalid_currently_studying: "حدّد ما إذا كنت تدرس هنا حاليًا.",
+  invalid_graduation_year: "أدخل سنة تخرج بين 1950 و2100.",
+  invalid_experience_title: "أدخل مسماك الوظيفي، بحد أقصى 128 حرفًا.",
+  invalid_employer: "أدخل جهة العمل، بحد أقصى 128 حرفًا.",
+  invalid_start_year: "أدخل سنة البدء، بين 1950 و2100.",
+  invalid_end_year: "لا يمكن أن تكون سنة الانتهاء قبل سنة البدء.",
+  invalid_skill: "أدخل مهارة، بحد أقصى 128 حرفًا.",
+  duplicate_skill: "لديك هذه المهارة بالفعل.",
+  invalid_link_title: "أعطِ الرابط عنوانًا، بحد أقصى 128 حرفًا.",
+  invalid_link_url: "أدخل عنوان موقع كاملًا يبدأ بـ https://",
+  profile_record_limit: "وصلت إلى الحد الأقصى وهو 50 إدخالًا هنا. أزل أحدها أولًا.",
+  profile_record_too_large: "النص أطول من أن يُحفظ.",
+};
+
+const COPY = {
+  en: {
+    kinds: KIND_TITLES_BY_LANGUAGE.en, errors: ERROR_TEXT, arrow: "→",
+    errorFallback: "That couldn’t be saved. Please check the details and try again.",
+    saved: "Saved.", removedMessage: "Removed. You can restore it below.", restoredMessage: "Restored.",
+    remove: "Remove", restore: "Restore", submitted: "Submitted choice (not in the current list): ",
+    notStudying: "Not studying", listedUniversity: "Listed university", abroad: "Abroad", studyingNow: "Studying now",
+    graduated: (year: string) => `Graduated ${year}`, at: (title: string, employer: string) => `${title} at ${employer}`,
+    span: (start: string, end: string | undefined) => `${start} – ${end === undefined ? "now" : end}`,
+    studyStandard: "A university in the list", studyCustom: "A school that isn’t listed", studyAbroad: "Studying abroad",
+    typeOfStudy: "Type of study", chooseType: "Choose a type of study", university: "University", chooseUniversity: "Choose a university",
+    schoolName: "School name (if it isn’t listed)", degree: "Degree", noDegree: "No degree selected", major: "Major", chooseMajor: "Choose a major",
+    customMajor: "Major (if it isn’t listed)", graduationYear: "Graduation year", studyingHere: "I’m studying here now",
+    studyingTrueFalse: "Studying now (enter true or false)", yes: "Yes", no: "No",
+    role: "Role", employer: "Employer", startYear: "Start year", endYear: "End year", endYearHint: "End year (leave blank if you still work there)", present: "Present",
+    skill: "Skill", title: "Title", webAddress: "Web address",
+    created: "Created", updated: "Updated", removedAt: "Removed", state: "State", active: "Active", removedState: "Removed",
+    recordHeading: (kind: string) => `${kind} record`, backTo: (kind: string) => `Back to ${kind.toLowerCase()}`,
+    add: { skill: "a skill", link: "a link", education: "education", experience: "experience" } as Readonly<Record<ProfileRecordKind, string>>,
+    addPrefix: "Add ", save: "Save", recentlyRemoved: "Recently removed",
+    eyebrow: "YOUR PROFILE", heading: "Education and experience",
+    intro: "Add where you study, where you’ve worked, your skills and links. Only you can see and change these.",
+    empty: { education: "No education added yet.", experience: "No experience added yet.", skill: "No skills added yet.", link: "No links added yet." } as Readonly<Record<ProfileRecordKind, string>>,
+    signOut: "Sign out", workspaceEyebrow: "YOUR WORKSPACE", workspaceNav: "Workspace", myProfile: "My profile", workspaces: "Workspaces",
+    sidebarNote: "One Universe account.<br>Your StudentHub space.", footer: "StudentHub · Connected by Universe",
+    back: "Back", account: "STUDENTHUB ACCOUNT", notCompleted: "We couldn’t complete that request.",
+    nothingChanged: "Nothing was changed. Go back and try again.",
+    checkEntries: "Return to education and experience to check your entries before trying again.", tryAgain: "Try again",
+    backToStudentHub: "Back to StudentHub",
+  },
+  ar: {
+    kinds: KIND_TITLES_BY_LANGUAGE.ar, errors: ERROR_TEXT_AR, arrow: "←",
+    errorFallback: "تعذّر الحفظ. يُرجى مراجعة التفاصيل والمحاولة مرة أخرى.",
+    saved: "تم الحفظ.", removedMessage: "أُزيل. يمكنك استعادته أدناه.", restoredMessage: "تمت الاستعادة.",
+    remove: "إزالة", restore: "استعادة", submitted: "الاختيار المرسل (غير موجود في القائمة الحالية): ",
+    notStudying: "لا أدرس حاليًا", listedUniversity: "جامعة من القائمة", abroad: "في الخارج", studyingNow: "أدرس حاليًا",
+    graduated: (year: string) => `تخرّجت عام \u2066${year}\u2069`, at: (title: string, employer: string) => `\u2068${title}\u2069 لدى \u2068${employer}\u2069`,
+    span: (start: string, end: string | undefined) => `\u2066${start}\u2069 – ${end === undefined ? "حتى الآن" : `\u2066${end}\u2069`}`,
+    studyStandard: "جامعة من القائمة", studyCustom: "جهة تعليمية غير مدرجة", studyAbroad: "الدراسة في الخارج",
+    typeOfStudy: "نوع الدراسة", chooseType: "اختر نوع الدراسة", university: "الجامعة", chooseUniversity: "اختر جامعة",
+    schoolName: "اسم الجهة التعليمية (إن لم تكن مدرجة)", degree: "الدرجة العلمية", noDegree: "لم تُختر درجة علمية", major: "التخصص", chooseMajor: "اختر تخصصًا",
+    customMajor: "التخصص (إن لم يكن مدرجًا)", graduationYear: "سنة التخرج", studyingHere: "أدرس هنا حاليًا",
+    studyingTrueFalse: "أدرس حاليًا (أدخل true أو false)", yes: "نعم", no: "لا",
+    role: "المسمى الوظيفي", employer: "جهة العمل", startYear: "سنة البدء", endYear: "سنة الانتهاء", endYearHint: "سنة الانتهاء (اتركها فارغة إن كنت لا تزال تعمل هناك)", present: "حتى الآن",
+    skill: "المهارة", title: "العنوان", webAddress: "عنوان الموقع",
+    created: "أُنشئ", updated: "حُدّث", removedAt: "أُزيل", state: "الحالة", active: "فعّال", removedState: "مُزال",
+    recordHeading: (kind: string) => `سجل ${kind}`, backTo: (kind: string) => `العودة إلى ${kind}`,
+    add: { skill: "مهارة", link: "رابط", education: "تعليم", experience: "خبرة" } as Readonly<Record<ProfileRecordKind, string>>,
+    addPrefix: "إضافة ", save: "حفظ", recentlyRemoved: "أُزيلت مؤخرًا",
+    eyebrow: "ملفك الشخصي", heading: "التعليم والخبرة",
+    intro: "أضف مكان دراستك، والأماكن التي عملت فيها، ومهاراتك وروابطك. أنت وحدك من يمكنه رؤيتها وتغييرها.",
+    empty: { education: "لم تُضف أي تعليم بعد.", experience: "لم تُضف أي خبرة بعد.", skill: "لم تُضف أي مهارات بعد.", link: "لم تُضف أي روابط بعد." } as Readonly<Record<ProfileRecordKind, string>>,
+    signOut: "تسجيل الخروج", workspaceEyebrow: "مساحة عملك", workspaceNav: "مساحة العمل", myProfile: "ملفي الشخصي", workspaces: "مساحات العمل",
+    sidebarNote: "حساب Universe واحد.<br>مساحتك في StudentHub.", footer: "StudentHub · متصل عبر Universe",
+    back: "رجوع", account: "حساب STUDENTHUB", notCompleted: "تعذّر إكمال هذا الطلب.",
+    nothingChanged: "لم يتغيّر شيء. ارجع وحاول مرة أخرى.",
+    checkEntries: "ارجع إلى التعليم والخبرة لمراجعة إدخالاتك قبل المحاولة مرة أخرى.", tryAgain: "المحاولة مرة أخرى",
+    backToStudentHub: "العودة إلى StudentHub",
+  },
+} as const;
+type Copy = (typeof COPY)[BackgroundLanguage];
+/** The page title for the document, in the page's language. */
+export const BACKGROUND_TITLE: Readonly<Record<BackgroundLanguage, string>> = { en: "Education and experience", ar: "التعليم والخبرة" };
+
 const brand = `<a class="brand" href="/" aria-label="StudentHub home"><span class="brand-mark" aria-hidden="true">s</span>studenthub<span class="brand-dot" aria-hidden="true">.</span></a>`;
 
-function shell(main: string): string {
-  return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">Sign out <span aria-hidden="true">↗</span></button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">YOUR WORKSPACE</div><nav aria-label="Workspace"><a class="nav-item" href="/profile">My profile</a><a class="nav-item active" href="/profile/background" aria-current="page">Education and experience</a><a class="nav-item" href="/workspace">Workspaces</a></nav><p class="sidebar-note">One Universe account.<br>Your StudentHub space.</p></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">StudentHub · Connected by Universe</footer></main></div>`;
+function shell(main: string, t: Copy = COPY.en): string {
+  return `<header class="topbar">${brand}<form action="/logout" method="post"><button class="sign-out" type="submit">${t.signOut} <span aria-hidden="true">↗</span></button></form></header><div class="workspace"><aside class="sidebar"><div class="eyebrow">${t.workspaceEyebrow}</div><nav aria-label="${t.workspaceNav}"><a class="nav-item" href="/profile">${t.myProfile}</a><a class="nav-item active" href="/profile/background" aria-current="page">${t.heading}</a><a class="nav-item" href="/workspace">${t.workspaces}</a></nav><p class="sidebar-note">${t.sidebarNote}</p></aside><main id="main" class="profile-main">${main}<footer class="profile-footer">${t.footer}</footer></main></div>`;
 }
 
-function message(params: URLSearchParams, kind: ProfileRecordKind): string {
+function message(params: URLSearchParams, kind: ProfileRecordKind, t: Copy): string {
   const error = params.get("error");
   if (error && params.get("on") === kind) {
-    return `<p class="form-message error" role="alert">${escapeHtml(ERROR_TEXT[error] ?? "That couldn’t be saved. Please check the details and try again.")}</p>`;
+    return `<p class="form-message error" role="alert">${escapeHtml(t.errors[error] ?? t.errorFallback)}</p>`;
   }
-  if (params.get("saved") === kind) return `<p class="form-message" role="status">Saved.</p>`;
-  if (params.get("removed") === kind) return `<p class="form-message" role="status">Removed. You can restore it below.</p>`;
-  if (params.get("restored") === kind) return `<p class="form-message" role="status">Restored.</p>`;
+  if (params.get("saved") === kind) return `<p class="form-message" role="status">${t.saved}</p>`;
+  if (params.get("removed") === kind) return `<p class="form-message" role="status">${t.removedMessage}</p>`;
+  if (params.get("restored") === kind) return `<p class="form-message" role="status">${t.restoredMessage}</p>`;
   return "";
 }
 
-function removeButton(record: ProfileRecord): string {
-  return `<form method="post" action="/profile/background/${record.kind}/${record.id}/remove"><button class="link-button" type="submit">Remove</button></form>`;
+function removeButton(record: ProfileRecord, t: Copy): string {
+  return `<form method="post" action="/profile/background/${record.kind}/${record.id}/remove"><button class="link-button" type="submit">${t.remove}</button></form>`;
 }
 
-function select(name: string, label: string, options: readonly ReferenceOption[], blank: string, value?: string, required = false): string {
+function select(name: string, label: string, options: readonly ReferenceOption[], blank: string, value: string | undefined, required: boolean, t: Copy): string {
   const missing = value !== undefined && value !== "" && !options.some((option) => option.id === value);
-  return `<label>${label}<select name="${name}"${required ? " required" : ""}><option value=""${value === "" ? " selected" : ""}>${blank}</option>${missing ? `<option value="${escapeHtml(value)}" selected>Submitted choice (not in the current list): ${escapeHtml(value)}</option>` : ""}${options.map((o) => `<option value="${escapeHtml(o.id)}"${o.id === value ? " selected" : ""}>${escapeHtml(o.name)}</option>`).join("")}</select></label>`;
+  return `<label>${label}<select name="${name}"${required ? " required" : ""}><option value=""${value === "" ? " selected" : ""}>${blank}</option>${missing ? `<option value="${escapeHtml(value)}" selected>${t.submitted}${escapeHtml(value)}</option>` : ""}${options.map((o) => `<option value="${escapeHtml(o.id)}"${o.id === value ? " selected" : ""}>${escapeHtml(o.name)}</option>`).join("")}</select></label>`;
 }
 
 function nameOf(options: readonly ReferenceOption[], id: string | undefined): string | undefined {
@@ -348,19 +444,19 @@ function nameOf(options: readonly ReferenceOption[], id: string | undefined): st
 
 interface Options { readonly universities: readonly ReferenceOption[]; readonly degrees: readonly ReferenceOption[]; readonly majors: readonly ReferenceOption[] }
 
-function describe(record: ProfileRecord, options: Options): { title: string; detail: string } {
+function describe(record: ProfileRecord, options: Options, t: Copy): { title: string; detail: string } {
   const f = record.fields as unknown as Record<string, unknown>;
   switch (record.kind) {
     case "education": {
       const school = (f.institutionName as string | undefined) ?? nameOf(options.universities, f.universityId as string | undefined)
-        ?? (f.educationType === "not_studying" ? "Not studying" : "Listed university");
+        ?? (f.educationType === "not_studying" ? t.notStudying : t.listedUniversity);
       const major = (f.customMajor as string | undefined) ?? nameOf(options.majors, f.majorId as string | undefined);
       const degree = nameOf(options.degrees, f.degreeId as string | undefined);
-      const when = f.currentlyStudying ? "Studying now" : f.graduationYear ? `Graduated ${String(f.graduationYear)}` : "";
-      return { title: school, detail: [degree, major, f.educationType === "studying_abroad" ? "Abroad" : undefined, when].filter(Boolean).join(" · ") };
+      const when = f.currentlyStudying ? t.studyingNow : f.graduationYear ? t.graduated(String(f.graduationYear)) : "";
+      return { title: school, detail: [degree, major, f.educationType === "studying_abroad" ? t.abroad : undefined, when].filter(Boolean).join(" · ") };
     }
     case "experience":
-      return { title: `${String(f.title)} at ${String(f.employer)}`, detail: `${String(f.startYear)} – ${f.endYear === undefined ? "now" : String(f.endYear)}` };
+      return { title: t.at(String(f.title), String(f.employer)), detail: t.span(String(f.startYear), f.endYear === undefined ? undefined : String(f.endYear)) };
     case "skill":
       return { title: String(f.name), detail: "" };
     case "link":
@@ -373,92 +469,93 @@ function detailRow(label: string, value: unknown): string {
   return `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}</dd>`;
 }
 
-function recordDetailPage(record: ProfileRecord, options: Options): string {
+function recordDetailPage(record: ProfileRecord, options: Options, t: Copy = COPY.en): string {
   const f = record.fields as unknown as Record<string, unknown>;
   let fields: string;
   switch (record.kind) {
     case "education": {
       const university = f.universityId === undefined ? undefined
-        : nameOf(options.universities, f.universityId as string) ?? "Listed university";
+        : nameOf(options.universities, f.universityId as string) ?? t.listedUniversity;
       const degree = nameOf(options.degrees, typeof f.degreeId === "string" ? f.degreeId : undefined);
       const major = nameOf(options.majors, f.majorId as string | undefined);
-      const studyType = f.educationType === "standard" ? "A university in the list"
-        : f.educationType === "custom_university" ? "A school that isn’t listed"
-          : f.educationType === "studying_abroad" ? "Studying abroad" : "Not studying";
-      fields = detailRow("Type of study", studyType) + detailRow("University", university)
-        + detailRow("School name (if it isn’t listed)", f.institutionName) + detailRow("Degree", degree)
-        + detailRow("Major", major) + detailRow("Major (if it isn’t listed)", f.customMajor)
-        + detailRow("Graduation year", f.graduationYear) + detailRow("Studying now", f.currentlyStudying ? "Yes" : "No");
+      const studyType = f.educationType === "standard" ? t.studyStandard
+        : f.educationType === "custom_university" ? t.studyCustom
+          : f.educationType === "studying_abroad" ? t.studyAbroad : t.notStudying;
+      fields = detailRow(t.typeOfStudy, studyType) + detailRow(t.university, university)
+        + detailRow(t.schoolName, f.institutionName) + detailRow(t.degree, degree)
+        + detailRow(t.major, major) + detailRow(t.customMajor, f.customMajor)
+        + detailRow(t.graduationYear, f.graduationYear) + detailRow(t.studyingNow, f.currentlyStudying ? t.yes : t.no);
       break;
     }
     case "experience":
-      fields = detailRow("Role", f.title) + detailRow("Employer", f.employer)
-        + detailRow("Start year", f.startYear) + detailRow("End year", f.endYear ?? "Present");
+      fields = detailRow(t.role, f.title) + detailRow(t.employer, f.employer)
+        + detailRow(t.startYear, f.startYear) + detailRow(t.endYear, f.endYear ?? t.present);
       break;
     case "skill":
-      fields = detailRow("Skill", f.name);
+      fields = detailRow(t.skill, f.name);
       break;
     case "link":
-      fields = detailRow("Title", f.title) + detailRow("Web address", f.url);
+      fields = detailRow(t.title, f.title) + detailRow(t.webAddress, f.url);
       break;
   }
-  const dates = detailRow("Created", record.createdAt) + detailRow("Updated", record.updatedAt)
-    + detailRow("Removed", record.deletedAt);
-  return shell(`<div class="profile-heading"><div><div class="eyebrow">${KIND_TITLES[record.kind]}</div><h1>${KIND_TITLES[record.kind]} record<span class="accent">.</span></h1></div></div><section class="record-section"><dl>${fields}${detailRow("State", record.status === "active" ? "Active" : "Removed")}${dates}</dl><a class="text-link" href="/profile/background#${record.kind}">Back to ${KIND_TITLES[record.kind].toLowerCase()}</a></section>`);
+  const dates = detailRow(t.created, record.createdAt) + detailRow(t.updated, record.updatedAt)
+    + detailRow(t.removedAt, record.deletedAt);
+  return shell(`<div class="profile-heading"><div><div class="eyebrow">${t.kinds[record.kind]}</div><h1>${t.recordHeading(t.kinds[record.kind])}<span class="accent">.</span></h1></div></div><section class="record-section"><dl>${fields}${detailRow(t.state, record.status === "active" ? t.active : t.removedState)}${dates}</dl><a class="button" href="/profile/background#${record.kind}">${t.backTo(t.kinds[record.kind])}</a></section>`, t);
 }
 
-function list(records: readonly ProfileRecord[], options: Options, empty: string): string {
+function list(records: readonly ProfileRecord[], options: Options, empty: string, t: Copy): string {
   if (records.length === 0) return `<p class="empty-records">${empty}</p>`;
   return `<ul class="record-list">${records.map((record) => {
-    const { title, detail } = describe(record, options);
+    const { title, detail } = describe(record, options, t);
     const body = record.kind === "link"
       ? `<a href="${escapeHtml(detail)}" rel="noopener noreferrer nofollow" target="_blank">${escapeHtml(title)}</a><small>${escapeHtml(detail)}</small>`
       : `<strong>${escapeHtml(title)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}`;
-    return `<li><div>${body}</div>${removeButton(record)}</li>`;
+    return `<li><div>${body}</div>${removeButton(record, t)}</li>`;
   }).join("")}</ul>`;
 }
 
-function section(kind: ProfileRecordKind, records: readonly ProfileRecord[], options: Options, params: URLSearchParams, empty: string, form: string): string {
-  return `<section class="record-section" id="${kind}" aria-labelledby="${kind}-title"><h2 id="${kind}-title">${KIND_TITLES[kind]}</h2>${message(params, kind)}${list(records, options, empty)}<details class="record-add"${params.get("on") === kind ? " open" : ""}><summary>Add ${kind === "skill" ? "a skill" : kind === "link" ? "a link" : kind === "education" ? "education" : "experience"}</summary><form class="record-form" method="post" action="/profile/background/${kind}">${form}<button class="button primary" type="submit">Save <span aria-hidden="true">→</span></button></form></details></section>`;
+function section(kind: ProfileRecordKind, records: readonly ProfileRecord[], options: Options, params: URLSearchParams, form: string, t: Copy): string {
+  return `<section class="record-section" id="${kind}" aria-labelledby="${kind}-title"><h2 id="${kind}-title">${t.kinds[kind]}</h2>${message(params, kind, t)}${list(records, options, t.empty[kind], t)}<details class="record-add"${params.get("on") === kind ? " open" : ""}><summary>${t.addPrefix}${t.add[kind]}</summary><form class="record-form" method="post" action="/profile/background/${kind}">${form}<button class="button primary" type="submit">${t.save} <span aria-hidden="true">${t.arrow}</span></button></form></details></section>`;
 }
 
-export function backgroundPage(background: ProfileBackground, options: Options, params: URLSearchParams = new URLSearchParams(), recovery?: FormRecovery): string {
+export function backgroundPage(background: ProfileBackground, options: Options, params: URLSearchParams = new URLSearchParams(), recovery?: FormRecovery, language: BackgroundLanguage = "en"): string {
+  const t = COPY[language];
   const draft = (kind: ProfileRecordKind): Readonly<Record<string, string>> => recovery?.kind === kind ? recovery.draft : {};
   const value = (kind: ProfileRecordKind, name: string): string => Object.hasOwn(draft(kind), name) ? ` value="${escapeHtml(draft(kind)[name]!)}"` : "";
   const education = draft("education");
   const listed = options.universities.length > 0;
   const studyTypes = [
-    ...(listed || education.educationType === "standard" ? [{ id: "standard", name: "A university in the list" }] : []),
-    { id: "custom_university", name: "A school that isn’t listed" }, { id: "studying_abroad", name: "Studying abroad" }, { id: "not_studying", name: "Not studying" },
+    ...(listed || education.educationType === "standard" ? [{ id: "standard", name: t.studyStandard }] : []),
+    { id: "custom_university", name: t.studyCustom }, { id: "studying_abroad", name: t.studyAbroad }, { id: "not_studying", name: t.notStudying },
   ];
   const studyType = recovery?.kind === "education"
-    ? select("educationType", "Type of study", studyTypes, "Choose a type of study", education.educationType ?? "", true)
-    : `<label>Type of study<select name="educationType" required>${studyTypes.map((o) => `<option value="${o.id}">${o.name}</option>`).join("")}</select></label>`;
+    ? select("educationType", t.typeOfStudy, studyTypes, t.chooseType, education.educationType ?? "", true, t)
+    : `<label>${t.typeOfStudy}<select name="educationType" required>${studyTypes.map((o) => `<option value="${o.id}">${o.name}</option>`).join("")}</select></label>`;
   const studying = education.currentlyStudying;
   const checkbox = studying === undefined || studying === "true" || studying === "on"
-    ? `<label class="check"><input type="checkbox" name="currentlyStudying" value="${studying ?? "true"}"${studying === undefined ? "" : " checked"}> I’m studying here now</label>`
-    : `<label>Studying now (enter true or false)<input name="currentlyStudying"${value("education", "currentlyStudying")}></label>`;
-  const educationForm = `${studyType}${listed || Object.hasOwn(education, "universityId") ? select("universityId", "University", options.universities, "Choose a university", education.universityId) : ""}<label>School name (if it isn’t listed)<input name="institutionName"${value("education", "institutionName")} maxlength="160"></label>${options.degrees.length || Object.hasOwn(education, "degreeId") ? select("degreeId", "Degree", options.degrees, "No degree selected", education.degreeId) : ""}${options.majors.length || Object.hasOwn(education, "majorId") ? select("majorId", "Major", options.majors, "Choose a major", education.majorId) : ""}<label>Major (if it isn’t listed)<input name="customMajor"${value("education", "customMajor")} maxlength="128"></label><label>Graduation year<input name="graduationYear"${value("education", "graduationYear")} inputmode="numeric" pattern="[0-9]{4}" maxlength="4"></label>${checkbox}`;
-  const experienceForm = `<label>Role<input name="title"${value("experience", "title")} maxlength="128" required></label><label>Employer<input name="employer"${value("experience", "employer")} maxlength="128" required></label><label>Start year<input name="startYear"${value("experience", "startYear")} inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required></label><label>End year (leave blank if you still work there)<input name="endYear"${value("experience", "endYear")} inputmode="numeric" pattern="[0-9]{4}" maxlength="4"></label>`;
-  const skillForm = `<label>Skill<input name="name"${value("skill", "name")} maxlength="128" required></label>`;
-  const linkForm = `<label>Title<input name="title"${value("link", "title")} maxlength="128" required></label><label>Web address<input name="url"${value("link", "url")} type="url" maxlength="2048" placeholder="https://" required></label>`;
-  const removed = background.removed.length === 0 ? "" : `<section class="record-section" id="removed" aria-labelledby="removed-title"><h2 id="removed-title">Recently removed</h2><ul class="record-list">${background.removed.map((record) => {
-    const { title } = describe(record, options);
-    return `<li><div><strong>${escapeHtml(title)}</strong><small>${KIND_TITLES[record.kind]}</small></div><form method="post" action="/profile/background/${record.kind}/${record.id}/restore"><button class="link-button" type="submit">Restore</button></form></li>`;
+    ? `<label class="check"><input type="checkbox" name="currentlyStudying" value="${studying ?? "true"}"${studying === undefined ? "" : " checked"}> ${t.studyingHere}</label>`
+    : `<label>${t.studyingTrueFalse}<input name="currentlyStudying"${value("education", "currentlyStudying")}></label>`;
+  const educationForm = `${studyType}${listed || Object.hasOwn(education, "universityId") ? select("universityId", t.university, options.universities, t.chooseUniversity, education.universityId, false, t) : ""}<label>${t.schoolName}<input name="institutionName"${value("education", "institutionName")} maxlength="160"></label>${options.degrees.length || Object.hasOwn(education, "degreeId") ? select("degreeId", t.degree, options.degrees, t.noDegree, education.degreeId, false, t) : ""}${options.majors.length || Object.hasOwn(education, "majorId") ? select("majorId", t.major, options.majors, t.chooseMajor, education.majorId, false, t) : ""}<label>${t.customMajor}<input name="customMajor"${value("education", "customMajor")} maxlength="128"></label><label>${t.graduationYear}<input name="graduationYear"${value("education", "graduationYear")} inputmode="numeric" pattern="[0-9]{4}" maxlength="4"></label>${checkbox}`;
+  const experienceForm = `<label>${t.role}<input name="title"${value("experience", "title")} maxlength="128" required></label><label>${t.employer}<input name="employer"${value("experience", "employer")} maxlength="128" required></label><label>${t.startYear}<input name="startYear"${value("experience", "startYear")} inputmode="numeric" pattern="[0-9]{4}" maxlength="4" required></label><label>${t.endYearHint}<input name="endYear"${value("experience", "endYear")} inputmode="numeric" pattern="[0-9]{4}" maxlength="4"></label>`;
+  const skillForm = `<label>${t.skill}<input name="name"${value("skill", "name")} maxlength="128" required></label>`;
+  const linkForm = `<label>${t.title}<input name="title"${value("link", "title")} maxlength="128" required></label><label>${t.webAddress}<input name="url"${value("link", "url")} type="url" maxlength="2048" placeholder="https://" required></label>`;
+  const removed = background.removed.length === 0 ? "" : `<section class="record-section" id="removed" aria-labelledby="removed-title"><h2 id="removed-title">${t.recentlyRemoved}</h2><ul class="record-list">${background.removed.map((record) => {
+    const { title } = describe(record, options, t);
+    return `<li><div><strong>${escapeHtml(title)}</strong><small>${t.kinds[record.kind]}</small></div><form method="post" action="/profile/background/${record.kind}/${record.id}/restore"><button class="link-button" type="submit">${t.restore}</button></form></li>`;
   }).join("")}</ul></section>`;
-  return shell(`<div class="profile-heading"><div><div class="eyebrow">YOUR PROFILE</div><h1>Education and experience<span class="accent">.</span></h1><p>Add where you study, where you’ve worked, your skills and links. Only you can see and change these.</p></div></div>${section("education", background.education, options, params, "No education added yet.", educationForm)}${section("experience", background.experience, options, params, "No experience added yet.", experienceForm)}${section("skill", background.skill, options, params, "No skills added yet.", skillForm)}${section("link", background.link, options, params, "No links added yet.", linkForm)}${removed}`);
+  return shell(`<div class="profile-heading"><div><div class="eyebrow">${t.eyebrow}</div><h1>${t.heading}<span class="accent">.</span></h1><p>${t.intro}</p></div></div>${section("education", background.education, options, params, educationForm, t)}${section("experience", background.experience, options, params, experienceForm, t)}${section("skill", background.skill, options, params, skillForm, t)}${section("link", background.link, options, params, linkForm, t)}${removed}`, t);
 }
 
 function signedOutPage(): string {
   return `<header class="topbar">${brand}<a class="text-link" href="/">Back to StudentHub</a></header><main id="main" class="error-page"><div class="eyebrow">STUDENTHUB ACCOUNT</div><h1>Let’s get you signed in.</h1><p>Sign in to add your education and experience.</p><a class="button primary" href="/">Sign in <span aria-hidden="true">→</span></a></main>`;
 }
 
-function deniedPage(): string {
-  return `<header class="topbar">${brand}<a class="text-link" href="/profile/background">Back</a></header><main id="main" class="error-page"><div class="eyebrow">STUDENTHUB ACCOUNT</div><h1>We couldn’t complete that request.</h1><p>Nothing was changed. Go back and try again.</p><a class="button primary" href="/profile/background">Education and experience <span aria-hidden="true">→</span></a></main>`;
+function deniedPage(t: Copy = COPY.en): string {
+  return `<header class="topbar">${brand}<a class="text-link" href="/profile/background">${t.back}</a></header><main id="main" class="error-page"><div class="eyebrow">${t.account}</div><h1>${t.notCompleted}</h1><p>${t.nothingChanged}</p><a class="button primary" href="/profile/background">${t.heading} <span aria-hidden="true">${t.arrow}</span></a></main>`;
 }
 
-function unavailablePage(): string {
-  return `<header class="topbar">${brand}<a class="text-link" href="/">Back to StudentHub</a></header><main id="main" class="error-page"><div class="eyebrow">STUDENTHUB ACCOUNT</div><h1>We couldn’t complete that request.</h1><p>Return to education and experience to check your entries before trying again.</p><a class="button primary" href="/profile/background">Try again <span aria-hidden="true">→</span></a></main>`;
+function unavailablePage(t: Copy = COPY.en): string {
+  return `<header class="topbar">${brand}<a class="text-link" href="/">${t.backToStudentHub}</a></header><main id="main" class="error-page"><div class="eyebrow">${t.account}</div><h1>${t.notCompleted}</h1><p>${t.checkEntries}</p><a class="button primary" href="/profile/background">${t.tryAgain} <span aria-hidden="true">${t.arrow}</span></a></main>`;
 }
 
 export const PROFILE_RECORDS_CSS = `

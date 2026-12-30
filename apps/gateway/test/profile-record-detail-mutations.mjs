@@ -9,7 +9,7 @@ const hook = new URL("./helpers/swap-module.mjs", import.meta.url).href;
 const cases = [
   ["serve first record", "RECORDDET_INHERITS selects", "RECORDDET_INHERITS requested record", ".find((item) => item.id === id.toLowerCase());", ".find(() => true);"],
   ["drop field escaping", "RECORDDET_SHOW renders", "RECORDDET_SHOW field escaped", "escapeHtml(String(value))", "String(value)"],
-  ["make URL a link", "RECORDDET_SHOW renders", "RECORDDET_SHOW URL is not a link", 'fields = detailRow("Title", f.title) + detailRow("Web address", f.url);', 'fields = detailRow("Title", f.title) + `<a href="${escapeHtml(String(f.url))}">${escapeHtml(String(f.url))}</a>`;'],
+  ["make URL a link", "RECORDDET_SHOW renders", "RECORDDET_SHOW URL is not a link", 'fields = detailRow(t.title, f.title) + detailRow(t.webAddress, f.url);', 'fields = detailRow(t.title, f.title) + `<a href="${escapeHtml(String(f.url))}">${escapeHtml(String(f.url))}</a>`;'],
   ["print degree id", "RECORDDET_SHOW renders", "RECORDDET_SHOW no raw catalogue id", 'const degree = nameOf(options.degrees, typeof f.degreeId === "string" ? f.degreeId : undefined);', "const degree = f.degreeId;"],
   ["background failure as 404", "RECORDDET_UNAVAILABLE failures", "RECORDDET_UNAVAILABLE thrown background is 503", "status === 404 ? 404 : 503", "404"],
 ];
