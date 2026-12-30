@@ -152,7 +152,9 @@ test("a write target is schema-ready only once migration 0656 is recorded and th
     await old.query(`INSERT INTO schema_migrations VALUES ('${M4_ACCESS_HANDOFF_MIGRATION}')`);
     assert.equal(await older.accessReady(), false, "0416 and 0417 without the successor desk (0418): not ready");
     await old.query("INSERT INTO schema_migrations VALUES ('0418_legacy_access_desk_successor')");
-    assert.equal(await older.accessReady(), true, "0416, 0417 and 0418 recorded with every access table: ready");
+    assert.equal(await older.accessReady(), false, "0418 without the sign-off lock (0419): not ready");
+    await old.query("INSERT INTO schema_migrations VALUES ('0419_legacy_access_signoff_lock')");
+    assert.equal(await older.accessReady(), true, "0416 through 0419 recorded with every access table: ready");
   } finally {
     await older.close();
     await old.end();

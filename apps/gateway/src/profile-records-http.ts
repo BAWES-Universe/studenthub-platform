@@ -350,7 +350,7 @@ const ERROR_TEXT_AR: Readonly<Record<string, string>> = {
 
 const COPY = {
   en: {
-    kinds: KIND_TITLES_BY_LANGUAGE.en, errors: ERROR_TEXT, arrow: "→",
+    kinds: KIND_TITLES_BY_LANGUAGE.en, errors: ERROR_TEXT, arrow: "→", isolate: (name: string) => name,
     errorFallback: "That couldn’t be saved. Please check the details and try again.",
     saved: "Saved.", removedMessage: "Removed. You can restore it below.", restoredMessage: "Restored.",
     remove: "Remove", restore: "Restore", submitted: "Submitted choice (not in the current list): ",
@@ -379,7 +379,7 @@ const COPY = {
     backToStudentHub: "Back to StudentHub",
   },
   ar: {
-    kinds: KIND_TITLES_BY_LANGUAGE.ar, errors: ERROR_TEXT_AR, arrow: "←",
+    kinds: KIND_TITLES_BY_LANGUAGE.ar, errors: ERROR_TEXT_AR, arrow: "←", isolate: (name: string) => `\u2068${name}\u2069`,
     errorFallback: "تعذّر الحفظ. يُرجى مراجعة التفاصيل والمحاولة مرة أخرى.",
     saved: "تم الحفظ.", removedMessage: "أُزيل. يمكنك استعادته أدناه.", restoredMessage: "تمت الاستعادة.",
     remove: "إزالة", restore: "استعادة", submitted: "الاختيار المرسل (غير موجود في القائمة الحالية): ",
@@ -453,7 +453,8 @@ function describe(record: ProfileRecord, options: Options, t: Copy): { title: st
       const major = (f.customMajor as string | undefined) ?? nameOf(options.majors, f.majorId as string | undefined);
       const degree = nameOf(options.degrees, f.degreeId as string | undefined);
       const when = f.currentlyStudying ? t.studyingNow : f.graduationYear ? t.graduated(String(f.graduationYear)) : "";
-      return { title: school, detail: [degree, major, f.educationType === "studying_abroad" ? t.abroad : undefined, when].filter(Boolean).join(" · ") };
+      // In Arabic, each name is its own first-strong isolate, so two Latin names do not merge into one left-to-right run.
+      return { title: school, detail: [degree && t.isolate(degree), major && t.isolate(major), f.educationType === "studying_abroad" ? t.abroad : undefined, when].filter(Boolean).join(" · ") };
     }
     case "experience":
       return { title: t.at(String(f.title), String(f.employer)), detail: t.span(String(f.startYear), f.endYear === undefined ? undefined : String(f.endYear)) };
