@@ -21,8 +21,11 @@ export interface FinanceGenerationPreview {
   readonly batchKey: string; readonly revision: string;
   readonly lines: readonly FinanceGenerationLine[];
   readonly totals: LockedGenerationBatch["totals"];
-  /** Each hold, with the person it is about when there is one (null for a hold on no one person). */
-  readonly blocked: readonly (LockedGenerationBatch["blocked"][number] & { readonly personName: string | null })[];
+  /**
+   * Each hold, with the person it is about when there is one (null for a hold on no one person), and which of their
+   * contracts or sessions (`detail`, null when the hold is on the person as a whole), so two holds read apart.
+   */
+  readonly blocked: readonly (LockedGenerationBatch["blocked"][number] & { readonly personName: string | null; readonly detail: string | null })[];
 }
 /** `replayed`: this actor already created this draft from this same form (its command and inputs); nothing new was made. */
 export type FinanceGenerationCreate = { readonly kind: "created"; readonly transferId: string; readonly replayed: boolean }
@@ -134,17 +137,29 @@ export class PostgresFinanceGeneration {
       const batch = await rebuild(client, transferId, "");
       // A hold's key names its person in one of three shapes: a [person, contract, start, end] claim key, a Work lineage
       // root (late or reviewed hours), or the person id itself (old system pay).
-      const roots = new Map((await client.query<{ id: string; person: string }>("SELECT id::text, person_principal_id AS person FROM work_sessions WHERE id::text = ANY($1::text[])",
-        [batch.blocked.map((b) => b.key)])).rows.map((r) => [r.id, r.person]));
-      const holder = (key: string): string => {
-        if (key.startsWith("[")) { try { const k: unknown = JSON.parse(key); if (Array.isArray(k) && typeof k[0] === "string") return k[0]; } catch { /* not a claim key */ } }
-        return roots.get(key) ?? key;
+      const claimKey = (key: string): readonly unknown[] | null => {
+        if (!key.startsWith("[")) return null;
+        try { const k: unknown = JSON.parse(key); return Array.isArray(k) && typeof k[0] === "string" ? k : null; } catch { return null; }
+      };
+      const roots = new Map((await client.query<{ id: string; person: string; day: string }>(
+        "SELECT id::text, person_principal_id AS person, to_char(work_date,'YYYY-MM-DD') AS day FROM work_sessions WHERE id::text = ANY($1::text[])",
+        [batch.blocked.map((b) => b.key)])).rows.map((r) => [r.id, r]));
+      const holder = (key: string): string => (claimKey(key)?.[0] as string | undefined) ?? roots.get(key)?.person ?? key;
+      const held = [...new Set(batch.blocked.flatMap((b) => { const c = claimKey(b.key)?.[1]; return typeof c === "string" ? [c] : []; }))];
+      const contractOf = new Map((await client.query<{ id: string; start: string; store: string | null }>(
+        `SELECT c.id::text, to_char(c.start_date,'YYYY-MM-DD') AS start, s.name AS store FROM pay_contracts c
+         LEFT JOIN organization_stores s ON s.id::text = c.store_id WHERE c.id::text = ANY($1::text[])`, [held])).rows.map((r) => [r.id, r]));
+      const detail = (key: string): string | null => {
+        const contract = claimKey(key)?.[1];
+        if (typeof contract === "string") { const c = contractOf.get(contract); return c ? `contract from ${c.start}${c.store ? ` at ${c.store}` : ""}` : null; }
+        const root = roots.get(key);
+        return root ? `session on ${root.day}` : null;
       };
       const names = new Map((await client.query<{ id: string; name: string }>(
         `SELECT pr.id, COALESCE(NULLIF(btrim(pp.display_name), ''), NULLIF(btrim(pr.display_name), ''), pr.id) AS name
          FROM principals pr LEFT JOIN person_profiles pp ON pp.principal_id = pr.id WHERE pr.id = ANY($1::text[])`,
         [[...new Set([...batch.lines.map((l) => l.personId), ...batch.blocked.map((b) => holder(b.key))])]])).rows.map((r) => [r.id, r.name]));
-      const blocked = batch.blocked.map((b) => ({ ...b, personName: names.get(holder(b.key)) ?? null }));
+      const blocked = batch.blocked.map((b) => ({ ...b, personName: names.get(holder(b.key)) ?? null, detail: detail(b.key) }));
       const stores = new Map((await client.query<{ id: string; name: string }>("SELECT id::text, name FROM organization_stores WHERE id = ANY($1::uuid[])",
         [[...new Set(batch.lines.map((l) => l.storeId))]])).rows.map((r) => [r.id, r.name]));
       const lines = batch.lines.map((l) => ({ ...l, personName: names.get(l.personId) ?? l.personId, storeName: stores.get(l.storeId) ?? l.storeId }))
