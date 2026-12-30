@@ -546,6 +546,8 @@ test("F2_LOCKED_PG late hours are paid in KWD only: a line or a claim in another
  // In KWD both ways it goes through.
  const febTransfer=await w.transfer({start:"2027-02-01",end:"2027-02-28"}),kwdOwn=randomUUID();await w.writer.appendLines(w.actor,febTransfer,0,[{id:kwdOwn,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic KWD line",calculation:{source:"manual"}}]);
  assert.deepEqual((await finance.payingLines(w.actor,w.company,[a.id]))!.map(l=>[l.lineId,l.currencyCode]),[[kwdOwn,"KWD"]]);
- assert.equal((await finance.decide(w.actor,w.company,{rootId:late,version:entry.version,command:randomUUID(),kind:"paid",lineId:kwdOwn,amount:"1.000"})).kind,"decided");
+ const paidCommand=randomUUID();
+ assert.equal((await finance.decide(w.actor,w.company,{rootId:late,version:entry.version,command:paidCommand,kind:"paid",lineId:kwdOwn,amount:"1.000"})).kind,"decided");
+ assert.deepEqual(((r)=>[r?.amount,r?.currencyCode])(await finance.receipt(w.actor,w.company,paidCommand)),["1.000","KWD"],"the receipt names the currency it was paid in");
  assert.deepEqual(await holds(),[]);
 });
