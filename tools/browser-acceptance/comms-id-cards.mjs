@@ -15,7 +15,7 @@
  * and the evidence says so.
  */
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -29,10 +29,10 @@ const TAG = `ic${randomUUID().slice(0, 8)}`;
 const WORD = `w${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
 const ID_CARDS = "/workspace/id-cards", OWN_CARD = "/profile/id-card", OWN_CERTS = "/profile/certificates", STAFF_CERTS = "/workspace/certificates";
 const COMPANY = "Al Sultan General Trading Company", STORE = "The Avenues, Phase Four", OLD_STORE = "Marina Mall, Salmiya";
-const LAYOUTS = ["id-cards-needs", "id-cards-issued", "own-card", "own-certificates", "own-certificate", "staff-certificates", "staff-certificate"];
+const LAYOUTS = ["id-cards-needs", "id-cards-issued", "own-card", "own-certificates", "own-certificate", "staff-certificates", "staff-certificate", "arabic-own-card", "arabic-own-certificates", "arabic-own-certificate"];
 const names = [
   ...[390, 1280].flatMap((width) => LAYOUTS.map((label) => `${label}-layout-${width}`)),
-  "issue-batch", "issue-keyboard", "own-card", "own-certificates-to-detail", "staff-certificates-to-detail", "refused-not-found",
+  "issue-batch", "issue-keyboard", "own-card", "own-certificates-to-detail", "staff-certificates-to-detail", "refused-not-found", "arabic-own-certificates-to-detail",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -141,6 +141,8 @@ try {
     OIDC_CLIENT_SECRET: "synthetic-unused-not-a-provider-credential", OIDC_CALLBACK_URL: `${baseURL}/login/callback`,
     OIDC_AUTHORIZATION_URL: "https://synthetic-provider.invalid/authorize", OIDC_TOKEN_URL: "https://synthetic-provider.invalid/token",
     OIDC_JWKS_URL: "https://synthetic-provider.invalid/jwks", LOGIN_ALLOWED_RETURN_URLS: `${baseURL}/workspace`,
+    // A random signing key for the run wires the profile reader, so the own pages follow the person's language choice.
+    SAFE_WRITE_SIGNING_KEY: randomBytes(32).toString("base64"),
   });
   assert.ok(runtime, "the complete runtime is constructed");
   cleanups.push(() => runtime.close());
@@ -223,6 +225,8 @@ try {
     await noOverflow(page);
     // The shared page margin: the heading does not touch the screen's left edge.
     assert.ok(await page.getByRole("heading", { level: 1 }).evaluate((h) => h.getBoundingClientRect().left >= 16), "the page keeps its margin");
+    // A right-to-left page keeps the margin on its starting (right) side as well.
+    if (await page.evaluate(() => document.documentElement.dir === "rtl")) assert.ok(await page.getByRole("heading", { level: 1 }).evaluate((h) => innerWidth - h.getBoundingClientRect().right >= 16), "the right-to-left page keeps its right margin");
     // No word is broken mid-word: every word in a table heading or cell, or a field list, stays on one line, even
     // where the cell wraps between words. A break after a hyphen is a normal break.
     const broken = await page.evaluate(() => [...document.querySelectorAll("main th, main td, main dt, main dd, main caption")].flatMap((cell) => {
@@ -353,6 +357,38 @@ try {
     }
     const { page } = await visit(context, needs);
     return { screenshot: await shot(page, "refused-not-found") };
+  });
+
+  // Alia chooses Arabic: her own card and certificates are then Arabic, right to left, with Arabic month names and the
+  // company and store names as she sees them in English. Staff pages and every other person stay English.
+  await pool.query("INSERT INTO person_preferences(principal_id,language) VALUES($1,'ar')", [alia.id]);
+  const ltr = (v) => `\u2066${v}\u2069`;
+  await layouts("arabic-own-card", alia, OWN_CARD, "بطاقتك التعريفية");
+  await layouts("arabic-own-certificates", alia, OWN_CERTS, "شهادات الخبرة");
+  await layouts("arabic-own-certificate", alia, `${OWN_CERTS}/${aliaOld}`, "شهادة خبرة");
+
+  await run("arabic-own-certificates-to-detail", async () => {
+    const { page } = await visit(await open(alia, 390), OWN_CERTS);
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.lang, document.documentElement.dir]), ["ar", "rtl"], "the list is an Arabic, right-to-left page");
+    assert.deepEqual((await listRows(page)).map((r) => r.slice(0, 4)).sort(), [
+      [COMPANY, OLD_STORE, `${ltr(5)} يناير ${ltr(2025)}`, `${ltr(20)} مارس ${ltr(2025)}`], [COMPANY, STORE, `${ltr(1)} يونيو ${ltr(2025)}`, "لا يزال يعمل"],
+    ].sort(), "one certificate per store, dated in Arabic");
+    const row = page.locator("main table tbody tr", { hasText: OLD_STORE });
+    assert.deepEqual(await pdfAnswer(page, await row.getByRole("link", { name: "الشهادة (PDF)" }).getAttribute("href")), [200, "application/pdf"], "the list's PDF link");
+    assert.equal(await follow(page, () => row.getByRole("link", { name: "عرض الشهادة" }).click()), 200, "the certificate opens");
+    assert.equal(where(page), `${OWN_CERTS}/${aliaOld}`, "on the certificate");
+    const fields = await page.locator("main dl").evaluate((dl) => [...dl.querySelectorAll("dt")].map((dt) => [dt.innerText, dt.nextElementSibling.innerText]));
+    assert.deepEqual(fields, [["الشركة", COMPANY], ["المتجر", OLD_STORE], ["من", `${ltr(5)} يناير ${ltr(2025)}`], ["إلى", `${ltr(20)} مارس ${ltr(2025)}`]], "the certificate's details");
+    const shotName = await shot(page, "arabic-own-certificates-to-detail");
+    assert.equal(await follow(page, () => page.getByRole("link", { name: "العودة إلى شهادات الخبرة" }).click()), 200, "back to the list");
+    assert.equal(where(page), OWN_CERTS, "on the list");
+    // The card is Arabic too, and still valid; staff still read the English staff view of Alia's certificates.
+    const card = (await visit(await open(alia, 390), OWN_CARD)).page;
+    assert.equal(await card.locator("main p").first().innerText(), "هذه البطاقة صالحة.", "Alia's card is valid, in Arabic");
+    assert.deepEqual(await pdfAnswer(card, await card.getByRole("link", { name: "تنزيل للطباعة (PDF)" }).getAttribute("href")), [200, "application/pdf"], "the card still downloads as a PDF");
+    const staffView = (await visit(await open(staff), `${STAFF_CERTS}?person=${encodeURIComponent(alia.id)}`)).page;
+    assert.equal(await staffView.evaluate(() => document.documentElement.lang), "en", "the staff view stays English");
+    return { screenshot: shotName };
   });
 } catch (error) {
   evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);

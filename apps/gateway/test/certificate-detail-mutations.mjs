@@ -17,7 +17,7 @@ const cases = [
   ["drop company escaping", "CERTDET_SHOW renders", "CERTDET_SHOW company text is escaped",
     "${esc(row.company)}", "${row.company}"],
   ["return an empty success for an unknown assignment", "CERTDET_MINE refuses unknown and malformed assignments identically", "CERTDET_MINE an unknown assignment is the same 404",
-    "if (!row)\n            return notFound(req, res);", 'if (!row) { res.writeHead(200, { "content-type": "text/html" }); res.end(""); return true; }'],
+    "if (!row)\n            return notFound(req, res, language);", 'if (!row) { res.writeHead(200, { "content-type": "text/html" }); res.end(""); return true; }'],
   ["read own certificates before checking the session", "CERTDET_DENY checks", "CERTDET_DENY own is not called without a session",
     "if (!person)\n        return reply(req, res, 401,", "if (ownDetail) await service.own(person);\n    if (!person)\n        return reply(req, res, 401,"],
 ];
