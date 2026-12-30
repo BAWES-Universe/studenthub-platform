@@ -37,6 +37,10 @@ const mutations = [
   ["send the form without the version it showed", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, '<input type="hidden" name="version" value="${esc(l.version)}">', ""],
   ["record without the confirmation", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, 'f.confirm !== "yes" || ', ""],
   ["send the receipt back somewhere other than the draft", "GENERATE_ACCEPT_LATE_HOURS", lateHttp, "const generate = transfer ? `${FINANCE_GENERATE_PATH}/${encodeURIComponent(transfer)}` : FINANCE_GENERATE_PATH;", "const generate = FINANCE_GENERATE_PATH;"],
+  ["offer late hours lines in any currency", "GENERATE_ACCEPT_LATE_HOURS_KWD", late, "\n           AND l.currency_code = $3 AND t.currency_code = $3", "\n           AND $3::text IS NOT NULL"],
+  // decide's currency checks and the insert check's named refusal each refuse the line, so all go.
+  ["settle late hours from a line in any currency", "GENERATE_ACCEPT_LATE_HOURS_KWD", late, "AND t.company_id = $2 AND t.currency_code = $3 AND NOT t.deleted", "AND t.company_id = $2 AND $3::text IS NOT NULL AND NOT t.deleted",
+    [["AND l.person_id = $3 AND l.currency_code = $4 AND l.candidate_total > 0", "AND l.person_id = $3 AND $4::text IS NOT NULL AND l.candidate_total > 0"], ['    ["pay_late_hours_invalid_line", "invalid_line"],\n', ""]]],
   ["refuse a resent late hours form", "GENERATE_ACCEPT_LATE_HOURS", late, "replay.root_id === input.rootId && replay.work_version === input.version", "false"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
@@ -72,7 +76,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 5$/m);
+assert.match(baseline.stdout, /^# pass 6$/m);
 // Harness check: a fixture that fails in setup (its first company insert names a parent that does not exist, so before()
 // throws) fails the named test as a hook failure. That must not count as a kill.
 const control = await mutate(suite, "('P','P legal','root')", "('P','P legal','missing')", () => run("GENERATE_ACCEPT_NORMAL"));
@@ -91,5 +95,5 @@ for (const [name, pattern, file, from, to, also = []] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 5$/m, "the restored suite runs every test");
+assert.match(restored.stdout, /^# pass 6$/m, "the restored suite runs every test");
 process.stdout.write(`${mutations.length}/${mutations.length} finance generate acceptance mutations killed\n`);

@@ -9,15 +9,15 @@ import { createFinanceLateHoursHttp, handleFinanceLateHours, type FinanceLateHou
 const FIN = "f".repeat(43), OTHER = "o".repeat(43), ORIGIN = "https://studenthub.test.invalid";
 const ROOT = "11111111-1111-4111-8111-111111111111", CMD = "22222222-2222-4222-8222-222222222222", DRAFT = "33333333-3333-4333-8333-333333333333";
 const VERSION = `lhv1:${"a".repeat(32)}`;
-const RECORD: LateHoursRecord = { command: CMD, rootId: ROOT, version: VERSION, personId: "amal", personName: "Amal <Synthetic>", kind: "paid", lineId: "L-9", amount: "1.250", reason: null, decidedBy: "fin", decidedAt: "2027-01-05T10:00:00Z" };
-const LATE: LateHours = { claimLineId: "L-1", personId: "amal", personName: "Amal <Synthetic>", contractId: "c-1", period: { start: "2026-11-01", end: "2026-11-30" }, rootId: ROOT, version: VERSION,
+const RECORD: LateHoursRecord = { command: CMD, rootId: ROOT, version: VERSION, personId: "amal", personName: "Amal <Synthetic>", kind: "paid", lineId: "L-9", amount: "1.250", reason: null, currencyCode: "KWD", decidedBy: "fin", decidedAt: "2027-01-05T10:00:00Z" };
+const LATE: LateHours = { claimLineId: "L-1", personId: "amal", personName: "Amal <Synthetic>", contractId: "c-1", period: { start: "2026-11-01", end: "2026-11-30" }, currencyCode: "KWD", rootId: ROOT, version: VERSION,
   session: { id: ROOT, workDate: "2026-11-20", durationSeconds: 5400, status: "approved" }, previous: null };
-const LINE: LateHoursPayingLine = { lineId: "L-9", personId: "amal", transferId: "T-1", period: { start: "2027-01-01", end: "2027-01-31" }, candidateTotal: "2.000", unallocated: "1.500" };
+const LINE: LateHoursPayingLine = { lineId: "L-9", personId: "amal", transferId: "T-1", period: { start: "2027-01-01", end: "2027-01-31" }, currencyCode: "KWD", candidateTotal: "2.000", unallocated: "1.500" };
 
 async function rig(t: TestContext, ports: Partial<FinanceLateHoursPorts> = {}) {
   const calls: string[] = [];
   const base: FinanceLateHoursPorts = {
-    async list(who, company) { calls.push(`list:${who}:${company}`); return who === "fin" && company === "P" ? { late: [LATE, { ...LATE, rootId: "r2", session: null, previous: { ...RECORD, kind: "waived", lineId: null, amount: null, reason: "x" } }], lines: [LINE] } : null; },
+    async list(who, company) { calls.push(`list:${who}:${company}`); return who === "fin" && company === "P" ? { late: [LATE, { ...LATE, rootId: "r2", session: null, previous: { ...RECORD, kind: "waived", lineId: null, amount: null, reason: "x", currencyCode: null } }], lines: [LINE] } : null; },
     async decide(who, company, input) { calls.push(`decide:${who}:${company}:${JSON.stringify(input)}`); return who === "fin" ? { kind: "decided", rootId: input.rootId, disposition: input.kind } : { kind: "refused", code: "not_found" }; },
     async receipt(who, company, command) { calls.push(`receipt:${who}:${company}:${command}`); return who === "fin" && command === CMD ? RECORD : null; },
   };
@@ -50,6 +50,18 @@ test("FINANCE_LATE_HOURS_LIST Finance sees each late entry with a form to record
   for (const query of ["", "?company=", "?company=P&x=1", "?company=P&company=C", "?company=P&transfer=nope", "?company=P&recorded=nope"])
     assert.equal((await x.call(`/finance/generate/late${query}`, FIN)).status, 404, query);
   assert.equal((await x.call("/finance/generate/late/x", FIN)).status, 418, "only the exact path");
+});
+
+test("FINANCE_LATE_HOURS_KWD only KWD lines are offered, and hours claimed in another currency can only be waived", async (t) => {
+  // A line in another currency should never reach the page (the reads keep it out); were one to, it is not offered.
+  const usdLine = { ...LINE, lineId: "L-USD", currencyCode: "USD" } as unknown as LateHoursPayingLine;
+  const x = await rig(t, { list: async () => ({ late: [LATE, { ...LATE, rootId: "r-usd", personId: "badr", personName: "Badr", currencyCode: "USD" }], lines: [LINE, usdLine, { ...LINE, personId: "badr", lineId: "L-B" }] }) });
+  const html = await (await x.call("/finance/generate/late?company=P", FIN, undefined, { accept: "text/html" })).text();
+  assert.ok(html.includes(`<option value="L-9">`) && html.includes("line pays 2.000 KWD, 1.500 KWD not yet allocated"));
+  assert.ok(!html.includes("L-USD") && !html.includes(" USD,"), "the USD line is not offered");
+  const badr = html.slice(html.indexOf("Badr:"));
+  assert.ok(badr.includes("These hours were claimed on a USD transfer. Late hours are paid in KWD only, so they can only be waived here."));
+  assert.ok(!badr.includes('value="paid"') && !badr.includes("L-B") && badr.includes('name="kind" value="waived" required'), "no paid option, not even from a KWD line");
 });
 
 test("FINANCE_LATE_HOURS_DECIDE a confirmed form records paid or waived and opens the receipt; bad forms and cross-site posts reach no store", async (t) => {

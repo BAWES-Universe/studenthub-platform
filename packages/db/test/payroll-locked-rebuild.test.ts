@@ -499,3 +499,55 @@ test("F2_LOCKED_PG a late hours decision that waits on its paying line meets wha
  await assert.rejects(commitGeneration(moved,w.command(dec,await w.preview(dec))),/generation_work_changed/);
  assert.deepEqual(await w.lines(dec),[]);assert.equal(await w.claims([b.id]),0);
 });
+
+test("F2_LOCKED_PG late hours are paid in KWD only: a line or a claim in another currency is never offered or accepted, and the hold and allocations stay",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.000",company:"2.000"});await a.work("2026-11-03",3600);
+ const nov=await w.transfer();assert.equal((await commitGeneration(w.generation(),w.command(nov,await w.preview(nov)))).kind,"committed");
+ const claim=(await pool.query("SELECT line_id FROM pay_generation_claims WHERE transfer_id=$1",[nov])).rows[0].line_id as string;
+ const late=await a.work("2026-11-20",3600);
+ // A standing USD line for the same person and company, on a USD transfer.
+ const usdTransfer=randomUUID(),usdLine=randomUUID();
+ await w.writer.create(w.actor,{id:usdTransfer,companyId:w.company,periodStart:"2027-01-01",periodEnd:"2027-01-31",currencyCode:"USD"});
+ await w.writer.appendLines(w.actor,usdTransfer,0,[{id:usdLine,personId:a.id,storeId:w.store,currencyCode:"USD",candidateTotal:"5.000",companyTotal:"6.000",note:"synthetic USD line",calculation:{source:"manual"}}]);
+ const finance=new PostgresLateHoursDispositions(pool,w.policy);
+ const entry=(await finance.list(w.actor,w.company))!.find(l=>l.rootId===late)!;
+ assert.equal(entry.currencyCode,"KWD");
+ assert.deepEqual(await finance.payingLines(w.actor,w.company,[a.id]),[],"the USD line is not offered");
+ const dec=await w.transfer({start:"2026-12-01",end:"2026-12-31"});
+ const holds=async()=>(await w.preview(dec)).blocked.map(b=>b.reason);
+ assert.deepEqual(await holds(),["late_hours_after_generation"]);
+ assert.deepEqual(await finance.decide(w.actor,w.company,{rootId:late,version:entry.version,command:randomUUID(),kind:"paid",lineId:usdLine,amount:"1.000"}),{kind:"refused",code:"invalid_line"});
+ // The database refuses it too, however it is written.
+ await assert.rejects(pool.query("INSERT INTO pay_late_hours_dispositions(command_id,root_id,work_version,claim_line_id,kind,paid_line_id,amount,decided_by) VALUES($1,$2,$3,$4,'paid',$5,'1.000',$6)",
+  [randomUUID(),late,entry.version,claim,usdLine,w.actor]),/paid in KWD/);
+ assert.equal(Number((await pool.query("SELECT count(*) FROM pay_late_hours_dispositions WHERE root_id=$1 OR paid_line_id=$2",[late,usdLine])).rows[0].count),0,"nothing allocated");
+ assert.deepEqual(await holds(),["late_hours_after_generation"],"still held");
+ // A late hour behind a USD claim (a company whose November was generated in USD): listed in its currency, never paid
+ // from a KWD line, so it holds until Finance waives it.
+ const u=await world(),b=await u.person({candidate:"1.000",company:"2.000",currency:u.usd});await b.work("2026-11-04",3600);
+ const usdNov=randomUUID();await u.writer.create(u.actor,{id:usdNov,companyId:u.company,periodStart:NOV.start,periodEnd:NOV.end,currencyCode:"USD"});
+ assert.equal((await commitGeneration(u.generation(),u.command(usdNov,await u.preview(usdNov)))).kind,"committed");
+ const usdClaim=(await pool.query("SELECT line_id FROM pay_generation_claims WHERE transfer_id=$1",[usdNov])).rows[0].line_id as string;
+ const usdLate=await b.work("2026-11-21",3600);
+ const kwdTransfer=await u.transfer({start:"2027-02-01",end:"2027-02-28"}),kwdLine=randomUUID();
+ await u.writer.appendLines(u.actor,kwdTransfer,0,[{id:kwdLine,personId:b.id,storeId:u.store,currencyCode:"KWD",candidateTotal:"5.000",companyTotal:"6.000",note:"synthetic KWD line",calculation:{source:"manual"}}]);
+ const usdFinance=new PostgresLateHoursDispositions(pool,u.policy);
+ const usdEntry=(await usdFinance.list(u.actor,u.company))!.find(l=>l.rootId===usdLate)!;
+ assert.equal(usdEntry.currencyCode,"USD");
+ assert.deepEqual(await usdFinance.decide(u.actor,u.company,{rootId:usdLate,version:usdEntry.version,command:randomUUID(),kind:"paid",lineId:kwdLine,amount:"1.000"}),{kind:"refused",code:"invalid_line"});
+ await assert.rejects(pool.query("INSERT INTO pay_late_hours_dispositions(command_id,root_id,work_version,claim_line_id,kind,paid_line_id,amount,decided_by) VALUES($1,$2,$3,$4,'paid',$5,'1.000',$6)",
+  [randomUUID(),usdLate,usdEntry.version,usdClaim,kwdLine,u.actor]),/paid in KWD/);
+ assert.equal(Number((await pool.query("SELECT count(*) FROM pay_late_hours_dispositions WHERE paid_line_id=$1",[kwdLine])).rows[0].count),0);
+ const usdDec=randomUUID();await u.writer.create(u.actor,{id:usdDec,companyId:u.company,periodStart:"2026-12-01",periodEnd:"2026-12-31",currencyCode:"USD"});
+ assert.deepEqual((await u.preview(usdDec)).blocked.map(x=>x.reason),["late_hours_after_generation"],"still held");
+ assert.equal((await usdFinance.decide(u.actor,u.company,{rootId:usdLate,version:usdEntry.version,command:randomUUID(),kind:"waived",reason:"synthetic: paid outside StudentHub"})).kind,"decided");
+ assert.deepEqual((await u.preview(usdDec)).blocked,[]);
+ // In KWD both ways it goes through.
+ const febTransfer=await w.transfer({start:"2027-02-01",end:"2027-02-28"}),kwdOwn=randomUUID();await w.writer.appendLines(w.actor,febTransfer,0,[{id:kwdOwn,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic KWD line",calculation:{source:"manual"}}]);
+ assert.deepEqual((await finance.payingLines(w.actor,w.company,[a.id]))!.map(l=>[l.lineId,l.currencyCode]),[[kwdOwn,"KWD"]]);
+ const paidCommand=randomUUID();
+ assert.equal((await finance.decide(w.actor,w.company,{rootId:late,version:entry.version,command:paidCommand,kind:"paid",lineId:kwdOwn,amount:"1.000"})).kind,"decided");
+ assert.deepEqual(((r)=>[r?.amount,r?.currencyCode])(await finance.receipt(w.actor,w.company,paidCommand)),["1.000","KWD"],"the receipt names the currency it was paid in");
+ assert.deepEqual(await holds(),[]);
+});

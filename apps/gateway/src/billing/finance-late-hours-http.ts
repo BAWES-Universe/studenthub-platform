@@ -98,14 +98,18 @@ function decisionOf(text: string | undefined, type: string | undefined): { compa
 }
 const length = (seconds: number | null) => seconds === null ? "still running" : `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 const who = (l: { personName: string | null; personId: string }) => l.personName ?? l.personId;
+/** Late hours are paid in KWD only, from a KWD line for a KWD claim (0563); nothing is converted. */
+const PAID_IN = "KWD";
 function earlier(r: LateHoursRecord): string {
-  return r.kind === "paid" ? `paid ${r.amount} KWD from line ${r.lineId}` : `waived: ${r.reason}`;
+  return r.kind === "paid" ? `paid ${r.amount} ${r.currencyCode ?? ""} from line ${r.lineId}` : `waived: ${r.reason}`;
 }
 function entryHtml(companyId: string, transfer: string | undefined, l: LateHours, lines: readonly LateHoursPayingLine[]): string {
   const id = `late-${l.rootId}`;
   const session = l.session ? `${esc(l.session.workDate)}, ${esc(length(l.session.durationSeconds))}, ${esc(l.session.status)}` : "removed from Work";
-  const options = lines.filter((p) => p.personId === l.personId).map((p) =>
-    `<option value="${esc(p.lineId)}">${esc(p.period.start)} to ${esc(p.period.end)} transfer: line pays ${esc(p.candidateTotal)} KWD, ${esc(p.unallocated)} KWD not yet allocated</option>`).join("");
+  // Only KWD lines, and only for hours claimed in KWD: no amount is converted.
+  const payable = l.currencyCode === PAID_IN;
+  const options = payable ? lines.filter((p) => p.personId === l.personId && p.currencyCode === PAID_IN).map((p) =>
+    `<option value="${esc(p.lineId)}">${esc(p.period.start)} to ${esc(p.period.end)} transfer: line pays ${esc(p.candidateTotal)} ${esc(p.currencyCode)}, ${esc(p.unallocated)} ${esc(p.currencyCode)} not yet allocated</option>`).join("") : "";
   return `<section aria-labelledby="${id}"><h2 id="${id}">${esc(who(l))}: ${esc(l.period.start)} to ${esc(l.period.end)}</h2>`
     + `<p>Session now: ${session}.</p>`
     + (l.previous ? `<p role="note">Changed since it was recorded as ${esc(earlier(l.previous))} (${esc(l.previous.decidedAt.slice(0, 10))}). Record it again for the hours as they are now.</p>` : "")
@@ -114,10 +118,11 @@ function entryHtml(companyId: string, transfer: string | undefined, l: LateHours
     + `<input type="hidden" name="version" value="${esc(l.version)}"><input type="hidden" name="command" value="${randomUUID()}">`
     + (transfer ? `<input type="hidden" name="transfer" value="${esc(transfer)}">` : "")
     + `<fieldset><legend>What became of these hours</legend>`
-    + `<p><label><input type="radio" name="kind" value="paid" required> Paid by a line Finance added</label></p>`
-    + (options ? `<p><label>Line <select name="line"><option value="">Choose a line</option>${options}</select></label> <label>Amount (KWD) <input name="amount" inputmode="decimal" pattern="[0-9]+(\\.[0-9]{1,3})?"></label></p>`
-      : `<p>No line Finance added pays this person yet. Add one to a transfer of this company first.</p>`)
-    + `<p><label><input type="radio" name="kind" value="waived"> Waived</label> <label>Reason <textarea name="reason" maxlength="500"></textarea></label></p>`
+    + (!payable ? `<p role="note">These hours were claimed on a ${esc(l.currencyCode)} transfer. Late hours are paid in ${PAID_IN} only, so they can only be waived here.</p>`
+      : `<p><label><input type="radio" name="kind" value="paid" required> Paid by a ${PAID_IN} line Finance added</label></p>`
+        + (options ? `<p><label>Line <select name="line"><option value="">Choose a line</option>${options}</select></label> <label>Amount (${PAID_IN}) <input name="amount" inputmode="decimal" pattern="[0-9]+(\\.[0-9]{1,3})?"></label></p>`
+          : `<p>No ${PAID_IN} line Finance added pays this person yet. Add one to a ${PAID_IN} transfer of this company first.</p>`))
+    + `<p><label><input type="radio" name="kind" value="waived"${payable ? "" : " required"}> Waived</label> <label>Reason <textarea name="reason" maxlength="500"></textarea></label></p>`
     + `</fieldset><p><label><input type="checkbox" name="confirm" value="yes" required> I checked these hours and this decision.</label></p>`
     + `<p><button>Record</button></p></form></section>`;
 }
