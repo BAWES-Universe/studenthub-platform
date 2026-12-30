@@ -592,7 +592,7 @@ const TITLES: Record<string, string> = {
   LINK_CHURN_PROMOTE_UNLINK: "EXPOSURE: P keeps C's phone, handle and civil ID; nothing is reported, every run ends ok.",
   LINK_CHURN_PROMOTE_MIDRUN: "Safe: the promotion rechecks the link under FOR SHARE and skips P as notLinked; P2, linked meanwhile, is promoted later in the same walk.",
   LINK_CHURN_DOCPROMOTE_RELINK: "P keeps its promoted copy of C's photo, now reported as moved; P2's pair is held as promotedElsewhere, so no second person gets the file; exit 3 on every rerun.",
-  LINK_CHURN_DOCPROMOTE_UNLINK: "EXPOSURE: P keeps C's photo; nothing is reported, every run ends ok.",
+  LINK_CHURN_DOCPROMOTE_UNLINK: "P keeps its promoted copy of C's photo, now reported as unlinked (the candidate is linked to nobody); exit 3 on every rerun.",
   LINK_CHURN_DOCPROMOTE_MIDRUN: "Safe: the promotion rechecks the link and holds P as notLinked (exit 3); P2 is promoted later in the same walk and the rerun ends ok.",
 };
 /** What each case does today, pinned whole. */
@@ -709,9 +709,9 @@ const PINS: Record<string, Pinned> = {
     changed: [],
   },
   LINK_CHURN_DOCPROMOTE_UNLINK: {
-    exits: [[0, "ok"], [0, "ok"], [0, "ok"]],
-    second: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false},
-    third: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false},
+    exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
+    second: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false, "sincePromoted": {"unlinked": 1}},
+    third: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false, "sincePromoted": {"unlinked": 1}},
     before: {"profiles": [], "civil": [], "contactPromotions": [], "docPromotions": ["B|personal-photo|970000000001|promoted", "P|personal-photo|970000000000|promoted"], "slots": ["B|personal-photo|active", "P|personal-photo|active"]},
     after: {"profiles": [], "civil": [], "contactPromotions": [], "docPromotions": ["B|personal-photo|970000000001|promoted", "P|personal-photo|970000000000|promoted"], "slots": ["B|personal-photo|active", "P|personal-photo|active"]},
     changed: [],

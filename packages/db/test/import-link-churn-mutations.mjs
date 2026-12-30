@@ -85,6 +85,14 @@ const mutations = [
   // held as promotedElsewhere (documents).
   ["contact pending excludes a candidate promoted to anyone", AFTER, J("PROMOTE", "RELINK"), contacts,
     [["WHERE p.principal_id = l.principal_id)", "WHERE p.legacy_candidate_id = l.legacy_candidate_id)"]]],
+  // docpromote reports a promoted copy whose candidate is linked to nobody now (M-7 dispositions v2, A2), and it blocks.
+  ["an unlinked candidate's promoted copy is not reported", "the rerun's counts", J("DOCPROMOTE", "UNLINK"), cli,
+    [["                unlinked.push({ legacyId: p.legacyId, kind: p.kind });\n", ""]]],
+  ["an unlinked candidate's promoted copy is reported but does not block", EXITS, J("DOCPROMOTE", "UNLINK"), cli,
+    [["changed.length + gone.length + moved.length + unlinked.length === 0", "changed.length + gone.length + moved.length === 0"]]],
+  ["the promoted documents are read only where their candidate is still linked", "the rerun's counts", J("DOCPROMOTE", "UNLINK"), cli,
+    [["FROM legacy_document_promotions p LEFT JOIN legacy_account_links l ON l.legacy_candidate_id = p.legacy_candidate_id",
+      "FROM legacy_document_promotions p JOIN legacy_account_links l ON l.legacy_candidate_id = p.legacy_candidate_id"]]],
   ["document pending excludes a candidate's kind promoted to anyone", "the rerun's counts", J("DOCPROMOTE", "RELINK"), cli,
     [["WHERE p.principal_id = l.principal_id AND p.kind = d.kind)", "WHERE p.legacy_candidate_id = d.legacy_candidate_id AND p.kind = d.kind)"]]],
   // recruit reads its people map FOR SHARE and holds that transaction until the run ends, so a relink waits for the run;
