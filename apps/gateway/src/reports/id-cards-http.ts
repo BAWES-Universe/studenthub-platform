@@ -290,7 +290,7 @@ export async function handleIdCards(req: IncomingMessage, res: ServerResponse, s
   if (path.startsWith(ID_CARD_VERIFY_PATH)) return verifyPage(req, res, service, path);
   const signedIn = async () => { const s = cookie(req.headers.cookie); return s ? authorize(s).catch(() => undefined) : undefined; };
   if (await handleCertificates(req, res, service?.certificates, path, signedIn, viewer => service!.isStaff(viewer), languageOf)) return true;
-  if (await handleCandidateStatistics(req, res, service?.candidateStatistics, path, signedIn)) return true;
+  if (await handleCandidateStatistics(req, res, service?.candidateStatistics, path, signedIn, languageOf)) return true;
   if (await handleStatistics(req, res, service?.statistics, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (await handleCampaigns(req, res, service?.campaigns, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (await handleWebhooks(req, res, service?.webhooks, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
