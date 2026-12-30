@@ -187,7 +187,8 @@ export class PostgresLoginStore {
        RETURNING id, person_id, upstream_session_ref,
                  extract(epoch FROM last_checked_at)::text AS last_checked_at,
                  extract(epoch FROM last_confirmed_at)::text AS last_confirmed_at,
-              extract(epoch FROM last_settled_at)::text AS last_settled_at`,
+              extract(epoch FROM last_settled_at)::text AS last_settled_at,
+              extract(epoch FROM auth_time)::text AS auth_time`,
       [storedToken(id)],
     );
     const row = rows[0];

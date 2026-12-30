@@ -981,6 +981,54 @@ test("OFFERS_RESTART kill inside access step, replay then race a withdrawal", as
   } finally { lock.release(true); }
 });
 
+test("OFFERS_SIGNOFF_RACE a sign-off waits for an uncommitted member decision and then names the replaced one only to be refused; a sign-in that ages past five minutes while waiting is asked to sign in again", async (t) => {
+  const h = await fixture(t), { db, sql, recorders: [a, b] } = h;
+  const operator = db.operator;
+  const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const latestD1 = async () => (await sql("SELECT max(revision)::text AS r FROM legacy_access_decisions WHERE decision='D1'"))[0]!.r as string;
+  // The decision row an authorization allows, as a session past the CLI would write it.
+  const rowFor = async (token: string) => (await sql(`SELECT id::text AS id, principal_id, decision, value, desk_url, linear_id, member_revision::text AS member_revision
+    FROM legacy_access_decision_authorizations WHERE token_hash=encode(sha256($1::bytea),'hex')`, token))[0]!;
+  const insert = `INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,member_revision,recorded_by,authorization_id) VALUES ($1,$2,$3,$4,$5,$6,$7)`;
+  const args = (r: Record<string, unknown>) => [r.decision, r.value, r.desk_url, r.linear_id, r.member_revision, r.principal_id, r.id];
+  assert.equal((await h.once("accessdecision", decisionEnv("D1", "recruiter/self", await authorizeDecision(db.pool, a, operator, "D1", "recruiter/self")))).exit, 0);
+  const signoff = await rowFor(await authorizeDecision(db.pool, b, operator, "D3", "recruiter/self", await latestD1()));
+  // A second D1, inserted and not yet committed, then B's sign-off of the first written straight to the table.
+  const next = await rowFor(await authorizeDecision(db.pool, a, operator, "D1", "recruiter/self"));
+  const member = await db.pool.connect();
+  let racing: Promise<string> | undefined;
+  try {
+    await member.query("BEGIN");
+    await member.query(insert, args(next));
+    racing = db.pool.query(insert, args(signoff)).then(() => "recorded", (e: Error) => e.message);
+    let waiting = false;
+    for (let i = 0; i < 50 && !waiting; i++) {
+      await sleep(50);
+      waiting = (await sql(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
+        AND query LIKE 'INSERT INTO legacy_access_decisions%'`))[0]!.n === 1;
+    }
+    assert.ok(waiting, "the sign-off waits for the uncommitted member decision");
+    await member.query("COMMIT");
+  } finally { member.release(); }
+  assert.match(await racing!, /must name the latest member decision/, "and is then refused: it names a replaced member decision");
+  assert.deepEqual((await sql("SELECT decision FROM legacy_access_decisions ORDER BY revision")).map((r) => r.decision), ["D1", "D1"], "no sign-off is recorded");
+
+  // A sign-in fresh when the issue starts but past five minutes once the lock is free: reauthStale, never a CHECK error.
+  const before = (await sql("SELECT count(*)::int AS n FROM legacy_access_decision_authorizations"))[0]!.n;
+  const holder = await db.pool.connect();
+  let issuing: Promise<unknown> | undefined;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("LOCK TABLE legacy_access_decisions IN SHARE ROW EXCLUSIVE MODE");
+    issuing = issueDecisionAuthorization(db.pool, { principalId: b, authTime: Math.floor(Date.now() / 1000) - 298, operatorOrgId: operator,
+      decision: "D3", value: "recruiter/self", memberRevision: await latestD1(), deskUrl: DESK_URL, linearId: LINEAR_ID }).catch((e: Error) => ({ thrown: e.message }));
+    await sleep(3500);
+    await holder.query("COMMIT");
+  } finally { holder.release(); }
+  assert.deepEqual(await issuing, { kind: "refused", code: "reauthStale" }, "a sign-in that aged out while waiting is asked to sign in again");
+  assert.equal((await sql("SELECT count(*)::int AS n FROM legacy_access_decision_authorizations"))[0]!.n, before, "and nothing is issued");
+});
+
 test("OFFERS_DESK_SUCCESSOR a decision backed by a comment on issue #1293 is issued, authorized and recorded end to end; #393 stays valid; no other link is accepted", async (t) => {
   const h = await fixture(t), { db, sql, recorders: [a] } = h;
   const operator = db.operator;
