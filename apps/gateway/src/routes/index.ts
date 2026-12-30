@@ -52,7 +52,14 @@ const listExportsRoute: GatewayRoute = { name: "list-exports", handle: (ctx) => 
 const idCardsRoute: GatewayRoute = { name: "id-cards", handle: (ctx) => handleIdCards(ctx.request, ctx.response,
   ctx.login?.staffMessages?.idCards, ctx.login?.web?.origin, async (session) => { if (!ctx.login) return undefined;
     const result = await ctx.login.profile({ sessionId: session });
-    return result.status === 200 && typeof result.body?.personId === "string" ? result.body.personId : undefined; }) };
+    return result.status === 200 && typeof result.body?.personId === "string" ? result.body.personId : undefined; },
+  // The person's own card and certificate pages follow their language choice, read from their profile.
+  async (personId) => {
+    if (!ctx.login?.web) return "en";
+    const own = await ctx.login.web.profiles.readOwn({ requesterPrincipalId: personId, targetPersonId: personId });
+    const field = own.kind === "found" ? own.profile.fields.language : undefined;
+    return field?.state === "available" && field.value === "ar" ? "ar" : "en";
+  }) };
 const areaRoute: GatewayRoute = { name: "area", handle: (ctx) => handleArea(ctx.request, ctx.response, ctx.login?.area) };
 
 import { workRoute } from "./work.js";
