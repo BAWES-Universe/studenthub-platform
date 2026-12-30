@@ -439,7 +439,7 @@ export interface DocPromotionCounts {
    * id (legacy moved it to someone else; that promotion is held as `promotedElsewhere`). Counts only, read once the walk
    * ended; the private report names them. The promoted copy is kept.
    */
-  readonly sincePromoted?: { readonly changed: number; readonly gone: number; readonly moved: number };
+  readonly sincePromoted?: { readonly changed: number; readonly gone: number; readonly moved: number; readonly unlinked: number };
 }
 
 export interface DocCopyCounts {
@@ -3108,6 +3108,9 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   // `own` marks a copy whose candidate was relinked (its bytes unchanged, or its slot now holding other bytes): its
   // destination is its own legacy id alone, never the digest's other selections.
   const moved: { legacyId: string; kind: string; sha256: string; own?: true }[] = [];
+  // A promoted copy whose candidate has no current link at all: the person keeps a document of a candidate no longer
+  // theirs. Reported apart from what happened to the file itself (M-7 dispositions v2, A2); it blocks like the others.
+  const unlinked: { legacyId: string; kind: string }[] = [];
   if (ended && !bounded) {
     let promoted: Awaited<ReturnType<WriteTarget["promotedDocuments"]>>;
     try { promoted = await target.promotedDocuments(); } catch { bind(base, counts()); return fail(target.lost() ? "m4.writerLost" : "m4.promotedRead"); }
@@ -3119,6 +3122,7 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       // The candidate is linked to another person now. Their own slot may already be filled, so no pair of theirs is pending
       // and nothing was held: the earlier copy is still reported (a swap of two candidates' links reports both).
       const relinked = p.linkedTo != null && p.linkedTo !== p.principalId;
+      if (p.linkedTo === null) unlinked.push({ legacyId: p.legacyId, kind: p.kind });
       if (!now && selectedElsewhere) moved.push({ legacyId: p.legacyId, kind: p.kind, sha256: p.sha256 });
       // The same legacy id and file, held for another person or linked to another person: legacy relinked its candidate.
       // A relink's destination is that candidate alone, kept apart from any other legacy id that selects the same digest.
@@ -3134,7 +3138,7 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
       }
     }
     const order = (a: { legacyId: string; kind: string }, b: { legacyId: string; kind: string }) => (a.legacyId.length - b.legacyId.length || (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0)) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0);
-    changed.sort(order); gone.sort(order); moved.sort(order);
+    changed.sort(order); gone.sort(order); moved.sort(order); unlinked.sort(order);
   }
   const byId = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
   const groupOf = new Map<string, number>(), movedTo: string[][] = [];
@@ -3146,13 +3150,13 @@ async function docPromote(deps: CliDeps, revision: string, publish: (status: M4R
   });
   if (!await target.stillHeld()) { bind(base, counts()); return fail("m4.writerLost"); }
   const walked = counts();
-  const result: DocPromotionCounts = ended && !bounded ? { ...walked, sincePromoted: { changed: changed.length, gone: gone.length, moved: moved.length } } : walked;
-  const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";
+  const result: DocPromotionCounts = ended && !bounded ? { ...walked, sincePromoted: { changed: changed.length, gone: gone.length, moved: moved.length, unlinked: unlinked.length } } : walked;
+  const status = result.complete && changed.length + gone.length + moved.length + unlinked.length === 0 ? "ok" : "incomplete";
   bind(base, result);
-  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "docpromote", at: deps.now().toISOString(), ...base, ...result, sincePromoted: { changed, gone, moved: movedRows, movedTo } });
+  writeWhole(reportPath, { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "docpromote", at: deps.now().toISOString(), ...base, ...result, sincePromoted: { changed, gone, moved: movedRows, movedTo, unlinked } });
   publish(status);
   deps.log(`docpromote selected=${result.selected} handled=${result.handled} ${DOC_PROMOTION_RULES.map((r) => `${r}=${rules[r]}`).join(" ")} bounded=${bounded}`);
-  deps.log(`docpromote sincePromoted changed=${changed.length} gone=${gone.length} moved=${moved.length}`);
+  deps.log(`docpromote sincePromoted changed=${changed.length} gone=${gone.length} moved=${moved.length} unlinked=${unlinked.length}`);
   deps.log(`m4 docpromote ${status} invocation=${env.M4_INVOCATION} accepted=${accepted} generation=${generation} staged=${expected}`);
   return status === "ok" ? 0 : 3;
 }
