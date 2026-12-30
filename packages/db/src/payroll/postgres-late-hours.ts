@@ -31,6 +31,8 @@ export interface LateHours {
 export interface LateHoursRecord {
   readonly command: string; readonly rootId: string; readonly version: string; readonly personId: string; readonly personName: string | null;
   readonly kind: "paid" | "waived"; readonly lineId: string | null; readonly amount: string | null; readonly reason: string | null;
+  /** The paying line's currency (always KWD, which 0563 enforces); null when waived. */
+  readonly currencyCode: string | null;
   readonly decidedBy: string; readonly decidedAt: string;
 }
 /** A line Finance added for a person at the company, and how much of it is not yet allocated to late hours. */
@@ -91,7 +93,7 @@ export async function lateHoursOf(client: Pick<pg.PoolClient, "query">, companyI
         SELECT jsonb_build_object('id', s.id, 'work_date', to_char(s.work_date,'YYYY-MM-DD'), 'duration_seconds', s.duration_seconds, 'status', s.status)
         FROM chain JOIN work_sessions s ON s.id = chain.id WHERE s.deleted_at IS NULL AND work_session_in_force(s.id)) AS session,
        (SELECT jsonb_build_object('command', d.command_id, 'root', d.root_id, 'version', d.work_version, 'person', l.person_id, 'name', (SELECT p.display_name FROM principals p WHERE p.id = l.person_id), 'kind', d.kind,
-          'line', d.paid_line_id, 'amount', d.amount::text, 'reason', d.reason, 'by', d.decided_by, 'at', d.decided_at)
+          'line', d.paid_line_id, 'amount', d.amount::text, 'currency', (SELECT pl.currency_code FROM pay_transfer_lines pl WHERE pl.id = d.paid_line_id), 'reason', d.reason, 'by', d.decided_by, 'at', d.decided_at)
         FROM pay_late_hours_dispositions d WHERE d.root_id = l.root_id::text ORDER BY d.decided_at DESC, d.command_id LIMIT 1) AS previous
      FROM lineages l
      WHERE NOT EXISTS (SELECT 1 FROM pay_late_hours_dispositions d WHERE d.root_id = l.root_id::text AND d.work_version = l.version)
@@ -106,7 +108,7 @@ export async function lateHoursOf(client: Pick<pg.PoolClient, "query">, companyI
     previous: r.previous ? record(r.previous) : null }));
 }
 const record = (r: Record<string, string>): LateHoursRecord => Object.freeze({ command: r.command!, rootId: r.root!, version: r.version!, personId: r.person!, personName: r.name ?? null,
-  kind: r.kind as "paid" | "waived", lineId: r.line ?? null, amount: r.amount ?? null, reason: r.reason ?? null, decidedBy: r.by!, decidedAt: r.at! });
+  kind: r.kind as "paid" | "waived", lineId: r.line ?? null, amount: r.amount ?? null, reason: r.reason ?? null, currencyCode: r.currency ?? null, decidedBy: r.by!, decidedAt: r.at! });
 
 /** Finance's list of a company's late hours and its record of what became of each, under the A-18 write rule. */
 /** The insert check's named refusals (migration 0563), each the refusal decide gives when it checked the same thing first. */
@@ -151,7 +153,7 @@ export class PostgresLateHoursDispositions {
       if (!await this.#policy(c, actorId, companyId)) return null;
       const { rows } = await c.query<{ r: Record<string, string> }>(
         `SELECT jsonb_build_object('command', d.command_id, 'root', d.root_id, 'version', d.work_version, 'person', g.person_id, 'name', (SELECT p.display_name FROM principals p WHERE p.id = g.person_id), 'kind', d.kind,
-           'line', d.paid_line_id, 'amount', d.amount::text, 'reason', d.reason, 'by', d.decided_by, 'at', d.decided_at) AS r
+           'line', d.paid_line_id, 'amount', d.amount::text, 'currency', (SELECT pl.currency_code FROM pay_transfer_lines pl WHERE pl.id = d.paid_line_id), 'reason', d.reason, 'by', d.decided_by, 'at', d.decided_at) AS r
          FROM pay_late_hours_dispositions d JOIN pay_generation_claims g ON g.line_id = d.claim_line_id JOIN pay_transfers t ON t.id = g.transfer_id
          WHERE d.command_id = $1 AND d.decided_by = $2 AND t.company_id = $3`, [command, actorId, companyId]);
       return rows[0] ? record(rows[0].r) : null;
