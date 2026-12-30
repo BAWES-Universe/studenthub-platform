@@ -93,6 +93,15 @@ test("FINANCE_GENERATE_NOT_DRAFT a preview of a transfer locked or cancelled sin
   assert.ok((await page.text()).includes(`<a href="/finance/transfers/${ID}">The transfer</a>`));
   const broken = await rig(t, { preview: async () => { throw new Error("generation_contract_unavailable"); } });
   assert.equal((await broken.call(`/finance/generate/${ID}`, FIN)).status, 503);
+  // A commit refused because the work changed, then the transfer locked before the fresh preview: the same 409.
+  const raced = await rig(t, { commit: async () => { throw new Error("generation_snapshot_changed"); }, preview: async () => { throw new Error("generation_transfer_not_draft"); } });
+  const posted = await raced.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`);
+  assert.deepEqual([posted.status, await posted.json()], [409, { error: "not_draft" }]);
+  const postedPage = await raced.call(`/finance/generate/${ID}`, FIN, "text/html", "POST", `key=${KEY}&revision=${REV}&version=0`);
+  assert.equal(postedPage.status, 409);
+  assert.ok((await postedPage.text()).includes(`<a href="/finance/transfers/${ID}">The transfer</a>`));
+  const failing = await rig(t, { commit: async () => { throw new Error("generation_snapshot_changed"); }, preview: async () => { throw new Error("generation_contract_unavailable"); } });
+  assert.equal((await failing.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`)).status, 503);
 });
 
 test("FINANCE_GENERATE_COMMIT adding sends the preview's version, key and revision, then opens the transfer; a refusal writes nothing and shows the fresh preview", async (t) => {

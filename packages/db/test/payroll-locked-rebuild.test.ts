@@ -217,11 +217,15 @@ test("F2_LOCKED_PG every unsafe case stays blocked or refused and nothing is wri
  const w4=await world(),usd=await w4.person({candidate:"1.000",company:"2.000",currency:w4.usd});await usd.work("2026-11-09",3600);
  const ended=await w4.person({candidate:"1.000",company:"2.000"});await ended.work("2026-11-10",3600);
  const fine=await w4.person({candidate:"1.000",company:"2.000"});await fine.work("2026-11-11",3600);
+ const salaried=await w4.person({candidate:"1.000",company:"2.000"});await salaried.work("2026-11-12",3600);
  await pool.query("UPDATE pay_contracts SET end_date='2026-10-31' WHERE id=$1",[ended.contract]);
+ // A salary contract with hours recorded against it isn't valued by Generate either: it is added by hand.
+ await pool.query("UPDATE pay_contracts SET pay_model='monthly_salary',candidate_hourly_rate=NULL,company_hourly_rate=NULL,candidate_total='300.000',company_total='350.000',salary_day=25 WHERE id=$1",[salaried.contract]);
  const w4t=await w4.transfer(),held=await w4.preview(w4t);
  assert.deepEqual(held.blocked.filter(b=>b.reason.startsWith("contract_")).sort((a,b)=>a.reason.localeCompare(b.reason)),[
   {key:JSON.stringify([usd.id,usd.contract,NOV.start,NOV.end]),reason:"contract_currency_mismatch"},
-  {key:JSON.stringify([ended.id,ended.contract,NOV.start,NOV.end]),reason:"contract_not_applicable"}]);
+  {key:JSON.stringify([ended.id,ended.contract,NOV.start,NOV.end]),reason:"contract_not_applicable"},
+  {key:JSON.stringify([salaried.id,salaried.contract,NOV.start,NOV.end]),reason:"contract_not_hourly"}]);
  assert.deepEqual(held.lines.map(l=>l.personId),[fine.id],"the others' lines still show");
  await assert.rejects(commitGeneration(w4.generation(),w4.command(w4t,held)),/generation_not_ready/);assert.equal((await w4.lines(w4t)).length,0);
 
