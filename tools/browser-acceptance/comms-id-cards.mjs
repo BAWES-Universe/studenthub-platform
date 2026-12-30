@@ -29,10 +29,10 @@ const TAG = `ic${randomUUID().slice(0, 8)}`;
 const WORD = `w${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
 const ID_CARDS = "/workspace/id-cards", OWN_CARD = "/profile/id-card", OWN_CERTS = "/profile/certificates", STAFF_CERTS = "/workspace/certificates";
 const COMPANY = "Al Sultan General Trading Company", STORE = "The Avenues, Phase Four", OLD_STORE = "Marina Mall, Salmiya";
-const LAYOUTS = ["id-cards-needs", "id-cards-issued", "own-card", "own-certificates", "own-certificate", "staff-certificates", "staff-certificate", "arabic-own-card", "arabic-own-certificates", "arabic-own-certificate"];
+const LAYOUTS = ["id-cards-needs", "id-cards-issued", "own-card", "own-certificates", "own-certificate", "staff-certificates", "staff-certificate", "arabic-own-card", "arabic-own-certificates", "arabic-own-certificate", "arabic-own-statistics"];
 const names = [
   ...[390, 1280].flatMap((width) => LAYOUTS.map((label) => `${label}-layout-${width}`)),
-  "issue-batch", "issue-keyboard", "own-card", "own-certificates-to-detail", "staff-certificates-to-detail", "refused-not-found", "arabic-own-certificates-to-detail",
+  "issue-batch", "issue-keyboard", "own-card", "own-certificates-to-detail", "staff-certificates-to-detail", "refused-not-found", "arabic-own-certificates-to-detail", "arabic-own-statistics",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -366,6 +366,7 @@ try {
   await layouts("arabic-own-card", alia, OWN_CARD, "بطاقتك التعريفية");
   await layouts("arabic-own-certificates", alia, OWN_CERTS, "شهادات الخبرة");
   await layouts("arabic-own-certificate", alia, `${OWN_CERTS}/${aliaOld}`, "شهادة خبرة");
+  await layouts("arabic-own-statistics", alia, "/profile/statistics", "إحصاءاتك");
 
   await run("arabic-own-certificates-to-detail", async () => {
     const { page } = await visit(await open(alia, 390), OWN_CERTS);
@@ -389,6 +390,23 @@ try {
     const staffView = (await visit(await open(staff), `${STAFF_CERTS}?person=${encodeURIComponent(alia.id)}`)).page;
     assert.equal(await staffView.evaluate(() => document.documentElement.lang), "en", "the staff view stays English");
     return { screenshot: shotName };
+  });
+
+  await run("arabic-own-statistics", async () => {
+    // Alia's own statistics in Arabic: counts as "label: number", nothing paid out yet, and links on to her pay,
+    // work history and interviews. Nothing in the fixture is locked or paid, so every count is 0.
+    const { page, status } = await visit(await open(alia, 390), "/profile/statistics");
+    assert.equal(status, 200, "the page loads");
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.lang, document.documentElement.dir]), ["ar", "rtl"], "an Arabic, right-to-left page");
+    assert.deepEqual(await page.locator("main h2").allInnerTexts(), ["وقت العمل", "الأجر", "المقابلات"], "the sections");
+    const lines = await page.locator("main p").allInnerTexts();
+    assert.equal(lines[0], `الساعات: ${ltr(0)}، الدقائق: ${ltr(0)}، الثواني: ${ltr(0)}`, "time worked");
+    assert.ok(lines.some((l) => l.startsWith("لم يُدفع لك أي مبلغ بعد.")), "nothing paid out yet");
+    assert.ok(lines.some((l) => l.startsWith(`المقابلات القادمة: ${ltr(0)}.`)), "no upcoming interviews");
+    for (const [name, href] of [["سجل أجرك", "/pay"], ["سجل عملك", "/work/history"], ["مقابلاتك", "/recruit/my-interviews"]]) {
+      assert.equal(await page.getByRole("link", { name, exact: true }).getAttribute("href"), href, `the ${href} link`);
+    }
+    return { screenshot: await shot(page, "arabic-own-statistics") };
   });
 } catch (error) {
   evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);
