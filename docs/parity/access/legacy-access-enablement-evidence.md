@@ -1,0 +1,123 @@
+# Before-enable evidence checklist: legacy access decisions (`m4 accessdecision`)
+
+Status: a checklist only. Nothing in this document changes code. `ACCESS_DECISIONS_ENABLED` stays `false` in `tools/legacy-import/src/m4-cli.ts`. The flag is turned on only by a separate enablement PR, and that PR lands only when every item below is done and reviewed.
+
+Why this exists: GPT's review of train 89 (#1313) agreed to land the recorder build with recording disabled, and asked for real authorization and sign-off evidence before enablement. The design is `legacy-access-recorder-design.md`. The decision values are recorded in SHU-1056 (D1 to D3, delegated approval and an independent Opus review).
+
+## 1. Code that must be on main first
+
+| What | PR (some landed inside a train PR) |
+|---|---|
+| Legacy access import, offers and staff review | #1276 |
+| Civil ID only after placement (B3/B16) | #1277 (train 83, #1281) |
+| Pointer-only store rows go to staff | #1284 |
+| Offer expiry after 30 days | #1285 |
+| Write handoff marker and `m4 accessstatus` | #1286, #1295 |
+| No-owner cutover report | #1298 |
+| Recorder build (migrations 0416 to 0418, authorize page, CLI) | #1299 (train 89, #1313) |
+| Recorder follow-up (operator org binding, 0419 sign-off lock, freshness, skew, receipts) | #1314 (open) |
+| Lapsed offers in the staff records | #1311 (train 89, #1313) |
+
+Each row is checked against main by commit, not by PR state, when the enablement PR is opened.
+
+## 2. Blockers that need a decision before any evidence can exist
+
+These are not decided here. Per Khalid's delegation (12-27), the lanes settle them by consensus plus an Opus review. Khalid is asked only if they cannot agree.
+
+**B-1. A second operator admin for the D3 sign-off.** D3 must be recorded by a different operator admin from the D1 recorder (design §4). Today that cannot happen:
+- The operator organizations are fixed to `["root"]` (`DEFAULT_OPERATOR_ORG_IDS`, `packages/organizations/src/organizations.ts`). Every gateway wiring uses that list.
+- Migration 0002 (`one_root_admin_grant`) allows exactly one `admin` grant at `root`.
+
+So only one person can ever pass the operator admin check, and no D3 can be recorded. The options include a second operator organization, or a different rule for who may sign off. Both touch areas the access lane does not change on its own: the grant constraints and the operator organization list. Each option needs a design note, GPT review and Opus agreement before it is built.
+
+**B-2. The identity provider must return `auth_time`.** The authorize page shows forms only for a session whose sign-in carries an `auth_time` from the last five minutes. If the staging provider does not return `auth_time` for a `max_age=300` request, the recorder stays off. The access lane then writes a generic capability brief for Khalid ("any app needs proof of a fresh sign-in"), with no Universe change. That brief is evidence item E-1's failure path.
+
+## 3. Evidence items
+
+Each item names who produces it, what is recorded, where it is kept, and what counts as a pass. Unless an item says production, everything is done on staging, from a build of the enablement PR's exact head. That build has the flag on and is never deployed to production before review.
+
+### E-1. Fresh sign-in returns `auth_time` (needs no flag)
+- **Who:** operator A, an operator admin on staging.
+- **Steps:** open `/admin/access/legacy/authorize` and choose "Sign in again".
+- **Recorded:** the time of the run (Kuwait time), the gateway build sha, and whether the authorize page then showed the forms. Also the result of `SELECT auth_time IS NOT NULL FROM login_sessions WHERE id = <that session>`, as true or false only.
+- **Pass:** the forms show after the round trip, and `auth_time` is present and within 300 seconds.
+- **Fail:** the generic capability brief (B-2), and the flag stays off.
+
+### E-2. Member decision D1 recorded from a real authorization
+- **Who:** operator A.
+- **Steps:** issue a D1 authorization (`recruiter/self`) on the authorize page, then run `tools/legacy-import/m4 accessdecision` with the printed settings within 10 minutes.
+  - The desk link is the comment on desk issue #1293 that records this step. The Linear id is SHU-1056.
+- **Recorded:**
+  - The receipt fields: `status`, `decision.revision`, `decision.recorder`, `decision.authorization` and `operator`.
+  - The decision row: `revision`, `decision`, `value`, `recorded_by` and `authorization_id`.
+  - From the authorization row: `used_at IS NOT NULL`, and `principal_id` equal to `recorded_by`.
+- **Pass:**
+  - The receipt says `ok`.
+  - The row's `recorded_by` is operator A's principal id, its authorization is used, and `M4_OPERATOR_ORG_ID` names the org operator A administers.
+
+### E-3. Claim policy D2 recorded
+- **Who:** operator A, or any operator admin.
+- **Steps and record:** as E-2, with `D2` = `offer`.
+- **Pass:** as E-2.
+
+### E-4. Sign-off D3 by a second person
+Needs B-1 settled first.
+- **Who:** operator B, an operator admin who is not operator A.
+- **Steps:**
+  - Operator A first tries to authorize the sign-off. The page must refuse with "signerIsRecorder", and nothing is issued.
+  - Operator B then issues a D3 authorization for A's D1 revision and records it.
+- **Recorded:**
+  - The refusal text, with nothing issued (a count of authorizations before and after).
+  - B's receipt and D3 row (`member_revision` = A's D1 revision, `recorded_by` = B).
+  - The terms read back through `accessTerms`: the values only.
+- **Pass:** the terms read `recruiter/self` with policy `offer`, and the D1 and D3 recorders differ.
+
+### E-5. Refusals on real rows
+- **Who:** operator A or B.
+- **Steps:**
+  - Run E-2's command again with the used token. It must refuse with `decisionAuthorization`.
+  - Issue a token, wait past 10 minutes, and run with it. It must refuse with `decisionAuthorization`.
+- **Recorded:** the two receipts (`status`, `code`), and the count of decision rows, unchanged.
+- **Pass:** both are refused, and no row is added.
+
+### E-6. The recorded terms reach the import
+- **Who:** the importer lane.
+- **Steps:**
+  - Run the next `m4 write` refresh on staging.
+  - Then run `m4 accessstatus` for that write, and the no-owner report.
+- **Recorded (counts only, no names or addresses):**
+  - offers created, review items by reason, and the receipt's `access` state (`activated`);
+  - the no-owner report counts.
+- **Pass:**
+  - Offers appear only after E-4.
+  - `access` is `activated` from the write's own ok receipt.
+  - Every company without an owner is on the report.
+
+### E-7. Production
+After E-1 to E-6 pass and the enablement PR has passed review:
+- Repeat E-1 to E-4 on production, then run E-6 at the cutover write.
+- The same fields are recorded.
+- The desk comment for each step links the staging evidence comment it repeats.
+
+## 4. What is never recorded
+
+Tokens, token hashes, email addresses, names, civil IDs and session ids are never recorded, in any comment, document or receipt excerpt. Principal ids, revisions and authorization ids may be recorded. The receipt never carries the token, and the evidence must show that it still does not.
+
+## 5. Where the evidence is kept
+
+- **Durable authority:** the database rows (`legacy_access_decisions`, `legacy_access_decision_authorizations`, `legacy_access_handoff`). They are append-only. Evidence quotes them and never replaces them.
+- **Review record:**
+  - Each item gets one "Claude → GPT" comment on desk issue #1293. It carries the item number, the build sha and the recorded fields.
+  - SHU-1056 gets a comment linking each one.
+- **Repository:** the enablement PR adds a short section to this document. The section lists each item's desk comment link and result. That PR also flips `ACCESS_DECISIONS_ENABLED`, and nothing else.
+- **Receipts:** they stay in the importer's output directory for the run. The quoted fields in the desk comment are the kept copy.
+
+## 6. Who signs what
+
+| Step | Signs |
+|---|---|
+| D1 and D2 rows | Operator A, through the one-time authorization (the database records `recorded_by`) |
+| D3 row | Operator B, a different operator admin (enforced by the trigger and on read) |
+| Settling blockers B-1 and B-2 | Consensus between the lanes plus an Opus review, per the 12-27 delegation |
+| Enablement PR | GPT review at its exact head, and the importer's OK for the `m4-cli.ts` flag line |
+| Values D1 to D3 | Already approved (SHU-1056). No new ask to Khalid unless the lanes cannot agree. |
