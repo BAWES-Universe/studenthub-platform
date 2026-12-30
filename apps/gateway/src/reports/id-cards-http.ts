@@ -6,7 +6,7 @@ import { ID_CARD_VERIFY_PATH } from "../../../../packages/reports/src/id-card-ve
 import type { PublicPhoto } from "../../../../packages/reports/src/public-photo.js";
 import type { IdCardAction, IdCardCheck, IdCardListRow, IdCardView, IdCardWriteResult, OwnIdCard } from "../../../../packages/reports/src/id-cards.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
-import { handleCertificates, type CertificatesHttpService } from "./certificates-http.js";
+import { handleCertificates, type CertificatesHttpService, type OwnPagesLanguage } from "./certificates-http.js";
 import { handleCandidateStatistics, type CandidateStatisticsHttpService } from "./candidate-statistics-http.js";
 import { handleStatistics, type StatisticsHttpService } from "./statistics-http.js";
 import { handleCampaigns, type CampaignsHttpService } from "./campaigns-http.js";
@@ -254,27 +254,42 @@ async function ownPdf(req: IncomingMessage, res: ServerResponse, service: IdCard
   return pdf(res, bytes, "studenthub-id-card.pdf");
 }
 
-async function ownPage(req: IncomingMessage, res: ServerResponse, service: IdCardsHttpService, person: string | undefined): Promise<true> {
+const OWN_CARD_COPY = {
+  en: { title: "Your ID card", none: "You do not have a StudentHub ID card yet. StudentHub staff issue one when you are assigned to a store.",
+    name: "Name", notSet: "Not set", arabicName: "Arabic name", cardNumber: "Card number", employeeId: "Employee ID", company: "Company", store: "Store",
+    notAssigned: "Not assigned", validUntil: "Valid until", valid: "This card is valid.",
+    expired: (day: string) => `This card expired on ${day}. Ask StudentHub staff to renew it.`, download: "Download to print (PDF)", ltr: (v: string) => v },
+  ar: { title: "بطاقتك التعريفية", none: "ليست لديك بطاقة تعريفية من StudentHub بعد. يصدرها فريق StudentHub عند تعيينك في متجر.",
+    name: "الاسم", notSet: "غير محدد", arabicName: "الاسم بالعربية", cardNumber: "رقم البطاقة", employeeId: "الرقم الوظيفي", company: "الشركة", store: "المتجر",
+    notAssigned: "غير معيّن", validUntil: "صالحة حتى", valid: "هذه البطاقة صالحة.",
+    expired: (day: string) => `انتهت صلاحية هذه البطاقة في ${day}. اطلب من فريق StudentHub تجديدها.`, download: "تنزيل للطباعة (PDF)", ltr: (v: string) => `\u2066${v}\u2069` },
+} as const;
+
+async function ownPage(req: IncomingMessage, res: ServerResponse, service: IdCardsHttpService, person: string | undefined, languageOf?: (personId: string) => Promise<OwnPagesLanguage>): Promise<true> {
   req.resume();
   if (req.method !== "GET") { res.writeHead(405, { allow: "GET" }); res.end(); return true; }
   if (!person) return reply(req, res, 401, { status: "unauthenticated" }, "Sign in", "Sign in to see your ID card.", `<p><a href="/profile">Go to your profile</a></p>`);
   const card = await service.own(person);
   if (!wantsHtml(req.headers.accept)) return json(res, 200, card ? { status: "ok", card: { ...card, issuedAt: card.issuedAt.toISOString() } } : { status: "none" });
-  if (!card) { writeHtml(res, 200, pageDocument("Your ID card", `<main class="profile-main"><h1>Your ID card</h1><p>You do not have a StudentHub ID card yet. StudentHub staff issue one when you are assigned to a store.</p></main>`), { "cache-control": "no-store" }); return true; }
-  const rows: [string, string][] = [["Name", card.name ?? "Not set"], ...(card.arabicName ? [["Arabic name", card.arabicName] as [string, string]] : []), ["Card number", String(card.cardNumber)],
-    ...(card.employeeId ? [["Employee ID", card.employeeId] as [string, string]] : []), ["Company", card.placement?.company ?? "Not assigned"], ["Store", card.placement?.store ?? "Not assigned"], ["Valid until", card.expiresOn]];
-  const status = card.valid ? `<p>This card is valid.</p>` : `<p role="alert">This card expired on ${esc(card.expiresOn)}. Ask StudentHub staff to renew it.</p>`;
-  writeHtml(res, 200, pageDocument("Your ID card", `<main class="profile-main"><h1>Your ID card</h1>${status}<dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl><p><a class="button" href="${OWN_PDF_PATH}">Download to print (PDF)</a></p></main>`), { "cache-control": "no-store" });
+  // The page follows the person's language choice; anything but `ar`, a missing reader or a failed read is English.
+  let language: OwnPagesLanguage = "en";
+  if (languageOf) { try { language = await languageOf(person) === "ar" ? "ar" : "en"; } catch { language = "en"; } }
+  const t = OWN_CARD_COPY[language], page = (body: string) => language === "ar" ? pageDocument(t.title, body, "ar") : pageDocument(t.title, body);
+  if (!card) { writeHtml(res, 200, page(`<main class="profile-main"><h1>${t.title}</h1><p>${t.none}</p></main>`), { "cache-control": "no-store" }); return true; }
+  const rows: [string, string][] = [[t.name, card.name ?? t.notSet], ...(card.arabicName ? [[t.arabicName, card.arabicName] as [string, string]] : []), [t.cardNumber, String(card.cardNumber)],
+    ...(card.employeeId ? [[t.employeeId, card.employeeId] as [string, string]] : []), [t.company, card.placement?.company ?? t.notAssigned], [t.store, card.placement?.store ?? t.notAssigned], [t.validUntil, card.expiresOn]];
+  const status = card.valid ? `<p>${t.valid}</p>` : `<p role="alert">${t.expired(t.ltr(esc(card.expiresOn)))}</p>`;
+  writeHtml(res, 200, page(`<main class="profile-main"><h1>${t.title}</h1>${status}<dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${k === t.validUntil ? t.ltr(esc(v)) : esc(v)}</dd>`).join("")}</dl><p><a class="button" href="${OWN_PDF_PATH}">${t.download}</a></p></main>`), { "cache-control": "no-store" });
   return true;
 }
 
 export async function handleIdCards(req: IncomingMessage, res: ServerResponse, service: IdCardsHttpService | undefined, origin: string | undefined,
-  authorize: (session: string) => Promise<string | undefined>): Promise<boolean> {
+  authorize: (session: string) => Promise<string | undefined>, languageOf?: (personId: string) => Promise<OwnPagesLanguage>): Promise<boolean> {
   const path = new URL(req.url ?? "/", "http://gateway.invalid").pathname;
   // The public check needs no session, so none is read.
   if (path.startsWith(ID_CARD_VERIFY_PATH)) return verifyPage(req, res, service, path);
   const signedIn = async () => { const s = cookie(req.headers.cookie); return s ? authorize(s).catch(() => undefined) : undefined; };
-  if (await handleCertificates(req, res, service?.certificates, path, signedIn, viewer => service!.isStaff(viewer))) return true;
+  if (await handleCertificates(req, res, service?.certificates, path, signedIn, viewer => service!.isStaff(viewer), languageOf)) return true;
   if (await handleCandidateStatistics(req, res, service?.candidateStatistics, path, signedIn)) return true;
   if (await handleStatistics(req, res, service?.statistics, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (await handleCampaigns(req, res, service?.campaigns, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
@@ -283,7 +298,7 @@ export async function handleIdCards(req: IncomingMessage, res: ServerResponse, s
   if (await handleCandidateEvaluations(req, res, service?.candidateEvaluations, path, signedIn, viewer => service!.isStaff(viewer), origin)) return true;
   if (path !== ID_CARDS_PATH && path !== PRINT_PATH && path !== OWN_ID_CARD_PATH && path !== OWN_PDF_PATH) return false;
   const session = cookie(req.headers.cookie), viewer = service && session ? await authorize(session).catch(() => undefined) : undefined;
-  if (path === OWN_ID_CARD_PATH || path === OWN_PDF_PATH) { if (!service) { req.resume(); return notFound(req, res); } return path === OWN_PDF_PATH ? ownPdf(req, res, service, viewer, origin) : ownPage(req, res, service, viewer); }
+  if (path === OWN_ID_CARD_PATH || path === OWN_PDF_PATH) { if (!service) { req.resume(); return notFound(req, res); } return path === OWN_PDF_PATH ? ownPdf(req, res, service, viewer, origin) : ownPage(req, res, service, viewer, languageOf); }
   // Authorization comes first, so every caller who is not staff gets the same not found whatever the method.
   let staff = false; if (viewer) try { staff = await service!.isStaff(viewer); } catch { /* treated as not staff */ }
   if (!viewer || !staff) { req.resume(); return notFound(req, res); }
