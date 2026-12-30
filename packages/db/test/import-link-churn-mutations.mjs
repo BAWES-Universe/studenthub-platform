@@ -85,6 +85,16 @@ const mutations = [
   // held as promotedElsewhere (documents).
   ["contact pending excludes a candidate promoted to anyone", AFTER, J("PROMOTE", "RELINK"), contacts,
     [["WHERE p.principal_id = l.principal_id)", "WHERE p.legacy_candidate_id = l.legacy_candidate_id)"]]],
+  // promote reports an earlier contact promotion whose candidate is linked to another person or to nobody now (M-7
+  // dispositions v2, A1), and either blocks the run.
+  ["a relinked candidate's promoted contacts are not reported", "the rerun's counts", J("PROMOTE", "RELINK"), cli,
+    [["            else if (p.linkedTo !== p.principalId)\n                moved.push(p.legacyId);\n", ""]]],
+  ["an unlinked candidate's promoted contacts are not reported", "the rerun's counts", J("PROMOTE", "UNLINK"), cli,
+    [["            if (p.linkedTo === null)\n                unlinked.push(p.legacyId);\n            else if", "            if (false) { }\n            else if"]]],
+  ["contacts reported since promotion do not block", EXITS, J("PROMOTE", "UNLINK"), cli,
+    [['const status = since.moved + since.unlinked === 0 ? "ok" : "incomplete";', 'const status = "ok";']]],
+  ["the promoted contacts are read only where their candidate is still linked", "the rerun's counts", J("PROMOTE", "UNLINK"), cli,
+    [["FROM legacy_contact_promotions p LEFT JOIN legacy_account_links l", "FROM legacy_contact_promotions p JOIN legacy_account_links l"]]],
   // docpromote reports a promoted copy whose candidate is linked to nobody now (M-7 dispositions v2, A2), and it blocks.
   ["an unlinked candidate's promoted copy is not reported", "the rerun's counts", J("DOCPROMOTE", "UNLINK"), cli,
     [["                unlinked.push({ legacyId: p.legacyId, kind: p.kind });\n", ""]]],
