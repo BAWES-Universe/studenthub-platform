@@ -31,6 +31,7 @@ const WORD = `W${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}
 const names = [
   "switch-to-arabic-390", "arabic-profile-1280", "edit-name-arabic-390", "back-to-english-1280",
   "arabic-feed-390", "arabic-feed-1280", "arabic-area-390", "arabic-area-1280",
+  "arabic-background-390", "arabic-background-1280",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -96,6 +97,7 @@ try {
   const { PostgresAuthzStore, PostgresLoginStore, safeWritePrincipalRef } = await import("@studenthub/db");
   const { createRuntimeLoginFromEnv } = await import("../../dist/apps/gateway/src/login-runtime.js");
   const { createGatewayServer } = await import("../../dist/apps/gateway/src/index.js");
+  const { createRuntimeProfileRecordsFromEnv } = await import("../../dist/apps/gateway/src/profile-records-runtime.js");
   const { isolatedImportDatabase } = await import("../../dist/packages/db/test/helpers/isolated-import-database.js");
 
   // The database: a fresh one of this run's own, on a loopback server only.
@@ -143,7 +145,11 @@ try {
   const runtime = createRuntimeLoginFromEnv(env);
   assert.ok(runtime, "the complete runtime is constructed");
   cleanups.push(() => runtime.close());
-  gateway = createGatewayServer(undefined, undefined, undefined, runtime.application);
+  // The production profile records runtime, wired as in the gateway, for the education and experience page.
+  const records = createRuntimeProfileRecordsFromEnv(env);
+  assert.ok(records, "the profile records runtime is constructed");
+  cleanups.push(() => records.close());
+  gateway = createGatewayServer(undefined, undefined, undefined, runtime.application, undefined, undefined, undefined, undefined, records);
 
 
   const executablePath = process.env.COMMS_BROWSER_EXECUTABLE;
@@ -213,7 +219,7 @@ try {
     await logins.sessions.put({ id: session, personId: id });
     return { id, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
   };
-  const [noor, sara, lina, dana, rana, huda, maha, reem] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana"), await persona("rana"), await persona("huda"), await persona("maha"), await persona("reem")];
+  const [noor, sara, lina, dana, rana, huda, maha, reem, aya, jana] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana"), await persona("rana"), await persona("huda"), await persona("maha"), await persona("reem"), await persona("aya"), await persona("jana")];
   // Two areas in the run's own catalogue: Bayan with its Arabic names and coordinates, and one with no details.
   const BAYAN = randomUUID(), PLAIN = randomUUID();
   for (const [id, name] of [[BAYAN, "Bayan"], [PLAIN, `Plain ${WORD}`]]) await pool.query("INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,status,created_by_ref,updated_by_ref,created_at,updated_at) VALUES($1,'area',$2,lower($2),'active',$3,$3,now(),now())", [id, name, "a".repeat(64)]);
@@ -439,6 +445,68 @@ try {
     assert.equal(await follow(again.page, () => again.page.getByRole("button", { name: "حفظ", exact: true }).click()), 409, "the stale save is refused");
     await layoutRtl(again.page, "تغيّرت المنطقة", "arabic-area-stale-1280");
     assert.equal(await again.page.getByRole("link", { name: "العودة إلى المنطقة", exact: true }).count(), 1, "the Arabic way back");
+    return saved;
+  });
+  /** A person's stored background records: kind, fields and whether removed, oldest first. */
+  const storedRecords = async (who) => (await pool.query("SELECT kind, fields, deleted_at IS NOT NULL AS removed FROM candidate_profile_records WHERE owner_principal_id = $1 ORDER BY created_at, id", [who.id])).rows;
+  /** Opens a section's add form, fills its fields by label and saves by keyboard. Returns the response status. */
+  const addRecord = async (page, summary, fields) => {
+    await page.getByText(summary, { exact: true }).click();
+    for (const [label, value] of fields) await page.getByLabel(label, { exact: true }).fill(value);
+    await page.getByLabel(fields[fields.length - 1][0], { exact: true }).press("Enter");
+    await page.waitForLoadState("load");
+    return page;
+  };
+
+  await run("arabic-background-390", async () => {
+    const context = await open(aya, 390);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page, status } = await visit(context, "/profile/background");
+    assert.equal(status, 200, "the page opens");
+    await layoutRtl(page, "التعليم والخبرة.", "arabic-background-390");
+    assert.equal(await page.title(), "التعليم والخبرة · StudentHub", "the Arabic title");
+    assert.deepEqual(await page.locator("main section h2").allInnerTexts(), ["التعليم", "الخبرة", "المهارات", "الروابط"], "the Arabic sections");
+    assert.equal(await page.locator("main").getByText(/Education|Experience|Skills|Links|Save|Add /).count(), 0, "no English chrome is left");
+    // Adding experience by keyboard: the line reads in Arabic, with the names and years isolated.
+    await addRecord(page, "إضافة خبرة", [["المسمى الوظيفي", "Cashier"], ["جهة العمل", `Shop ${WORD}`], ["سنة البدء", "2020"]]);
+    assert.equal(new URL(page.url()).pathname, "/profile/background", "back on the page");
+    const saved = await layoutRtl(page, "التعليم والخبرة.", "arabic-background-saved-390");
+    assert.equal(await page.locator("#experience [role=status]").textContent(), "تم الحفظ.", "the Arabic saved message");
+    assert.deepEqual(await page.locator("#experience .record-list li div").allInnerTexts(), [`\u2068Cashier\u2069 لدى \u2068Shop ${WORD}\u2069\n\u20662020\u2069 – حتى الآن`], "the Arabic line");
+    assert.deepEqual((await storedRecords(aya)).map((row) => [row.kind, row.fields.title, row.fields.startYear, row.removed]), [["experience", "Cashier", 2020, false]], "one experience is stored");
+    // A refused save keeps the draft and explains in Arabic.
+    await addRecord(page, "إضافة خبرة", [["المسمى الوظيفي", "Lead"], ["جهة العمل", "Store"], ["سنة البدء", "2025"], ["سنة الانتهاء (اتركها فارغة إن كنت لا تزال تعمل هناك)", "2024"]]);
+    await layoutRtl(page, "التعليم والخبرة.", "arabic-background-refused-390");
+    assert.equal(await page.locator("#experience [role=alert]").textContent(), "لا يمكن أن تكون سنة الانتهاء قبل سنة البدء.", "the Arabic refusal");
+    assert.equal(await page.getByLabel("المسمى الوظيفي", { exact: true }).inputValue(), "Lead", "the draft is kept");
+    assert.equal((await storedRecords(aya)).length, 1, "nothing more is stored");
+    return saved;
+  });
+
+  await run("arabic-background-1280", async () => {
+    const context = await open(jana, 1280);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page } = await visit(context, "/profile/background");
+    await addRecord(page, "إضافة مهارة", [["المهارة", `Excel ${WORD}`]]);
+    assert.equal(await page.locator("#skill [role=status]").textContent(), "تم الحفظ.", "saved");
+    // Remove, then restore, in Arabic.
+    assert.equal(await follow(page, () => page.locator("#skill").getByRole("button", { name: "إزالة", exact: true }).click()), 200, "removed");
+    const saved = await layoutRtl(page, "التعليم والخبرة.", "arabic-background-removed-1280");
+    assert.equal(await page.locator("#skill [role=status]").textContent(), "أُزيل. يمكنك استعادته أدناه.", "the Arabic removed message");
+    assert.equal(await page.locator("#removed h2").textContent(), "أُزيلت مؤخرًا", "the Arabic removed section");
+    assert.deepEqual((await storedRecords(jana)).map((row) => row.removed), [true], "the skill is stored removed");
+    assert.equal(await follow(page, () => page.locator("#removed").getByRole("button", { name: "استعادة", exact: true }).click()), 200, "restored");
+    assert.equal(await page.locator("#skill [role=status]").textContent(), "تمت الاستعادة.", "the Arabic restored message");
+    assert.deepEqual((await storedRecords(jana)).map((row) => row.removed), [false], "the skill is stored again");
+    // The record's own page, and an unknown record, are Arabic too.
+    const id = (await pool.query("SELECT id::text FROM candidate_profile_records WHERE owner_principal_id = $1", [jana.id])).rows[0].id;
+    const detail = await visit(context, `/profile/background/skill/${id}`);
+    assert.equal(detail.status, 200, "the record page opens");
+    await layoutRtl(detail.page, "سجل المهارات.", "arabic-background-record-1280");
+    assert.equal(await detail.page.getByRole("link", { name: "العودة إلى المهارات", exact: true }).count(), 1, "the Arabic way back");
+    const missing = await visit(context, "/profile/background/skill/44444444-4444-4444-8444-444444444444");
+    assert.equal(missing.status, 404, "an unknown record is refused");
+    await layoutRtl(missing.page, "تعذّر إكمال هذا الطلب.", "arabic-background-denied-1280");
     return saved;
   });
 } catch (error) {

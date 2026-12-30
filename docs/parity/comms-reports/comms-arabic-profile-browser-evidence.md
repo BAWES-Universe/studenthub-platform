@@ -11,6 +11,7 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
    - They switch back the same way, from the Arabic page.
    - After switching to Arabic, they open their notifications feed at `/notifications` and mark lines read.
    - After switching to Arabic, they change their area at `/profile/area`, and share their location at `/profile/area/location`.
+   - After switching to Arabic, they add, remove and restore education and experience entries at `/profile/background`.
 2. **Revision:** `main` at the time of writing. CI runs it at the PR head.
 3. **Named reviewer:** GPT Dot (#393).
 4. **Real entry point:** `createGatewayServer(…, createRuntimeLoginFromEnv(env).application)`, with a random `SAFE_WRITE_SIGNING_KEY` for each run. It is served over HTTPS on `localhost` with the disposable certificate from `tools/browser-acceptance/prepare-tls.mjs`.
@@ -76,6 +77,13 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
      - "حفظ" stores the area and the coordinates together (29.303100, 48.047900).
      - Back on `/profile/area`, the sentence reads "إحداثياتك المحفوظة: 29.303100, 48.047900". The coordinates sit in a left-to-right isolate.
      - After the stored revision moves on, "حفظ" is refused (409) with the Arabic page "تغيّرت المنطقة" and its link "العودة إلى المنطقة".
+   - **`arabic-background-390`:**
+     - `/profile/background` opens (200) in Arabic, right to left, titled "التعليم والخبرة · StudentHub" and headed "التعليم والخبرة.". The sections read التعليم، الخبرة، المهارات، الروابط, and no English chrome is left.
+     - Adding experience by keyboard ("إضافة خبرة", then Enter) shows "تم الحفظ." and the line "Cashier لدى Shop …", with "2020 – حتى الآن". Names sit in first-strong isolates and years in left-to-right isolates. One experience row is stored.
+     - An end year before the start year is refused with "لا يمكن أن تكون سنة الانتهاء قبل سنة البدء.". The draft is kept, and nothing more is stored.
+   - **`arabic-background-1280`:**
+     - Adding a skill shows "تم الحفظ.". "إزالة" shows "أُزيل. يمكنك استعادته أدناه." and the "أُزيلت مؤخرًا" section, with the row stored removed. "استعادة" shows "تمت الاستعادة.", with the row stored again.
+     - The record's own page is Arabic ("سجل المهارات.", with "العودة إلى المهارات"). An unknown record is refused (404) with the Arabic page "تعذّر إكمال هذا الطلب.".
 6. **Finding fixed by this check:**
    - The header's notifications link stayed in English, as text and label, on every Arabic page.
    - `addNotificationBell` in `apps/gateway/src/web-ui.ts` now reads the page's own `<html lang>`. An Arabic page gets "الإشعارات" and "(N غير مقروءة)". English pages are unchanged byte for byte, and the bell's position and count are unchanged. A new unit test, `NOTIFY_BELL_LANGUAGE` in `apps/gateway/test/web-ui.test.ts`, covers Arabic with and without unread items, English, and a body that only mentions `lang="ar"`.
@@ -89,6 +97,13 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
      - `renderNotifications(page, language)` gives Arabic chrome on `lang="ar" dir="rtl"`. English output is byte for byte what it was before.
      - Unit tests: `COMMS_FEED_ARABIC` (every kind in both languages, the same links, English unchanged, anything but `ar` is English; in `notifications.test`, `notifications-http.test` and `web-ui.test`) and `COMMS_STAFF_ARABIC`.
      - **Negative checks:** with the language dropped in the built service, or the Arabic page reverted to the English document, both feed cases failed. With the person's language ignored, or the English fallback broken, `notifications-http.test` failed.
+   - The education and experience page was English only, for a person who chose Arabic.
+     - `/profile/background`, its record pages, its refusals and its denied and unavailable pages now follow the person's own language choice. It is read from their profile, as the language page does (`handleProfileRecords`'s `languageOf`, wired in `routes/profile.ts`). Anything but `ar`, or a failed read, is English. A signed-out visit and the JSON API never read it.
+     - Arabic pages use the Arabic document (`lang="ar" dir="rtl"`, title "التعليم والخبرة"), with the Arabic shell, sections, forms, the 19 refusal messages, and arrows pointing left. Typed names and catalogue names are shown as written.
+     - English output is byte for byte what it was, across 32 page states with the language unset, English and unreadable, apart from the record-page fix below.
+     - Unit tests: three `COMMS_BACKGROUND_ARABIC` tests in `profile-records-http.test`. Two harness needles now name the copy table: the recovery seam in `profile-records-http.test` and the link mutant in `profile-record-detail-mutations.mjs` (5 of 5 killed).
+     - **Negative checks:** with the language fixed to English in the built route, both background cases failed. In the built `profile-records-http.js`, ignoring the language, reading it for JSON, breaking the English fallback, dropping the name isolates, or not asking for the Arabic document each failed a unit test.
+   - The record page's "Back to …" link was 19 pixels tall. It is now `class="button"`. The English background runner still passes 8/8.
    - The area pages were English only, for a person who chose Arabic, although My profile links to them in Arabic.
      - `/profile/area`, `/profile/area/location` and every result page (confirm, refused, invalid, stale, not saved) now follow the person's own language choice. `AreaHttp.languageOf` is wired in `wiring/profile.ts` with one preferences read. Anything but `ar`, a missing reader or an unreadable preference is English, and a signed-out visit never reads it.
      - Arabic pages are `lang="ar" dir="rtl"`, with Arabic area and governorate names. Areas with no governorate group under "مناطق أخرى" (`groupAreasByGovernorate`, `packages/profile/src/area.ts`). Saved coordinates sit in a left-to-right isolate.
@@ -100,7 +115,7 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
 7. **Observed, not changed:**
    - For a person with no stored language, the English review page reads "Language: Unavailable → Arabic", although the page itself is shown in English.
    - The civil ID page is English only, also when reached from the Arabic profile.
-   - A probe of other pages after switching to Arabic found these still English: `/profile/background`, `/pay`, `/recruit/invitations`, `/recruit/my-interviews`, `/workspace` and the hours page `/work/history/<date>`.
+   - A probe of other pages after switching to Arabic found these still English: `/pay`, `/recruit/invitations`, `/recruit/my-interviews`, `/workspace` and the hours page `/work/history/<date>`.
    - Neither is asserted.
 8. **Output:** `evidence.json` and `evidence.md`, plus PNGs.
    - Each case records its status, screenshots and first error line.
@@ -112,7 +127,7 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
    - A blocker or a cleanup failure makes the run invalid (`valid: false`). A browser context that fails to close counts as a cleanup failure. `tools/browser-acceptance/comms-close-control.mjs arabic-profile` proves it for this runner, as for the other comms runners.
 9. **Still needed:**
    - the other profile fields' forms in Arabic;
-   - education and experience, and civil ID pages in Arabic;
+   - the civil ID page in Arabic;
    - the pages listed under "Observed, not changed" in Arabic;
    - the area pages' form controls use the browser's default look (unchanged by this check);
    - the feed's other kinds (organization, staff, placement, pay and recruit) in an Arabic browser run (their Arabic lines are unit-tested);
@@ -133,11 +148,12 @@ This is synthetic evidence that a person's profile works in Arabic in a real bro
   - **Review follow-up (amend 1):**
     - The runner passed 4/4 again.
     - **Control:** the built form handler was made to answer the objective form with its Arabic 503 failure page. The runner from before this follow-up still passed 4/4. The amended runner failed `arabic-profile-1280` on "the edit form opens".
+  - **Background page:** the runner passed 10/10 against PostgreSQL 17. All gateway tests passed (1233/1233).
   - **Area pages:** the runner passed 8/8 against PostgreSQL 17. All gateway tests passed (1229/1229), `packages/profile` 85/85, and `area-mutations.mjs` killed 8 of 8.
   - Gateway suites after the fix: `web-ui` 30/30 (with the new test), `universe-embed-http` 8/8, `notifications-http` 3/3, `language-preference` 28/28, `profile-kit` 14/14. `tsc --noEmit` is clean.
 - **Commands:** as in `comms-feed-browser-evidence.md`, with `node tools/browser-acceptance/comms-arabic-profile.mjs` as the runner and `COMMS_ARABIC_PROFILE_BROWSER_ARTIFACTS` for the output folder.
   - **After an interrupted run:** as in `comms-error-pages-browser-evidence.md`. Drop only the exact name in a `run-database-<tag>.json` record not marked dropped, on the checked loopback server, and never by prefix. A `comms_arabic_browser_…` database with no readable record is reported and left in place.
 - **Scope:**
-  - **Changed:** the runner, its workflow step and close-control entry, the bell's language in `web-ui.ts`, and its unit test. With the area pages: `area-http.ts`, its wiring, the Arabic heading for areas with no governorate, their tests and the mutation needle.
+  - **Changed:** the runner, its workflow step and close-control entry, the bell's language in `web-ui.ts`, and its unit test. With the background page: `profile-records-http.ts`, its route, its tests and two needles. With the area pages: `area-http.ts`, its wiring, the Arabic heading for areas with no governorate, their tests and the mutation needle.
   - **Not changed:** CSS, routes, copy tables, migrations, matrix rows, production data, credentials and outside hosts.
   - Universe is untouched.
