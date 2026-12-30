@@ -277,6 +277,11 @@ export interface M4Receipt {
   /** For `promote`: counts only, never a principal or legacy id. */
   readonly promotion?: PromotionCounts;
   /**
+   * For a `promote` that walked to its end: earlier contact promotions that still hold a promoted value while their legacy
+   * candidate is linked to another person now (`moved`) or to nobody (`unlinked`). Counts only (M-7 dispositions v2, A1).
+   */
+  readonly contactsSincePromoted?: { readonly moved: number; readonly unlinked: number };
+  /**
    * For `write`: the staged contact set the plan writes (contactSetDigest over every planned
    * candidate_contact row's legacy id and keyed digest) and the digest key's fingerprint. A
    * `promote` requires both to match: the staged table holds exactly that set, under that key.
@@ -702,6 +707,11 @@ export interface WriteTarget {
   pendingDocPromotions(generation: string, limit: number, after?: { readonly principalId: string; readonly kind: string }): Promise<readonly PendingDocPromotion[]>;
   /** Every document an earlier run promoted (outcome promoted): legacy id, kind and the promoted bytes' sha256; on the writer session. */
   /** Every promoted document, with the person its legacy candidate is linked to now (`linkedTo`, null when unlinked). */
+  /**
+   * Every contact promotion that holds a promoted value, with the person its legacy candidate is linked to now
+   * (`linkedTo`, null when unlinked). Read on the writer session.
+   */
+  promotedContacts(): Promise<readonly { readonly principalId: string; readonly legacyId: string; readonly linkedTo: string | null }[]>;
   promotedDocuments(): Promise<readonly { readonly principalId: string; readonly legacyId: string; readonly kind: string; readonly sha256: string; readonly linkedTo?: string | null }[]>;
   /** Re-checks, on the lock session itself, that it is alive and still holds the lock. */
   stillHeld(): Promise<boolean>;
@@ -1201,6 +1211,16 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
             AND ($3::text IS NULL OR (l.principal_id COLLATE "C", d.kind COLLATE "C") > ($3::text COLLATE "C", $4::text COLLATE "C"))
           ORDER BY l.principal_id COLLATE "C", d.kind COLLATE "C" LIMIT $2`, [generation, limit, after?.principalId ?? null, after?.kind ?? null]);
       return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, kind: r.kind }));
+    },
+    promotedContacts: async () => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      // legacy_account_links is unique on legacy_candidate_id: at most one current person per promotion row. A row whose
+      // every value is none, taken, personWritten or another non-promoted outcome holds nothing of the candidate's.
+      const { rows } = await writer.query<{ principal_id: string; legacy_candidate_id: string; linked_to: string | null }>(
+        `SELECT p.principal_id, p.legacy_candidate_id, l.principal_id AS linked_to
+           FROM legacy_contact_promotions p LEFT JOIN legacy_account_links l ON l.legacy_candidate_id = p.legacy_candidate_id
+          WHERE 'promoted' IN (p.phone, p.handle, p.civil_id, p.email)`);
+      return rows.map((r) => ({ principalId: r.principal_id, legacyId: r.legacy_candidate_id, linkedTo: r.linked_to }));
     },
     promotedDocuments: async () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
@@ -1782,7 +1802,8 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
     || typeof write.contacts !== "string" || !HEX64.test(write.contacts) || typeof write.digestKey !== "string") return refuse("acceptedWrite");
   // A write whose access is not reconciled (0417), or whose run ended with a code, is never consumed: `m4 accessstatus` first.
   if (!accessSettled(write)) return refuse("accessUnreconciled");
-  bind({ revision, artifact, target: targetId, plan: expected, acceptedWrite: accepted });
+  const base = { revision, artifact, target: targetId, plan: expected, acceptedWrite: accepted };
+  bind(base);
   let gate: DispositionGate | undefined;
   if (gated) {
     const g = readGate(dir, env, deps.k6Signers ?? K6_SIGNERS, write as M4Receipt & { contacts: string }, { targetId, revision, artifact, accepted, expected });
@@ -1817,6 +1838,7 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
   try { last = await target.lastWrite(); } catch { last = null; }
   if (last?.invocation !== accepted || last.status !== wanted) return refuse("notLatestWrite");
   const counts: PromotionCounts = { promoted: 0, skipped: {}, phone: {}, handle: {}, civilId: {}, email: {} };
+  const moved: string[] = [], unlinked: string[] = [];
   publish("started", undefined, counts);
   try {
     const promoter = target.promoter(gate?.excluded);
@@ -1830,6 +1852,18 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
         after = id;
       }
     }
+    // M-7 (dispositions v2, A1): contacts earlier runs promoted whose legacy candidate is linked to another person now,
+    // or to nobody, read under the writer lock once the walk ended. Nothing promoted is moved or removed: the person
+    // keeps the values, and the run is reported incomplete until staff remediation (outside the importer) resolves it.
+    let promoted: Awaited<ReturnType<WriteTarget["promotedContacts"]>>;
+    try { promoted = await target.promotedContacts(); } catch { throw new Error("m4.promotedRead"); }
+    for (const p of promoted) {
+      if (!/^[1-9][0-9]{0,17}$/.test(p.legacyId)) throw new Error("m4.report.unsafe");
+      if (p.linkedTo === null) unlinked.push(p.legacyId);
+      else if (p.linkedTo !== p.principalId) moved.push(p.legacyId);
+    }
+    const byId = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+    moved.sort(byId); unlinked.sort(byId);
     if (!await target.stillHeld()) throw new Error("m4.writerLost");
   } catch (error) {
     const code = target.lost() ? "m4.writerLost" : error instanceof ContactPromotionError ? error.code : errorCode(error);
@@ -1837,12 +1871,19 @@ async function promote(deps: CliDeps, revision: string, targetId: string,
     try { publish("failed", code, counts); } catch { /* the exit code still says failed */ }
     return 1;
   }
-  publish("ok", undefined, counts);
+  const since = { moved: moved.length, unlinked: unlinked.length };
+  const status = since.moved + since.unlinked === 0 ? "ok" : "incomplete";
+  bind({ ...base, contactsSincePromoted: since });
+  // The private report: legacy ids only, never a principal or a value.
+  writeWhole(path.join(dir, `${env.M4_INVOCATION}.promote.report.json`), { schemaVersion: 2, invocation: env.M4_INVOCATION, kind: "promote",
+    at: deps.now().toISOString(), contactsSincePromoted: { moved, unlinked } });
+  publish(status, undefined, counts);
   const line = (name: string, m: Record<string, number>) => `${name} ${Object.entries(m).sort().map(([k, n]) => `${k}=${n}`).join(" ")}`.trimEnd();
   for (const l of [line("phone", counts.phone), line("handle", counts.handle), line("civilId", counts.civilId), line("email", counts.email), line("skipped", counts.skipped)]) deps.log(l);
   if (gate) deps.log(`m4 promote disposition=${gate.digest} k6=${gate.k6} disposed=${gate.excluded.length}`);
-  deps.log(`m4 promote ok invocation=${env.M4_INVOCATION} target=${targetId} revision=${revision} artifact=${artifact} write=${accepted} promoted=${counts.promoted}`);
-  return 0;
+  deps.log(`promote sincePromoted moved=${since.moved} unlinked=${since.unlinked}`);
+  deps.log(`m4 promote ${status} invocation=${env.M4_INVOCATION} target=${targetId} revision=${revision} artifact=${artifact} write=${accepted} promoted=${counts.promoted}`);
+  return status === "ok" ? 0 : 3;
 }
 
 interface DispositionGate {

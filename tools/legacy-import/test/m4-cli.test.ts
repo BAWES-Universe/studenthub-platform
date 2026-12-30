@@ -123,6 +123,8 @@ interface FakeDb {
   /** Earlier promotions; principalId defaults to PERSON, the person the accepted copy's pairs are linked to. */
   /** `linkedTo` null: the candidate has no link now (left out: the link map's person, else the promotion's own). */
   promotedDocs?: { principalId?: string; legacyId: string; kind: string; sha256: string; linkedTo?: string | null }[];
+  /** Earlier contact promotions holding a promoted value, with their candidate's link now (null: unlinked). */
+  promotedContacts?: { principalId: string; legacyId: string; linkedTo: string | null }[];
   /** The legacy candidate ids of the staged contact rows, as `stagedContactIds` reads them (M-7). */
   stagedIds?: string[];
   /** M-7 dispositions: `principal@org` pairs that are operator admins. */
@@ -260,6 +262,11 @@ function harness(opts: HarnessOptions = {}): Harness {
       return { catalogue: fenced(writers.catalogue), companies: fenced(writers.companies), brandLinks: fenced(writers.brandLinks), stores: fenced(writers.stores), contacts: fenced(writers.contacts), legacyAccess: fenced(writers.legacyAccess), people: fenced(writers.people), personContacts: fenced(writers.personContacts) };
     },
     promotionReady: async () => db.promotionReady,
+    promotedContacts: async () => {
+      assert.equal(db.writer, me, "promoted contacts are read under the writer lock");
+      calls.push("promotedContacts");
+      return db.promotedContacts ?? [];
+    },
     promoter: (exclude) => {
       assert.equal(db.writer, me, "the promoter is used only by the lock holder");
       if (exclude?.length) calls.push(`exclude:${exclude.join(",")}`);
@@ -1413,7 +1420,8 @@ test("promote consumes one accepted write and walks every pending principal unde
     assert.deepEqual([r.kind, r.status, r.target, r.revision, r.artifact, r.plan, r.acceptedWrite], ["promote", "ok", TARGET, REVISION, ARTIFACT, w.plan, w.invocation]);
     assert.deepEqual(r.promotion, { promoted: 3, skipped: { notLinked: 1 }, phone: { promoted: 3 }, handle: { personWritten: 3 },
       civilId: { promoted: 3 }, email: { promoted: 1, answered: 1, mismatch: 1 } });
-    assert.deepEqual(h.calls, ["pending:-", "promote", "promote", "promote", "promote", "pending:principal-secret-gone"]);
+    assert.deepEqual(h.calls, ["pending:-", "promote", "promote", "promote", "promote", "pending:principal-secret-gone", "promotedContacts"]);
+    assert.deepEqual(r.contactsSincePromoted, { moved: 0, unlinked: 0 }, "no earlier promotion lost its link");
     assert.equal(h.state.reads, 0, "no legacy read");
     assert.equal(h.state.locked, false, "no refresh lock needed");
     assert.equal(db.writer, null, "the writer lock is released");
@@ -1421,6 +1429,37 @@ test("promote consumes one accepted write and walks every pending principal unde
     assert.ok(![...PRINCIPALS, "principal-secret", "9000000000", CIVIL_KEY, DIGEST_KEY].some((v) => seen.includes(v)), "no id, legacy id or key");
     assert.ok(h.out.includes(`m4 promote ok invocation=${h.invocation} target=${TARGET} revision=${REVISION} artifact=${ARTIFACT} write=${w.invocation} promoted=3`));
     assert.ok(h.out.includes("email answered=1 mismatch=1 promoted=1"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("M-7: promote reports earlier contact promotions whose candidate is now linked to another person or to nobody, ids only in the report, and ends incomplete", async () => {
+  const db = { ...fakeDb(), pending: [PRINCIPALS[0]!] };
+  db.promoted.set(PRINCIPALS[0]!, promotedAs("900000000031", "promoted"));
+  // Earlier runs promoted 41 to principal-secret-a (now linked to principal-secret-b: relinked), 42 to principal-secret-c
+  // (linked to nobody now) and 43 to principal-secret-d (still theirs).
+  db.promotedContacts = [{ principalId: "principal-secret-a", legacyId: "41", linkedTo: "principal-secret-b" },
+    { principalId: "principal-secret-c", legacyId: "42", linkedTo: null }, { principalId: "principal-secret-d", legacyId: "43", linkedTo: "principal-secret-d" }];
+  const dir = mkdtempSync(path.join(tmpdir(), "m4-cli-"));
+  try {
+    const w = await acceptedWrite(db, dir);
+    const h = harness({ dir, db, env: { M4_ACCEPTED_WRITE: w.invocation, M4_EXPECTED_PLAN: w.plan } });
+    assert.equal(await main(["promote"], h.deps), 3, h.err.join(" "));
+    const r = h.receipt("promote");
+    assert.deepEqual([r.status, r.promotion!.promoted, r.contactsSincePromoted], ["incomplete", 1, { moved: 1, unlinked: 1 }], "this run's walk is unchanged; the run is incomplete");
+    const report = JSON.parse(readFileSync(path.join(dir, "out", `${h.invocation}.promote.report.json`), "utf8"));
+    assert.deepEqual(report.contactsSincePromoted, { moved: ["41"], unlinked: ["42"] }, "the private report names the legacy ids only");
+    const seen = JSON.stringify(r) + h.out.join("\n") + h.err.join("\n");
+    assert.ok(!seen.includes('"41"') && !seen.includes('"42"') && !seen.includes("principal-secret"), "the receipt and log carry counts only");
+    assert.ok(!JSON.stringify(report).includes("principal-secret"), "the report names no person");
+    assert.ok(h.out.includes("promote sincePromoted moved=1 unlinked=1"));
+    assert.ok(h.out.some((l) => l.startsWith("m4 promote incomplete ")));
+    assert.equal(db.writer, null, "the writer lock is released");
+    // The same promotions, read back unreadable: the run fails, never ok.
+    const broken = { ...db, promotedContacts: [{ principalId: "principal-secret-a", legacyId: "41;x", linkedTo: null }] };
+    const w2 = await acceptedWrite(broken, dir);
+    const b = harness({ dir, db: broken, env: { M4_ACCEPTED_WRITE: w2.invocation, M4_EXPECTED_PLAN: w2.plan } });
+    assert.equal(await main(["promote"], b.deps), 1);
+    assert.deepEqual([b.receipt("promote").status, b.receipt("promote").code], ["failed", "m4.report.unsafe"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
