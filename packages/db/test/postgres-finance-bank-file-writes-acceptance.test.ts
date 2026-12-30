@@ -265,7 +265,7 @@ test("BANK_FILE_WRITES_ACCEPT_RENDER a file in a test-only format downloads thro
   const gatewayCall = await gateway(t);
   assert.deepEqual(await answer(await gatewayCall("finance", batchPath(batchId, "download"))), [409, { error: "format_not_approved", hold: true }]);
   // And without the deploy secret, the gateway holds it the same way: the format hold comes first.
-  const unset = await gateway(t, undefined);
+  const unset = await gateway(t, "");
   assert.deepEqual(await answer(await unset("finance", batchPath(batchId, "download"))), [409, { error: "format_not_approved", hold: true }]);
 });
 
@@ -298,14 +298,23 @@ test("BANK_FILE_WRITES_ACCEPT_ABK the real gateway makes the legacy ABK workbook
   const batchId = made.batchId as string;
   assert.equal((await answer(await call("finance", batchPath(batchId, "payees"), { command: randomUUID() })))[0], 201);
   const today = await kuwaitToday();
-  const [factsStatus, facts] = await answer(await call("finance", batchPath(batchId, "facts"), { format: "abk-legacy-xlsx", formatVersion: "legacy-55119d36", effectiveDate: today, command: randomUUID() }));
+  const abkFacts = () => ({ format: "abk-legacy-xlsx", formatVersion: "legacy-55119d36", effectiveDate: today, command: randomUUID() });
+  // The facts are frozen with the deploy's account and bound to it, so they can't be frozen without one.
+  // (An empty value is no account; an undefined one would take the helper's default.)
+  for (const debit of ["", DEBIT])
+    assert.deepEqual(await answer(await (await gateway(t, debit))("finance", batchPath(batchId, "facts"), abkFacts())), [409, { error: "debit_account_unset", hold: true }], String(debit));
+  const [factsStatus, facts] = await answer(await call("finance", batchPath(batchId, "facts"), abkFacts()));
   assert.equal(factsStatus, 201, JSON.stringify(facts));
-  // Without the secret, or with one that isn't an ABK account, the format makes no file.
-  for (const debit of [undefined, DEBIT]) {
+  // Only a fingerprint of the account is kept, never the account.
+  const bound = (await pool.query<{ f: string }>("SELECT debit_account_fingerprint AS f FROM pay_bank_file_batch_facts WHERE batch_id=$1", [batchId])).rows[0]!.f;
+  assert.match(bound, /^dav1:[0-9a-f]{64}$/u);
+  for (const table of WATCHED) assert.equal(Number((await pool.query(`SELECT count(*) FROM ${table} t WHERE t::text LIKE $1`, [`%${ACCOUNT}%`])).rows[0].count), 0, `${table} never holds the account`);
+  // Without the secret, or with one other than the account the facts were frozen with, no file is made.
+  for (const [debit, reason] of [["", "debit_account_unset"], [DEBIT, "debit_account_changed"]] as const) {
     const g = await gateway(t, debit);
     const held = await g("finance", batchPath(batchId, "download"));
     assert.deepEqual([held.status, held.headers.get("content-type")], [409, "application/json"], `no file without an ABK account (${String(debit)})`);
-    assert.deepEqual(await held.json(), { error: "format_hold", hold: true, reason: "debit_account_unset" });
+    assert.deepEqual(await held.json(), { error: "format_hold", hold: true, reason });
   }
   assert.deepEqual(await answer(await (await gateway(t, ACCOUNT))("financeCompany", batchPath(batchId, "download"))), [404, { error: "not_found" }], "a company's own finance can't download it");
   const res = await call("finance", batchPath(batchId, "download"));
@@ -326,4 +335,11 @@ test("BANK_FILE_WRITES_ACCEPT_ABK the real gateway makes the legacy ABK workbook
     ...order.map((o) => row[o.person_id]!(o.line_id))] });
   // The same file every time: the bytes depend on the frozen manifest, payees, facts and account only.
   assert.deepEqual(new Uint8Array(await (await call("finance", batchPath(batchId, "download"))).arrayBuffer()), bytes);
+  // The deploy's account changes: the frozen file is never made with it. It holds, and the same serial never names
+  // other bytes; with the account it was frozen with, the same bytes come back.
+  const changed = await (await gateway(t, "0888888888002"))("finance", batchPath(batchId, "download"));
+  assert.deepEqual([changed.status, changed.headers.get("content-type")], [409, "application/json"]);
+  assert.deepEqual(await changed.json(), { error: "format_hold", hold: true, reason: "debit_account_changed" });
+  const restored = await (await gateway(t, ACCOUNT))("finance", batchPath(batchId, "download"));
+  assert.deepEqual([restored.status, createHash("sha256").update(new Uint8Array(await restored.arrayBuffer())).digest("hex")], [200, res.headers.get("x-content-sha256")]);
 });

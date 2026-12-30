@@ -11,11 +11,20 @@ const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const http = built("apps/gateway/src/billing/finance-bank-file-writes-http.js");
 const wiring = built("apps/gateway/src/wiring/billing.js");
 const abk = built("packages/payroll/src/abk-legacy-format.js");
+const store = new URL("../dist/billing/postgres-bank-file-batch-store.js", import.meta.url);
 const suite = fileURLToPath(built("packages/db/test/postgres-finance-bank-file-writes-acceptance.test.js"));
 const mutations = [
   ["approve no format on the gateway", "BANK_FILE_WRITES_ACCEPT_ABK", wiring, "new PostgresBankFileBatchStore(pool, fileGate, voidDecision, APPROVED_DEPLOY_BANK_FILE_FORMATS)", "new PostgresBankFileBatchStore(pool, fileGate, voidDecision)"],
   ["write a fixed debit account into the ABK file", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "debitAccount: input.debitAccount }", 'debitAccount: "0000000000000" }'],
-  ["make an ABK file from an account of any shape", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "input.debitAccount === null || !DEBIT_ACCOUNT.test(input.debitAccount)", "input.debitAccount === null"],
+  // The render-side shape check stays as defence in depth: through the store, the account is always the one the facts were
+  // frozen with, which the freeze already accepted, so removing it alone is equivalent. The freeze check is mutated instead.
+  ["freeze ABK facts with an account of any shape", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "acceptsDebitAccount: (account) => DEBIT_ACCOUNT.test(account)", "acceptsDebitAccount: () => true"],
+  ["freeze ABK facts without the deploy's account", "BANK_FILE_WRITES_ACCEPT_ABK", store,
+    "if (format.acceptsDebitAccount && (debitAccount === null || !format.acceptsDebitAccount(debitAccount)))", "if (false)"],
+  ["keep no fingerprint of the account the facts were frozen with", "BANK_FILE_WRITES_ACCEPT_ABK", store,
+    "const fingerprint = format.acceptsDebitAccount ? await debitAccountFingerprint(batchId, debitAccount) : null;", "const fingerprint = null;"],
+  ["make a frozen file again with another account", "BANK_FILE_WRITES_ACCEPT_ABK", store,
+    "await debitAccountFingerprint(batchId, debitAccount) !== bound", "false"],
   ["name the ABK file other than legacy does", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "name: `T${input.facts.serial}V1.xlsx`", "name: `T${input.facts.serial}.xlsx`"],
   ["accept a cross-site post", "BANK_FILE_WRITES_ACCEPT_DENIED", http, "if (!download && (!service.origin || !sameOrigin(req, service.origin)))", "if (false)"],
   ["write without a session", "BANK_FILE_WRITES_ACCEPT_DENIED", http, "if (!viewer) {", "if (false) {"],
@@ -24,7 +33,7 @@ const mutations = [
   ["answer a payee freeze with the accounts and names", "BANK_FILE_WRITES_ACCEPT_NORMAL", http,
     "return json(res, 201, { batchId: p.batchId, payeeCount: p.payeeCount, payeesSha256: p.payeesSha256, frozenAt: p.frozenAt });", "return json(res, 201, p);"],
   ["show the format hold as an ordinary conflict", "BANK_FILE_WRITES_ACCEPT_NORMAL", http,
-    'return r.code === "format_not_approved" ? held(req, res, r.code) : conflict(req, res, r.code);', "return conflict(req, res, r.code);"],
+    'return r.code === "format_not_approved" || r.code === "debit_account_unset" ? held(req, res, r.code) : conflict(req, res, r.code);', "return conflict(req, res, r.code);"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000 });

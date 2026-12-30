@@ -256,7 +256,10 @@ what the legacy repo already implements is needed. That settles three rows above
   native legacy output (commit afe792cb, `legacy-abk-native/`).
 - **Native file contract:** that output.
 - **Debit account:** legacy hard-codes it in source. Here it is the deploy's `BANK_FILE_DEBIT_ACCOUNT` secret, a
-  13-digit ABK account, never in the repo, and the file holds without it.
+  13-digit ABK account, never in the repo, and the file holds without it. A file's facts can't be frozen without it,
+  and are frozen bound to it: the batch keeps only a salted scrypt fingerprint (`dav1:`, salted with the batch id, never
+  the account). A download with another account holds as `debit_account_changed`, so a serial and filename never name
+  other bytes; with the account it was frozen with, the same bytes come back.
 
 The other rows stay open. Downloading the file marks nothing sent or paid, and nothing is delivered to a bank.
 AUB, KFH and S123 exports are not approved by this.

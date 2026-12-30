@@ -29,8 +29,8 @@ export interface BankFileRenderInput {
   /** The file's own facts, frozen once at export prepare: the format it is made in, its serial and effective date. */
   readonly facts: BankFileRenderFacts;
   /**
-   * The account StudentHub pays from, given at render time from the deploy's secret (never stored, logged or
-   * committed); null when the deploy has none. A format that needs it holds without it.
+   * The account StudentHub pays from, from the deploy's secret (never stored, logged or committed), and only when it is
+   * the account the file's facts were frozen with; null otherwise. A format that needs it holds without it.
    */
   readonly debitAccount: string | null;
 }
@@ -43,6 +43,11 @@ export type BankFileFormatResult =
 export interface BankFileFormat {
   /** Stable identifier and the provider-issued version it implements; a new version is a new entry, never an edit. */
   readonly id: string; readonly version: string;
+  /**
+   * For a format that writes the debit account into the file: whether this account is one it can use. Its facts are
+   * then frozen only with such an account, and bound to it (the store keeps a fingerprint, never the account).
+   */
+  readonly acceptsDebitAccount?: (account: string) => boolean;
   render(input: BankFileRenderInput): BankFileFormatResult | Promise<BankFileFormatResult>;
 }
 

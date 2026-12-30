@@ -9,7 +9,8 @@
  *
  * Kept from legacy: every column and value, the within-bank account extraction, `S <line id>` payment details, `OUR`
  * charges, and the file name from the file's serial. Not kept: legacy's hard-coded debit account (the deploy's
- * `BANK_FILE_DEBIT_ACCOUNT` secret is given at render, and the file holds without it), and its cell typing quirks
+ * `BANK_FILE_DEBIT_ACCOUNT` secret, bound to the file's facts when they are frozen, so the file holds without it or with
+ * another account), and its cell typing quirks
  * (a leading `=` became a formula, a 13-digit account a number); here every identifier is text and only the amount is
  * a number, so a name or account can't change meaning in Excel.
  */
@@ -52,6 +53,7 @@ async function render(input: BankFileRenderInput): Promise<BankFileFormatResult>
   return { kind: "rendered", lineCount: lines.length, candidateTotal: kwd(total), files: [{ name: `T${input.facts.serial}V1.xlsx`, mediaType: XLSX, bytes }] };
 }
 
-export const LEGACY_ABK_FORMAT: BankFileFormat = Object.freeze({ id: LEGACY_ABK_FORMAT_ID, version: LEGACY_ABK_FORMAT_VERSION, render });
+export const LEGACY_ABK_FORMAT: BankFileFormat = Object.freeze({ id: LEGACY_ABK_FORMAT_ID, version: LEGACY_ABK_FORMAT_VERSION,
+  acceptsDebitAccount: (account: string) => DEBIT_ACCOUNT.test(account), render });
 /** The bank file formats this deploy approves: the legacy ABK workbook. */
 export const APPROVED_DEPLOY_BANK_FILE_FORMATS: readonly BankFileFormat[] = Object.freeze([LEGACY_ABK_FORMAT]);

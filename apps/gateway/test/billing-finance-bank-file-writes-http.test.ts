@@ -27,8 +27,8 @@ async function rig(t: TestContext, store: Partial<FinanceBankFileWritePorts> = {
   const base: FinanceBankFileWritePorts = {
     async prepare(who, id, version, command) { calls.push(`prepare:${who}:${id}:${version}:${command}`); return who === "fin" ? { kind: "prepared", manifest: MANIFEST } : { kind: "refused", code: "not_found" }; },
     async freezePayees(who, batch, command) { calls.push(`payees:${who}:${batch}:${command}`); return who === "fin" ? { kind: "frozen", payees: PAYEES } : { kind: "refused", code: "not_found" }; },
-    async freezeFacts(who, batch, chosen, command) {
-      calls.push(`facts:${who}:${batch}:${chosen.formatId}:${chosen.formatVersion}:${chosen.effectiveDate}:${command}`);
+    async freezeFacts(who, batch, chosen, command, debitAccount) {
+      calls.push(`facts:${who}:${batch}:${chosen.formatId}:${chosen.formatVersion}:${chosen.effectiveDate}:${command}`); seen.push(debitAccount);
       return who === "fin" ? { kind: "refused", code: "format_not_approved" } : { kind: "refused", code: "not_found" };
     },
     async render(who, batch, debitAccount) { calls.push(`render:${who}:${batch}`); seen.push(debitAccount); return who === "fin" ? { kind: "hold", code: "format_not_approved" } : { kind: "refused", code: "not_found" }; },
@@ -132,8 +132,16 @@ test("BANK_FILE_WRITES_DOWNLOAD a rendered file leaves only with the deploy's de
   }
 });
 
-test("BANK_FILE_WRITES_DEBIT the store's render is handed the deploy's debit account, trimmed, or null without one", async (t) => {
+test("BANK_FILE_WRITES_DEBIT the store's facts freeze and render are handed the deploy's debit account, trimmed, or null without one", async (t) => {
   seen.length = 0;
-  for (const debit of [undefined, "   ", ` ${DEBIT} `]) await (await rig(t, {}, debit)).call(`/finance/bank-files/batches/${BATCH}/download`, FIN);
-  assert.deepEqual(seen, [null, null, DEBIT]);
+  for (const debit of [undefined, "   ", ` ${DEBIT} `]) {
+    const x = await rig(t, {}, debit);
+    await x.call(`/finance/bank-files/batches/${BATCH}/facts`, FIN, { format: "abk-legacy-xlsx", formatVersion: "legacy-55119d36", effectiveDate: "2027-01-05", command: COMMAND });
+    await x.call(`/finance/bank-files/batches/${BATCH}/download`, FIN);
+  }
+  assert.deepEqual(seen, [null, null, null, null, DEBIT, DEBIT]);
+  const unset = await rig(t, { freezeFacts: async () => ({ kind: "refused", code: "debit_account_unset" }) });
+  const r = await unset.call(`/finance/bank-files/batches/${BATCH}/facts`, FIN, { format: "abk-legacy-xlsx", formatVersion: "legacy-55119d36", effectiveDate: "2027-01-05", command: COMMAND }, { accept: "text/html" });
+  assert.equal(r.status, 409);
+  assert.ok((await r.text()).includes("until the debit account is set up for this deploy"));
 });

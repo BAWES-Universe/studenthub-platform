@@ -29,6 +29,9 @@ test("ABK_LEGACY_FORMAT holds, with a code and no data, without what the legacy 
   for (const debitAccount of [null, "", "099999999900", "09999999990011", "SYNTHETIC0001", " 0999999999001"])
     assert.deepEqual(await hold({ debitAccount }), { kind: "hold", reason: "debit_account_unset" }, String(debitAccount));
   assert.deepEqual(await hold({ currencyCode: "USD" }), { kind: "hold", reason: "currency_not_kwd" });
+  // The same rule decides which account the facts can be frozen with.
+  for (const account of ["", "099999999900", "09999999990011", "SYNTHETIC0001", " 0999999999001"]) assert.equal(LEGACY_ABK_FORMAT.acceptsDebitAccount(account), false, account);
+  assert.equal(LEGACY_ABK_FORMAT.acceptsDebitAccount("0999999999001"), true);
   for (const gap of [{ ibanBankCode: null }, { swiftCode: null }, { abkCode: null }])
     assert.deepEqual(await hold({ payees: [payee(1, gap), payee(2)] }), { kind: "hold", reason: "bank_routing_missing" }, JSON.stringify(gap));
   for (const candidateTotal of ["1.25", "-1.250", "1.2500"])

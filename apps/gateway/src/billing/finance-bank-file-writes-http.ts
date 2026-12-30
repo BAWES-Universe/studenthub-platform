@@ -19,8 +19,9 @@ import { transferIdOf } from "./bank-results-http.js";
  * The store freezes facts only in a format the deploy approved (the wiring passes the legacy ABK workbook) and refuses
  * any other with `format_not_approved`. Nothing here approves a format. A download holds while the deploy has no
  * debit account (the `BANK_FILE_DEBIT_ACCOUNT` secret): the account is read from the deploy's environment only, handed
- * to the format to write into the file, never written to a response header, a page, a log or the repository, and no
- * file is made without it.
+ * to the store, which freezes a format's facts with it (keeping a fingerprint, never the account) and renders only with
+ * that same account, so a frozen file never changes. It is never written to a response header, a page, a log or the
+ * repository, and no file is made without it.
  *
  * Answers carry no account number, name, person or line: a prepare answers the manifest's header, a payee freeze its
  * count and digest. The same `command` (a UUID the page makes once per form) replays the same answer. Access is the
@@ -33,11 +34,13 @@ type Refused<T> = Extract<T, { kind: "refused" }>;
 export interface FinanceBankFileWritePorts {
   prepare(principalId: string, transferId: string, expectedVersion: number, commandId: string): Promise<BankFilePrepare>;
   freezePayees(principalId: string, batchId: string, commandId: string): Promise<BankFileFreeze>;
-  freezeFacts(principalId: string, batchId: string, chosen: { readonly formatId: string; readonly formatVersion: string; readonly effectiveDate: string }, commandId: string): Promise<BankFileFactsFreeze>;
+  freezeFacts(principalId: string, batchId: string, chosen: { readonly formatId: string; readonly formatVersion: string; readonly effectiveDate: string }, commandId: string,
+    debitAccount: string | null): Promise<BankFileFactsFreeze>;
   render(principalId: string, batchId: string, debitAccount: string | null): Promise<BankFileRender | Refused<BankFileRenderReady>>;
 }
-export interface FinanceBankFileWritesHttp extends Omit<FinanceBankFileWritePorts, "render"> {
-  /** Renders with the deploy's debit account, which the service adds; the handler never holds it. */
+export interface FinanceBankFileWritesHttp extends Omit<FinanceBankFileWritePorts, "render" | "freezeFacts"> {
+  /** Freezes facts, and renders, with the deploy's debit account, which the service adds; the handler never holds it. */
+  freezeFacts(principalId: string, batchId: string, chosen: { readonly formatId: string; readonly formatVersion: string; readonly effectiveDate: string }, commandId: string): Promise<BankFileFactsFreeze>;
   render(principalId: string, batchId: string): Promise<BankFileRender | Refused<BankFileRenderReady>>;
   viewer(sessionId: string | undefined): Promise<string | undefined>;
   readonly origin: string | undefined;
@@ -46,14 +49,15 @@ export interface FinanceBankFileWritesHttp extends Omit<FinanceBankFileWritePort
 }
 export function createFinanceBankFileWritesHttp(ports: { sessions: Pick<SessionStore, "get">; store: FinanceBankFileWritePorts; origin: string | undefined;
   debitAccount: () => string | undefined }): FinanceBankFileWritesHttp {
+  const account = () => ports.debitAccount()?.trim() || null;
   return {
     async viewer(sessionId) { return sessionId ? (await ports.sessions.get(sessionId))?.personId : undefined; },
     origin: ports.origin || undefined,
     debitAccountSet: () => Boolean(ports.debitAccount()?.trim()),
     prepare: (viewer, id, version, command) => ports.store.prepare(viewer, id, version, command),
     freezePayees: (viewer, batch, command) => ports.store.freezePayees(viewer, batch, command),
-    freezeFacts: (viewer, batch, chosen, command) => ports.store.freezeFacts(viewer, batch, chosen, command),
-    render: (viewer, batch) => ports.store.render(viewer, batch, ports.debitAccount()?.trim() || null),
+    freezeFacts: (viewer, batch, chosen, command) => ports.store.freezeFacts(viewer, batch, chosen, command, account()),
+    render: (viewer, batch) => ports.store.render(viewer, batch, account()),
   };
 }
 
@@ -79,7 +83,8 @@ const invalid = (req: IncomingMessage, res: ServerResponse) => reply(req, res, 4
 const HELD = "This bank file can't be made in that format.";
 /** Why an approved format held, by its reason code. */
 const FORMAT_HOLDS: Readonly<Record<string, string>> = Object.freeze({
-  debit_account_unset: "No bank file can be downloaded until the debit account is set up for this deploy.",
+  debit_account_unset: "No bank file can be made or downloaded until the debit account is set up for this deploy.",
+  debit_account_changed: "The deploy's debit account changed since this file's facts were frozen, so the file is not made again with another account. Void it and prepare a new one.",
   currency_not_kwd: "ABK bank files are made in KWD only.",
   bank_routing_missing: "A person's bank has no ABK routing details (IBAN code, SWIFT and ABK code) on file.",
   amount_not_fils: "A line's amount is not in whole fils.",
@@ -150,7 +155,7 @@ export async function handleFinanceBankFileWrites(req: IncomingMessage, res: Ser
       if (r.kind === "refused") {
         if (r.code === "not_found") return notFound(req, res);
         if (r.code === "invalid_input") return invalid(req, res);
-        return r.code === "format_not_approved" ? held(req, res, r.code) : conflict(req, res, r.code);
+        return r.code === "format_not_approved" || r.code === "debit_account_unset" ? held(req, res, r.code) : conflict(req, res, r.code);
       }
       const f = r.facts;
       return json(res, 201, { batchId: f.batchId, formatId: f.formatId, formatVersion: f.formatVersion, serial: f.serial, effectiveDate: f.effectiveDate, frozenAt: f.frozenAt });
