@@ -3,6 +3,7 @@
 -- and the claim keeps any later generation of the period from paying them. Every later generation
 -- of the company shows them as late hours and holds until Finance records what became of each
 -- lineage: paid by an amount of a line Finance added, or waived with a reason. Depends on 0556.
+-- Late hours are paid in KWD only: the paying line, its transfer and the claimed transfer are all KWD. No conversion.
 --
 -- A decision is bound to the exact Work it reviewed (pay_late_hours_work_version: the whole session
 -- chain from the root, every session's state). It is immutable. If the Work changes afterwards
@@ -66,10 +67,11 @@ BEGIN
   SELECT l.candidate_total INTO line FROM pay_transfer_lines l JOIN pay_generation_claims c ON c.line_id = NEW.claim_line_id
     JOIN pay_transfers lt ON lt.id = l.transfer_id JOIN pay_transfers ct ON ct.id = c.transfer_id
    WHERE l.id = NEW.paid_line_id AND l.person_id = c.person_id AND lt.company_id = ct.company_id AND l.candidate_total > 0
+     AND l.currency_code = 'KWD' AND lt.currency_code = 'KWD' AND ct.currency_code = 'KWD'
      AND NOT lt.deleted AND lt.status <> 'cancelled' AND NOT EXISTS (SELECT 1 FROM pay_generation_claims g WHERE g.line_id = l.id)
    FOR UPDATE OF l;
   IF NOT FOUND THEN
-   RAISE EXCEPTION 'late hours are paid by a standing line Finance added for the same person and company' USING ERRCODE = '23514', CONSTRAINT = 'pay_late_hours_invalid_line';
+   RAISE EXCEPTION 'late hours are paid in KWD by a standing KWD line Finance added for the same person and company' USING ERRCODE = '23514', CONSTRAINT = 'pay_late_hours_invalid_line';
   END IF;
   SELECT COALESCE(sum(d.amount), 0) INTO allocated FROM pay_late_hours_dispositions d WHERE d.paid_line_id = NEW.paid_line_id;
   IF allocated + NEW.amount > line.candidate_total THEN
