@@ -70,6 +70,10 @@
       "types": "./dist/access/legacy-access-review.d.ts",
       "import": "./dist/access/legacy-access-review.js"
     },
+    "./legacy-access-decisions": {
+      "types": "./dist/access/legacy-access-decisions.d.ts",
+      "import": "./dist/access/legacy-access-decisions.js"
+    },
     "./recruit": {
       "types": "./dist/recruit/index.d.ts",
       "import": "./dist/recruit/index.js"

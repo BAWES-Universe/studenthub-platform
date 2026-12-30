@@ -19,9 +19,12 @@ const offers = new URL("../dist/access/legacy-access-offers.js", import.meta.url
 const grant = new URL("../dist/access/legacy-grant.js", import.meta.url);
 const decisions = new URL("../dist/access/legacy-decisions.js", import.meta.url);
 const review = new URL("../dist/access/legacy-access-review.js", import.meta.url);
+// The migrations run from source, so 0416's triggers are mutated in place (and restored like the built modules).
+const recorder = new URL("../migrations/0416_legacy_access_decision_recorder.sql", import.meta.url);
+const successor = new URL("../migrations/0418_legacy_access_desk_successor.sql", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED"];
+const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED", "OFFERS_RECORDER", "OFFERS_DESK_SUCCESSOR"];
 const BASELINE_STEP = "baseline rules";
 const mutations = [
   ["deleted person included", "baseline rules", "OFFERS_BASELINE", mapper,
@@ -80,6 +83,14 @@ const mutations = [
     "if (!await accepted(client))", "if (false)"],
   ["pending run blocks staff", "pending run blocks staff", "OFFERS_IDENTITY", review,
     "if (!await accepted(client))", "if (false)"],
+  ["staff preview of an expired offer", "no assignment preview for an expired offer", "OFFERS_EXPIRY", review,
+    "if (record.lapsed)", "if (false)"],
+  ["staff records CTE not inlined", "the exact-id staff query inlines its records CTE", "OFFERS_EXPIRY", review,
+    "claimed_by,expires_at FROM legacy_access_offers", "claimed_by,CASE WHEN clock_timestamp() IS NOT NULL THEN expires_at END FROM legacy_access_offers"],
+  ["staff lapse ignores the deadline", "the staff queue marks the lapsed offer expired", "OFFERS_EXPIRY", review,
+    "r.expires_at <= clock_timestamp() AS lapsed", "false AS lapsed"],
+  ["staff queue hides expiry", "the staff queue marks the lapsed offer expired", "OFFERS_EXPIRY", review,
+    "...(r.lapsed ? { expired: true } : {})", "...({})"],
   ["duplicate claim", "duplicate claim", "OFFERS_IDENTITY", offers,
     "return \"alreadyAccepted\";", "return \"notFound\";"],
   ["audit correlation", "audit correlation", "OFFERS_IDENTITY", grant,
@@ -156,11 +167,64 @@ const mutations = [
     "AND v.email=principal_email_key(p.email)", "AND v.email=p.email"],
   ["verified bypasses staff policy", "staffOnly never offers", "OFFERS_ROUNDTRIP", storeImport,
     "policy === \"offer\" ? null", "true ? null"],
+  // 0418: the successor desk, issue #1293, beside #393 and nothing else, in the issuer and both tables' CHECKs.
+  ["issuer takes any issue", "the issuer refuses https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1", "OFFERS_DESK_SUCCESSOR", decisions,
+    "(pull\\/393|issues\\/1293)#issuecomment-", "(pull\\/393|issues\\/[0-9]+)#issuecomment-"],
+  ["issuer keeps only the old desk", "an issue #1293 comment is accepted by the issuer", "OFFERS_DESK_SUCCESSOR", decisions,
+    "(pull\\/393|issues\\/1293)#issuecomment-", "(pull\\/393)#issuecomment-"],
+  ["authorization check takes any issue", "an authorization for another link", "OFFERS_DESK_SUCCESSOR", successor,
+    "legacy_access_decision_authorizations_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/1293)",
+    "legacy_access_decision_authorizations_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/[0-9]+)"],
+  ["decision check takes any issue", "a decision row with another link, even with its triggers off", "OFFERS_DESK_SUCCESSOR", successor,
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/1293)",
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/[0-9]+)"],
+  ["decision check keeps only the old desk", "recorded from the #1293 authorization", "OFFERS_DESK_SUCCESSOR", successor,
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393|issues/1293)",
+    "legacy_access_decisions_desk_url_check\n  CHECK (desk_url ~ '^https://github[.]com/BAWES-Universe/studenthub-platform/(pull/393)"],
   // 0417: the access pages trust only the latest ok write that reconciled access and was activated after its receipt.
   ["access live without activation", "a write that skipped access hides offers", "OFFERS_IDENTITY", grant,
     "AND h.activated_invocation = w.invocation", ""],
   ["incomplete write activated", "an incomplete write cannot be activated", "OFFERS_IDENTITY", storeImport,
     "AND w.status = 'ok'", ""],
+  // 0416: decisions only from a one-time authorization. Each database check is the only guard for a row written past
+  // the CLI (the journey's direct inserts); each CLI and page check is the only guard of its own (the request match,
+  // the operator organization, the issue page's operator, member and signer checks, and the reader's separation).
+  ["used authorization recorded", "the database refuses a used authorization", "OFFERS_RECORDER", recorder,
+    "IF NOT FOUND OR a.used_at IS NOT NULL OR", "IF NOT FOUND OR"],
+  ["expired authorization recorded", "the database refuses an expired authorization", "OFFERS_RECORDER", recorder,
+    " OR a.expires_at <= clock_timestamp()", ""],
+  ["other target recorded", "the database refuses an authorization for another target", "OFFERS_RECORDER", recorder,
+    "OR a.target_id IS DISTINCT FROM (SELECT target_id FROM legacy_import_target) THEN", "THEN"],
+  ["recorder not the authorization's", "the database refuses a recorder the authorization does not name", "OFFERS_RECORDER", recorder,
+    "IF NEW.recorded_by IS DISTINCT FROM a.principal_id OR", "IF"],
+  ["value not the authorization's", "the database refuses a value the authorization does not name", "OFFERS_RECORDER", recorder,
+    "OR NEW.value IS DISTINCT FROM a.value ", ""],
+  ["member revision not the authorization's", "the database refuses a member revision the authorization does not name", "OFFERS_RECORDER", recorder,
+    " OR NEW.member_revision IS DISTINCT FROM a.member_revision THEN", " THEN"],
+  ["operator not rechecked at insert", "revoked at record time", "OFFERS_RECORDER", recorder,
+    "  IF NOT EXISTS (SELECT 1 FROM principals p", "  IF false AND NOT EXISTS (SELECT 1 FROM principals p"],
+  ["sign-off of a replaced member decision", "the database refuses a sign-off of a replaced D1", "OFFERS_RECORDER", recorder,
+    "IF latest IS DISTINCT FROM NEW.member_revision OR member_value IS DISTINCT FROM NEW.value THEN", "IF false THEN"],
+  ["recorder signs own member decision", "own sign-off even past the page", "OFFERS_RECORDER", recorder,
+    "IF member_by = NEW.recorded_by THEN", "IF false THEN"],
+  ["authorization not marked used", "the authorization is used", "OFFERS_RECORDER", recorder,
+    "  UPDATE legacy_access_decision_authorizations SET used_at = clock_timestamp() WHERE id = a.id;", ""],
+  ["authorization rewritten as it is used", "an unused authorization is never rewritten as it is used", "OFFERS_RECORDER", recorder,
+    "\n     OR (to_jsonb(NEW) - 'used_at') <> (to_jsonb(OLD) - 'used_at')", ""],
+  ["request value not matched", "refused decisionAuthorization", "OFFERS_RECORDER", decisions,
+    "|| a.value !== request.value", ""],
+  ["request desk link not matched", "refused decisionAuthorization", "OFFERS_RECORDER", decisions,
+    "|| a.desk_url !== request.deskUrl", ""],
+  ["operator organization not matched", "refused decisionAuthorization", "OFFERS_RECORDER", decisions,
+    "a.operator_org_id !== operatorOrgId || ", ""],
+  ["issue skips the operator check", "a staff member who is no operator admin", "OFFERS_RECORDER", decisions,
+    "return refuse(\"notOperator\");", "void 0;"],
+  ["issue signs an older member decision", "a sign-off of an older D1", "OFFERS_RECORDER", decisions,
+    "return refuse(\"memberChanged\");", "void 0;"],
+  ["issue lets the recorder sign off", "the page refuses A", "OFFERS_RECORDER", decisions,
+    "return refuse(\"signerIsRecorder\");", "void 0;"],
+  ["reader accepts a same-person sign-off", "a same-person sign-off reads as no terms", "OFFERS_RECORDER", decisions,
+    "|| signoff.recorded_by === member.recorded_by)", ")"],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern GPT asked
@@ -703,7 +767,7 @@ async function harnessDatabases() {
     return (await client.query("SELECT datname FROM pg_database WHERE datname LIKE 'loff\\_%' OR datname LIKE 'loff\\_inflight\\_template\\_%' ORDER BY 1")).rows.map((r) => r.datname);
   } finally { await closeClient(client); }
 }
-const harnessFiles = [storeImport, mapper, offers, grant, decisions, review, suiteUrl];
+const harnessFiles = [storeImport, mapper, offers, grant, decisions, review, recorder, successor, suiteUrl];
 /**
  * Processes (not zombies, not this one) whose LOFF_MUT_LINEAGE names `scope`, each with its own scope if it is a
  * copy, and `unknown`: whatever could not be checked. Discovery fails closed. A missing or unreadable /proc, or a process

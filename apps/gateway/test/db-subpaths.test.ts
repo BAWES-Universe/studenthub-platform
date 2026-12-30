@@ -22,11 +22,12 @@ async function moduleFor(specifier: string): Promise<Record<string, unknown>> {
 
 test("PREP_EXPORTS explicit database area exports resolve with their assigned values", async () => {
   const manifest = JSON.parse(await readFile(resolve("packages/db/package.json"), "utf8")) as { exports: Record<string, Record<string, string>> };
-  assert.deepEqual(Object.keys(manifest.exports).sort(), [".", ...areas.map(area => `./${area}`), "./assertions", "./billing", "./comms", "./import", "./legacy-access-offers", "./legacy-access-review", "./reports", "./universe", "./work"].sort());
+  assert.deepEqual(Object.keys(manifest.exports).sort(), [".", ...areas.map(area => `./${area}`), "./assertions", "./billing", "./comms", "./import", "./legacy-access-decisions", "./legacy-access-offers", "./legacy-access-review", "./reports", "./universe", "./work"].sort());
   // Keep staff-only records outside the claimant store, the access barrel and the root.
-  for (const [path, name] of [["legacy-access-offers", "PostgresLegacyAccessOffers"], ["legacy-access-review", "PostgresLegacyAccessReview"]]) {
+  // The decisions subpath also carries the two calls its database suites and mutation harness use.
+  for (const [path, ...names] of [["legacy-access-decisions", "PostgresLegacyAccessDecisions", "accessTerms", "issueDecisionAuthorization"], ["legacy-access-offers", "PostgresLegacyAccessOffers"], ["legacy-access-review", "PostgresLegacyAccessReview"]]) {
     assert.deepEqual(manifest.exports[`./${path}`], { types: `./dist/access/${path}.d.ts`, import: `./dist/access/${path}.js` });
-    assert.deepEqual(Object.keys(await moduleFor(`@studenthub/db/${path}`)), [name]);
+    assert.deepEqual(Object.keys(await moduleFor(`@studenthub/db/${path}`)).sort(), names.sort());
   }
   assert.equal(JSON.stringify(manifest.exports).includes("*"), false);
   for (const area of areas) {
@@ -67,7 +68,7 @@ test("PREP_EXPORTS explicit database area exports resolve with their assigned va
     types: "./dist/billing/index.d.ts", import: "./dist/billing/index.js",
   });
   const billing = await moduleFor("@studenthub/db/billing");
-  assert.deepEqual(Object.keys(billing).sort(), ["BANK_FILE_SUMMARY_PAGE_SIZE", "CREDIT_REASON_MAX", "FINANCE_CONTRACT_STATUSES", "FINANCE_SETTLED_STATUSES", "FINANCE_TRANSFER_STATUSES", "LEGACY_STATEMENT_TIMEOUT_MS", "PAY_HISTORY_CALCULATION_VERSION", "PAY_HISTORY_PAGE_SIZE", "PostgresBankFileBatchStore", "PostgresBankResultStore", "PostgresBillingAccountStore", "PostgresFinanceContractReads", "PostgresFinanceSettledReads", "PostgresFinanceTransferReads", "PostgresLegacyInvoiceStore", "PostgresLegacyPayTotalsReads", "PostgresOrgRegistry", "PostgresPayHistoryReads", "PostgresTransferInvoiceEffects", "PostgresTransferInvoiceReads", "PostgresTransferInvoiceVoids", "TRANSFER_INVOICE_SERIES", "allocateInvoiceNumber", "bankFileManifestDigest", "bankFilePayeesDigest", "bankResultLifecyclePolicy", "candidateWorked", "creditReason", "issueInvoice", "listTransferInvoices", "operatorFinanceGate", "resolveInvoice", "transferInvoiceForLine"]);
+  assert.deepEqual(Object.keys(billing).sort(), ["BANK_FILE_SUMMARY_PAGE_SIZE", "CREDIT_REASON_MAX", "FINANCE_CONTRACT_STATUSES", "FINANCE_SETTLED_STATUSES", "FINANCE_TRANSFER_STATUSES", "LEGACY_STATEMENT_TIMEOUT_MS", "LEGACY_TRANSFER_STATUSES", "PAY_HISTORY_CALCULATION_VERSION", "PAY_HISTORY_PAGE_SIZE", "PostgresBankFileBatchStore", "PostgresBankResultStore", "PostgresBillingAccountStore", "PostgresFinanceContractReads", "PostgresFinanceLegacyTransferReads", "PostgresFinanceSettledReads", "PostgresFinanceTransferReads", "PostgresLegacyInvoiceStore", "PostgresLegacyPayTotalsReads", "PostgresOrgRegistry", "PostgresPayHistoryReads", "PostgresTransferInvoiceEffects", "PostgresTransferInvoiceReads", "PostgresTransferInvoiceVoids", "TRANSFER_INVOICE_SERIES", "allocateInvoiceNumber", "bankFileManifestDigest", "bankFilePayeesDigest", "bankResultLifecyclePolicy", "candidateWorked", "creditReason", "issueInvoice", "listTransferInvoices", "operatorFinanceGate", "resolveInvoice", "transferInvoiceForLine"]);
 });
 
 test("PREP_ROOT_SAME root database exports are the unchanged golden set and identical area objects", async () => {

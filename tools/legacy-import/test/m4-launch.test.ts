@@ -411,8 +411,15 @@ test("the wrapper keeps every setting the importer reads, so no mode loses one o
   const keep = new Set((/^keep="([^"]*)"$/m.exec(readFileSync(WRAPPER, "utf8"))?.[1] ?? "").split(" ").filter(Boolean));
   const read = new Set<string>();
   for (const file of ["tools/legacy-import/src/m4-cli.ts", "tools/legacy-import/m4-launch.mjs"]) {
-    for (const m of readFileSync(path.join(REPO, file), "utf8").matchAll(/\b(?:env|e)\.((?:M4|LEGACY_REFRESH)_[A-Z0-9_]+)/g)) read.add(m[1]!);
+    const text = readFileSync(path.join(REPO, file), "utf8");
+    for (const m of text.matchAll(/\b(?:env|e)\.((?:M4|LEGACY_REFRESH)_[A-Z0-9_]+)/g)) read.add(m[1]!);
+    // Settings read by destructuring (`const { M4_X: x } = env`) as well as by property.
+    for (const d of text.matchAll(/\{([^{}]*)\}\s*=\s*(?:env|e)\b/g)) {
+      for (const m of d[1]!.matchAll(/\b((?:M4|LEGACY_REFRESH)_[A-Z0-9_]+)\s*[:,}]/g)) read.add(m[1]!);
+      for (const m of d[1]!.matchAll(/\b((?:M4|LEGACY_REFRESH)_[A-Z0-9_]+)\s*$/g)) read.add(m[1]!);
+    }
   }
   assert.ok(read.has("M4_ACCEPTED_DOCCOPY") && read.has("M4_INVOCATION"), "the scan finds the importer's settings");
+  assert.ok(read.has("M4_ACCESS_DECISION") && read.has("M4_ACCESS_AUTHORIZATION"), "the scan finds destructured settings too");
   assert.deepEqual([...read].filter((name) => !keep.has(name)).sort(), []);
 });

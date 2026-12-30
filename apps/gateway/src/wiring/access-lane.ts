@@ -1,4 +1,5 @@
 import { PostgresLegacyAccessReview } from "@studenthub/db/legacy-access-review";
+import { PostgresLegacyAccessDecisions } from "@studenthub/db/legacy-access-decisions";
 import { mayOpenAccessAdmin } from "../../../../packages/access/src/grant-catalogue.js";
 import { legacyReviewWrites, mayAssignLegacyAccess } from "../../../../packages/access/src/legacy-access-review.js";
 import type { LegacyReviewPorts } from "../access/legacy-access-queue.js";
@@ -41,6 +42,8 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
   const reviews = new PostgresLegacyAccessReview({
     connectionString: settings.databaseUrl, mayOpen: mayOpenAccessAdmin, mayAssign: mayAssignLegacyAccess,
   });
+  // Migration 0416: one-time authorizations for `m4 accessdecision`, issued after a fresh sign-in.
+  const decisions = new PostgresLegacyAccessDecisions({ connectionString: settings.databaseUrl });
   const offers = settings.contactDigestKey ? new PostgresLegacyAccessOffers({
     connectionString: settings.databaseUrl, key: settings.contactDigestKey,
     log: () => console.warn("access.digestKeyMismatch"),
@@ -66,7 +69,7 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
   return {
     services: { application: {
       access: { sessions: access.loginStore.sessions, reads: store, ...(offers ? { offers } : {}), ...(writes ? { writes } : {}), pauses: { reads: pauses, ...(pauseWrites ? { writes: pauseWrites } : {}) }, views, account: accountSessions, stores: { reads: store, ...(storeWrites ? { writes: storeWrites } : {}) }, readers: { reads: store, ...(readerWrites ? { writes: readerWrites } : {}) } },
-      legacyReview: { reads: reviews, ...(settings.safeWriteKey ? { writes: legacyReviewWrites(reviews, settings.safeWriteKey) } : {}) },
+      legacyReview: { reads: reviews, decisions, ...(settings.safeWriteKey ? { writes: legacyReviewWrites(reviews, settings.safeWriteKey) } : {}) },
       team: { sessions: access.loginStore.sessions, team: createCompanyTeamService({ store: invitations }), contacts },
       contacts: { sessions: access.loginStore.sessions, contacts },
       storeManager: { sessions: access.loginStore.sessions, stores: storeManagers },
@@ -79,6 +82,6 @@ export function wireAccessLane(settings: WiringSettings, access: ReturnType<type
       // (writes only with SAFE_WRITE_SIGNING_KEY); the catalogue decides what may be written.
       referenceData: { sessions: access.loginStore.sessions, ...(settings.safeWriteKey ? { secret: settings.safeWriteKey } : {}) },
     }, pauses },
-    async close() { await Promise.all([reviews.close(), offers?.close(), store.close(), invitations.close(), contactStore.close(), storeManagers.close(), pauses.close(), abuse.close(), views.close(), registrations.close(), accountSessions.close(), storeDocumentViews.close()]); },
+    async close() { await Promise.all([reviews.close(), decisions.close(), offers?.close(), store.close(), invitations.close(), contactStore.close(), storeManagers.close(), pauses.close(), abuse.close(), views.close(), registrations.close(), accountSessions.close(), storeDocumentViews.close()]); },
   };
 }

@@ -75,6 +75,7 @@ export class HttpOidcTransport implements OidcTransport {
       nonce: request.nonce,
       code_challenge: request.codeChallenge,
       code_challenge_method: request.codeChallengeMethod,
+      ...(request.maxAge !== undefined ? { max_age: String(request.maxAge) } : {}),
     }).toString();
     return url.toString();
   }
@@ -353,12 +354,15 @@ export function createRuntimeLoginFromEnv(
     clientSecret: value("OIDC_CLIENT_SECRET"),
     callbackUrl,
     allowedReturnUrls,
+    // A fresh sign-in comes back only to the legacy access decision authorize page (migration 0416).
+    freshReturnUrls: [new URL("/admin/access/legacy/authorize", callbackUrl).href],
     clockSkewSeconds: 60,
     subjectPolicy: (subject) => UNIVERSE_SUBJECT_POLICY.humanSubjectPattern.test(subject),
     ...(upstream ? { upstreamCheckSeconds: upstream.checkSeconds } : {}),
   });
   const notificationStore=PostgresNotificationsStore.connect({connectionString:value("DATABASE_URL")});
-  const notifications=createNotificationsHttp(application,new NotificationsService(notificationStore,notificationStore,access.services.authzStore));
+  // The feed follows the person's own language choice, read from their profile as the profile and documents pages do.
+  const notifications=createNotificationsHttp(application,new NotificationsService(notificationStore,notificationStore,access.services.authzStore),async(personId)=>{const own=await profile.services.web.profiles.readOwn({requesterPrincipalId:personId,targetPersonId:personId});return own.kind==="found"&&own.profile.fields.language.state==="available"&&own.profile.fields.language.value==="ar"?"ar":"en"});
   const staffMessages=wireStaffMessages({connectionString:value("DATABASE_URL"),authzStore:access.services.authzStore,env,idCardVerifyKey:idCardVerifyKey(env),organizations:organizationArea.services.organizations});
   const runtimeApplication={
       ...application,

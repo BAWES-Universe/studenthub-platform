@@ -7,6 +7,7 @@ import { before, test, type TestContext } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { M4_SOURCES, type M4Report, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { authorizeDecision, decisionEnv, decisionOperators } from "./helpers/legacy-decision-operators.js";
 
 // M-7 deltas for company contact access: what `m4 write` does today when a legacy company contact's access flag
 // (`company_contact.allow_access`) changes between two runs, and what it does with legacy members and store managers at
@@ -174,7 +175,8 @@ async function access(pool: IsolatedImportDatabase["pool"]) {
     `SELECT g.role, m.legacy_id AS company FROM grants g JOIN legacy_id_maps m ON m.legacy_table = 'company' AND m.entity = 'organization' AND m.platform_id = g.org_id ORDER BY 1, 2`)).rows.map((r) => [r.role, r.company]);
   const stores = (await pool.query<{ store: string }>(
     `SELECT m.legacy_id AS store FROM store_manager_access s JOIN legacy_id_maps m ON m.legacy_table = 'store' AND m.entity = 'organization_store' AND m.platform_id = s.store_id::text ORDER BY 1`)).rows.map((r) => [r.store]);
-  const all = (await pool.query<{ g: number; s: number }>("SELECT (SELECT count(*)::int FROM grants) AS g, (SELECT count(*)::int FROM store_manager_access) AS s")).rows[0]!;
+  // The decision operators' admin grants on the operator organization (0416) are not imported access.
+  const all = (await pool.query<{ g: number; s: number }>("SELECT (SELECT count(*)::int FROM grants WHERE principal_id NOT LIKE 'decision-operator-%') AS g, (SELECT count(*)::int FROM store_manager_access) AS s")).rows[0]!;
   return { contacts, unmapped, grants, stores, grantRows: all.g, storeRows: all.s };
 }
 const mapRows = async (pool: IsolatedImportDatabase["pool"], table: string) =>
@@ -195,11 +197,11 @@ async function journey(t: TestContext, change: (s: Sources) => Sources) {
   let sources = legacy();
   const h = await harness(t, db, () => sources);
   assert.equal((await h.once("keycheck")).exit, 0, "the key check is provisioned");
+  // Decisions come from one-time authorizations (0416): the first operator records D1 and D2, the second signs D3.
+  const recorders = await decisionOperators(db.pool, db.operator);
   for (const [decision, value] of [["D1", "recruiter/self"], ["D2", "offer"], ["D3", "recruiter/self"]] as const) {
-    const run = await h.once("accessdecision", {
-      M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value,
-      M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10",
-    });
+    const token = await authorizeDecision(db.pool, recorders[decision === "D3" ? 1 : 0], db.operator, decision, value);
+    const run = await h.once("accessdecision", decisionEnv(decision, value, token));
     assert.deepEqual([run.exit, run.receipt.status], [0, "ok"], "a referenced decision is recorded in this scratch database");
   }
   const baseline = await h.write();
@@ -274,7 +276,8 @@ test("CONTACT_ACCESS_MEMBERS a member and manager yield two offers and the point
   assert.deepEqual((await j.db.pool.query("SELECT legacy_table,legacy_id,reason,state FROM legacy_access_review")).rows,
     [{ legacy_table: "store", legacy_id: `${STORE}:${P1}`, reason: "access.pointerOnly", state: "open" }], "the pointer waits for staff");
   assert.equal(j.baselineAccess.storeRows, 0, "the store's manager (m1, and the pointer to p1) gets no store_manager_access row");
-  assert.equal((await j.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM principals")).rows[0]!.n, 0, "no legacy contact or member became a person who can sign in");
+  // Only the two decision operators (0416) are principals.
+  assert.equal((await j.db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM principals WHERE id NOT LIKE 'decision-operator-%'")).rows[0]!.n, 0, "no legacy contact or member became a person who can sign in");
   const second = steady(j);
   assert.deepEqual([second.exit, second.status, second.vanished, second.stale, second.contacts], [0, "ok", {}, {}, step(2, 1, { "contact.access": [L2] }, { unchanged: 1 })],
     "a second write on unchanged rows is ok, with l1 unchanged and l2 reported again");

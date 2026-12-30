@@ -11,7 +11,7 @@ import { ACCESS_DECISIONS_ENABLED, accessSettled, acceptWrite, acquireSharedLock
 import { DocumentPromotionError, type DocumentPromotionOutcome } from "../../../packages/private-documents/src/legacy-promotion.js";
 import type { LegacyObjectReader } from "../src/m2-document-check.js";
 import type { StagedDocument, StagingObjects } from "../src/m2-copy.js";
-import { ContactPromotionError, LinkReportError, type ContactPromotionResult, type LegacyPayHistoryTransferRow, type LinkReport } from "@studenthub/db/import";
+import { ContactPromotionError, LinkReportError, OwnerReportError, type OwnerReport, type ContactPromotionResult, type LegacyPayHistoryTransferRow, type LinkReport, type RecordOutcome } from "@studenthub/db/import";
 
 // Synthetic legacy rows only. SECRET marks every value that must never reach a receipt or a log.
 const SECRET = "Secret";
@@ -55,6 +55,10 @@ const ok = (n: number) => ({ inserted: n, unchanged: 0, conflicts: [], refused: 
 /** A target database shared by every harness built on it: one marker, one writer lock. */
 interface FakeDb {
   marker: { environment: string; targetId: string } | null;
+  /** What recordDecision answers (default: recorded). */
+  decisionOutcome?: RecordOutcome;
+  /** What recordDecision was asked: token, request, operator organization. */
+  decisionAsked?: unknown[];
   operators: Set<string>;
   /** Whether migration 0653 (the people snapshot table) is applied. */
   schemaReady: boolean;
@@ -79,6 +83,9 @@ interface FakeDb {
   linkReportReady: boolean;
   /** What the link report reads, or an error to throw. */
   links: LinkReport | Error;
+  /** Whether the no-owner report's tables are migrated, and what it reads (or an error to throw). */
+  ownerReportReady?: boolean;
+  owners?: OwnerReport | Error;
   /** Whether migration 0660 is applied, the bucket on the marker row, and the staged rows. */
   documentsReady: boolean;
   documentBucket: { account: string; bucket: string } | null;
@@ -185,7 +192,7 @@ interface Harness {
   readonly err: string[];
   readonly state: { locked: boolean; released: number; closed: number; reads: number; receiptAtRelease: string | undefined; halted: number[] };
   readonly file: (name: string) => string;
-  readonly receipt: (mode: "plan" | "write" | "accessdecision" | "accessstatus" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => M4Receipt;
+  readonly receipt: (mode: "plan" | "write" | "accessdecision" | "accessstatus" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => M4Receipt;
 }
 
 function harness(opts: HarnessOptions = {}): Harness {
@@ -228,9 +235,11 @@ function harness(opts: HarnessOptions = {}): Harness {
       db.policyReads = (db.policyReads ?? 0) + 1;
       return db.accessPolicy ?? "staffOnly";
     },
-    recordDecision: async (decision) => {
+    recordDecision: async (token, request, operatorOrgId) => {
       assert.equal(db.writer, me);
-      calls.push(`decision:${decision}`);
+      calls.push(`decision:${request.decision}`);
+      db.decisionAsked = [token, request, operatorOrgId];
+      return db.decisionOutcome ?? { kind: "recorded", revision: "7", recorder: "operator-a", authorizationId: "00000000-0000-4000-8000-000000000001" };
     },
     civilKey: async (key) => (db.civilKeyCheck === null ? "missing" : key.toString("base64") === db.civilKeyCheck ? "ok" : "mismatch"),
     provisionCivilKeyCheck: async (key, targetId) => {
@@ -310,6 +319,14 @@ function harness(opts: HarnessOptions = {}): Harness {
       assert.equal(db.writer, null, "the link report takes no writer lock");
       if (db.links instanceof Error) throw db.links;
       return db.links;
+    },
+    ownerReportReady: async () => db.ownerReportReady ?? true,
+    ownerReport: async () => {
+      calls.push("ownerReport");
+      assert.equal(db.writer, null, "the owner report takes no writer lock");
+      if (db.owners instanceof Error) throw db.owners;
+      if (!db.owners) throw new Error("no owners fixture");
+      return db.owners;
     },
     documentsReady: async () => db.documentsReady,
     documentBucket: async () => db.documentBucket,
@@ -570,7 +587,7 @@ function harness(opts: HarnessOptions = {}): Harness {
       err.push(line);
     },
   };
-  const receipt = (mode: "plan" | "write" | "accessdecision" | "accessstatus" | "keycheck" | "promote" | "linkreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
+  const receipt = (mode: "plan" | "write" | "accessdecision" | "accessstatus" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory") => JSON.parse(readFileSync(path.join(file("out"), `${invocation}.${mode}.receipt.json`), "utf8")) as M4Receipt;
   return { dir, invocation, deps, calls, out, err, state, file, receipt };
 }
 
@@ -794,7 +811,14 @@ test("ACCESS_HANDOFF_EVIDENCE without the write's own ok receipt, accessstatus c
     assert.deepEqual([s.receipt("accessstatus").access, s.receipt("accessstatus").accessWrite, activations, db2.activated],
       ["activated", w.invocation, 0, w.invocation], "confirmed from the handoff row, with no activation run");
     assert.ok(s.out.includes(`m4 accessstatus write=${w.invocation} access=activated receipt=absent`));
-    cleanup(s);
+    // A receipt file that parses to something other than a receipt object is refused, never read as absent.
+    for (const text of ["null", "false", "0", '""', "[]", "true", "7"]) {
+      writeFileSync(path.join(w.dir, "out", `${w.invocation}.write.receipt.json`), text);
+      const odd = harness({ dir: w.dir, db: db2, env: { M4_ACCESS_WRITE: w.invocation } });
+      assert.equal(await main(["accessstatus"], odd.deps), 2, `receipt ${text} is refused`);
+      assert.equal(odd.receipt("accessstatus").code, "accessWriteReceipt", `receipt ${text}: accessWriteReceipt`);
+      assert.equal(readFileSync(path.join(w.dir, "out", `${w.invocation}.write.receipt.json`), "utf8"), text, `receipt ${text} is left as it is`);
+    }
   } finally { cleanup(w); }
 });
 
@@ -1541,6 +1565,55 @@ test("linkreport is refused before any read without a verified build, its target
   assert.deepEqual(await run({ env: { M4_TARGET_ID: "22222222-2222-4222-8222-222222222222" } }, [2, "refused", "target"]), []);
   assert.deepEqual(await run({ db: { ...fakeDb(), linkReportReady: false } }, [2, "refused", "schema"]), []);
   assert.deepEqual(await run({ db: { ...fakeDb(), links: new LinkReportError() } }, [1, "failed", "m3.link.reportFailed"]), ["linkReport"]);
+});
+
+const OWNERS: OwnerReport = { imported: { companies: 4, stores: 3 },
+  ids: { "owner.company": ["7", "91"], "owner.store": ["12", "305"], "owner.storeAndCompany": ["305"] } };
+
+test("ownerreport reads the target only, writes ids to the private report and counts only to the receipt", async () => {
+  const db = { ...fakeDb(), owners: OWNERS };
+  const h = harness({ db, env: { M4_CONTACT_DIGEST_KEY: undefined, M4_CIVIL_ID_ENCRYPTION_KEY: undefined, M4_OPERATOR_ORG_ID: undefined } });
+  try {
+    assert.equal(await main(["ownerreport"], h.deps), 0);
+    assert.equal(h.state.reads, 0, "no legacy read");
+    assert.equal(h.state.locked, false, "no refresh lock");
+    assert.deepEqual(h.calls, ["ownerReport"]);
+    const r = h.receipt("ownerreport");
+    assert.deepEqual([r.kind, r.status, r.target, r.revision, r.artifact], ["ownerreport", "ok", TARGET, REVISION, ARTIFACT]);
+    assert.deepEqual(r.owners, { imported: { companies: 4, stores: 3 }, rules: { "owner.company": 2, "owner.store": 2, "owner.storeAndCompany": 1 } });
+    for (const id of ["7", "91", "12", "305"]) assert.ok(!JSON.stringify(r).includes(`"${id}"`), "no legacy id in the receipt");
+    const reportFile = path.join(h.file("out"), `${h.invocation}.ownerreport.report.json`);
+    assert.equal(statSync(reportFile).mode & 0o777, 0o600);
+    const report = JSON.parse(readFileSync(reportFile, "utf8"));
+    assert.deepEqual([report.imported, report.ids], [OWNERS.imported, OWNERS.ids]);
+    assert.deepEqual([report.target, report.revision, report.artifact, report.invocation, report.kind], [TARGET, REVISION, ARTIFACT, h.invocation, "ownerreport"]);
+    assert.ok(h.out.some((l) => l === "owners companies=4 stores=3 owner.company=2 owner.store=2 owner.storeAndCompany=1"));
+    assert.ok(h.out.some((l) => l.startsWith(`m4 ownerreport ok invocation=${h.invocation} target=${TARGET}`)));
+    assert.ok(!h.out.join("\n").replaceAll(h.invocation, "<invocation>").includes("305"), "no legacy id in the log");
+  } finally { cleanup(h); }
+});
+
+test("ownerreport is refused before any read without a verified build, its target or its schema; a failed read is failed with a fixed code", async () => {
+  const run = async (opts: HarnessOptions, expect: [number, string, string]) => {
+    const h = harness(opts);
+    try {
+      assert.equal(await main(["ownerreport"], h.deps), expect[0]);
+      const r = h.receipt("ownerreport");
+      assert.deepEqual([r.status, r.code], [expect[1], expect[2]]);
+      assert.equal(r.owners, undefined);
+      assert.ok(!existsSync(path.join(h.file("out"), `${h.invocation}.ownerreport.report.json`)), "no report");
+      return h.calls;
+    } finally { cleanup(h); }
+  };
+  const owners = { ...fakeDb(), owners: OWNERS };
+  assert.deepEqual(await run({ db: owners, env: { M4_TARGET_ID: "not-a-uuid" } }, [2, "refused", "destination"]), []);
+  assert.deepEqual(await run({ db: owners, env: { M4_DATABASE_URL: undefined } }, [2, "refused", "writeConfig"]), []);
+  assert.deepEqual(await run({ db: owners, provenance: { clean: false } }, [2, "refused", "provenance"]), []);
+  assert.deepEqual(await run({ db: owners, provenance: { artifact: "f".repeat(64) } }, [2, "refused", "provenance"]), []);
+  assert.deepEqual(await run({ db: { ...owners, marker: { environment: "production", targetId: TARGET } } }, [2, "refused", "target"]), []);
+  assert.deepEqual(await run({ db: owners, env: { M4_TARGET_ID: "22222222-2222-4222-8222-222222222222" } }, [2, "refused", "target"]), []);
+  assert.deepEqual(await run({ db: { ...owners, ownerReportReady: false } }, [2, "refused", "schema"]), []);
+  assert.deepEqual(await run({ db: { ...owners, owners: new OwnerReportError() } }, [1, "failed", "m4.owner.reportFailed"]), ["ownerReport"]);
 });
 
 // doccheck (M-2). Synthetic objects; "Secret" marks a stored name that must never leave memory.
@@ -2759,7 +2832,7 @@ test("accessdecision is dormant until a reviewed recorder design pins it", async
 });
 
 test("accessdecision reads no legacy data and cannot bypass the write target checks", async () => {
-  const env = { M4_ACCESS_DECISION: "D2", M4_ACCESS_VALUE: "staffOnly",
+  const env = { M4_ACCESS_DECISION: "D2", M4_ACCESS_VALUE: "staffOnly", M4_ACCESS_AUTHORIZATION: "A".repeat(43),
     M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10" };
   for (const [code, db] of [
     ["schema", { ...fakeDb(), accessReady: false }],
@@ -2777,6 +2850,43 @@ test("accessdecision reads no legacy data and cannot bypass the write target che
       assert.equal(h.state.reads, 0);
       assert.equal(db.lastWrite, undefined);
       assert.ok(!JSON.stringify(h.receipt("accessdecision")).includes("TEST-10"));
+      assert.ok(!JSON.stringify(h.receipt("accessdecision")).includes("A".repeat(43)), "the token never reaches the receipt");
+    } finally { cleanup(h); }
+  }
+});
+
+test("accessdecision records only from a one-time authorization, names its recorder, and passes every refusal through", async () => {
+  const env = { M4_ACCESS_DECISION: "D3", M4_ACCESS_VALUE: "recruiter/self", M4_ACCESS_AUTHORIZATION: "A".repeat(43),
+    M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", M4_ACCESS_LINEAR_ID: "TEST-10" };
+  // No token: refused before any target is claimed. A typed operator setting is not read.
+  {
+    const { M4_ACCESS_AUTHORIZATION: _, ...rest } = env;
+    const h = harness({ db: fakeDb(), env: { ...rest, M4_ACCESS_OPERATOR: "operator-a" } });
+    try {
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), 2);
+      assert.equal(h.receipt("accessdecision").code, "decision");
+      assert.deepEqual(h.calls, []);
+    } finally { cleanup(h); }
+  }
+  // Recorded: the receipt names the row, its recorder and the authorization; the store got exactly the settings.
+  {
+    const db = fakeDb();
+    const h = harness({ db, env });
+    try {
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), 0);
+      const receipt = h.receipt("accessdecision");
+      assert.deepEqual([receipt.status, receipt.decision], ["ok", { revision: "7", recorder: "operator-a", authorization: "00000000-0000-4000-8000-000000000001" }]);
+      assert.deepEqual(db.decisionAsked, ["A".repeat(43), { decision: "D3", value: "recruiter/self", deskUrl: env.M4_ACCESS_DESK_URL, linearId: "TEST-10" }, receipt.operator]);
+    } finally { cleanup(h); }
+  }
+  // Every refusal the store gives is the run's refusal, with no decision bound.
+  for (const code of ["decision", "decisionAuthorization", "decisionOperator", "decisionSigner", "decisionValue"] as const) {
+    const db = { ...fakeDb(), decisionOutcome: { kind: "refused", code } as RecordOutcome };
+    const h = harness({ db, env });
+    try {
+      assert.equal(await main(["accessdecision"], { ...h.deps, accessDecisions: true }), 2, code);
+      const receipt = h.receipt("accessdecision");
+      assert.deepEqual([receipt.status, receipt.code, receipt.decision], ["refused", code, undefined], code);
     } finally { cleanup(h); }
   }
 });
