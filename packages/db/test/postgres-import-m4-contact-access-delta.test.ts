@@ -198,9 +198,9 @@ async function journey(t: TestContext, change: (s: Sources) => Sources) {
   const h = await harness(t, db, () => sources);
   assert.equal((await h.once("keycheck")).exit, 0, "the key check is provisioned");
   // Decisions come from one-time authorizations (0416): the first operator records D1 and D2, the second signs D3.
-  const recorders = await decisionOperators(db.pool, db.operator);
+  const recorders = await decisionOperators(db.pool);
   for (const [decision, value] of [["D1", "recruiter/self"], ["D2", "offer"], ["D3", "recruiter/self"]] as const) {
-    const token = await authorizeDecision(db.pool, recorders[decision === "D3" ? 1 : 0], db.operator, decision, value);
+    const token = await authorizeDecision(db.pool, recorders[decision === "D3" ? 1 : 0], decision, value);
     const run = await h.once("accessdecision", decisionEnv(decision, value, token));
     assert.deepEqual([run.exit, run.receipt.status], [0, "ok"], "a referenced decision is recorded in this scratch database");
   }

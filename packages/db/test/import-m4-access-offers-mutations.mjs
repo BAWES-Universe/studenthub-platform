@@ -22,8 +22,8 @@ const review = new URL("../dist/access/legacy-access-review.js", import.meta.url
 // The migrations run from source, so 0416's triggers are mutated in place (and restored like the built modules).
 const recorder = new URL("../migrations/0416_legacy_access_decision_recorder.sql", import.meta.url);
 const successor = new URL("../migrations/0418_legacy_access_desk_successor.sql", import.meta.url);
-// 0419 replaces 0416's decision insert trigger, so that trigger's guards are mutated in 0419.
-const signoffLock = new URL("../migrations/0419_legacy_access_signoff_lock.sql", import.meta.url);
+// The decision trigger as it stands: 0420 replaces 0419's function in place (which replaced 0416's), so its checks are mutated there.
+const signoffLock = new URL("../migrations/0420_legacy_access_operator_member.sql", import.meta.url);
 const suiteUrl = built("packages/db/test/postgres-import-m4-access-offers.test.js");
 const suite = fileURLToPath(suiteUrl);
 const JOURNEYS = ["OFFERS_BASELINE", "OFFERS_IDENTITY", "OFFERS_SIGNOFF", "OFFERS_ASSIGN", "OFFERS_AUTHORITY", "OFFERS_ROUNDTRIP", "OFFERS_GROUPS", "OFFERS_RESTORE", "OFFERS_HELD", "OFFERS_SERIAL", "OFFERS_LOCKS", "OFFERS_RESTART", "OFFERS_EXPIRY", "OFFERS_LAPSE_SOURCE", "OFFERS_LAPSE_RESTORE", "OFFERS_LAPSE_GATES", "OFFERS_LAPSE_DISMISSED", "OFFERS_RECORDER", "OFFERS_DESK_SUCCESSOR", "OFFERS_SIGNOFF_RACE"];
@@ -169,7 +169,7 @@ const mutations = [
     "AND v.email=principal_email_key(p.email)", "AND v.email=p.email"],
   ["verified bypasses staff policy", "staffOnly never offers", "OFFERS_ROUNDTRIP", storeImport,
     "policy === \"offer\" ? null", "true ? null"],
-  // 0419 and the issuer: a sign-off waits for an uncommitted D1; a sign-in that ages out while waiting is refused cleanly.
+  // 0419 (in 0420's copy) and the issuer: a sign-off waits for an uncommitted D1; a sign-in that ages out while waiting is refused cleanly.
   ["sign-off trigger reads without the lock", "the sign-off waits for the uncommitted member decision", "OFFERS_SIGNOFF_RACE", signoffLock,
     "    LOCK TABLE legacy_access_decisions IN SHARE ROW EXCLUSIVE MODE;\n", ""],
   ["issue inserts an aged sign-in", "a sign-in that aged out while waiting is asked to sign in again", "OFFERS_SIGNOFF_RACE", decisions,
@@ -207,12 +207,12 @@ const mutations = [
   ["value not the authorization's", "the database refuses a value the authorization does not name", "OFFERS_RECORDER", signoffLock,
     "OR NEW.value IS DISTINCT FROM a.value ", ""],
   ["member revision not the authorization's", "the database refuses a member revision the authorization does not name", "OFFERS_RECORDER", signoffLock,
-    " OR NEW.member_revision IS DISTINCT FROM a.member_revision THEN", " THEN"],
-  ["operator not rechecked at insert", "revoked at record time", "OFFERS_RECORDER", signoffLock,
+    " OR NEW.member_revision IS DISTINCT FROM a.member_revision\n", "\n"],
+  ["operator not rechecked at insert", "operator staff at self scope is refused in the database", "OFFERS_RECORDER", signoffLock,
     "  IF NOT EXISTS (SELECT 1 FROM principals p", "  IF false AND NOT EXISTS (SELECT 1 FROM principals p"],
   ["sign-off of a replaced member decision", "the database refuses a sign-off of a replaced D1", "OFFERS_RECORDER", signoffLock,
     "IF latest IS DISTINCT FROM NEW.member_revision OR member_value IS DISTINCT FROM NEW.value THEN", "IF false THEN"],
-  ["recorder signs own member decision", "own sign-off even past the page", "OFFERS_RECORDER", signoffLock,
+  ["recorder signs own member decision", "the database refuses the admin's own sign-off past the page", "OFFERS_RECORDER", signoffLock,
     "IF member_by = NEW.recorded_by THEN", "IF false THEN"],
   ["authorization not marked used", "the authorization is used", "OFFERS_RECORDER", signoffLock,
     "  UPDATE legacy_access_decision_authorizations SET used_at = clock_timestamp() WHERE id = a.id;", ""],
@@ -224,14 +224,36 @@ const mutations = [
     "|| a.desk_url !== request.deskUrl", ""],
   ["operator organization not matched", "refused decisionAuthorization", "OFFERS_RECORDER", decisions,
     "a.operator_org_id !== operatorOrgId || ", ""],
-  ["issue skips the operator check", "a staff member who is no operator admin", "OFFERS_RECORDER", decisions,
+  ["issue skips the operator check", "a staff member of another organization", "OFFERS_RECORDER", decisions,
     "return refuse(\"notOperator\");", "void 0;"],
   ["issue signs an older member decision", "a sign-off of an older D1", "OFFERS_RECORDER", decisions,
     "return refuse(\"memberChanged\");", "void 0;"],
-  ["issue lets the recorder sign off", "the page refuses A", "OFFERS_RECORDER", decisions,
+  ["issue lets the recorder sign off", "the page refuses the admin's sign-off of their own D1", "OFFERS_RECORDER", decisions,
     "return refuse(\"signerIsRecorder\");", "void 0;"],
   ["reader accepts a same-person sign-off", "a same-person sign-off reads as no terms", "OFFERS_RECORDER", decisions,
     "|| signoff.recorded_by === member.recorded_by)", ")"],
+  // 0420 (B-1, option C1): operator staff proposes D1 and D2, only the operator admin signs off, on root only, and the
+  // sign-off names the latest claim policy. Database checks, then the issuer's and the reader's.
+  ["root organization not required", "the database refuses an authorization on another organization, even its admin's", "OFFERS_RECORDER", signoffLock,
+    "IF a.operator_org_id IS DISTINCT FROM 'root' THEN", "IF false THEN"],
+  ["operator staff signs off at insert", "the database refuses operator staff's sign-off", "OFFERS_RECORDER", signoffLock,
+    "(NEW.decision <> 'D3' AND g.role = 'staff'", "(g.role = 'staff'"],
+  ["staff at self scope recorded", "operator staff at self scope is refused in the database", "OFFERS_RECORDER", signoffLock,
+    "AND g.role = 'staff' AND g.scope = 'subtree')))) THEN", "AND g.role = 'staff')))) THEN"],
+  ["sign-off of a replaced claim policy", "the database refuses a sign-off of a replaced claim policy", "OFFERS_RECORDER", signoffLock,
+    "IF latest_claim IS NULL OR latest_claim IS DISTINCT FROM NEW.claim_revision THEN", "IF false THEN"],
+  ["claim revision not the authorization's", "the database refuses a claim revision the authorization does not name", "OFFERS_RECORDER", signoffLock,
+    "\n     OR NEW.claim_revision IS DISTINCT FROM a.claim_revision THEN", " THEN"],
+  ["issue lets operator staff sign off", "the page refuses a sign-off by operator staff", "OFFERS_RECORDER", decisions,
+    "if (request.decision === \"D3\" && !rule.admin)", "if (false)"],
+  ["issue takes operator staff at self scope", "operator staff at self scope is no operator member", "OFFERS_RECORDER", decisions,
+    "OR (g.role = 'staff' AND g.scope = 'subtree')), false) AS member", "OR g.role = 'staff'), false) AS member"],
+  ["issue takes another organization", "a verified admin of an organization other than root", "OFFERS_RECORDER", decisions,
+    "WHERE p.id = $1 AND $2 = 'root'", "WHERE p.id = $1"],
+  ["issue signs an older claim policy", "a sign-off of an older claim policy", "OFFERS_RECORDER", decisions,
+    "return refuse(\"claimChanged\");", "void 0;"],
+  ["reader ignores the claim policy", "a D2 recorded after the sign-off voids it", "OFFERS_RECORDER", decisions,
+    " || signoff.claim_revision !== claim.revision", ""],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern GPT asked

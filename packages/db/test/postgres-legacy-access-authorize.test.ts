@@ -16,7 +16,7 @@ import { DESK_URL, LINEAR_ID, SUCCESSOR_DESK_URL } from "./helpers/legacy-decisi
 const origin = "https://access.test.invalid";
 const page = "/admin/access/legacy/authorize";
 
-test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-in, only for an operator admin, never for one's own sign-off", async (t) => {
+test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-in, only for an operator member on root, a sign-off only by the operator admin and never of their own D1", async (t) => {
   const close: (() => Promise<unknown>)[] = [];
   t.after(async () => {
     const errors: unknown[] = [];
@@ -101,22 +101,21 @@ test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-i
     [createHash("sha256").update(token).digest("hex")])).rows[0]!.n, 1, "only the token's hash is stored");
   assert.equal(JSON.stringify((await db.pool.query("SELECT * FROM legacy_access_decision_authorizations")).rows).includes(token), false);
 
-  // A staff member who may open the access pages is no operator admin: no token.
-  const refused = await call("staff", page, undefined, 403);
-  assert.match(refused.html, /Only an operator administrator/, "the page refuses before any form");
-  assert.ok(!refused.html.includes(`action="${page}"`) && !/name="decision"|Authorize( sign-off)?<\/button>/.test(refused.html), "and offers no Authorize action");
+  // Operator staff (a staff grant at subtree scope on root, 0420) may propose D1 and D2, never sign off.
+  const staffPage = (await call("staff", page)).html;
+  assert.ok(staffPage.includes(`action="${page}"`), "operator staff is offered the D1 and D2 forms");
+  assert.ok(!staffPage.includes("Authorize sign-off"), "and no sign-off");
+  const staffD1 = await call("staff", page, d1);
+  assert.ok(staffD1.html.includes("M4_OPERATOR_ORG_ID=root\n"), "operator staff's authorization is bound to root");
+  assert.equal((await issued()).filter((r) => r.principal_id === "staff").length, 1, "a D1 token for operator staff");
   await call("staff", "/admin/access/legacy");
-  assert.match((await call("staff", page, d1, 403)).html, /Only an operator administrator/);
+  const record = (decision: string, principal: string) => db.pool.query(`INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,recorded_by,authorization_id)
+    SELECT decision,value,desk_url,linear_id,principal_id,id FROM legacy_access_decision_authorizations WHERE decision=$1 AND principal_id=$2`, [decision, principal]);
 
-  // Once the member decision is recorded (from that token, through the insert trigger), its recorder cannot authorize its sign-off.
-  await db.pool.query(`INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,recorded_by,authorization_id)
-    SELECT decision,value,desk_url,linear_id,principal_id,id FROM legacy_access_decision_authorizations`);
-  const signoffPage = (await call("fresh", page)).html;
-  assert.match(signoffPage, /Another operator must sign it off/);
-  const signoff = fields(signoffPage.slice(signoffPage.indexOf("Sign-off of the access level")));
-  assert.equal(signoff.decision, "D3");
-  assert.match((await call("fresh", page, { ...signoff, deskUrl: DESK_URL, linearId: LINEAR_ID }, 409)).html, /another operator must sign it off/);
-  assert.equal((await issued()).length, 1, "no sign-off token for the recorder");
+  // Once the admin's member decision is recorded (from that token, through the insert trigger), no sign-off until a claim policy is.
+  await record("D1", "admin");
+  assert.match((await call("fresh", page)).html, /Record how imported access is claimed \(D2\) before the sign-off/);
+  assert.ok(!(await call("fresh", page)).html.includes("Authorize sign-off"), "no sign-off form without a claim policy");
 
   // The successor desk (issue #1293, 0418): the page issues a token bound to that link and names it in the settings.
   const d2 = { decision: "D2", value: "offer", deskUrl: SUCCESSOR_DESK_URL, linearId: LINEAR_ID };
@@ -126,5 +125,19 @@ test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-i
   assert.deepEqual((await db.pool.query("SELECT desk_url FROM legacy_access_decision_authorizations WHERE decision='D2'")).rows, [{ desk_url: SUCCESSOR_DESK_URL }]);
   assert.match((await call("fresh", page, { ...d2, deskUrl: "https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1" }, 400)).html,
     /a comment on desk issue #1293/, "any other issue is refused, and the page names the desk");
-  assert.equal((await issued()).length, 2);
+  assert.equal((await issued()).length, 3);
+  await record("D2", "admin");
+
+  // The sign-off names the D1 and the D2; its recorder cannot sign their own D1, and operator staff cannot sign at all.
+  const signoffPage = (await call("fresh", page)).html;
+  assert.match(signoffPage, /Another operator must sign it off/);
+  const signoff = fields(signoffPage.slice(signoffPage.indexOf("Sign-off of the access level")));
+  assert.equal(signoff.decision, "D3");
+  assert.ok(signoff.claimRevision, "the sign-off form carries the claim policy's revision");
+  assert.match((await call("fresh", page, { ...signoff, deskUrl: DESK_URL, linearId: LINEAR_ID }, 409)).html, /another operator must sign it off/);
+  const staffSignoff = (await call("staff", page)).html;
+  assert.match(staffSignoff, /Only an operator administrator can sign off the access level/);
+  assert.ok(!staffSignoff.includes("Authorize sign-off"), "no sign-off form for operator staff");
+  assert.match((await call("staff", page, { ...signoff, deskUrl: DESK_URL, linearId: LINEAR_ID }, 403)).html, /Only an operator administrator can sign off/);
+  assert.equal((await issued()).filter((r) => r.decision === "D3").length, 0, "no sign-off token for the recorder or for operator staff");
 });

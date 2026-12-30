@@ -148,3 +148,15 @@ That PR gets its own review.
 - The migration, `legacy-decisions.ts`, the triggers and the gateway page are access-lane paths.
 - The `m4-cli.ts` changes are importer paths, and the importer reviews that CLI boundary explicitly.
 - The access lane builds the PR with the importer's OK, as for 0414 and 0415.
+
+## 8. Who may record, after migration 0420 (B-1, option C1)
+
+With one root admin (migration 0002) and `root` as the only operator organization, no second operator admin can exist to sign off. An Opus review passed option C1 with conditions, and migration 0420 builds it. No grant constraint, role or operator organization list changes.
+
+- **D1 and D2** may be recorded by an *operator member*. That is a principal with an OIDC-verified current address and either an `admin` grant or a `staff` grant at `subtree` scope on `root`. These are the people who already open the Access pages.
+- **D3** is recorded only by the operator admin, and still never by the recorder of the D1 it signs.
+- The authorization's operator organization must be `root`. The trigger refuses anything else, even an admin of another organization.
+- D3 names the latest D2 as well as the latest D1 (`claim_revision`). A D2 recorded after a sign-off voids the terms, so operator staff cannot change the claim policy under a standing sign-off. The issuer refuses with `noClaim` or `claimChanged`, the recorder and the trigger refuse, and `accessTerms` reads such a sign-off as no terms.
+- The authorize page binds the request to the caller's operator organization, preferring an admin grant over a staff grant. It offers the sign-off form only to an admin, and only once a D2 is recorded. A staff POST of a sign-off is refused with `signerNotAdmin` (403).
+- In practice, operator staff records D1 and D2, and the root admin signs D3.
+- The before-enable evidence (`legacy-access-enablement-evidence.md`) names operator A as a distinct human whom Khalid confirms, with the time and audit row of their grant. It also confirms that the root admin is Khalid.
