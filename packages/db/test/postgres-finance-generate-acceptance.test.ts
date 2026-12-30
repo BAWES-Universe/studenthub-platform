@@ -362,3 +362,53 @@ test("GENERATE_ACCEPT_LATE_HOURS Finance follows a held Generate to the late hou
   const again = await page(href(junePage, "Record the late hours"));
   assert.ok(again.includes("Changed since it was recorded as waived: entered twice by the store") && again.includes("Session now: 2027-03-21, 0h 45m, approved."));
 });
+
+test("GENERATE_ACCEPT_LATE_HOURS_KWD a line in another currency is never offered, can't settle late hours, and leaves the Generate hold; a KWD line does", async (t) => {
+  const call = await gateway(t);
+  // Sultan Kids (C) generates its own transfers, so this stands alone beside the other late hours journey.
+  const dana = (await pool.query<{ id: string; store_id: string }>("SELECT id, store_id FROM work_assignments WHERE person_principal_id='dana'")).rows[0]!;
+  const work = async (day: string, minutes: number) => {
+    const id = randomUUID();
+    await pool.query("INSERT INTO work_sessions(id,assignment_id,person_principal_id,org_id,store_id,work_date,started_at,ended_at,source,status,created_by) VALUES($1,$2,'dana','C',$3,$4,$5,$6,'manual','approved','fin')",
+      [id, dana.id, dana.store_id, day, new Date(`${day}T06:00:00Z`), new Date(Date.parse(`${day}T06:00:00Z`) + minutes * 60000)]);
+    return id;
+  };
+  const draftC = async (start: string, end: string) => {
+    const res = await call("finance", PATH, `company=C&start=${start}&end=${end}&command=${await formCommand(call)}`, "text/html");
+    assert.equal(res.status, 303); return (res.headers.get("location") ?? "").slice(PATH.length + 1);
+  };
+  const page = async (path: string) => { const r = await call("finance", path, undefined, "text/html"); assert.equal(r.status, 200, path); return r.text(); };
+  await work("2027-07-02", 60);
+  const july = await draftC("2027-07-01", "2027-07-31");
+  assert.equal((await call("finance", `${PATH}/${july}`, add(await preview(call, july)), "text/html")).status, 303);
+  const root = await work("2027-07-20", 60);
+  const august = await draftC("2027-08-01", "2027-08-31");
+  const hold = [{ key: JSON.stringify(["dana", contract.dana, "2027-07-01", "2027-07-31"]), reason: "late_hours_after_generation" }];
+  assert.deepEqual((await preview(call, august)).blocked, hold);
+  // Finance has a USD line for Dana on a USD transfer of the company.
+  const lines = new PostgresPayLinesStore(pool, async () => true, validatePayLine);
+  const usdTransfer = randomUUID(), usdLine = randomUUID();
+  await lines.create("fin", { id: usdTransfer, companyId: "C", periodStart: "2027-09-01", periodEnd: "2027-09-30", currencyCode: "USD" });
+  await lines.appendLines("fin", usdTransfer, 0, [{ id: usdLine, personId: "dana", storeId: shop.C!, currencyCode: "USD", candidateTotal: "9.000", companyTotal: "9.500", note: "synthetic USD line", calculation: { source: "manual" } }]);
+  const latePath = `/finance/generate/late?company=C&transfer=${august}`;
+  let late = await page(latePath);
+  assert.ok(late.includes("Dana Synthetic: 2027-07-01 to 2027-07-31") && late.includes("No KWD line Finance added pays this person yet."), "the USD line is not offered");
+  assert.ok(!late.includes(usdLine) && !late.includes("USD"), "nothing of it is shown");
+  // A form sent with the USD line anyway records nothing, and August stays held.
+  const before = await snapshot();
+  const forged = `${lateForm(late, root, { kind: "waived", reason: "" }).replace("kind=waived", "kind=paid").replace("&reason=", "")}&line=${usdLine}&amount=1.000`;
+  assert.equal((await call("finance", "/finance/generate/late", forged, "text/html")).status, 409);
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual((await preview(call, august)).blocked, hold);
+  // A KWD line is offered alone, and paying from it lifts the hold.
+  const kwdTransfer = randomUUID(), kwdLine = randomUUID();
+  await lines.create("fin", { id: kwdTransfer, companyId: "C", periodStart: "2027-10-01", periodEnd: "2027-10-31", currencyCode: "KWD" });
+  await lines.appendLines("fin", kwdTransfer, 0, [{ id: kwdLine, personId: "dana", storeId: shop.C!, currencyCode: "KWD", candidateTotal: "2.000", companyTotal: "3.000", note: "synthetic KWD line", calculation: { source: "manual" } }]);
+  late = await page(latePath);
+  assert.deepEqual([...late.matchAll(/<option value="([^"]+)">/gu)].map((m) => m[1]), [kwdLine]);
+  assert.ok(late.includes("line pays 2.000 KWD, 2.000 KWD not yet allocated"));
+  const recorded = await call("finance", "/finance/generate/late", lateForm(late, root, { kind: "paid", line: kwdLine, amount: "2.000" }), "text/html");
+  assert.equal(recorded.status, 303);
+  assert.ok((await page(recorded.headers.get("location")!)).includes("paid 2.000 KWD from line"));
+  assert.deepEqual((await preview(call, august)).blocked, []);
+});
