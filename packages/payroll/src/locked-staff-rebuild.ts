@@ -73,8 +73,8 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
     // since their decision: no run may go ahead until Finance has recorded what became of each at its current Work.
     const late = await reads.lateHours(orgId);
     const contracts = new Map((await reads.contracts(sorted(inputs.flatMap(i => i.payContractId === null ? [] : [i.payContractId])))).map(c => [c.contract.id, c]));
-    // A person's contract that can't value their hours (another currency than the transfer, or a contract that no
-    // longer applies to the period or has no rate) is an expected state, not a failure: that person and contract are
+    // A person's contract that can't value their hours (another currency than the transfer, a contract that no longer
+    // applies to the period or has no rate, or one that isn't hourly) is an expected state, not a failure: that person and contract are
     // held with the reason, and left out of the plan, so the rest of the company's preview still shows. Any hold blocks
     // the commit, so this stays fail-closed.
     const unvalued = new Map<string, string>();
@@ -86,7 +86,9 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
       if (unvalued.has(key)) continue;
       if (held.currencyCode !== transfer.currencyCode) { unvalued.set(key, "contract_currency_mismatch"); continue; }
       try {
-        resolveEffectiveRate({ candidateId: i.personId, storeId: i.storeId, contracts: [held.contract], period, today: period.end, contractId: held.contract.id });
+        // Staff Generate values hours from an hourly rate only; a salary or fixed-price contract is added by hand.
+        const rate = resolveEffectiveRate({ candidateId: i.personId, storeId: i.storeId, contracts: [held.contract], period, today: period.end, contractId: held.contract.id });
+        if (rate.payModel !== "hourly") unvalued.set(key, "contract_not_hourly");
       } catch (e) {
         if (!(e instanceof RateResolutionError)) throw e;
         unvalued.set(key, e.code === "contract_not_applicable" ? "contract_not_applicable" : "contract_rate_unavailable");

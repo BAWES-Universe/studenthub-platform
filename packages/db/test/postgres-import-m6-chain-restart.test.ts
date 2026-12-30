@@ -568,6 +568,9 @@ test("M6_CHAIN_RESTART_STUCK a stuck writer holding the writer lock makes recrui
   await stuck.connect();
   let before: Record<string, string[]> = {};
   const first = await chain(cli, { linkAfterWrite: () => link(db.pool), stop: { at: "recruit", expect: [2, "refused", "writerBusy"], setup: async () => {
+    // The previous step's CLI has exited, but its backend can still hold the session lock for a moment: wait (2 s bound)
+    // until no session holds it, so the stuck session's single try is a real test of taking a free lock.
+    assert.equal(await writerHoldersAfterExit(db.pool), 0, "the previous step's writer has released the writer lock");
     const { rows: [held] } = await stuck.query<{ held: boolean }>(`SELECT pg_try_advisory_lock(${WRITER_LOCK_KEY}) AS held`);
     assert.equal(held!.held, true, "the stuck session holds the writer lock");
     before = await exact(db.pool);
