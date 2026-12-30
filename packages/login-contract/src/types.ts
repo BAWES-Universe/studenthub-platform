@@ -12,6 +12,8 @@ export interface AuthorizationRequest {
   readonly nonce: string;
   readonly codeChallenge: string;
   readonly codeChallengeMethod: "S256";
+  /** OIDC `max_age` in seconds: the issuer must have authenticated the person this recently (a fresh sign-in). */
+  readonly maxAge?: number;
 }
 
 export interface TokenRequest {
@@ -46,6 +48,8 @@ export interface LoginState {
   readonly nonce: string;
   readonly codeVerifier: string;
   readonly returnTo: string;
+  /** Set when the login asked for a fresh sign-in (OIDC `max_age`). */
+  readonly maxAge?: number;
 }
 
 export interface LoginStateStore {
@@ -73,6 +77,11 @@ export interface LoginSession {
    * and lastConfirmedAt.
    */
   readonly lastSettledAt?: number;
+  /**
+   * Epoch seconds of the ID token's `auth_time`, kept only for a session created by a fresh sign-in (a login that
+   * asked for `max_age` and got an `auth_time` within it).
+   */
+  readonly authTime?: number;
 }
 
 export interface SessionStore {
@@ -193,6 +202,8 @@ export interface LoginConfig {
   readonly clientSecret: string;
   readonly callbackUrl: string;
   readonly allowedReturnUrls: readonly string[];
+  /** The only return URLs a fresh sign-in (`maxAge`) may come back to (default none). */
+  readonly freshReturnUrls?: readonly string[];
   readonly clockSkewSeconds: number;
   readonly subjectPolicy: (subject: string) => boolean;
   /** Bound T in seconds for an upstream-ended session (default 900, valid 60 to 3600). */
@@ -204,6 +215,8 @@ export interface LoginConfig {
 export interface StartLoginRequest {
   readonly browserSessionId: string;
   readonly returnTo: string;
+  /** Ask for a fresh sign-in: OIDC `max_age` in seconds, 60 to 3600, back to a `freshReturnUrls` entry only. */
+  readonly maxAge?: number;
 }
 
 export interface LoginCallbackRequest {

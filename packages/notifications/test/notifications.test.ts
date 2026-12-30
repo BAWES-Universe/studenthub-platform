@@ -75,3 +75,55 @@ test("COMMS_FEED_RECRUIT each recruit event renders from the request as it is no
   assert.equal(NOTIFICATION_REGISTRY.accepts({kind,subjectReference,parameters}),ok,`${kind} ${subjectReference}`);
  assert.equal(NOTIFICATION_KINDS.filter(k=>k.startsWith("recruit.")).length,11);
 });
+test("COMMS_FEED_ARABIC every kind renders in the reader's language with the same links, and English stays exactly as it was",async()=>{
+ const recruit=["invitation.sent","invitation.withdrawn","invitation.accepted","invitation.declined","interview.scheduled","interview.cancelled","application.shortlisted","application.rejected","request_application.received","request_application.accepted","request_application.rejected"].map((event,i)=>({id:String(i+1),event,requestId:"r1",positionTitle:"كاشير",companyName:"Acme"}));
+ const rows:FeedRow[]=[
+  feedRow("org","organization.status_changed","organization:org",{status:"under_review"}),
+  feedRow("photo","staff.message","staff_message:11111111-1111-4111-8111-111111111111",{}),
+  feedRow("civil","staff.message","staff_message:22222222-2222-4222-8222-222222222222",{}),
+  feedRow("msg","staff.message","staff_message:33333333-3333-4333-8333-333333333333",{}),
+  feedRow("ok","work.session_approved","work_session:s1",{workDate:"2026-11-10"}),
+  feedRow("no","work.session_rejected","work_session:s2",{workDate:"2026-11-11"}),
+  feedRow("placed","work.assigned","work_assignment:44444444-4444-4444-8444-444444444444",{}),
+  feedRow("paid","pay.transfer_paid","bank_confirmation:7",{}),
+  feedRow("init","pay.transfer_initiated","pay_line:L1",{}),
+  ...recruit.map(e=>feedRow(`r${e.id}`,`recruit.${e.event}`,`recruit_outbox:${e.id}`,{})),
+ ];
+ const subjects={
+  async readOrganizations(){return[{id:"org",name:"Acme"}]},async liveOrganizationIds(){return new Set(["org"])},
+  async readStaffMessages(){return[{id:"11111111-1111-4111-8111-111111111111",kind:"profile_photo_request" as const,body:null},{id:"22222222-2222-4222-8222-222222222222",kind:"civil_id_request" as const,body:null},{id:"33333333-3333-4333-8333-333333333333",kind:"message" as const,body:"Hello, see you Sunday"}]},
+  async readPlacements(){return[{id:"44444444-4444-4444-8444-444444444444",storeName:"Avenues",companyName:"Acme",startDate:"2026-12-01"}]},
+  async readTransferPayments(){return[{id:"7",amount:"12.500",currency:"KWD",storeName:"Avenues",companyName:"Acme"}]},
+  async readTransferLines(){return[{id:"L1",amount:"8.000",currency:"KWD",storeName:"Avenues",companyName:"Acme"}]},
+  async readRecruitEvents(){return recruit},
+ };
+ const service=new NotificationsService({async list(){return rows},async markRead(){return true},async markAllRead(){}},subjects,{async listGrantsForPrincipal(){return[{orgId:"org",scope:"self"}] as never}});
+ const ar=await service.list("person",1,[],"ar"),en=await service.list("person",1,[],"en"),plain=await service.list("person");
+ assert.deepEqual(en,plain,"English is the default and unchanged");
+ assert.deepEqual(ar.items.map(i=>i.href),en.items.map(i=>i.href),"the same links in both languages");
+ assert.deepEqual(ar.items.map(i=>[i.id,i.read,i.createdAt]),en.items.map(i=>[i.id,i.read,i.createdAt]));
+ assert.deepEqual(ar.items.map(i=>[i.id,i.text]),[
+  ["org","تغيّرت حالة ⁨Acme⁩ إلى قيد المراجعة."],
+  ["photo","طلبت StudentHub منك إضافة صورة شخصية."],
+  ["civil","طلبت StudentHub منك إضافة بطاقتك المدنية."],
+  ["msg","رسالة من StudentHub: ⁨Hello, see you Sunday⁩"],
+  ["ok","تمت الموافقة على ساعاتك المسجلة في ⁦2026-11-10⁩."],
+  ["no","تم رفض ساعاتك المسجلة في ⁦2026-11-11⁩."],
+  ["placed","تم تعيينك في ⁨Avenues⁩، ⁨Acme⁩، ابتداءً من ⁦2026-12-01⁩."],
+  ["paid","تم تحويل ⁦KWD 12.500⁩ عن ⁨Avenues⁩، ⁨Acme⁩ إلى حسابك المصرفي."],
+  ["init","تم بدء تحويل جديد: ⁦KWD 8.000⁩ عن ⁨Avenues⁩، ⁨Acme⁩."],
+  ["r1","لقد تمت دعوتك للعمل مع ⁨Acme⁩ لوظيفة ⁨كاشير⁩."],
+  ["r2","تم سحب دعوتك لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r3","تم قبول دعوة لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r4","تم رفض دعوة لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r5","تمت جدولة مقابلتك لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r6","تم إلغاء مقابلتك لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r7","تهانينا، تم وضعك في القائمة المختصرة لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r8","لم يتم المضي قدمًا في طلبك لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r9","تقدّم شخص لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r10","تم قبول طلبك لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."],
+  ["r11","لم يتم المضي قدمًا في طلبك لوظيفة ⁨كاشير⁩ لدى ⁨Acme⁩."]],"every kind has its Arabic line; names, amounts, dates and a staff message's own text are shown as they are, each in its own bidi isolate");
+ assert.equal(en.items.length,20,"all twenty rows render in English too");
+ assert.ok(en.items.every(i=>!/[\u0600-\u06ff\u2066-\u2069]/.test(i.text.replace("كاشير",""))),"no Arabic copy or isolate leaks into the English feed");
+ assert.deepEqual((await service.list("person",1,[],"fr" as never)).items.map(i=>i.text),en.items.map(i=>i.text),"anything but ar is English");
+});

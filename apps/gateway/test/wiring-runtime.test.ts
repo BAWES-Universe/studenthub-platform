@@ -82,7 +82,8 @@ test("PREP_WIRING_SOURCE keeps construction out of the login runtime", async () 
 test("PREP_WIRING_COUNT closes every independently constructed pool exactly once", async (t) => {
   const ended = new Map<pg.Pool, number>();
   t.mock.method(pg.Pool.prototype, "end", async function(this: pg.Pool) { ended.set(this, (ended.get(this) ?? 0) + 1); });
-  for (const [environment, expected] of [[env, 35], [{ ...env, SAFE_WRITE_SIGNING_KEY: KEY }, 41], [{ ...env, M4_CONTACT_DIGEST_KEY: KEY }, 36]] as const) {
+  // 0416 adds the legacy access decision authorize pool.
+  for (const [environment, expected] of [[env, 36], [{ ...env, SAFE_WRITE_SIGNING_KEY: KEY }, 42], [{ ...env, M4_CONTACT_DIGEST_KEY: KEY }, 37]] as const) {
     ended.clear();
     const runtime = createRuntimeLoginFromEnv(environment)!;
     await runtime.close();
@@ -111,7 +112,8 @@ test("PREP_WIRING_ORG_SNAPSHOTS imported company snapshots are read only with OR
   for (const value of ["yes", "Imported", " imported"]) assert.throws(() => createRuntimeLoginFromEnv({ ...env, ORGANIZATION_SNAPSHOTS: value }), /ORGANIZATION_SNAPSHOTS must be unconfigured or imported/, value);
   const ended = new Map<pg.Pool, number>();
   t.mock.method(pg.Pool.prototype, "end", async function(this: pg.Pool) { ended.set(this, (ended.get(this) ?? 0) + 1); });
-  for (const [environment, expected] of [[{ ...env, ORGANIZATION_SNAPSHOTS: "" }, 35], [{ ...env, ORGANIZATION_SNAPSHOTS: "unconfigured" }, 35], [{ ...env, ORGANIZATION_SNAPSHOTS: "imported" }, 36]] as const) {
+  // 0416 adds the legacy access decision authorize pool.
+  for (const [environment, expected] of [[{ ...env, ORGANIZATION_SNAPSHOTS: "" }, 36], [{ ...env, ORGANIZATION_SNAPSHOTS: "unconfigured" }, 36], [{ ...env, ORGANIZATION_SNAPSHOTS: "imported" }, 37]] as const) {
     ended.clear();
     const runtime = createRuntimeLoginFromEnv(environment)!;
     assert.deepEqual(Object.keys(runtime.application).sort(), always, `${environment.ORGANIZATION_SNAPSHOTS || "unset"}: the same services`);

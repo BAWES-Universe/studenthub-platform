@@ -377,7 +377,7 @@ test("RECOVERY_MUTANT dropping recovered draft fails named retention assertion w
   const { runtime, store } = await rig(context);
   const sourceUrl = new URL("../src/profile-records-http.js", import.meta.url);
   const source = readFileSync(sourceUrl, "utf8");
-  const from = 'new URLSearchParams({ error: code, on: recovery.kind }), recovery)';
+  const from = 'new URLSearchParams({ error: code, on: recovery.kind }), recovery, language)';
   assert.equal(source.split(from).length, 2, "RECOVERY_MUTANT exactly one draft render seam");
   const mutantUrl = new URL(`./recovery-mutant-${randomUUID()}.mjs`, sourceUrl);
   async function exercise(handler: typeof handleProfileRecords): Promise<string> {
@@ -401,7 +401,7 @@ test("RECOVERY_MUTANT dropping recovered draft fails named retention assertion w
   const probe = (html: string) => retained(html, "experience", { title: "  Retain my role  ", employer: " My employer ", startYear: "2025", endYear: "2024" });
   probe(await exercise(handleProfileRecords));
   try {
-    writeFileSync(mutantUrl, source.replace(from, 'new URLSearchParams({ error: code, on: recovery.kind }))'));
+    writeFileSync(mutantUrl, source.replace(from, 'new URLSearchParams({ error: code, on: recovery.kind }), undefined, language)'));
     const mutant = await import(mutantUrl.href) as { handleProfileRecords: typeof handleProfileRecords };
     const changed = await exercise(mutant.handleProfileRecords);
     assert.throws(() => probe(changed), { name: "AssertionError", message: /RECOVERY_RETAIN experience.title exact raw draft/ });
@@ -448,4 +448,95 @@ test("RECOVERY_BOUNDARY literal malformed UTF8 bytes are rejected without partia
     assert.equal(store.auditLog.length, 0);
   }
   assert.deepEqual(await store.listAll("person-p"), []);
+});
+
+// Arabic background page: it follows the person's own language choice, read once per page request, never for JSON.
+async function arabicRig(context: TestContext, languageOf?: (personId: string) => Promise<"en" | "ar">) {
+  const { runtime } = await rig(context);
+  const calls: string[] = [];
+  const reader = languageOf ?? (async (personId: string) => { calls.push(personId); return "ar" as const; });
+  let origin = "";
+  const server = createServer((request, response) => {
+    void handleProfileRecords(request, response, { ...runtime, get origin() { return origin; } }, (status, html, language) => {
+      response.writeHead(status, { "content-type": "text/html", "x-language": String(language) }); response.end(html);
+    }, reader);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address(); assert.ok(address && typeof address !== "string");
+  origin = `http://127.0.0.1:${address.port}`;
+  const get = async (path: string, session = SESSION_P) => { const r = await fetch(origin + path, { headers: cookie(session), redirect: "manual" }); return { status: r.status, language: r.headers.get("x-language"), html: await r.text(), location: r.headers.get("location") }; };
+  const post = async (path: string, body: string, from = origin) => { const r = await fetch(origin + path, { method: "POST", headers: { ...cookie(SESSION_P), origin: from, "content-type": "application/x-www-form-urlencoded" }, body, redirect: "manual" }); return { status: r.status, language: r.headers.get("x-language"), html: await r.text(), location: r.headers.get("location") }; };
+  return { get, post, calls, origin };
+}
+
+test("COMMS_BACKGROUND_ARABIC the page, its lines and its forms are Arabic, with names and years isolated", async (context) => {
+  const { get, post, calls } = await arabicRig(context);
+  assert.equal((await post("/profile/background/education", `educationType=standard&universityId=${UNIVERSITY}&degreeId=${DEGREE}&majorId=${MAJOR}&graduationYear=2024`)).status, 303);
+  assert.equal((await post("/profile/background/experience", "title=Cashier&employer=Shop&startYear=2020")).status, 303);
+  const page = await get("/profile/background?saved=experience");
+  assert.equal(page.status, 200);
+  assert.equal(page.language, "ar", "the document is asked for in Arabic");
+  assert.match(page.html, /<h1>التعليم والخبرة<span class="accent">.<\/span><\/h1><p>أضف مكان دراستك/);
+  assert.match(page.html, /<h2 id="education-title">التعليم<\/h2>/);
+  assert.match(page.html, /<small>\u2068Synthetic Degree\u2069 · \u2068Synthetic Major\u2069 · تخرّجت عام \u20662024\u2069<\/small>/, "the degree and the major are each isolated");
+  assert.match(page.html, /<strong>\u2068Cashier\u2069 لدى \u2068Shop\u2069<\/strong><small>\u20662020\u2069 – حتى الآن<\/small>/);
+  assert.match(page.html, /<p class="form-message" role="status">تم الحفظ.<\/p>/);
+  assert.match(page.html, /<summary>إضافة مهارة<\/summary>/);
+  assert.match(page.html, /<button class="button primary" type="submit">حفظ <span aria-hidden="true">←<\/span><\/button>/);
+  assert.match(page.html, /<label>نوع الدراسة<select name="educationType" required><option value="standard">جامعة من القائمة<\/option>/);
+  assert.match(page.html, /<button class="sign-out" type="submit">تسجيل الخروج /);
+  const latin = page.html.replace(/<[^>]*>/g, " ").replace(/\b(?:studenthub|StudentHub|STUDENTHUB|Universe|Synthetic|University|Degree|Major|Cashier|Shop|https)\b/g, "").match(/[A-Za-z]{3,}/g) ?? [];
+  assert.deepEqual(latin, [], "no English is left on the page");
+  assert.ok(calls.length >= 1 && calls.every((id) => id === "person-p"), "only the session's own person is read");
+});
+
+test("COMMS_BACKGROUND_ARABIC refusals, the record page and the denied page are Arabic", async (context) => {
+  const { get, post } = await arabicRig(context);
+  const refused = await post("/profile/background/experience", "title=Bad&employer=X&startYear=2025&endYear=2024");
+  assert.equal(refused.status, 400);
+  assert.equal(refused.language, "ar");
+  assert.match(refused.html, /<p class="form-message error" role="alert">لا يمكن أن تكون سنة الانتهاء قبل سنة البدء.<\/p>/);
+  assert.match(refused.html, /value="Bad"/, "the draft is kept");
+  const unknownError = await get("/profile/background?error=nope&on=link");
+  assert.match(unknownError.html, /role="alert">تعذّر الحفظ. يُرجى مراجعة التفاصيل والمحاولة مرة أخرى.<\/p>/);
+  assert.equal((await post("/profile/background/skill", "name=Excel")).status, 303);
+  const id = /\/profile\/background\/skill\/([0-9a-f-]{36})\/remove/.exec((await get("/profile/background")).html)?.[1];
+  assert.ok(id);
+  const detail = await get(`/profile/background/skill/${id}`);
+  assert.equal(detail.status, 200);
+  assert.match(detail.html, /<h1>سجل المهارات<span class="accent">.<\/span><\/h1>/);
+  assert.match(detail.html, /<dt>المهارة<\/dt><dd>Excel<\/dd><dt>الحالة<\/dt><dd>فعّال<\/dd><dt>أُنشئ<\/dt>/);
+  assert.match(detail.html, /<a class="button" href="\/profile\/background#skill">العودة إلى المهارات<\/a>/);
+  assert.equal((await post(`/profile/background/skill/${id}/remove`, "")).status, 303);
+  const removed = await get("/profile/background?removed=skill");
+  assert.match(removed.html, /role="status">أُزيل. يمكنك استعادته أدناه.<\/p>/);
+  assert.match(removed.html, /<h2 id="removed-title">أُزيلت مؤخرًا<\/h2>.*<small>المهارات<\/small>.*>استعادة<\/button>/);
+  for (const path of ["/profile/background/skill/not-a-uuid", "/profile/background/skill/44444444-4444-4444-8444-444444444444"]) {
+    const denied = await get(path);
+    assert.equal(denied.status, 404);
+    assert.equal(denied.language, "ar");
+    assert.match(denied.html, /<h1>تعذّر إكمال هذا الطلب.<\/h1><p>لم يتغيّر شيء. ارجع وحاول مرة أخرى.<\/p><a class="button primary" href="\/profile\/background">التعليم والخبرة <span aria-hidden="true">←<\/span><\/a>/);
+  }
+  const cross = await post("/profile/background/skill", "name=x", "https://elsewhere.invalid");
+  assert.equal(cross.status, 403);
+  assert.match(cross.html, /<h1>تعذّر إكمال هذا الطلب.<\/h1>/);
+});
+
+test("COMMS_BACKGROUND_ARABIC English stays for English, a failed read or no reader; signed-out and JSON never read it", async (context) => {
+  for (const reader of [async () => "en" as const, async () => { throw new Error("profile down"); }]) {
+    const { get } = await arabicRig(context, reader);
+    const page = await get("/profile/background");
+    assert.equal(page.language, "undefined", "the English document, as before");
+    assert.match(page.html, /<h1>Education and experience<span class="accent">.<\/span><\/h1>/);
+    assert.doesNotMatch(page.html, /[\u0600-\u06FF]/, "no Arabic on the English page");
+  }
+  const { get, calls, origin } = await arabicRig(context);
+  const signedOut = await get("/profile/background", "z".repeat(43));
+  assert.equal(signedOut.status, 401);
+  assert.match(signedOut.html, /Let’s get you signed in./);
+  assert.deepEqual(calls, [], "a signed-out visit reads no language");
+  const json = await fetch(`${origin}/profile/records`, { headers: cookie(SESSION_P) });
+  assert.equal(json.status, 200);
+  assert.deepEqual(calls, [], "the JSON API reads no language");
 });

@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 const claim = "dist/apps/gateway/src/access/admin-access.js";
 const queue = "dist/apps/gateway/src/access/legacy-access-queue.js";
 const staff = "dist/packages/access/src/legacy-access-review.js";
+const authorize = "dist/apps/gateway/src/access/legacy-access-authorize.js";
 const cases = [
   ["CLAIM_BOUNDARY", claim, 'import { randomUUID }', 'import "@studenthub/db/legacy-access-review";\nimport { randomUUID }'],
   ["OFFERS", claim, "offers.respond(caller,", 'offers.respond("person",'],
@@ -32,10 +33,15 @@ const cases = [
   ["REVIEW_CONFIRM", staff, "request.target, request.reason, request.evidence,", "request.reason, request.evidence,"],
   ["REVIEW_CONFIRM", staff, "request.target, request.reason, request.evidence,", "request.target, request.evidence,"],
   ["REVIEW_CONFIRM", staff, "token.tokenId, token.version, token.expiresAt,", "token.tokenId, token.version,"],
+  ["AUTHORIZE_OPERATOR_ORG", authorize, '.find((g) => g.role === "admin" && operatorOrgIds.includes(g.orgId))', ".find((g) => operatorOrgIds.includes(g.orgId))"],
+  ["AUTHORIZE_OPERATOR_ORG", authorize, '["M4_OPERATOR_ORG_ID", operatorOrgId], ', ""],
+  ["AUTHORIZE_OPERATOR_ORG", authorize, "if (!operatorOrgId)\n            return show(403,", "if (false)\n            return show(403,"],
+  ["AUTHORIZE_SKEW", authorize, "if (at > now())", "if (false)"],
+  ["AUTHORIZE_SKEW", authorize, "at <= now() + 60 &&", "at <= now() + 120 &&"],
 ];
 const root = mkdtempSync(join(process.cwd(), ".legacy-access-mutations-"));
 function run(label) {
-  const suite = /^(CLAIM|OFFER)/.test(label) ? "offers" : "review";
+  const suite = /^(CLAIM|OFFER)/.test(label) ? "offers" : /^AUTHORIZE/.test(label) ? "authorize" : "review";
   const test = `LEGACY_${label}`;
   const result = spawnSync(process.execPath, [
     "--test", "--experimental-test-isolation=none", "--test-reporter=tap", `--test-name-pattern=^${test} `,

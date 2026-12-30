@@ -17,6 +17,7 @@ interface StateRow {
   nonce: string;
   code_verifier: string;
   return_to: string;
+  max_age: number | null;
   valid: boolean;
 }
 
@@ -27,6 +28,7 @@ interface SessionRow {
   last_checked_at: string | null;
   last_confirmed_at: string | null;
   last_settled_at: string | null;
+  auth_time?: string | null;
 }
 
 interface IdentityRow {
@@ -119,9 +121,9 @@ export class PostgresLoginStore {
     await this.#pool.query(
       `WITH expired AS (DELETE FROM login_states WHERE expires_at <= now())
        INSERT INTO login_states
-         (state, browser_session_id, nonce, code_verifier, return_to, expires_at)
-       VALUES ($1, $2, $3, $4, $5, now() + ($6 * interval '1 second'))`,
-      [storedToken(record.state), record.browserSessionId, record.nonce, record.codeVerifier, record.returnTo, this.#stateTtlSeconds],
+         (state, browser_session_id, nonce, code_verifier, return_to, expires_at, max_age)
+       VALUES ($1, $2, $3, $4, $5, now() + ($6 * interval '1 second'), $7)`,
+      [storedToken(record.state), record.browserSessionId, record.nonce, record.codeVerifier, record.returnTo, this.#stateTtlSeconds, record.maxAge ?? null],
     );
   }
 
@@ -130,7 +132,7 @@ export class PostgresLoginStore {
     // across gateway processes. Expired rows are consumed too, but not used.
     const { rows } = await this.#pool.query<StateRow>(
       `DELETE FROM login_states WHERE state = $1
-       RETURNING browser_session_id, nonce, code_verifier, return_to,
+       RETURNING browser_session_id, nonce, code_verifier, return_to, max_age,
                  expires_at > now() AS valid`,
       [storedToken(state)],
     );
@@ -142,20 +144,22 @@ export class PostgresLoginStore {
       nonce: row.nonce,
       codeVerifier: row.code_verifier,
       returnTo: row.return_to,
+      ...(row.max_age !== null ? { maxAge: row.max_age } : {}),
     };
   }
 
   async #putSession(record: LoginSession): Promise<void> {
     await this.#pool.query(
       `WITH expired AS (DELETE FROM login_sessions WHERE expires_at <= now())
-       INSERT INTO login_sessions (id, person_id, expires_at, upstream_session_ref, last_checked_at, last_confirmed_at)
+       INSERT INTO login_sessions (id, person_id, expires_at, upstream_session_ref, last_checked_at, last_confirmed_at, auth_time)
        VALUES ($1, $2, now() + ($3 * interval '1 second'), $4::text,
-               to_timestamp($5::double precision), to_timestamp($6::double precision))`,
+               to_timestamp($5::double precision), to_timestamp($6::double precision), to_timestamp($7::double precision))`,
       [
         storedToken(record.id), record.personId, this.#sessionTtlSeconds,
         record.upstreamReference ?? null,
         record.upstreamReference ? record.lastCheckedAt ?? null : null,
         record.upstreamReference ? record.lastConfirmedAt ?? null : null,
+        record.authTime ?? null,
       ],
     );
   }
@@ -168,7 +172,8 @@ export class PostgresLoginStore {
        SELECT id, person_id, upstream_session_ref,
               extract(epoch FROM last_checked_at)::text AS last_checked_at,
               extract(epoch FROM last_confirmed_at)::text AS last_confirmed_at,
-              extract(epoch FROM last_settled_at)::text AS last_settled_at
+              extract(epoch FROM last_settled_at)::text AS last_settled_at,
+              extract(epoch FROM auth_time)::text AS auth_time
          FROM login_sessions WHERE id = $1 AND expires_at > now()`,
       [storedToken(id)],
     );
@@ -182,7 +187,8 @@ export class PostgresLoginStore {
        RETURNING id, person_id, upstream_session_ref,
                  extract(epoch FROM last_checked_at)::text AS last_checked_at,
                  extract(epoch FROM last_confirmed_at)::text AS last_confirmed_at,
-              extract(epoch FROM last_settled_at)::text AS last_settled_at`,
+              extract(epoch FROM last_settled_at)::text AS last_settled_at,
+              extract(epoch FROM auth_time)::text AS auth_time`,
       [storedToken(id)],
     );
     const row = rows[0];
@@ -396,10 +402,12 @@ export class PostgresLoginStore {
 }
 
 function sessionFromRow(id: string, row: SessionRow): LoginSession {
-  if (!row.upstream_session_ref) return { id, personId: row.person_id };
+  const fresh = row.auth_time !== undefined && row.auth_time !== null ? { authTime: Number(row.auth_time) } : {};
+  if (!row.upstream_session_ref) return { id, personId: row.person_id, ...fresh };
   return {
     id,
     personId: row.person_id,
+    ...fresh,
     upstreamReference: row.upstream_session_ref,
     ...(row.last_checked_at !== null ? { lastCheckedAt: Number(row.last_checked_at) } : {}),
     ...(row.last_confirmed_at !== null ? { lastConfirmedAt: Number(row.last_confirmed_at) } : {}),

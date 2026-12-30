@@ -4,7 +4,7 @@ export { issueInvoice, resolveInvoice } from "./postgres-invoice-store.js";
 export { PostgresLegacyInvoiceStore } from "./postgres-legacy-invoice-store.js";
 export { PostgresTransferInvoiceEffects, TRANSFER_INVOICE_SERIES, listTransferInvoices, transferInvoiceForLine,
   type TransferInvoice } from "./postgres-transfer-invoice-effects.js";
-export { PostgresTransferInvoiceReads, type CompanyTransferDetail, type CompanyTransferEntry, type CompanyTransferLine, type CompanyTransferPage, type CompanyTransferStatus, type TransferInvoiceDocument, type TransferInvoiceListEntry, type TransferInvoicePage,
+export { PostgresTransferInvoiceReads, type CompanyEarlierTransferDetail, type CompanyEarlierTransferEntry, type CompanyEarlierTransferLine, type CompanyEarlierTransferPage, type CompanyTransferDetail, type CompanyTransferEntry, type CompanyTransferLine, type CompanyTransferPage, type CompanyTransferStatus, type TransferInvoiceDocument, type TransferInvoiceListEntry, type TransferInvoicePage,
   type TransferInvoiceReadDecision, type TransferStatement, type TransferStatementCurrency, type TransferStatementEntry,
   type TransferStatementMember, type TransferStatementTotals } from "./postgres-transfer-invoice-reads.js";
 export { CREDIT_REASON_MAX, PostgresTransferInvoiceVoids, creditReason, type TransferInvoiceCredit, type TransferInvoiceCreditResult }
@@ -13,6 +13,7 @@ export { LEGACY_STATEMENT_TIMEOUT_MS, PAY_HISTORY_CALCULATION_VERSION, PAY_HISTO
   type PayHistoryPage, type LegacyPayHistoryEntry, type LegacyPayHistoryPage } from "./postgres-pay-history-reads.js";
 export { PostgresBankResultStore, bankResultLifecyclePolicy, operatorFinanceGate, type BankResultApply, type BankResultCompletePort, type BankResultFileDetail, type BankResultFileEntry, type BankResultFileGate, type BankResultHeldRow, type BankResultLineRow, type BankResultRecordedRow, type BankResultTransferLine, type BankResultTransferStatus, type BankResultSubmit } from "./postgres-bank-result-store.js";
 export { FINANCE_TRANSFER_STATUSES, PostgresFinanceTransferReads, type FinanceTransferDecision, type FinanceTransferDetail, type FinanceTransferLine, type FinanceTransferPage, type WrongHourlyLine, type WrongHourlyPage, type WrongHourlyTransfer } from "./postgres-finance-transfer-reads.js";
+export { LEGACY_TRANSFER_STATUSES, PostgresFinanceLegacyTransferReads, type FinanceLegacyTransferChild, type FinanceLegacyTransferDetail, type FinanceLegacyTransferEntry, type FinanceLegacyTransferLine, type FinanceLegacyTransferPage, type LegacyTransferStatus } from "./postgres-finance-legacy-transfer-reads.js";
 export { FINANCE_SETTLED_STATUSES, PostgresFinanceSettledReads, type FinanceSettledBalance, type FinanceSettledPage, type FinanceSettledStatus } from "./postgres-finance-settled-reads.js";
 export { FINANCE_CONTRACT_STATUSES, PostgresFinanceContractReads, type FinanceContractEntry, type FinanceContractPage, type FinanceContractStatus } from "./postgres-finance-contract-reads.js";
 export { PostgresBankFileBatchStore, bankFileManifestDigest, bankFilePayeesDigest, type BankFilePayees, type BankFileFreeze, type BankFileRenderReady, type BankFileFacts, type BankFileFactsFreeze, type BankFileManifest, type BankFileManifestLine, type BankFilePrepare, type BankFileVoid,

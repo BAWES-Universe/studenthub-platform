@@ -30,6 +30,8 @@ const TAG = `ar${randomUUID().slice(0, 8)}`;
 const WORD = `W${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
 const names = [
   "switch-to-arabic-390", "arabic-profile-1280", "edit-name-arabic-390", "back-to-english-1280",
+  "arabic-feed-390", "arabic-feed-1280", "arabic-area-390", "arabic-area-1280",
+  "arabic-background-390", "arabic-background-1280",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -95,6 +97,7 @@ try {
   const { PostgresAuthzStore, PostgresLoginStore, safeWritePrincipalRef } = await import("@studenthub/db");
   const { createRuntimeLoginFromEnv } = await import("../../dist/apps/gateway/src/login-runtime.js");
   const { createGatewayServer } = await import("../../dist/apps/gateway/src/index.js");
+  const { createRuntimeProfileRecordsFromEnv } = await import("../../dist/apps/gateway/src/profile-records-runtime.js");
   const { isolatedImportDatabase } = await import("../../dist/packages/db/test/helpers/isolated-import-database.js");
 
   // The database: a fresh one of this run's own, on a loopback server only.
@@ -142,7 +145,11 @@ try {
   const runtime = createRuntimeLoginFromEnv(env);
   assert.ok(runtime, "the complete runtime is constructed");
   cleanups.push(() => runtime.close());
-  gateway = createGatewayServer(undefined, undefined, undefined, runtime.application);
+  // The production profile records runtime, wired as in the gateway, for the education and experience page.
+  const records = createRuntimeProfileRecordsFromEnv(env);
+  assert.ok(records, "the profile records runtime is constructed");
+  cleanups.push(() => records.close());
+  gateway = createGatewayServer(undefined, undefined, undefined, runtime.application, undefined, undefined, undefined, undefined, records);
 
 
   const executablePath = process.env.COMMS_BROWSER_EXECUTABLE;
@@ -212,7 +219,21 @@ try {
     await logins.sessions.put({ id: session, personId: id });
     return { id, cookie: { name: "__Host-studenthub_session", value: session, domain: "localhost", path: "/", secure: true, httpOnly: true, sameSite: "Lax" } };
   };
-  const [noor, sara, lina, dana] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana")];
+  const [noor, sara, lina, dana, rana, huda, maha, reem, aya, jana] = [await persona("noor"), await persona("sara"), await persona("lina"), await persona("dana"), await persona("rana"), await persona("huda"), await persona("maha"), await persona("reem"), await persona("aya"), await persona("jana")];
+  // Two areas in the run's own catalogue: Bayan with its Arabic names and coordinates, and one with no details.
+  const BAYAN = randomUUID(), PLAIN = randomUUID();
+  for (const [id, name] of [[BAYAN, "Bayan"], [PLAIN, `Plain ${WORD}`]]) await pool.query("INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,status,created_by_ref,updated_by_ref,created_at,updated_at) VALUES($1,'area',$2,lower($2),'active',$3,$3,now(),now())", [id, name, "a".repeat(64)]);
+  await pool.query("INSERT INTO catalogue_area_details(area_id,name_ar,governorate_en,governorate_ar,latitude,longitude,created_at,updated_at) VALUES($1,'بيان','Hawalli','حولي',29.303,48.048,now(),now())", [BAYAN]);
+  /** The area a person has saved: its id and coordinates as stored. */
+  const savedArea = async (who) => (await pool.query("SELECT area_id::text AS area, latitude::text AS lat, longitude::text AS lon FROM person_locations WHERE principal_id = $1", [who.id])).rows[0] ?? null;
+  /** Two hours decisions in the person's feed (kinds that read no other table), newest last. */
+  const feedFor = async (who) => {
+    for (const [kind, workDate] of [["work.session_approved", "2026-11-10"], ["work.session_rejected", "2026-11-11"]]) {
+      await pool.query("INSERT INTO notifications(recipient_principal_id,kind,subject_reference,parameters,dedupe_key) VALUES ($1,$2,$3,$4,$5)", [who.id, kind, `work_session:${TAG}-${workDate}`, JSON.stringify({ workDate }), `${TAG}-${who.id}-${kind}`]);
+    }
+  };
+  const unread = async (who) => (await pool.query("SELECT count(*)::int AS n FROM notifications WHERE recipient_principal_id = $1 AND read_at IS NULL", [who.id])).rows[0].n;
+  const FEED_AR = ["تم رفض ساعاتك المسجلة في \u20662026-11-11\u2069.", "تمت الموافقة على ساعاتك المسجلة في \u20662026-11-10\u2069."];
   /** A person's stored language, display name and count of profile.safe_write audit rows. */
   const stored = async (who) => ({
     language: (await pool.query("SELECT language FROM person_preferences WHERE principal_id = $1", [who.id])).rows[0]?.language ?? null,
@@ -328,6 +349,164 @@ try {
     assert.deepEqual(await bell(page), { text: "Notifications", label: "Notifications" }, "the English bell");
     const saved = await layout(page, "My profile", "back-to-english-1280");
     assert.deepEqual(await stored(dana), { language: "en", name: null, audits: 2 }, "the last language is English, two audit rows");
+    return saved;
+  });
+
+  await run("arabic-feed-390", async () => {
+    await feedFor(rana);
+    const context = await open(rana, 390);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page, status } = await visit(context, "/notifications");
+    assert.equal(status, 200, "the feed opens");
+    const saved = await layoutRtl(page, "الإشعارات.", "arabic-feed-390");
+    assert.equal(await page.title(), "الإشعارات · StudentHub", "the Arabic title");
+    assert.deepEqual(await page.locator("main ol li a").allInnerTexts(), FEED_AR, "each line in Arabic, newest first");
+    assert.deepEqual(await bell(page), { text: "الإشعارات 2", label: "الإشعارات (2 غير مقروءة)" }, "the Arabic bell with the unread count");
+    assert.equal(await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).count(), 2, "an Arabic mark read button per unread line");
+    assert.equal(await page.locator("main").getByText(/Mark read|Mark all read|Notifications/).count(), 0, "no English chrome is left");
+    // Marking one read, by keyboard: the page comes back in Arabic with one unread left.
+    await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).first().focus();
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 200, "the line is marked read");
+    assert.equal(new URL(page.url()).pathname, "/notifications", "back on the feed");
+    assert.deepEqual(await direction(page), RTL, "still Arabic");
+    assert.equal(await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).count(), 1, "one unread line is left");
+    assert.equal(await unread(rana), 1, "one row is stored read");
+    return saved;
+  });
+
+  await run("arabic-feed-1280", async () => {
+    await feedFor(huda);
+    const context = await open(huda, 1280);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page } = await visit(context, "/notifications");
+    const saved = await layoutRtl(page, "الإشعارات.", "arabic-feed-1280");
+    assert.deepEqual(await page.locator("main ol li a").allInnerTexts(), FEED_AR, "each line in Arabic");
+    assert.deepEqual(await page.locator("main ol li a").evaluateAll((links) => links.map((a) => a.getAttribute("href"))), ["/work/history/2026-11-11", "/work/history/2026-11-10"], "the same links as in English");
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "تحديد الكل كمقروء", exact: true }).click()), 200, "mark all read");
+    assert.deepEqual(await direction(page), RTL, "still Arabic");
+    assert.equal(await page.getByRole("button", { name: "تحديد كمقروء", exact: true }).count(), 0, "nothing unread is left");
+    assert.equal(await unread(huda), 0, "every row is stored read");
+    assert.deepEqual(await bell(page), { text: "الإشعارات", label: "الإشعارات" }, "the bell has no count");
+    // The JSON feed follows the same language, with the same shape.
+    // (Read with the context's own cookies: the page's CSP rightly allows no fetch.)
+    const reply = await context.request.get(baseURL + "/notifications", { headers: { accept: "application/json" } });
+    const api = { status: reply.status(), body: await reply.json() };
+    assert.equal(api.status, 200);
+    assert.deepEqual(api.body.items.map((i) => i.text), FEED_AR, "the API's text is Arabic too");
+    assert.deepEqual(Object.keys(api.body).sort(), ["items", "page", "unreadCount"], "the API's shape is unchanged");
+    return saved;
+  });
+  await run("arabic-area-390", async () => {
+    const context = await open(maha, 390);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page, status } = await visit(context, "/profile/area");
+    assert.equal(status, 200, "the area page opens");
+    const saved = await layoutRtl(page, "تغيير المنطقة", "arabic-area-390");
+    assert.equal(await page.title(), "تغيير المنطقة", "the Arabic title");
+    assert.deepEqual(await page.locator("select[name=area_id] optgroup").evaluateAll((groups) => groups.map((g) => [g.label, [...g.querySelectorAll("option")].map((o) => o.textContent)])), [["حولي", ["بيان"]], ["مناطق أخرى", [`Plain ${WORD}`]]], "Arabic governorate and area names, and an Arabic heading for areas without details");
+    assert.equal(await page.locator("select[name=area_id] option[value='']").textContent(), "غير مسجّلة", "the empty choice in Arabic");
+    assert.equal(await page.locator("main").getByText(/Change area|Not recorded|Use my location|Save/).count(), 0, "no English chrome is left");
+    // Choosing Bayan by keyboard and saving returns to the profile, still in Arabic, with the area stored.
+    await page.getByLabel("المنطقة").selectOption(BAYAN);
+    await page.getByRole("button", { name: "حفظ", exact: true }).focus();
+    assert.equal(await follow(page, () => page.keyboard.press("Enter")), 200, "the area is saved");
+    assert.equal(new URL(page.url()).pathname, "/profile", "back on the profile");
+    assert.deepEqual(await direction(page), RTL, "the profile is still Arabic");
+    assert.deepEqual(await savedArea(maha), { area: BAYAN, lat: null, lon: null }, "the area is stored, with no coordinates");
+    // The location page is Arabic too, and asks for nothing until its button is pressed.
+    const location = await visit(context, "/profile/area/location");
+    assert.equal(location.status, 200, "the location page opens");
+    await layoutRtl(location.page, "استخدام موقعي", "arabic-area-location-390");
+    assert.equal(await location.page.locator("main p").first().textContent(), "لن يطلب المتصفح الإذن إلا بعد أن تضغط على الزر.", "the Arabic note");
+    return saved;
+  });
+
+  await run("arabic-area-1280", async () => {
+    const context = await open(reem, 1280);
+    await context.grantPermissions(["geolocation"], { origin: baseURL });
+    await context.setGeolocation({ latitude: 29.3031, longitude: 48.0479 });
+    await toArabic((await visit(context, "/profile")).page);
+    const { page } = await visit(context, "/profile/area/location");
+    await layoutRtl(page, "استخدام موقعي", "arabic-area-location-1280");
+    // Pressing the button shares the location; the confirm page suggests Bayan, in Arabic.
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "استخدام موقعي", exact: true }).click()), 200, "the location is sent");
+    const saved = await layoutRtl(page, "تأكيد المنطقة", "arabic-area-confirm-1280");
+    assert.equal(await page.locator("main p").first().textContent(), "وجدنا منطقة قريبة. يُرجى تأكيدها.", "the Arabic suggestion");
+    assert.equal(await page.locator("select[name=area_id] option:checked").textContent(), "بيان", "Bayan is chosen, by its Arabic name");
+    assert.equal(await follow(page, () => page.getByRole("button", { name: "حفظ", exact: true }).click()), 200, "the area is saved");
+    assert.deepEqual(await savedArea(reem), { area: BAYAN, lat: "29.303100", lon: "48.047900" }, "the area and coordinates are stored together");
+    // Back on the area page, the saved coordinates read left to right inside the Arabic sentence.
+    const again = await visit(context, "/profile/area");
+    await layoutRtl(again.page, "تغيير المنطقة", "arabic-area-saved-1280");
+    assert.equal(await again.page.locator("main form p").textContent(), "إحداثياتك المحفوظة: 29.303100, 48.047900", "the saved coordinates sentence");
+    assert.equal(await again.page.locator("main form p bdi").evaluate((b) => getComputedStyle(b).direction), "ltr", "the coordinates read left to right");
+    // A stale form is refused in Arabic, with a way back.
+    await pool.query("UPDATE person_locations SET revision = revision + 1 WHERE principal_id = $1", [reem.id]);
+    assert.equal(await follow(again.page, () => again.page.getByRole("button", { name: "حفظ", exact: true }).click()), 409, "the stale save is refused");
+    await layoutRtl(again.page, "تغيّرت المنطقة", "arabic-area-stale-1280");
+    assert.equal(await again.page.getByRole("link", { name: "العودة إلى المنطقة", exact: true }).count(), 1, "the Arabic way back");
+    return saved;
+  });
+  /** A person's stored background records: kind, fields and whether removed, oldest first. */
+  const storedRecords = async (who) => (await pool.query("SELECT kind, fields, deleted_at IS NOT NULL AS removed FROM candidate_profile_records WHERE owner_principal_id = $1 ORDER BY created_at, id", [who.id])).rows;
+  /** Opens a section's add form, fills its fields by label and saves by keyboard. Returns the response status. */
+  const addRecord = async (page, summary, fields) => {
+    await page.getByText(summary, { exact: true }).click();
+    for (const [label, value] of fields) await page.getByLabel(label, { exact: true }).fill(value);
+    await page.getByLabel(fields[fields.length - 1][0], { exact: true }).press("Enter");
+    await page.waitForLoadState("load");
+    return page;
+  };
+
+  await run("arabic-background-390", async () => {
+    const context = await open(aya, 390);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page, status } = await visit(context, "/profile/background");
+    assert.equal(status, 200, "the page opens");
+    await layoutRtl(page, "التعليم والخبرة.", "arabic-background-390");
+    assert.equal(await page.title(), "التعليم والخبرة · StudentHub", "the Arabic title");
+    assert.deepEqual(await page.locator("main section h2").allInnerTexts(), ["التعليم", "الخبرة", "المهارات", "الروابط"], "the Arabic sections");
+    assert.equal(await page.locator("main").getByText(/Education|Experience|Skills|Links|Save|Add /).count(), 0, "no English chrome is left");
+    // Adding experience by keyboard: the line reads in Arabic, with the names and years isolated.
+    await addRecord(page, "إضافة خبرة", [["المسمى الوظيفي", "Cashier"], ["جهة العمل", `Shop ${WORD}`], ["سنة البدء", "2020"]]);
+    assert.equal(new URL(page.url()).pathname, "/profile/background", "back on the page");
+    const saved = await layoutRtl(page, "التعليم والخبرة.", "arabic-background-saved-390");
+    assert.equal(await page.locator("#experience [role=status]").textContent(), "تم الحفظ.", "the Arabic saved message");
+    assert.deepEqual(await page.locator("#experience .record-list li div").allInnerTexts(), [`\u2068Cashier\u2069 لدى \u2068Shop ${WORD}\u2069\n\u20662020\u2069 – حتى الآن`], "the Arabic line");
+    assert.deepEqual((await storedRecords(aya)).map((row) => [row.kind, row.fields.title, row.fields.startYear, row.removed]), [["experience", "Cashier", 2020, false]], "one experience is stored");
+    // A refused save keeps the draft and explains in Arabic.
+    await addRecord(page, "إضافة خبرة", [["المسمى الوظيفي", "Lead"], ["جهة العمل", "Store"], ["سنة البدء", "2025"], ["سنة الانتهاء (اتركها فارغة إن كنت لا تزال تعمل هناك)", "2024"]]);
+    await layoutRtl(page, "التعليم والخبرة.", "arabic-background-refused-390");
+    assert.equal(await page.locator("#experience [role=alert]").textContent(), "لا يمكن أن تكون سنة الانتهاء قبل سنة البدء.", "the Arabic refusal");
+    assert.equal(await page.getByLabel("المسمى الوظيفي", { exact: true }).inputValue(), "Lead", "the draft is kept");
+    assert.equal((await storedRecords(aya)).length, 1, "nothing more is stored");
+    return saved;
+  });
+
+  await run("arabic-background-1280", async () => {
+    const context = await open(jana, 1280);
+    await toArabic((await visit(context, "/profile")).page);
+    const { page } = await visit(context, "/profile/background");
+    await addRecord(page, "إضافة مهارة", [["المهارة", `Excel ${WORD}`]]);
+    assert.equal(await page.locator("#skill [role=status]").textContent(), "تم الحفظ.", "saved");
+    // Remove, then restore, in Arabic.
+    assert.equal(await follow(page, () => page.locator("#skill").getByRole("button", { name: "إزالة", exact: true }).click()), 200, "removed");
+    const saved = await layoutRtl(page, "التعليم والخبرة.", "arabic-background-removed-1280");
+    assert.equal(await page.locator("#skill [role=status]").textContent(), "أُزيل. يمكنك استعادته أدناه.", "the Arabic removed message");
+    assert.equal(await page.locator("#removed h2").textContent(), "أُزيلت مؤخرًا", "the Arabic removed section");
+    assert.deepEqual((await storedRecords(jana)).map((row) => row.removed), [true], "the skill is stored removed");
+    assert.equal(await follow(page, () => page.locator("#removed").getByRole("button", { name: "استعادة", exact: true }).click()), 200, "restored");
+    assert.equal(await page.locator("#skill [role=status]").textContent(), "تمت الاستعادة.", "the Arabic restored message");
+    assert.deepEqual((await storedRecords(jana)).map((row) => row.removed), [false], "the skill is stored again");
+    // The record's own page, and an unknown record, are Arabic too.
+    const id = (await pool.query("SELECT id::text FROM candidate_profile_records WHERE owner_principal_id = $1", [jana.id])).rows[0].id;
+    const detail = await visit(context, `/profile/background/skill/${id}`);
+    assert.equal(detail.status, 200, "the record page opens");
+    await layoutRtl(detail.page, "سجل المهارات.", "arabic-background-record-1280");
+    assert.equal(await detail.page.getByRole("link", { name: "العودة إلى المهارات", exact: true }).count(), 1, "the Arabic way back");
+    const missing = await visit(context, "/profile/background/skill/44444444-4444-4444-8444-444444444444");
+    assert.equal(missing.status, 404, "an unknown record is refused");
+    await layoutRtl(missing.page, "تعذّر إكمال هذا الطلب.", "arabic-background-denied-1280");
     return saved;
   });
 } catch (error) {

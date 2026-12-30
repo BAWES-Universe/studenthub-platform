@@ -22,6 +22,7 @@ interface IdTokenClaims {
   readonly nonce: string;
   readonly exp: number;
   readonly iat: number;
+  readonly auth_time?: unknown;
   readonly email?: string;
   readonly email_verified?: unknown;
   readonly phone?: string;
@@ -314,7 +315,9 @@ export const createLoginApplication: LoginApplicationFactory = (
   };
   return {
   async start(request) {
-    if (!config.allowedReturnUrls.includes(request.returnTo)) return rejected();
+    if (!config.allowedReturnUrls.includes(request.returnTo) && !(request.maxAge !== undefined && (config.freshReturnUrls ?? []).includes(request.returnTo))) return rejected();
+    const maxAge = request.maxAge;
+    if (maxAge !== undefined && (!Number.isSafeInteger(maxAge) || maxAge < 60 || maxAge > 3600 || !(config.freshReturnUrls ?? []).includes(request.returnTo))) return rejected();
     const state = opaqueToken(dependencies);
     const nonce = opaqueToken(dependencies);
     const codeVerifier = opaqueToken(dependencies);
@@ -325,6 +328,7 @@ export const createLoginApplication: LoginApplicationFactory = (
       nonce,
       codeVerifier,
       returnTo: request.returnTo,
+      ...(maxAge !== undefined ? { maxAge } : {}),
     });
     return {
       status: 302,
@@ -337,6 +341,7 @@ export const createLoginApplication: LoginApplicationFactory = (
           nonce,
           codeChallenge,
           codeChallengeMethod: "S256",
+          ...(maxAge !== undefined ? { maxAge } : {}),
         }),
       },
     };
@@ -357,6 +362,15 @@ export const createLoginApplication: LoginApplicationFactory = (
       });
       const claims = await validateIdToken(tokens.idToken, loginState.nonce, dependencies, config);
       if (!config.subjectPolicy(claims.sub)) return rejected();
+      // A fresh sign-in needs the issuer's auth_time, within max_age (with the usual skew) and not in the future.
+      let authTime: number | undefined;
+      if (loginState.maxAge !== undefined) {
+        const now = dependencies.clock.nowEpochSeconds();
+        const at = claims.auth_time;
+        if (typeof at !== "number" || !Number.isSafeInteger(at) || at > now + config.clockSkewSeconds
+          || now - at > loginState.maxAge + config.clockSkewSeconds) return rejected();
+        authTime = at;
+      }
       const stableUserId = stableUserIdFrom(claims);
       const profile: ClaimedProfile = {
         email: claims.email,
@@ -404,9 +418,10 @@ export const createLoginApplication: LoginApplicationFactory = (
       const reference = upstream ? upstreamReferenceFrom(claims) : undefined;
       if (reference) {
         const now = dependencies.clock.nowEpochSeconds();
-        await sessions.put({ id: sessionId, personId: identity.personId, upstreamReference: reference, lastCheckedAt: now, lastConfirmedAt: now });
+        await sessions.put({ id: sessionId, personId: identity.personId, upstreamReference: reference, lastCheckedAt: now, lastConfirmedAt: now,
+          ...(authTime !== undefined ? { authTime } : {}) });
       } else {
-        await sessions.put({ id: sessionId, personId: identity.personId });
+        await sessions.put({ id: sessionId, personId: identity.personId, ...(authTime !== undefined ? { authTime } : {}) });
       }
       return {
         status: 302,
