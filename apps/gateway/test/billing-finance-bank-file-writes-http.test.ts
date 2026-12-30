@@ -20,6 +20,8 @@ const BYTES = new TextEncoder().encode("synthetic,file\n");
 const RENDERED: BankFileRender = { kind: "rendered", formatId: "test-only", formatVersion: "1", lineCount: 1, candidateTotal: "1.250",
   files: [{ name: "salary-7.csv", mediaType: "text/csv", bytes: BYTES, sha256: "ef".repeat(32) }] };
 
+/** The debit accounts the store's render was handed, in order (the test's synthetic value only). */
+const seen: (string | null)[] = [];
 async function rig(t: TestContext, store: Partial<FinanceBankFileWritePorts> = {}, debit: string | undefined = undefined) {
   const calls: string[] = [];
   const base: FinanceBankFileWritePorts = {
@@ -29,7 +31,7 @@ async function rig(t: TestContext, store: Partial<FinanceBankFileWritePorts> = {
       calls.push(`facts:${who}:${batch}:${chosen.formatId}:${chosen.formatVersion}:${chosen.effectiveDate}:${command}`);
       return who === "fin" ? { kind: "refused", code: "format_not_approved" } : { kind: "refused", code: "not_found" };
     },
-    async render(who, batch) { calls.push(`render:${who}:${batch}`); return who === "fin" ? { kind: "hold", code: "format_not_approved" } : { kind: "refused", code: "not_found" }; },
+    async render(who, batch, debitAccount) { calls.push(`render:${who}:${batch}`); seen.push(debitAccount); return who === "fin" ? { kind: "hold", code: "format_not_approved" } : { kind: "refused", code: "not_found" }; },
   };
   const service = createFinanceBankFileWritesHttp({ sessions: { get: async (id: string) => ({ [FIN]: { personId: "fin" }, [OTHER]: { personId: "company-fin" } } as Record<string, { personId: string }>)[id] as never },
     store: { ...base, ...store }, origin: ORIGIN, debitAccount: () => debit });
@@ -95,14 +97,14 @@ test("BANK_FILE_WRITES_PAYEES a payee freeze answers its count and digest, never
   assert.deepEqual([held.status, await held.json()], [409, { error: "payee_missing", positions: [2, 5] }]);
 });
 
-test("BANK_FILE_WRITES_HOLD while no format is approved, a facts freeze and a download hold, and say so", async (t) => {
+test("BANK_FILE_WRITES_HOLD a facts freeze in a format the deploy did not approve holds, and so does a download, and they say so", async (t) => {
   const x = await rig(t, {}, DEBIT);
   const facts = await x.call(`/finance/bank-files/batches/${BATCH}/facts`, FIN, { format: "bank-native", formatVersion: "1", effectiveDate: "2027-01-05", command: COMMAND });
   assert.deepEqual([facts.status, await facts.json()], [409, { error: "format_not_approved", hold: true }]);
   const down = await x.call(`/finance/bank-files/batches/${BATCH}/download`, FIN);
   assert.deepEqual([down.status, await down.json()], [409, { error: "format_not_approved", hold: true }]);
   const page = await (await x.call(`/finance/bank-files/batches/${BATCH}/download`, FIN, undefined, { accept: "text/html" })).text();
-  assert.ok(page.includes("each bank&#39;s file format still needs to be confirmed and approved"), page);
+  assert.ok(page.includes("This bank file can&#39;t be made in that format."), page);
   assert.deepEqual(x.calls, [`facts:fin:${BATCH}:bank-native:1:2027-01-05:${COMMAND}`, `render:fin:${BATCH}`, `render:fin:${BATCH}`]);
   assert.equal((await x.call(`/finance/bank-files/batches/${BATCH}/download`, OTHER)).status, 404, "another reader's batch is not found");
 });
@@ -128,4 +130,10 @@ test("BANK_FILE_WRITES_DOWNLOAD a rendered file leaves only with the deploy's de
     const r = await y.call(`/finance/bank-files/batches/${BATCH}/download`, FIN);
     assert.deepEqual([r.status, await r.json()], [409, { error: code }], code);
   }
+});
+
+test("BANK_FILE_WRITES_DEBIT the store's render is handed the deploy's debit account, trimmed, or null without one", async (t) => {
+  seen.length = 0;
+  for (const debit of [undefined, "   ", ` ${DEBIT} `]) await (await rig(t, {}, debit)).call(`/finance/bank-files/batches/${BATCH}/download`, FIN);
+  assert.deepEqual(seen, [null, null, DEBIT]);
 });

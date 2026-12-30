@@ -4,6 +4,7 @@ import { TransferLifecycleService } from "../../../../packages/payroll/src/trans
 import { commitGeneration } from "../../../../packages/payroll/src/generation-transaction.js";
 import { lockedStaffRebuild } from "../../../../packages/payroll/src/locked-staff-rebuild.js";
 import { validatePayLine } from "../../../../packages/payroll/src/pay-lines.js";
+import { APPROVED_DEPLOY_BANK_FILE_FORMATS } from "../../../../packages/payroll/src/abk-legacy-format.js";
 import { createFinanceLateHoursHttp, type FinanceLateHoursHttp } from "../billing/finance-late-hours-http.js";
 import { createFinanceGenerateHttp, type FinanceGenerateHttp } from "../billing/finance-generate-http.js";
 import { TRANSFER_INVOICE_VOID_ROLE } from "../../../../packages/billing/src/transfer-invoice-access.js";
@@ -56,7 +57,7 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
   };
   // A-18 Staff Generate: the same gate and settle rule, checked again by the pay lines and generation stores on their
   // own transactions; each request rebuilds the batch for its own actor from rows the generation transaction locks.
-  const bankFiles = new PostgresBankFileBatchStore(pool, fileGate, voidDecision);
+  const bankFiles = new PostgresBankFileBatchStore(pool, fileGate, voidDecision, APPROVED_DEPLOY_BANK_FILE_FORMATS);
   const lateHours = new PostgresLateHoursDispositions(pool, financeCompanyWritePolicy(fileGate, voidDecision));
   const generation = new PostgresFinanceGeneration(pool, fileGate, voidDecision, validatePayLine);
   const rebuildFor = (actor: string) => lockedStaffRebuild(actor, (client: pg.PoolClient) => new PostgresLockedGenerationReads(client));
@@ -71,8 +72,8 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
       // A-19 reads the prepared bank file manifests through the same gate and rule.
       financeTransfers: createFinanceTransfersHttp({ sessions: access.loginStore.sessions, reads: new PostgresFinanceTransferReads(pool, fileGate, voidDecision),
         bankFiles }),
-      // A-19 writes through the same store, which decides access again and renders with the canonical approved formats
-      // only (none yet, so every facts freeze and download holds). The debit account is the deploy's secret alone.
+      // A-19 writes through the same store, which decides access again and renders in the deploy's approved formats: the
+      // legacy ABK workbook. The debit account is the deploy's secret alone, handed to the format at download.
       financeBankFileWrites: createFinanceBankFileWritesHttp({ sessions: access.loginStore.sessions, store: bankFiles, origin,
         debitAccount: () => env[BANK_FILE_DEBIT_ACCOUNT_ENV] }),
       // A-20: StudentHub finance's invoices and balances across companies, behind the same gate and rule as A-18.

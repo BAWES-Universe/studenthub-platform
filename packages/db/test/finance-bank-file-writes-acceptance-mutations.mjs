@@ -9,8 +9,14 @@ import { fileURLToPath } from "node:url";
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the finance bank file writes acceptance mutations");
 const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const http = built("apps/gateway/src/billing/finance-bank-file-writes-http.js");
+const wiring = built("apps/gateway/src/wiring/billing.js");
+const abk = built("packages/payroll/src/abk-legacy-format.js");
 const suite = fileURLToPath(built("packages/db/test/postgres-finance-bank-file-writes-acceptance.test.js"));
 const mutations = [
+  ["approve no format on the gateway", "BANK_FILE_WRITES_ACCEPT_ABK", wiring, "new PostgresBankFileBatchStore(pool, fileGate, voidDecision, APPROVED_DEPLOY_BANK_FILE_FORMATS)", "new PostgresBankFileBatchStore(pool, fileGate, voidDecision)"],
+  ["write a fixed debit account into the ABK file", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "debitAccount: input.debitAccount }", 'debitAccount: "0000000000000" }'],
+  ["make an ABK file from an account of any shape", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "input.debitAccount === null || !DEBIT_ACCOUNT.test(input.debitAccount)", "input.debitAccount === null"],
+  ["name the ABK file other than legacy does", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "name: `T${input.facts.serial}V1.xlsx`", "name: `T${input.facts.serial}.xlsx`"],
   ["accept a cross-site post", "BANK_FILE_WRITES_ACCEPT_DENIED", http, "if (!download && (!service.origin || !sameOrigin(req, service.origin)))", "if (false)"],
   ["write without a session", "BANK_FILE_WRITES_ACCEPT_DENIED", http, "if (!viewer) {", "if (false) {"],
   ["let a file leave without the debit account", "BANK_FILE_WRITES_ACCEPT_RENDER", http, "if (!service.debitAccountSet())", "if (false)"],
@@ -53,7 +59,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 3$/m);
+assert.match(baseline.stdout, /^# pass 4$/m);
 // Harness check: a fixture that fails in setup (its first company insert names a parent that does not exist, so before()
 // throws) fails the named test as a hook failure. That must not count as a kill.
 const control = await mutate(suite, "('P','P legal','root')", "('P','P legal','missing')", () => run("BANK_FILE_WRITES_ACCEPT_NORMAL"));
@@ -70,5 +76,5 @@ for (const [name, pattern, file, from, to] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every test");
+assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every test");
 process.stdout.write(`${mutations.length}/${mutations.length} finance bank file writes acceptance mutations killed\n`);

@@ -249,6 +249,18 @@ approval, delivery, authenticated results, duplicates/unknown recovery and recon
 must all be independently reviewed. Unsupported export/submission stays blocked;
 merging this research must not clear SHU-184's export gate by implication.
 
+**Owner decision, 30 Dec 2026 (Khalid):** for the bank file, use the legacy repo's existing logic; nothing beyond
+what the legacy repo already implements is needed. That settles three rows above for ABK only:
+- **Retained provider and format:** the ABK payment workbook, exactly as `actionDownloadPaymentAdviceForAbk` makes it. That is the
+  `abk-legacy-xlsx` / `legacy-55119d36` format in `packages/payroll/src/abk-legacy-format.ts`, pinned against the
+  native legacy output (commit afe792cb, `legacy-abk-native/`).
+- **Native file contract:** that output.
+- **Debit account:** legacy hard-codes it in source. Here it is the deploy's `BANK_FILE_DEBIT_ACCOUNT` secret, a
+  13-digit ABK account, never in the repo, and the file holds without it.
+
+The other rows stay open. Downloading the file marks nothing sent or paid, and nothing is delivered to a bank.
+AUB, KFH and S123 exports are not approved by this.
+
 ## 8. Handoff and validation
 
 The PR must link SHU-220 and attach this exact-head contract link to SHU-184 as

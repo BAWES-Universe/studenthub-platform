@@ -8,9 +8,9 @@ import { createHash } from "node:crypto";
  * caller: it refuses any format that is not on the approved list, checks the format's count and total against the
  * manifest, and digests every file itself. The format and version are the ones frozen with the file's facts.
  *
- * No format is approved. Section 7 holds every bank format until Finance names the retained bank, its provider-issued
- * format and version, with a synthetic sample, and that is reviewed; the legacy serializer shapes in section 3 are
- * fixture candidates only. Until then every render holds with `format_not_approved`.
+ * This canonical list approves no format. A deploy composes its own approved list (the gateway wiring), which today
+ * is the legacy ABK workbook exactly as the legacy export makes it (packages/payroll/src/abk-legacy-format.ts; Khalid,
+ * 30 Dec 2026: use the legacy repo's existing logic). With no list passed, every render holds with `format_not_approved`.
  */
 export interface BankFileRenderLine { readonly position: number; readonly lineId: string; readonly personId: string; readonly candidateTotal: string }
 export interface BankFileRenderPayee {
@@ -28,6 +28,11 @@ export interface BankFileRenderInput {
   readonly payees: readonly BankFileRenderPayee[];
   /** The file's own facts, frozen once at export prepare: the format it is made in, its serial and effective date. */
   readonly facts: BankFileRenderFacts;
+  /**
+   * The account StudentHub pays from, given at render time from the deploy's secret (never stored, logged or
+   * committed); null when the deploy has none. A format that needs it holds without it.
+   */
+  readonly debitAccount: string | null;
 }
 export interface BankFileRenderFacts { readonly formatId: string; readonly formatVersion: string; readonly serial: number; readonly effectiveDate: string }
 export interface BankFileFormatFile { readonly name: string; readonly mediaType: string; readonly bytes: Uint8Array }
@@ -38,10 +43,10 @@ export type BankFileFormatResult =
 export interface BankFileFormat {
   /** Stable identifier and the provider-issued version it implements; a new version is a new entry, never an edit. */
   readonly id: string; readonly version: string;
-  render(input: BankFileRenderInput): BankFileFormatResult;
+  render(input: BankFileRenderInput): BankFileFormatResult | Promise<BankFileFormatResult>;
 }
 
-/** The approved formats. Empty: see the module comment. Adding one needs Finance's evidence and an independent review. */
+/** The canonical approved formats: none. A deploy passes its own list (see the module comment). */
 export const APPROVED_BANK_FILE_FORMATS: readonly BankFileFormat[] = Object.freeze([]);
 
 export interface BankFileRenderedFile { readonly name: string; readonly mediaType: string; readonly bytes: Uint8Array; readonly sha256: string }
@@ -61,13 +66,13 @@ function consistent(input: BankFileRenderInput): boolean {
     && input.lines.every((l, i) => l.position === i + 1) && input.payees.every((p, i) => p.position === i + 1);
 }
 
-/** Renders in the format and version frozen in the input's facts. Production passes APPROVED_BANK_FILE_FORMATS only. */
-export function renderBankFile(formats: readonly BankFileFormat[], input: BankFileRenderInput): BankFileRender {
+/** Renders in the format and version frozen in the input's facts, from the formats the deploy approved. */
+export async function renderBankFile(formats: readonly BankFileFormat[], input: BankFileRenderInput): Promise<BankFileRender> {
   const format = formats.find((f) => f.id === input.facts.formatId && f.version === input.facts.formatVersion);
   if (!format) return { kind: "hold", code: "format_not_approved" };
   if (!consistent(input)) return { kind: "hold", code: "input_mismatch" };
   let result: BankFileFormatResult;
-  try { result = format.render(input); } catch { return { kind: "hold", code: "format_failed" }; }
+  try { result = await format.render(input); } catch { return { kind: "hold", code: "format_failed" }; }
   if (result.kind === "hold") return REASON.test(result.reason) ? { kind: "hold", code: "format_hold", reason: result.reason } : { kind: "hold", code: "format_failed" };
   const names = new Set(result.files.map((f) => f.name));
   if (result.lineCount !== input.lineCount || result.candidateTotal !== input.candidateTotal || result.files.length === 0 || names.size !== result.files.length

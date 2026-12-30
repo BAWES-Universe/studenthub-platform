@@ -22,8 +22,8 @@ import { centralFinanceCompanies, type FinanceTransferDecision } from "./postgre
  * unique across all bank files, and the effective date Finance chose. `render` renders from the manifest, payees and
  * facts only, with the canonical approved formats, so it reads no clock, counter or configuration.
  *
- * Not here: an approved bank format (none is, contract section 7, so every facts freeze and render holds), the debit
- * account context (also held by section 7), stored file bytes, the transfer's status (preparing does not mark it
+ * Not here: which formats are approved (the deploy passes its list; with none, every facts freeze and render holds),
+ * the debit account (the caller hands it to render from the deploy's secret), stored file bytes, the transfer's status (preparing does not mark it
  * sent), approval, delivery or any provider effect.
  *
  * Access is exactly A-18's: the central finance gate, then the per-company rule. Anyone else, and a transfer or
@@ -350,11 +350,12 @@ export class PostgresBankFileBatchStore {
   /**
    * Renders a file in its frozen format with the canonical approved formats, or holds. Reads the manifest, payees and
    * facts only, and only while the manifest is live and its transfer still locked at the manifest's version. Nothing is
-   * stored: the bytes are returned to the caller, and while no format is approved there are none.
+   * stored: the bytes are returned to the caller, and with no format approved there are none.
    */
-  async render(principalId: string, batchId: string): Promise<BankFileRender | Extract<BankFileRenderReady, { kind: "refused" }>> {
+  async render(principalId: string, batchId: string, debitAccount: string | null = null): Promise<BankFileRender | Extract<BankFileRenderReady, { kind: "refused" }>> {
     const ready = await this.renderInput(principalId, batchId);
-    return ready.kind === "ready" ? renderBankFile(this.#formats, ready.input) : ready;
+    // The debit account is the caller's (the deploy's secret): handed to the format, never stored or returned.
+    return ready.kind === "ready" ? renderBankFile(this.#formats, { ...ready.input, debitAccount }) : ready;
   }
 
   /**
@@ -379,7 +380,7 @@ export class PostgresBankFileBatchStore {
         batchId: m.batchId, transferId: m.transferId, transferVersion: m.transferVersion, currencyCode: m.currencyCode, lineCount: m.lineCount,
         candidateTotal: m.candidateTotal, manifestSha256: m.manifestSha256, preparedAt: m.preparedAt, lines: m.lines,
         payeesSha256: p.payeesSha256, frozenAt: p.frozenAt, payees: p.payees,
-        facts: { formatId: f.format_id, formatVersion: f.format_version, serial: f.serial, effectiveDate: f.effective_date },
+        facts: { formatId: f.format_id, formatVersion: f.format_version, serial: f.serial, effectiveDate: f.effective_date }, debitAccount: null,
       } };
     });
   }
