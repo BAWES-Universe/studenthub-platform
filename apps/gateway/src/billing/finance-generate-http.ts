@@ -89,6 +89,7 @@ const BLOCKED: Readonly<Record<string, string>> = {
   contract_currency_mismatch: "This person's contract is in another currency than the transfer.",
   contract_not_applicable: "This person's contract no longer covers this period.",
   contract_rate_unavailable: "This person's contract has no rate that can value these hours.",
+  contract_not_hourly: "This person's contract is a salary or fixed-price contract, which Generate doesn't value; add the line by hand.",
 };
 const time = (line: FinanceGenerationPreview["lines"][number]) => {
   const input = line.calculation.input as { hours?: string; minutes?: number; seconds?: number } | undefined;
@@ -107,7 +108,7 @@ function previewHtml(p: FinanceGenerationPreview, notice?: string): string {
   const href = `${FINANCE_GENERATE_PATH}/${p.transferId}`;
   const rows = p.lines.map((l) => `<tr><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(time(l))}</td><td>${esc(l.candidateTotal)}</td><td>${esc(l.companyTotal)}</td></tr>`).join("");
   const totals = Object.entries(p.totals).map(([currency, t]) => `<p>Total: the people are paid ${esc(t.candidateTotal)} ${esc(currency)}; the company is billed ${esc(t.companyTotal)} ${esc(currency)}.</p>`).join("");
-  const blocked = p.blocked.length ? `<h2>Not ready</h2><p>Nothing can be generated until each of these is resolved.</p><ul>${p.blocked.map((b) => `<li>${b.personName ? `${esc(b.personName)}: ` : ""}${esc(BLOCKED[b.reason] ?? b.reason)}</li>`).join("")}</ul>`
+  const blocked = p.blocked.length ? `<h2>Not ready</h2><p>Nothing can be generated until each of these is resolved.</p><ul>${p.blocked.map((b) => `<li>${b.personName ? `${esc(b.personName)}${b.detail ? ` (${esc(b.detail)})` : ""}: ` : ""}${esc(BLOCKED[b.reason] ?? b.reason)}</li>`).join("")}</ul>`
     + (p.blocked.some((b) => b.reason === "late_hours_after_generation" || b.reason === "settled_late_hours_changed")
       ? `<p><a href="${esc(`${FINANCE_GENERATE_PATH}/late?company=${encodeURIComponent(p.orgId)}&transfer=${encodeURIComponent(p.transferId)}`)}">Record the late hours</a></p>` : "") : "";
   const action = ready(p)
@@ -117,6 +118,14 @@ function previewHtml(p: FinanceGenerationPreview, notice?: string): string {
     + (p.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Approved time</th><th>Person is paid</th><th>Company is billed</th></tr></thead><tbody>${rows}</tbody></table>${totals}` : "")
     + `${blocked}${action}<p><a href="${esc(`${FINANCE_TRANSFERS_PATH}/${p.transferId}`)}">The draft transfer</a> · <a href="${FINANCE_GENERATE_PATH}">Generate another</a></p></main>`;
 }
+
+/** A transfer locked or cancelled since: an expected state that a retry can't change, so a 409, never a 503. */
+function notDraft(req: IncomingMessage, res: ServerResponse, id: string): true {
+  if (!wantsHtml(req.headers.accept)) return json(res, 409, { error: "not_draft" });
+  writeHtml(res, 409, pageDocument("Not a draft", `<main><h1>Not a draft</h1><p>This transfer is no longer a draft, so nothing can be generated into it.</p><p><a href="${esc(`${FINANCE_TRANSFERS_PATH}/${id}`)}">The transfer</a> · <a href="${FINANCE_GENERATE_PATH}">Generate a transfer</a></p></main>`), { "cache-control": "no-store" });
+  return true;
+}
+const LOCKED = Symbol("not a draft");
 
 function json(res: ServerResponse, status: number, body: unknown): true {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
@@ -161,6 +170,12 @@ export async function handleFinanceGenerate(req: IncomingMessage, res: ServerRes
     // A write is refused from any other origin before the session or the body is looked at.
     if (post && (!service.origin || !sameOrigin(req, service.origin))) { req.resume(); return reply(req, res, 403, "forbidden", "Not allowed", "This request was not sent from StudentHub."); }
     const viewer = await service.viewer(sessionCookie(req.headers.cookie));
+    const previewOrLocked = async (who: string, transfer: string): Promise<FinanceGenerationPreview | null | typeof LOCKED> => {
+      try { return await service.preview(who, transfer); } catch (e) {
+        if (e instanceof Error && e.message === "generation_transfer_not_draft") return LOCKED;
+        throw e;
+      }
+    };
     if (!viewer) { req.resume(); return reply(req, res, 401, "unauthorized", "Sign in", "Sign in to generate transfers."); }
     if (index) {
       const companies = await service.companies(viewer);
@@ -180,14 +195,8 @@ export async function handleFinanceGenerate(req: IncomingMessage, res: ServerRes
     }
     const id = preview![1]!;
     if (!post) {
-      let shown: FinanceGenerationPreview | null;
-      try { shown = await service.preview(viewer, id); } catch (e) {
-        // Locked or cancelled since: an expected state that a retry can't change, so not a 503.
-        if (!(e instanceof Error) || e.message !== "generation_transfer_not_draft") throw e;
-        if (!wantsHtml(req.headers.accept)) return json(res, 409, { error: "not_draft" });
-        writeHtml(res, 409, pageDocument("Not a draft", `<main><h1>Not a draft</h1><p>This transfer is no longer a draft, so nothing can be generated into it.</p><p><a href="${esc(`${FINANCE_TRANSFERS_PATH}/${id}`)}">The transfer</a> · <a href="${FINANCE_GENERATE_PATH}">Generate a transfer</a></p></main>`), { "cache-control": "no-store" });
-        return true;
-      }
+      const shown = await previewOrLocked(viewer, id);
+      if (shown === LOCKED) return notDraft(req, res, id);
       if (!shown) return notFound(req, res);
       if (!wantsHtml(req.headers.accept)) return json(res, 200, { ...shown, ready: ready(shown) });
       writeHtml(res, 200, pageDocument("Generate a transfer", previewHtml(shown)), { "cache-control": "no-store" }); return true;
@@ -200,7 +209,9 @@ export async function handleFinanceGenerate(req: IncomingMessage, res: ServerRes
       if (result.code === "not_found") return notFound(req, res);
       if (result.code === "not_draft") return reply(req, res, 409, "not_draft", "Not a draft", "This transfer is no longer a draft, so nothing can be added to it.");
       // Nothing was written: show what generating would do now.
-      const fresh = await service.preview(viewer, id);
+      const fresh = await previewOrLocked(viewer, id);
+      // Locked or cancelled between the commit's refusal and this preview: the same answer as opening it.
+      if (fresh === LOCKED) return notDraft(req, res, id);
       if (!wantsHtml(req.headers.accept)) return json(res, 409, { error: result.code, ...(fresh ? { preview: { ...fresh, ready: ready(fresh) } } : {}) });
       if (!fresh) return notFound(req, res);
       writeHtml(res, 409, pageDocument("Generate a transfer", previewHtml(fresh, "Nothing was added: the hours, contracts or lines changed since that preview. Check this one.")), { "cache-control": "no-store" }); return true;
