@@ -70,14 +70,27 @@ test("FINANCE_GENERATE_PREVIEW the preview lists each line, the totals and the a
     "the people are paid 10.875 KWD; the company is billed 17.500 KWD", `<form method="post" action="/finance/generate/${ID}">`,
     `<input type="hidden" name="key" value="${KEY}">`, `<input type="hidden" name="revision" value="${REV}">`, '<input type="hidden" name="version" value="0">', "<button>Add these 2 lines</button>",
     `<a href="/finance/transfers/${ID}">The draft transfer</a>`]) assert.ok(html.includes(text), text);
-  const blocked = await rig(t, { preview: async () => ({ ...PREVIEW, blocked: [{ key: "w3", reason: "legacy_pay_overlaps_period" }, { key: "x", reason: "something_new" }] }) });
+  const blocked = await rig(t, { preview: async () => ({ ...PREVIEW, blocked: [{ key: "w3", reason: "legacy_pay_overlaps_period", personName: "Dana <Synthetic>" }, { key: "x", reason: "something_new", personName: null },
+    { key: "y", reason: "contract_currency_mismatch", personName: "Sam" }] }) });
   const shown = await (await blocked.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
-  assert.ok(shown.includes("<li>The old system already paid this person for part of this period.</li><li>something_new</li>"));
+  // Each hold names its person (escaped) when there is one.
+  assert.ok(shown.includes("<li>Dana &lt;Synthetic&gt;: The old system already paid this person for part of this period.</li><li>something_new</li><li>Sam: This person&#39;s contract is in another currency than the transfer.</li>"), shown);
   assert.ok(!shown.includes("<form"), "no add button while anything blocks");
   assert.equal((await (await blocked.call(`/finance/generate/${ID}`, FIN)).json()).ready, false);
   const empty = await rig(t, { preview: async () => ({ ...PREVIEW, lines: [], totals: {} }) });
   const none = await (await empty.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
   assert.ok(none.includes("No approved hours with a pay contract are waiting in this period.") && !none.includes("<form"));
+});
+
+test("FINANCE_GENERATE_NOT_DRAFT a preview of a transfer locked or cancelled since is a 409 not_draft with a link to it; any other failure stays a 503", async (t) => {
+  const locked = await rig(t, { preview: async () => { throw new Error("generation_transfer_not_draft"); } });
+  assert.deepEqual([(await locked.call(`/finance/generate/${ID}`, FIN)).status], [409]);
+  assert.deepEqual(await (await locked.call(`/finance/generate/${ID}`, FIN)).json(), { error: "not_draft" });
+  const page = await locked.call(`/finance/generate/${ID}`, FIN, "text/html");
+  assert.equal(page.status, 409);
+  assert.ok((await page.text()).includes(`<a href="/finance/transfers/${ID}">The transfer</a>`));
+  const broken = await rig(t, { preview: async () => { throw new Error("generation_contract_unavailable"); } });
+  assert.equal((await broken.call(`/finance/generate/${ID}`, FIN)).status, 503);
 });
 
 test("FINANCE_GENERATE_COMMIT adding sends the preview's version, key and revision, then opens the transfer; a refusal writes nothing and shows the fresh preview", async (t) => {
