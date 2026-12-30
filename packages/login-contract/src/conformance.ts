@@ -34,6 +34,7 @@ const CLIENT_ID = "studenthub-test-client";
 const CLIENT_SECRET = "synthetic-secret-never-for-a-browser";
 const CALLBACK_URL = "https://studenthub.test.invalid/login/callback";
 const RETURN_URL = "https://studenthub.test.invalid/home";
+const FRESH_URL = "https://studenthub.test.invalid/admin/fresh";
 const NOW = 1_800_000_000;
 
 export interface ConformanceResult {
@@ -60,6 +61,8 @@ interface TokenOverrides {
   readonly sid?: string;
   /** The id token's email_verified claim, as sent; absent when not given. */
   readonly emailVerified?: unknown;
+  /** The id token's auth_time claim, as sent; absent when not given. */
+  readonly authTime?: unknown;
 }
 
 function encoded(value: unknown): string {
@@ -230,6 +233,7 @@ class FakeProvider implements OidcTransport, JwksResolver {
       code_challenge: request.codeChallenge,
       code_challenge_method: request.codeChallengeMethod,
       response_type: "code",
+      ...(request.maxAge !== undefined ? { max_age: String(request.maxAge) } : {}),
     }).toString();
     return url.toString();
   }
@@ -272,6 +276,7 @@ class FakeProvider implements OidcTransport, JwksResolver {
       role: issued.overrides.role ?? "admin",
       ...(issued.overrides.sid !== undefined ? { sid: issued.overrides.sid } : {}),
       ...(issued.overrides.emailVerified !== undefined ? { email_verified: issued.overrides.emailVerified } : {}),
+      ...(issued.overrides.authTime !== undefined ? { auth_time: issued.overrides.authTime } : {}),
     };
     const header = encoded({ alg: "EdDSA", kid: "synthetic-key", typ: "JWT" });
     const payload = encoded(claims);
@@ -324,6 +329,7 @@ export function createSyntheticLoginRig(
     clientSecret: CLIENT_SECRET,
     callbackUrl: CALLBACK_URL,
     allowedReturnUrls: [RETURN_URL, "https://studenthub.test.invalid/profile"],
+    freshReturnUrls: [FRESH_URL],
     clockSkewSeconds: 30,
     subjectPolicy: (subject: string) => /^universe:student:[a-z0-9-]+$/.test(subject),
     ...(options.upstreamCheckSeconds !== undefined ? { upstreamCheckSeconds: options.upstreamCheckSeconds } : {}),
@@ -786,3 +792,71 @@ export async function runUpstreamSessionConformance(factory: LoginApplicationFac
 }
 
 export const UPSTREAM_SESSION_SCENARIOS = Object.freeze(UPSTREAM_SCENARIOS.map(({ name }) => name));
+
+// Fresh sign-in: a login started with `maxAge` (OIDC max_age) for a step that needs proof of a recent
+// authentication. Only a `freshReturnUrls` entry may ask for it; the callback needs the ID token's auth_time within
+// max_age (plus the clock skew), and the session keeps it. Ordinary logins are unchanged and keep no auth_time.
+
+async function freshStart(rig: SyntheticLoginRig, maxAge = 300, returnTo = FRESH_URL) {
+  return rig.app.start({ browserSessionId: "browser-a", returnTo, maxAge });
+}
+
+const FRESH_SCENARIOS: readonly Scenario[] = [
+  {
+    name: "a fresh sign-in asks for max_age and keeps the auth_time it got",
+    run: async (factory) => {
+      const rig = createSyntheticLoginRig(factory);
+      const start = await freshStart(rig);
+      assert.equal(start.status, 302);
+      assert.equal(rig.provider.authorizationRequests.at(-1)?.maxAge, 300, "max_age goes to the issuer");
+      assert.ok(new URL(start.headers!.location!).searchParams.get("max_age") === "300", "and appears on the authorization URL");
+      const { response } = await complete(rig, { authTime: NOW - 10 });
+      assert.equal(response.status, 302);
+      assert.equal(response.headers?.location, FRESH_URL);
+      assert.equal(rig.sessions.records.get(cookieSession(response))?.authTime, NOW - 10, "the session keeps auth_time");
+    },
+  },
+  {
+    name: "a fresh sign-in without a usable auth_time makes no session",
+    run: async (factory) => {
+      for (const [authTime, label] of [[undefined, "absent"], ["1800000000", "a string"], [NOW - 300 - 31, "older than max_age and skew"],
+        [NOW + 31, "in the future"], [NOW - 10.5, "not whole seconds"]] as const) {
+        const rig = createSyntheticLoginRig(factory);
+        await freshStart(rig);
+        const { response } = await complete(rig, authTime === undefined ? {} : { authTime });
+        assert.ok(response.status >= 400, `auth_time ${label} is refused`);
+        assert.equal(rig.sessions.records.size, 0, `auth_time ${label}: no session`);
+      }
+    },
+  },
+  {
+    name: "only a fresh return URL may ask for max_age, within bounds, and an ordinary login keeps no auth_time",
+    run: async (factory) => {
+      const rig = createSyntheticLoginRig(factory);
+      await expectRejected(freshStart(rig, 300, RETURN_URL), "max_age back to an ordinary return URL");
+      await expectRejected(rig.app.start({ browserSessionId: "browser-a", returnTo: FRESH_URL }), "the fresh URL without max_age");
+      for (const maxAge of [59, 3601, 1.5, Number.NaN]) await expectRejected(freshStart(rig, maxAge), `max_age ${maxAge}`);
+      assert.equal(rig.provider.authorizationRequests.length, 0, "no refused start reaches the issuer");
+      await begin(rig);
+      assert.equal(rig.provider.authorizationRequests.at(-1)?.maxAge, undefined, "an ordinary login sends no max_age");
+      const { response } = await complete(rig, { authTime: NOW - 5 });
+      assert.equal(response.status, 302);
+      assert.equal(rig.sessions.records.get(cookieSession(response))?.authTime, undefined, "an ordinary session keeps no auth_time");
+    },
+  },
+];
+
+export async function runFreshSignInConformance(factory: LoginApplicationFactory): Promise<ConformanceReport> {
+  const results: ConformanceResult[] = [];
+  for (const scenario of FRESH_SCENARIOS) {
+    try {
+      await scenario.run(factory);
+      results.push({ name: scenario.name, ok: true });
+    } catch (error) {
+      results.push({ name: scenario.name, ok: false, detail: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { ok: results.every((result) => result.ok), results };
+}
+
+export const FRESH_SIGN_IN_SCENARIOS = Object.freeze(FRESH_SCENARIOS.map(({ name }) => name));

@@ -7,6 +7,11 @@ import { before, test, type TestContext } from "node:test";
 import { main, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { type M4Report, type M4Table } from "../../../tools/legacy-import/src/m4-run.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { authorizeDecision, decisionEnv, decisionOperators, DESK_URL, LINEAR_ID, SUCCESSOR_DESK_URL } from "./helpers/legacy-decision-operators.js";
+// The package's own build (as the CLI and the stores use it), so the mutation harness's mutants reach these calls.
+import { accessTerms, issueDecisionAuthorization } from "@studenthub/db/legacy-access-decisions";
+import { recordAccessDecision } from "@studenthub/db/import";
+import pg from "pg";
 
 
 import { PostgresLegacyAccessOffers } from "@studenthub/db/legacy-access-offers";
@@ -192,12 +197,12 @@ async function fixture(t: TestContext) {
   });
   stores.push(staff);
   const review = legacyReviewWrites(staff, randomBytes(32));
-  const decide = async (decision: string, value: string) => {
-    const result = await cli.once("accessdecision", {
-      M4_ACCESS_DECISION: decision, M4_ACCESS_VALUE: value, M4_ACCESS_LINEAR_ID: "TEST-10",
-      M4_ACCESS_DESK_URL: "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1",
-    });
-    assert.equal(result.exit, 0, "scratch decision " + decision);
+  // Decisions come from one-time authorizations (0416): the first operator records D1 and D2, the second signs D3.
+  const recorders = await decisionOperators(pool, operator);
+  const decide = async (decision: "D1" | "D2" | "D3", value: string) => {
+    const token = await authorizeDecision(pool, recorders[decision === "D3" ? 1 : 0], operator, decision, value);
+    const result = await cli.once("accessdecision", decisionEnv(decision, value, token));
+    assert.equal(result.exit, 0, "scratch decision " + decision + " " + (result.receipt.code ?? ""));
   };
   const sign = async (policy = "offer", value = "recruiter/self") => {
     await decide("D1", value); await decide("D2", policy); await decide("D3", value);
@@ -232,7 +237,7 @@ async function fixture(t: TestContext) {
   const grantCount = async () => (await sql(`SELECT (SELECT count(*)::int FROM grants WHERE org_id<>$1) AS company,
     (SELECT count(*)::int FROM store_manager_access WHERE revoked_at IS NULL) AS store,
     (SELECT count(*)::int FROM authorization_mutation_audit) AS audit, (SELECT count(*)::int FROM access_grant_events) AS events`, operator))[0];
-  return { ...cli, src, db, sql, sign, decide, own, staff, review, oidc, write, replay, current, request, actions, accept, grantCount, offers, logs };
+  return { ...cli, src, db, sql, sign, decide, recorders, own, staff, review, oidc, write, replay, current, request, actions, accept, grantCount, offers, logs };
 }
 const none = { company: 0, store: 0, audit: 0, events: 0 };
 const one = { company: 1, store: 0, audit: 1, events: 1 };
@@ -293,6 +298,19 @@ test("OFFERS_EXPIRY an unclaimed offer lapses after 30 days and goes to staff un
   assert.deepEqual(await h.own.list("alex"), [], "an expired offer is not listed");
   assert.equal(await h.accept(offer).catch((e: Error) => e.message), "notFound", "nor accepted");
   assert.equal(await h.own.respond("alex", offer.id, "decline", offer.version), "notFound", "nor declined");
+  // Before the next write, staff see it as expired and get that answer, not a preview the database would refuse to confirm.
+  const queued = (await h.staff.list("admin"))!.filter((r) => r.kind === "offer").map((r) => [r.id, r.state, r.expired ?? false]);
+  assert.deepEqual(queued, [[offer.id, "open", true]], "the staff queue marks the lapsed offer expired");
+  assert.equal((await h.staff.list("admin", kept.id))!.find((r) => r.id === kept.id)?.expired, undefined, "a claimed offer is not expired");
+  // The exact-id preview's records CTE is inlined (no volatile function inside it), so it reads by id, not whole tables.
+  const plan = JSON.stringify((await h.sql(`EXPLAIN (FORMAT JSON) ${PostgresLegacyAccessReview.staffRowsSql(false, offer.id, true)}`, offer.id))[0]);
+  assert.ok(!plan.includes('"CTE Scan"') && !plan.includes('"Subplan Name":"CTE records"'), "the exact-id staff query inlines its records CTE");
+  const expiredAnswer = { kind: "refused", reason: "access.offerExpired" };
+  assert.deepEqual(await h.staff.act("admin", h.request(offer.id)), expiredAnswer, "no assignment preview for an expired offer");
+  assert.deepEqual(await h.staff.act("admin", h.request(offer.id), { tokenId: "a".repeat(64), version: "b".repeat(64), expiresAt: Date.now() + 60_000 }),
+    expiredAnswer, "nor a confirmation");
+  assert.deepEqual(await h.sql("SELECT count(*)::int AS n FROM legacy_access_actions WHERE record_id=$1", offer.id), [{ n: 0 }], "and no staff action is recorded");
+  assert.deepEqual(await h.grantCount(), one, "nothing granted");
   const lapsed = await h.write();
   assert.deepEqual([lapsed.stats[0], lapsed.stats[1], lapsed.step.rules["access.offerExpired"], lapsed.step.rules["access.claimed"]], [1, 1, 1, 1],
     "the next write hands the lapsed offer to staff and leaves the claimed one alone");
@@ -961,4 +979,247 @@ test("OFFERS_RESTART kill inside access step, replay then race a withdrawal", as
     assert.deepEqual([gone.stats,answer],[[0,1,1],"notFound"],"withdrawal wins race");
     assert.deepEqual(await h.grantCount(),none);
   } finally { lock.release(true); }
+});
+
+test("OFFERS_SIGNOFF_RACE a sign-off waits for an uncommitted member decision and then names the replaced one only to be refused; a sign-in that ages past five minutes while waiting is asked to sign in again", async (t) => {
+  const h = await fixture(t), { db, sql, recorders: [a, b] } = h;
+  const operator = db.operator;
+  const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const latestD1 = async () => (await sql("SELECT max(revision)::text AS r FROM legacy_access_decisions WHERE decision='D1'"))[0]!.r as string;
+  // The decision row an authorization allows, as a session past the CLI would write it.
+  const rowFor = async (token: string) => (await sql(`SELECT id::text AS id, principal_id, decision, value, desk_url, linear_id, member_revision::text AS member_revision
+    FROM legacy_access_decision_authorizations WHERE token_hash=encode(sha256($1::bytea),'hex')`, token))[0]!;
+  const insert = `INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,member_revision,recorded_by,authorization_id) VALUES ($1,$2,$3,$4,$5,$6,$7)`;
+  const args = (r: Record<string, unknown>) => [r.decision, r.value, r.desk_url, r.linear_id, r.member_revision, r.principal_id, r.id];
+  assert.equal((await h.once("accessdecision", decisionEnv("D1", "recruiter/self", await authorizeDecision(db.pool, a, operator, "D1", "recruiter/self")))).exit, 0);
+  const signoff = await rowFor(await authorizeDecision(db.pool, b, operator, "D3", "recruiter/self", await latestD1()));
+  // A second D1, inserted and not yet committed, then B's sign-off of the first written straight to the table.
+  const next = await rowFor(await authorizeDecision(db.pool, a, operator, "D1", "recruiter/self"));
+  const member = await db.pool.connect();
+  let racing: Promise<string> | undefined;
+  try {
+    await member.query("BEGIN");
+    await member.query(insert, args(next));
+    racing = db.pool.query(insert, args(signoff)).then(() => "recorded", (e: Error) => e.message);
+    let waiting = false;
+    for (let i = 0; i < 50 && !waiting; i++) {
+      await sleep(50);
+      waiting = (await sql(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
+        AND query LIKE 'INSERT INTO legacy_access_decisions%'`))[0]!.n === 1;
+    }
+    assert.ok(waiting, "the sign-off waits for the uncommitted member decision");
+    await member.query("COMMIT");
+  } finally { member.release(); }
+  assert.match(await racing!, /must name the latest member decision/, "and is then refused: it names a replaced member decision");
+  assert.deepEqual((await sql("SELECT decision FROM legacy_access_decisions ORDER BY revision")).map((r) => r.decision), ["D1", "D1"], "no sign-off is recorded");
+
+  // A sign-in fresh when the issue starts but past five minutes once the lock is free: reauthStale, never a CHECK error.
+  const before = (await sql("SELECT count(*)::int AS n FROM legacy_access_decision_authorizations"))[0]!.n;
+  const holder = await db.pool.connect();
+  let issuing: Promise<unknown> | undefined;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("LOCK TABLE legacy_access_decisions IN SHARE ROW EXCLUSIVE MODE");
+    issuing = issueDecisionAuthorization(db.pool, { principalId: b, authTime: Math.floor(Date.now() / 1000) - 298, operatorOrgId: operator,
+      decision: "D3", value: "recruiter/self", memberRevision: await latestD1(), deskUrl: DESK_URL, linearId: LINEAR_ID }).catch((e: Error) => ({ thrown: e.message }));
+    await sleep(3500);
+    await holder.query("COMMIT");
+  } finally { holder.release(); }
+  assert.deepEqual(await issuing, { kind: "refused", code: "reauthStale" }, "a sign-in that aged out while waiting is asked to sign in again");
+  assert.equal((await sql("SELECT count(*)::int AS n FROM legacy_access_decision_authorizations"))[0]!.n, before, "and nothing is issued");
+});
+
+test("OFFERS_DESK_SUCCESSOR a decision backed by a comment on issue #1293 is issued, authorized and recorded end to end; #393 stays valid; no other link is accepted", async (t) => {
+  const h = await fixture(t), { db, sql, recorders: [a] } = h;
+  const operator = db.operator;
+  const issue = (deskUrl: string, value = "offer") => issueDecisionAuthorization(db.pool, { principalId: a, authTime: Math.floor(Date.now() / 1000) - 1,
+    operatorOrgId: operator, decision: "D2", value, deskUrl, linearId: LINEAR_ID });
+  // Issue: the page's check takes the successor desk and the earlier one, and nothing else.
+  const issued = await issue(SUCCESSOR_DESK_URL);
+  assert.equal(issued.kind, "issued", "an issue #1293 comment is accepted by the issuer");
+  for (const other of ["https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1",
+    "https://github.com/BAWES-Universe/studenthub-platform/pull/1293#issuecomment-1",
+    "https://github.com/BAWES-Universe/studenthub-platform/issues/393#issuecomment-1",
+    "https://github.com/BAWES-Universe/studenthub-platform/issues/1293#issuecomment-0",
+    "https://github.com/BAWES-Universe/studenthub-platform/issues/1293"])
+    // The issuer refuses it cleanly, before the table's CHECK would.
+    assert.deepEqual(await issue(other).catch((e: Error) => ({ thrown: e.message })), { kind: "refused", code: "decisionValue" }, `the issuer refuses ${other}`);
+  // Authorize and record: m4 accessdecision with the same link writes the row, and the database keeps the link.
+  const token = issued.kind === "issued" ? issued.token : "";
+  const recorded = await h.once("accessdecision", { ...decisionEnv("D2", "offer", token), M4_ACCESS_DESK_URL: SUCCESSOR_DESK_URL });
+  assert.deepEqual([recorded.exit, recorded.receipt.status, recorded.receipt.decision?.recorder], [0, "ok", a], "recorded from the #1293 authorization");
+  assert.deepEqual(await sql("SELECT decision,value,desk_url FROM legacy_access_decisions ORDER BY revision"),
+    [{ decision: "D2", value: "offer", desk_url: SUCCESSOR_DESK_URL }], "the decision row carries the #1293 link");
+  // The earlier desk stays valid for new and existing rows alike.
+  const earlier = await authorizeDecision(db.pool, a, operator, "D2", "staffOnly");
+  assert.equal((await h.once("accessdecision", decisionEnv("D2", "staffOnly", earlier))).exit, 0, "a #393 comment is still recorded");
+  assert.deepEqual((await sql("SELECT desk_url FROM legacy_access_decisions ORDER BY revision")).map((r) => r.desk_url), [SUCCESSOR_DESK_URL, DESK_URL]);
+  // Every persisted check: a link to anything else is refused by both tables' constraints (0418), past the CLI.
+  const bad = "https://github.com/BAWES-Universe/studenthub-platform/issues/1294#issuecomment-1";
+  await assert.rejects(sql(`INSERT INTO legacy_access_decision_authorizations
+      (id,token_hash,principal_id,operator_org_id,auth_time,target_id,decision,value,desk_url,linear_id,issued_at,expires_at)
+    SELECT $1,repeat('a',64),$2,$3,now() - interval '1 second',target_id,'D2','offer',$4,$5,now(),now() + interval '10 minutes' FROM legacy_import_target`,
+  randomUUID(), a, operator, bad, LINEAR_ID), /legacy_access_decision_authorizations_desk_url_check/, "an authorization for another link");
+  await sql("ALTER TABLE legacy_access_decisions DISABLE TRIGGER USER");
+  try {
+    await assert.rejects(sql(`INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,recorded_by,authorization_id)
+      SELECT 'D2','offer',$1,$2,recorded_by,authorization_id FROM legacy_access_decisions ORDER BY revision LIMIT 1`, bad, LINEAR_ID),
+      /legacy_access_decisions_desk_url_check/, "a decision row with another link, even with its triggers off");
+  } finally { await sql("ALTER TABLE legacy_access_decisions ENABLE TRIGGER USER"); }
+  assert.deepEqual(await accessTerms(db.pool), null, "no terms without D1 and a sign-off");
+});
+
+test("OFFERS_RECORDER decisions come only from one-time authorizations after a fresh sign-in: replay, races, revocation, mismatch and same-person sign-off are refused", async (t) => {
+  const h = await fixture(t), { db, sql, recorders: [a, b] } = h;
+  const operator = db.operator;
+  const D2 = (value = "offer") => ({ decision: "D2", value, deskUrl: DESK_URL, linearId: LINEAR_ID });
+  const unused = async (token: string) => (await sql("SELECT used_at IS NULL AS unused FROM legacy_access_decision_authorizations WHERE token_hash=encode(sha256($1::bytea),'hex')", token))[0]?.unused;
+  const rows = async () => sql("SELECT decision,value,recorded_by,authorization_id IS NOT NULL AS authorized FROM legacy_access_decisions ORDER BY revision");
+  const run = async (env: Record<string, string>) => h.once("accessdecision", env);
+  // A hand-made authorization, as if issued past the page's checks: only the database guards it.
+  const raw = async (fields: Record<string, unknown>) => {
+    const token = randomBytes(32).toString("base64url");
+    const target = (await sql("SELECT target_id::text AS id FROM legacy_import_target"))[0]!.id;
+    const f = { principal: a, org: operator, target, decision: "D2", value: "offer", member: null, ...fields };
+    await sql(`WITH t AS (SELECT clock_timestamp() AS now) INSERT INTO legacy_access_decision_authorizations
+      (id,token_hash,principal_id,operator_org_id,auth_time,target_id,decision,value,member_revision,desk_url,linear_id,issued_at,expires_at)
+      SELECT $1,encode(sha256($2::bytea),'hex'),$3,$4,t.now - interval '1 second',$5,$6,$7,$8,$9,$10,t.now,t.now + interval '10 minutes' FROM t`,
+    randomUUID(), token, f.principal, f.org, f.target, f.decision, f.value, f.member, DESK_URL, LINEAR_ID);
+    return token;
+  };
+  // A decision row written straight to the table, from an authorization, as a session past the CLI could: only the
+  // insert trigger guards it.
+  const direct = async (token: string, over: { recorded_by?: string; value?: string; member_revision?: string } = {}) => {
+    const [r] = await sql(`SELECT id::text AS id, principal_id, decision, value, desk_url, linear_id, member_revision::text AS member_revision
+      FROM legacy_access_decision_authorizations WHERE token_hash=encode(sha256($1::bytea),'hex')`, token);
+    const f = { ...r, recorded_by: r!.principal_id, ...over };
+    return sql(`INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,member_revision,recorded_by,authorization_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, f.decision, f.value, f.desk_url, f.linear_id, f.member_revision, f.recorded_by, f.id);
+  };
+
+  // Issue: the page's checks, on the database clock.
+  const issue = (over: Record<string, unknown>) => issueDecisionAuthorization(db.pool, { principalId: a, authTime: Math.floor(Date.now() / 1000) - 1,
+    operatorOrgId: operator, ...D2(), ...over } as Parameters<typeof issueDecisionAuthorization>[1]);
+  assert.deepEqual(await issue({ authTime: Math.floor(Date.now() / 1000) - 400 }), { kind: "refused", code: "reauthStale" }, "a sign-in over five minutes old");
+  assert.deepEqual(await issue({ authTime: Math.floor(Date.now() / 1000) + 120 }), { kind: "refused", code: "reauthStale" }, "an auth_time in the future");
+  assert.deepEqual(await issue({ principalId: "staff" }), { kind: "refused", code: "notOperator" }, "a staff member who is no operator admin");
+  await h.oidc("admin", "legacy_import");
+  assert.deepEqual(await issue({ principalId: "admin" }), { kind: "refused", code: "notOperator" }, "an admin whose address was verified only by the legacy import");
+  await h.oidc("admin", "oidc", false);
+  assert.deepEqual(await issue({ principalId: "admin" }), { kind: "refused", code: "notOperator" }, "an admin whose address the issuer did not verify");
+  assert.deepEqual(await issue({ value: "recruiter/self" }), { kind: "refused", code: "decisionValue" }, "a value outside the decision");
+  assert.deepEqual(await issue({ decision: "D3", value: "recruiter/self", memberRevision: "1" }), { kind: "refused", code: "noMember" }, "a sign-off with no member decision");
+  assert.equal(Number((await sql("SELECT count(*) AS n FROM legacy_access_decision_authorizations"))[0]!.n), 0, "no refused issue wrote a row");
+
+  // Recording refusals: nothing written, the authorization left unused.
+  const offer = await authorizeDecision(db.pool, a, operator, "D2", "offer");
+  const refusals: [string, Record<string, string>][] = [
+    ["decision", (({ M4_ACCESS_AUTHORIZATION: _, ...rest }) => rest)(decisionEnv("D2", "offer", offer))],
+    ["decisionAuthorization", decisionEnv("D2", "offer", randomBytes(32).toString("base64url"))],
+    ["decisionAuthorization", decisionEnv("D2", "staffOnly", offer)],
+    ["decisionAuthorization", { ...decisionEnv("D2", "offer", offer), M4_ACCESS_DESK_URL: DESK_URL + "2" }],
+    ["decisionAuthorization", { ...decisionEnv("D2", "offer", offer), M4_ACCESS_LINEAR_ID: "TEST-11" }],
+    ["decisionAuthorization", decisionEnv("D1", "recruiter/self", offer)],
+  ];
+  const elsewhere = await raw({ target: randomUUID() });
+  refusals.push(["decisionAuthorization", decisionEnv("D2", "offer", elsewhere)]);
+  await sql("INSERT INTO organizations (id,name) VALUES ($1,'Elsewhere')", `${operator}-other`);
+  await sql("INSERT INTO grants (principal_id,org_id,role,scope) VALUES ($1,$2,'admin','self')", a, `${operator}-other`);
+  refusals.push(["decisionAuthorization", decisionEnv("D2", "offer", await raw({ org: `${operator}-other` }))]);
+  for (const [code, env] of refusals) {
+    const r = await run(env);
+    assert.deepEqual([r.exit, r.receipt.code, r.receipt.decision], [2, code, undefined], `refused ${code} ${JSON.stringify(env).slice(-60)}`);
+  }
+  assert.deepEqual(await rows(), [], "no refusal wrote a decision");
+  assert.equal(await unused(offer), true, "the real authorization is still unused");
+  await assert.rejects(direct(elsewhere), /unused authorization for this target/, "the database refuses an authorization for another target");
+
+  // Expired: issued 11 minutes ago (the row is backdated with its guard off, as only a test may).
+  const old = await authorizeDecision(db.pool, a, operator, "D2", "offer");
+  await sql("ALTER TABLE legacy_access_decision_authorizations DISABLE TRIGGER legacy_access_authorization_use_once");
+  await sql(`UPDATE legacy_access_decision_authorizations SET auth_time=auth_time-interval '11 minutes', issued_at=issued_at-interval '11 minutes',
+    expires_at=expires_at-interval '11 minutes' WHERE token_hash=encode(sha256($1::bytea),'hex')`, old);
+  await sql("ALTER TABLE legacy_access_decision_authorizations ENABLE TRIGGER legacy_access_authorization_use_once");
+  assert.equal((await run(decisionEnv("D2", "offer", old))).receipt.code, "decisionAuthorization", "an expired authorization");
+
+  // Revoked between issue and use: the operator check at record time refuses it.
+  await sql("DELETE FROM grants WHERE principal_id=$1 AND org_id=$2", a, operator);
+  assert.equal((await run(decisionEnv("D2", "offer", offer))).receipt.code, "decisionOperator", "an operator whose admin grant was removed");
+  // Revoked inside the recording transaction, after the CLI's own check and before its insert: the trigger refuses it.
+  await sql("INSERT INTO grants (principal_id,org_id,role,scope) VALUES ($1,$2,'admin','self')", a, operator);
+  // Extra connections of the journey's own, closed before its database is dropped.
+  const extra: pg.Pool[] = [];
+  const own = () => { const p = new pg.Pool({ connectionString: db.url, max: 1 }); p.on("error", () => undefined); extra.push(p); return p; };
+  const side = own(), racing = own();
+  const revokeBeforeInsert = Object.assign(Object.create(racing), { connect: async () => {
+    const client = await racing.connect();
+    const query = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+    return Object.assign(Object.create(client), { query: async (...args: unknown[]) => {
+      if (typeof args[0] === "string" && args[0].includes("INSERT INTO legacy_access_decisions")) await side.query("DELETE FROM grants WHERE principal_id=$1 AND org_id=$2", [a, operator]);
+      return query(...args);
+    }, release: (...r: unknown[]) => client.release(...(r as [])) });
+  } }) as pg.Pool;
+  assert.deepEqual(await recordAccessDecision(revokeBeforeInsert, offer, D2(), operator), { kind: "refused", code: "decisionOperator" }, "revoked at record time");
+  assert.deepEqual(await rows(), []);
+  assert.equal(await unused(offer), true, "still unused after every refusal");
+  await sql("INSERT INTO grants (principal_id,org_id,role,scope) VALUES ($1,$2,'admin','self')", a, operator);
+
+  // Recorded, once: the receipt names the row's recorder and carries no token.
+  const ok = await run(decisionEnv("D2", "offer", offer));
+  assert.deepEqual([ok.exit, ok.receipt.status, ok.receipt.decision?.recorder], [0, "ok", a]);
+  assert.ok(!JSON.stringify(h.outputs()).includes(offer), "no receipt or report carries a token");
+  assert.equal(await unused(offer), false, "the authorization is used");
+  assert.equal((await run(decisionEnv("D2", "offer", offer))).receipt.code, "decisionAuthorization", "replay is refused");
+  await assert.rejects(direct(offer), /unused authorization for this target/, "the database refuses a used authorization");
+  await assert.rejects(direct(old), /unused authorization for this target/, "the database refuses an expired authorization");
+  const spare = await raw({});
+  await assert.rejects(direct(spare, { recorded_by: b }), /does not match its authorization/, "the database refuses a recorder the authorization does not name");
+  await assert.rejects(direct(spare, { value: "staffOnly" }), /does not match its authorization/, "the database refuses a value the authorization does not name");
+  // A race on one token records one row.
+  const twice = await authorizeDecision(db.pool, a, operator, "D2", "staffOnly");
+  const pools = [own(), own()];
+  const raced = await Promise.all(pools.map((p) => recordAccessDecision(p, twice, D2("staffOnly"), operator)));
+  assert.deepEqual(raced.map((r) => r.kind).sort(), ["recorded", "refused"], "one of two racing runs records");
+  assert.deepEqual(raced.find((r) => r.kind === "refused"), { kind: "refused", code: "decisionAuthorization" });
+  await Promise.all(extra.map((p) => p.end()));
+  // Issued rows never change, apart from being used once, and are never deleted.
+  await assert.rejects(sql("UPDATE legacy_access_decision_authorizations SET value='staffOnly'"), /used once and otherwise never changes/);
+  await assert.rejects(sql("DELETE FROM legacy_access_decision_authorizations"), /used once and otherwise never changes/);
+  await assert.rejects(sql("UPDATE legacy_access_decision_authorizations SET used_at=NULL WHERE used_at IS NOT NULL"), /used once and otherwise never changes/);
+  await assert.rejects(sql(`UPDATE legacy_access_decision_authorizations SET value='staffOnly', used_at=issued_at + interval '1 second'
+    WHERE token_hash=encode(sha256($1::bytea),'hex')`, spare), /used once and otherwise never changes/, "an unused authorization is never rewritten as it is used");
+
+  // Sign-off: never by the member decision's recorder, on the page or in the database.
+  assert.equal((await run(decisionEnv("D1", "recruiter/self", await authorizeDecision(db.pool, a, operator, "D1", "recruiter/self")))).exit, 0);
+  const d1 = (await sql("SELECT max(revision)::text AS r FROM legacy_access_decisions WHERE decision='D1'"))[0]!.r as string;
+  assert.deepEqual(await issue({ decision: "D3", value: "recruiter/self", memberRevision: d1 }), { kind: "refused", code: "signerIsRecorder" }, "the page refuses A's own sign-off");
+  assert.deepEqual(await issue({ principalId: b, decision: "D3", value: "org-owner/subtree", memberRevision: d1 }), { kind: "refused", code: "noMember" }, "a sign-off with another value");
+  assert.deepEqual(await issue({ principalId: b, decision: "D3", value: "recruiter/self", memberRevision: String(Number(d1) - 1) }), { kind: "refused", code: "memberChanged" }, "a sign-off of an older D1");
+  const self = await raw({ decision: "D3", value: "recruiter/self", member: d1 });
+  assert.equal((await run(decisionEnv("D3", "recruiter/self", self))).receipt.code, "decisionSigner", "the database refuses A's own sign-off even past the page");
+  assert.equal(await accessTerms(db.pool), null, "no terms without a sign-off");
+  const stale = await authorizeDecision(db.pool, b, operator, "D3", "recruiter/self");
+  // A new D1 (by A) makes B's unused sign-off stale.
+  assert.equal((await run(decisionEnv("D1", "recruiter/self", await authorizeDecision(db.pool, a, operator, "D1", "recruiter/self")))).exit, 0);
+  const latestD1 = (await sql("SELECT max(revision)::text AS r FROM legacy_access_decisions WHERE decision='D1'"))[0]!.r as string;
+  await assert.rejects(direct(stale), /latest member decision/, "the database refuses a sign-off of a replaced D1");
+  await assert.rejects(direct(stale, { member_revision: latestD1 }), /does not match its authorization/, "the database refuses a member revision the authorization does not name");
+  assert.equal((await run(decisionEnv("D3", "recruiter/self", stale))).receipt.code, "decisionAuthorization", "a sign-off of a replaced D1");
+  // The sign-off names the latest D1 by its number, not its text: revision 11 is later than 9.
+  assert.ok(Number(d1) < 10 && Number(latestD1) >= 10, `the journey crosses from a one-digit to a two-digit revision (${d1}, ${latestD1})`);
+  const bSign = await issue({ principalId: b, decision: "D3", value: "recruiter/self", memberRevision: latestD1 });
+  assert.equal(bSign.kind, "issued", "B may sign off the latest D1, ordered by number");
+  const signed = await run(decisionEnv("D3", "recruiter/self", (bSign as { token: string }).token));
+  assert.deepEqual([signed.exit, signed.receipt.decision?.recorder], [0, b], "B signs off A's D1");
+  assert.deepEqual((await accessTerms(db.pool))?.role, "recruiter", "the terms stand");
+  assert.ok((await rows()).every((r) => r.authorized), "every row has its authorization");
+  assert.deepEqual((await rows()).map((r) => [r.decision, r.recorded_by]), [["D2", a], ["D2", a], ["D1", a], ["D1", a], ["D3", b]]);
+
+  // A row written past the triggers (as only a superuser could), signed by the D1's own recorder, reads as no terms.
+  await sql("ALTER TABLE legacy_access_decisions DISABLE TRIGGER legacy_access_decision_from_authorization");
+  const forged = await raw({ decision: "D3", value: "recruiter/self", member: (await sql("SELECT max(revision)::text AS r FROM legacy_access_decisions WHERE decision='D1'"))[0]!.r });
+  await sql(`INSERT INTO legacy_access_decisions (decision,value,desk_url,linear_id,member_revision,recorded_by,authorization_id)
+    SELECT 'D3',value,desk_url,linear_id,member_revision,principal_id,id FROM legacy_access_decision_authorizations WHERE token_hash=encode(sha256($1::bytea),'hex')`, forged);
+  await sql("ALTER TABLE legacy_access_decisions ENABLE TRIGGER legacy_access_decision_from_authorization");
+  assert.equal(await accessTerms(db.pool), null, "a same-person sign-off reads as no terms");
 });

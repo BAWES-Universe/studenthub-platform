@@ -1,5 +1,5 @@
 import pg from "pg";
-import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceGeneration, PostgresLateHoursDispositions, PostgresLockedGenerationReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, financeCompanyWritePolicy, operatorFinanceGate } from "@studenthub/db/billing";
+import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceGeneration, PostgresLateHoursDispositions, PostgresLockedGenerationReads, PostgresFinanceLegacyTransferReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, financeCompanyWritePolicy, operatorFinanceGate } from "@studenthub/db/billing";
 import { TransferLifecycleService } from "../../../../packages/payroll/src/transfer-lifecycle.js";
 import { commitGeneration } from "../../../../packages/payroll/src/generation-transaction.js";
 import { lockedStaffRebuild } from "../../../../packages/payroll/src/locked-staff-rebuild.js";
@@ -70,7 +70,9 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
       // A-18: StudentHub finance's transfers, behind the same central gate and per-company settle rule as the bank result files.
       // A-19 reads the prepared bank file manifests through the same gate and rule.
       financeTransfers: createFinanceTransfersHttp({ sessions: access.loginStore.sessions, reads: new PostgresFinanceTransferReads(pool, fileGate, voidDecision),
-        bankFiles }),
+        bankFiles,
+        // The transfers imported from the old system (M-5 legacy pay history), read only, same gate and rule.
+        legacy: new PostgresFinanceLegacyTransferReads(pool, fileGate, voidDecision) }),
       // A-19 writes through the same store, which decides access again and renders with the canonical approved formats
       // only (none yet, so every facts freeze and download holds). The debit account is the deploy's secret alone.
       financeBankFileWrites: createFinanceBankFileWritesHttp({ sessions: access.loginStore.sessions, store: bankFiles, origin,

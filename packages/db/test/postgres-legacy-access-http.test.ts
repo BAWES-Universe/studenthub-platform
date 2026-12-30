@@ -8,6 +8,7 @@ import { fields } from "../../../apps/gateway/test/legacy-access-http.js";
 import { postgresTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { planM4, runM4, type M4Sources } from "../../../tools/legacy-import/src/m4-run.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { authorizeDecision, decisionOperators, DESK_URL, LINEAR_ID } from "./helpers/legacy-decision-operators.js";
 
 const origin = "https://access.test.invalid";
 const own = "/profile/access";
@@ -36,8 +37,13 @@ async function seed(db: IsolatedImportDatabase, digest: Buffer) {
   const target = postgresTarget(db.own(db.url), "a".repeat(64), "root", { digest, civilId: randomBytes(32) });
   try {
     assert.ok(await target.claimWriter());
+    // Decisions come from one-time authorizations (0416), by two operator admins of their own organization.
+    await db.pool.query("INSERT INTO organizations (id,name) VALUES ('ops','Decision operators')");
+    if (!(await db.pool.query("SELECT 1 FROM legacy_import_target")).rowCount) await db.pool.query("INSERT INTO legacy_import_target (environment) VALUES ('staging')");
+    const recorders = await decisionOperators(db.pool, "ops");
     for (const [decision, value] of [["D1", "recruiter/self"], ["D2", "offer"], ["D3", "recruiter/self"]] as const) {
-      await target.recordDecision(decision, value, "https://github.com/BAWES-Universe/studenthub-platform/pull/393#issuecomment-1", "TEST-10");
+      const token = await authorizeDecision(db.pool, recorders[decision === "D3" ? 1 : 0], "ops", decision, value);
+      assert.equal((await target.recordDecision(token, { decision, value, deskUrl: DESK_URL, linearId: LINEAR_ID }, "ops")).kind, "recorded", decision);
     }
     const invocation = randomUUID(), now = "2026-12-22T06:00:00.000Z";
     await target.recordWrite(invocation, "started");
@@ -100,7 +106,7 @@ test("LEGACY_ACCESS_HTTP an explicit claim and signed staff assignment from the 
   const accept = own + "/accept", offer = fields(html);
   await call("manager", accept, offer, 404);
   assert.deepEqual(await events(), []);
-  assert.deepEqual((await db.pool.query("SELECT principal_id FROM grants WHERE org_id<>'root'")).rows, []);
+  assert.deepEqual((await db.pool.query("SELECT principal_id FROM grants WHERE org_id NOT IN ('root','ops')")).rows, []);
   assert.deepEqual((await db.pool.query("SELECT principal_id FROM store_manager_access")).rows, []);
   assert.match(await call("member", accept, offer), /You accepted/);
   assert.match(await call("member", accept, offer), /already accepted/);
@@ -119,7 +125,7 @@ test("LEGACY_ACCESS_HTTP an explicit claim and signed staff assignment from the 
   await call("admin", confirm, token, 303);
   await call("admin", confirm, token, 409);
   assert.deepEqual(await events(), [member, { actor: "admin", person: "manager", role: "store-manager", scope: "store" }]);
-  assert.deepEqual((await db.pool.query("SELECT principal_id, role, scope FROM grants WHERE org_id<>'root'")).rows,
+  assert.deepEqual((await db.pool.query("SELECT principal_id, role, scope FROM grants WHERE org_id NOT IN ('root','ops')")).rows,
     [{ principal_id: "member", role: "recruiter", scope: "self" }]);
   assert.deepEqual((await db.pool.query("SELECT principal_id, granted_by FROM store_manager_access WHERE revoked_at IS NULL")).rows,
     [{ principal_id: "manager", granted_by: "admin" }]);

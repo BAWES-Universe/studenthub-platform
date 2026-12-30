@@ -551,3 +551,29 @@ test("F2_LOCKED_PG late hours are paid in KWD only: a line or a claim in another
  assert.deepEqual(((r)=>[r?.amount,r?.currencyCode])(await finance.receipt(w.actor,w.company,paidCommand)),["1.000","KWD"],"the receipt names the currency it was paid in");
  assert.deepEqual(await holds(),[]);
 });
+
+test("F2_LOCKED_PG a late hours version is the same whatever the session's time zone, so a decision made under one is settled under another",async()=>{
+ const w=await world();
+ const a=await w.person({candidate:"1.000",company:"2.000"});await a.work("2026-11-03",3600);
+ const nov=await w.transfer();assert.equal((await commitGeneration(w.generation(),w.command(nov,await w.preview(nov)))).kind,"committed");
+ const root=await a.work("2026-11-20",3600);
+ const jan=await w.transfer({start:"2027-01-01",end:"2027-01-31"}),line=randomUUID();
+ await w.writer.appendLines(w.actor,jan,0,[{id:line,personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic late hours",calculation:{source:"manual"}}]);
+ const zoned=(zone:string)=>new pg.Pool({host:databaseUrl.hostname==="[::1]"?"::1":"127.0.0.1",port:Number(databaseUrl.port||"5432"),user:decodeURIComponent(databaseUrl.username),
+  password:decodeURIComponent(databaseUrl.password),database:decodeURIComponent(databaseUrl.pathname.slice(1)),options:`-c TimeZone=${zone}`});
+ const [utc,kuwait,pacific]=[zoned("UTC"),zoned("Asia/Kuwait"),zoned("America/Los_Angeles")];
+ try{
+  const version=async(p:pg.Pool)=>(await p.query<{v:string}>("SELECT pay_late_hours_work_version($1) AS v",[root])).rows[0]!.v;
+  // The sessions really differ in how they show a timestamptz; the version doesn't.
+  const shown=async(p:pg.Pool)=>(await p.query<{t:string}>("SELECT started_at::text AS t FROM work_sessions WHERE id=$1",[root])).rows[0]!.t;
+  assert.notEqual(await shown(utc),await shown(kuwait));
+  const versions=[await version(utc),await version(kuwait),await version(pacific)];
+  assert.match(versions[0]!,/^lhv1:[0-9a-f]{32}$/u);assert.deepEqual(versions,[versions[0],versions[0],versions[0]]);
+  // Finance reviews under UTC and decides under Asia/Kuwait: the decision is current, not stale, and the hold clears.
+  const reviewed=(await new PostgresLateHoursDispositions(utc,w.policy).list(w.actor,w.company))!.find(l=>l.rootId===root)!;
+  assert.equal(reviewed.version,versions[0]);
+  const decided=await new PostgresLateHoursDispositions(kuwait,w.policy).decide(w.actor,w.company,{rootId:root,version:reviewed.version,command:randomUUID(),kind:"paid",lineId:line,amount:"1.000"});
+  assert.deepEqual(decided,{kind:"decided",rootId:root,disposition:"paid"});
+  assert.equal((await new PostgresLateHoursDispositions(pacific,w.policy).list(w.actor,w.company))!.some(l=>l.rootId===root),false,"settled under any zone");
+ }finally{await Promise.all([utc.end(),kuwait.end(),pacific.end()]);}
+});

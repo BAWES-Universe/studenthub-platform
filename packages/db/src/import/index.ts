@@ -16,9 +16,12 @@ export { CONTACT_PROMOTION_REVISION, ContactPromotionError, PostgresContactPromo
 export type { CivilIdOutcome, CivilIdResealer, ContactPromotionOutcomes, ContactPromotionResult, EmailOutcome, ProfileValueOutcome } from "./person-contact-promotion.js";
 export { LINK_REPORT_RULES, LinkReportError, linkReportCounts, readLinkReport } from "./link-report.js";
 export type { LinkReport, LinkReportRule } from "./link-report.js";
+export { OWNER_REPORT_RULES, OwnerReportError, ownerReportCounts, readOwnerReport } from "./owner-report.js";
+export type { OwnerReport, OwnerReportRule } from "./owner-report.js";
 export { PostgresLegacyPayHistoryStore } from "./legacy-pay-history.js";
 export type { LegacyPayHistoryImportResult, LegacyPayHistoryRefusal, LegacyPayHistoryStored, LegacyPayHistoryTransferRow, LegacyPayStatus } from "./legacy-pay-history.js";
 export { emailDigest } from "../access/legacy-email.js";
 export { readAccessPolicy, recordAccessDecision } from "../access/legacy-decisions.js";
+export type { DecisionRequest, RecordOutcome } from "../access/legacy-decisions.js";
 export type { LegacyAccessRow } from "./legacy-access.js";
 export { activateLegacyAccess, importLegacyAccess } from "./legacy-access.js";
