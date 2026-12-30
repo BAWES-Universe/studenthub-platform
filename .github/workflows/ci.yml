@@ -152,12 +152,14 @@ jobs:
     runs-on: ubuntu-latest
     # The db mutation harnesses (tools/test-runner baseline dbMutationTests),
     # split across shards so each finishes well inside its bound. Each shard
-    # runs every harness whose index modulo the shard count matches it.
+    # runs every harness whose index modulo the shard count matches it. On 30 Dec
+    # shard 1 of 4 reached the 60-minute bound on main and on PRs, so a fifth
+    # shard was added.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     services:
       postgres:
         image: postgres:17-alpine
@@ -183,7 +185,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: npm run test:db:mutations -- --shard=${{ matrix.shard }}/4
+      - run: npm run test:db:mutations -- --shard=${{ matrix.shard }}/5
   fast-checks:
     # Keep the branch-protection check stable while the split suites run independently.
     needs: [application-checks, db-mutation-checks, coordinator-tests]

@@ -39,6 +39,8 @@ export interface LegacyReviewRow {
   target: string | null;
   evidence: string | null;
   staffReason: string | null;
+  /** An open offer past its deadline: no one may claim or assign it until the next M-4 write hands it to staff. */
+  expired?: boolean;
 }
 type Confirmation = { tokenId: string; version: string; expiresAt: number };
 type Outcome = { kind: "preview"; row: LegacyReviewRow; version: string } | { kind: "applied" } | { kind: "refused"; reason: string };
@@ -52,21 +54,31 @@ const refuse = (reason: string): Outcome => ({ kind: "refused", reason });
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const tableFor = (id: string) => id[14] === "4" ? "legacy_access_offers" : "legacy_access_review";
 
-async function staffRows(client: pg.PoolClient, terms: Terms | null, history: boolean, id?: string, exact = false) {
-  const { rows } = await client.query(`
+/**
+ * The staff listing's query. Volatile functions stay out of the records CTE so PostgreSQL can inline it: an exact-id
+ * preview, run while holding the access locks, then reads only the matching row of each history table. Expiry is
+ * judged in the outer SELECT from the offer's expires_at (NULL for review items).
+ */
+function staffRowsSql(history: boolean, id?: string, exact = false): string {
+  return `
     WITH records AS (
       SELECT id,legacy_table,legacy_id,org_id,store_id,role,scope,state,created_at,replaced_by,withdrawn_reason,
-        'review' AS kind,contact_display,reason, dismissed_by AS actor,assigned_to AS target FROM legacy_access_review
+        'review' AS kind,contact_display,reason, dismissed_by AS actor,assigned_to AS target,NULL::timestamptz AS expires_at FROM legacy_access_review
       UNION ALL
       SELECT id,legacy_table,legacy_id,org_id,store_id,role,scope,state,created_at,replaced_by,withdrawn_reason,
-        'offer',NULL,NULL,coalesce(declined_by,claimed_by),claimed_by FROM legacy_access_offers
+        'offer',NULL,NULL,coalesce(declined_by,claimed_by),claimed_by,expires_at FROM legacy_access_offers
     )
-    SELECT r.*,o.name AS org_name,s.name AS store_name,a.evidence,a.reason AS staff_reason,a.actor AS staff_actor
+    SELECT r.*,r.state='open' AND r.expires_at IS NOT NULL AND r.expires_at <= clock_timestamp() AS lapsed,
+      o.name AS org_name,s.name AS store_name,a.evidence,a.reason AS staff_reason,a.actor AS staff_actor
     FROM records r JOIN organizations o ON o.id=r.org_id LEFT JOIN organization_stores s ON s.id=r.store_id
     LEFT JOIN legacy_access_actions a ON a.record_id=r.id
     WHERE ${exact ? "r.id=$1" : id ? "(r.legacy_table,r.legacy_id) IN (SELECT legacy_table,legacy_id FROM records WHERE id=$1)"
       : history ? "true" : "r.state='open' AND EXISTS (SELECT 1 FROM legacy_access_current c WHERE c.record_id=r.id)"}
-    ORDER BY r.created_at,r.id`, id ? [id] : []);
+    ORDER BY r.created_at,r.id`;
+}
+
+async function staffRows(client: pg.PoolClient, terms: Terms | null, history: boolean, id?: string, exact = false) {
+  const { rows } = await client.query(staffRowsSql(history, id, exact), id ? [id] : []);
   return rows.map((r): LegacyReviewRow => {
     const proposed = terms && r.state === "open" ? grantFor(r.store_id, terms) : null;
     return {
@@ -74,12 +86,14 @@ async function staffRows(client: pg.PoolClient, terms: Terms | null, history: bo
       role: r.role ?? proposed?.role ?? null, scope: r.scope ?? proposed?.scope ?? null,
       contactDisplay: r.contact_display, reason: r.reason, state: r.state, createdAt: r.created_at.toISOString(),
       replacedBy: r.replaced_by, withdrawnReason: r.withdrawn_reason, actor: r.staff_actor ?? r.actor,
-      target: r.target, evidence: r.evidence, staffReason: r.staff_reason,
+      target: r.target, evidence: r.evidence, staffReason: r.staff_reason, ...(r.lapsed ? { expired: true } : {}),
     };
   });
 }
 
 export class PostgresLegacyAccessReview {
+  /** The listing's query, for plan checks; the module itself exports only this class. */
+  static readonly staffRowsSql = staffRowsSql;
   readonly #pool: pg.Pool;
   constructor(private readonly options: Options) {
     this.#pool = new pg.Pool({ connectionString: options.connectionString });
@@ -116,10 +130,14 @@ export class PostgresLegacyAccessReview {
       if (!callerGrants) return refuse("not_allowed");
       if (confirm && (await client.query("SELECT 1 FROM legacy_access_actions WHERE token_id=$1", [confirm.tokenId])).rowCount)
         return refuse("token_already_used");
-      const record = (await client.query<Placement & { kind: string }>(`SELECT r.id,c.kind,r.org_id AS "orgId",r.store_id AS "storeId"
+      const record = (await client.query<Placement & { kind: string; lapsed: boolean }>(`SELECT r.id,c.kind,r.org_id AS "orgId",r.store_id AS "storeId",
+        ${table === "legacy_access_offers" ? "r.expires_at <= clock_timestamp()" : "false"} AS lapsed
         FROM legacy_access_current c JOIN ${table} r ON r.id=c.record_id
         WHERE r.id=$1 AND r.state='open' AND r.org_id=$2 FOR UPDATE OF c,r`, [id, hint.org_id])).rows[0];
       if (!record || (action === "dismiss" && record.kind !== "review")) return refuse("notFound");
+      // Past its deadline the database refuses the claim (0415). Say so before any preview or confirmation:
+      // the next M-4 write withdraws it as expired and opens a staff item, which staff can then assign.
+      if (record.lapsed) return refuse("access.offerExpired");
       if (!await accepted(client)) return refuse("access.importNotAccepted");
       const terms = await lockedTerms(client);
       const { orgId, storeId } = record;

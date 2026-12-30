@@ -12,7 +12,9 @@
 -- A lineage with any decision is never generated: generation leaves it out, and its root is refused.
 
 -- The version of a lineage's Work: every session of the chain from the root, with its state.
-CREATE FUNCTION pay_late_hours_work_version(root uuid) RETURNS text LANGUAGE sql STABLE AS $$
+-- The version hashes timestamptz values as text, so it is pinned to UTC: the same work gives the same version whatever
+-- the session's TimeZone, and a settled lineage never stops matching after a config change.
+CREATE FUNCTION pay_late_hours_work_version(root uuid) RETURNS text LANGUAGE sql STABLE SET timezone = 'UTC' AS $$
  WITH RECURSIVE chain(id, depth) AS (
    SELECT s.id, 0 FROM work_sessions s WHERE s.id = root
    UNION ALL SELECT n.id, c.depth + 1 FROM work_sessions n JOIN chain c ON n.corrects_session_id = c.id)

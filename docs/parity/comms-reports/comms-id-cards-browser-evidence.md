@@ -29,16 +29,17 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
      - The dates are fixed, so nothing depends on the day of the run.
      - The names carry the run's own word, which the staff search uses.
    - **Browser:** Chromium from the Playwright pin. The runner refuses any other build, unless `COMMS_BROWSER_EXECUTABLE` names one for a local run. The evidence then records `pinnedChromium: false`.
-5. **Cases** (`tools/browser-acceptance/comms-id-cards.mjs`, 20):
+5. **Cases** (`tools/browser-acceptance/comms-id-cards.mjs`, 27):
    - **Layout,** at 390 and 1280 pixels for these pages:
      - `id-cards-needs`, before any card;
      - `id-cards-issued`, after the issue;
      - `own-card` (Alia);
      - `own-certificates` and `own-certificate` (Alia's Marina Mall certificate);
-     - `staff-certificates` and `staff-certificate`.
+     - `staff-certificates` and `staff-certificate`;
+     - `arabic-own-card`, `arabic-own-certificates` and `arabic-own-certificate`: the same three own pages after Alia chooses Arabic (a `person_preferences` row, as the profile's language form writes). Their headings are the Arabic ones.
      - The Saved page that answers the issue form is checked the same way inside `issue-batch` (390) and `issue-keyboard` (1280).
      - Each page answers 200 with its own heading, and does not overflow sideways.
-     - The heading keeps the shared page margin.
+     - The heading keeps the shared page margin. On a right-to-left page it keeps the right margin too.
      - No word in a table heading, a table cell or a field list breaks across lines. This is measured word by word, and a break right after a hyphen counts as a normal break.
    - **`issue-batch`:**
      - The Name search lands on `?view=needs&name=<word>`, where exactly Alia, Faris and Omar read "No card".
@@ -64,6 +65,12 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
    - **`refused-not-found`:**
      - Zed gets 404 and the "Not found" page, with nothing to submit, for the needs list, the issued list, the staff certificates list and a staff certificate.
      - He gets the same for Alia's own certificate at `/profile/certificates/<id>`.
+   - **`arabic-own-certificates-to-detail`** (390 px, after Alia chooses Arabic):
+     - The list is `lang="ar" dir="rtl"`. Its rows carry the company and store as written, and Arabic dates with the day and year isolated left to right: "5 يناير 2025" to "20 مارس 2025", and "1 يونيو 2025", "لا يزال يعمل".
+     - "الشهادة (PDF)" answers a PDF. "عرض الشهادة" opens the Marina Mall certificate with Arabic labels, and "العودة إلى شهادات الخبرة" returns.
+     - Her card reads "هذه البطاقة صالحة." and still downloads as a PDF.
+     - The staff view of her certificates stays English (`lang="en"`).
+   - The runner sets a random `SAFE_WRITE_SIGNING_KEY` for the run, as `comms-arabic-profile.mjs` does. That wires the profile reader the own pages use for the language choice. Without it the gateway has no profile reader, and the pages stay English.
 6. **Findings fixed by this check:** the first run failed all 14 page layout cases and one journey.
    - **No margin.** Every page's text started at the window's edge. Each `<main>` on these pages now carries the shared `profile-main` class.
    - **Tables.** The tables now sit in the shared `directory-table` box, which scrolls sideways on a narrow screen.
@@ -80,7 +87,7 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
    - Every case starts NOT_RUN. The run exits 1 if any case does not pass, setup is blocked, or a cleanup step fails.
    - A blocker or a cleanup failure makes the whole run invalid (`valid: false`, and "Run invalid" first in `evidence.md`).
 8. **Still needed:**
-   - an Arabic reading of the pages;
+   - an Arabic reading of the staff pages (they stay English by design for now), and a native speaker's read of the Arabic wording;
    - a person reading a printed card and certificate;
    - legacy parity on real rows (as in the acceptance notes);
    - the operator's sign-off for the release rows.
@@ -89,7 +96,7 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
 
 - **Runner:** `tools/browser-acceptance/comms-id-cards.mjs`, with the same setup shape as `comms-platform.mjs`.
 - **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`. It runs after the platform checks, and also when earlier checks fail, as long as the TLS step passed. Its evidence goes to `comms-browser-acceptance-artifacts/id-cards/`.
-- **Local run (author):** 20/20 against PostgreSQL 17, with the preinstalled Chromium 158 (`pinnedChromium: false`; CI runs the pinned build). No `comms_id_cards_browser_` database was left.
+- **Local run (author):** 27/27 against PostgreSQL 17 (20/20 before the Arabic cases were added), with the preinstalled Chromium 158 (`pinnedChromium: false`; CI runs the pinned build). No `comms_id_cards_browser_` database was left.
 - **Other suites run after the fix (author):**
   - the whole gateway test folder: 1211/1211;
   - `postgres-people-id-cards-acceptance`, `postgres-people-certificates-acceptance` and `postgres-reports-id-cards`;

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
-import { creditReason, type CompanyTransferDetail, type CompanyTransferPage, type CompanyTransferStatus, type TransferInvoiceCreditResult, type TransferInvoiceDocument, type TransferInvoiceListEntry, type TransferInvoicePage, type TransferStatement } from "@studenthub/db/billing";
+import { creditReason, type CompanyEarlierTransferDetail, type CompanyEarlierTransferPage, type CompanyTransferDetail, type CompanyTransferPage, type CompanyTransferStatus, type TransferInvoiceCreditResult, type TransferInvoiceDocument, type TransferInvoiceListEntry, type TransferInvoicePage, type TransferStatement } from "@studenthub/db/billing";
 import { TRANSFER_INVOICE_NUMBER } from "../../../../packages/billing/src/transfer-invoice-access.js";
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { readBody, sameOrigin } from "../recruit/http-common.js";
@@ -24,6 +24,9 @@ import { invoicePdf, type InvoiceBankInfo } from "./invoice-pdf.js";
  * GET /organization/<orgId>/transfers lists the company's transfers (O-13; legacy company `TransferController::actionList`),
  * and GET /organization/<orgId>/transfers/<id> is one of them with a line per person (`actionView`): what the
  * company owes, never what the person is paid. Same readers and the same not found as the invoices.
+ * GET /organization/<orgId>/transfers/earlier[?page=N] lists the company's transfers imported from the old system (the
+ * M-5 legacy pay history), 100 a page, and /earlier/<legacy id> is one of them, with the same company side only. They are
+ * read only: no invoice, statement or payment acts on them.
  *
  * POST /organization/invoices/<orgId>/<number>/void voids one invoice with a credit note (F4.7), with
  * a `reason` in a JSON or form body. Only StudentHub's finance users void
@@ -41,6 +44,8 @@ export interface TransferInvoiceReads {
   statement(principalId: string, orgId: string, from: string, to: string): Promise<TransferStatement | null>;
   companyTransfers?(principalId: string, orgId: string): Promise<CompanyTransferPage | null>;
   companyTransfer?(principalId: string, orgId: string, transferId: string): Promise<CompanyTransferDetail | null>;
+  companyEarlierTransfers?(principalId: string, orgId: string, page: number): Promise<CompanyEarlierTransferPage | null>;
+  companyEarlierTransfer?(principalId: string, orgId: string, legacyTransferId: string): Promise<CompanyEarlierTransferDetail | null>;
 }
 export interface InvoicesHttp {
   viewer(sessionId: string | undefined): Promise<string | undefined>;
@@ -49,6 +54,8 @@ export interface InvoicesHttp {
   statement(viewer: string, orgId: string, from: string, to: string): Promise<TransferStatement | null>;
   transfers(viewer: string, orgId: string): Promise<CompanyTransferPage | null>;
   transfer(viewer: string, orgId: string, transferId: string): Promise<CompanyTransferDetail | null>;
+  earlierTransfers(viewer: string, orgId: string, page: number): Promise<CompanyEarlierTransferPage | null>;
+  earlierTransfer(viewer: string, orgId: string, legacyTransferId: string): Promise<CompanyEarlierTransferDetail | null>;
   /** Today's date in Kuwait, YYYY-MM-DD. */
   today(): string;
   /** The gateway origin a void post must come from; voids are refused without one. */
@@ -88,6 +95,8 @@ export function createInvoicesHttp(ports: { sessions: Pick<SessionStore, "get">;
     statement: (viewer, orgId, from, to) => ports.reads.statement(viewer, orgId, from, to),
     transfers: async (viewer, orgId) => await ports.reads.companyTransfers?.(viewer, orgId) ?? null,
     transfer: async (viewer, orgId, transferId) => await ports.reads.companyTransfer?.(viewer, orgId, transferId) ?? null,
+    earlierTransfers: async (viewer, orgId, page) => await ports.reads.companyEarlierTransfers?.(viewer, orgId, page) ?? null,
+    earlierTransfer: async (viewer, orgId, id) => await ports.reads.companyEarlierTransfer?.(viewer, orgId, id) ?? null,
     today: () => new Date((ports.now?.() ?? new Date()).getTime() + 3 * 3600_000).toISOString().slice(0, 10),
     origin: voids?.origin || undefined,
     async voidList(viewer, orgId) {
@@ -110,6 +119,9 @@ const LIST = /^\/organization\/invoices\/([^/]+)$/, PDF = /^\/organization\/invo
 const STATEMENT = /^\/organization\/([^/]+)\/statements$/;
 const TRANSFERS = /^\/organization\/([^/]+)\/transfers$/, TRANSFER = /^\/organization\/([^/]+)\/transfers\/([^/]+)$/;
 const TRANSFER_LINE = /^\/organization\/([^/]+)\/transfers\/([^/]+)\/lines\/([^/]+)$/;
+/** `earlier` is reserved under a company's transfers: every path below it is an earlier transfer's or not found. */
+const EARLIER_ANY = /^\/organization\/([^/]+)\/transfers\/earlier(?:\/.*)?$/, EARLIER_LIST = /^\/organization\/([^/]+)\/transfers\/earlier$/;
+const EARLIER_ONE = /^\/organization\/([^/]+)\/transfers\/earlier\/([1-9][0-9]{0,18})$/;
 const TRANSFER_ID = /^[A-Za-z0-9._:-]{1,256}$/;
 const VOID = /^\/organization\/invoices\/([^/]+)\/([^/]+)\/void$/;
 /** Longest statement window, in days; a year and a leap day of slack. */
@@ -175,7 +187,7 @@ function transfersHtml(page: CompanyTransferPage): string {
     + `<td>${esc(t.companyName)}</td><td>${t.personCount}</td><td>${esc(t.currencyCode)} ${esc(t.companyTotal)}</td><td>${esc(transferStatus(t.status, t.paymentReceivedOn))}</td></tr>`).join("");
   return `<main><h1>Transfers</h1><p>${esc(page.name)}: salary transfers for the company and its sub-companies, newest period first.</p>${page.transfers.length
     ? `<table><thead><tr><th>Period</th><th>Company</th><th>People</th><th>Amount</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`
-    : "<p>There are no transfers yet.</p>"}<p><a href="${esc(`${INVOICES_PATH}/${encodeURIComponent(page.orgId)}`)}">Invoices</a></p></main>`;
+    : "<p>There are no transfers yet.</p>"}<p><a href="${esc(earlierBase(page.orgId))}">Earlier transfers (from the old system)</a> · <a href="${esc(`${INVOICES_PATH}/${encodeURIComponent(page.orgId)}`)}">Invoices</a></p></main>`;
 }
 
 function transferHtml(orgId: string, t: CompanyTransferDetail): string {
@@ -185,6 +197,32 @@ function transferHtml(orgId: string, t: CompanyTransferDetail): string {
     + `<p>Amount: ${esc(t.currencyCode)} ${esc(t.companyTotal)} for ${t.personCount} ${t.personCount === 1 ? "person" : "people"}.</p>`
     + (t.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Worked</th><th>Amount</th><th>Salary</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>This transfer has no lines yet.</p>")
     + `<p><a href="${esc(`/organization/${encodeURIComponent(orgId)}/transfers`)}">All transfers</a></p></main>`;
+}
+
+const earlierBase = (orgId: string) => `/organization/${encodeURIComponent(orgId)}/transfers/earlier`;
+/** Legacy marked a line paid or not; an earlier transfer is never "not paid yet", nothing will pay it here. */
+const LEGACY_PAID = { true: "Paid", false: "Not paid" } as const;
+const FROM_OLD_SYSTEM = "Imported from the old system as it recorded them. They are read only: no invoice or payment can be made from them here.";
+
+function earlierTransfersHtml(page: CompanyEarlierTransferPage): string {
+  const base = earlierBase(page.orgId);
+  const rows = page.transfers.map(t => `<tr><td><a href="${esc(`${base}/${t.legacyTransferId}`)}">${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}</a></td>`
+    + `<td>${esc(t.companyName)}</td><td>${t.personCount}</td><td>${esc(t.currencyCode)} ${esc(t.companyTotal)}</td><td>${esc(TRANSFER_STATUS_NAME[t.status])}</td></tr>`).join("");
+  const nav = [page.page > 1 ? `<a href="${esc(page.page === 2 ? base : `${base}?page=${page.page - 1}`)}">Newer</a>` : "",
+    page.more ? `<a href="${esc(`${base}?page=${page.page + 1}`)}">Older</a>` : ""].filter(Boolean).join(" ");
+  return `<main><h1>Earlier transfers</h1><p>${esc(page.name)}: salary transfers made before StudentHub moved to this system, for the company and its sub-companies, newest period first. ${esc(FROM_OLD_SYSTEM)}</p>${page.transfers.length
+    ? `<table><thead><tr><th>Period</th><th>Company</th><th>People</th><th>Amount</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`
+    : "<p>There are no earlier transfers.</p>"}${nav ? `<p>${nav}</p>` : ""}<p><a href="${esc(`/organization/${encodeURIComponent(page.orgId)}/transfers`)}">Transfers</a></p></main>`;
+}
+
+function earlierTransferHtml(orgId: string, t: CompanyEarlierTransferDetail): string {
+  const rows = t.lines.map(l => `<tr><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(l.companyName)}</td>`
+    + `<td>${esc(t.currencyCode)} ${esc(l.companyTotal)}</td><td>${LEGACY_PAID[String(l.paid) as "true" | "false"]}</td></tr>`).join("");
+  const children = t.children.length ? `<p>Split with ${t.children.map(c => `${esc(c.companyName)} (${esc(TRANSFER_STATUS_NAME[c.status])})`).join(", ")}.</p>` : "";
+  return `<main><h1>Earlier transfer</h1><p>${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}. ${esc(TRANSFER_STATUS_NAME[t.status])}.</p>`
+    + `<p>Amount: ${esc(t.currencyCode)} ${esc(t.companyTotal)} for ${t.personCount} ${t.personCount === 1 ? "person" : "people"}.</p>${children}<p>${esc(FROM_OLD_SYSTEM)}</p>`
+    + (t.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Company</th><th>Amount</th><th>Salary</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>This transfer has no lines.</p>")
+    + `<p><a href="${esc(earlierBase(orgId))}">All earlier transfers</a></p></main>`;
 }
 
 function transferLineHtml(orgId: string, t: CompanyTransferDetail, line: CompanyTransferDetail["lines"][number]): string {
@@ -224,10 +262,12 @@ export async function handleInvoices(req: IncomingMessage, res: ServerResponse, 
   // statement of an organization called "invoices", so the statement only matches when the others do not.
   const list = LIST.exec(path), pdf = list ? null : PDF.exec(path), voiding = list || pdf ? null : VOID.exec(path);
   const statement = list || pdf || voiding ? null : STATEMENT.exec(path);
-  const transfers = list || pdf || voiding || statement ? null : TRANSFERS.exec(path);
-  const transfer = list || pdf || voiding || statement || transfers ? null : TRANSFER.exec(path);
-  const transferLine = list || pdf || voiding || statement || transfers || transfer ? null : TRANSFER_LINE.exec(path);
-  const matched = list ?? pdf ?? voiding ?? statement ?? transfers ?? transfer ?? transferLine;
+  const earlier = list || pdf || voiding || statement ? null : EARLIER_ANY.exec(path);
+  const earlierList = earlier && EARLIER_LIST.exec(path), earlierOne = earlier && EARLIER_ONE.exec(path);
+  const transfers = list || pdf || voiding || statement || earlier ? null : TRANSFERS.exec(path);
+  const transfer = list || pdf || voiding || statement || earlier || transfers ? null : TRANSFER.exec(path);
+  const transferLine = list || pdf || voiding || statement || earlier || transfers || transfer ? null : TRANSFER_LINE.exec(path);
+  const matched = list ?? pdf ?? voiding ?? statement ?? earlier ?? transfers ?? transfer ?? transferLine;
   if (!matched) return false;
   if (voiding) return await handleVoid(req, res, service, voiding);
   req.resume();
@@ -239,6 +279,23 @@ export async function handleInvoices(req: IncomingMessage, res: ServerResponse, 
     let orgId: string;
     try { orgId = decodeURIComponent(matched[1]!); } catch { return notFound(req, res); }
     if (!ORG_ID.test(orgId)) return notFound(req, res);
+    if (earlier) {
+      if (earlierList) {
+        const keys = [...url.searchParams.keys()], rawPage = url.searchParams.get("page");
+        if (keys.some(k => k !== "page") || keys.length > 1 || (rawPage !== null && !/^[1-9][0-9]{0,5}$/.test(rawPage))) return notFound(req, res);
+        const result = await service.earlierTransfers(viewer, orgId, rawPage === null ? 1 : Number(rawPage));
+        if (!result) return notFound(req, res);
+        if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
+        writeHtml(res, 200, pageDocument("Earlier transfers", earlierTransfersHtml(result)), { "cache-control": "no-store" });
+        return true;
+      }
+      if (!earlierOne || [...url.searchParams.keys()].length) return notFound(req, res);
+      const result = await service.earlierTransfer(viewer, orgId, earlierOne[2]!);
+      if (!result) return notFound(req, res);
+      if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
+      writeHtml(res, 200, pageDocument("Earlier transfer", earlierTransferHtml(orgId, result)), { "cache-control": "no-store" });
+      return true;
+    }
     if (transfers) {
       const result = await service.transfers(viewer, orgId);
       if (!result) return notFound(req, res);
