@@ -139,9 +139,11 @@ async function stuckWriter(t: TestContext, db: Db) {
   client.on("error", () => undefined);
   t.after(() => client.end().catch(() => undefined));
   await client.connect();
+  // A CLI that just exited may still hold its session lock while its backend leaves: wait for it (bounded), then take it.
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "no session holds the writer lock before the stuck writer takes it");
   const { rows: [held] } = await client.query<{ held: boolean }>(`SELECT pg_try_advisory_lock(${WRITER_LOCK_KEY}) AS held`);
   const { rows: [me] } = await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-  assert.equal(held!.held, true);
+  assert.equal(held!.held, true, "the stuck writer holds the writer lock");
   return { crash: async () => {
     await db.pool.query("SELECT pg_terminate_backend($1)", [me!.pid]);
     for (let j = 0; j < 200 && (await db.pool.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [me!.pid])).rowCount !== 0; j++) await new Promise((r) => setTimeout(r, 10));
