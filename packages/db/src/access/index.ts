@@ -20,3 +20,5 @@ export type { PersonMergeLink, PersonMergeRefusal, PersonMergeResult, PersonMerg
 export { PostgresStoreDocumentViewsStore, type StoreDocumentView } from "./postgres-store-document-views-store.js";
 export { PostgresLegacyHeldPeople } from "./legacy-held-people.js";
 export type { HeldPersonRow, HoldResult } from "./legacy-held-people.js";
+export { PostgresProfileReviewStore } from "./postgres-profile-review-store.js";
+export type { ProfileReviewApproveResult, ProfileReviewPage, ProfileReviewQuery, ProfileReviewQueueResult, ProfileReviewQueueRow, ProfileReviewRow, ProfileReviewStoreOptions } from "./postgres-profile-review-store.js";
