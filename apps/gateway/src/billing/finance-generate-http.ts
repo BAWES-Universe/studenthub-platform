@@ -72,6 +72,7 @@ const PREVIEW = /^\/finance\/generate\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 const esc = (v: string) => v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const BLOCKED: Readonly<Record<string, string>> = {
   existing_line_including_manual: "This person already has a line for this contract and period.",
+  existing_line_overlaps_period: "This person already has a line, for this contract or with no contract, on a transfer that overlaps this period. Correct or remove that line, or add this person's lines by hand.",
   finalized_lineage_requires_adjustment: "Some of these hours were already paid; that needs an adjustment, not a new line.",
   finalized_lineage_adjustment_review: "Hours already paid have changed since; that needs an adjustment review.",
   finalized_lineage_unresolved: "Hours already paid can no longer be found in Work.",
@@ -89,7 +90,7 @@ const BLOCKED: Readonly<Record<string, string>> = {
   contract_currency_mismatch: "This person's contract is in another currency than the transfer.",
   contract_not_applicable: "This person's contract no longer covers this period.",
   contract_rate_unavailable: "This person's contract has no rate that can value these hours.",
-  contract_not_hourly: "This person's contract is a salary or fixed-price contract, which Generate doesn't value; add the line by hand.",
+  contract_not_hourly: "This person's contract is a salary or fixed-price contract, which Generate doesn't value. This period can't be generated: add every line of this transfer by hand.",
 };
 const time = (line: FinanceGenerationPreview["lines"][number]) => {
   const input = line.calculation.input as { hours?: string; minutes?: number; seconds?: number } | undefined;
@@ -112,7 +113,7 @@ function previewHtml(p: FinanceGenerationPreview, notice?: string): string {
     + (p.blocked.some((b) => b.reason === "late_hours_after_generation" || b.reason === "settled_late_hours_changed")
       ? `<p><a href="${esc(`${FINANCE_GENERATE_PATH}/late?company=${encodeURIComponent(p.orgId)}&transfer=${encodeURIComponent(p.transferId)}`)}">Record the late hours</a></p>` : "") : "";
   const action = ready(p)
-    ? `<form method="post" action="${esc(href)}"><input type="hidden" name="key" value="${esc(p.batchKey)}"><input type="hidden" name="revision" value="${esc(p.revision)}"><input type="hidden" name="version" value="${p.version}"><button>Add these ${p.lines.length} lines</button></form>`
+    ? `<form method="post" action="${esc(href)}"><input type="hidden" name="key" value="${esc(p.batchKey)}"><input type="hidden" name="revision" value="${esc(p.revision)}"><input type="hidden" name="version" value="${p.version}"><button>${p.lines.length === 1 ? "Add this line" : `Add these ${p.lines.length} lines`}</button></form>`
     : p.lines.length || p.blocked.length ? "" : "<p>No approved hours with a pay contract are waiting in this period.</p>";
   return `<main><h1>Generate: ${esc(p.companyName)}</h1><p>${esc(longDate(p.periodStart))} to ${esc(longDate(p.periodEnd))}, ${esc(p.currencyCode)}</p>${notice ? `<p role="alert">${esc(notice)}</p>` : ""}`
     + (p.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Approved time</th><th>Person is paid</th><th>Company is billed</th></tr></thead><tbody>${rows}</tbody></table>${totals}` : "")

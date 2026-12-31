@@ -127,7 +127,19 @@ export function lockedStaffRebuild<C>(actorId: string, open: (client: C) => Lock
     const undecided = sorted(inputs.filter(i => i.pendingSeconds > 0 || i.openSessions > 0)
       .filter(i => inputs.some(o => o.personId === i.personId && o.payContractId === i.payContractId && o.sessions.length > 0))
       .map(i => JSON.stringify([i.personId, i.payContractId, period.start, period.end])));
+    // F2's planner matches claims exactly ([person, contract, start, end]), but reservation refuses any line of the
+    // person whose transfer period overlaps this one and that has no contract or the same contract
+    // (PostgresGenerationStore reserve). Such a line is shown here as that person and contract's hold, by the same
+    // rule, so the preview never reads Ready for a commit reservation would refuse. Reservation itself is unchanged.
+    const overlapping = sorted(batch.lines.flatMap(line => {
+      const c = line.calculation as { contractId?: string | null; period?: { start: string; end: string } };
+      const at = c.period ?? period;
+      return claims.some(k => k.personId === line.personId && k.period.start <= at.end && k.period.end >= at.start
+        && (k.contractId === null || k.contractId === (c.contractId ?? null)))
+        ? [JSON.stringify([line.personId, c.contractId ?? null, at.start, at.end])] : [];
+    }));
     const extra = [
+      ...overlapping.map(key => ({ key, reason: "existing_line_overlaps_period" })),
       ...sorted([...unvalued.keys()]).map(key => ({ key, reason: unvalued.get(key)! })),
       ...undecided.map(key => ({ key, reason: "undecided_hours_in_period" })),
       ...sorted(late.filter(l => !l.previous).map(l => JSON.stringify([l.personId, l.contractId, l.period.start, l.period.end]))).map(key => ({ key, reason: "late_hours_after_generation" })),
