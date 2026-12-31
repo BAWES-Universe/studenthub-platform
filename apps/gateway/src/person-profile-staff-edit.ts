@@ -1,6 +1,7 @@
 import type { SessionStore } from "@studenthub/login-contract";
 import type { PersonProfileField, PersonProfileStaffEditResult, PersonProfileStaffView, PostgresPersonProfileStore } from "@studenthub/db/profile";
-import { kuwaitDate, validatePersonSelfEditValue, PERSON_PROFILE_MINIMUM_AGE, PERSON_SELF_EDIT_FIELDS, SHU372_RULES, type PersonSelfEditInvalidReason } from "@studenthub/profile";
+import type { PostgresStaffCivilExpiryStore, StaffCivilExpiryView } from "@studenthub/db/access";
+import { kuwaitDate, validPersonBirthDate, validatePersonSelfEditValue, PERSON_PROFILE_MINIMUM_AGE, PERSON_SELF_EDIT_FIELDS, SHU372_RULES, type PersonSelfEditInvalidReason } from "@studenthub/profile";
 import type { GatewayRoute, GatewayRouteContext } from "./routes/context.js";
 import type { PeopleDirectoryPage } from "./people-directory.js";
 import { personShell, wantsHtml } from "./web-ui.js";
@@ -15,15 +16,28 @@ import { writeNotFound } from "./shell/error-pages.js";
  * person edits on their own profile, with the same rules, one field per save. Email, civil ID, bank and photos are not
  * here: email belongs to sign-in, and civil ID, bank and documents have their own pages and reviews.
  *
- * GET  /workspace/people/<person>/profile           the person's StudentHub-held values and the staff edits kept
- * POST /workspace/people/<person>/profile/<field>   one field: value, and the value the form was read at (before)
+ * GET  /workspace/people/<person>/profile              the person's StudentHub-held values and the staff edits kept
+ * POST /workspace/people/<person>/profile/<field>      one field: value, and the value the form was read at (before)
+ * POST /workspace/people/<person>/profile/civilExpiry  PD-33: the civil ID expiry (a future date, or empty to clear),
+ *                                                      at the civil ID revision the form was read at
+ *
+ * PD-33 (legacy actionJobSearchStatus, actionUpdateCandidateCivilExpiry): job search status is one of the fields, and
+ * "not looking" is refused while the person has a current or future work assignment. Email is ADAPT: it is the person's
+ * sign-in, owned by Universe, so staff don't change it here (legacy actionUpdateCandidateEmail also ended the person's
+ * sessions).
  *
  * Operator staff and admin only, through the People gate and again inside the store's transaction. Anyone else,
  * a bad id or no such person gets the unknown-path 404.
  */
 
 type Store = Pick<PostgresPersonProfileStore, "staffRead" | "staffEdit" | "readOriginChoices">;
-export interface PersonProfileStaffEditHttp { readonly sessions: Pick<SessionStore, "get">; readonly store: Store; readonly today?: () => string }
+export interface PersonProfileStaffEditHttp {
+  readonly sessions: Pick<SessionStore, "get">; readonly store: Store; readonly today?: () => string;
+  /** PD-33: the civil ID expiry; without it the page has no expiry section and the expiry form is a 404. */
+  readonly civilExpiry?: Pick<PostgresStaffCivilExpiryStore, "read" | "set">;
+}
+type NoticeField = PersonProfileField | "civilExpiry";
+const CIVIL_EXPIRY = "civilExpiry";
 
 const FIELDS: readonly PersonProfileField[] = PERSON_SELF_EDIT_FIELDS;
 const LABEL: Readonly<Record<PersonProfileField, string>> = {
@@ -43,6 +57,7 @@ const REASON: Readonly<Record<PersonSelfEditInvalidReason, string>> = {
   date: "Enter a real date.", future: "A birth date can't be in the future.", minimum_age: `The person must be at least ${PERSON_PROFILE_MINIMUM_AGE}.`,
   choice: "Pick one of the choices.", contact_unavailable: "Another person already uses that.",
 };
+const noticeLabel = (field: NoticeField) => field === CIVIL_EXPIRY ? "Civil ID expiry" : LABEL[field];
 const DONE: Readonly<Record<string, string>> = { saved: "Saved. The change is listed under Staff changes below.", unchanged: "Nothing changed: the value was already that." };
 
 const PAGE = /^\/workspace\/people\/([^/]+)\/profile$/;
@@ -96,9 +111,20 @@ function input(field: PersonProfileField, value: string | null, options: Choices
   return `<input name="value" maxlength="${rule.maxLength}" value="${esc(v)}"${rule.allowClear ? "" : " required"}${field === "phone" ? ' type="tel"' : ""}>`;
 }
 
-export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: Person, view: PersonProfileStaffView, options: Choices, notice?: { kind: "done" | "error"; text: string; field?: PersonProfileField }): string {
+function civilSection(base: string, civil: StaffCivilExpiryView | undefined): string {
+  if (!civil) return "";
+  const edits = civil.edits.map((e) => `<li>${esc(e.before ?? "None")} to ${esc(e.after ?? "None")}, by ${esc(e.editedByName ?? "Unknown")}, ${esc(when(e.editedAt))}</li>`).join("");
+  const body = civil.kind === "none"
+    ? '<p class="field-value">No civil ID is recorded for this person, so there is no expiry to set.</p>'
+    : `<p class="field-value">${esc(civil.expiry ?? "None recorded")}</p><details><summary>Change civil ID expiry</summary><form method="post" action="${esc(`${base}/profile/${CIVIL_EXPIRY}`)}">`
+      + `<input type="hidden" name="revision" value="${civil.revision}"><label>Civil ID expiry<input type="date" name="value" value="${esc(civil.expiry ?? "")}"></label>`
+      + `<p class="field-meta">A date after today, or empty to clear it. The number and its review are not changed.</p><button type="submit">Save</button></form></details>`;
+  return `<section aria-labelledby="civil-expiry"><h2 id="civil-expiry">Civil ID expiry</h2>${body}${edits ? `<ul class="civil-expiry-edits">${edits}</ul>` : ""}</section>`;
+}
+
+export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: Person, view: PersonProfileStaffView, options: Choices, notice?: { kind: "done" | "error"; text: string; field?: NoticeField }, civil?: StaffCivilExpiryView): string {
   const base = `/workspace/people/${encodeURIComponent(person.principalId)}`;
-  const banner = notice ? `<section class="notice" role="${notice.kind === "error" ? "alert" : "status"}"><p>${notice.field ? `${esc(LABEL[notice.field])}: ` : ""}${esc(notice.text)}</p></section>` : "";
+  const banner = notice ? `<section class="notice" role="${notice.kind === "error" ? "alert" : "status"}"><p>${notice.field ? `${esc(noticeLabel(notice.field))}: ` : ""}${esc(notice.text)}</p></section>` : "";
   const rows = FIELDS.map((f) => {
     const value = view.values[f];
     return `<li class="profile-card" id="field-${f}"><h3>${esc(LABEL[f])}</h3><p class="field-value">${esc(shown(f, value, options))}</p>`
@@ -110,6 +136,7 @@ export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: P
   const main = `<div class="profile-heading"><h1>Edit profile for ${esc(person.name)}</h1></div>${banner}`
     + `<p class="field-meta">These are the values StudentHub holds. A field showing none may still show an imported value on the person's page until someone saves it here or the person does.</p>`
     + `<ol class="person-profile-fields">${rows}</ol>`
+    + civilSection(base, civil)
     + `<section aria-labelledby="staff-changes"><h2 id="staff-changes">Staff changes</h2>${edits ? `<table><thead><tr><th>Field</th><th>Before</th><th>After</th><th>By</th><th>When</th></tr></thead><tbody>${edits}</tbody></table>` : '<p class="empty-contexts">No staff changes yet.</p>'}</section>`
     + `<p class="field-meta">Email is the person's sign-in and isn't changed here. Civil ID, bank details and documents have their own pages.</p><a class="text-link" href="${esc(base)}">Back to ${esc(person.name)}</a>`;
   return personShell(`Edit profile: ${person.name}`, { ...person.active, organizationName: "StudentHub" }, ctx.login!, main);
@@ -123,7 +150,7 @@ export const personProfileStaffEditRoute: GatewayRoute = { name: "person-profile
   const service = ctx.login?.staffProfileEdit, session = sessionCookie(ctx.request.headers.cookie);
   if (page) {
     const done = url.searchParams.get("done"), field = url.searchParams.get("field");
-    const queryOk = url.search === "" || (url.searchParams.size === 2 && done !== null && Object.hasOwn(DONE, done) && field !== null && isField(field));
+    const queryOk = url.search === "" || (url.searchParams.size === 2 && done !== null && Object.hasOwn(DONE, done) && field !== null && (isField(field) || (field === CIVIL_EXPIRY && service?.civilExpiry !== undefined)));
     const g = queryOk ? await gate(ctx.login?.people, service, session, decoded(page[1]!)) : { kind: "status" as const, status: 404 as const };
     if (g.kind !== "ok") return status(ctx, g.status);
     const view = await service!.store.staffRead(g.actorId, g.person.principalId);
@@ -133,8 +160,9 @@ export const personProfileStaffEditRoute: GatewayRoute = { name: "person-profile
       ctx.response.end(JSON.stringify({ person: { principalId: g.person.principalId, name: g.person.name }, ...view }));
       return true;
     }
-    const notice = done ? { kind: "done" as const, text: DONE[done]!, field: field as PersonProfileField } : undefined;
-    ctx.writeHtml(ctx.response, 200, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service!.store), notice), {}, true);
+    const notice = done ? { kind: "done" as const, text: DONE[done]!, field: field as NoticeField } : undefined;
+    const civil = await service!.civilExpiry?.read(g.actorId, g.person.principalId) ?? undefined;
+    ctx.writeHtml(ctx.response, 200, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service!.store), notice, civil), {}, true);
     return true;
   }
   // Same origin, checked before the session or the body is read.
@@ -144,9 +172,12 @@ export const personProfileStaffEditRoute: GatewayRoute = { name: "person-profile
     return true;
   }
   const principalId = decoded(post![1]!), field = post![2]!;
-  if (url.search !== "" || !isField(field)) { ctx.request.resume(); return status(ctx, 404); }
+  const civilPost = field === CIVIL_EXPIRY && service?.civilExpiry !== undefined;
+  if (url.search !== "" || (!isField(field) && !civilPost)) { ctx.request.resume(); return status(ctx, 404); }
   const g = await gate(ctx.login?.people, service, session, principalId);
   if (g.kind !== "ok") { ctx.request.resume(); return status(ctx, g.status); }
+  if (civilPost) return saveCivilExpiry(ctx, service!, g);
+  if (!isField(field)) return status(ctx, 404);
   let body: Record<string, string> | undefined;
   try { body = await readForm(ctx.request, ["value", "before", "held"], FORM_LIMIT); }
   catch (error) { if (error instanceof FormTooLarge) return refuse(ctx, service!, g, 400, field, REASON.length); throw error; }
@@ -161,6 +192,7 @@ export const personProfileStaffEditRoute: GatewayRoute = { name: "person-profile
   }
   if (result.kind === "stale") return refuse(ctx, service!, g, 409, field, "Someone changed this field meanwhile. Check the value below and try again.");
   if (result.kind === "taken") return refuse(ctx, service!, g, 409, field, REASON.contact_unavailable);
+  if (result.kind === "assigned") return refuse(ctx, service!, g, 409, field, "This person has a current or future work assignment, so they can't be set to not looking. End the assignment first.");
   if (result.kind === "invalid") return refuse(ctx, service!, g, 400, field, field === "kuwaitiMother" ? "Kuwaiti mother applies only when the nationality isn't Kuwaiti." : REASON.choice);
   return status(ctx, 404);
 } };
@@ -172,11 +204,32 @@ function status(ctx: GatewayRouteContext, code: 401 | 404 | 503): true {
 }
 
 /** The page again with a refusal: the value was invalid (400), or the field changed or the value is taken (409). */
-async function refuse(ctx: GatewayRouteContext, service: PersonProfileStaffEditHttp, g: Extract<Gate, { kind: "ok" }>, code: 400 | 409, field: PersonProfileField, message: string): Promise<true> {
+async function refuse(ctx: GatewayRouteContext, service: PersonProfileStaffEditHttp, g: Extract<Gate, { kind: "ok" }>, code: 400 | 409, field: NoticeField, message: string): Promise<true> {
   const view = await service.store.staffRead(g.actorId, g.person.principalId);
   if (!view) return status(ctx, 404);
-  ctx.writeHtml(ctx.response, code, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service.store), { kind: "error", text: message, field }), {}, true);
+  const civil = await service.civilExpiry?.read(g.actorId, g.person.principalId) ?? undefined;
+  ctx.writeHtml(ctx.response, code, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service.store), { kind: "error", text: message, field }, civil), {}, true);
   return true;
+}
+
+/** PD-33: the civil ID expiry, at the revision the form was read at. */
+async function saveCivilExpiry(ctx: GatewayRouteContext, service: PersonProfileStaffEditHttp, g: Extract<Gate, { kind: "ok" }>): Promise<true> {
+  let body: Record<string, string> | undefined;
+  try { body = await readForm(ctx.request, ["value", "revision"], 1024); }
+  catch (error) { if (error instanceof FormTooLarge) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, REASON.length); throw error; }
+  const revision = /^(0|[1-9]\d{0,8})$/.test(body?.revision ?? "") ? Number(body!.revision) : undefined;
+  if (!body || body.value === undefined || revision === undefined) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, "Open the page again and retry.");
+  if (body.value !== "" && !validPersonBirthDate(body.value)) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, REASON.date);
+  const result = await service.civilExpiry!.set(g.actorId, g.person.principalId, { expiry: body.value === "" ? null : body.value, expectedRevision: revision });
+  if (result.kind === "saved" || result.kind === "unchanged") {
+    ctx.response.writeHead(303, { location: `/workspace/people/${encodeURIComponent(g.person.principalId)}/profile?done=${result.kind}&field=${CIVIL_EXPIRY}`, "cache-control": "no-store" });
+    ctx.response.end();
+    return true;
+  }
+  if (result.kind === "not_future") return refuse(ctx, service, g, 400, CIVIL_EXPIRY, "The expiry must be after today.");
+  if (result.kind === "stale") return refuse(ctx, service, g, 409, CIVIL_EXPIRY, "The civil ID changed meanwhile. Check the expiry below and try again.");
+  if (result.kind === "no_civil_id") return refuse(ctx, service, g, 409, CIVIL_EXPIRY, "No civil ID is recorded for this person.");
+  return status(ctx, 404);
 }
 
 function sameOrigin(ctx: GatewayRouteContext): boolean {

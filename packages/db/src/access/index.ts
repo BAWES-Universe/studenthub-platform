@@ -16,5 +16,7 @@ export { emailVerifiedSql } from "./email-verification.js";
 export { PostgresPersonLifecycleStore } from "./postgres-person-lifecycle-store.js";
 export type { PersonLifecycle, PersonLifecycleStoreOptions, PersonTagInput, PersonTagRecord, PersonTagRemoveResult, PersonTagResult, PersonWarnResult, PersonWarningCorrectResult, PersonWarningInput, PersonWarningRecord } from "./postgres-person-lifecycle-store.js";
 export { PostgresPersonMergeStore } from "./postgres-person-merge-store.js";
+export { PostgresStaffCivilExpiryStore } from "./postgres-staff-civil-expiry-store.js";
+export type { StaffCivilExpiryEdit, StaffCivilExpiryResult, StaffCivilExpiryStoreOptions, StaffCivilExpiryView } from "./postgres-staff-civil-expiry-store.js";
 export type { PersonMergeLink, PersonMergeRefusal, PersonMergeResult, PersonMerges, PersonMergeStoreOptions, PersonRestoreResult } from "./postgres-person-merge-store.js";
 export { PostgresStoreDocumentViewsStore, type StoreDocumentView } from "./postgres-store-document-views-store.js";
