@@ -85,3 +85,13 @@ test("HELD_LOCKED nobody signs in as a held person, it takes no email, and the h
   // After a takeover the person signs in as themselves, on this principal.
   await pool.query("INSERT INTO external_identities (issuer, subject, person_id) VALUES ('https://issuer.invalid', $1, $2)", [randomUUID(), p]);
 });
+
+test("HELD_STRAY a principal with the held id but no held row is never adopted: the run fails and writes nothing", async () => {
+  const stray = legacyId(), other = legacyId();
+  await pool.query("INSERT INTO principals (id, display_name, email) VALUES ($1, 'Someone', $2)", [`legacy-candidate-${stray}`, `${stray}@example.invalid`]);
+  await assert.rejects(inTx((c) => PostgresLegacyHeldPeople.hold(c, "sync", [{ legacyCandidateId: other, displayName: null }, { legacyCandidateId: stray, displayName: null }])),
+    new RegExp(`principal legacy-candidate-${stray} exists without a held row`));
+  assert.equal(await PostgresLegacyHeldPeople.personFor(pool, stray), undefined, "HELD_STRAY not held");
+  assert.equal(await PostgresLegacyHeldPeople.personFor(pool, other), undefined, "HELD_STRAY the whole run rolled back");
+  assert.equal((await pool.query("SELECT email FROM principals WHERE id = $1", [`legacy-candidate-${stray}`])).rows[0]!.email, `${stray}@example.invalid`, "HELD_STRAY the principal is untouched");
+});
