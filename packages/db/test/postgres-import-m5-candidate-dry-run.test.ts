@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
+import { PostgresLegacyHeldPeople } from "@studenthub/db/access";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 import { advisoryLocks, lockTotalsRead, SHORT_LOCK_LIMITS_SQL, type TotalsReadFailure } from "./helpers/totals-read-under-lock.js";
 
@@ -271,3 +272,29 @@ test("M-5 candidate hours dry run, paused candidate: a placement the store refus
   } finally { await h.close(); }
 });
 
+
+test("M-5 candidate hours dry run, held person: a payable candidate who never signed in resolves to their held person, the hours are written for them, and a takeover keeps them", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const held = `legacy-candidate-${GHOST}`;
+  const client = await pool.connect();
+  try { await client.query("BEGIN"); await PostgresLegacyHeldPeople.hold(client, "m5cand-held", [{ legacyCandidateId: GHOST, displayName: null }]); await client.query("COMMIT"); }
+  finally { client.release(); }
+  const h = await harness(t, db, legacy);
+  try {
+    const first = await h.run();
+    assert.deepEqual([first.exit, first.receipt.status], [0, "ok"]);
+    const c = first.receipt.candidateWork!;
+    assert.deepEqual(c.candidates, { looked: 2, linked: 2, people: 2, unplaced: 0, unplacedUnlinked: 0 }, "the held candidate resolves like a linked one");
+    assert.deepEqual(c.tables.work_sessions.issues, { no_store: 1 }, "no session is left without a person");
+    const { rows } = await pool.query("SELECT s.legacy_ref, a.person_principal_id FROM work_sessions s JOIN work_assignments a ON a.id = s.assignment_id WHERE a.person_principal_id = $1", [held]);
+    assert.deepEqual(rows, [{ legacy_ref: `cwh:${H3}`, person_principal_id: held }], "the held person's hour is theirs");
+    assert.deepEqual(c.legacyTotals.gaps, { no_store: 1 }, "the held person's hours read back to their legacy candidate in the totals");
+
+    // A takeover links the held principal itself: a replay finds every row unchanged.
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, $2, $3, 'staff')", [held, GHOST, "c".repeat(64)]);
+    const replay = await h.run();
+    assert.deepEqual([replay.exit, replay.receipt.candidateWork!.tables.work_sessions.unchanged], [0, 3], "after a takeover the hours are unchanged");
+  } finally {
+    await h.close();
+  }
+});
