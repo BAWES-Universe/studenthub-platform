@@ -1,0 +1,41 @@
+# PD-31: staff edit a candidate's profile fields
+
+Legacy benchmark: `BAWES-Universe/studenthub@55119d3`, `staff/modules/v1/controllers/CandidateController.php`
+`actionUpdate` (`PATCH v1/candidates/<id>`), with the `staffUpdate` scenario in `common/models/Candidate.php`
+(26 attributes). Legacy saved the whole form at once and kept no history of a staff change.
+
+## What the platform does
+
+- `GET /workspace/people/<person>/profile` lists the 14 profile fields the person edits on their own profile (name,
+  Arabic name, objective, introduction, preferred time, gender, birth date, driving licence, job search status, phone,
+  profile handle, nationality, university, Kuwaiti mother), with the value StudentHub holds and one form per field.
+  The person page links to it ("Edit profile").
+- `POST /workspace/people/<person>/profile/<field>` saves one field. The value goes through the same rules as the
+  person's own edit (`validatePersonSelfEditValue`), and the store applies the same column rules (catalogue choices,
+  Kuwaiti mother only for a non-Kuwaiti nationality, unique phone and handle) under the same per-person lock.
+- The form carries the value it was read at. If the field changed since, nothing is written and the page says so (409).
+- Operator staff and admin only: the People gate first, then the store re-reads the caller's grants FOR SHARE inside
+  its transaction. Anyone else, the person themselves, an unknown person or an unknown field gets the unknown-path 404.
+- Every change keeps one row in `person_profile_staff_edits` (migration 0423): field, value before, value after, who
+  and when. Rows can't be changed or deleted, and go only with the person. When a Kuwaiti nationality clears the
+  Kuwaiti-mother answer, that is its own row. The page lists the newest 50.
+- On the person's own profile, a field whose latest write was a staff edit reads "Updated by StudentHub staff on
+  <date>" instead of "Updated by you on <date>", until the person writes it again.
+
+## Legacy fields not on this page
+
+| Legacy attribute | Where it is on the platform |
+| --- | --- |
+| `candidate_email` | Sign-in identity. Not editable by staff here (PD-33 records this as an ADAPT). |
+| `candidate_civil_id`, civil photos, `candidate_civil_expiry_date` | Civil ID page and review (PD-33 for the expiry). |
+| `bank_account_name`, `candidate_iban` | Bank details page (C-15). |
+| `candidate_personal_photo`, `candidate_resume` | Documents and avatar pages. |
+| `store_id`, `currency_code`, `candidate_latitude`/`longitude`, `candidate_area_uuid` | Work placements and the area page. |
+| experiences, skills, tags | Profile records and the warnings and tags page. |
+
+## Tests
+
+- `packages/db/test/postgres-person-profile-staff-edit.test.ts`: PD31_EDIT, PD31_REFUSE, PD31_STALE, PD31_RULES,
+  PD31_KEPT, PD31_SHOWN.
+- `apps/gateway/test/person-profile-staff-edit.test.ts`: PD31_PAGE, PD31_DENY, PD31_ORIGIN, PD31_SAVE, PD31_REFUSE,
+  PD31_SHOWN.

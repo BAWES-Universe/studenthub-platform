@@ -184,7 +184,8 @@ function written<T>(spec: FieldSpec, value: T, observedAt: string): AvailablePro
   });
 }
 
-type WrittenPreference = Readonly<{ value: unknown; updatedAt: string; editValue?: string }>;
+/** editedBy "staff": the latest write of this field was a staff edit (PD-31), not the person. */
+type WrittenPreference = Readonly<{ value: unknown; updatedAt: string; editValue?: string; editedBy?: "staff" }>;
 type ProfilePreferences = Readonly<{ language?: unknown; updatedAt?: string; civilId?: Readonly<{ country:"KW"|"BH"|null; maskedNumber:string|null; expiry:string|null; needsReview:boolean; updatedAt:string }>; area?: Readonly<{areaId:string|null;areaNameEn:string|null;areaNameAr:string|null;latitude:number|null;longitude:number|null;updatedAt:string}> } & Partial<Record<"displayName" | "arabicName" | "objective" | "intro" | "preferredTime" | "gender" | "birthDate" | "drivingLicence" | "jobSearchStatus" | "phone" | "handle" | "nationality" | "university" | "kuwaitiMother", WrittenPreference>>>;
 
 function applyPreferences(profile: OwnProfileProjection, preferences: ProfilePreferences | null): OwnProfileProjection {
@@ -272,6 +273,14 @@ function applyPreferences(profile: OwnProfileProjection, preferences: ProfilePre
   // field has been written. Nobody wrote these derived fields themselves.
   for (const name of ["isProfileCompleted", "pendingFields"] as const) {
     fields[name] = unavailable(PROFILE_FIELD_SPECS[name], "", "not_recorded") as never;
+  }
+  // PD-31: a field whose latest write was a staff edit says so, rather than "updated by you".
+  for (const name of ["displayName", "arabicName", "objective", "intro", "preferredTime", "gender", "birthDate", "drivingLicence", "jobSearchStatus", "nationality", "university", "kuwaitiMother", "phone", "handle"] as const) {
+    if ((preferences as Record<string, WrittenPreference | undefined>)[name]?.editedBy !== "staff") continue;
+    for (const key of name === "birthDate" ? ["birthDate", "age"] as const : [name] as const) {
+      const field = (fields as Record<string, { freshness: FieldFreshness } | undefined>)[key];
+      if (field?.freshness.kind === "written_by_person") (fields as Record<string, unknown>)[key] = Object.freeze({ ...field, freshness: Object.freeze({ ...field.freshness, editedBy: "staff" as const }) });
+    }
   }
   return Object.freeze({ ...profile, fields: Object.freeze(fields) });
 }

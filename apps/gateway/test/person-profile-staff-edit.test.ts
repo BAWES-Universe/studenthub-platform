@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import type { PeopleDirectoryRow, PeopleDirectoryStore } from "@studenthub/profile";
+import type { PersonProfileField, PersonProfileStaffView } from "@studenthub/db/profile";
+import { createPrincipal, InMemoryAuthzStore } from "@studenthub/contracts";
+import { OwnProfileRepository } from "@studenthub/profile";
+import { createPeopleDirectory } from "../src/people-directory.js";
+import { profileDocument, type BrowserLoginApplication } from "../src/web-ui.js";
+import type { PersonProfileStaffEditHttp } from "../src/person-profile-staff-edit.js";
+import { hasOperatorStaffGrant } from "../src/wiring/profile.js";
+import { REAL_PROFILE_ORIGIN, REAL_PROFILE_OTHER_PERSON, REAL_PROFILE_OTHER_SESSION, REAL_PROFILE_PERSON, startRealProfileServer } from "./helpers/real-profile-server.js";
+
+// PD-31: staff edit a person's profile fields from the person page (legacy CandidateController actionUpdate, staffUpdate).
+const person: PeopleDirectoryRow = { principalId: REAL_PROFILE_OTHER_PERSON, name: "Other <Person>", universeName: null, arabicName: null, workStatus: null,
+  nationality: null, detailsMissing: 0, civilState: "recorded", imported: false, employeeId: null, phoneLast4: null };
+const base = `/workspace/people/${REAL_PROFILE_OTHER_PERSON}`, page = `${base}/profile`;
+const COUNTRY = "45555555-5555-4555-8555-555555555555";
+const FIELDS: readonly PersonProfileField[] = ["displayName", "arabicName", "objective", "intro", "preferredTime", "gender", "birthDate", "drivingLicence", "jobSearchStatus", "phone", "handle", "nationality", "university", "kuwaitiMother"];
+
+type Call = readonly [string, ...unknown[]];
+
+async function setup(t: TestContext, options: { staff?: boolean } = {}) {
+  const calls: Call[] = [];
+  const values = Object.fromEntries(FIELDS.map((f) => [f, null])) as Record<PersonProfileField, string | null>;
+  values.displayName = "Other <Person>"; values.nationality = COUNTRY;
+  const edits: PersonProfileStaffView["edits"][number][] = [{ field: "displayName", before: null, after: "Other <Person>", editedByName: "Staff \"One\"", editedAt: "2026-12-20T06:30:00.000Z" }];
+  let authzRef: { listGrantsForPrincipal(id: string): Promise<readonly { role: string; scope: string; orgId: string }[]> } | undefined;
+  const allowed = async (actor: string, principal: string) => principal === REAL_PROFILE_OTHER_PERSON && hasOperatorStaffGrant(await authzRef!.listGrantsForPrincipal(actor));
+  const store: PersonProfileStaffEditHttp["store"] = {
+    async staffRead(actor, principal) { calls.push(["read", actor, principal]); return await allowed(actor, principal) ? { values: { ...values }, edits: [...edits] } : null; },
+    async staffEdit(actor, principal, input) {
+      calls.push(["edit", actor, principal, input]);
+      if (!await allowed(actor, principal)) return { kind: "not_found" };
+      if (values[input.field] !== input.expectedBefore) return { kind: "stale" };
+      const after = input.value === "" ? null : input.value;
+      if (after === values[input.field]) return { kind: "unchanged" };
+      if (input.field === "phone" && input.value === "+96599999999") return { kind: "taken" };
+      edits.unshift({ field: input.field, before: values[input.field], after, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
+      values[input.field] = after;
+      return { kind: "saved" };
+    },
+    async readOriginChoices() { return Object.freeze({ countries: Object.freeze([{ id: COUNTRY, name: "Bahrain", code: "BH" }]), universities: Object.freeze([]) }); },
+  };
+  const people: PeopleDirectoryStore = { async page() { return { rows: [person], total: 1 }; }, async person(id: string) { return id === person.principalId ? person : null; } };
+  const server = await startRealProfileServer(t, {
+    extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), staffProfileEdit: { sessions: services.sessions, store, today: () => "2026-12-31" } } as never; },
+  });
+  if (options.staff !== false) await server.authz.grantMany(REAL_PROFILE_PERSON, [{ orgId: "root", role: "staff", scope: "subtree" }]);
+  return { server, calls, values, edits };
+}
+type Rig = Awaited<ReturnType<typeof setup>>;
+const unknownPath = async (x: Rig) => (await x.server.get("/no-such-page")).text();
+const post = (x: Rig, path: string, body: Record<string, string> | string, headers: Record<string, string> = {}, session?: string) => fetch(`${x.server.url}${path}`, { method: "POST", redirect: "manual",
+  body: typeof body === "string" ? body : new URLSearchParams(body).toString(),
+  headers: { accept: "text/html", cookie: x.server.cookie(session), origin: REAL_PROFILE_ORIGIN, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded", ...headers } });
+const writes = (x: Rig) => x.calls.filter((c) => c[0] !== "read");
+
+test("PD31_PAGE staff see every field, its held value and a form carrying the value read, and the staff changes", async (t) => {
+  const x = await setup(t);
+  const response = await x.server.get(page);
+  const html = await response.text();
+  assert.equal(response.status, 200, "PD31_PAGE staff page is 200");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.match(html, /<h1>Edit profile for Other &lt;Person&gt;<\/h1>/, "PD31_PAGE heading names the person, escaped");
+  for (const f of FIELDS) assert.ok(html.includes(`<form method="post" action="${base}/profile/${f}">`), `PD31_PAGE a form for ${f}`);
+  assert.ok(html.includes(`<input type="hidden" name="before" value="Other &lt;Person&gt;"><input type="hidden" name="held" value="yes">`), "PD31_PAGE the form carries the value read");
+  assert.ok(html.includes(`<form method="post" action="${base}/profile/phone"><input type="hidden" name="before" value=""><input type="hidden" name="held" value="no">`), "PD31_PAGE no held value");
+  assert.ok(html.includes('<p class="field-value">Bahrain</p>'), "PD31_PAGE a catalogue choice shows its name");
+  assert.ok(html.includes(`<option value="${COUNTRY}" selected>Bahrain</option>`), "PD31_PAGE the held choice is selected");
+  assert.ok(html.includes('<p class="field-value">None held on StudentHub</p>'), "PD31_PAGE an empty field says so");
+  assert.ok(html.includes("<td>Name</td><td>None held on StudentHub</td><td>Other &lt;Person&gt;</td><td>Staff &quot;One&quot;</td><td>20 Dec 2026, 09:30 Kuwait time</td>"), "PD31_PAGE a staff change with who and when, escaped");
+  assert.match(html, /Email is the person's sign-in and isn't changed here\./, "PD31_PAGE says email is not edited here");
+  assert.deepEqual(x.calls, [["read", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON]], "PD31_PAGE one store read as the session's person");
+  const json = await (await fetch(x.server.url + page, { headers: { accept: "application/json", cookie: x.server.cookie() } })).json() as { person: unknown; values: Record<string, unknown>; edits: unknown[] };
+  assert.deepEqual(json.person, { principalId: REAL_PROFILE_OTHER_PERSON, name: "Other <Person>" }, "PD31_PAGE JSON person");
+  assert.equal(json.values.nationality, COUNTRY); assert.equal(json.edits.length, 1);
+  const detail = await (await x.server.get(base)).text();
+  assert.ok(detail.includes(`<a class="text-link" href="${page}">Edit profile</a>`), "PD31_PAGE the person page links here");
+});
+
+test("PD31_DENY non-staff, the person, no session, a bad id, an unknown field or a stray query get nothing and change nothing", async (t) => {
+  const x = await setup(t, { staff: false });
+  const unknown = await unknownPath(x);
+  for (const path of [page, "/workspace/people/nobody/profile", "/workspace/people/%E0/profile"]) {
+    const response = await x.server.get(path);
+    assert.equal(response.status, 404, `PD31_DENY ${path} is 404`);
+    assert.equal(await response.text(), unknown, `PD31_DENY ${path} is the unknown-path page`);
+  }
+  const response = await post(x, `${base}/profile/displayName`, { value: "Noor Al-Sabah", before: "", held: "no" });
+  assert.equal(response.status, 404, "PD31_DENY non-staff POST is 404");
+  assert.deepEqual(x.calls, [], "PD31_DENY no store call for a non-staff caller");
+
+  const staff = await setup(t);
+  assert.equal((await staff.server.get(page, REAL_PROFILE_OTHER_SESSION)).status, 404, "PD31_DENY the person themselves get the 404");
+  assert.equal((await fetch(staff.server.url + page, { headers: { accept: "text/html" }, redirect: "manual" })).status, 401, "PD31_DENY no session is 401");
+  for (const query of ["?x=1", "?done=saved", "?done=nope&field=phone", "?done=saved&field=email", "?done=saved&field=phone&x=1"]) assert.equal((await staff.server.get(page + query)).status, 404, `PD31_DENY query ${query} is 404`);
+  assert.equal((await staff.server.get(`${page}?done=saved&field=phone`)).status, 200, "PD31_DENY a known notice is allowed");
+  for (const field of ["email", "civilId", "iban", "constructor"]) assert.equal((await post(staff, `${base}/profile/${field}`, { value: "x", before: "", held: "no" })).status, 404, `PD31_DENY ${field} is not editable here`);
+  assert.equal((await post(staff, `${base}/profile/phone?x=1`, { value: "", before: "", held: "no" })).status, 404, "PD31_DENY POST query is 404");
+  assert.equal((await post(staff, `${base}/profile/phone`, { value: "+96550000000", before: "", held: "no" }, {}, REAL_PROFILE_OTHER_SESSION)).status, 404, "PD31_DENY the person cannot use the staff form");
+  assert.deepEqual(writes(staff), [], "PD31_DENY no write reached the store");
+});
+
+test("PD31_ORIGIN a form from another site is refused before the session or body is read", async (t) => {
+  const x = await setup(t);
+  for (const headers of [{ origin: "https://evil.invalid" }, { "sec-fetch-site": "cross-site" }, { origin: "" }] as Record<string, string>[]) {
+    const response = await post(x, `${base}/profile/phone`, { value: "+96550000000", before: "", held: "no" }, headers);
+    assert.equal(response.status, 403, `PD31_ORIGIN ${JSON.stringify(headers)} is 403`);
+    assert.match(await response.text(), /must be sent from StudentHub itself/);
+  }
+  assert.deepEqual(x.calls, [], "PD31_ORIGIN nothing reached the store");
+});
+
+test("PD31_SAVE a valid value is normalized with the person's own rules and saved as the session's person", async (t) => {
+  const x = await setup(t);
+  const response = await post(x, `${base}/profile/phone`, { value: "5000 0000", before: "", held: "no" });
+  assert.equal(response.status, 303, "PD31_SAVE 303");
+  assert.equal(response.headers.get("location"), `${page}?done=saved&field=phone`);
+  assert.deepEqual(writes(x), [["edit", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, { field: "phone", value: "+96550000000", expectedBefore: null }]], "PD31_SAVE the phone in its stored form");
+  const after = await (await x.server.get(`${page}?done=saved&field=phone`)).text();
+  assert.match(after, /Phone: Saved\. The change is listed under Staff changes below\./, "PD31_SAVE the notice names the field");
+  assert.ok(after.includes("<td>Phone</td><td>None held on StudentHub</td><td>+96550000000</td><td>Me</td>"), "PD31_SAVE the change is listed");
+  const same = await post(x, `${base}/profile/phone`, { value: "+96550000000", before: "+96550000000", held: "yes" });
+  assert.equal(same.headers.get("location"), `${page}?done=unchanged&field=phone`, "PD31_SAVE the same value is unchanged");
+  const cleared = await post(x, `${base}/profile/phone`, { value: "", before: "+96550000000", held: "yes" });
+  assert.equal(cleared.status, 303, "PD31_SAVE a clear where the field allows it");
+  assert.equal(x.values.phone, null);
+});
+
+test("PD31_REFUSE invalid values, a stale form, a taken phone and a malformed form change nothing and say why", async (t) => {
+  const x = await setup(t);
+  const cases: [PersonProfileField, string, number, RegExp][] = [
+    ["displayName", "Noor", 400, /Name: Enter a first and last name, letters only\./],
+    ["displayName", "", 400, /Name: This field can&#39;t be left empty\./],
+    ["birthDate", "2030-01-01", 400, /Birth date: A birth date can&#39;t be in the future\./],
+    ["birthDate", "2015-01-01", 400, /Birth date: The person must be at least 16\./],
+    ["gender", "Male", 400, /Gender: Pick one of the choices\./],
+    ["arabicName", "Noor Al-Sabah", 400, /Arabic name: Enter the name in Arabic letters\./],
+  ];
+  for (const [field, value, code, message] of cases) {
+    const response = await post(x, `${base}/profile/${field}`, { value, before: "", held: "no" });
+    assert.equal(response.status, code, `PD31_REFUSE ${field}=${value} is ${code}`);
+    assert.match(await response.text(), message, `PD31_REFUSE ${field}=${value} says why`);
+  }
+  assert.deepEqual(writes(x), [], "PD31_REFUSE nothing invalid reached the store");
+  const stale = await post(x, `${base}/profile/displayName`, { value: "Noor Al-Sabah", before: "Someone Else", held: "yes" });
+  assert.equal(stale.status, 409, "PD31_REFUSE a stale form is 409");
+  assert.match(await stale.text(), /Someone changed this field meanwhile\./);
+  const taken = await post(x, `${base}/profile/phone`, { value: "+96599999999", before: "", held: "no" });
+  assert.equal(taken.status, 409, "PD31_REFUSE a taken phone is 409");
+  assert.match(await taken.text(), /Another person already uses that\./);
+  for (const body of ["value=x", "value=x&before=&held=maybe", "value=x&before=&held=no&extra=1", "value=a&value=b&before=&held=no"]) {
+    assert.equal((await post(x, `${base}/profile/objective`, body)).status, 400, `PD31_REFUSE malformed form ${body} is 400`);
+  }
+  assert.equal(x.values.displayName, "Other <Person>", "PD31_REFUSE the name is unchanged");
+  assert.equal(x.values.phone, null, "PD31_REFUSE the phone is unchanged");
+});
+
+test("PD31_SHOWN the person's own profile says a staff-edited field was updated by StudentHub staff, and their own writes by them", async () => {
+  const P = "pd31-person";
+  const preferences = { async readOwnPreferences() { return Object.freeze({
+    preferredTime: Object.freeze({ value: "Evenings", updatedAt: "2026-12-30T08:00:00.000Z", editedBy: "staff" as const }),
+    objective: Object.freeze({ value: "Retail work", updatedAt: "2026-12-30T08:00:00.000Z" }),
+  }); } };
+  const profiles = new OwnProfileRepository({ principals: new InMemoryAuthzStore({ principals: [createPrincipal({ id: P, pbuuids: [] })] }), source: { resolveLink: async () => ({ kind: "unconfigured" as const }), readCandidate: async () => undefined }, preferences: preferences as never, today: () => "2026-12-31" });
+  const found = await profiles.readOwn({ requesterPrincipalId: P, targetPersonId: P });
+  assert.equal(found.kind, "found");
+  if (found.kind !== "found") return;
+  assert.equal((found.profile.fields.preferredTime.freshness as { editedBy?: string }).editedBy, "staff");
+  assert.equal((found.profile.fields.objective.freshness as { editedBy?: string }).editedBy, undefined);
+  const html = (await profileDocument({ status: 200, body: found.profile }, {} as BrowserLoginApplication)).html;
+  const sources = /<details class="p-provenance">[\s\S]*?<\/details>/.exec(html)?.[0] ?? "";
+  assert.match(sources, /<dt>[^<]*<\/dt><dd>Updated by StudentHub staff on [^<]+<\/dd>/, "PD31_SHOWN the staff-edited field");
+  assert.match(sources, /<dd>Updated by you on [^<]+<\/dd>/, "PD31_SHOWN the person's own write");
+});

@@ -1,0 +1,185 @@
+import type { SessionStore } from "@studenthub/login-contract";
+import type { PersonProfileField, PersonProfileStaffEditResult, PersonProfileStaffView, PostgresPersonProfileStore } from "@studenthub/db/profile";
+import { kuwaitDate, validatePersonSelfEditValue, PERSON_PROFILE_MINIMUM_AGE, PERSON_SELF_EDIT_FIELDS, SHU372_RULES, type PersonSelfEditInvalidReason } from "@studenthub/profile";
+import type { GatewayRoute, GatewayRouteContext } from "./routes/context.js";
+import type { PeopleDirectoryPage } from "./people-directory.js";
+import { personShell, wantsHtml } from "./web-ui.js";
+import { FormTooLarge, readForm } from "./work/pages.js";
+import { writeNotFound } from "./shell/error-pages.js";
+
+/**
+ * PD-31: staff update a candidate's profile fields.
+ *
+ * Legacy benchmark, BAWES-Universe/studenthub@55119d3: staff/modules/v1/controllers/CandidateController.php actionUpdate
+ * (PATCH v1/candidates/<id>, the staffUpdate scenario of common/models/Candidate.php). Staff edit the same fields the
+ * person edits on their own profile, with the same rules, one field per save. Email, civil ID, bank and photos are not
+ * here: email belongs to sign-in, and civil ID, bank and documents have their own pages and reviews.
+ *
+ * GET  /workspace/people/<person>/profile           the person's StudentHub-held values and the staff edits kept
+ * POST /workspace/people/<person>/profile/<field>   one field: value, and the value the form was read at (before)
+ *
+ * Operator staff and admin only, through the People gate and again inside the store's transaction. Anyone else,
+ * a bad id or no such person gets the unknown-path 404.
+ */
+
+type Store = Pick<PostgresPersonProfileStore, "staffRead" | "staffEdit" | "readOriginChoices">;
+export interface PersonProfileStaffEditHttp { readonly sessions: Pick<SessionStore, "get">; readonly store: Store; readonly today?: () => string }
+
+const FIELDS: readonly PersonProfileField[] = PERSON_SELF_EDIT_FIELDS;
+const LABEL: Readonly<Record<PersonProfileField, string>> = {
+  displayName: "Name", arabicName: "Arabic name", objective: "Objective", intro: "Introduction", preferredTime: "Preferred working time",
+  gender: "Gender", birthDate: "Birth date", drivingLicence: "Driving licence", jobSearchStatus: "Job search status", phone: "Phone",
+  handle: "Profile handle", nationality: "Nationality", university: "University", kuwaitiMother: "Kuwaiti mother",
+};
+const CHOICES: Partial<Readonly<Record<PersonProfileField, readonly (readonly [string, string])[]>>> = {
+  gender: [["male", "Male"], ["female", "Female"], ["other", "Other"]],
+  drivingLicence: [["true", "Has a driving licence"], ["false", "No driving licence"]],
+  jobSearchStatus: [["active", "Looking for work"], ["open_to_offers", "Open to offers"], ["not_looking", "Not looking"]],
+  kuwaitiMother: [["true", "Yes"], ["false", "No"]],
+};
+const REASON: Readonly<Record<PersonSelfEditInvalidReason, string>> = {
+  required: "This field can't be left empty.", length: "That is too long.", name: "Enter a first and last name, letters only.",
+  arabic_name: "Enter the name in Arabic letters.", spacing: "Remove the extra spaces.", characters: "That value has characters this field doesn't take.",
+  date: "Enter a real date.", future: "A birth date can't be in the future.", minimum_age: `The person must be at least ${PERSON_PROFILE_MINIMUM_AGE}.`,
+  choice: "Pick one of the choices.", contact_unavailable: "Another person already uses that.",
+};
+const DONE: Readonly<Record<string, string>> = { saved: "Saved. The change is listed under Staff changes below.", unchanged: "Nothing changed: the value was already that." };
+
+const PAGE = /^\/workspace\/people\/([^/]+)\/profile$/;
+const SAVE = /^\/workspace\/people\/([^/]+)\/profile\/([A-Za-z]+)$/;
+/** The longest value (intro) plus its before value, each character up to 12 bytes form encoded. */
+const FORM_LIMIT = SHU372_RULES.intro.maxLength * 2 * 12 + 1024;
+
+const decoded = (segment: string) => { try { return decodeURIComponent(segment); } catch { return undefined; } };
+const esc = (value: string) => value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+const when = (iso: string) => `${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kuwait" }).format(new Date(iso))} Kuwait time`;
+const sessionCookie = (value: string | undefined) => value?.split(";").map((x) => x.trim()).find((x) => x.startsWith("__Host-studenthub_session="))?.slice(26);
+const isField = (value: string): value is PersonProfileField => (FIELDS as readonly string[]).includes(value);
+
+type Person = { principalId: string; name: string; active: { orgId: string; role: "staff" | "admin" } };
+type Gate = { kind: "ok"; person: Person; actorId: string } | { kind: "status"; status: 401 | 404 | 503 };
+type Choices = { countries: readonly { id: string; label: string }[]; universities: readonly { id: string; label: string }[] };
+
+async function gate(people: PeopleDirectoryPage | undefined, service: PersonProfileStaffEditHttp | undefined, session: string | undefined, principalId: string | undefined): Promise<Gate> {
+  if (!service || !people?.person || principalId === undefined) return { kind: "status", status: 404 };
+  const result = await people.person(session, principalId);
+  if (result.status !== 200) return { kind: "status", status: result.status };
+  const actor = session ? await service.sessions.get(session) : undefined;
+  if (!actor) return { kind: "status", status: 401 };
+  const { person, active } = result.body;
+  return { kind: "ok", actorId: actor.personId, person: { principalId: person.principalId, name: person.name ?? person.universeName ?? "Unnamed", active } };
+}
+
+async function choices(store: Store): Promise<Choices> {
+  const read = await store.readOriginChoices();
+  return { countries: read.countries.map((c) => ({ id: c.id, label: c.name })), universities: read.universities.map((u) => ({ id: u.id, label: u.name })) };
+}
+
+function shown(field: PersonProfileField, value: string | null, options: Choices): string {
+  if (value === null) return "None held on StudentHub";
+  const fixed = CHOICES[field]?.find(([v]) => v === value)?.[1];
+  if (fixed) return fixed;
+  if (field === "nationality") return options.countries.find((c) => c.id === value)?.label ?? value;
+  if (field === "university") return options.universities.find((u) => u.id === value)?.label ?? value;
+  return value;
+}
+
+function input(field: PersonProfileField, value: string | null, options: Choices): string {
+  const v = value ?? "", rule = SHU372_RULES[field];
+  const select = (list: readonly (readonly [string, string])[]) => `<select name="value">${rule.allowClear || value === null ? `<option value=""${v === "" ? " selected" : ""}>${rule.allowClear ? "None" : "Choose"}</option>` : ""}`
+    + list.map(([id, label]) => `<option value="${esc(id)}"${id === v ? " selected" : ""}>${esc(label)}</option>`).join("") + "</select>";
+  if (CHOICES[field]) return select(CHOICES[field]!);
+  if (field === "nationality") return select(options.countries.map((c) => [c.id, c.label] as const));
+  if (field === "university") return select(options.universities.map((u) => [u.id, u.label] as const));
+  if (field === "birthDate") return `<input type="date" name="value" value="${esc(v)}"${rule.allowClear ? "" : " required"}>`;
+  if (field === "intro") return `<textarea name="value" maxlength="${rule.maxLength}">${esc(v)}</textarea>`;
+  return `<input name="value" maxlength="${rule.maxLength}" value="${esc(v)}"${rule.allowClear ? "" : " required"}${field === "phone" ? ' type="tel"' : ""}>`;
+}
+
+export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: Person, view: PersonProfileStaffView, options: Choices, notice?: { kind: "done" | "error"; text: string; field?: PersonProfileField }): string {
+  const base = `/workspace/people/${encodeURIComponent(person.principalId)}`;
+  const banner = notice ? `<section class="notice" role="${notice.kind === "error" ? "alert" : "status"}"><p>${notice.field ? `${esc(LABEL[notice.field])}: ` : ""}${esc(notice.text)}</p></section>` : "";
+  const rows = FIELDS.map((f) => {
+    const value = view.values[f];
+    return `<li class="profile-card" id="field-${f}"><h3>${esc(LABEL[f])}</h3><p class="field-value">${esc(shown(f, value, options))}</p>`
+      + `<details><summary>Change ${esc(LABEL[f].toLowerCase())}</summary><form method="post" action="${esc(`${base}/profile/${f}`)}">`
+      + `<input type="hidden" name="before" value="${esc(value ?? "")}"><input type="hidden" name="held" value="${value === null ? "no" : "yes"}">`
+      + `<label>${esc(LABEL[f])}${input(f, value, options)}</label><button type="submit">Save</button></form></details></li>`;
+  }).join("");
+  const edits = view.edits.map((e) => `<tr><td>${esc(LABEL[e.field] ?? e.field)}</td><td>${esc(shown(e.field, e.before, options))}</td><td>${esc(shown(e.field, e.after, options))}</td><td>${esc(e.editedByName ?? "Unknown")}</td><td>${esc(when(e.editedAt))}</td></tr>`).join("");
+  const main = `<div class="profile-heading"><h1>Edit profile for ${esc(person.name)}</h1></div>${banner}`
+    + `<p class="field-meta">These are the values StudentHub holds. A field showing none may still show an imported value on the person's page until someone saves it here or the person does.</p>`
+    + `<ol class="person-profile-fields">${rows}</ol>`
+    + `<section aria-labelledby="staff-changes"><h2 id="staff-changes">Staff changes</h2>${edits ? `<table><thead><tr><th>Field</th><th>Before</th><th>After</th><th>By</th><th>When</th></tr></thead><tbody>${edits}</tbody></table>` : '<p class="empty-contexts">No staff changes yet.</p>'}</section>`
+    + `<p class="field-meta">Email is the person's sign-in and isn't changed here. Civil ID, bank details and documents have their own pages.</p><a class="text-link" href="${esc(base)}">Back to ${esc(person.name)}</a>`;
+  return personShell(`Edit profile: ${person.name}`, { ...person.active, organizationName: "StudentHub" }, ctx.login!, main);
+}
+
+export const personProfileStaffEditRoute: GatewayRoute = { name: "person-profile-staff-edit", handle: async (ctx) => {
+  const method = ctx.request.method, url = new URL(ctx.request.url ?? "/", "http://gateway.invalid"), path = url.pathname;
+  const page = method === "GET" || method === "HEAD" ? PAGE.exec(path) : null;
+  const post = method === "POST" ? SAVE.exec(path) : null;
+  if (!page && !post) return false;
+  const service = ctx.login?.staffProfileEdit, session = sessionCookie(ctx.request.headers.cookie);
+  if (page) {
+    const done = url.searchParams.get("done"), field = url.searchParams.get("field");
+    const queryOk = url.search === "" || (url.searchParams.size === 2 && done !== null && Object.hasOwn(DONE, done) && field !== null && isField(field));
+    const g = queryOk ? await gate(ctx.login?.people, service, session, decoded(page[1]!)) : { kind: "status" as const, status: 404 as const };
+    if (g.kind !== "ok") return status(ctx, g.status);
+    const view = await service!.store.staffRead(g.actorId, g.person.principalId);
+    if (!view) return status(ctx, 404);
+    if (!wantsHtml(ctx.request.headers.accept)) {
+      ctx.response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
+      ctx.response.end(JSON.stringify({ person: { principalId: g.person.principalId, name: g.person.name }, ...view }));
+      return true;
+    }
+    const notice = done ? { kind: "done" as const, text: DONE[done]!, field: field as PersonProfileField } : undefined;
+    ctx.writeHtml(ctx.response, 200, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service!.store), notice), {}, true);
+    return true;
+  }
+  // Same origin, checked before the session or the body is read.
+  if (!sameOrigin(ctx)) {
+    ctx.request.resume();
+    ctx.writeHtml(ctx.response, 403, ctx.pageDocument("Edit profile", "<main id=\"main\"><h1>Edit profile</h1><p>This form must be sent from StudentHub itself.</p></main>"));
+    return true;
+  }
+  const principalId = decoded(post![1]!), field = post![2]!;
+  if (url.search !== "" || !isField(field)) { ctx.request.resume(); return status(ctx, 404); }
+  const g = await gate(ctx.login?.people, service, session, principalId);
+  if (g.kind !== "ok") { ctx.request.resume(); return status(ctx, g.status); }
+  let body: Record<string, string> | undefined;
+  try { body = await readForm(ctx.request, ["value", "before", "held"], FORM_LIMIT); }
+  catch (error) { if (error instanceof FormTooLarge) return refuse(ctx, service!, g, 400, field, REASON.length); throw error; }
+  if (!body || body.value === undefined || body.before === undefined || (body.held !== "yes" && body.held !== "no")) return refuse(ctx, service!, g, 400, field, "Open the page again and retry.");
+  const checked = validatePersonSelfEditValue(field, body.value, service!.today?.() ?? kuwaitDate(new Date()));
+  if (!checked.ok) return refuse(ctx, service!, g, 400, field, REASON[checked.reason]);
+  const result: PersonProfileStaffEditResult = await service!.store.staffEdit(g.actorId, g.person.principalId, { field, value: checked.value, expectedBefore: body.held === "yes" ? body.before : null });
+  if (result.kind === "saved" || result.kind === "unchanged") {
+    ctx.response.writeHead(303, { location: `/workspace/people/${encodeURIComponent(g.person.principalId)}/profile?done=${result.kind}&field=${field}`, "cache-control": "no-store" });
+    ctx.response.end();
+    return true;
+  }
+  if (result.kind === "stale") return refuse(ctx, service!, g, 409, field, "Someone changed this field meanwhile. Check the value below and try again.");
+  if (result.kind === "taken") return refuse(ctx, service!, g, 409, field, REASON.contact_unavailable);
+  if (result.kind === "invalid") return refuse(ctx, service!, g, 400, field, field === "kuwaitiMother" ? "Kuwaiti mother applies only when the nationality isn't Kuwaiti." : REASON.choice);
+  return status(ctx, 404);
+} };
+
+function status(ctx: GatewayRouteContext, code: 401 | 404 | 503): true {
+  if (code === 404) writeNotFound(ctx.request, ctx.response);
+  else ctx.writeHtml(ctx.response, code, ctx.renderError(code, ctx.login), {}, true);
+  return true;
+}
+
+/** The page again with a refusal: the value was invalid (400), or the field changed or the value is taken (409). */
+async function refuse(ctx: GatewayRouteContext, service: PersonProfileStaffEditHttp, g: Extract<Gate, { kind: "ok" }>, code: 400 | 409, field: PersonProfileField, message: string): Promise<true> {
+  const view = await service.store.staffRead(g.actorId, g.person.principalId);
+  if (!view) return status(ctx, 404);
+  ctx.writeHtml(ctx.response, code, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service.store), { kind: "error", text: message, field }), {}, true);
+  return true;
+}
+
+function sameOrigin(ctx: GatewayRouteContext): boolean {
+  const origin = ctx.login?.web?.origin;
+  return Boolean(origin) && ctx.request.headers.origin === origin && ctx.request.headers["sec-fetch-site"] !== "cross-site";
+}

@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import pg from "pg";
 import { browserBaselineDigest, browserChangeSetDigest, browserFirstWriteExpired, BROWSER_WRITE_VERSION, type BrowserBaseline, type BrowserWriteAPI, type BrowserWriteBinding, type BrowserWriteToken, type BrowserWriteOutcome, type BrowserReceiptStatus, type createBrowserWriteTokens } from "@studenthub/safe-write-contract";
 import type { CommitInput, CommitOutcome, Receipt, SafeWriteStore } from "@studenthub/safe-write-contract";
@@ -59,11 +59,25 @@ class BrowserRefusal extends Error {
   constructor(readonly status: "not_authorized" | "state_changed" | "expired") { super(status); }
 }
 
+type StaffGrant = { readonly org_id: string; readonly role: string; readonly scope: string };
+/** PD-31: one field as staff see it, and the staff edits kept for the person (migration 0423). */
+export interface PersonProfileStaffView {
+  readonly values: Readonly<Record<PersonProfileField, string | null>>;
+  readonly edits: readonly { readonly field: PersonProfileField; readonly before: string | null; readonly after: string | null; readonly editedByName: string | null; readonly editedAt: string }[];
+}
+export type PersonProfileStaffEditResult =
+  | { readonly kind: "saved" } | { readonly kind: "unchanged" } | { readonly kind: "stale" }
+  | { readonly kind: "taken" } | { readonly kind: "invalid" } | { readonly kind: "not_found" };
+
 export class PostgresPersonProfileStore {
+  /** PD-31: how many staff edits the staff page lists, newest first. */
+  static readonly STAFF_EDITS_SHOWN = 50;
   readonly #pool: pg.Pool;
   readonly #ownsPool: boolean;
-  constructor(options: { readonly connectionString?: string; readonly pool?: pg.Pool } = {}) {
+  readonly #staffDecision?: (grants: readonly StaffGrant[]) => boolean;
+  constructor(options: { readonly connectionString?: string; readonly pool?: pg.Pool; readonly staffDecision?: (grants: readonly StaffGrant[]) => boolean } = {}) {
     this.#ownsPool = !options.pool;
+    this.#staffDecision = options.staffDecision;
     this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl() });
   }
   async close() { if (this.#ownsPool) await this.#pool.end(); }
@@ -121,6 +135,7 @@ export class PostgresPersonProfileStore {
               ,pp.nationality_id::text, pp.nationality_id_written_at, nationality.name AS nationality_name
               ,pp.university_id::text, pp.university_id_written_at, university.name AS university_name
               ,pp.kuwaiti_mother::text, pp.kuwaiti_mother_written_at
+              ,${PERSON_PROFILE_FIELDS.map((f) => `EXISTS (SELECT 1 FROM person_profile_staff_edits e WHERE e.principal_id=p.id AND e.field='${f}' AND e.edited_at >= pp.${COLUMNS[f]}_written_at) AS "staff_${f}"`).join("\n              ,")}
          FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id=p.id
          LEFT JOIN catalogue_items nationality ON nationality.id=pp.nationality_id AND nationality.catalogue_type='country'
          LEFT JOIN catalogue_items university ON university.id=pp.university_id AND university.catalogue_type='university'
@@ -130,7 +145,7 @@ export class PostgresPersonProfileStore {
     const result: Record<string, unknown> = {};
     for (const [field, column] of Object.entries(COLUMNS)) {
       const at = row[`${column}_written_at`];
-      if (at instanceof Date) result[field] = Object.freeze({ value: field === "nationality" ? row.nationality_name : field === "university" ? row.university_name : row[column], updatedAt: at.toISOString(), ...((field === "nationality" || field === "university") && row[column] !== null ? { editValue: row[column] } : {}) });
+      if (at instanceof Date) result[field] = Object.freeze({ value: field === "nationality" ? row.nationality_name : field === "university" ? row.university_name : row[column], updatedAt: at.toISOString(), ...((field === "nationality" || field === "university") && row[column] !== null ? { editValue: row[column] } : {}), ...(row[`staff_${field}`] === true ? { editedBy: "staff" as const } : {}) });
     }
     return Object.freeze(result);
   }
@@ -328,6 +343,80 @@ export class PostgresPersonProfileStore {
     }
     await client.query(`INSERT INTO person_profiles (principal_id, ${column}, ${column}_written_at) VALUES ($1,$2,clock_timestamp())
       ON CONFLICT (principal_id) DO UPDATE SET ${column}=EXCLUDED.${column}, ${column}_written_at=EXCLUDED.${column}_written_at`, [id, value === "" ? null : value]);
+  }
+
+  /**
+   * PD-31, one transaction: the caller's grants and the person's principal are read FOR SHARE, so a revocation or a
+   * deletion that commits first is seen and one that starts later waits. Anyone but operator staff or admin (the
+   * `staffDecision` given at construction; none given means nobody), and a person who does not exist, get null.
+   */
+  async #staffTransaction<T>(actorId: string, principalId: string, work: (c: pg.PoolClient) => Promise<T>): Promise<T | null> {
+    const c = await this.#pool.connect();
+    let broken = false;
+    try {
+      await c.query("BEGIN");
+      const grants = (await c.query<StaffGrant>("SELECT org_id, role, scope FROM grants WHERE principal_id = $1::text ORDER BY id FOR SHARE", [actorId])).rows;
+      const exists = (await c.query("SELECT 1 FROM principals WHERE id = $1::text FOR SHARE", [principalId])).rowCount === 1;
+      const result = this.#staffDecision?.(grants) === true && exists ? await work(c) : null;
+      await c.query("COMMIT");
+      return result;
+    } catch (error) {
+      try { await c.query("ROLLBACK"); } catch { broken = true; }
+      throw error;
+    } finally { c.release(broken); }
+  }
+
+  /** PD-31: the person's StudentHub-held profile values (null where none is held) and the staff edits kept for them. */
+  async staffRead(actorId: string, principalId: string): Promise<PersonProfileStaffView | null> {
+    return this.#staffTransaction(actorId, principalId, async (c) => {
+      const row = (await c.query(`SELECT ${PERSON_PROFILE_FIELDS.map((f) => `${COLUMNS[f]}::text AS "${f}"`).join(", ")} FROM person_profiles WHERE principal_id = $1`, [principalId])).rows[0] ?? {};
+      const values = Object.fromEntries(PERSON_PROFILE_FIELDS.map((f) => [f, (row as Record<string, string | null>)[f] ?? null])) as Record<PersonProfileField, string | null>;
+      const edits = (await c.query(`SELECT e.field, e.before_value, e.after_value, e.edited_at,
+          (SELECT COALESCE(pp.display_name, p.display_name) FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = e.edited_by) AS edited_by_name
+        FROM person_profile_staff_edits e WHERE e.principal_id = $1 ORDER BY e.edited_at DESC, e.id LIMIT $2`, [principalId, PostgresPersonProfileStore.STAFF_EDITS_SHOWN])).rows;
+      return { values, edits: edits.map((e) => ({ field: e.field as PersonProfileField, before: e.before_value, after: e.after_value, editedByName: e.edited_by_name, editedAt: (e.edited_at as Date).toISOString() })) };
+    });
+  }
+
+  /**
+   * PD-31: staff set one field to an already normalized value ("" clears). `expectedBefore` is the value the form was
+   * read at; a change since then is `stale` and nothing is written. The same column rules as the person's own edit apply
+   * (catalogue choices, Kuwaiti mother, unique phone and handle), under the person's profile lock, and one edit row is
+   * kept in the same transaction.
+   */
+  async staffEdit(actorId: string, principalId: string, input: { readonly field: PersonProfileField; readonly value: string; readonly expectedBefore: string | null }): Promise<PersonProfileStaffEditResult> {
+    const column = COLUMNS[input.field];
+    if (!column) throw new TypeError("unknown profile field");
+    const result = await this.#staffTransaction(actorId, principalId, async (c): Promise<PersonProfileStaffEditResult> => {
+      await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5959))", [principalId]);
+      const current: string | null = (await c.query(`SELECT ${column}::text AS value FROM person_profiles WHERE principal_id=$1 FOR UPDATE`, [principalId])).rows[0]?.value ?? null;
+      if (current !== input.expectedBefore) return { kind: "stale" };
+      const after = input.value === "" ? null : input.value;
+      if (current === after) return { kind: "unchanged" };
+      // A Kuwaiti nationality clears the Kuwaiti-mother answer; that change is kept as its own edit row.
+      const motherBefore: string | null | undefined = input.field === "nationality"
+        ? (await c.query(`SELECT kuwaiti_mother::text AS value FROM person_profiles WHERE principal_id=$1`, [principalId])).rows[0]?.value ?? null : undefined;
+      await c.query("SAVEPOINT staff_edit");
+      try { await this.#writeValue(c, principalId, input.field, input.value); }
+      catch (error) {
+        await c.query("ROLLBACK TO SAVEPOINT staff_edit");
+        if (error instanceof Refusal) return { kind: "invalid" };
+        const e = error as { code?: unknown; constraint?: unknown };
+        if (e.code === "23505" && ["person_profiles_phone_uq", "person_profiles_profile_handle_uq"].includes(String(e.constraint))) return { kind: "taken" };
+        if (e.code === "23514" || e.code === "22007" || e.code === "22008" || e.code === "22P02") return { kind: "invalid" };
+        throw error;
+      }
+      const written: string | null = (await c.query(`SELECT ${column}::text AS value FROM person_profiles WHERE principal_id=$1`, [principalId])).rows[0]?.value ?? null;
+      await c.query(`INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, after_value, edited_by) VALUES ($1,$2,$3,$4,$5,$6)`,
+        [randomUUID(), principalId, input.field, current, written, actorId]);
+      if (motherBefore !== undefined) {
+        const motherAfter: string | null = (await c.query(`SELECT kuwaiti_mother::text AS value FROM person_profiles WHERE principal_id=$1`, [principalId])).rows[0]?.value ?? null;
+        if (motherAfter !== motherBefore) await c.query(`INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, after_value, edited_by) VALUES ($1,$2,'kuwaitiMother',$3,$4,$5)`,
+          [randomUUID(), principalId, motherBefore, motherAfter, actorId]);
+      }
+      return { kind: "saved" };
+    });
+    return result ?? { kind: "not_found" };
   }
 
   async #exists(client: pg.Pool | pg.PoolClient, id: string) { return (await client.query("SELECT 1 FROM principals WHERE id=$1", [id])).rows.length === 1; }
