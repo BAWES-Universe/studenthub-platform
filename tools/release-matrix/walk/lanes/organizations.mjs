@@ -123,9 +123,17 @@ export const journeys = [
       const confirm = page.locator("main form").filter({ has: page.locator('button[type="submit"]') }).first();
       await submit(page, confirm);
       await open(page, ctx, org(ctx, "/notes"), "notesAfter");
-      // The notes list shows each note's text with no detail link, so the saved note is found by its run-tagged text,
-      // exactly once, after the saved notice.
-      check(await page.locator("main ol > li", { hasText: value }).count() === 1, "notes.listed");
+      // The run-tagged note, exactly once, links to its own detail page: open it and record its id.
+      const item = page.locator("main ol > li", { hasText: value });
+      check(await item.count() === 1, "notes.listed");
+      const link = item.locator(`a[href^="${org(ctx, "/notes/")}"]`);
+      check(await link.count() === 1, "notes.detailLink");
+      const href = await link.getAttribute("href");
+      const id = href?.slice(org(ctx, "/notes/").length);
+      check(typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(decodeURIComponent(id)), "notes.detailId");
+      await open(page, ctx, href, "note");
+      check((await text(page)).includes(value), "note.shown");
+      ctx.record("organization_note", decodeURIComponent(id));
     },
   },
   {
