@@ -1418,7 +1418,8 @@
           "note": "built covers the central Finance reader with the company projection only; contract changes stay with the pay contracts API, and deployment and live acceptance stay open"
         },
         "verified": {
-          "state": "open"
+          "state": "open",
+          "note": "REQUIRED legacy action missing on main 4f3ae9c7 (invoices-lane/salary-fixed/FINANCE-ACTION-AUDIT.md): no contract create or edit page (FI-01); the invoices lane builds it by 12 Jan. Verified cannot close until it lands."
         }
       }
     },
@@ -1473,7 +1474,8 @@
           "evidence": "read-only Finance transfers list and detail with tests, proven by checkServed; PR #748 at 524c65d4. Transfers with wrong hourly (legacy suspicious-transfer-list) added read only at /finance/wrong-hourly. Transfers imported from the old system (M-5 legacy pay history) added read only at /finance/transfers/earlier and /:id, acceptance suite postgres-finance-earlier-transfers-acceptance"
         },
         "verified": {
-          "state": "open"
+          "state": "open",
+          "note": "REQUIRED legacy actions missing on main 4f3ae9c7 (invoices-lane/salary-fixed/FINANCE-ACTION-AUDIT.md), built by the invoices lane: lock, cancel, payment sent or received and unlock (FI-06, 5 Jan, #1338); hand-entered or sheet-upload transfer (FI-03, 11 Jan) and transfer edit (13 Jan); line adjust (FI-05, 13 Jan); the weekly salary job scheduled (FI-04, 14 Jan); the rates sheet (FI-22, 15 Jan). Verified cannot close until they land."
         }
       }
     },
