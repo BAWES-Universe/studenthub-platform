@@ -137,7 +137,8 @@ async function fixture(t: TestContext, options: Options = {}) {
 const NOTES = "/organization/org-a/notes", PREVIEW = `${NOTES}/preview`, CONFIRM = `${NOTES}/confirm`;
 const note = (field: string, value: string) => new URLSearchParams({ field, value });
 const unescape = (text: string) => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-const items = (html: string) => [...html.matchAll(/<li><strong>([^<]*)<\/strong> <time datetime="([^"]*)">([^<]*)<\/time><p>([\s\S]*?)<\/p><\/li>/g)]
+// Each note links to its detail page (/organization/<org>/notes/<noteId>).
+const items = (html: string) => [...html.matchAll(/<li><a href="\/organization\/[^"/]+\/notes\/[^"/]+"><strong>([^<]*)<\/strong><\/a> <time datetime="([^"]*)">([^<]*)<\/time><p>([\s\S]*?)<\/p><\/li>/g)]
   .map(([, label, datetime, shown, text]) => ({ label: unescape(label!), datetime: unescape(datetime!), shown: unescape(shown!), text: unescape(text!) }));
 const conflictPattern = new RegExp(CONFLICT.replace(/\./g, "\\."));
 
