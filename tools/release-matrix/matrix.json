@@ -1450,6 +1450,21 @@
           "route": "/finance/transfers/earlier/:id",
           "test": "packages/db/test/postgres-finance-earlier-transfers-acceptance.test.ts",
           "via": "gateway"
+        },
+        {
+          "route": "/finance/generate",
+          "test": "apps/gateway/test/billing-finance-generate-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/finance/generate/:id",
+          "test": "apps/gateway/test/billing-finance-generate-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/finance/generate/late",
+          "test": "apps/gateway/test/billing-finance-late-hours-http.test.ts",
+          "via": "handler"
         }
       ],
       "gates": {
