@@ -321,7 +321,7 @@ export function createGatewayServer(
         managesStores=personId?managedStores(personId,await login.storeManager.stores.rows(personId)).length>0:false;
       }catch{managesStores=false;}
       if (html) {
-        writeHtml(response, result.status, await signedInHtml(login,cookieValue(request.headers.cookie,"__Host-studenthub_session"),login ? renderWorkspace(result, login, documents !== undefined, civilIdReviewCount, managesStores) : renderError(503)), {}, true);
+        writeHtml(response, result.status, await signedInHtml(login,cookieValue(request.headers.cookie,"__Host-studenthub_session"),login ? renderWorkspace(result, login, documents !== undefined, civilIdReviewCount, managesStores, catalogue !== undefined) : renderError(503)), {}, true);
       } else {
         writeBrowserResponseSafely(response, { ...result, headers: { "cache-control": "no-store", vary: "Accept" } });
       }
