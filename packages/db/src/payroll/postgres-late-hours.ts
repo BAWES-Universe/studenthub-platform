@@ -193,9 +193,11 @@ export class PostgresLateHoursDispositions {
       await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5631))", [input.command]);
       await c.query("SELECT pay_late_hours_lineage_lock($1::text)", [input.rootId]);
       const reason = input.kind === "waived" ? input.reason.trim() : null, lineId = input.kind === "paid" ? input.lineId : null;
-      const replay = (await c.query<{ root_id: string; work_version: string; kind: "paid" | "waived"; decided_by: string; paid_line_id: string | null; amount: string | null; reason: string | null }>(
-        "SELECT root_id, work_version, kind, decided_by, paid_line_id, amount::text, reason FROM pay_late_hours_dispositions WHERE command_id = $1", [input.command])).rows[0];
-      if (replay) return replay.root_id === input.rootId && replay.work_version === input.version && replay.decided_by === actorId && replay.kind === input.kind
+      // The company is the claim's, as receipt() reads it: a replay under another company is another decision.
+      const replay = (await c.query<{ root_id: string; work_version: string; kind: "paid" | "waived"; decided_by: string; paid_line_id: string | null; amount: string | null; reason: string | null; company_id: string }>(
+        `SELECT d.root_id, d.work_version, d.kind, d.decided_by, d.paid_line_id, d.amount::text, d.reason, t.company_id FROM pay_late_hours_dispositions d
+         JOIN pay_generation_claims g ON g.line_id = d.claim_line_id JOIN pay_transfers t ON t.id = g.transfer_id WHERE d.command_id = $1`, [input.command])).rows[0];
+      if (replay) return replay.company_id === companyId && replay.root_id === input.rootId && replay.work_version === input.version && replay.decided_by === actorId && replay.kind === input.kind
         && replay.paid_line_id === lineId && replay.amount === amount && replay.reason === reason
         ? { kind: "decided", rootId: replay.root_id, disposition: replay.kind } : { kind: "refused", code: "command_conflict" };
       const late = (await lateHoursOf(c, companyId, input.rootId))[0];

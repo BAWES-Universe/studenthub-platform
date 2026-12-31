@@ -144,6 +144,43 @@ test("F2_LOCKED_PG a manual line committed while the rebuild runs is a claim con
   await w.writer.appendLines(w.actor,manual,0,[{id:randomUUID(),personId:a.id,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic manual",calculation:{source:"manual"}}]);}));
  await assert.rejects(commitGeneration(store,w.command(id,shown)),/generation_claim_conflict/);
  assert.ok(ran);assert.equal((await w.lines(id)).length,0);assert.equal((await w.lines(manual)).length,1);assert.equal(await w.claims([a.id]),0);
+ // The line landed after the commit's rebuild read the claims, so reservation refused it. The fresh preview now names it.
+ assert.deepEqual((await w.preview(id)).blocked,[{key:JSON.stringify([a.id,a.contract,NOV.start,NOV.end]),reason:"existing_line_overlaps_period"}]);
+});
+
+test("F2_LOCKED_PG a line reservation would refuse holds the preview by the same rule: no contract, an overlapping period, or one added after the preview; the refusal writes nothing and the fresh preview says what to resolve",async()=>{
+ const w=await world();
+ const manual=(personId:string,contractId?:string)=>({id:randomUUID(),personId,storeId:w.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic manual",
+  calculation:contractId?{source:"manual",contractId}:{source:"manual"}});
+ const nocontract=await w.person({candidate:"1.000",company:"2.000"});await nocontract.work("2026-11-03",3600);
+ const overlap=await w.person({candidate:"1.000",company:"2.000"});await overlap.work("2026-11-04",3600);
+ const otherContract=await w.person({candidate:"1.000",company:"2.000"});await otherContract.work("2026-11-05",3600);
+ const clear=await w.person({candidate:"1.000",company:"2.000"});await clear.work("2026-11-06",3600);
+ // A manual line with no contract on a transfer that overlaps November; one for the same contract on a half-month; and
+ // one for another contract, which reservation allows.
+ const mid=await w.transfer({start:"2026-11-15",end:"2026-12-14"}),half=await w.transfer({start:"2026-11-01",end:"2026-11-15"});
+ await w.writer.appendLines(w.actor,mid,0,[manual(nocontract.id),manual(otherContract.id,randomUUID())]);
+ await w.writer.appendLines(w.actor,half,0,[manual(overlap.id,overlap.contract!)]);
+ const nov=await w.transfer(),shown=await w.preview(nov);
+ const key=(p:{id:string;contract:string|null})=>JSON.stringify([p.id,p.contract,NOV.start,NOV.end]);
+ assert.deepEqual(shown.blocked.filter(b=>b.reason==="existing_line_overlaps_period").map(b=>b.key).sort(),[key(nocontract),key(overlap)].sort());
+ // The lines are still valued and shown (as with undecided hours); the holds name the two that reservation would refuse.
+ assert.deepEqual(shown.lines.map(l=>l.personId).sort(),[nocontract.id,overlap.id,otherContract.id,clear.id].sort());
+ await assert.rejects(commitGeneration(w.generation(),w.command(nov,shown)),/generation_not_ready/);
+ assert.equal((await w.lines(nov)).length,0);assert.equal(await w.claims([nocontract.id,overlap.id,otherContract.id,clear.id]),0);
+
+ // A conflicting line that arrives after a Ready preview: reservation refuses, nothing is written, and the fresh preview
+ // shows that person's hold where it read Ready before.
+ const v=await world(),late=await v.person({candidate:"1.000",company:"2.000"});await late.work("2026-11-03",3600);
+ const id=await v.transfer(),ready=await v.preview(id);
+ assert.deepEqual(ready.blocked,[]);
+ const elsewhere=await v.transfer({start:"2026-11-20",end:"2026-12-19"});
+ await v.writer.appendLines(v.actor,elsewhere,0,[{id:randomUUID(),personId:late.id,storeId:v.store,currencyCode:"KWD",candidateTotal:"1.000",companyTotal:"2.000",note:"synthetic manual",calculation:{source:"manual"}}]);
+ // The commit's own rebuild sees the line and its hold, so the batch no longer matches the preview: refused before any write.
+ await assert.rejects(commitGeneration(v.generation(),v.command(id,ready)),/generation_snapshot_changed/);
+ assert.equal((await v.lines(id)).length,0);assert.equal(await v.claims([late.id]),0);
+ const fresh=await v.preview(id);
+ assert.deepEqual(fresh.blocked,[{key:JSON.stringify([late.id,late.contract,NOV.start,NOV.end]),reason:"existing_line_overlaps_period"}]);
 });
 
 test("F2_LOCKED_PG Work writers wait for the generation's COMMIT on the sessions it pays",async()=>{
@@ -211,9 +248,32 @@ test("F2_LOCKED_PG every unsafe case stays blocked or refused and nothing is wri
  await assert.rejects(commitGeneration(w3.generation(),{...w3.command(first,shown),batchKey:"other"}),/generation_transfer_not_draft/);
  assert.equal((await w3.lines(id)).length,0);
 
- // A contract in another currency than the transfer is refused, never relabelled.
+ // A contract in another currency than the transfer is never relabelled, and one that no longer covers the period is
+ // never valued: each holds its own person and contract, with the reason, while everyone else's lines still show; the
+ // commit refuses while any hold stands.
  const w4=await world(),usd=await w4.person({candidate:"1.000",company:"2.000",currency:w4.usd});await usd.work("2026-11-09",3600);
- await assert.rejects(w4.preview(await w4.transfer()),/generation_currency_mismatch/);
+ const ended=await w4.person({candidate:"1.000",company:"2.000"});await ended.work("2026-11-10",3600);
+ const fine=await w4.person({candidate:"1.000",company:"2.000"});await fine.work("2026-11-11",3600);
+ const salaried=await w4.person({candidate:"1.000",company:"2.000"});await salaried.work("2026-11-12",3600);
+ await pool.query("UPDATE pay_contracts SET end_date='2026-10-31' WHERE id=$1",[ended.contract]);
+ // A salary contract with hours recorded against it isn't valued by Generate either: it is added by hand.
+ await pool.query("UPDATE pay_contracts SET pay_model='monthly_salary',candidate_hourly_rate=NULL,company_hourly_rate=NULL,candidate_total='300.000',company_total='350.000',salary_day=25 WHERE id=$1",[salaried.contract]);
+ const w4t=await w4.transfer(),held=await w4.preview(w4t);
+ assert.deepEqual(held.blocked.filter(b=>b.reason.startsWith("contract_")).sort((a,b)=>a.reason.localeCompare(b.reason)),[
+  {key:JSON.stringify([usd.id,usd.contract,NOV.start,NOV.end]),reason:"contract_currency_mismatch"},
+  {key:JSON.stringify([ended.id,ended.contract,NOV.start,NOV.end]),reason:"contract_not_applicable"},
+  {key:JSON.stringify([salaried.id,salaried.contract,NOV.start,NOV.end]),reason:"contract_not_hourly"}]);
+ assert.deepEqual(held.lines.map(l=>l.personId),[fine.id],"the others' lines still show");
+ await assert.rejects(commitGeneration(w4.generation(),w4.command(w4t,held)),/generation_not_ready/);assert.equal((await w4.lines(w4t)).length,0);
+ // Generate never values a salary contract, and a line Finance adds for it by hand doesn't change that: the hold is
+ // recomputed from the approved hours, so this period stays held and is done in the manual workflow as a whole (the
+ // page says so). No hold is skipped and no pay rule is assumed for the hand-made line.
+ await w4.writer.appendLines(w4.actor,w4t,0,[{id:randomUUID(),personId:salaried.id,storeId:w4.store,currencyCode:"KWD",candidateTotal:"300.000",companyTotal:"350.000",
+  note:"synthetic salary, by hand",calculation:{source:"manual",contractId:salaried.contract}}]);
+ const after=await w4.preview(w4t);
+ assert.ok(after.blocked.some(b=>b.key===JSON.stringify([salaried.id,salaried.contract,NOV.start,NOV.end])&&b.reason==="contract_not_hourly"),"still held after the manual line");
+ await assert.rejects(commitGeneration(w4.generation(),w4.command(w4t,after)),/generation_not_ready/);
+ assert.deepEqual((await w4.lines(w4t)).map(l=>l.person_id),[salaried.id],"only the hand-made line");
 
  // Authority stays the store's: a denied actor sees not_found before any rebuild.
  const w5=await world(),p=await w5.person({candidate:"1.000",company:"2.000"});await p.work("2026-11-09",3600);
@@ -572,8 +632,15 @@ test("F2_LOCKED_PG a late hours version is the same whatever the session's time 
   // Finance reviews under UTC and decides under Asia/Kuwait: the decision is current, not stale, and the hold clears.
   const reviewed=(await new PostgresLateHoursDispositions(utc,w.policy).list(w.actor,w.company))!.find(l=>l.rootId===root)!;
   assert.equal(reviewed.version,versions[0]);
-  const decided=await new PostgresLateHoursDispositions(kuwait,w.policy).decide(w.actor,w.company,{rootId:root,version:reviewed.version,command:randomUUID(),kind:"paid",lineId:line,amount:"1.000"});
+  const same={rootId:root,version:reviewed.version,command:randomUUID(),kind:"paid" as const,lineId:line,amount:"1.000"};
+  const decided=await new PostgresLateHoursDispositions(kuwait,w.policy).decide(w.actor,w.company,same);
   assert.deepEqual(decided,{kind:"decided",rootId:root,disposition:"paid"});
+  // A replay is the same decision only for the claim's own company: Finance that may settle another company too gets a
+  // conflict there, never a "decided" whose receipt it can't open. The same replay for the claim's company still is.
+  const other=randomUUID();await pool.query("INSERT INTO organizations(id,name) VALUES($1,'Synthetic other company')",[other]);
+  const anywhere=new PostgresLateHoursDispositions(utc,async()=>true);
+  assert.deepEqual(await anywhere.decide(w.actor,other,same),{kind:"refused",code:"command_conflict"});
+  assert.deepEqual(await anywhere.decide(w.actor,w.company,same),{kind:"decided",rootId:root,disposition:"paid"});
   assert.equal((await new PostgresLateHoursDispositions(pacific,w.policy).list(w.actor,w.company))!.some(l=>l.rootId===root),false,"settled under any zone");
  }finally{await Promise.all([utc.end(),kuwait.end(),pacific.end()]);}
 });
