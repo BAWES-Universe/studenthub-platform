@@ -112,3 +112,23 @@ test("LEGACY_AUTHORIZE_SIGNOFF_ADMIN only an operator admin is offered the sign-
   assert.ok(!noClaim.body.includes("Authorize sign-off"), "no sign-off before a claim policy");
   assert.match(noClaim.body, /Record how imported access is claimed \(D2\) before the sign-off/);
 });
+
+test("LEGACY_AUTHORIZE_SIGNOFF_RECORDER the recorder of the displayed D1 is shown why, not offered its sign-off", async () => {
+  const get = Object.assign(Readable.from([]), { url: AUTHORIZE_PATH, method: "GET", headers: { cookie: "__Host-studenthub_session=s" } }) as unknown as IncomingMessage;
+  const page = async (d1Recorder: string) => {
+    const p = ports([{ orgId: "root", role: "admin", scope: "self" }]);
+    const current = async () => [
+      { decision: "D1" as const, revision: "1", value: "recruiter/self", recordedBy: d1Recorder, recordedAt: "2026-12-30 08:00" },
+      { decision: "D2" as const, revision: "2", value: "offer", recordedBy: "caller", recordedAt: "2026-12-30 08:05" }];
+    return (await handleLegacyAuthorize(get, p.access, { ...p.decisions, current }, origin, "caller", () => now)
+      .catch((error: Error) => ({ status: 500, body: `thrown: ${error.message}` })))!;
+  };
+  const own = await page("caller");
+  assert.equal(own.status, 200);
+  assert.ok(!own.body.includes("Authorize sign-off") && !own.body.includes('name="memberRevision"'), "the D1 recorder is not offered its sign-off");
+  assert.match(own.body, /You recorded this access level decision, so another operator must sign it off/);
+  assert.ok(own.body.includes(`action="${AUTHORIZE_PATH}"`), "the D1 and D2 forms are still offered");
+  const other = await page("someone");
+  assert.ok(other.body.includes("Authorize sign-off") && other.body.includes('name="memberRevision" value="1"'), "another admin is offered it");
+  assert.ok(!other.body.includes("You recorded this access level decision"), "with no recorder notice");
+});

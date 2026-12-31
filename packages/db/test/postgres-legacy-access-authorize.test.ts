@@ -4,7 +4,6 @@ import { test } from "node:test";
 import { PostgresLoginStore } from "@studenthub/db/access";
 import { createGatewayServer } from "../../../apps/gateway/src/index.js";
 import { createRuntimeLoginFromEnv } from "../../../apps/gateway/src/login-runtime.js";
-import { fields } from "../../../apps/gateway/test/legacy-access-http.js";
 import { isolatedImportDatabase } from "./helpers/isolated-import-database.js";
 import { DESK_URL, LINEAR_ID, SUCCESSOR_DESK_URL } from "./helpers/legacy-decision-operators.js";
 
@@ -129,11 +128,13 @@ test("LEGACY_ACCESS_AUTHORIZE one-time decision tokens only after a fresh sign-i
   await record("D2", "admin");
 
   // The sign-off names the D1 and the D2; its recorder cannot sign their own D1, and operator staff cannot sign at all.
+  // The D1's recorder is shown why, with no sign-off form; a hand-made D3 POST is still refused below.
   const signoffPage = (await call("fresh", page)).html;
-  assert.match(signoffPage, /Another operator must sign it off/);
-  const signoff = fields(signoffPage.slice(signoffPage.indexOf("Sign-off of the access level")));
-  assert.equal(signoff.decision, "D3");
-  assert.ok(signoff.claimRevision, "the sign-off form carries the claim policy's revision");
+  assert.match(signoffPage, /You recorded this access level decision, so another operator must sign it off/);
+  assert.ok(!signoffPage.includes("Authorize sign-off") && !signoffPage.includes('name="memberRevision"'), "no sign-off form for the D1's recorder");
+  const { rows: [revs] } = await db.pool.query<{ d1: string; d2: string }>(
+    "SELECT (SELECT max(revision)::text FROM legacy_access_decisions WHERE decision='D1') AS d1, (SELECT max(revision)::text FROM legacy_access_decisions WHERE decision='D2') AS d2");
+  const signoff = { decision: "D3", value: "recruiter/self", memberRevision: revs!.d1, claimRevision: revs!.d2 };
   assert.match((await call("fresh", page, { ...signoff, deskUrl: DESK_URL, linearId: LINEAR_ID }, 409)).html, /another operator must sign it off/);
   const staffSignoff = (await call("staff", page)).html;
   assert.match(staffSignoff, /Only an operator administrator can sign off the access level/);
