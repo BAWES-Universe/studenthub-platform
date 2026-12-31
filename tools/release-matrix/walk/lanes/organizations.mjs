@@ -147,7 +147,11 @@ export const journeys = [
       check(await form.count() === 1, "admin.form");
       const value = form.locator('[name="value"]');
       if (await value.evaluate((el) => el.tagName) === "SELECT") await value.selectOption({ index: 0 });
-      await submit(page, form);
+      const [preview] = await Promise.all([
+        page.waitForResponse((r) => new URL(r.url()).pathname === `${admin}/preview` && r.request().method() === "POST", { timeout: 30_000 }),
+        submit(page, form),
+      ]);
+      check(preview.status() === 200, "admin.previewStatus");
       // The review page only: nothing is confirmed, so the company is unchanged.
       // A failed preview ("The change wasn't saved", "Company admin unavailable") has another heading and no confirm form.
       check((await heading(page)) === "Review company change", "admin.review");
