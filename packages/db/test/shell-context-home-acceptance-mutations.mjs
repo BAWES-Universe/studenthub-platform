@@ -14,7 +14,7 @@ const ui = built("apps/gateway/src/web-ui.js");
 const gateway = built("apps/gateway/src/index.js");
 const suiteFile = built("packages/db/test/postgres-shell-context-home-acceptance.test.js");
 const suite = fileURLToPath(suiteFile);
-const JSON_BRANCH = 'managesStores, catalogue !== undefined) : renderError(503)), {}, true);\n                    }\n                    else {\n                        writeBrowserResponseSafely(response, { ...result, headers: { "cache-control": "no-store", vary: "Accept" } });';
+const JSON_BRANCH = 'managesStores, catalogue !== undefined, tasks) : renderError(503)), {}, true);\n                    }\n                    else {\n                        writeBrowserResponseSafely(response, { ...result, headers: { "cache-control": "no-store", vary: "Accept" } });';
 // [name, journey, file, [[from, to], ...]]
 const mutations = [
   ["list contexts of deleted organizations", "CONTEXT_ACCEPT_NORMAL", nav, [["if (deleted.has(contexts[index].orgId))", "if (false)"]]],
