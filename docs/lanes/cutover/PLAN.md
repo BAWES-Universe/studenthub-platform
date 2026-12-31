@@ -1,6 +1,6 @@
 # Importer and release matrix lane
 
-Lane in the full-migration plan agreed on the desk (PR #393, 2026-11-17): verified release candidate on 17 Dec, full migration live on 1 Jan, payroll workbook included. Owner Claude; reviewer GPT or Codex on the box, at the exact head. Outcome contracts: `contracts/ops-migration-cutover.md` (M-1 to M-7, K-1 to K-8) in the project files.
+Lane in the full-migration plan agreed on the desk (PR #393, 2026-11-17), moved by Khalid on 31 Dec 2026: full migration live on 1 Feb 2027, everything together, pay included; verified release candidate on 24 Jan 2027. Legacy keeps running and paying people, bank file included, until the switch. Owner Claude; reviewer GPT or Codex on the box, at the exact head. Outcome contracts: `contracts/ops-migration-cutover.md` (M-1 to M-7, K-1 to K-8) in the project files.
 
 ## Lease
 
@@ -12,10 +12,10 @@ Lane in the full-migration plan agreed on the desk (PR #393, 2026-11-17): verifi
 
 ## What "done" means for this lane
 
-1. **Release matrix** (this PR). `tools/release-matrix/matrix.json` has one row for each of the 77 target screens and 8 exclusions in the SHU-235 contract, the seven import domains and the release steps. A gate closes only with evidence the check can parse (PR at an exact head, a run, or a run report comment); a waiver cites its decision record. `cli.js check` runs in CI through the test suite; `cli.js release candidate` must pass for the 17 Dec candidate; `release cutover` (adds K-6, K-7, PAY-SHADOW, SWITCHES) on 1 Jan; `release retired` (adds K-8) when legacy is switched off. The test also enforces SHU-235 section 7: deleting or duplicating any of the 382 legacy ordinals fails.
+1. **Release matrix** (this PR). `tools/release-matrix/matrix.json` has one row for each of the 77 target screens and 8 exclusions in the SHU-235 contract, the seven import domains and the release steps. A gate closes only with evidence the check can parse (PR at an exact head, a run, or a run report comment); a waiver cites its decision record. `cli.js check` runs in CI through the test suite; `cli.js release candidate` must pass for the 24 Jan candidate; `release cutover` (adds K-6, K-7, PAY-SHADOW, SWITCHES) on 1 Feb; `release retired` (adds K-8) when legacy is switched off. The test also enforces SHU-235 section 7: deleting or duplicating any of the 382 legacy ordinals fails.
 2. **Importer.** Order: M-4 catalogues and organizations with id maps, M-1 people, M-3 link report (`m4 linkreport`), M-2 documents, M-5 work, recruit and finance history (see the M-5 table map below), M-7 incremental, then M-6 full rehearsal. Each step is idempotent, writes a reconciliation report with legacy ids only, is tested on synthetic fixtures shaped like legacy, and closes its `built` and `dryRun` gates. `rehearsal` and `reconciled` close on the staging copy.
 3. **No mobile exit.** There are no mobile apps (Khalid, 3 Dec 2026), so there is no mobile replay step and no mobile built or verified gate: legacy candidate/v1 retires with the rest of legacy (SHU-218 cancelled).
-4. **Rollback.** K-5 rehearses final sync, single-writer cutover and rollback on staging before 17 Dec.
+4. **Rehearsal and rollback.** K-5 rehearses, on staging and after the staging proof of Generate and the bank file, the full import (M-1 to M-7 in order), the main screens on the imported data, the single-writer switch and going back to legacy, before the 24 Jan candidate.
 
 ## Dates
 
@@ -23,8 +23,12 @@ Lane in the full-migration plan agreed on the desk (PR #393, 2026-11-17): verifi
 |---|---|
 | 1 Dec | matrix live with lanes recording evidence; daily refresh running; importer dry runs for M-4 and M-1; first importer rehearsal on staging |
 | 10 Dec | every import domain built and dry-run |
-| 17 Dec | `release candidate` passes: every candidate gate closed with evidence or a recorded waiver; rollback rehearsed |
-| 31 Dec to 1 Jan | final sync (M-7), K-6 go/no-go with Khalid, K-7 switch; `release cutover` passes |
+| Before January's pay run | pay lane: the last bank file change through GPT, then Generate and the bank file proven on staging |
+| 17 to 23 Jan | K-5 on staging: full import, main screens, switch and going back, each timed and receipted (ids and counts only) |
+| 24 Jan | `release candidate` passes: every candidate gate closed with evidence or a recorded waiver; K-5 done |
+| January pay | January's pay runs on both systems; PAY-SHADOW closes only with zero unexplained difference, and the twelve-month replay (PAY-REPLAY) too |
+| 31 Jan to 1 Feb | final sync (M-7), K-6 go/no-go with Khalid, K-7 switch; `release cutover` passes |
+| Fallback | if either pay comparison has any unexplained difference, the switch moves to 1 Mar 2027 with the same steps, and legacy keeps paying |
 
 ## M-4 catalogue map
 
@@ -217,7 +221,7 @@ Two active rows of one kind whose names normalize the same become one item: the 
 
 ## M-3 identity link report
 
-**Open 1 Jan blocker: member grants and store managers are not imported (access lane M-7 contact access delta, evidence `docs/parity/cutover/contact-access-delta-evidence.md`).** No step writes organization grants for legacy company members (`company_contact.allow_access = 1`) or `store_manager_access` for legacy store managers, and the M-4 read takes neither `store_manager` nor `store.store_manager_uuid`. M-3 is only the link report. So without this import every legacy member and store manager would lose access at cutover, while `m4 write` ends `ok`. The design is pending: #1251 (access lane, design only, not yet agreed; identity, role and stale-grant rules are still open there). This PLAN does not choose the implementation. The blocker closes only with evidence that, for synthetic legacy members and store managers, the agreed import gives each one exactly the access legacy gave them and nobody else, that it sends no notice, that a re-run changes nothing, and that every member or manager it does not import is reported by id in the private report with the run not `complete`. Until then members are only counted (`contact.access`).
+**Open 1 Feb blocker: member grants and store managers are not imported (access lane M-7 contact access delta, evidence `docs/parity/cutover/contact-access-delta-evidence.md`).** No step writes organization grants for legacy company members (`company_contact.allow_access = 1`) or `store_manager_access` for legacy store managers, and the M-4 read takes neither `store_manager` nor `store.store_manager_uuid`. M-3 is only the link report. So without this import every legacy member and store manager would lose access at cutover, while `m4 write` ends `ok`. The design is pending: #1251 (access lane, design only, not yet agreed; identity, role and stale-grant rules are still open there). This PLAN does not choose the implementation. The blocker closes only with evidence that, for synthetic legacy members and store managers, the agreed import gives each one exactly the access legacy gave them and nobody else, that it sends no notice, that a re-run changes nothing, and that every member or manager it does not import is reported by id in the private report with the run not `complete`. Until then members are only counted (`contact.access`).
 
 Q14-L gives each person a self-service link (legacy sign-in) and staff a manual one. M-3 adds the bulk report staff follow up from (`readLinkReport`, `@studenthub/db/import`; `tools/legacy-import/m4 linkreport`). Links stay keyed by principal and legacy id, never by email, and nothing here links anyone.
 
