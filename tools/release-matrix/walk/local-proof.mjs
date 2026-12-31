@@ -94,7 +94,19 @@ try {
   await runtime?.close?.().catch(() => undefined);
   await new Promise((r) => (server ? server.close(() => r()) : r()));
   await pool.end().catch(() => undefined);
+  // pg-pool end() resolves before its sessions leave, and a pool the runtime opened without an error listener would
+  // raise the FORCE drop's 57P01 as an uncaught error after every journey passed. Wait up to 2 s for the sessions to
+  // leave, and during the drop treat only that one termination code as expected.
+  for (let i = 0; i < 20; i++) {
+    const { rows } = await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1", [database]).catch(() => ({ rows: [{ n: 0 }] }));
+    if (rows[0].n === 0) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const terminated = (error) => { if (error?.code !== "57P01") throw error; };
+  process.on("uncaughtException", terminated);
   await admin.query(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`).catch(() => undefined);
+  await new Promise((r) => setTimeout(r, 200));
+  process.off("uncaughtException", terminated);
   await admin.end().catch(() => undefined);
   rmSync(dir, { recursive: true, force: true });
 }
