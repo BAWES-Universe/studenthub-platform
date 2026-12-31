@@ -2,7 +2,7 @@
  * Staging walk, shell lane: U-01 (the context home, served at /workspace) and U-07 (the shared failure pages).
  *
  * Read-only: no journey creates anything. Each failure is a fixed code, never page text, and nothing a page shows is kept.
- * U-01 uses the run's own company through its owner, and the candidate as the person with no organization.
+ * U-01 uses the run's own company through its owner, and the newcomer as the person with no organization.
  */
 
 // Shared by the shell and platform lanes; each lane file stands alone. A failed check carries a fixed code only.
@@ -61,11 +61,11 @@ async function notFound(page, status, code) {
 
 export const journeys = [
   {
-    screen: "U-01", case: "no-workspace-yet", persona: "candidate",
-    // The candidate never gets a grant, so this is the home of a person with no organization.
+    screen: "U-01", case: "no-workspace-yet", persona: "newcomer",
+    // The newcomer never gets a grant, so this is the home of a person with no organization.
     async run(page, ctx) {
       for (const width of WIDTHS) {
-        const view = await ctx.pageAs("candidate", width);
+        const view = await ctx.pageAs("newcomer", width);
         check(await visit(view, ctx, HOME) === 200, "home_status");
         await heading(view, "Your workspaces.", "home_heading");
         check(await count(view, ".context-option") === 0, "home_lists_a_workspace");

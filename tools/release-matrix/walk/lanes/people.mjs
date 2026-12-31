@@ -2,8 +2,8 @@
 // Only the run's own tagged rows and the seeded ids are opened or asserted on; nothing a page shows is kept.
 // A failed check throws `walk.people.<code>`. Nothing here sends an email, SMS, push or webhook: no staff
 // warning or message is sent, no civil ID number or bank account is saved, and nothing is merged.
-// O-07, M-02 and M-05 need a candidate placed at the run's store: they use `ctx.placement` when the harness
-// gives one (`{ personId }`, the candidate persona placed at ctx.store), and otherwise walk the empty list only.
+// O-07, M-02 and M-05 need a candidate placed at the run's store: the harness seeds one as `ctx.placement`
+// (`{ personId, assignmentId }`, the candidate persona placed at ctx.store from today, ended again at unseed).
 
 const fail = (code) => { throw new Error(`walk.people.${code}`); };
 const check = (ok, code) => { if (!ok) fail(code); };
@@ -41,7 +41,8 @@ export const journeys = [
       check(await form.count() === 1, "edit.form");
       await form.locator('[name="value"]').fill(value);
       await submit(page, form);
-      check(new URL(page.url()).pathname === "/profile", "edit.back");
+      // Back on the profile. The walker follows redirects itself, so the address bar keeps the form's path: check the page.
+      check((await text(page)).includes("Your StudentHub profile"), "edit.back");
       check((await text(page)).includes(value), "edit.shown");
       ctx.record("profile_field", "objective");
     },
@@ -59,8 +60,12 @@ export const journeys = [
       await form.locator('[name="name"]').fill(value);
       await submit(page, form);
       await open(page, ctx, "/profile/background", "backgroundAfter");
-      check((await text(page)).includes(value), "background.shown");
-      ctx.record("profile_record", "skill");
+      // The created row's id is in its remove form's action.
+      const remove = page.locator("main li, main .p-row, main tr", { hasText: value }).locator('form[action^="/profile/background/skill/"][action$="/remove"]');
+      check(await remove.count() === 1, "background.shown");
+      const id = /^\/profile\/background\/skill\/([^/]+)\/remove$/.exec(await remove.getAttribute("action") ?? "")?.[1];
+      check(id !== undefined, "background.id");
+      ctx.record("profile_record", id);
     },
   },
   {
@@ -73,8 +78,8 @@ export const journeys = [
       await form.locator('input[type="file"]').setInputFiles({ name: `${ctx.tag}.png`, mimeType: "image/png", buffer: PNG });
       await submit(page, form);
       await open(page, ctx, "/profile/documents", "documentsAfter");
-      check(await page.locator('form[action="/profile/documents/personal-photo/upload"]').count() <= 1, "documents.after");
-      check(!(await text(page)).includes("temporarily unavailable"), "documents.available");
+      // The page shows the upload form either way: only the slot's own status says the photo is on file.
+      check((await page.locator("#document-personal-photo dd > strong").innerText()).trim() === "On file", "documents.onFile");
       ctx.record("candidate_document", "personal-photo");
     },
   },
@@ -96,14 +101,14 @@ export const journeys = [
       const form = page.locator('form[action="/profile/bank/review"]');
       check(await form.count() === 1, "bank.form");
       const banks = form.locator('select[name="bankId"] option:not([value=""])');
-      if (await banks.count() > 0) {
-        await form.locator('select[name="bankId"]').selectOption({ index: 1 });
-        await form.locator('[name="beneficiaryName"]').fill(`${ctx.tag} holder`);
-        await form.locator('[name="iban"]').fill("KW81CBKU0000000000001234560101");
-        await submit(page, form);
-        // The review only: nothing is confirmed, so no bank account is saved.
-        check((await text(page)).includes(`${ctx.tag} holder`), "bank.review");
-      }
+      // Without a bank to choose the review step cannot be exercised, so the case fails rather than passing unexercised.
+      check(await banks.count() > 0, "bank.noBank");
+      await form.locator('select[name="bankId"]').selectOption({ index: 1 });
+      await form.locator('[name="beneficiaryName"]').fill(`${ctx.tag} holder`);
+      await form.locator('[name="iban"]').fill("KW81CBKU0000000000001234560101");
+      await submit(page, form);
+      // The review only: nothing is confirmed, so no bank account is saved.
+      check((await text(page)).includes(`${ctx.tag} holder`), "bank.review");
     },
   },
   {

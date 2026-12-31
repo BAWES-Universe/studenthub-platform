@@ -25,13 +25,15 @@ Owner: the importer, release matrix and rehearsal lane. Runs go through a Hermes
 |---|---|
 | candidate | a synthetic principal with a candidate grant (self) on the root, as every candidate page requires |
 | newcomer | a synthetic principal with no grant at all (signed in, nothing to see) |
-| owner | a synthetic principal that registers the run's tagged company through the normal UI; staff approve it |
-| manager | a synthetic principal the owner makes store manager of the run's store through the normal UI |
+| owner | a synthetic principal with an org-owner grant on the run's tagged company; the harness inserts the company and the grant directly |
+| manager | a synthetic principal with store manager access to the run's store; the harness inserts the store and the access directly |
 | staff | a synthetic principal with an operator staff grant made by the harness, revoked at the end |
 
-The harness writes the people, the company, the store, the grants (through PostgresAuthzStore, so they are audited) and the store access directly. Journeys make everything else through the app's own pages. The journey contract is in CONTRACT.md.
+The harness writes the people, the company, the store, the grants (through PostgresAuthzStore, so they are audited), the store access and the candidate's placement at the run's store directly. Unseed revokes the grants and access, deletes the session rows and ends the placement. Journeys make everything else through the app's own pages. The journey contract is in CONTRACT.md.
 
-## Recruit and work screens (importer lane, 22 rows)
+## Recruit and work screens (importer lane, 22 rows): PLANNED
+
+Only C-06 and C-07 have journeys today (`lanes/recruit.mjs`), and neither makes the fixtures below. The table is the plan for the remaining rows, not what the walk covers yet.
 
 | Screens | Persona | Data the walk makes first |
 |---|---|---|
@@ -43,7 +45,7 @@ The harness writes the people, the company, the store, the grants (through Postg
 | M-03, M-04 | manager | approve the run's session; see the assignment change |
 | O-11 | owner | the run's work log and decision |
 
-Order: staff and owner set up, the candidate acts, then the manager and staff close. Each journey can also be run alone. In that case it builds its own setup with a fresh tag.
+Planned order: staff and owner set up, the candidate acts, then the manager and staff close. Each journey will also run alone, building its own setup with a fresh tag; that standalone setup is not built yet.
 
 ## Proof before staging
 

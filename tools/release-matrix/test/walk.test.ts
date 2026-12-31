@@ -146,3 +146,32 @@ test("WALK_LANES: every lane journey names a matrix screen and a persona, once p
   assert.deepEqual(selectJourneys(journeys, "C-06").map((j) => j.screen), ["C-06"]);
   assert.throws(() => selectJourneys(journeys, "C-06,Z-99"), /walk.config.screens/);
 });
+
+test("WALK_DEADLINE_SIGNIN: the case deadline covers the first sign-in, and a sign-in that completes late removes its own session", async () => {
+  const d = fakeDb(), b = fakeBrowser();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow: SeedPort = { ...d.db, async putSession(token, id) { await gate; await d.db.putSession(token, id); } };
+  let ran = 0;
+  const result = await walk([J("C-06", "slow sign-in", "candidate", async () => { ran++; })], { ...base(slow, b.browser), caseTimeoutMs: 5, settleMs: 50 });
+  assert.deepEqual([result.cases[0]!.status, ran], ["walk.harness.timeout", 0], "the case times out while signing in");
+  assert.equal(result.cleanup.sessionsLeft, -1, "a sign-in still in flight leaves the session count unknown, never zero");
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(d.sessions.size, 0, "the late session row is deleted by its own sign-in");
+  assert.ok(b.contexts.every((c) => c.closed), "and its context closed");
+});
+
+test("WALK_DEADLINE_LATE_PAGE: after a case ends no sign-in starts, and one that settles within the bound leaves cleanup counted", async () => {
+  const d = fakeDb(), b = fakeBrowser();
+  let later: Promise<unknown> | undefined;
+  const result = await walk([J("A-08", "late hand-off", "staff", async (_page, ctx) => {
+    setTimeout(() => { later = ctx.pageAs("candidate").catch((e: Error) => e.message); }, 15);
+    await new Promise((r) => setTimeout(r, 60));
+  })], { ...base(d.db, b.browser), caseTimeoutMs: 5 });
+  assert.equal(result.cases[0]!.status, "walk.harness.timeout");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(await later, "walk.harness.ended", "a hand-off after the case ended is refused");
+  assert.deepEqual(result.cleanup, { sessionsLeft: 0, grantsLeft: 0, storeAccessLeft: 0 });
+  assert.equal(d.sessions.size, 0);
+});

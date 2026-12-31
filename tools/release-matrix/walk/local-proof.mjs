@@ -7,7 +7,7 @@
 // entrypoint does) over a fresh disposable PostgreSQL database named by WALK_PROOF_DATABASE_URL, serves
 // it on https://localhost with a throwaway certificate, creates the run's synthetic personas and rows the
 // way the staging harness will, signs each persona in with a session row, and runs the lane's journeys
-// in Chromium. WALK_PROOF_CONTROL=ungranted runs it without the staff and owner grants (expect failures).
+// in Chromium. WALK_PROOF_CONTROL=ungranted runs it without the staff and owner grants and store access (expect failures).
 // Prints `{screen, case, status, ms}` per journey and a fixed failure code, never page text.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -82,7 +82,7 @@ try {
   browser = await chromium.launch(process.env.WALK_PROOF_CHROMIUM ? { executablePath: process.env.WALK_PROOF_CHROMIUM } : {});
   // Locally the certificate is throwaway, so the browser is told to accept it; staging keeps TLS verification.
   const local = { newContext: (o) => browser.newContext({ ...o, ignoreHTTPSErrors: true }) };
-  const db = await postgresSeed(pool, root);
+  const db = await postgresSeed(pool, root, { ungranted: process.env.WALK_PROOF_CONTROL === "ungranted" });
   const run = String(Date.now());
   const result = await walk(journeys, { run, revision: "0".repeat(40), origin: base, db, browser: local });
   for (const line of walkReceipt(result)) console.log(line);
