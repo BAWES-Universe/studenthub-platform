@@ -19,6 +19,8 @@ export interface CampaignRecord extends Record<CampaignField, string | null> {
 }
 /** Default bound on one click's statement: past it the database cancels the count (57014) and nothing is written. */
 export const CLICK_STATEMENT_TIMEOUT_MS = 2_000;
+/** Default cap on clicks holding or waiting for a pooled session at once; the rest are dropped, uncounted. */
+export const CLICKS_IN_FLIGHT_MAX = 2;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONFLICT = "(utm_source, utm_medium, utm_campaign, utm_content, utm_term) WHERE retired_at IS NULL";
 // Another live campaign with the same UTM values (NULLs equal, as the unique index treats them).
@@ -30,12 +32,19 @@ interface Row {
 }
 
 export class PostgresCampaignsStore {
-  readonly #pool: pg.Pool; readonly #owns: boolean; readonly #clickTimeoutMs: number;
-  /** `clickTimeoutMs` bounds one click's statement in the database (statement_timeout), so a slow database ends it. */
-  constructor(options: { connectionString?: string; pool?: pg.Pool; clickTimeoutMs?: number } = {}) {
-    const timeout = options.clickTimeoutMs ?? CLICK_STATEMENT_TIMEOUT_MS;
+  readonly #pool: pg.Pool; readonly #owns: boolean; readonly #clickTimeoutMs: number; readonly #clicksInFlightMax: number;
+  #clicksInFlight = 0;
+  /**
+   * `clickTimeoutMs` bounds one click's statement in the database (statement_timeout), so a slow database ends it.
+   * `clicksInFlightMax` caps the clicks that hold or wait for a session of the pool, which is shared with staff pages:
+   * a click past the cap is dropped before it asks the pool for a session, so a slow database never queues clicks
+   * ahead of staff queries.
+   */
+  constructor(options: { connectionString?: string; pool?: pg.Pool; clickTimeoutMs?: number; clicksInFlightMax?: number } = {}) {
+    const timeout = options.clickTimeoutMs ?? CLICK_STATEMENT_TIMEOUT_MS, cap = options.clicksInFlightMax ?? CLICKS_IN_FLIGHT_MAX;
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60_000) throw new RangeError("invalid_click_timeout");
-    this.#clickTimeoutMs = timeout;
+    if (!Number.isSafeInteger(cap) || cap < 1 || cap > 16) throw new RangeError("invalid_clicks_in_flight_max");
+    this.#clickTimeoutMs = timeout; this.#clicksInFlightMax = cap;
     this.#owns = !options.pool;
     this.#pool = options.pool ?? new pg.Pool({ connectionString: options.connectionString ?? databaseUrl() });
   }
@@ -63,13 +72,20 @@ export class PostgresCampaignsStore {
   async click(link: { readonly id: string } | { readonly values: Record<CampaignField, string | null> }, day: string): Promise<boolean> {
     const [where, params] = "id" in link ? ["(m.id = $2 OR m.legacy_utm_uuid = $3)", [UUID.test(link.id) ? link.id : null, link.id]]
       : [SAME, [link.values.utmSource, link.values.utmMedium, link.values.utmCampaign, link.values.utmContent, link.values.utmTerm]];
+    // Best effort: past the cap the click is dropped (false) without touching the pool.
+    if (this.#clicksInFlight >= this.#clicksInFlightMax) return false;
+    this.#clicksInFlight++;
+    try { return await this.#clickOnce(where, [day, ...params]); } finally { this.#clicksInFlight--; }
+  }
+
+  async #clickOnce(where: string, params: readonly unknown[]): Promise<boolean> {
     const client = await this.#pool.connect();
     try {
       await client.query("BEGIN");
       await client.query(`SET LOCAL statement_timeout = ${this.#clickTimeoutMs}`);
       const result = await client.query(
         `INSERT INTO marketing_campaign_clicks(campaign_id, day, clicks) SELECT m.id, $1::date, 1 FROM marketing_campaigns m WHERE ${where} LIMIT 1
-           ON CONFLICT (campaign_id, day) DO UPDATE SET clicks = marketing_campaign_clicks.clicks + 1, updated_at = clock_timestamp()`, [day, ...params]);
+           ON CONFLICT (campaign_id, day) DO UPDATE SET clicks = marketing_campaign_clicks.clicks + 1, updated_at = clock_timestamp()`, [...params]);
       await client.query("COMMIT");
       client.release();
       return result.rowCount === 1;

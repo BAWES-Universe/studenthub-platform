@@ -60,7 +60,7 @@ function campaignsHtml(page: CampaignsPage, origin: string | undefined, alert?: 
     const edit = c.retired ? "<small>Retired</small>" : `<details><summary>Edit</summary><form method="post" action="${CAMPAIGNS_PATH}">`
       + `<input type="hidden" name="action" value="update"><input type="hidden" name="id" value="${esc(c.id)}">`
       + fields(c, c.investment) + ` <button type="submit">Save</button></form>`
-      + `<form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="${esc(c.id)}"><button type="submit">Retire</button></form></details>${origin ? `<details><summary>Link</summary><p><code>${esc(`${origin}/?utm_id=${c.id}`)}</code></p><p>Add <code>?utm_id=${esc(c.id)}</code> to any StudentHub address to count its clicks here.</p></details>` : ""}`;
+      + `<form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="${esc(c.id)}"><button type="submit">Retire</button></form></details>${origin ? `<details><summary>Link</summary><p><code>${esc(`${origin}/?utm_id=${c.id}`)}</code></p><p>Add <code>?utm_id=${esc(c.id)}</code> to any StudentHub address to count its clicks here, or <code>&amp;utm_id=${esc(c.id)}</code> when the address already has a <code>?</code>.</p></details>` : ""}`;
     return `<tr${c.retired ? ` class="retired"` : ""}>${cells}<td>${esc(c.investment)}</td><td>${c.clicks.recent}</td><td>${c.clicks.total}</td><td>${edit}</td></tr>`;
   }).join("");
   return `<main><h1>Marketing campaigns</h1><p>UTM campaigns staff tag links with, as of ${esc(page.day)} (Kuwait time). `

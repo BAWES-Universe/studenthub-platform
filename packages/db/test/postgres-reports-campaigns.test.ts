@@ -131,7 +131,9 @@ test("REPORTS_CAMPAIGNS a click finds its campaign by own id, legacy id or live 
     VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $9)`, [made.id, v.utmSource, v.utmMedium, v.utmCampaign, v.utmContent, v.utmTerm, legacy, staff, AT]);
   const { investment: _none, ...values } = v;
   const total = async (id: string) => (await store.list(day, 30)).find(r => r.id === id)!.clicks;
-  assert.deepEqual(await Promise.all(Array.from({ length: 12 }, (_, i) => store.click(i % 3 === 0 ? { id: made.id } : i % 3 === 1 ? { id: legacy } : { values }, day))), Array(12).fill(true));
+  // Clicks arriving together, under a cap that admits all of them (the cap's own test drops the excess).
+  const wide = new PostgresCampaignsStore({ pool, clicksInFlightMax: 16 });
+  assert.deepEqual(await Promise.all(Array.from({ length: 12 }, (_, i) => wide.click(i % 3 === 0 ? { id: made.id } : i % 3 === 1 ? { id: legacy } : { values }, day))), Array(12).fill(true));
   assert.deepEqual(await total(made.id), { recent: 12, total: 12 });
   for (const link of [{ id: randomUUID() }, { id: "utm_unknown" }, { values: { ...values, utmContent: null } }]) assert.equal(await store.click(link, day), false);
   assert.deepEqual(await total(made.id), { recent: 12, total: 12 });
@@ -173,4 +175,33 @@ test("REPORTS_CAMPAIGNS a click held up in the database is ended by its own dead
     } finally { idle.release(); }
     assert.equal(await bounded.click({ id: made.id }, day), true, "the next click counts");
   } finally { await single.end(); }
+});
+
+test("REPORTS_CAMPAIGNS while the database is slow, clicks past the cap are dropped before they ask the shared pool for a session", { timeout: 15_000 }, async () => {
+  const made = await store.create(vals(), staff, AT);
+  assert.ok("id" in made);
+  const day = "2026-11-23";
+  assert.throws(() => new PostgresCampaignsStore({ pool, clicksInFlightMax: 0 }), /invalid_clicks_in_flight_max/);
+  // A pool of one session, as a busy shared pool looks: a staff query holds its only session.
+  const shared = new pg.Pool({ connectionString: URL, max: 1 });
+  const capped = new PostgresCampaignsStore({ pool: shared, clicksInFlightMax: 2 });
+  const staffQuery = await shared.connect();
+  let held = true;
+  try {
+    const waiting: Promise<boolean>[] = [capped.click({ id: made.id }, day), capped.click({ id: made.id }, day)];
+    const started = Date.now();
+    const extra = Array.from({ length: 5 }, () => capped.click({ id: made.id }, day));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const dropped = await Promise.race([Promise.all(extra), new Promise<"waiting">(r => { timer = setTimeout(() => r("waiting"), 1_000); })]);
+    clearTimeout(timer);
+    assert.deepEqual(dropped, Array(5).fill(false), "past the cap: dropped, not waiting for a session");
+    assert.ok(Date.now() - started < 200, "at once, without waiting for a session");
+    assert.equal(shared.waitingCount, 2, "only the capped clicks wait for the pool");
+    // A staff query asked for now waits behind at most the cap, not behind every click.
+    staffQuery.release(); held = false;
+    assert.deepEqual(await Promise.all(waiting), [true, true], "the capped clicks count once the session is free");
+    await Promise.allSettled(extra);
+    assert.equal(await capped.click({ id: made.id }, day), true, "and the cap is free again");
+    assert.deepEqual((await store.list(day, 30)).find(r => r.id === made.id)!.clicks, { recent: 3, total: 3 });
+  } finally { if (held) staffQuery.release(); await shared.end(); }
 });

@@ -150,9 +150,12 @@ test("REPORTS_CAMPAIGNS a page opened from a campaign link counts once and goes 
   assert.deepEqual(await open("/?utm_id=a", { headers: { "sec-purpose": "prefetch;prerender" } }), on("/"));
   assert.deepEqual(seen, []);
   // Not a page view, or not tagged: left to the other routes. An address that would leave this site is never redirected to.
-  for (const [path, init] of [["/", {}], ["/?note=utm_id", {}], ["/?utm_id=a", { method: "POST" }], ["/?utm_id=a", { headers: { accept: "application/json" } }],
-    ["//elsewhere.example/?utm_id=a", {}], ["/%5C/../\\elsewhere.example?utm_id=a", {}]] as [string, RequestInit][]) {
-    const got = await open(path, init);
+  for (const [path, init] of [["/", {}], ["/?note=utm_id", {}], ["/?utm_id=a", { method: "POST" }], ["/?utm_id=a", { headers: { accept: "application/json" } }]] as [string, RequestInit][]) {
+    assert.equal((await open(path, init)).status, 418, `${path} ${init.method ?? "GET"} is left to the other routes`);
+  }
+  assert.deepEqual(seen, [], "and counts nothing");
+  for (const path of ["//elsewhere.example/?utm_id=a", "/%5C/../\\elsewhere.example?utm_id=a"]) {
+    const got = await open(path);
     assert.ok(got.status === 418 || (got.status === 302 && /^\/(?![/\\])/.test(got.to ?? "")), `${path}: ${JSON.stringify(got)}`);
   }
   broken = true;
@@ -161,7 +164,13 @@ test("REPORTS_CAMPAIGNS a page opened from a campaign link counts once and goes 
 
 test("REPORTS_CAMPAIGNS a slow count never holds up the visitor: one try, the page at the deadline, nothing left behind", { timeout: 10_000 }, async (t) => {
   const tries: CampaignLink[] = []; let settle!: { resolve(v: boolean): void; reject(e: Error): void };
-  const service = { campaignClick(link: CampaignLink) { tries.push(link); return new Promise<boolean>((resolve, reject) => { settle = { resolve, reject }; }); } };
+  let started: () => void = () => undefined;
+  const service = { campaignClick(link: CampaignLink) {
+    tries.push(link);
+    return new Promise<boolean>((resolve, reject) => { settle = { resolve, reject }; started(); });
+  } };
+  // Resolves when the next count starts.
+  const nextCall = () => new Promise<void>(r => { started = r; });
   const unhandled: unknown[] = []; const onUnhandled = (e: unknown) => unhandled.push(e);
   process.on("unhandledRejection", onUnhandled);
   const server = createServer(async (req, res) => { if (!await handleCampaignClick(req, res, service, 100)) { res.writeHead(418); res.end(); } });
@@ -175,6 +184,7 @@ test("REPORTS_CAMPAIGNS a slow count never holds up the visitor: one try, the pa
     return { status: res.status, to: res.headers.get("location"), took: Date.now() - started };
   };
   const quiet = timers();
+  let call = nextCall();
   // The count never answers: the visitor still gets the page at the deadline, and the count was tried once.
   const slow = await visit("/jobs?utm_id=a");
   assert.deepEqual([slow.status, slow.to, tries.length], [302, "/jobs", 1]);
@@ -185,8 +195,10 @@ test("REPORTS_CAMPAIGNS a slow count never holds up the visitor: one try, the pa
   await new Promise(r => setTimeout(r, 50));
   assert.deepEqual([tries.length, unhandled], [1, []]);
   // A count that answers quickly sends the page at once.
+  await call;
+  call = nextCall();
   const fast = visit("/work?utm_id=b");
-  await new Promise(r => setTimeout(r, 10));
+  await call; // the second count has started, so `settle` is its deferred
   settle.resolve(true);
   const got = await fast;
   assert.deepEqual([got.status, got.to, tries.length], [302, "/work", 2]);
