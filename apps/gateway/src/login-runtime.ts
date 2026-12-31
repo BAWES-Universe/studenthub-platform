@@ -354,8 +354,9 @@ export function createRuntimeLoginFromEnv(
     clientSecret: value("OIDC_CLIENT_SECRET"),
     callbackUrl,
     allowedReturnUrls,
-    // A fresh sign-in comes back only to the legacy access decision authorize page (migration 0416).
-    freshReturnUrls: [new URL("/admin/access/legacy/authorize", callbackUrl).href],
+    // A fresh sign-in comes back only to the legacy access decision authorize page (migration 0416) and to deleting
+    // your own account (PD-29, migration 0426).
+    freshReturnUrls: [new URL("/admin/access/legacy/authorize", callbackUrl).href, new URL("/account/delete", callbackUrl).href],
     clockSkewSeconds: 60,
     subjectPolicy: (subject) => UNIVERSE_SUBJECT_POLICY.humanSubjectPattern.test(subject),
     ...(upstream ? { upstreamCheckSeconds: upstream.checkSeconds } : {}),

@@ -686,7 +686,10 @@ export function renderAccount(list: AccountSessionList, notice = "", person: Acc
   return layout(`<div class="profile-heading"><h1>Account<span class="accent">.</span></h1></div>${notice}${who}`
     + `<section><h2>Where you are signed in</h2>${summary}<div class="directory-table"><table><caption>Your StudentHub sign-ins (Kuwait time)</caption><thead><tr><th scope="col">Where</th><th scope="col">Signed in</th><th scope="col">Ends by itself</th></tr></thead><tbody>${rows}</tbody></table></div>${capped}</section>`
     + `<section><h2>Sign out everywhere</h2><p>This signs you out of StudentHub in every browser and device, this one included. Your Universe sign-in is not changed; sign in again to come back.</p>`
-    + `<form action="/account/sign-out-everywhere" method="post"><button type="submit">Sign out everywhere</button></form></section>`, "account");
+    + `<form action="/account/sign-out-everywhere" method="post"><button type="submit">Sign out everywhere</button></form></section>`
+    // PD-29: deleting your own account, after signing in again (person-deletion.ts).
+    + `<section><h2>Delete your account</h2><p>You can no longer sign in to StudentHub, and companies no longer see your profile. Your Universe account is not changed.</p>`
+    + `<p><a class="text-link" href="/account/delete">Delete my account →</a></p></section>`, "account");
 }
 
 // --- Request handling ---------------------------------------------------------

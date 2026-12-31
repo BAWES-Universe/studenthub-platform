@@ -15,9 +15,11 @@ const base = `/workspace/people/${REAL_PROFILE_OTHER_PERSON}`, page = `${base}/d
 
 type Call = readonly [string, ...unknown[]];
 
-async function setup(t: TestContext, options: { staff?: boolean; refuse?: string; pausedOtherwise?: boolean } = {}) {
+const NOW = 1_800_000_000, FRESH_SESSION = "fresh-session-0000000000000000000000000", STALE_SESSION = "stale-session-0000000000000000000000000", AHEAD_SESSION = "ahead-session-0000000000000000000000000";
+
+async function setup(t: TestContext, options: { staff?: boolean; refuse?: string; pausedOtherwise?: boolean; selfRefuse?: string } = {}) {
   const calls: Call[] = [];
-  const deletions: PersonDeletionRecord[] = [{ deletionId: "d-old", deletedByName: "Sara \"S\"", deletedAt: "2026-11-20T06:30:00.000Z", state: "restored", restoredByName: "Adel", restoredAt: "2026-11-21T07:00:00.000Z" }];
+  const deletions: PersonDeletionRecord[] = [{ deletionId: "d-old", deletedByName: "Sara \"S\"", deletedAt: "2026-11-20T06:30:00.000Z", state: "restored", bySelf: false, restoredByName: "Adel", restoredAt: "2026-11-21T07:00:00.000Z" }];
   let authzRef: { listGrantsForPrincipal(id: string): Promise<readonly { role: string; scope: string; orgId: string }[]> } | undefined;
   const allowed = async (actor: string, principal: string) => principal === REAL_PROFILE_OTHER_PERSON && hasOperatorStaffGrant(await authzRef!.listGrantsForPrincipal(actor));
   const store: PersonDeletionHttp["store"] = {
@@ -27,7 +29,7 @@ async function setup(t: TestContext, options: { staff?: boolean; refuse?: string
       if (options.refuse) return { kind: "refused", reason: options.refuse };
       if (deletions.some((d) => d.state === "live")) return { kind: "refused", reason: "already_paused" };
       const deletionId = IDS[deletions.length - 1]!;
-      deletions.unshift({ deletionId, deletedByName: "Me", deletedAt: "2026-12-31T09:00:00.000Z", state: "live", restoredByName: null, restoredAt: null });
+      deletions.unshift({ deletionId, deletedByName: "Me", deletedAt: "2026-12-31T09:00:00.000Z", state: "live", bySelf: false, restoredByName: null, restoredAt: null });
       return { kind: "deleted", deletionId };
     },
     async restore(actor, principal, deletionId) {
@@ -38,11 +40,18 @@ async function setup(t: TestContext, options: { staff?: boolean; refuse?: string
       deletions[live] = { ...deletions[live]!, state: "restored", restoredByName: "Me", restoredAt: "2026-12-31T10:00:00.000Z" };
       return { kind: "restored", restored: 1, leftOut: 0 };
     },
+    async selfDelete(principal, authTime) {
+      calls.push(["selfDelete", principal, authTime]);
+      return options.selfRefuse ? { kind: "refused", reason: options.selfRefuse } : { kind: "deleted", deletionId: IDS[0]! };
+    },
   };
   const people: PeopleDirectoryStore = { async page() { return { rows: [person], total: 1 }; }, async person(id: string) { return id === person.principalId ? person : null; } };
   const server = await startRealProfileServer(t, {
-    extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), personDeletion: { sessions: services.sessions, store } } as never; },
+    extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), personDeletion: { sessions: services.sessions, store, now: () => NOW } } as never; },
   });
+  await server.sessions.put({ id: FRESH_SESSION, personId: REAL_PROFILE_OTHER_PERSON, authTime: NOW - 120 } as never);
+  await server.sessions.put({ id: STALE_SESSION, personId: REAL_PROFILE_OTHER_PERSON, authTime: NOW - 301 } as never);
+  await server.sessions.put({ id: AHEAD_SESSION, personId: REAL_PROFILE_OTHER_PERSON, authTime: NOW + 20 } as never);
   if (options.staff !== false) await server.authz.grantMany(REAL_PROFILE_PERSON, [{ orgId: "root", role: "staff", scope: "subtree" }]);
   return { server, calls, deletions };
 }
@@ -126,4 +135,62 @@ test("PD36_DENY non-staff, the person, no session, a bad id, a stray query or an
     assert.equal(response.status, 403, `PD36_DENY ${JSON.stringify(headers)}`);
   }
   assert.deepEqual(writes(staff), [], "PD36_DENY no write reached the store");
+});
+
+test("PD36_PAGE a deletion the person made says so", async (t) => {
+  const x = await setup(t);
+  x.deletions.unshift({ deletionId: IDS[0]!, deletedByName: "Noor", deletedAt: "2026-12-31T09:00:00.000Z", state: "live", bySelf: true, restoredByName: null, restoredAt: null });
+  assert.ok((await (await x.server.get(page)).text()).includes('<li data-state="live"><strong>Deleted</strong> by the person themselves, 31 Dec 2026, 12:00 Kuwait time</li>'));
+});
+
+// PD-29: the person deletes their own account (legacy candidate AccountController actionDeleteProfile), after signing in again.
+const own = "/account/delete";
+
+test("PD29_PAGE an old sign-in is sent to sign in again; a fresh one gets the form; the Account page links here", async (t) => {
+  const x = await setup(t);
+  for (const session of [REAL_PROFILE_OTHER_SESSION, STALE_SESSION]) {
+    const response = await x.server.get(own, session);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.ok(html.includes(`href="/login/universe?${new URLSearchParams({ return_to: REAL_PROFILE_ORIGIN + own, fresh: "1" }).toString().replace(/&/g, "&amp;")}"`), `PD29_PAGE sign in again (${session})`);
+    assert.doesNotMatch(html, /<form/, "PD29_PAGE no form without a fresh sign-in");
+    assert.match(html, /Nothing is erased: your pay, work, documents and history are kept/);
+  }
+  const ahead = await (await x.server.get(own, AHEAD_SESSION)).text();
+  assert.match(ahead, /Wait 20 seconds, then reload this page\./, "PD29_PAGE clock skew waits, never 'sign in again'");
+  assert.doesNotMatch(ahead, /<form/);
+  const fresh = await (await x.server.get(own, FRESH_SESSION)).text();
+  assert.ok(fresh.includes(`<form class="p-stack" method="post" action="${own}"><label><input type="checkbox" name="confirm" value="yes" required> Delete my StudentHub account</label>`), "PD29_PAGE the form");
+  assert.match(fresh, /Your Universe account is not changed\./);
+  assert.deepEqual(writes(x), []);
+});
+
+test("PD29_FLOW a fresh sign-in deletes the session's own account and signs out", async (t) => {
+  const x = await setup(t);
+  const done = await post(x, own, "confirm=yes", {}, FRESH_SESSION);
+  assert.equal(done.status, 303);
+  assert.equal(done.headers.get("location"), "/signed-out");
+  assert.match(done.headers.get("set-cookie") ?? "", /^__Host-studenthub_session=; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=0/);
+  assert.deepEqual(writes(x), [["selfDelete", REAL_PROFILE_OTHER_PERSON, NOW - 120]], "PD29_FLOW the session's person and its auth_time, never an id from the request");
+});
+
+test("PD29_REFUSE no tick, an old or early sign-in, another site, no session and the store's refusals", async (t) => {
+  const x = await setup(t);
+  for (const body of ["", "confirm=no", "confirm=yes&person=x"]) assert.equal((await post(x, own, body, {}, FRESH_SESSION)).status, 400, `PD29_REFUSE body "${body}"`);
+  assert.equal((await post(x, own, "confirm=yes", {}, STALE_SESSION)).status, 403, "PD29_REFUSE old sign-in");
+  assert.equal((await post(x, own, "confirm=yes", {}, REAL_PROFILE_OTHER_SESSION)).status, 403, "PD29_REFUSE no auth_time");
+  assert.equal((await post(x, own, "confirm=yes", {}, AHEAD_SESSION)).status, 409, "PD29_REFUSE early sign-in");
+  for (const headers of [{ origin: "https://evil.invalid" }, { "sec-fetch-site": "cross-site" }] as Record<string, string>[]) assert.equal((await post(x, own, "confirm=yes", headers, FRESH_SESSION)).status, 403);
+  assert.equal((await post(x, `${own}?x=1`, "confirm=yes", {}, FRESH_SESSION)).status, 404, "PD29_REFUSE a query");
+  assert.equal((await fetch(x.server.url + own, { headers: { accept: "text/html" }, redirect: "manual" })).status, 401, "PD29_REFUSE no session");
+  assert.deepEqual(writes(x), [], "PD29_REFUSE nothing reached the store");
+  for (const [reason, message] of [["has_roles", /also has work access/], ["assigned", /current or future work assignment/], ["already_paused", /paused or already deleted/], ["reauth_stale", /more than five minutes old/]] as const) {
+    const r = await setup(t, { selfRefuse: reason });
+    const response = await post(r, own, "confirm=yes", {}, FRESH_SESSION);
+    const html = await response.text();
+    assert.equal(response.status, 409, `PD29_REFUSE ${reason}`);
+    assert.match(html, message);
+    if (reason === "reauth_stale") assert.match(html, /Sign in again/, "PD29_REFUSE a stale refusal offers sign-in, not the form");
+  }
 });
