@@ -80,7 +80,7 @@ export type ContractCompanies = ReadonlyMap<string, string>;
 export type ContractCurrencies = ReadonlyMap<string, string>;
 
 const LEGACY_ID = /^[1-9][0-9]{0,18}$/;
-const CONTRACT_REF = /^[A-Za-z0-9_-]{1,60}$/;
+const CONTRACT_REF = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,59}$/;
 const CURRENCY = /^[A-Z]{3}$/;
 const legacyId = (v: unknown): string | undefined => {
   const s = typeof v === "number" && Number.isSafeInteger(v) ? String(v) : typeof v === "string" ? v : undefined;
@@ -115,6 +115,8 @@ export const HELD_CODES: readonly HeldCode[] = ["bad_ref", "duplicate_ref", "unk
 export interface PlannedContract {
   /** Legacy `contract_uuid`; the store keeps the platform id for it in `legacy_id_maps`. */
   readonly legacyRef: string;
+  /** The legacy candidate, so the store can recheck the person under its commit. */
+  readonly legacyCandidateId: string;
   readonly candidatePrincipalId: string;
   readonly companyOrgId: string;
   readonly storeId: string;
@@ -195,7 +197,7 @@ function activeOn(row: Row, runDate: string): boolean {
 }
 
 function digestOf(c: Omit<PlannedContract, "digest">): string {
-  const ordered = [c.legacyRef, c.candidatePrincipalId, c.companyOrgId, c.storeId, c.payModel, c.startDate, c.endDate, c.currencyId,
+  const ordered = [c.legacyRef, c.legacyCandidateId, c.candidatePrincipalId, c.companyOrgId, c.storeId, c.payModel, c.startDate, c.endDate, c.currencyId,
     c.transferCost, c.autoGenerate, c.status, c.candidateHourlyRate, c.companyHourlyRate, c.candidateTotal, c.companyTotal,
     c.completionPercentage, c.salaryDay, c.createdAt, c.updatedAt, c.billingCompanyLegacyId];
   return createHash("sha256").update(`${M5_CONTRACT_REVISION}\n${JSON.stringify(ordered)}`).digest("hex");
@@ -301,7 +303,7 @@ export function planPayContracts(sources: M5ContractSources, people: ContractPeo
     if (auto && model !== "monthly_salary") autoGenerateIgnored++;
     const billing = legacyId(row.parent_company_id) ?? company;
     const base: Omit<PlannedContract, "digest"> = {
-      legacyRef: ref, candidatePrincipalId: person, companyOrgId: org, storeId: store, payModel: model, startDate: start, endDate: end,
+      legacyRef: ref, legacyCandidateId: candidate!, candidatePrincipalId: person, companyOrgId: org, storeId: store, payModel: model, startDate: start, endDate: end,
       currencyId: currency, transferCost, autoGenerate: auto && model === "monthly_salary",
       status: deleted ? "deleted" : active ? "active" : "inactive",
       candidateHourlyRate, companyHourlyRate, candidateTotal, companyTotal, completionPercentage, salaryDay,
@@ -320,4 +322,54 @@ export function heldCounts(plan: ContractPlan): Readonly<Record<string, number>>
   const out: Record<string, number> = {};
   for (const h of plan.held) out[h.code] = (out[h.code] ?? 0) + 1;
   return Object.fromEntries(Object.entries(out).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+// --- Reconciliation ----------------------------------------------------------------------------
+
+/** A mapped contract as persisted (`PostgresLegacyPayContractStore.stored`). */
+export interface StoredContract {
+  readonly legacyRef: string; readonly digest: string; readonly candidatePrincipalId: string | null; readonly companyOrgId: string | null;
+  readonly storeId: string | null; readonly payModel: string | null; readonly startDate: string | null; readonly endDate: string | null;
+  readonly currencyId: string | null; readonly transferCost: string | null; readonly autoGenerate: boolean | null; readonly status: string | null;
+  readonly candidateHourlyRate: string | null; readonly companyHourlyRate: string | null; readonly candidateTotal: string | null;
+  readonly companyTotal: string | null; readonly completionPercentage: number | null; readonly salaryDay: number | null;
+}
+
+export interface ContractReconciliation {
+  /** Planned but not persisted (or its map row names no contract). */
+  readonly missing: readonly string[];
+  /** Persisted with a value or digest the plan does not hold. */
+  readonly changed: readonly string[];
+  /** Mapped on the platform but no longer in legacy's contract table: reported, never deleted. */
+  readonly vanished: readonly string[];
+  /** Held in this plan but persisted by an earlier run. */
+  readonly heldButStored: readonly string[];
+  readonly storeMatchesPlan: boolean;
+}
+
+const same = (a: unknown, b: unknown) => (a ?? null) === (b ?? null);
+
+/** Compares the persisted rows, field by field, with the plan. Conflicts show here as changed. */
+export function reconcileContracts(plan: ContractPlan, stored: readonly StoredContract[], legacyRefs: ReadonlySet<string>): ContractReconciliation {
+  const byRef = new Map(stored.map((s) => [s.legacyRef, s]));
+  const missing: string[] = [], changed: string[] = [], vanished: string[] = [], heldButStored: string[] = [];
+  for (const c of plan.contracts) {
+    const s = byRef.get(c.legacyRef);
+    if (!s || s.payModel === null) { missing.push(c.legacyRef); continue; }
+    const fields: [unknown, unknown][] = [[s.digest, c.digest], [s.candidatePrincipalId, c.candidatePrincipalId], [s.companyOrgId, c.companyOrgId],
+      [s.storeId, c.storeId], [s.payModel, c.payModel], [s.startDate, c.startDate], [s.endDate, c.endDate], [s.currencyId, c.currencyId],
+      [s.transferCost, c.transferCost], [s.autoGenerate, c.autoGenerate], [s.status, c.status], [s.candidateHourlyRate, c.candidateHourlyRate],
+      [s.companyHourlyRate, c.companyHourlyRate], [s.candidateTotal, c.candidateTotal], [s.companyTotal, c.companyTotal],
+      [s.completionPercentage, c.completionPercentage], [s.salaryDay, c.salaryDay]];
+    if (!fields.every(([a, b]) => same(a, b))) changed.push(c.legacyRef);
+  }
+  const planned = new Set(plan.contracts.map((c) => c.legacyRef));
+  const heldRefs = new Set(plan.held.map((h) => h.legacyRef));
+  for (const s of stored) {
+    if (planned.has(s.legacyRef)) continue;
+    if (!legacyRefs.has(s.legacyRef)) vanished.push(s.legacyRef);
+    else if (heldRefs.has(s.legacyRef)) heldButStored.push(s.legacyRef);
+  }
+  return { missing, changed, vanished, heldButStored,
+    storeMatchesPlan: missing.length === 0 && changed.length === 0 && vanished.length === 0 && heldButStored.length === 0 };
 }
