@@ -4,11 +4,13 @@ import { FINANCE_TRANSFER_STATUSES, LEGACY_TRANSFER_STATUSES, type BankFileManif
 import { longDate } from "../../../../packages/reports/src/id-card-pdf.js";
 import { sessionCookie } from "../recruit/http-common.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
+import type { FinanceTransferAction } from "@studenthub/db/billing";
 import { BANK_RESULTS_PATH, transferIdOf } from "./bank-results-http.js";
 import { TRANSFER_STATUS_NAME, transferStatus } from "./invoices-http.js";
 
 /**
- * Finance transfers (matrix A-18; legacy admin `TransferController::actionList` and `actionView`). Read only.
+ * Finance transfers (matrix A-18; legacy admin `TransferController::actionList` and `actionView`). The pages read; the
+ * detail page offers the actions the viewer may take now, which post to finance-transfer-actions-http.ts.
  *
  * GET /finance/transfers lists the salary transfers of every company StudentHub Finance settles, newest period
  * first, 100 a page (`?page=N`), optionally of one status (`?status=locked`), each linking to its detail.
@@ -48,11 +50,15 @@ export interface FinanceTransfersHttp {
   earlier(viewer: string, filter: { status?: LegacyTransferStatus; page: number }): Promise<FinanceLegacyTransferPage | null | undefined>;
   /** One earlier transfer; null when missing or not the viewer's; undefined when not wired. */
   earlierTransfer(viewer: string, legacyTransferId: string): Promise<FinanceLegacyTransferDetail | null | undefined>;
+  /** A-18: the actions the viewer may take on the transfer now, as its page offers them; null when none can be decided; undefined when not wired. */
+  actions(viewer: string, transferId: string): Promise<{ readonly status: string; readonly actions: readonly FinanceTransferAction[] } | null | undefined>;
 }
+/** The A-18 actions store's read of what the viewer may do now; the store decides again on the writing transaction. */
+export interface FinanceTransferActionReads { available(principalId: string, transferId: string): Promise<{ readonly status: string; readonly actions: readonly FinanceTransferAction[] } | null> }
 /** The A-19 store's read the bank files page uses; the store itself decides access again. */
 export interface BankFileManifestReads { summaries(principalId: string, transferId: string, after?: string): Promise<BankFileManifestSummaryPage | null> }
 
-export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore, "get">; reads: FinanceTransferReads; bankFiles?: BankFileManifestReads; legacy?: FinanceLegacyTransferReads }): FinanceTransfersHttp {
+export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore, "get">; reads: FinanceTransferReads; bankFiles?: BankFileManifestReads; legacy?: FinanceLegacyTransferReads; actions?: FinanceTransferActionReads }): FinanceTransfersHttp {
   return {
     async viewer(sessionId) { return sessionId ? (await ports.sessions.get(sessionId))?.personId : undefined; },
     list: (viewer, filter) => ports.reads.list(viewer, filter),
@@ -61,6 +67,7 @@ export function createFinanceTransfersHttp(ports: { sessions: Pick<SessionStore,
     wrongHourly: async (viewer, filter) => ports.reads.wrongHourly ? ports.reads.wrongHourly(viewer, filter) : undefined,
     earlier: async (viewer, filter) => ports.legacy ? ports.legacy.list(viewer, filter) : undefined,
     earlierTransfer: async (viewer, id) => ports.legacy ? ports.legacy.transfer(viewer, id) : undefined,
+    actions: async (viewer, id) => ports.actions ? ports.actions.available(viewer, id) : undefined,
   };
 }
 
@@ -90,6 +97,16 @@ export const FINANCE_EARLIER_TRANSFERS_PATH = `${FINANCE_TRANSFERS_PATH}/earlier
 const EARLIER_DETAIL = /^\/finance\/transfers\/earlier\/([1-9][0-9]{0,18})$/;
 const DETAIL = /^\/finance\/transfers\/([^/]+)$/;
 const LINE_DETAIL = /^\/finance\/transfers\/([^/]+)\/lines\/([^/]+)$/;
+/** A-18 transfer actions (finance-transfer-actions-http.ts) as the transfer page offers them. */
+export const FINANCE_TRANSFER_ACTION_LABEL: Readonly<Record<FinanceTransferAction, string>> = {
+  lock: "Lock the transfer and issue its invoices",
+  cancel: "Cancel the transfer",
+  payment_sent: "Mark the company's payment as sent",
+  payment_received: "Mark the company's payment as received",
+  admin_unlock: "Unlock it back to a draft (administrators)",
+  admin_revert: "Take it back to locked (administrators)",
+};
+export const transferActionsHref = (transferId: string) => `${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(transferId)}/actions`;
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const detailHref = (id: string) => `${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(id)}`;
 const listHref = (filter: { status?: CompanyTransferStatus; page: number }) => {
@@ -152,15 +169,24 @@ function listHtml(result: FinanceTransferPage, status: CompanyTransferStatus | u
     : "<p>No transfers here.</p>"}${nav ? `<p>${nav}</p>` : ""}<p><a href="${FINANCE_EARLIER_TRANSFERS_PATH}">Earlier transfers (from the old system)</a> · <a href="${BANK_RESULTS_PATH}">Bank result files</a></p></main>`;
 }
 
-function detailHtml(t: FinanceTransferDetail): string {
+function detailHtml(t: FinanceTransferDetail, actions?: { readonly status: string; readonly actions: readonly FinanceTransferAction[] } | null): string {
   const rows = t.lines.map((l) => `<tr id="line-${esc(l.lineId)}"><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(t.currencyCode)} ${esc(l.candidateTotal)}</td>`
     + `<td>${esc(t.currencyCode)} ${esc(l.companyTotal)}</td><td>${l.paid ? "Paid" : "Not paid yet"}</td></tr>`).join("");
   return `<main><h1>Transfer</h1><p>${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}. ${esc(transferStatus(t.status, t.paymentReceivedOn))}.</p>`
     + `<p>Billed to the company: ${esc(t.currencyCode)} ${esc(t.companyTotal)}. Salaries for ${t.personCount} ${t.personCount === 1 ? "person" : "people"}: ${esc(t.currencyCode)} ${esc(t.candidateTotal)}. `
     + `Paid so far: ${esc(t.currencyCode)} ${esc(t.paidTotal)}, ${t.paidCount} of ${t.lineCount} ${t.lineCount === 1 ? "line" : "lines"}.</p>`
     + (t.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Salary</th><th>Billed</th><th>Paid</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>This transfer has no lines yet.</p>")
+    + (actions ? transferActionForms(t.transferId, actions.status, actions.actions) : "")
     + `<p><a href="${esc(`${BANK_RESULTS_PATH}/transfers/${encodeURIComponent(t.transferId)}`)}">Bank payments for this transfer</a></p>`
     + `<p><a href="${FINANCE_TRANSFERS_PATH}">All transfers</a></p></main>`;
+}
+
+/** The forms the transfer page shows for the actions the viewer may take now; empty when none. */
+export function transferActionForms(transferId: string, status: string, actions: readonly FinanceTransferAction[]): string {
+  if (!actions.length) return "";
+  return `<section><h2>Actions</h2>${actions.map((action) => `<form method="post" action="${esc(transferActionsHref(transferId))}">`
+    + `<input type="hidden" name="action" value="${esc(action)}"><input type="hidden" name="from" value="${esc(status)}">`
+    + `<button>${esc(FINANCE_TRANSFER_ACTION_LABEL[action])}</button></form>`).join("")}</section>`;
 }
 
 function lineIdOf(segment: string): string | undefined {
@@ -233,7 +259,7 @@ export async function handleFinanceTransfers(req: IncomingMessage, res: ServerRe
       const result = await service.transfer(viewer, id);
       if (!result) return notFound(req, res);
       if (!wantsHtml(req.headers.accept)) return json(res, 200, result);
-      writeHtml(res, 200, pageDocument("Transfer", detailHtml(result)), { "cache-control": "no-store" }); return true;
+      writeHtml(res, 200, pageDocument("Transfer", detailHtml(result, await service.actions(viewer, id))), { "cache-control": "no-store" }); return true;
     }
     const id = transferIdOf(lineDetail![1]!);
     const lineId = lineIdOf(lineDetail![2]!);

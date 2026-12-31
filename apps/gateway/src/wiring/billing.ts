@@ -1,6 +1,7 @@
 import pg from "pg";
-import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceGeneration, PostgresLateHoursDispositions, PostgresLockedGenerationReads, PostgresFinanceLegacyTransferReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, financeCompanyWritePolicy, operatorFinanceGate } from "@studenthub/db/billing";
-import { TransferLifecycleService } from "../../../../packages/payroll/src/transfer-lifecycle.js";
+import { PostgresBankFileBatchStore, PostgresBankResultStore, PostgresFinanceContractReads, PostgresFinanceGeneration, PostgresFinanceTransferActions, financeTransferLifecyclePolicy, PostgresLateHoursDispositions, PostgresLockedGenerationReads, PostgresFinanceLegacyTransferReads, PostgresFinanceSettledReads, PostgresFinanceTransferReads, PostgresPayHistoryReads, PostgresTransferInvoiceEffects, PostgresTransferInvoiceReads, PostgresTransferInvoiceVoids, bankResultLifecyclePolicy, financeCompanyWritePolicy, operatorFinanceGate } from "@studenthub/db/billing";
+import { TransferLifecycleService, transferTransition } from "../../../../packages/payroll/src/transfer-lifecycle.js";
+import { createFinanceTransferActionsHttp, type FinanceTransferActionsHttp } from "../billing/finance-transfer-actions-http.js";
 import { commitGeneration } from "../../../../packages/payroll/src/generation-transaction.js";
 import { lockedStaffRebuild } from "../../../../packages/payroll/src/locked-staff-rebuild.js";
 import { validatePayLine } from "../../../../packages/payroll/src/pay-lines.js";
@@ -13,7 +14,7 @@ import { createFinanceSettledHttp, type FinanceSettledHttp } from "../billing/fi
 import { createFinanceTransfersHttp, type FinanceTransfersHttp } from "../billing/finance-transfers-http.js";
 import { BANK_FILE_DEBIT_ACCOUNT_ENV, createFinanceBankFileWritesHttp, type FinanceBankFileWritesHttp } from "../billing/finance-bank-file-writes-http.js";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
-import { transferInvoiceReadDecision, transferInvoiceVoidDecision } from "../../../../packages/billing/src/transfer-invoice-access.js";
+import { transferAdminDecision, transferInvoiceReadDecision, transferInvoiceVoidDecision } from "../../../../packages/billing/src/transfer-invoice-access.js";
 import { createInvoicesHttp, type InvoicesHttp } from "../billing/invoices-http.js";
 import { invoiceBankInfo } from "../billing/invoice-pdf.js";
 import { createPayHistoryHttp, type PayHistoryHttp } from "../billing/pay-history-http.js";
@@ -28,7 +29,7 @@ type Access = ReturnType<typeof wireAccess>["services"];
  * AUB/KFH files are checked). BILLING_BANK_INFO (JSON) adds the bank block to unpaid invoices. StudentHub's finance users
  * void invoices with credit notes (F4.7) through same-origin posts from the gateway origin. All share one pool.
  */
-export function wireBilling(settings: WiringSettings, access: Access, env: Readonly<Record<string, string | undefined>>): Wired<{ readonly invoices: InvoicesHttp; readonly payHistory: PayHistoryHttp; readonly bankResults: BankResultsHttp; readonly financeTransfers: FinanceTransfersHttp; readonly financeSettled: FinanceSettledHttp; readonly financeContracts: FinanceContractsHttp; readonly financeGenerate: FinanceGenerateHttp; readonly financeBankFileWrites: FinanceBankFileWritesHttp; readonly financeLateHours: FinanceLateHoursHttp }> {
+export function wireBilling(settings: WiringSettings, access: Access, env: Readonly<Record<string, string | undefined>>): Wired<{ readonly invoices: InvoicesHttp; readonly payHistory: PayHistoryHttp; readonly bankResults: BankResultsHttp; readonly financeTransfers: FinanceTransfersHttp; readonly financeSettled: FinanceSettledHttp; readonly financeContracts: FinanceContractsHttp; readonly financeGenerate: FinanceGenerateHttp; readonly financeBankFileWrites: FinanceBankFileWritesHttp; readonly financeLateHours: FinanceLateHoursHttp; readonly financeTransferActions: FinanceTransferActionsHttp }> {
   const bank = invoiceBankInfo(env.BILLING_BANK_INFO);
   const pool = new pg.Pool({ connectionString: settings.databaseUrl });
   const reads = new PostgresTransferInvoiceReads({ pool,
@@ -59,6 +60,12 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
   const bankFiles = new PostgresBankFileBatchStore(pool, fileGate, voidDecision);
   const lateHours = new PostgresLateHoursDispositions(pool, financeCompanyWritePolicy(fileGate, voidDecision));
   const generation = new PostgresFinanceGeneration(pool, fileGate, voidDecision, validatePayLine);
+  // A-18 transfer actions: the same gate and settle rule, plus the administrator rule for the two steps back, decided on
+  // the action's own locked transaction; lock issues the invoices and payment received marks them paid in it too.
+  const actionLifecycle = new TransferLifecycleService({ transaction: async () => { throw new Error("transfer_actions_use_their_own_transaction"); } }, () => new Date());
+  const transferActions = new PostgresFinanceTransferActions(pool,
+    financeTransferLifecyclePolicy(fileGate, voidDecision, (rows, orgId, ancestors) => transferAdminDecision(rows, orgId, ancestors, DEFAULT_OPERATOR_ORG_IDS)),
+    bankEffects, { transition: (tx, actor, id, action) => actionLifecycle.transitionInTransaction(tx, actor, id, action), target: transferTransition });
   const rebuildFor = (actor: string) => lockedStaffRebuild(actor, (client: pg.PoolClient) => new PostgresLockedGenerationReads(client));
   return {
     services: {
@@ -72,7 +79,10 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
       financeTransfers: createFinanceTransfersHttp({ sessions: access.loginStore.sessions, reads: new PostgresFinanceTransferReads(pool, fileGate, voidDecision),
         bankFiles,
         // The transfers imported from the old system (M-5 legacy pay history), read only, same gate and rule.
-        legacy: new PostgresFinanceLegacyTransferReads(pool, fileGate, voidDecision) }),
+        legacy: new PostgresFinanceLegacyTransferReads(pool, fileGate, voidDecision),
+        actions: transferActions }),
+      financeTransferActions: createFinanceTransferActionsHttp({ sessions: access.loginStore.sessions, origin,
+        run: (viewer, id, action, from) => transferActions.run(viewer, id, action, from) }),
       // A-19 writes through the same store, which decides access again and renders with the canonical approved formats
       // only (none yet, so every facts freeze and download holds). The debit account is the deploy's secret alone.
       financeBankFileWrites: createFinanceBankFileWritesHttp({ sessions: access.loginStore.sessions, store: bankFiles, origin,

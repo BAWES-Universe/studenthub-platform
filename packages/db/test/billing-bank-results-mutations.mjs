@@ -25,7 +25,7 @@ const mutations = [
   ["settle lines without the actor's permission on their transfer", "BANK_STORE_AUTHORIZE",
     'if (!await tx.authorize(actor, transfer, "complete"))', "if (false)"],
   ["let any grant settle any company's transfer", "BANK_STORE_POLICY",
-    "return decision(grants, transfer.companyId, after.slice(1));", "return true;"],
+    "return decision(grants, companyId, after.slice(1));", "return true;"],
   ["commit a preview", "BANK_STORE_PREVIEW",
     '(result) => result.kind === "applied");', '(result) => result.kind !== "refused");'],
   ["apply an outcome other than the reviewed one", "BANK_STORE_REVIEW_BOUND",
