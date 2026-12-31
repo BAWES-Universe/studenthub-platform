@@ -371,6 +371,12 @@ export class PostgresBankFileBatchStore {
     // The debit account is the caller's (the deploy's secret), handed to the format only when it is the account the facts
     // were frozen with. With another, the file holds: its bytes never change under its serial. Never stored or returned.
     const bound = ready.fingerprint;
+    // A value the frozen format would not take is no account at all (unset), checked before the fingerprint, so only a
+    // different valid account reads as changed.
+    const frozen = this.#formats.find((f) => f.id === ready.input.facts.formatId && f.version === ready.input.facts.formatVersion);
+    if (bound !== null && frozen?.acceptsDebitAccount && (debitAccount === null || !frozen.acceptsDebitAccount(debitAccount))) {
+      return { kind: "hold", code: "format_hold", reason: "debit_account_unset" };
+    }
     if (bound !== null && debitAccount !== null && await debitAccountFingerprint(batchId, debitAccount) !== bound) {
       return { kind: "hold", code: "format_hold", reason: "debit_account_changed" };
     }

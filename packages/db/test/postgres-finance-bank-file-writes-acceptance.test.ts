@@ -159,7 +159,7 @@ async function answer(res: Response): Promise<[number, Record<string, unknown>]>
   return [res.status, JSON.parse(text) as Record<string, unknown>];
 }
 const prepare = (id: string) => `/finance/bank-files/transfers/${id}/prepare`;
-const batchPath = (batch: string, what: "payees" | "facts" | "download") => `/finance/bank-files/batches/${batch}/${what}`;
+const batchPath = (batch: string, what: "payees" | "facts" | "void" | "download") => `/finance/bank-files/batches/${batch}/${what}`;
 
 test("BANK_FILE_WRITES_ACCEPT_NORMAL central Finance prepares October at the version it saw and freezes its payees; the facts freeze and the download hold while no format is approved", async (t) => {
   const call = await gateway(t);
@@ -309,8 +309,8 @@ test("BANK_FILE_WRITES_ACCEPT_ABK the real gateway makes the legacy ABK workbook
   const bound = (await pool.query<{ f: string }>("SELECT debit_account_fingerprint AS f FROM pay_bank_file_batch_facts WHERE batch_id=$1", [batchId])).rows[0]!.f;
   assert.match(bound, /^dav1:[0-9a-f]{64}$/u);
   for (const table of WATCHED) assert.equal(Number((await pool.query(`SELECT count(*) FROM ${table} t WHERE t::text LIKE $1`, [`%${ACCOUNT}%`])).rows[0].count), 0, `${table} never holds the account`);
-  // Without the secret, or with one other than the account the facts were frozen with, no file is made.
-  for (const [debit, reason] of [["", "debit_account_unset"], [DEBIT, "debit_account_changed"]] as const) {
+  // Without the secret, or with a value the format would not take (not an account at all), the file holds as unset.
+  for (const [debit, reason] of [["", "debit_account_unset"], [DEBIT, "debit_account_unset"]] as const) {
     const g = await gateway(t, debit);
     const held = await g("finance", batchPath(batchId, "download"));
     assert.deepEqual([held.status, held.headers.get("content-type")], [409, "application/json"], `no file without an ABK account (${String(debit)})`);
@@ -342,4 +342,24 @@ test("BANK_FILE_WRITES_ACCEPT_ABK the real gateway makes the legacy ABK workbook
   assert.deepEqual(await changed.json(), { error: "format_hold", hold: true, reason: "debit_account_changed" });
   const restored = await (await gateway(t, ACCOUNT))("finance", batchPath(batchId, "download"));
   assert.deepEqual([restored.status, createHash("sha256").update(new Uint8Array(await restored.arrayBuffer())).digest("hex")], [200, res.headers.get("x-content-sha256")]);
+  // Finance's recovery when the account really changed: void the file, which is not at the bank yet, and prepare a new
+  // one for the same version of the transfer, frozen with the new account.
+  const NEW = "0888888888002";
+  const after = await gateway(t, NEW);
+  const voidCommand = randomUUID();
+  const [voidStatus, voided] = await answer(await after("finance", batchPath(batchId, "void"), { command: voidCommand }));
+  assert.equal(voidStatus, 200, JSON.stringify(voided));
+  assert.equal((voided as { voided: { reason: string } }).voided.reason, "prepared_in_error");
+  assert.deepEqual(await answer(await after("financeCompany", batchPath(batchId, "void"), { command: randomUUID() })), [404, { error: "not_found" }], "a company's own finance can't void it");
+  assert.deepEqual(await answer(await after("finance", batchPath(batchId, "void"), { command: randomUUID() })), [409, { error: "already_voided" }]);
+  assert.deepEqual(await answer(await after("finance", batchPath(batchId, "download"))), [409, { error: "voided" }]);
+  const [again, remade] = await answer(await after("finance", prepare(february), { version: String(await version(february)), command: randomUUID() }));
+  assert.equal(again, 201, JSON.stringify(remade));
+  const second = remade.batchId as string;
+  assert.notEqual(second, batchId);
+  assert.equal((await answer(await after("finance", batchPath(second, "payees"), { command: randomUUID() })))[0], 201);
+  assert.equal((await answer(await after("finance", batchPath(second, "facts"), abkFacts())))[0], 201);
+  const fresh = await after("finance", batchPath(second, "download"));
+  assert.equal(fresh.status, 200);
+  assert.equal(xlsxRows(new Uint8Array(await fresh.arrayBuffer())).rows[1]![0], NEW, "the new file carries the new account");
 });

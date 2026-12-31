@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SessionStore } from "@studenthub/login-contract";
-import type { BankFileFactsFreeze, BankFileFreeze, BankFilePrepare, BankFileRenderReady } from "@studenthub/db/billing";
+import type { BankFileFactsFreeze, BankFileFreeze, BankFilePrepare, BankFileRenderReady, BankFileVoid } from "@studenthub/db/billing";
 import type { BankFileRender } from "@studenthub/pay-contracts";
 import { sameOrigin, sessionCookie } from "../recruit/http-common.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
@@ -13,7 +13,8 @@ import { transferIdOf } from "./bank-results-http.js";
  * POST /finance/bank-files/transfers/<id>/prepare (`version`, `command`) prepares the manifest of a locked transfer at
  * the version Finance saw. POST /finance/bank-files/batches/<batch id>/payees (`command`) freezes its payees.
  * POST /finance/bank-files/batches/<batch id>/facts (`format`, `formatVersion`, `effectiveDate`, `command`) freezes the
- * file's facts. GET /finance/bank-files/batches/<batch id>/download returns the file, rendered only by the pay lane's
+ * file's facts. POST /finance/bank-files/batches/<batch id>/void (`command`) voids a prepared file that is not in use at
+ * the bank yet, so a new one can be prepared for the transfer. GET /finance/bank-files/batches/<batch id>/download returns the file, rendered only by the pay lane's
  * bank file store (`render`), never by anything here.
  *
  * The store freezes facts only in a format the deploy approved (the wiring passes the legacy ABK workbook) and refuses
@@ -34,6 +35,8 @@ type Refused<T> = Extract<T, { kind: "refused" }>;
 export interface FinanceBankFileWritePorts {
   prepare(principalId: string, transferId: string, expectedVersion: number, commandId: string): Promise<BankFilePrepare>;
   freezePayees(principalId: string, batchId: string, commandId: string): Promise<BankFileFreeze>;
+  /** The store's own void: decided on its transaction, and refused while the file is in use at the bank. */
+  void(principalId: string, batchId: string, commandId: string): Promise<BankFileVoid>;
   freezeFacts(principalId: string, batchId: string, chosen: { readonly formatId: string; readonly formatVersion: string; readonly effectiveDate: string }, commandId: string,
     debitAccount: string | null): Promise<BankFileFactsFreeze>;
   render(principalId: string, batchId: string, debitAccount: string | null): Promise<BankFileRender | Refused<BankFileRenderReady>>;
@@ -56,6 +59,7 @@ export function createFinanceBankFileWritesHttp(ports: { sessions: Pick<SessionS
     debitAccountSet: () => Boolean(ports.debitAccount()?.trim()),
     prepare: (viewer, id, version, command) => ports.store.prepare(viewer, id, version, command),
     freezePayees: (viewer, batch, command) => ports.store.freezePayees(viewer, batch, command),
+    void: (viewer, batch, command) => ports.store.void(viewer, batch, command),
     freezeFacts: (viewer, batch, chosen, command) => ports.store.freezeFacts(viewer, batch, chosen, command, account()),
     render: (viewer, batch) => ports.store.render(viewer, batch, account()),
   };
@@ -64,7 +68,7 @@ export function createFinanceBankFileWritesHttp(ports: { sessions: Pick<SessionS
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const VERSION = /^(0|[1-9][0-9]{0,8})$/u;
 const PREPARE = /^\/finance\/bank-files\/transfers\/([^/]+)\/prepare$/u;
-const BATCH = /^\/finance\/bank-files\/batches\/([^/]+)\/(payees|facts|download)$/u;
+const BATCH = /^\/finance\/bank-files\/batches\/([^/]+)\/(payees|facts|void|download)$/u;
 
 const esc = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 function json(res: ServerResponse, status: number, body: unknown): true {
@@ -84,7 +88,7 @@ const HELD = "This bank file can't be made in that format.";
 /** Why an approved format held, by its reason code. */
 const FORMAT_HOLDS: Readonly<Record<string, string>> = Object.freeze({
   debit_account_unset: "No bank file can be made or downloaded until the debit account is set up for this deploy.",
-  debit_account_changed: "The deploy's debit account changed since this file's facts were frozen, so the file is not made again with another account. Void it and prepare a new one.",
+  debit_account_changed: "The deploy's debit account changed since this file's facts were frozen, so the file is not made again with another account. Void this file (POST /finance/bank-files/batches/<file id>/void) and prepare a new one for the transfer. A file already sent to the bank stays as it is.",
   currency_not_kwd: "ABK bank files are made in KWD only.",
   bank_routing_missing: "A person's bank has no ABK routing details (IBAN code, SWIFT and ABK code) on file.",
   amount_not_fils: "A line's amount is not in whole fils.",
@@ -92,7 +96,8 @@ const FORMAT_HOLDS: Readonly<Record<string, string>> = Object.freeze({
 const CONFLICT: Readonly<Record<string, string>> = Object.freeze({
   not_locked: "The transfer is not locked.", version_changed: "The transfer changed since you opened it.", no_lines: "The transfer has no lines.",
   already_prepared: "A file is already prepared for this version of the transfer.", command_conflict: "This form was already used for something else. Reload the page.",
-  voided: "This prepared file was voided.", transfer_changed: "The transfer changed since this file was prepared.", already_frozen: "This is already frozen.",
+  voided: "This prepared file was voided.", already_voided: "This prepared file is already voided.",
+  in_use: "This file is in use at the bank (the transfer was marked sent or paid), so it stays as it is.", transfer_changed: "The transfer changed since this file was prepared.", already_frozen: "This is already frozen.",
   not_frozen: "Its payees are not frozen yet.", date_passed: "The effective date has passed.", facts_missing: "Its file facts are not set yet.",
 });
 const conflict = (req: IncomingMessage, res: ServerResponse, code: string, extra: Record<string, unknown> = {}) =>
@@ -147,6 +152,14 @@ export async function handleFinanceBankFileWrites(req: IncomingMessage, res: Ser
       if (r.kind === "refused") return r.code === "not_found" ? notFound(req, res) : r.code === "invalid_input" ? invalid(req, res) : conflict(req, res, r.code);
       const p = r.payees;
       return json(res, 201, { batchId: p.batchId, payeeCount: p.payeeCount, payeesSha256: p.payeesSha256, frozenAt: p.frozenAt });
+    }
+    if (batch![2] === "void") {
+      const form = fieldsOf(await body(req), req.headers["content-type"], ["command"] as const);
+      if (!form || !UUID.test(form.command)) return invalid(req, res);
+      const r = await service.void(viewer, batchId, form.command);
+      if (r.kind === "refused") return r.code === "not_found" ? notFound(req, res) : r.code === "invalid_input" ? invalid(req, res) : conflict(req, res, r.code);
+      const v = r.manifest;
+      return json(res, 200, { batchId: v.batchId, transferId: v.transferId, transferVersion: v.transferVersion, voided: v.voided ? { reason: v.voided.reason, at: v.voided.at } : null });
     }
     if (batch![2] === "facts") {
       const form = fieldsOf(await body(req), req.headers["content-type"], ["format", "formatVersion", "effectiveDate", "command"] as const);
