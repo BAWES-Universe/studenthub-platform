@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   HELD_CODES, M5ContractInputError, M5_CONTRACT_SOURCES, contractLookupIds, heldCounts, m5ContractSourceSql, planPayContracts,
-  readM5ContractSources, type M5ContractSources,
+  readM5ContractSources, reconcileContracts, type M5ContractSources,
 } from "../src/m5-paycontracts.js";
 import type { LegacyReader } from "../src/twin/journey.js";
 
@@ -52,7 +52,7 @@ test("PAYCONTRACT_PLAN maps each type exactly and keeps values as legacy recorde
   assert.deepEqual(p.held, []);
   const [h, f, s] = p.contracts;
   assert.deepEqual({ ...h, digest: undefined }, {
-    legacyRef: "h1", candidatePrincipalId: "person-1", companyOrgId: "org-7", storeId: "store-10", payModel: "hourly",
+    legacyRef: "h1", legacyCandidateId: "1", candidatePrincipalId: "person-1", companyOrgId: "org-7", storeId: "store-10", payModel: "hourly",
     startDate: "2026-01-01", endDate: null, currencyId: "11111111-1111-4111-8111-111111111111", transferCost: "0.250", autoGenerate: false,
     status: "active", candidateHourlyRate: "2.000", companyHourlyRate: "3.000", candidateTotal: null, companyTotal: null,
     completionPercentage: null, salaryDay: null, createdAt: "2025-12-20 10:00:00", updatedAt: "2025-12-21 11:00:00",
@@ -142,4 +142,17 @@ test("PAYCONTRACT_LOOKUPS lists each id once, sorted, and refuses a bad run date
   const s = sources({ contract: [contract("a", "HOURLY", { candidate_id: 3, store_id: 11 }), contract("b", "HOURLY"), contract("c", "HOURLY", { currency_code: "kwd" })] });
   assert.deepEqual(contractLookupIds(s), { candidates: ["1", "3"], companies: ["7"], stores: ["10", "11"], currencies: ["KWD"] });
   assert.throws(() => plan(s, "2026-13-01"), /m5contract.badRunDate/);
+});
+
+test("PAYCONTRACT_RECONCILE names missing, changed, vanished and held-but-stored rows", () => {
+  const p = plan(sources({
+    contract: [contract("a", "HOURLY"), contract("b", "HOURLY"), contract("c", "HOURLY"), contract("h", "HOURLY", { start_date: null })],
+    hourly_contract: [hourly("a"), hourly("b"), hourly("c"), hourly("h")],
+  }));
+  const asStored = (c: (typeof p.contracts)[number]) => ({ ...c, digest: c.digest });
+  const [a, b] = p.contracts;
+  const stored = [asStored(a!), { ...asStored(b!), transferCost: "9.000" }, { ...asStored(a!), legacyRef: "gone" }, { ...asStored(a!), legacyRef: "h" }];
+  const r = reconcileContracts(p, stored, new Set(["a", "b", "c", "h"]));
+  assert.deepEqual(r, { missing: ["c"], changed: ["b"], vanished: ["gone"], heldButStored: ["h"], storeMatchesPlan: false });
+  assert.equal(reconcileContracts(p, p.contracts.map(asStored), new Set(["a", "b", "c", "h"])).storeMatchesPlan, true);
 });

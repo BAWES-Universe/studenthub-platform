@@ -480,6 +480,11 @@ function harness(opts: HarnessOptions = {}): Harness {
       };
     },
     payHistoryReady: async () => db.payHistoryReady,
+    // The pay contract mode is driven end to end against a real database (postgres-import-m5-paycontracts-dry-run); here only its gates.
+    payContractsReady: async () => false,
+    contractPeople: () => { throw new Error("contract people are not faked"); },
+    currencyMap: () => { throw new Error("currencies are not faked"); },
+    payContracts: () => { throw new Error("the pay contract store is not faked"); },
     // The recruit mode is driven end to end against a real database (postgres-import-recruit-cli-dry-run); here only its gates.
     recruitReady: async () => false,
     recruitMaps: () => { throw new Error("recruit maps are not faked"); },

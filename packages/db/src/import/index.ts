@@ -20,6 +20,8 @@ export { OWNER_REPORT_RULES, OwnerReportError, ownerReportCounts, readOwnerRepor
 export type { OwnerReport, OwnerReportRule } from "./owner-report.js";
 export { PostgresLegacyPayHistoryStore } from "./legacy-pay-history.js";
 export type { LegacyPayHistoryImportResult, LegacyPayHistoryRefusal, LegacyPayHistoryStored, LegacyPayHistoryTransferRow, LegacyPayStatus } from "./legacy-pay-history.js";
+export { PostgresLegacyPayContractStore, LEGACY_CONTRACT_ENTITY, LEGACY_CONTRACT_TABLE } from "./legacy-pay-contracts.js";
+export type { LegacyPayContractImportResult, LegacyPayContractRefusal, LegacyPayContractRow, LegacyPayContractStored } from "./legacy-pay-contracts.js";
 export { emailDigest } from "../access/legacy-email.js";
 export { readAccessPolicy, recordAccessDecision } from "../access/legacy-decisions.js";
 export type { DecisionRequest, RecordOutcome } from "../access/legacy-decisions.js";
