@@ -402,26 +402,26 @@ test("BANK_FILE_RENDER no format is approved, so every render holds; a format's 
   const input = ready.kind === "ready" ? ready.input : assert.fail(JSON.stringify(ready));
   assert.equal(APPROVED_BANK_FILE_FORMATS.length, 0, "section 7 holds every bank format");
   assert.deepEqual(await batches().render("fin", m.batchId), { kind: "hold", code: "format_not_approved" }, "the store renders with the canonical approved formats only");
-  assert.deepEqual(renderBankFile(APPROVED_BANK_FILE_FORMATS, input), { kind: "hold", code: "format_not_approved" });
+  assert.deepEqual(await renderBankFile(APPROVED_BANK_FILE_FORMATS, input), { kind: "hold", code: "format_not_approved" });
   const rendered = await batchesWith([fixture()]).render("fin", m.batchId);
   const text = `H,1,${input.facts.effectiveDate}\n1,${IBAN_1},10.125\n2,${IBAN_2},20.005\n`;
   assert.deepEqual(rendered.kind === "rendered" && [rendered.formatId, rendered.formatVersion, rendered.lineCount, rendered.candidateTotal,
     rendered.files.map((f) => [f.name, f.mediaType, new TextDecoder().decode(f.bytes), f.sha256])],
   ["test-only", "1", 2, "30.130", [["T1.txt", "text/plain; charset=utf-8", text, createHash("sha256").update(text).digest("hex")]]],
   "the serial and effective date come from the frozen facts");
-  assert.deepEqual(renderBankFile([fixture()], { ...input, facts: { ...input.facts, formatVersion: "2" } }), { kind: "hold", code: "format_not_approved" }, "the approved version only");
-  assert.deepEqual(renderBankFile([fixture({ total: "30.13" })], input), { kind: "hold", code: "format_mismatch" }, "a total that is not the manifest's, to the digit");
-  assert.deepEqual(renderBankFile([fixture({ count: 1 })], input), { kind: "hold", code: "format_mismatch" }, "a count that is not the manifest's");
+  assert.deepEqual(await renderBankFile([fixture()], { ...input, facts: { ...input.facts, formatVersion: "2" } }), { kind: "hold", code: "format_not_approved" }, "the approved version only");
+  assert.deepEqual(await renderBankFile([fixture({ total: "30.13" })], input), { kind: "hold", code: "format_mismatch" }, "a total that is not the manifest's, to the digit");
+  assert.deepEqual(await renderBankFile([fixture({ count: 1 })], input), { kind: "hold", code: "format_mismatch" }, "a count that is not the manifest's");
   const bytes = new Uint8Array([1]);
   for (const files of [[], [{ name: "../x", mediaType: "text/plain", bytes }], [{ name: "a.txt", mediaType: "text/plain", bytes }, { name: "a.txt", mediaType: "text/plain", bytes }],
     [{ name: "a.txt", mediaType: "text/plain", bytes: new Uint8Array() }], [{ name: "a.txt", mediaType: "Text/Plain", bytes }]]) {
-    assert.deepEqual(renderBankFile([fixture({ files })], input), { kind: "hold", code: "format_mismatch" }, JSON.stringify(files));
+    assert.deepEqual(await renderBankFile([fixture({ files })], input), { kind: "hold", code: "format_mismatch" }, JSON.stringify(files));
   }
-  assert.deepEqual(renderBankFile([fixture({ hold: "no_debit_account" })], input), { kind: "hold", code: "format_hold", reason: "no_debit_account" });
-  assert.deepEqual(renderBankFile([fixture({ hold: "IBAN KW81..." })], input), { kind: "hold", code: "format_failed" }, "a hold reason is a code, never data");
-  assert.deepEqual(renderBankFile([fixture({ fail: true })], input), { kind: "hold", code: "format_failed" });
-  assert.deepEqual(renderBankFile([fixture()], { ...input, payees: input.payees.slice(1) }), { kind: "hold", code: "input_mismatch" });
-  assert.deepEqual(renderBankFile([fixture()], { ...input, payees: [...input.payees].reverse() }), { kind: "hold", code: "input_mismatch" });
+  assert.deepEqual(await renderBankFile([fixture({ hold: "no_debit_account" })], input), { kind: "hold", code: "format_hold", reason: "no_debit_account" });
+  assert.deepEqual(await renderBankFile([fixture({ hold: "IBAN KW81..." })], input), { kind: "hold", code: "format_failed" }, "a hold reason is a code, never data");
+  assert.deepEqual(await renderBankFile([fixture({ fail: true })], input), { kind: "hold", code: "format_failed" });
+  assert.deepEqual(await renderBankFile([fixture()], { ...input, payees: input.payees.slice(1) }), { kind: "hold", code: "input_mismatch" });
+  assert.deepEqual(await renderBankFile([fixture()], { ...input, payees: [...input.payees].reverse() }), { kind: "hold", code: "input_mismatch" });
   assert.equal((await pool.query("SELECT status FROM pay_transfers WHERE id='T-nov'")).rows[0].status, "locked", "rendering does not mark the transfer sent");
   await batches().void("fin", m.batchId, C4());
   assert.deepEqual(await batchesWith([fixture()]).render("fin", m.batchId), { kind: "refused", code: "voided" });

@@ -9,8 +9,26 @@ import { fileURLToPath } from "node:url";
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the finance bank file writes acceptance mutations");
 const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 const http = built("apps/gateway/src/billing/finance-bank-file-writes-http.js");
+const wiring = built("apps/gateway/src/wiring/billing.js");
+const abk = built("packages/payroll/src/abk-legacy-format.js");
+const store = new URL("../dist/billing/postgres-bank-file-batch-store.js", import.meta.url);
 const suite = fileURLToPath(built("packages/db/test/postgres-finance-bank-file-writes-acceptance.test.js"));
 const mutations = [
+  ["approve no format on the gateway", "BANK_FILE_WRITES_ACCEPT_ABK", wiring, "new PostgresBankFileBatchStore(pool, fileGate, voidDecision, APPROVED_DEPLOY_BANK_FILE_FORMATS)", "new PostgresBankFileBatchStore(pool, fileGate, voidDecision)"],
+  ["write a fixed debit account into the ABK file", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "debitAccount: input.debitAccount }", 'debitAccount: "0000000000000" }'],
+  // The render-side shape check stays as defence in depth: through the store, the account is always the one the facts were
+  // frozen with, which the freeze already accepted, so removing it alone is equivalent. The freeze check is mutated instead.
+  ["freeze ABK facts with an account of any shape", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "acceptsDebitAccount: (account) => DEBIT_ACCOUNT.test(account)", "acceptsDebitAccount: () => true"],
+  ["freeze ABK facts without the deploy's account", "BANK_FILE_WRITES_ACCEPT_ABK", store,
+    "if (format.acceptsDebitAccount && (debitAccount === null || !format.acceptsDebitAccount(debitAccount)))", "if (false)"],
+  ["keep no fingerprint of the account the facts were frozen with", "BANK_FILE_WRITES_ACCEPT_ABK", store,
+    "const fingerprint = format.acceptsDebitAccount ? await debitAccountFingerprint(batchId, debitAccount) : null;", "const fingerprint = null;"],
+  ["make a frozen file again with another account", "BANK_FILE_WRITES_ACCEPT_ABK", store,
+    "await debitAccountFingerprint(batchId, debitAccount) !== bound", "false"],
+  ["name the ABK file other than legacy does", "BANK_FILE_WRITES_ACCEPT_ABK", abk, "name: `T${input.facts.serial}V1.xlsx`", "name: `T${input.facts.serial}.xlsx`"],
+  ["leave Finance no way to void a file whose account changed", "BANK_FILE_WRITES_ACCEPT_ABK", http, 'if (batch[2] === "void") {', "if (false) {"],
+  ["read a value the format won't take as a changed account", "BANK_FILE_WRITES_ACCEPT_ABK", store,
+    "if (bound !== null && frozen?.acceptsDebitAccount && (debitAccount === null || !frozen.acceptsDebitAccount(debitAccount))) {", "if (false) {"],
   ["accept a cross-site post", "BANK_FILE_WRITES_ACCEPT_DENIED", http, "if (!download && (!service.origin || !sameOrigin(req, service.origin)))", "if (false)"],
   ["write without a session", "BANK_FILE_WRITES_ACCEPT_DENIED", http, "if (!viewer) {", "if (false) {"],
   ["let a file leave without the debit account", "BANK_FILE_WRITES_ACCEPT_RENDER", http, "if (!service.debitAccountSet())", "if (false)"],
@@ -18,7 +36,7 @@ const mutations = [
   ["answer a payee freeze with the accounts and names", "BANK_FILE_WRITES_ACCEPT_NORMAL", http,
     "return json(res, 201, { batchId: p.batchId, payeeCount: p.payeeCount, payeesSha256: p.payeesSha256, frozenAt: p.frozenAt });", "return json(res, 201, p);"],
   ["show the format hold as an ordinary conflict", "BANK_FILE_WRITES_ACCEPT_NORMAL", http,
-    'return r.code === "format_not_approved" ? held(req, res, r.code) : conflict(req, res, r.code);', "return conflict(req, res, r.code);"],
+    'return r.code === "format_not_approved" || r.code === "debit_account_unset" ? held(req, res, r.code) : conflict(req, res, r.code);', "return conflict(req, res, r.code);"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
   ...(pattern ? [`--test-name-pattern=^${pattern} `] : []), suite], { encoding: "utf8", timeout: 300_000 });
@@ -53,7 +71,7 @@ async function mutate(file, from, to, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 3$/m);
+assert.match(baseline.stdout, /^# pass 4$/m);
 // Harness check: a fixture that fails in setup (its first company insert names a parent that does not exist, so before()
 // throws) fails the named test as a hook failure. That must not count as a kill.
 const control = await mutate(suite, "('P','P legal','root')", "('P','P legal','missing')", () => run("BANK_FILE_WRITES_ACCEPT_NORMAL"));
@@ -70,5 +88,5 @@ for (const [name, pattern, file, from, to] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 3$/m, "the restored suite runs every test");
+assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every test");
 process.stdout.write(`${mutations.length}/${mutations.length} finance bank file writes acceptance mutations killed\n`);
