@@ -5,6 +5,7 @@ import { isJobMissed, type Job, type JobName, type JobOutcome, type JobRunsStore
 import type { EmailDeliverySummary } from "../../../../packages/db/src/postgres-email-outbox-store.js";
 import type { GatewayRouteContext } from "../routes/context.js";
 import { wantsHtml } from "../web-ui.js";
+import { platformShell } from "./shell.js";
 
 /**
  * Platform operations (release matrix A-28; legacy admin cron and mail logs): one page where a
@@ -139,12 +140,12 @@ export async function handlePlatformOperations(ctx: GatewayRouteContext): Promis
   const job = askedName === undefined ? undefined : view.jobs.find(candidate => candidate.name === askedName);
   if (askedName !== undefined && !job) return false;
   if (job) {
-    if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(JOB_LABELS[job.name], renderJob(view, job)), { "cache-control": "no-store", vary: "Accept" }); return true; }
+    if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(JOB_LABELS[job.name], platformShell("operations", renderJob(view, job), false)), { "cache-control": "no-store", vary: "Accept" }); return true; }
     response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
     response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", checkedAt: view.checkedAt, job }));
     return true;
   }
-  if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument("Operations", render(view)), { "cache-control": "no-store", vary: "Accept" }); return true; }
+  if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument("Operations", platformShell("operations", render(view))), { "cache-control": "no-store", vary: "Accept" }); return true; }
   response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
   response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", ...view }));
   return true;
