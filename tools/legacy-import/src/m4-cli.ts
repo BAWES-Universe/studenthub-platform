@@ -136,6 +136,8 @@ import { compareLegacyHours, readLegacyHours, type LegacyHoursReport, type Store
 import { PostgresLegacyPayTotalsReads } from "@studenthub/db/billing";
 import { compareLegacyPayTotals, readLegacyPayTotals, type LegacyPayTotalsReport, type StoredPayTotals } from "@studenthub/billing";
 import { PostgresRecruitImportStore } from "@studenthub/db/recruit";
+import { PostgresAuthzStore, PostgresLegacyHeldPeople, PostgresProfileReviewStore } from "@studenthub/db/access";
+import { M4_HELD_REVISION, M4HeldInputError, planHeldPeople, readM4HeldSources } from "./m4-heldpeople.js";
 import { bytesDigest, checkCoverage, k6Signed, K6_SIGNERS, decisionCounts, digestOf, disposedContactIds, findingsOfWriteReport, k6Binds, parseDispositionInput, PRINCIPAL_ID, readConfirmation, readRecord,
   DISPOSITION_REVISION, type DispositionConfirmation, type DispositionDecision, type DispositionRecord } from "./m4-dispose.js";
 import { readRecruitSources, recruitLookupIds, RecruitRunInputError, RECRUIT_RUN_REVISIONS, RECRUIT_SLICES, runRecruitChain, type RecruitOutcome, type RecruitStore } from "./recruit-run.js";
@@ -219,7 +221,7 @@ export function receipt(report: M4Report): string[] {
 export interface M4Receipt {
   readonly schemaVersion: 2;
   readonly invocation: string;
-  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "recruit" | "dispose" | "accessdecision" | "accessstatus";
+  readonly kind: "plan" | "write" | "keycheck" | "promote" | "linkreport" | "ownerreport" | "doccheck" | "doccopy" | "docpromote" | "staffwork" | "candidatework" | "payhistory" | "heldpeople" | "recruit" | "dispose" | "accessdecision" | "accessstatus";
   readonly status: "ok" | "started" | "refused_rows" | "incomplete" | "failed" | "refused";
   /**
    * Legacy access for an `ok` write (0417). `activated`: the handoff row names this write. `pending` (published just
@@ -320,6 +322,7 @@ export interface M4Receipt {
   readonly candidateWork?: CandidateWorkCounts;
   /** For `payhistory` (M-5): lookup, plan, write and reconciliation counts per code only. */
   readonly payHistory?: PayHistoryCounts;
+  readonly heldPeople?: HeldPeopleCounts;
   /** For `recruit` (M-5): lookup counts, and per slice plan, write and reconciliation counts per code only. */
   readonly recruit?: RecruitCounts;
 }
@@ -349,6 +352,16 @@ export interface RecruitCounts {
  * What `payhistory` publishes: counts per code only, never a legacy ref, principal, amount or date.
  * Refs, digests and sums are in the private report.
  */
+/** The `heldpeople` receipt: counts only. */
+export interface HeldPeopleCounts {
+  readonly payable: number;
+  readonly reasons: { readonly contract: number; readonly store: number; readonly pay: number };
+  readonly unapproved: number;
+  readonly unreadable: Readonly<Record<string, number>>;
+  readonly write: { readonly held: number; readonly alreadyHeld: number; readonly linked: number; readonly queued: number; readonly alreadyQueued: number };
+  readonly granted: number;
+}
+
 export interface PayHistoryCounts {
   readonly lookups: {
     readonly candidates: { readonly looked: number; readonly linked: number };
@@ -737,6 +750,15 @@ export interface WriteTarget {
   companyMap(): (ids: readonly string[]) => Promise<PayCompanyMap>;
   /** The legacy pay history read model on the lock-holding session; only after claimWriter. */
   payHistory(): Pick<PostgresLegacyPayHistoryStore, "importTransfers" | "stored">;
+  /** Whether held people (0422), the profile review queue (0421) and the account links (0215) are migrated. */
+  heldPeopleReady(): Promise<boolean>;
+  /**
+   * In one transaction on the lock-holding session: a held person for each payable candidate without one (or a link),
+   * and the review queue rows for the unapproved candidates. Only after claimWriter.
+   */
+  holdPeople(run: string, payable: readonly string[], unapproved: readonly string[]): Promise<{ held: number; alreadyHeld: number; linked: number; queued: number; alreadyQueued: number }>;
+  /** After holdPeople commits: the audited candidate grant on the operator root for each held person still without it. */
+  grantHeld(rootOrgId: string): Promise<number>;
   /** The read model's totals per legacy company, period and status (PostgresLegacyPayTotalsReads), on the lock-holding session; only after claimWriter. */
   payHistoryTotals(): () => Promise<readonly StoredPayTotals[]>;
   /** The imported work sessions' totals per legacy candidate, store, month and status (PostgresWorkLegacyHoursTotals), on the lock-holding session; only after claimWriter. */
@@ -898,6 +920,10 @@ export const M5_PAY_REQUIRED_MIGRATIONS = ["0202_organization_stores", "0215_leg
 export const PAY_HISTORY_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${M5_PAY_REQUIRED_MIGRATIONS.length}
   AND to_regclass('public.legacy_pay_history_transfers') IS NOT NULL AND to_regclass('public.legacy_pay_history_lines') IS NOT NULL
   AND to_regclass('public.legacy_pay_history_children') IS NOT NULL AND to_regclass('public.legacy_id_maps') IS NOT NULL
+  AND to_regclass('public.legacy_account_links') IS NOT NULL AS ready`;
+export const M4_HELD_REQUIRED_MIGRATIONS = ["0215_legacy_account_links", "0421_profile_review_queue", "0422_legacy_held_people"] as const;
+export const HELD_PEOPLE_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${M4_HELD_REQUIRED_MIGRATIONS.length}
+  AND to_regclass('public.legacy_held_people') IS NOT NULL AND to_regclass('public.profile_review_queue') IS NOT NULL
   AND to_regclass('public.legacy_account_links') IS NOT NULL AS ready`;
 /**
  * The migrations `recruit` needs: the recruit tables and their import keys (0450 to 0468), checklist
@@ -1266,6 +1292,25 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
       if (!writer) throw new Error("m4.writerNotClaimed");
       return new PostgresLegacyPayHistoryStore(writer);
     },
+    heldPeopleReady: async () => {
+      try { return (await pool.query<{ ready: boolean }>(HELD_PEOPLE_READY_SQL, [M4_HELD_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
+    },
+    holdPeople: async (run, payable, unapproved) => {
+      if (!writer) throw new Error("m4.writerNotClaimed");
+      const client = await writer.connect();
+      let broken = false;
+      try {
+        await client.query("BEGIN");
+        const held = await PostgresLegacyHeldPeople.hold(client, run, payable.map((legacyCandidateId) => ({ legacyCandidateId, displayName: null })));
+        const queue = await PostgresProfileReviewStore.queueLegacyUnapproved(client, run, unapproved.map((legacyCandidateId) => ({ legacyCandidateId })));
+        await client.query("COMMIT");
+        return { ...held, queued: queue.queued, alreadyQueued: queue.alreadyQueued };
+      } catch (error) {
+        try { await client.query("ROLLBACK"); } catch { broken = true; }
+        throw error;
+      } finally { client.release(broken ? true : undefined); }
+    },
+    grantHeld: async (rootOrgId) => PostgresLegacyHeldPeople.grantCandidate(pool, new PostgresAuthzStore(pool), rootOrgId),
     payHistoryTotals: () => {
       if (!writer) throw new Error("m4.writerNotClaimed");
       const reads = new PostgresLegacyPayTotalsReads({ pool: writer });
@@ -1416,7 +1461,7 @@ class Refusal extends Error {}
 export async function main(argv: readonly string[], deps: CliDeps): Promise<number> {
   const { env } = deps;
   const mode = argv[0];
-  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "recruit" && mode !== "dispose" && mode !== "accessdecision" && mode !== "accessstatus" && mode !== "ownerreport") { deps.error("m4: refused.usage"); return 2; }
+  if (mode !== "plan" && mode !== "write" && mode !== "keycheck" && mode !== "promote" && mode !== "linkreport" && mode !== "doccheck" && mode !== "doccopy" && mode !== "docpromote" && mode !== "staffwork" && mode !== "candidatework" && mode !== "payhistory" && mode !== "heldpeople" && mode !== "recruit" && mode !== "dispose" && mode !== "accessdecision" && mode !== "accessstatus" && mode !== "ownerreport") { deps.error("m4: refused.usage"); return 2; }
   if ((mode === "accessdecision" || mode === "accessstatus") && argv.length !== 1) { deps.error("m4: refused.usage"); return 2; }
   // `dispose` takes one optional flag, --confirm, and nothing else.
   if (mode === "dispose" && (argv.length > 2 || (argv.length === 2 && argv[1] !== "--confirm"))) { deps.error("m4: refused.usage"); return 2; }
@@ -1440,6 +1485,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
   let staffWork: M4Receipt["staffWork"];
   let candidateWork: M4Receipt["candidateWork"];
   let payHistory: M4Receipt["payHistory"];
+  let heldPeople: M4Receipt["heldPeople"];
   let recruit: M4Receipt["recruit"];
   let vanished: M4Receipt["vanished"];
   let stale: M4Receipt["stale"];
@@ -1452,7 +1498,7 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     const unconfirmed = status === "failed" && mode !== "promote" ? order.slice(confirmed.length) : undefined;
     writeWhole(receiptPath, { schemaVersion: 2, invocation, kind: mode, status, at: deps.now().toISOString(), ...bound,
       steps: confirmed.map(receiptStep), ...(unconfirmed ? { unconfirmed } : {}), ...(code ? { code } : {}),
-      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(owners ? { owners } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}), ...(access ? { access } : {}), ...(accessWrite ? { accessWrite } : {}) } satisfies M4Receipt);
+      ...(promotion ? { promotion } : {}), ...(links ? { links } : {}), ...(owners ? { owners } : {}), ...(documents ? { documents } : {}), ...(copy ? { copy } : {}), ...(docPromotion ? { docPromotion } : {}), ...(staffWork ? { staffWork } : {}), ...(candidateWork ? { candidateWork } : {}), ...(payHistory ? { payHistory } : {}), ...(heldPeople ? { heldPeople } : {}), ...(recruit ? { recruit } : {}), ...(vanished ? { vanished } : {}), ...(stale ? { stale } : {}), ...(disposition ? { disposition } : {}), ...(access ? { access } : {}), ...(accessWrite ? { accessWrite } : {}) } satisfies M4Receipt);
   };
   const refuse = (code: string): never => { throw new Refusal(code); };
 
@@ -1483,6 +1529,9 @@ export async function main(argv: readonly string[], deps: CliDeps): Promise<numb
     }
     if (mode === "payhistory") {
       return await payHistoryRun(deps, revision, targetId, publish, reportPath, (b, c) => { bound = b; payHistory = c; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
+    }
+    if (mode === "heldpeople") {
+      return await heldPeopleRun(deps, revision, targetId, publish, (b, c) => { bound = b; heldPeople = c; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
     }
     if (mode === "recruit") {
       return await recruitRun(deps, revision, targetId, publish, reportPath, (b, c) => { bound = b; recruit = c; }, (l) => { lock = l; }, (t) => { target = t; }, (o) => { order = o; });
@@ -2776,6 +2825,89 @@ async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
   deps.log(`payhistory legacyTotals keys=${counts.legacyTotals.keys} matching=${counts.legacyTotals.matching} unexplained=${counts.legacyTotals.unexplained} unreadable=${counts.legacyTotals.unreadable} clean=${counts.legacyTotals.clean}`);
   deps.log(`m4 payhistory ${complete ? "ok" : "incomplete"} invocation=${env.M4_INVOCATION} storeMatchesPlan=${reconciled.storeMatchesPlan} sourceComplete=${reconciled.sourceComplete} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
   return complete ? 0 : 3;
+}
+
+/**
+ * `heldpeople` (access lane design, held-legacy-people/DESIGN.md): before the contract, hours, pay and recruit imports
+ * of a sync, a held person (`legacy-candidate-<id>`, no email, no sign-in identity) for every payable legacy candidate
+ * that has no link yet, and the PD-04 review queue rows for candidates legacy still has waiting for approval. Dormant:
+ * synthetic tests only until a staging run is authorized by the plan.
+ *
+ * It has the gates of `payhistory` with migrations 0215, 0421 and 0422 (`schema`). Payable is the agreed rule
+ * (`planHeldPeople`); the queue takes every `approved = 0` candidate, payable or not. No name, contact or free text is
+ * read. Both writes are one transaction on the lock-holding session, idempotent, and never undo a takeover. The
+ * candidate grant then goes through the audited authz store, once per held person still without it, so a run stopped
+ * between the two is repaired by the next. The receipt holds counts only. Exit 0 ok, 2 refused, 1 failed.
+ */
+async function heldPeopleRun(deps: CliDeps, revision: string, targetId: string,
+  publish: (status: M4Receipt["status"], code?: string) => void,
+  bind: (bound: Omit<M4Receipt, "schemaVersion" | "invocation" | "kind" | "status" | "at" | "steps">, counts?: HeldPeopleCounts) => void,
+  trackLock: (lock: SharedLock) => void, trackTarget: (target: WriteTarget) => void, trackOrder: (order: readonly string[]) => void): Promise<number> {
+  const { env } = deps;
+  const refuse = (code: string): number => {
+    deps.error(`m4: refused.${code}`);
+    try { publish("refused", code); } catch { return 1; }
+    return 2;
+  };
+  const fail = (code: string): number => {
+    deps.error(`m4: ${code}`);
+    try { publish("failed", code); } catch { /* the exit code still says failed */ }
+    return 1;
+  };
+  const operator = env.M4_OPERATOR_ORG_ID ?? "";
+  if (!UUID.test(targetId) || !ORG_ID.test(operator) || !env.M4_DATABASE_URL) return refuse("destination");
+  const artifact = env.M4_ARTIFACT_DIGEST ?? "";
+  const built = deps.provenance();
+  if (!HEX64.test(artifact) || built.head !== revision || !built.clean || built.artifact !== artifact) return refuse("provenance");
+  const base = { revision, artifact, target: targetId, operator };
+  bind(base);
+  const target = deps.target(env);
+  trackTarget(target);
+  const marker = await target.marker();
+  if (marker?.environment !== "staging" || marker.targetId !== targetId) return refuse("target");
+  if (!await target.hasOperator(operator)) return refuse("operator");
+  if (!await target.heldPeopleReady()) return refuse("schema");
+  if (!await target.claimWriter()) return refuse("writerBusy");
+
+  const lock = await deps.lock(lockPathFrom(env));
+  trackLock(lock);
+  if (!lock.held) return refuse("locked");
+  let last: unknown;
+  try { last = JSON.parse(readFileSync(env.LEGACY_REFRESH_REPORT || REFRESH_REPORT_PATH, "utf8")); } catch { last = undefined; }
+  const refresh = refreshIdentity(last);
+  if (!refresh) return refuse("refreshNotOk");
+  const provenance = refreshProvenance(last);
+  if (!provenance) return refuse("refreshProvenance");
+  const reader = deps.reader(env);
+  const bad = await mirrorBinding(env, reader, provenance);
+  if (bad) return "refuse" in bad ? refuse(bad.refuse) : fail(bad.fail);
+  const bound = { ...base, refresh, mirror: { generation: provenance.generation } };
+  bind(bound);
+  let sources;
+  try { sources = await readM4HeldSources(reader); } catch (error) {
+    if (error instanceof M4HeldInputError && error.code === "m4held.inputIncomplete") return refuse("inputIncomplete");
+    return fail(error instanceof M4HeldInputError ? error.code : "m4held.read");
+  }
+
+  publish("started");
+  const plan = planHeldPeople(sources, kuwaitDay(deps.now().toISOString()));
+  trackOrder(["legacy_held_people", "profile_review_queue", "grants"]);
+  // The run name ties every held row to this invocation and the build that made it.
+  const run = `m4:${env.M4_INVOCATION}:${M4_HELD_REVISION}`;
+  let write: Awaited<ReturnType<WriteTarget["holdPeople"]>>;
+  try { write = await target.holdPeople(run, plan.payable, plan.unapproved); } catch { return fail(await target.stillHeld() ? "m4held.write" : "m4.writerLost"); }
+  if (!await target.stillHeld()) return fail("m4.writerLost");
+  let granted: number;
+  try { granted = await target.grantHeld(operator); } catch { return fail(await target.stillHeld() ? "m4held.grant" : "m4.writerLost"); }
+  if (!await target.stillHeld()) return fail("m4.writerLost");
+  const counts: HeldPeopleCounts = { payable: plan.payable.length, reasons: plan.reasons, unapproved: plan.unapproved.length,
+    unreadable: plan.unreadable, write, granted };
+  bind(bound, counts);
+  publish("ok");
+  deps.log(`heldpeople payable=${counts.payable} contract=${plan.reasons.contract} store=${plan.reasons.store} pay=${plan.reasons.pay} unapproved=${counts.unapproved}`);
+  deps.log(`heldpeople write held=${write.held} alreadyHeld=${write.alreadyHeld} linked=${write.linked} queued=${write.queued} alreadyQueued=${write.alreadyQueued} granted=${granted}`);
+  deps.log(`m4 heldpeople ok invocation=${env.M4_INVOCATION} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
+  return 0;
 }
 
 /**

@@ -480,6 +480,10 @@ function harness(opts: HarnessOptions = {}): Harness {
       };
     },
     payHistoryReady: async () => db.payHistoryReady,
+    // The heldpeople mode is driven end to end against a real database (postgres-import-m4-heldpeople); here only its gates.
+    heldPeopleReady: async () => false,
+    holdPeople: () => { throw new Error("held people are not faked"); },
+    grantHeld: () => { throw new Error("held grants are not faked"); },
     // The recruit mode is driven end to end against a real database (postgres-import-recruit-cli-dry-run); here only its gates.
     recruitReady: async () => false,
     recruitMaps: () => { throw new Error("recruit maps are not faked"); },
