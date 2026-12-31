@@ -16,6 +16,7 @@
 
 import pg from "pg";
 import type { Pool as PgPool, PoolClient, PoolConfig } from "pg";
+import { HELD_PEOPLE_FOR_SHARE_SQL } from "./legacy-person.js";
 
 export type LegacyPayStatus = "locked" | "payment_sent" | "distributing" | "complete";
 
@@ -166,6 +167,11 @@ export class PostgresLegacyPayHistoryStore {
     const { rows } = await client.query<{ legacy_candidate_id: string; principal_id: string }>(
       "SELECT legacy_candidate_id, principal_id FROM legacy_account_links WHERE legacy_candidate_id = ANY($1::text[]) FOR SHARE", [[...want.keys()]]);
     const now = new Map(rows.map((r) => [r.legacy_candidate_id, r.principal_id]));
+    // A candidate no link names may be a held person (never signed in): locked the same way, read only when needed.
+    const unlinked = [...want.keys()].filter((c) => !now.has(c));
+    if (unlinked.length) {
+      for (const r of (await client.query<{ legacy_candidate_id: string; principal_id: string }>(HELD_PEOPLE_FOR_SHARE_SQL, [unlinked])).rows) now.set(r.legacy_candidate_id, r.principal_id);
+    }
     return [...want].every(([candidate, person]) => now.get(candidate) === person);
   }
 

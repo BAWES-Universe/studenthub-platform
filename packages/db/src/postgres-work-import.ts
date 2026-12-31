@@ -13,6 +13,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Pool as PgPool, PoolClient, PoolConfig } from "pg";
 import { PoolOwner, guarded } from "./postgres-work-store.js";
+import { HELD_PERSON_HOLDS_SQL } from "./import/legacy-person.js";
 
 type IsoDate = string;
 export interface WorkImportResult {
@@ -165,7 +166,10 @@ export class PostgresWorkImportStore {
     const links = this.#candidateLinks();
     if (links === null) return true;
     const candidate = links.get(principalId);
-    return candidate !== undefined && (await client.query(LINK_HOLDS_SQL, [principalId, candidate])).rowCount === 1;
+    if (candidate === undefined) return false;
+    if ((await client.query(LINK_HOLDS_SQL, [principalId, candidate])).rowCount === 1) return true;
+    // No link names them: a held person (never signed in) holds while their held row does, locked the same way.
+    return (await client.query(HELD_PERSON_HOLDS_SQL, [principalId, candidate])).rowCount === 1;
   }
   async close(): Promise<void> { await this.#db.close(); }
 

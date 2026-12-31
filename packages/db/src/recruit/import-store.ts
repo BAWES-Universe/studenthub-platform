@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import pg from "pg";
 import { databaseUrl } from "../connection.js";
+import { HELD_PERSON_HOLDS_SQL } from "../import/legacy-person.js";
 
 // Recruit import writes (cutover lane, lease extension 2026-12-03 in docs/lanes/recruit/LEASE.md).
 // The importer (tools/legacy-import) reads the legacy mirror, plans each row through the recruit
@@ -377,7 +378,9 @@ export class PostgresRecruitImportStore {
     const known = seen.get(principalId);
     if (known !== undefined) return known;
     const candidate = this.#linkedCandidate.get(principalId);
-    const holds = candidate !== undefined && (await client.query(LINK_HOLDS_SQL, [principalId, candidate])).rowCount === 1;
+    // No link names them: a held person (never signed in) holds while their held row does, locked the same way.
+    const holds = candidate !== undefined && ((await client.query(LINK_HOLDS_SQL, [principalId, candidate])).rowCount === 1
+      || (await client.query(HELD_PERSON_HOLDS_SQL, [principalId, candidate])).rowCount === 1);
     seen.set(principalId, holds);
     return holds;
   }

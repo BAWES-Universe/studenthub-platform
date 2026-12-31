@@ -18,6 +18,7 @@ export { LINK_REPORT_RULES, LinkReportError, linkReportCounts, readLinkReport } 
 export type { LinkReport, LinkReportRule } from "./link-report.js";
 export { OWNER_REPORT_RULES, OwnerReportError, ownerReportCounts, readOwnerReport } from "./owner-report.js";
 export type { OwnerReport, OwnerReportRule } from "./owner-report.js";
+export { HELD_PEOPLE_FOR_SHARE_SQL, HELD_PERSON_HOLDS_SQL, LEGACY_PERSON_MAP_SQL } from "./legacy-person.js";
 export { PostgresLegacyPayHistoryStore } from "./legacy-pay-history.js";
 export type { LegacyPayHistoryImportResult, LegacyPayHistoryRefusal, LegacyPayHistoryStored, LegacyPayHistoryTransferRow, LegacyPayStatus } from "./legacy-pay-history.js";
 export { emailDigest } from "../access/legacy-email.js";

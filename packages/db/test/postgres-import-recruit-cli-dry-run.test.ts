@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, type CliDeps, type M4Receipt } from "../../../tools/legacy-import/src/m4-cli.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
+import { PostgresLegacyHeldPeople } from "@studenthub/db/access";
 
 // The recruit import chain through the operator CLI (`m4 recruit`): requests, full-timers, suggestions and their
 // stories, invitations, applications, interviews, jobs and their interests, checklist steps and their ticks, read by
@@ -328,6 +329,31 @@ test("RECRUIT_CLI_REPLAY: a second m4 recruit over the same legacy rows writes n
   assert.deepEqual(replay.receipt.recruit!.slices, Object.fromEntries(SLICES.map((k) => [k, clean(k, 0, SIZES[k])])), "replay: every row unchanged, nothing written");
   assert.deepEqual(await wholeRows(w, Object.keys(settled)), whole, "replay: every table identical row for row");
   countsOnly(replay.receipt, w.secrets);
+});
+
+test("RECRUIT_CLI_HELD_PERSON: a candidate who never signed in resolves to their held person, whose suggestion card and history are written for them, and a takeover keeps them", async (t) => {
+  const w = await world(t, "rcliheldp");
+  // Candidate 42 never signed in: no link, but the heldpeople step held them.
+  const held = "legacy-candidate-42";
+  await w.db.pool.query("DELETE FROM legacy_account_links WHERE legacy_candidate_id = '42'");
+  const client = await w.db.pool.connect();
+  try { await client.query("BEGIN"); await PostgresLegacyHeldPeople.hold(client, "rcli-held", [{ legacyCandidateId: "42", displayName: null }]); await client.query("COMMIT"); }
+  finally { client.release(); }
+  const { rows } = legacy(w);
+  const h = await harness(t, w, () => rows);
+  const first = await h.run();
+  assert.deepEqual([first.exit, first.receipt.status, first.receipt.code], [0, "ok", undefined], "the run completes");
+  const c = first.receipt.recruit!;
+  assert.deepEqual(c.lookups.people, { looked: 3, mapped: 3 }, "the held candidate resolves like a linked one");
+  assert.deepEqual(c.slices, Object.fromEntries(SLICES.map((k) => [k, clean(k, SIZES[k], 0)])), "every slice planned whole, written whole and reconciled clean");
+  const { rows: cards } = await w.db.pool.query("SELECT person_principal_id AS p FROM recruit_pipeline_cards WHERE legacy_suggestion_uuid IS NOT NULL AND person_principal_id = $1", [held]);
+  assert.equal(cards.length, 1, "the held person's suggestion card is theirs");
+  countsOnly(first.receipt, [...w.secrets, held]);
+
+  // A takeover links the held principal itself: a replay writes nothing.
+  await w.db.pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, '42', $2, 'staff')", [held, "e".repeat(64)]);
+  const replay = await h.run();
+  assert.deepEqual([replay.exit, replay.receipt.recruit!.slices], [0, Object.fromEntries(SLICES.map((k) => [k, clean(k, 0, SIZES[k])]))], "after a takeover every row is unchanged");
 });
 
 test("RECRUIT_CLI_HELD: a changed request is held as a conflict and holds its children down the chain; the run ends incomplete and overwrites nothing", async (t) => {

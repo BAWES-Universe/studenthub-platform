@@ -90,9 +90,16 @@ export type CandidateLinkLookup = (legacyCandidateIds: readonly string[]) => Pro
 export interface MappedStore { readonly storeId: string; readonly orgId: string }
 export type StoreLookup = (legacyStoreIds: readonly string[]) => Promise<ReadonlyMap<string, MappedStore>>;
 
-/** One link per legacy candidate and one per principal (both unique in 0215). */
-export const CANDIDATE_LINK_SQL = `SELECT legacy_candidate_id, principal_id FROM legacy_account_links
-  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id`;
+/**
+ * One person per legacy candidate: the link (unique per candidate and per principal in 0215), else the held person no
+ * link names (0422, `legacy-candidate-<id>`, one per candidate). The same text as `LEGACY_PERSON_MAP_SQL` in
+ * packages/db/src/import/legacy-person.ts.
+ */
+export const CANDIDATE_LINK_SQL = `SELECT l.legacy_candidate_id, l.principal_id FROM legacy_account_links l WHERE l.legacy_candidate_id = ANY($1::text[])
+  UNION ALL
+  SELECT h.legacy_candidate_id, h.principal_id FROM legacy_held_people h WHERE h.legacy_candidate_id = ANY($1::text[])
+    AND NOT EXISTS (SELECT 1 FROM legacy_account_links l WHERE l.legacy_candidate_id = h.legacy_candidate_id)
+  ORDER BY 1`;
 /** The M-4 store map, joined to the store it names so the organization is the store's own. */
 export const STORE_MAP_SQL = `SELECT m.legacy_id, s.id::text AS store_id, s.org_id FROM legacy_id_maps m
   JOIN organization_stores s ON s.id::text = m.platform_id

@@ -101,7 +101,7 @@ async function mutate(file, edits, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 4$/m);
+assert.match(baseline.stdout, /^# pass 5$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name).
 for (const pattern of [...new Set(mutations.map(([, , p]) => p))]) {
   const alone = run(pattern);
@@ -128,5 +128,5 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 4$/m, "the restored suite runs every journey");
+assert.match(restored.stdout, /^# pass 5$/m, "the restored suite runs every journey");
 process.stdout.write(`${mutations.length}/${mutations.length} recruit CLI dry run mutations killed\n`);

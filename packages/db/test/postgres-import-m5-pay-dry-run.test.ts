@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
+import { PostgresLegacyHeldPeople } from "@studenthub/db/access";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 import { advisoryLocks, lockTotalsRead, SHORT_LOCK_LIMITS_SQL, type TotalsReadFailure } from "./helpers/totals-read-under-lock.js";
 
@@ -230,4 +231,29 @@ test("M-5 pay history totals read failures on the real writer session: a read er
     const after = await h.run();
     assert.deepEqual([after.exit, after.receipt.status, after.receipt.payHistory!.legacyTotals.clean], [0, "ok", true], "a plain re-run reads the totals and completes");
   } finally { await h.close(); }
+});
+
+test("M-5 pay history dry run, held person: a payable candidate who never signed in resolves to their held person, their transfer is written whole, and a takeover keeps it", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const held = "legacy-candidate-2";
+  const client = await pool.connect();
+  try { await client.query("BEGIN"); await PostgresLegacyHeldPeople.hold(client, "m5pay-held", [{ legacyCandidateId: "2", displayName: null }]); await client.query("COMMIT"); }
+  finally { client.release(); }
+  const h = await harness(db, legacy);
+  try {
+    const first = await h.run();
+    assert.deepEqual([first.exit, first.receipt.status], [0, "ok"]);
+    const c = first.receipt.payHistory!;
+    assert.deepEqual(c.lookups.candidates, { looked: 4, linked: 3 }, "the held candidate resolves like a linked one");
+    assert.deepEqual([c.plan.transfers, c.plan.held], [3, { transfers: {}, lines: {} }], "200 is no longer held: its line has a person");
+    assert.deepEqual(c.write, { inserted: 3, unchanged: 0, conflicts: 0, refused: {} }, "the held person's line passes the write-time recheck");
+    const { rows } = await pool.query("SELECT legacy_ref, person_id FROM legacy_pay_history_lines WHERE person_id = $1", [held]);
+    assert.deepEqual(rows, [{ legacy_ref: "lhl:2000", person_id: held }], "the held person's line is theirs");
+
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, '2', $2, 'staff')", [held, "c".repeat(64)]);
+    const replay = await h.run();
+    assert.deepEqual([replay.exit, replay.receipt.payHistory!.write], [0, { inserted: 0, unchanged: 3, conflicts: 0, refused: {} }], "after a takeover the transfers are unchanged");
+  } finally {
+    await h.close();
+  }
 });
