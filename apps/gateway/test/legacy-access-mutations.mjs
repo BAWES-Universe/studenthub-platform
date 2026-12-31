@@ -37,6 +37,7 @@ const cases = [
   ["AUTHORIZE_OPERATOR_ORG", authorize, '.find((g) => g.role === "staff" && g.scope === "subtree" && operatorOrgIds.includes(g.orgId))', '.find((g) => g.role === "staff" && operatorOrgIds.includes(g.orgId))'],
   ["AUTHORIZE_SIGNOFF_ADMIN", authorize, ": !adminOrgId ?", ": false ?"],
   ["AUTHORIZE_SIGNOFF_ADMIN", authorize, ": !claim ?", ": false ?"],
+  ["AUTHORIZE_SIGNOFF_RECORDER", authorize, ": member.recordedBy === caller ?", ": false ?"],
   ["AUTHORIZE_OPERATOR_ORG", authorize, '["M4_OPERATOR_ORG_ID", operatorOrgId], ', ""],
   ["AUTHORIZE_OPERATOR_ORG", authorize, "if (!operatorOrgId)\n            return show(403,", "if (false)\n            return show(403,"],
   ["AUTHORIZE_SKEW", authorize, "if (at > now())", "if (false)"],

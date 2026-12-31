@@ -8,7 +8,7 @@ import { accessLayout, escapeHtml as e, readForm, sessionCookie, type AccessPort
 // last five minutes (OIDC max_age, the ID token's auth_time) names one
 // decision exactly. The page issues a one-time token for it, shown once, which `m4 accessdecision` needs within ten
 // minutes. Who records the decision is the principal of this fresh sign-in, never a typed id. Only an operator admin
-// is offered the sign-off (D3), and never of their own access level decision.
+// is offered the sign-off (D3), and never of their own access level decision: its recorder sees only why.
 
 export const AUTHORIZE_PATH = "/admin/access/legacy/authorize";
 export type LegacyDecisionPorts = Pick<PostgresLegacyAccessDecisions, "current" | "issue">;
@@ -85,6 +85,9 @@ export async function handleLegacyAuthorize(req: IncomingMessage, access: Access
     const signoff = !member ? ""
       : !adminOrgId ? `<h2>${e(DECISION_TEXT.D3!)}</h2><p role="status">${e(refusalText.signerNotAdmin!)}</p>`
       : !claim ? `<h2>${e(DECISION_TEXT.D3!)}</h2><p role="status">${e(refusalText.noClaim!)}</p>`
+      // The recorder of the displayed D1 is never offered its sign-off: the explanation only, no action that is refused.
+      // The issuer still refuses signerIsRecorder on a POST, and the database trigger refuses the row.
+      : member.recordedBy === caller ? `<h2>${e(DECISION_TEXT.D3!)}</h2><p role="status">${e(refusalText.signerIsRecorder!)}</p>`
       : `<form method="post" action="${AUTHORIZE_PATH}"><h2>${e(DECISION_TEXT.D3!)}</h2>`
       + `<p>Sign off: ${e(VALUE_TEXT[member.value] ?? member.value)}, recorded ${e(member.recordedAt)}, with ${e(VALUE_TEXT[claim.value] ?? claim.value)}`
       + ` (recorded ${e(claim.recordedAt)}). Another operator must sign it off.</p>`

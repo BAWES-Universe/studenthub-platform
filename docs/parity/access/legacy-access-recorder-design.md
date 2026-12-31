@@ -50,7 +50,7 @@ CREATE TABLE legacy_access_decision_authorizations (
 ```
 
 - A trigger allows exactly one change to a row: `used_at` from NULL to a time. Nothing else may change, and no row may be deleted.
-- For a D3, the page shows the current D1 row (its revision, value, recorder and links). It refuses to issue a D3 when the signer is that D1's recorder (`signerIsRecorder`), or when that D1 is no longer the latest.
+- For a D3, the page shows the current D1 row (its revision, value, recorder and links). It refuses to issue a D3 when the signer is that D1's recorder (`signerIsRecorder`), or when that D1 is no longer the latest. That recorder is not offered the sign-off form at all: the page shows the `signerIsRecorder` explanation in its place.
 
 ### 2.3 Using it
 
