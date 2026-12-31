@@ -74,9 +74,11 @@ export function createPlatformOperations(deps: {
 }
 
 const escapeHtml = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-const JOB_LABELS: Readonly<Record<JobName, string>> = { heartbeat: "Worker heartbeat", missed_run_check: "Late job check", email_delivery: "Email delivery" };
-const OUTCOME_LABELS: Readonly<Record<JobOutcome, string>> = { succeeded: "Succeeded", failed: "Failed", refused_overlap: "Skipped: the previous run was still going" };
-const kuwait = (iso: string) => `${new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kuwait", dateStyle: "medium", timeStyle: "short" }).format(new Date(iso))} Kuwait time`;
+export const JOB_LABELS: Readonly<Record<JobName, string>> = { heartbeat: "Worker heartbeat", missed_run_check: "Late job check", email_delivery: "Email delivery" };
+export const OUTCOME_LABELS: Readonly<Record<JobOutcome, string>> = { succeeded: "Succeeded", failed: "Failed", refused_overlap: "Skipped: the previous run was still going" };
+/** A Kuwait date and time without the zone's name, for a table whose caption names it. */
+export const kuwaitTime = (iso: string) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kuwait", dateStyle: "medium", timeStyle: "short" }).format(new Date(iso));
+const kuwait = (iso: string) => `${kuwaitTime(iso)} Kuwait time`;
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 function render(v: PlatformOperationsView): string {
