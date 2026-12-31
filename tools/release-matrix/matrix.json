@@ -1490,12 +1490,32 @@
           "route": "/finance/bank-files/transfers/:id",
           "test": "apps/gateway/test/billing-finance-bank-files-http.test.ts",
           "via": "handler"
+        },
+        {
+          "route": "/finance/bank-files/transfers/:id/prepare",
+          "test": "apps/gateway/test/billing-finance-bank-file-writes-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/finance/bank-files/batches/:id/payees",
+          "test": "apps/gateway/test/billing-finance-bank-file-writes-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/finance/bank-files/batches/:id/facts",
+          "test": "apps/gateway/test/billing-finance-bank-file-writes-http.test.ts",
+          "via": "handler"
+        },
+        {
+          "route": "/finance/bank-files/batches/:id/download",
+          "test": "apps/gateway/test/billing-finance-bank-file-writes-http.test.ts",
+          "via": "handler"
         }
       ],
       "gates": {
         "built": {
           "state": "open",
-          "note": "partly built: the finance-scoped list of transfers by bank file stage, linking to their lines and bank payments; the prepared-once manifest of a locked transfer's lines, its frozen payees and the file's frozen format, serial and effective date (bank-file contract section 6, prepare half) are stored, and Finance reads each transfer's manifests, their voids, payee freezes and facts on a read-only page with no account, name or person; nothing in the gateway prepares, voids or freezes yet; rendering uses the canonical approved formats and there are none, so every facts freeze and render holds (section 7); a bank format, the debit account context, stored file bytes, retrieving and sending a bank file not built"
+          "note": "partly built: the finance-scoped list of transfers by bank file stage, linking to their lines and bank payments; the prepared-once manifest of a locked transfer's lines, its frozen payees and the file's frozen format, serial and effective date (bank-file contract section 6, prepare half) are stored, and Finance reads each transfer's manifests, their voids, payee freezes and facts on a read-only page with no account, name or person; Finance prepares a locked transfer's manifest, freezes its payees and its file facts, and downloads it through the gateway, the file rendered only by the bank file store with the canonical approved formats; there are none, so every facts freeze and download holds (section 7), and a download also holds without the deploy's debit account secret; voiding from the gateway, a bank format, the debit account in the format contract, stored file bytes and sending a bank file not built"
         },
         "verified": {
           "state": "open"
