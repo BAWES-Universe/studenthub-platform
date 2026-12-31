@@ -79,6 +79,13 @@ test("FINANCE_GENERATE_PREVIEW the preview lists each line, the totals and the a
   assert.ok(shown.includes("<li>Dana &lt;Synthetic&gt;: The old system already paid this person for part of this period.</li><li>something_new</li><li>Sam (contract from 2026-10-01 at Avenues): This person&#39;s contract is in another currency than the transfer.</li>"
     + "<li>Sam (contract from 2026-12-01 at &lt;Marina&gt;): This person&#39;s contract is in another currency than the transfer.</li>"), shown);
   assert.ok(!shown.includes("<form"), "no add button while anything blocks");
+  // The two holds that need a step outside Generate say what it is.
+  const steps = await rig(t, { preview: async () => ({ ...PREVIEW, blocked: [{ key: "a", reason: "existing_line_overlaps_period", personName: "Sam", detail: null },
+    { key: "b", reason: "contract_not_hourly", personName: "Noor", detail: null }] }) });
+  const told = await (await steps.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
+  for (const text of ["Sam: This person already has a line, for this contract or with no contract, on a transfer that overlaps this period. Correct or remove that line, or add this person&#39;s lines by hand.",
+    "Noor: This person&#39;s contract is a salary or fixed-price contract, which Generate doesn&#39;t value. This period can&#39;t be generated: add every line of this transfer by hand."])
+    assert.ok(told.includes(text), text);
   assert.equal((await (await blocked.call(`/finance/generate/${ID}`, FIN)).json()).ready, false);
   const single = await rig(t, { preview: async () => ({ ...PREVIEW, lines: PREVIEW.lines.slice(0, 1) }) });
   const one = await (await single.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
