@@ -39,7 +39,18 @@ export const recruitEmployerViewRoute: GatewayRoute = { name: "recruit-employer-
 export const recruitInterviewsRoute: GatewayRoute = { name: "recruit-interviews", handle: (ctx) =>
   handleRecruitInterviews(ctx.request, ctx.response, ctx.login?.recruitInterviews, ctx.login?.web?.origin,
     (status, title, body) => ctx.writeHtml(ctx.response, status, status === 401 ? ctx.renderError(401, ctx.login) : ctx.pageDocument(title, body)),
-    wantsHtml(ctx.request.headers.accept)) };
+    wantsHtml(ctx.request.headers.accept),
+    // The person's own interviews follow their language choice, read from their own profile.
+    { languageOf: async (session) => {
+        if (!session || !ctx.login?.web) return "en";
+        const authorized = await ctx.login.profile({ sessionId: session });
+        const personId = authorized.status === 200 ? authorized.body?.personId : undefined;
+        if (typeof personId !== "string") return "en";
+        const own = await ctx.login.web.profiles.readOwn({ requesterPrincipalId: personId, targetPersonId: personId });
+        const field = own.kind === "found" ? own.profile.fields.language : undefined;
+        return field?.state === "available" && field.value === "ar" ? "ar" : "en";
+      },
+      write: (status, title, body) => ctx.writeHtml(ctx.response, status, ctx.pageDocument(title, body, "ar")) }) };
 export const recruitJobsRoute: GatewayRoute = { name: "recruit-jobs", handle: (ctx) =>
   handleRecruitJobs(ctx.request, ctx.response, ctx.login?.recruitJobs, ctx.login?.web?.origin,
     (status, title, body) => ctx.writeHtml(ctx.response, status, status === 401 ? ctx.renderError(401, ctx.login) : ctx.pageDocument(title, body)),
