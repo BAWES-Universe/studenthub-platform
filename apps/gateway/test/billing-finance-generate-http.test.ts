@@ -20,6 +20,7 @@ const PREVIEW: FinanceGenerationPreview = { transferId: ID, orgId: "P", companyN
 
 async function rig(t: TestContext, ports: Partial<FinanceGeneratePorts> = {}) {
   const calls: string[] = [];
+  const sessionReads = { count: 0 };
   const base: FinanceGeneratePorts = {
     async companies(who) { calls.push(`companies:${who}`); return who === "fin" ? [{ orgId: "P", name: "Sultan <Co>" }, { orgId: "C", name: "Sultan Kids" }] : null; },
     async create(who, input) { calls.push(`create:${who}:${input.companyId}:${input.periodStart}:${input.periodEnd}:${input.command}`); return who === "fin" && input.companyId === "P" ? { kind: "created", transferId: ID, replayed: input.command === CMD2 } : { kind: "refused", code: "not_found" }; },
@@ -32,11 +33,11 @@ async function rig(t: TestContext, ports: Partial<FinanceGeneratePorts> = {}) {
   t.after(() => new Promise<void>((r) => server.close(() => r())));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   service = createFinanceGenerateHttp({ ...base, ...ports, origin,
-    sessions: { get: async (id: string) => ({ [FIN]: { personId: "fin" }, [OTHER]: { personId: "company-fin" } } as Record<string, { personId: string }>)[id] as never } });
+    sessions: { get: async (id: string) => (sessionReads.count++, { [FIN]: { personId: "fin" }, [OTHER]: { personId: "company-fin" } } as Record<string, { personId: string }>)[id] as never } });
   const call = (path: string, session?: string, accept = "application/json", method = "GET", body?: string, from = origin, type = "application/x-www-form-urlencoded") =>
     fetch(origin + path, { method, redirect: "manual", headers: { ...(session ? { cookie: `__Host-studenthub_session=${session}` } : {}), accept, origin: from,
       "sec-fetch-site": from === origin ? "same-origin" : "cross-site", ...(body === undefined ? {} : { "content-type": type }) }, ...(body === undefined ? {} : { body }) });
-  return { call, calls };
+  return { call, calls, sessionReads };
 }
 
 test("FINANCE_GENERATE_FORM Finance sees the companies it settles, and creating a draft opens its preview", async (t) => {
@@ -79,6 +80,9 @@ test("FINANCE_GENERATE_PREVIEW the preview lists each line, the totals and the a
     + "<li>Sam (contract from 2026-12-01 at &lt;Marina&gt;): This person&#39;s contract is in another currency than the transfer.</li>"), shown);
   assert.ok(!shown.includes("<form"), "no add button while anything blocks");
   assert.equal((await (await blocked.call(`/finance/generate/${ID}`, FIN)).json()).ready, false);
+  const single = await rig(t, { preview: async () => ({ ...PREVIEW, lines: PREVIEW.lines.slice(0, 1) }) });
+  const one = await (await single.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
+  assert.ok(one.includes("<button>Add this line</button>") && !one.includes("Add these"), "one line reads as one");
   const empty = await rig(t, { preview: async () => ({ ...PREVIEW, lines: [], totals: {} }) });
   const none = await (await empty.call(`/finance/generate/${ID}`, FIN, "text/html")).text();
   assert.ok(none.includes("No approved hours with a pay contract are waiting in this period.") && !none.includes("<form"));
@@ -133,6 +137,7 @@ test("FINANCE_GENERATE_DENIED cross-site posts, other readers, bad forms and oth
   assert.equal(cross.status, 403);
   assert.equal((await x.call(`/finance/generate/${ID}`, FIN, "application/json", "POST", `key=${KEY}&revision=${REV}&version=0`, "https://elsewhere.invalid")).status, 403);
   assert.equal(x.calls.length, 0, "refused before the session or any port is read");
+  assert.equal(x.sessionReads.count, 0, "the session store is never read for a cross-site post");
   assert.equal((await x.call("/finance/generate")).status, 401);
   assert.equal((await x.call("/finance/generate", OTHER)).status, 404, "a company's own finance user gets not found");
   assert.equal((await x.call("/finance/generate", OTHER, "application/json", "POST", `company=P&start=2026-11-01&end=2026-11-30&command=${CMD}`)).status, 404);
