@@ -59,7 +59,7 @@ const mutations = [
   ["a document legacy no longer selects is not reported", "generation 2: the three documents are counted gone", GONE, cli,
     [["            else if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            else if (!now) { }\n            else if"]]],
   ["a run with gone documents ends ok", "generation 2: docpromote ends incomplete", GONE, cli,
-    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length + unlinked.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
   // The disposition input takes no document finding.
   ["the disposition input takes any bucket", "the disposition input takes no document finding (write/gone/null)", GONE, disposer,
     [['if (x.mode !== "write" || (x.bucket !== "vanished" && x.bucket !== "stale") ||', 'if (x.mode !== "write" ||']]],
@@ -85,8 +85,8 @@ const mutations = [
     [["            else if (now.sha256 !== p.sha256) {\n                changed.push({ legacyId: p.legacyId, kind: p.kind });\n", "            else if (now.sha256 !== p.sha256) {\n"]]],
   // Receipts carry counts only.
   ["the receipt names the gone documents' legacy ids", "carries no legacy id or person", GONE, cli,
-    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
-      'const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length + unlinked.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
+      'const status = result.complete && changed.length + gone.length + moved.length + unlinked.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
 ];
 /**
  * An interrupted run (SIGINT or SIGTERM) must not leave a built module mutated or a database behind (the pattern of

@@ -66,7 +66,7 @@ const mutations = [
   ["a document legacy no longer selects is not reported", "every promoted document of the archived and the removed person is counted gone", DELETED, cli,
     [["            else if (!now)\n                gone.push({ legacyId: p.legacyId, kind: p.kind });\n            else if", "            else if (!now) { }\n            else if"]]],
   ["a run with changed or gone documents ends ok", "nothing is pending, nothing is promoted, and the run ends incomplete", REPLACED, cli,
-    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length + unlinked.length === 0 ? "ok" : "incomplete";', 'const status = result.complete ? "ok" : "incomplete";']]],
   // The walk takes up only the pairs no promotion holds, so a changed file is never handed to the promotion.
   ["pending lists pairs already promoted", "nothing is pending, nothing is promoted, and the run ends incomplete", REPLACED, cli,
     [["            AND NOT EXISTS (SELECT 1 FROM legacy_document_promotions p WHERE p.principal_id = l.principal_id AND p.kind = d.kind)\n", ""]]],
@@ -80,8 +80,8 @@ const mutations = [
     [['return await readsBack(ports, bounds, key, approved) ? "unchanged" : "objectMismatch";', 'return await readsBack(ports, bounds, key, approved) ? "staged" : "objectMismatch";']]],
   // Receipts carry counts only; the private report names the documents.
   ["the receipt names the gone documents' legacy ids", "carries no legacy id or person", DELETED, cli,
-    [['const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
-      'const status = result.complete && changed.length + gone.length + moved.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
+    [['const status = result.complete && changed.length + gone.length + moved.length + unlinked.length === 0 ? "ok" : "incomplete";\n    bind(base, result);',
+      'const status = result.complete && changed.length + gone.length + moved.length + unlinked.length === 0 ? "ok" : "incomplete";\n    bind({ ...base, staging: gone.map((g) => g.legacyId).join(",") }, result);']]],
   // A file legacy moved to another person (CLI fix after DOC_DELTA_OWNER): never promoted twice, reported as moved.
   // The promotion step holds these too (one file, one person), so the CLI's own hold shows as no staged read.
   ["the CLI does not hold a file already promoted elsewhere", HELD_EARLY, RELINK, cli,
