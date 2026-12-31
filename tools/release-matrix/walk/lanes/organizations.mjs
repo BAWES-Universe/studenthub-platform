@@ -123,14 +123,9 @@ export const journeys = [
       const confirm = page.locator("main form").filter({ has: page.locator('button[type="submit"]') }).first();
       await submit(page, confirm);
       await open(page, ctx, org(ctx, "/notes"), "notesAfter");
-      const note = page.locator(`a[href^="${org(ctx, "/notes/")}"]`, { hasText: value });
-      check(await note.count() === 1 || (await text(page)).includes(value), "notes.listed");
-      if (await note.count() === 1) {
-        const href = await note.getAttribute("href");
-        await open(page, ctx, href, "note");
-        check((await text(page)).includes(value), "note.shown");
-        ctx.record("organization_note", href.split("/").pop());
-      }
+      // The notes list shows each note's text with no detail link, so the saved note is found by its run-tagged text,
+      // exactly once, after the saved notice.
+      check(await page.locator("main ol > li", { hasText: value }).count() === 1, "notes.listed");
     },
   },
   {
@@ -154,7 +149,9 @@ export const journeys = [
       if (await value.evaluate((el) => el.tagName) === "SELECT") await value.selectOption({ index: 0 });
       await submit(page, form);
       // The review page only: nothing is confirmed, so the company is unchanged.
-      check((await heading(page)).startsWith("Review company change") || (await heading(page)).length > 0, "admin.review");
+      // A failed preview ("The change wasn't saved", "Company admin unavailable") has another heading and no confirm form.
+      check((await heading(page)) === "Review company change", "admin.review");
+      check(await page.locator(`main form[action="${admin}/confirm"]`).count() === 1, "admin.reviewConfirm");
     },
   },
   {

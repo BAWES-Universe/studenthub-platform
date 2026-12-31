@@ -15,8 +15,9 @@ export const journeys = [
 - `ctx.personas.<persona>` is `{ id, name, email }`. Every persona exists for the whole run.
 - `ctx.company` is `{ orgId, name }`. The harness makes it under root, and `owner` holds an org-owner grant on it.
 - `ctx.store` is `{ storeId, name }`, a store of that company. `manager` has store manager access to it.
+- `ctx.placement` is `{ personId, assignmentId }`: the candidate persona placed at `ctx.store` from today. Unseed ends it.
 - `ctx.record(kind, id)` records a row the journey created. `kind` is `[a-z][a-z0-9_.-]*` and `id` matches the id map contract.
-- `ctx.pageAs(persona, width?)` gives another signed-in page, for a hand-off between personas or another viewport. Width is one of 320, 390, 768, 1024, 1280 or 1440. Every page's session row is deleted when the journey ends.
+- `ctx.pageAs(persona, width?)` gives another signed-in page, for a hand-off between personas or another viewport. Width is one of 320, 390, 768, 1024, 1280 or 1440. Every page's session row is deleted when the journey ends. The case deadline covers every sign-in; after it, `pageAs` is refused (`walk.harness.ended`).
 - A failed check throws `new Error("walk.<lane>.<code>")`, with a fixed code and no page text. Any other throw is recorded as `walk.harness.error`. A journey that runs past 120 s is recorded as `walk.harness.timeout`.
 - Each journey must pass alone, opens and asserts only on rows carrying `ctx.tag` or the seeded ids, and keeps nothing a page shows. Nothing sends email, SMS, push or webhooks.
 

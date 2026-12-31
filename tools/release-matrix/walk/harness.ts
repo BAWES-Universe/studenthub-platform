@@ -25,7 +25,12 @@ export type Persona = (typeof PERSONAS)[number];
 
 export interface PersonaRef { readonly id: string; readonly name: string; readonly email: string }
 
+/** The run candidate's placement at the run's store, seeded by the harness. */
+export interface Placement { readonly personId: string; readonly assignmentId: string }
+
 export interface WalkContext {
+  /** The run candidate placed at the run's store, when the seed made one. */
+  readonly placement?: Placement;
   /** The walk origin (staging, or a loopback gateway for a local proof). */
   readonly base: string;
   /** `sw<run>`: put it in every name a journey creates, and look only for rows that carry it. */
@@ -84,7 +89,8 @@ const WIDTHS = [320, 390, 768, 1024, 1280, 1440] as const;
 /** What the walk needs from the platform database, so tests need none. */
 export interface SeedPort {
   /** Makes the run's people, company, store and grants, all named with the tag. */
-  seed(tag: string, personas: Readonly<Record<Persona, PersonaRef>>, company: WalkContext["company"], store: WalkContext["store"]): Promise<void>;
+  /** Seeds the run; may return the candidate's placement at the run's store (for O-07, M-02, M-05), ended again by unseed. */
+  seed(tag: string, personas: Readonly<Record<Persona, PersonaRef>>, company: WalkContext["company"], store: WalkContext["store"]): Promise<void | { readonly placement?: Placement }>;
   /** Revokes every grant and store access these people hold. Safe after a partial seed. */
   unseed(personaIds: readonly string[], company: WalkContext["company"]): Promise<void>;
   putSession(token: string, principalId: string): Promise<void>;
@@ -113,6 +119,8 @@ export interface WalkOptions {
   readonly now?: () => Date;
   /** Per-case bound; a journey still running after it is `walk.harness.timeout`. */
   readonly caseTimeoutMs?: number;
+  /** After a case ends, how long its sign-ins still in flight may take to settle; past it, the session count is unknown (-1). */
+  readonly settleMs?: number;
 }
 
 /** The names a run uses, all derived from its number. */
@@ -137,40 +145,67 @@ export async function walk(journeys: readonly Journey[], options: WalkOptions): 
   const startedAt = now().toISOString();
   const cases: CaseResult[] = [];
   let seeded = false;
+  let unsettled = 0;
   try {
-    try { await db.seed(plan.tag, plan.personas, plan.company, plan.store); seeded = true; } catch { /* every case then fails walk.harness.seed */ }
+    let placement: Placement | undefined;
+    try { placement = (await db.seed(plan.tag, plan.personas, plan.company, plan.store))?.placement; seeded = true; } catch { /* every case then fails walk.harness.seed */ }
     for (const journey of journeys) {
       const started = Date.now();
       const created: { kind: string; id: string }[] = [];
       const closers: (() => Promise<void>)[] = [];
-      const open = async (persona: Persona, width = 1280) => {
-        if (!(PERSONAS as readonly string[]).includes(persona) || !(WIDTHS as readonly number[]).includes(width)) throw new Error("walk.harness.persona");
+      // A case ends at its deadline, but its journey (and any sign-in in flight) may still run: once ended, no new
+      // sign-in starts, and one that completes late closes its own context and deletes its own session row.
+      let ended = false;
+      const inflight = new Set<Promise<unknown>>();
+      const open = (persona: Persona, width = 1280): Promise<unknown> => {
+        if (ended) return Promise.reject(new Error("walk.harness.ended"));
+        if (!(PERSONAS as readonly string[]).includes(persona) || !(WIDTHS as readonly number[]).includes(width)) return Promise.reject(new Error("walk.harness.persona"));
         const token = randomBytes(32).toString("base64url");
-        closers.push(async () => { await db.deleteSession(token).catch(() => undefined); });
-        try {
-          await db.putSession(token, plan.personas[persona].id);
-          const context = await browser.newContext({ serviceWorkers: "block", viewport: { width, height: 900 }, locale: "en-GB" });
-          closers.push(async () => { await context.close().catch(() => undefined); });
-          // Nothing leaves the walk origin: a request or any redirect hop elsewhere is aborted unsent.
-          await context.route("**/*", stagingOnly(origin, new Map(), new Set()));
-          await context.addCookies([{ name: SESSION_COOKIE, value: token, domain: at.hostname, path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
-          return await context.newPage();
-        } catch { throw new Error("walk.harness.signIn"); }
+        const dropSession = async () => { await db.deleteSession(token).catch(() => undefined); };
+        closers.push(dropSession);
+        const opening = (async () => {
+          let context: Awaited<ReturnType<BrowserPort["newContext"]>> | undefined;
+          try {
+            await db.putSession(token, plan.personas[persona].id);
+            context = await browser.newContext({ serviceWorkers: "block", viewport: { width, height: 900 }, locale: "en-GB" });
+            const made = context;
+            closers.push(async () => { await made.close().catch(() => undefined); });
+            // Nothing leaves the walk origin: a request or any redirect hop elsewhere is aborted unsent.
+            await context.route("**/*", stagingOnly(origin, new Map(), new Set()));
+            await context.addCookies([{ name: SESSION_COOKIE, value: token, domain: at.hostname, path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+            const page = await context.newPage();
+            if (ended) throw new Error("walk.harness.ended");
+            return page;
+          } catch {
+            if (ended) { await context?.close().catch(() => undefined); await dropSession(); }
+            throw new Error("walk.harness.signIn");
+          }
+        })();
+        inflight.add(opening);
+        void opening.then(() => inflight.delete(opening), () => inflight.delete(opening));
+        return opening;
       };
       let status = "pass";
       try {
         if (!seeded) throw new Error("walk.harness.seed");
-        const page = await open(journey.persona);
-        const ctx: WalkContext = {
-          base: origin, tag: plan.tag, personas: plan.personas, company: plan.company, store: plan.store,
-          record(kind, id) { if (!KIND.test(kind) || !ID.test(id)) throw new Error("walk.harness.badRecord"); created.push({ kind, id }); },
-          pageAs: (persona, width) => open(persona, width),
-        };
-        await bounded(journey.run(page, ctx), options.caseTimeoutMs ?? 120_000);
+        // The deadline covers the first sign-in too.
+        await bounded((async () => {
+          const page = await open(journey.persona);
+          const ctx: WalkContext = {
+            base: origin, tag: plan.tag, personas: plan.personas, company: plan.company, store: plan.store, ...(placement ? { placement } : {}),
+            record(kind, id) { if (!KIND.test(kind) || !ID.test(id)) throw new Error("walk.harness.badRecord"); created.push({ kind, id }); },
+            pageAs: (persona, width) => open(persona, width),
+          };
+          await journey.run(page, ctx);
+        })(), options.caseTimeoutMs ?? 120_000);
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
         status = CODE.test(message) ? message : "walk.harness.error";
       } finally {
+        ended = true;
+        // Sign-ins still in flight settle (each cleans up after itself once ended), within a bound; one that does not
+        // leaves the cleanup unknown rather than counted clean.
+        if (inflight.size && !await settles([...inflight], options.settleMs ?? 10_000)) unsettled++;
         // Newest first: each context closes, then its session row is deleted.
         for (const close of closers.reverse()) await close();
       }
@@ -179,10 +214,18 @@ export async function walk(journeys: readonly Journey[], options: WalkOptions): 
   } finally {
     await db.unseed(ids, plan.company).catch(() => undefined);
   }
-  const left = await db.leftovers(ids).catch(() => ({ sessions: -1, grants: -1, storeAccess: -1 }));
+  const counted = await db.leftovers(ids).catch(() => ({ sessions: -1, grants: -1, storeAccess: -1 }));
+  const left = unsettled ? { ...counted, sessions: -1 } : counted;
   return { schemaVersion: 1, run, revision, origin, startedAt, finishedAt: now().toISOString(), syntheticOnly: true,
     seeded: seeded ? { personas: ids, orgId: plan.company.orgId, storeId: plan.store.storeId } : null,
     cleanup: { sessionsLeft: left.sessions, grantsLeft: left.grants, storeAccessLeft: left.storeAccess }, cases };
+}
+
+/** True when every promise settles within ms. */
+async function settles(work: readonly Promise<unknown>[], ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); });
+  try { return await Promise.race([Promise.allSettled(work).then(() => true as const), timeout]); } finally { clearTimeout(timer); }
 }
 
 function bounded<T>(work: Promise<T>, ms: number): Promise<T> {

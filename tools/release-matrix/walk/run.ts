@@ -54,7 +54,11 @@ export function selectJourneys(all: readonly Journey[], screens: string | undefi
 }
 
 /** The seed port over the platform database. Grants go through PostgresAuthzStore, so they are audited. */
-export async function postgresSeed(pool: Queryable, root: string): Promise<SeedPort> {
+/**
+ * `ungranted` is the local proof's negative control: no staff or owner grant and no store access, so journeys that need
+ * them must fail.
+ */
+export async function postgresSeed(pool: Queryable, root: string, options: { readonly ungranted?: boolean } = {}): Promise<SeedPort> {
   const { PostgresAuthzStore, PostgresLoginStore } = await import("@studenthub/db");
   const { createPrincipal } = await import("@studenthub/contracts");
   const authz = new PostgresAuthzStore(pool as never), login = new PostgresLoginStore(pool as never, { sessionTtlSeconds: 900 });
@@ -66,10 +70,18 @@ export async function postgresSeed(pool: Queryable, root: string): Promise<SeedP
       await pool.query("INSERT INTO organization_stores (id, org_id, name, created_by_ref, updated_by_ref) VALUES ($1, $2, $3, $4, $4)",
         [store.storeId, company.orgId, store.name, actor(tag)]);
       await authz.grantMany(personas.candidate.id, [{ orgId: root, role: "candidate", scope: "self" }]);
-      await authz.grantMany(personas.staff.id, [{ orgId: root, role: "staff", scope: "subtree" }]);
-      await authz.grantMany(personas.owner.id, [{ orgId: company.orgId, role: "org-owner", scope: "subtree" }]);
-      await pool.query("INSERT INTO store_manager_access (id, org_id, store_id, principal_id, granted_by) VALUES (gen_random_uuid(), $1, $2, $3, $4)",
-        [company.orgId, store.storeId, personas.manager.id, personas.owner.id]);
+      if (!options.ungranted) {
+        await authz.grantMany(personas.staff.id, [{ orgId: root, role: "staff", scope: "subtree" }]);
+        await authz.grantMany(personas.owner.id, [{ orgId: company.orgId, role: "org-owner", scope: "subtree" }]);
+        await pool.query("INSERT INTO store_manager_access (id, org_id, store_id, principal_id, granted_by) VALUES (gen_random_uuid(), $1, $2, $3, $4)",
+          [company.orgId, store.storeId, personas.manager.id, personas.owner.id]);
+      }
+      // The run candidate placed at the run's store from today, as staff place a person (O-07, M-02, M-05).
+      const { rows: [placed] } = await pool.query(
+        `INSERT INTO work_assignments (id, person_principal_id, org_id, store_id, contract_resolution, start_date, source, created_by)
+         VALUES (gen_random_uuid(), $1, $2, $3, '{}'::jsonb, (now() AT TIME ZONE 'Asia/Kuwait')::date, 'staff', $4) RETURNING id::text`,
+        [personas.candidate.id, company.orgId, store.storeId, personas.staff.id]);
+      return { placement: { personId: personas.candidate.id, assignmentId: String(placed.id) } };
     },
     async unseed(ids) {
       const { rows } = await pool.query("SELECT principal_id, org_id, role FROM grants WHERE principal_id = ANY($1::text[])", [ids]);
@@ -79,6 +91,8 @@ export async function postgresSeed(pool: Queryable, root: string): Promise<SeedP
       }
       await pool.query("UPDATE store_manager_access SET revoked_at = clock_timestamp(), revoked_by = 'staging-walk' WHERE principal_id = ANY($1::text[]) AND revoked_at IS NULL", [ids]);
       await pool.query("DELETE FROM login_sessions WHERE person_id = ANY($1::text[])", [ids]);
+      // The placement ends where it started, so the run leaves no one placed.
+      await pool.query("UPDATE work_assignments SET end_date = start_date, updated_at = clock_timestamp() WHERE person_principal_id = ANY($1::text[]) AND end_date IS NULL", [ids]);
     },
     putSession: (token, id) => login.sessions.put({ id: token, personId: id }),
     deleteSession: (token) => login.sessions.delete(token),
@@ -86,7 +100,8 @@ export async function postgresSeed(pool: Queryable, root: string): Promise<SeedP
       const { rows } = await pool.query(
         `SELECT (SELECT count(*) FROM login_sessions WHERE person_id = ANY($1::text[]))::int AS sessions,
                 (SELECT count(*) FROM grants WHERE principal_id = ANY($1::text[]))::int AS grants,
-                (SELECT count(*) FROM store_manager_access WHERE principal_id = ANY($1::text[]) AND revoked_at IS NULL)::int AS store_access`, [ids]);
+                (SELECT count(*) FROM store_manager_access WHERE principal_id = ANY($1::text[]) AND revoked_at IS NULL)::int
+                  + (SELECT count(*) FROM work_assignments WHERE person_principal_id = ANY($1::text[]) AND end_date IS NULL)::int AS store_access`, [ids]);
       const r = rows[0] ?? {};
       return { sessions: Number(r.sessions ?? -1), grants: Number(r.grants ?? -1), storeAccess: Number(r.store_access ?? -1) };
     },
