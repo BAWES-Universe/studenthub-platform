@@ -271,6 +271,7 @@ export function renderPersonDetail(result:PersonDetailResult,login:BrowserLoginA
     login.civilIdReview?.staffDocuments?`<a class="text-link" href="${e(`${base}/documents`)}">Documents</a>`:"",
     (login as {lifecycle?:unknown}).lifecycle!==undefined?`<a class="text-link" href="${e(`${base}/lifecycle`)}">Warnings and tags</a>`:"",
     (login as {personMerge?:unknown}).personMerge!==undefined?`<a class="text-link" href="${e(`${base}/merge`)}">Merge or restore</a>`:"",
+    (login as {personDeletion?:unknown}).personDeletion!==undefined?`<a class="text-link" href="${e(`${base}/delete`)}">Delete or restore</a>`:"",
   ].filter(Boolean).join("");
   return personShell(name,active,login,`<div class="profile-heading"><h1>${e(name)}</h1>${person.imported?'<span class="badge">Imported</span>':""}</div><dl class="profile-fields person-facts">${facts}</dl>${actions?`<nav class="person-actions" aria-label="Actions for this person">${actions}</nav>`:""}<a class="text-link" href="/workspace/people">Back to People</a>`);
 }

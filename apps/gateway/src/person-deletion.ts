@@ -1,0 +1,155 @@
+import type { IncomingMessage } from "node:http";
+import type { SessionStore } from "@studenthub/login-contract";
+import type { PersonDeletionRecord, PersonDeletions, PostgresPersonDeletionStore } from "@studenthub/db/access";
+import type { GatewayRoute, GatewayRouteContext } from "./routes/context.js";
+import type { PeopleDirectoryPage } from "./people-directory.js";
+import { personShell, wantsHtml } from "./web-ui.js";
+import { readForm } from "./work/pages.js";
+import { writeNotFound } from "./shell/error-pages.js";
+
+/**
+ * PD-36: delete a candidate's account, and restore it.
+ *
+ * Legacy benchmark, BAWES-Universe/studenthub@55119d3: admin/modules/v1/controllers/CandidateController.php actionDelete
+ * and actionRestore; staff CandidateController actionMarkNotDeleted. Resetting a password goes to sign-in (Universe), so
+ * it is not here.
+ *
+ * GET  /workspace/people/<person>/delete            the person's deletions, and the delete or restore form
+ * POST /workspace/people/<person>/delete            delete the account (confirm=yes)
+ * POST /workspace/people/<person>/delete/restore    restore the live deletion `deletion` (the one the page showed)
+ *
+ * Operator staff and admin only, through the People gate and again in the store (the access lane's pause decision: a
+ * StudentHub staff account only by an admin, never oneself). Anyone else, a bad id or no such person gets the
+ * unknown-path 404.
+ */
+
+type Store = Pick<PostgresPersonDeletionStore, "read" | "delete" | "restore">;
+export interface PersonDeletionHttp { readonly sessions: Pick<SessionStore, "get">; readonly store: Store }
+
+const PAGE = /^\/workspace\/people\/([^/]+)\/delete$/, RESTORE = /^\/workspace\/people\/([^/]+)\/delete\/restore$/;
+const FORM_LIMIT = 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DONE: Readonly<Record<string, string>> = {
+  deleted: "Account deleted. It cannot sign in and companies do not see it. Its pay, work and documents are kept.",
+  restored: "Account restored. It can sign in again, and its access is given back where it still can be.",
+};
+const REFUSED: Readonly<Record<string, readonly [400 | 409, string]>> = {
+  self_change: [409, "You cannot delete or restore your own account."],
+  not_allowed: [409, "Only an admin can delete or restore a StudentHub staff account."],
+  assigned: [409, "This account has a current or future work assignment. End it before deleting the account."],
+  already_paused: [409, "This account is already paused, merged or deleted."],
+  not_paused: [409, "This account is not deleted."],
+  stale_deletion: [409, "This account was deleted again since you opened this page. Check below before restoring."],
+  not_deleted: [409, "This account is paused, but not by a deletion. Resume it on its Access or Merge page."],
+  unknown_person: [409, "This account no longer exists."],
+};
+const STATE: Readonly<Record<PersonDeletionRecord["state"], string>> = { live: "Deleted", restored: "Restored", resumed: "Ended when access was resumed" };
+
+const decoded = (segment: string) => { try { return decodeURIComponent(segment); } catch { return undefined; } };
+const esc = (value: string) => value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+const when = (iso: string) => `${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kuwait" }).format(new Date(iso))} Kuwait time`;
+const sessionCookie = (value: string | undefined) => value?.split(";").map((x) => x.trim()).find((x) => x.startsWith("__Host-studenthub_session="))?.slice(26);
+const href = (principalId: string) => `/workspace/people/${encodeURIComponent(principalId)}`;
+
+type Person = { principalId: string; name: string; active: { orgId: string; role: "staff" | "admin" } };
+type Gate = { kind: "ok"; person: Person; actorId: string } | { kind: "status"; status: 401 | 404 | 503 };
+
+async function gate(people: PeopleDirectoryPage | undefined, service: PersonDeletionHttp | undefined, session: string | undefined, principalId: string | undefined): Promise<Gate> {
+  if (!service || !people?.person || principalId === undefined) return { kind: "status", status: 404 };
+  const result = await people.person(session, principalId);
+  if (result.status !== 200) return { kind: "status", status: result.status };
+  const actor = session ? await service.sessions.get(session) : undefined;
+  if (!actor) return { kind: "status", status: 401 };
+  const { person, active } = result.body;
+  return { kind: "ok", actorId: actor.personId, person: { principalId: person.principalId, name: person.name ?? person.universeName ?? "Unnamed", active } };
+}
+
+const line = (d: PersonDeletionRecord) => {
+  const ended = d.state === "restored" ? `. Restored by ${esc(d.restoredByName ?? "Unknown")}, ${esc(when(d.restoredAt!))}` : "";
+  return `<li data-state="${d.state}"><strong>${esc(STATE[d.state])}</strong> by ${esc(d.deletedByName ?? "Unknown")}, ${esc(when(d.deletedAt))}${ended}</li>`;
+};
+
+export function renderPersonDeletion(ctx: GatewayRouteContext, person: Person, view: PersonDeletions, notice?: { kind: "done" | "error"; text: string }): string {
+  const base = href(person.principalId);
+  const live = view.deletions.find((d) => d.state === "live");
+  const banner = notice ? `<section class="notice" role="${notice.kind === "error" ? "alert" : "status"}"><p>${esc(notice.text)}</p></section>` : "";
+  const action = live
+    ? `<section aria-labelledby="restore"><h2 id="restore">This account is deleted</h2>`
+      + `<p>It cannot sign in and companies do not see it. Its pay, work and documents are kept.</p>`
+      + `<form method="post" action="${esc(`${base}/delete/restore`)}"><input type="hidden" name="deletion" value="${esc(live.deletionId)}"><button type="submit">Restore this account</button></form>`
+      + `<p class="field-meta">Restoring lets it sign in again and gives back its access where that can still be given.</p></section>`
+    : view.pausedOtherwise
+      ? `<section aria-labelledby="paused"><h2 id="paused">This account is paused</h2><p>It is paused or merged, not deleted. Resume it on its <a href="${esc(`/admin/access/people/${encodeURIComponent(person.principalId)}`)}">Access</a> or <a href="${esc(`${base}/merge`)}">Merge</a> page.</p></section>`
+      : `<form method="post" action="${esc(`${base}/delete`)}"><h2>Delete this account</h2>`
+        + `<p class="field-meta">The account can no longer sign in, and companies no longer see it. Nothing is erased: its pay, work, documents and history are kept, and it can be restored here.</p>`
+        + `<label><input type="checkbox" name="confirm" value="yes" required> Delete ${esc(person.name)}'s account</label>`
+        + `<button type="submit">Delete account</button></form>`;
+  const history = view.deletions.map(line);
+  const main = `<div class="profile-heading"><h1>Delete or restore ${esc(person.name)}</h1></div>${banner}${action}`
+    + `<section aria-labelledby="deletion-history"><h2 id="deletion-history">Deletions</h2>${history.length ? `<ul class="person-deletions">${history.join("")}</ul>` : '<p class="empty-contexts">No deletions.</p>'}</section>`
+    + `<p class="field-meta">Password resets happen at sign-in, not here.</p><a class="text-link" href="${esc(base)}">Back to ${esc(person.name)}</a>`;
+  return personShell(`Delete: ${person.name}`, { ...person.active, organizationName: "StudentHub" }, ctx.login!, main);
+}
+
+function status(ctx: GatewayRouteContext, code: 401 | 404 | 503): true {
+  if (code === 404) writeNotFound(ctx.request, ctx.response);
+  else ctx.writeHtml(ctx.response, code, ctx.renderError(code, ctx.login), {}, true);
+  return true;
+}
+
+async function refuse(ctx: GatewayRouteContext, service: PersonDeletionHttp, g: Extract<Gate, { kind: "ok" }>, code: 400 | 409, message: string): Promise<true> {
+  const view = await service.store.read(g.actorId, g.person.principalId);
+  if (!view) return status(ctx, 404);
+  ctx.writeHtml(ctx.response, code, renderPersonDeletion(ctx, g.person, view, { kind: "error", text: message }), {}, true);
+  return true;
+}
+
+async function form(request: IncomingMessage, allowed: readonly string[]): Promise<Record<string, string> | undefined> {
+  try { return await readForm(request, allowed, FORM_LIMIT); } catch { return undefined; }
+}
+
+export const personDeletionRoute: GatewayRoute = { name: "person-deletion", handle: async (ctx) => {
+  const method = ctx.request.method, url = new URL(ctx.request.url ?? "/", "http://gateway.invalid"), path = url.pathname;
+  const page = method === "GET" || method === "HEAD" ? PAGE.exec(path) : null;
+  const post = method === "POST" ? (RESTORE.exec(path) ?? PAGE.exec(path)) : null;
+  if (!page && !post) return false;
+  const service = ctx.login?.personDeletion, session = sessionCookie(ctx.request.headers.cookie);
+  if (page) {
+    const done = url.searchParams.get("done");
+    const queryOk = url.search === "" || (url.searchParams.size === 1 && done !== null && Object.hasOwn(DONE, done));
+    const g = queryOk ? await gate(ctx.login?.people, service, session, decoded(page[1]!)) : { kind: "status" as const, status: 404 as const };
+    if (g.kind !== "ok") return status(ctx, g.status);
+    const view = await service!.store.read(g.actorId, g.person.principalId);
+    if (!view) return status(ctx, 404);
+    if (!wantsHtml(ctx.request.headers.accept)) {
+      ctx.response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
+      ctx.response.end(JSON.stringify({ person: { principalId: g.person.principalId, name: g.person.name }, ...view }));
+      return true;
+    }
+    ctx.writeHtml(ctx.response, 200, renderPersonDeletion(ctx, g.person, view, done ? { kind: "done", text: DONE[done]! } : undefined), {}, true);
+    return true;
+  }
+  // Same origin, checked before the session or the body is read.
+  const origin = ctx.login?.web?.origin;
+  if (!origin || ctx.request.headers.origin !== origin || ctx.request.headers["sec-fetch-site"] === "cross-site") {
+    ctx.request.resume();
+    ctx.writeHtml(ctx.response, 403, ctx.pageDocument("Delete", "<main id=\"main\"><h1>Delete</h1><p>This form must be sent from StudentHub itself.</p></main>"));
+    return true;
+  }
+  if (url.search !== "") { ctx.request.resume(); return status(ctx, 404); }
+  const g = await gate(ctx.login?.people, service, session, decoded(post![1]!));
+  if (g.kind !== "ok") { ctx.request.resume(); return status(ctx, g.status); }
+  const restore = RESTORE.test(path), person = g.person.principalId;
+  const body = await form(ctx.request, restore ? ["deletion"] : ["confirm"]);
+  if (restore ? !body || !UUID.test(body.deletion ?? "") : body?.confirm !== "yes") {
+    return refuse(ctx, service!, g, 400, restore ? "Open this page again, then restore." : "Tick the box to confirm the deletion.");
+  }
+  const outcome = restore ? await service!.store.restore(g.actorId, person, body!.deletion!) : await service!.store.delete(g.actorId, person);
+  if (outcome.kind === "deleted" || outcome.kind === "restored") {
+    ctx.response.writeHead(303, { location: `${href(person)}/delete?done=${outcome.kind}`, "cache-control": "no-store" });
+    ctx.response.end();
+    return true;
+  }
+  const [code, message] = REFUSED[outcome.reason] ?? [409, "This change could not be made."];
+  return refuse(ctx, service!, g, code, message);
+} };
