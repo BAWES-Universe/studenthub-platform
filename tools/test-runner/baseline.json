@@ -16,6 +16,7 @@
     "packages/private-documents/test/r2-postgres.test.mjs"
   ],
   "nodeTests": [
+    "dist/tools/release-matrix/test/walk.test.js",
     "dist/apps/gateway/test/company-directory.test.js",
     "dist/apps/gateway/test/context-navigation.test.js",
     "dist/apps/gateway/test/authz-audit.test.js",
