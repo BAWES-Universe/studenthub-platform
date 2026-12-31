@@ -112,7 +112,7 @@ function previewHtml(p: FinanceGenerationPreview, notice?: string): string {
     + (p.blocked.some((b) => b.reason === "late_hours_after_generation" || b.reason === "settled_late_hours_changed")
       ? `<p><a href="${esc(`${FINANCE_GENERATE_PATH}/late?company=${encodeURIComponent(p.orgId)}&transfer=${encodeURIComponent(p.transferId)}`)}">Record the late hours</a></p>` : "") : "";
   const action = ready(p)
-    ? `<form method="post" action="${esc(href)}"><input type="hidden" name="key" value="${esc(p.batchKey)}"><input type="hidden" name="revision" value="${esc(p.revision)}"><input type="hidden" name="version" value="${p.version}"><button>Add these ${p.lines.length} lines</button></form>`
+    ? `<form method="post" action="${esc(href)}"><input type="hidden" name="key" value="${esc(p.batchKey)}"><input type="hidden" name="revision" value="${esc(p.revision)}"><input type="hidden" name="version" value="${p.version}"><button>${p.lines.length === 1 ? "Add this line" : `Add these ${p.lines.length} lines`}</button></form>`
     : p.lines.length || p.blocked.length ? "" : "<p>No approved hours with a pay contract are waiting in this period.</p>";
   return `<main><h1>Generate: ${esc(p.companyName)}</h1><p>${esc(longDate(p.periodStart))} to ${esc(longDate(p.periodEnd))}, ${esc(p.currencyCode)}</p>${notice ? `<p role="alert">${esc(notice)}</p>` : ""}`
     + (p.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Approved time</th><th>Person is paid</th><th>Company is billed</th></tr></thead><tbody>${rows}</tbody></table>${totals}` : "")

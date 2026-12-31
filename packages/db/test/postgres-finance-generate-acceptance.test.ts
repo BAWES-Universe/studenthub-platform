@@ -209,6 +209,7 @@ test("GENERATE_ACCEPT_DENIED only central Finance reaches any of it, a company o
   assert.equal((await call("finance", PATH, `company=P&start=2026-10-01&end=2026-10-31&command=${randomUUID()}`, "application/json", "https://elsewhere.invalid")).status, 403);
   assert.equal((await call("finance", `${PATH}/${id}`, add(shown), "application/json", "https://elsewhere.invalid")).status, 403);
   assert.equal((await call("finance", `${PATH}/${randomUUID()}`)).status, 404);
+  assert.deepEqual(await snapshot(), stored, "none of the refused requests wrote anything");
   // A draft of Outside Co (made here directly, as fixture) is not Finance's to preview or add to.
   const outside = randomUUID();
   await pool.query("INSERT INTO pay_transfers(id,company_id,period_start,period_end,currency_code) VALUES($1,'X','2026-11-01','2026-11-30','KWD')", [outside]);
@@ -353,7 +354,7 @@ test("GENERATE_ACCEPT_LATE_HOURS Finance follows a held Generate to the late hou
   // Back to a fresh April preview: April generates its own hour, and March's line is the one it was.
   await work("2027-04-02", 60);
   const fresh = await page(href(done, "Back to the Generate preview"));
-  assert.ok(fresh.includes("Add these 1 lines") && !fresh.includes("Not ready"), "the fresh preview is ready");
+  assert.ok(fresh.includes("<button>Add this line</button>") && !fresh.includes("Add these 1 lines") && !fresh.includes("Not ready"), "the fresh preview is ready");
   const after = await preview(call, april);
   assert.deepEqual([after.ready, after.blocked, after.lines.map((l) => [l.personName, l.candidateTotal])], [true, [], [["Amal Synthetic", "1.250"]]]);
   assert.deepEqual((await pool.query("SELECT id, candidate_total FROM pay_transfer_lines WHERE transfer_id=$1", [march])).rows, [{ id: generated, candidate_total: "2.500" }]);
