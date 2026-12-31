@@ -47,6 +47,7 @@ export type GatewayRouteLogin = BrowserLoginApplication & {
   readonly people?: PeopleDirectoryPage;
   readonly lifecycle?: import("../person-lifecycle.js").PersonLifecycleHttp;
   readonly personMerge?: import("../person-merge.js").PersonMergeHttp;
+  readonly personDeletion?: import("../person-deletion.js").PersonDeletionHttp;
   readonly organizationProfile?: OrganizationProfile;
   readonly organizationStatus?: OrganizationStatus;
   readonly organizationCommercialTerms?: OrganizationCommercialTerms;
