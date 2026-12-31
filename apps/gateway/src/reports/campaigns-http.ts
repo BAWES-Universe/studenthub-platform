@@ -95,13 +95,28 @@ async function body(req: IncomingMessage): Promise<Body | null> {
   return { action, id: params.get("id"), input };
 }
 
+/** How long a visitor from a campaign link waits for the click to be counted before getting their page anyway. */
+export const CLICK_WAIT_MS = 500;
+
+/** Starts `work` once and waits for it to settle, at most `ms`. Never rejects; the timer is cleared either way, and a
+ * late rejection is handled, so nothing is left behind. */
+async function settledWithin(work: () => Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running: Promise<unknown>;
+  try { running = work(); } catch { return; }
+  const settled = running.then(() => undefined, () => undefined);
+  try { await Promise.race([settled, new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]); }
+  finally { clearTimeout(timer); }
+}
+
 /**
  * A page opened from a campaign link (`?utm_id=` or `utm_source=` and so on, legacy's `PATCH /campaigns/click`): counts the
  * click, then sends the browser to the same address without the campaign's own parameters, so a reload is not a second
- * click and no page has to know them. Whatever happens to the count, the visitor gets their page. False when there is
- * nothing to do.
+ * click and no page has to know them. Whatever happens to the count, the visitor gets their page, at most `waitMs` late.
+ * False when there is nothing to do.
  */
-export async function handleCampaignClick(req: IncomingMessage, res: ServerResponse, service: Pick<CampaignsHttpService, "campaignClick"> | undefined): Promise<boolean> {
+export async function handleCampaignClick(req: IncomingMessage, res: ServerResponse, service: Pick<CampaignsHttpService, "campaignClick"> | undefined,
+  waitMs: number = CLICK_WAIT_MS): Promise<boolean> {
   if (req.method !== "GET" || !req.url?.includes("utm_") || !wantsHtml(req.headers.accept)) return false;
   let url: URL; try { url = new URL(`http://gateway.invalid${req.url}`); } catch { return false; }
   const tags = [...url.searchParams.keys()].filter(key => key.startsWith("utm_"));
@@ -109,7 +124,9 @@ export async function handleCampaignClick(req: IncomingMessage, res: ServerRespo
   if (!tags.length || url.host !== "gateway.invalid" || url.pathname.startsWith("//")) return false;
   const link = campaignLink(url.searchParams);
   const prefetch = /prefetch|prerender/i.test(`${String(req.headers["sec-purpose"] ?? "")} ${String(req.headers.purpose ?? "")}`);
-  if (link && service && !prefetch) try { await service.campaignClick(link); } catch { /* the count is lost, the page is not */ }
+  // Best effort and bounded: the visitor waits at most `waitMs` for the count, which is tried once and never retried.
+  // A count still running at the deadline is left to the store's own statement deadline; its outcome is ignored.
+  if (link && service && !prefetch) await settledWithin(() => service.campaignClick(link), waitMs);
   for (const key of new Set(tags)) url.searchParams.delete(key);
   req.resume();
   res.writeHead(302, { location: `${url.pathname}${url.search}`, "cache-control": "no-store", "referrer-policy": "no-referrer" }); res.end();

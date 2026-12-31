@@ -57,7 +57,7 @@ const mutations = [
   ["another origin is taken", "another origin create: forbidden", "CAMPAIGN_ACCEPT_ORIGIN", page,
     [["|| req.headers.origin !== origin ||", "||"]]],
   ["a visit is not counted", "one visit is one click", "CAMPAIGN_ACCEPT_CLICK", page,
-    [["await service.campaignClick(link);", ""]]],
+    [["settledWithin(() => service.campaignClick(link), waitMs)", "settledWithin(async () => false, waitMs)"]]],
   ["a visit counts twice", "one visit is one click", "CAMPAIGN_ACCEPT_CLICK", store,
     [["SELECT m.id, $1::date, 1 FROM", "SELECT m.id, $1::date, 2 FROM"]]],
   ["the tags stay on the address", "a signed-out visitor is sent on without the tags", "CAMPAIGN_ACCEPT_CLICK", page,

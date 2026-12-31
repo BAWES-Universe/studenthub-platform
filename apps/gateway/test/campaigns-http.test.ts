@@ -158,3 +158,49 @@ test("REPORTS_CAMPAIGNS a page opened from a campaign link counts once and goes 
   broken = true;
   assert.deepEqual(await open("/work?utm_id=a"), on("/work"), "a failed count never costs the visitor the page");
 });
+
+test("REPORTS_CAMPAIGNS a slow count never holds up the visitor: one try, the page at the deadline, nothing left behind", { timeout: 10_000 }, async (t) => {
+  const tries: CampaignLink[] = []; let settle!: { resolve(v: boolean): void; reject(e: Error): void };
+  const service = { campaignClick(link: CampaignLink) { tries.push(link); return new Promise<boolean>((resolve, reject) => { settle = { resolve, reject }; }); } };
+  const unhandled: unknown[] = []; const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  const server = createServer(async (req, res) => { if (!await handleCampaignClick(req, res, service, 100)) { res.writeHead(418); res.end(); } });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>(r => { process.off("unhandledRejection", onUnhandled); server.closeAllConnections(); server.close(() => r()); }));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const timers = () => process.getActiveResourcesInfo().filter(k => k === "Timeout").length;
+  const visit = async (path: string) => {
+    const started = Date.now();
+    const res = await fetch(base + path, { redirect: "manual", headers: { accept: "text/html" }, signal: AbortSignal.timeout(3_000) });
+    return { status: res.status, to: res.headers.get("location"), took: Date.now() - started };
+  };
+  const quiet = timers();
+  // The count never answers: the visitor still gets the page at the deadline, and the count was tried once.
+  const slow = await visit("/jobs?utm_id=a");
+  assert.deepEqual([slow.status, slow.to, tries.length], [302, "/jobs", 1]);
+  assert.ok(slow.took >= 90 && slow.took < 1_000, `sent at the deadline (${slow.took} ms)`);
+  assert.equal(timers(), quiet, "the deadline timer is cleared");
+  // The late outcome, even a failure, is ignored: no retry, no second count, no unhandled rejection.
+  settle.reject(Error("database down"));
+  await new Promise(r => setTimeout(r, 50));
+  assert.deepEqual([tries.length, unhandled], [1, []]);
+  // A count that answers quickly sends the page at once.
+  const fast = visit("/work?utm_id=b");
+  await new Promise(r => setTimeout(r, 10));
+  settle.resolve(true);
+  const got = await fast;
+  assert.deepEqual([got.status, got.to, tries.length], [302, "/work", 2]);
+  assert.ok(got.took < 90, `sent when the count answered (${got.took} ms)`);
+  assert.equal(timers(), quiet, "and its timer is cleared too");
+  // A count that throws before it starts costs nothing either.
+  const broken = { campaignClick(): Promise<boolean> { throw Error("no pool"); } };
+  const res = await new Promise<number>(resolve => {
+    const s2 = createServer(async (req, res2) => { await handleCampaignClick(req, res2, broken, 100); });
+    s2.listen(0, "127.0.0.1", async () => {
+      const r = await fetch(`http://127.0.0.1:${(s2.address() as AddressInfo).port}/?utm_id=c`, { redirect: "manual", headers: { accept: "text/html" }, signal: AbortSignal.timeout(3_000) }).catch(() => undefined);
+      s2.closeAllConnections(); s2.close(); resolve(r?.status ?? 0);
+    });
+  });
+  assert.equal(res, 302);
+  assert.deepEqual(unhandled, []);
+});

@@ -144,3 +144,33 @@ test("REPORTS_CAMPAIGNS a click finds its campaign by own id, legacy id or live 
   assert.equal(await store.click({ values }, "2026-11-24"), true);
   assert.deepEqual([await total(made.id), (await store.list("2026-11-24", 30)).find(r => r.id === again.id)!.clicks], [{ recent: 13, total: 13 }, { recent: 1, total: 1 }]);
 });
+
+test("REPORTS_CAMPAIGNS a click held up in the database is ended by its own deadline, writes nothing and gives the session back", { timeout: 15_000 }, async () => {
+  const made = await store.create(vals(), staff, AT);
+  assert.ok("id" in made);
+  // One session only, so the session the cancelled click used is the one checked and reused afterwards.
+  const single = new pg.Pool({ connectionString: URL, max: 1 });
+  const day = "2026-11-23", bounded = new PostgresCampaignsStore({ pool: single, clickTimeoutMs: 200 });
+  assert.throws(() => new PostgresCampaignsStore({ pool, clickTimeoutMs: 0 }), /invalid_click_timeout/);
+  assert.equal(await bounded.click({ id: made.id }, day), true, "fixture: one click");
+  // Another session holds the day's row, so the next click's upsert waits on its lock.
+  const holder = await pool.connect();
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT 1 FROM marketing_campaign_clicks WHERE campaign_id = $1 AND day = $2 FOR UPDATE", [made.id, day]);
+    const started = Date.now();
+    await assert.rejects(bounded.click({ id: made.id }, day), (error: { code?: string }) => error.code === "57014", "the statement is cancelled at its deadline");
+    const took = Date.now() - started;
+    assert.ok(took >= 150 && took < 2_000, `ended near its deadline (${took} ms)`);
+  } finally { await holder.query("ROLLBACK"); holder.release(); }
+  const clicks = (await store.list(day, 30)).find(r => r.id === made.id)!.clicks;
+  assert.deepEqual(clicks, { recent: 1, total: 1 }, "the cancelled click wrote nothing and was not retried");
+  // The session went back to the pool clean: no transaction left open, no timeout left set.
+  try {
+    const idle = await single.connect();
+    try {
+      assert.deepEqual((await idle.query("SELECT current_setting('statement_timeout') AS t, txid_current_if_assigned() AS x")).rows[0], { t: "0", x: null });
+    } finally { idle.release(); }
+    assert.equal(await bounded.click({ id: made.id }, day), true, "the next click counts");
+  } finally { await single.end(); }
+});

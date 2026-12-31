@@ -49,6 +49,10 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
      - The campaign's row gives its link, `/?utm_id=<campaign id>`. A signed-out visitor who opens it gets a 302 to `/`, and that page answers 200.
      - Staff then see exactly one more click. An unknown campaign's link also gives the page, and the compared tables hash the same.
      - The other ways a link names its campaign (the legacy id, the UTM values), clicks arriving together, prefetches and a failing count are covered in `postgres-reports-campaigns.test.ts` and `campaigns-http.test.ts`.
+     - **A slow count never holds up the visitor.** The click is counted best effort and tried once. The visitor waits at most `CLICK_WAIT_MS` (500 ms) for it and then gets the page anyway; a late outcome, even a failure, is ignored and never retried. In the database each click runs under its own `statement_timeout` (`CLICK_STATEMENT_TIMEOUT_MS`, 2 s), so a click held up there is cancelled (57014), writes nothing and returns its session clean.
+       - `campaigns-http.test.ts` ("a slow count never holds up the visitor") holds the count open with a deferred: the redirect comes at the deadline, with one try, the deadline timer cleared, and no unhandled rejection when the count later fails; a count that answers quickly sends the page at once; a count that throws before starting costs nothing.
+       - `postgres-reports-campaigns.test.ts` ("a click held up in the database") holds the day's row lock from another session: the click is cancelled near its 200 ms deadline, the count is unchanged, and the one pooled session comes back with no open transaction and no timeout left set.
+       - Mutants, each killed: waiting on the count without a bound; the timer not cleared; a second try; a synchronous throw not caught; no statement timeout in the store; no rollback before the session goes back.
 8. **Invalid forms** (`CAMPAIGN_ACCEPT_INVALID`):
    - **Field messages:** each of these answers 400 with the field's own message:
      - no source;
