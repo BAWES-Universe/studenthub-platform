@@ -122,3 +122,25 @@ test("REPORTS_CAMPAIGNS clicks after the as-of day are not counted", async () =>
   const row = (await store.list("2026-11-23", 30)).find(r => r.id === c.id)!;
   assert.deepEqual(row.clicks, { recent: 2, total: 2 });
 });
+
+test("REPORTS_CAMPAIGNS a click finds its campaign by own id, legacy id or live UTM values, and none is lost when they arrive together", async () => {
+  const v = vals({ utmContent: "story" }), day = "2026-11-23";
+  const made = { id: randomUUID() }, legacy = `utm_${randomUUID()}`;
+  // As the import would write it: which legacy campaign it is can only be set when it is created.
+  await pool.query(`INSERT INTO marketing_campaigns(id, utm_source, utm_medium, utm_campaign, utm_content, utm_term, investment, legacy_utm_uuid, created_by_principal_id, created_at, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $9)`, [made.id, v.utmSource, v.utmMedium, v.utmCampaign, v.utmContent, v.utmTerm, legacy, staff, AT]);
+  const { investment: _none, ...values } = v;
+  const total = async (id: string) => (await store.list(day, 30)).find(r => r.id === id)!.clicks;
+  assert.deepEqual(await Promise.all(Array.from({ length: 12 }, (_, i) => store.click(i % 3 === 0 ? { id: made.id } : i % 3 === 1 ? { id: legacy } : { values }, day))), Array(12).fill(true));
+  assert.deepEqual(await total(made.id), { recent: 12, total: 12 });
+  for (const link of [{ id: randomUUID() }, { id: "utm_unknown" }, { values: { ...values, utmContent: null } }]) assert.equal(await store.click(link, day), false);
+  assert.deepEqual(await total(made.id), { recent: 12, total: 12 });
+  // Retired: links already sent out by id still count; the UTM values now belong to whichever campaign is live.
+  assert.equal(await store.retire(made.id, AT), true);
+  assert.equal(await store.click({ values }, day), false);
+  assert.equal(await store.click({ id: legacy }, day), true);
+  const again = await store.create(v, staff, AT);
+  assert.ok("id" in again);
+  assert.equal(await store.click({ values }, "2026-11-24"), true);
+  assert.deepEqual([await total(made.id), (await store.list("2026-11-24", 30)).find(r => r.id === again.id)!.clicks], [{ recent: 13, total: 13 }, { recent: 1, total: 1 }]);
+});

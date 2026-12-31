@@ -3,6 +3,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
 import { CampaignsService, type CampaignsStore, type CampaignRecord } from "../../../packages/reports/src/index.js";
+import type { CampaignLink } from "../../../packages/reports/src/index.js";
+import { handleCampaignClick } from "../src/reports/campaigns-http.js";
 import { handleIdCards, type IdCardsHttpService } from "../src/reports/id-cards-http.js";
 
 // A tiny in-memory store so the whole route, service and store line up as production wires them.
@@ -12,6 +14,7 @@ function memory() {
   const key = (r: Pick<CampaignRecord, "utmSource" | "utmMedium" | "utmCampaign" | "utmContent" | "utmTerm">) => JSON.stringify([r.utmSource, r.utmMedium, r.utmCampaign, r.utmContent, r.utmTerm]);
   const live = () => [...rows.values()].filter(r => !r.retired);
   const store: CampaignsStore = {
+    async click() { return false; },
     async list() { return [...rows.values()].sort((a, b) => Number(a.retired) - Number(b.retired)); },
     async create(v) {
       if (live().some(r => key(r) === key(v))) return { refused: "duplicate" };
@@ -122,4 +125,36 @@ test("CAMPAIGNS_HTTP a full multilingual form of 100-character fields round-trip
   assert.equal(created.status, 201);
   const row = [...x.rows.values()].find(r => r.utmCampaign === ar)!;
   assert.deepEqual({ utmSource: row.utmSource, utmMedium: row.utmMedium, utmCampaign: row.utmCampaign, utmContent: row.utmContent, utmTerm: row.utmTerm, investment: row.investment }, { ...fields, investment: "123456789.999" });
+});
+
+test("REPORTS_CAMPAIGNS a page opened from a campaign link counts once and goes to the same address without the tags", async (t) => {
+  const seen: CampaignLink[] = []; let broken = false;
+  const service = { async campaignClick(link: CampaignLink) { if (broken) throw Error("database down"); seen.push(link); return true; } };
+  const server = createServer(async (req, res) => { if (!await handleCampaignClick(req, res, service)) { res.writeHead(418); res.end(); } });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const open = async (path: string, init: RequestInit = {}) => {
+    const res = await fetch(base + path, { redirect: "manual", ...init, headers: { accept: "text/html", ...(init.headers as Record<string, string>) } });
+    return { status: res.status, to: res.headers.get("location"), cache: res.headers.get("cache-control") };
+  };
+  const on = (to: string) => ({ status: 302, to, cache: "no-store" });
+  assert.deepEqual(await open("/?utm_id=utm_legacy-1"), on("/"));
+  assert.deepEqual(await open("/login/universe?returnTo=%2Fwork&utm_id=a&utm_source=x"), on("/login/universe?returnTo=%2Fwork"));
+  assert.deepEqual(await open("/jobs?utm_source=insta&utm_medium=story&utm_campaign=ramadan"), on("/jobs"));
+  assert.deepEqual(seen.splice(0), [{ id: "utm_legacy-1" }, { id: "a" },
+    { values: { utmSource: "insta", utmMedium: "story", utmCampaign: "ramadan", utmContent: null, utmTerm: null } }]);
+  // Tags that name no campaign, and a browser loading ahead of a visit, still get the page but count nothing.
+  assert.deepEqual(await open("/?utm_source=insta"), on("/"));
+  assert.deepEqual(await open(`/?utm_id=${"x".repeat(101)}`), on("/"));
+  assert.deepEqual(await open("/?utm_id=a", { headers: { "sec-purpose": "prefetch;prerender" } }), on("/"));
+  assert.deepEqual(seen, []);
+  // Not a page view, or not tagged: left to the other routes. An address that would leave this site is never redirected to.
+  for (const [path, init] of [["/", {}], ["/?note=utm_id", {}], ["/?utm_id=a", { method: "POST" }], ["/?utm_id=a", { headers: { accept: "application/json" } }],
+    ["//elsewhere.example/?utm_id=a", {}], ["/%5C/../\\elsewhere.example?utm_id=a", {}]] as [string, RequestInit][]) {
+    const got = await open(path, init);
+    assert.ok(got.status === 418 || (got.status === 302 && /^\/(?![/\\])/.test(got.to ?? "")), `${path}: ${JSON.stringify(got)}`);
+  }
+  broken = true;
+  assert.deepEqual(await open("/work?utm_id=a"), on("/work"), "a failed count never costs the visitor the page");
 });

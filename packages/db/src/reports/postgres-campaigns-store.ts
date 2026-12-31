@@ -50,6 +50,19 @@ export class PostgresCampaignsStore {
     }));
   }
 
+  /**
+   * One more click on `day`, in one statement so two at once both count. An id finds the campaign even when it is
+   * retired (its links are still out there); UTM values find only the live one, since a retired campaign's can be reused.
+   */
+  async click(link: { readonly id: string } | { readonly values: Record<CampaignField, string | null> }, day: string): Promise<boolean> {
+    const [where, params] = "id" in link ? ["(m.id = $2 OR m.legacy_utm_uuid = $3)", [UUID.test(link.id) ? link.id : null, link.id]]
+      : [SAME, [link.values.utmSource, link.values.utmMedium, link.values.utmCampaign, link.values.utmContent, link.values.utmTerm]];
+    const result = await this.#pool.query(
+      `INSERT INTO marketing_campaign_clicks(campaign_id, day, clicks) SELECT m.id, $1::date, 1 FROM marketing_campaigns m WHERE ${where} LIMIT 1
+         ON CONFLICT (campaign_id, day) DO UPDATE SET clicks = marketing_campaign_clicks.clicks + 1, updated_at = clock_timestamp()`, [day, ...params]);
+    return result.rowCount === 1;
+  }
+
   async create(values: CampaignValues, by: string, at: Date): Promise<{ id: string } | { refused: "duplicate" }> {
     const result = await this.#pool.query<{ id: string }>(
       `INSERT INTO marketing_campaigns(id, utm_source, utm_medium, utm_campaign, utm_content, utm_term, investment, created_by_principal_id, created_at, updated_at)

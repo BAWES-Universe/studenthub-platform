@@ -56,6 +56,14 @@ const mutations = [
     [['(grant.role === "staff" || grant.role === "admin") && grant.scope === "subtree" && DEFAULT_OPERATOR_ORG_IDS.includes(grant.orgId)', '(grant.role === "staff" || grant.role === "admin") && DEFAULT_OPERATOR_ORG_IDS.includes(grant.orgId)']]],
   ["another origin is taken", "another origin create: forbidden", "CAMPAIGN_ACCEPT_ORIGIN", page,
     [["|| req.headers.origin !== origin ||", "||"]]],
+  ["a visit is not counted", "one visit is one click", "CAMPAIGN_ACCEPT_CLICK", page,
+    [["await service.campaignClick(link);", ""]]],
+  ["a visit counts twice", "one visit is one click", "CAMPAIGN_ACCEPT_CLICK", store,
+    [["SELECT m.id, $1::date, 1 FROM", "SELECT m.id, $1::date, 2 FROM"]]],
+  ["the tags stay on the address", "a signed-out visitor is sent on without the tags", "CAMPAIGN_ACCEPT_CLICK", page,
+    [["url.searchParams.delete(key)", "void key"]]],
+  ["the page's link names no campaign", "the page gives the campaign's link", "CAMPAIGN_ACCEPT_CLICK", page,
+    [["/?utm_id=${c.id}", "/?utm_id="]]],
   ["a cross-site fetch is taken", "a cross-site fetch create: forbidden", "CAMPAIGN_ACCEPT_ORIGIN", page,
     [['|| req.headers["sec-fetch-site"] === "cross-site"', ""]]],
 ];
@@ -109,7 +117,7 @@ async function mutate(file, edits, work) {
 
 const baseline = run();
 assert.deepEqual([baseline.error, baseline.signal, baseline.status], [undefined, null, 0], `the unmutated suite passes\n${baseline.stdout}${baseline.stderr}`);
-assert.match(baseline.stdout, /^# pass 6$/m);
+assert.match(baseline.stdout, /^# pass 7$/m);
 // Each journey must pass on its own, unmutated, exactly as the mutants run it (filtered by name). Otherwise a journey
 // that depends on another test's leftovers would fail by itself and every mutant scored against it would count as a
 // kill for the wrong reason.
@@ -137,5 +145,5 @@ for (const [name, expected, pattern, file, edits] of mutations) {
 }
 const restored = run();
 assert.deepEqual([restored.error, restored.signal, restored.status], [undefined, null, 0], "the restored suite passes");
-assert.match(restored.stdout, /^# pass 6$/m, "the restored suite runs all six tests");
+assert.match(restored.stdout, /^# pass 7$/m, "the restored suite runs all six tests");
 process.stdout.write(`${mutations.length}/${mutations.length} campaigns A-22 acceptance mutations killed\n`);

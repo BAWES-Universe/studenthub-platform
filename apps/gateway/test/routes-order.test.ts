@@ -13,7 +13,7 @@ const contextModule = process.env.SHU497_CONTEXT_MODULE ?? new URL("../src/route
 test("PREP_ORDER routes retain the exact gateway handler order", async () => {
   const { ROUTES } = await import(routesModule) as typeof import("../src/routes/index.js");
   assert.deepEqual(ROUTES.map((route) => route.name), [
-    "abuse-gate", "catalogue", "reference-data-page", "candidate-documents", "documents-upload", "documents-actions", "organization-documents", "profile-edit-page", "profile-edit",
+    "abuse-gate", "campaign-click", "catalogue", "reference-data-page", "candidate-documents", "documents-upload", "documents-actions", "organization-documents", "profile-edit-page", "profile-edit",
     "profile-browser-edit", "language-preference-page", "language-preference", "bank-details", "profile-avatar",
     "organization-profile", "organization-status", "organization-commercial-terms",
     "organization-approved-to-hire", "organization-notes", "pay-contracts", "organization-brands",
@@ -21,7 +21,7 @@ test("PREP_ORDER routes retain the exact gateway handler order", async () => {
     "organization-account-manager-page", "organization-account-manager", "organization-pages", "profile-records", "legacy-link", "civil-id", "civil-id-suggestion", "area", "people-directory", "person-detail", "person-documents", "person-lifecycle", "person-merge", "civil-id-review", "access", "legacy-access-review", "staff-view", "company-registration", "company-team", "company-contacts", "store-manager",
     "recruit-requests", "recruit-pipeline", "recruit-checklist", "recruit-people-search", "recruit-invitations", "recruit-employer-view", "recruit-interviews", "recruit-jobs", "recruit-fulltimers", "recruit-request-applications", "work", "staff-messages", "list-exports", "id-cards", "invoices", "platform-operations",
   ]);
-  assert.equal(ROUTES.length, 61);
+  assert.equal(ROUTES.length, 62);
   for (const route of ROUTES) assert.equal(typeof route.handle, "function");
 });
 

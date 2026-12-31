@@ -45,6 +45,10 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
    - **Empty content and term:** two campaigns without content or term but otherwise equal count as the same, and only one is stored.
    - **Racing creates:** two simultaneous creates of new values give one 303 and one 400 duplicate, and one campaign is stored.
    - **Reuse after retiring:** after the first campaign is retired, its values can be created again. Two campaigns with those values are then stored, the old one retired and the new one live.
+   - **Following a link** (`CAMPAIGN_ACCEPT_CLICK`, added with click counting):
+     - The campaign's row gives its link, `/?utm_id=<campaign id>`. A signed-out visitor who opens it gets a 302 to `/`, and that page answers 200.
+     - Staff then see exactly one more click. An unknown campaign's link also gives the page, and the compared tables hash the same.
+     - The other ways a link names its campaign (the legacy id, the UTM values), clicks arriving together, prefetches and a failing count are covered in `postgres-reports-campaigns.test.ts` and `campaigns-http.test.ts`.
 8. **Invalid forms** (`CAMPAIGN_ACCEPT_INVALID`):
    - **Field messages:** each of these answers 400 with the field's own message:
      - no source;
@@ -122,9 +126,13 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
     - a company's admin counts as staff;
     - staff without the subtree count as staff;
     - another origin is taken;
-    - a cross-site fetch is taken.
+    - a cross-site fetch is taken;
+    - a visit is not counted;
+    - a visit counts twice;
+    - the campaign's tags stay on the address;
+    - the page's link names no campaign.
 - **Commands,** with a disposable local PostgreSQL 16 (the `pg_c_utf8` collation shim in `template1`):
   - `npm run build`
-  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-campaigns-acceptance.test.js`: 6/6
-  - `DATABASE_URL=… node packages/db/test/campaigns-acceptance-mutations.mjs`: 20/20 killed
-- No product source, routes, wiring, packages or matrix rows changed. No production data, credentials or hosts are used.
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-campaigns-acceptance.test.js`: 7/7
+  - `DATABASE_URL=… node packages/db/test/campaigns-acceptance-mutations.mjs`: 24/24 killed
+- The original suite changed no product source. Click counting later added the route, the store method and the link on the page. No production data, credentials or hosts are used.
