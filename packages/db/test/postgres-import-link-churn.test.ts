@@ -532,7 +532,8 @@ function reportRefs(mode: Mode, report: Record<string, any>): unknown {
 async function churn(t: TestContext, mode: AnyMode, kase: Case): Promise<{ pinned: Pinned; receipts: string[]; private: string[] }> {
   if (mode === "promote" || mode === "docpromote") {
     const w = await personWorld(t);
-    const sec = (r: M4Receipt) => compact(mode === "promote" ? r.promotion : r.docPromotion) ?? {};
+    // promote: its counts and (once its walk ended) the earlier promotions it reports as moved or unlinked.
+    const sec = (r: M4Receipt) => compact(mode === "promote" ? { ...r.promotion, sincePromoted: r.contactsSincePromoted } : r.docPromotion) ?? {};
     const first = kase === "MIDRUN" ? await w.step(mode, afterPendingRead(mode, () => relink(w.db, w.P, w.P2, w.legacy))) : await w.step(mode);
     const before = await w.people();
     if (kase === "RELINK") await relink(w.db, w.P, w.P2, w.legacy);
@@ -588,11 +589,11 @@ const TITLES: Record<string, string> = {
   LINK_CHURN_RECRUIT_RELINK: "History stays on P; nothing is imported for P2. The moved person's suggestion, invitation, application and interest are conflicts, exit 3 on every run.",
   LINK_CHURN_RECRUIT_UNLINK: "History stays on P. The moved person's rows are held as no_person, exit 3 on every run.",
   LINK_CHURN_RECRUIT_MIDRUN: "Safe: the people map is read FOR SHARE and held until the run ends, so the relink waits; the first run writes C's rows to P under the link it read and ends ok; the rerun reports them, as after a relink.",
-  LINK_CHURN_PROMOTE_RELINK: "EXPOSURE: P keeps C's phone, handle and civil ID; P2 gets a promotion record with every value taken by P, so nothing; the rerun ends ok.",
-  LINK_CHURN_PROMOTE_UNLINK: "EXPOSURE: P keeps C's phone, handle and civil ID; nothing is reported, every run ends ok.",
+  LINK_CHURN_PROMOTE_RELINK: "P keeps C's phone, handle and civil ID, now reported as moved; P2 gets a promotion record with every value taken by P, so nothing; exit 3 on every rerun.",
+  LINK_CHURN_PROMOTE_UNLINK: "P keeps C's phone, handle and civil ID, now reported as unlinked (the candidate is linked to nobody); exit 3 on every rerun.",
   LINK_CHURN_PROMOTE_MIDRUN: "Safe: the promotion rechecks the link under FOR SHARE and skips P as notLinked; P2, linked meanwhile, is promoted later in the same walk.",
   LINK_CHURN_DOCPROMOTE_RELINK: "P keeps its promoted copy of C's photo, now reported as moved; P2's pair is held as promotedElsewhere, so no second person gets the file; exit 3 on every rerun.",
-  LINK_CHURN_DOCPROMOTE_UNLINK: "EXPOSURE: P keeps C's photo; nothing is reported, every run ends ok.",
+  LINK_CHURN_DOCPROMOTE_UNLINK: "P keeps its promoted copy of C's photo, now reported as unlinked (the candidate is linked to nobody); exit 3 on every rerun.",
   LINK_CHURN_DOCPROMOTE_MIDRUN: "Safe: the promotion rechecks the link and holds P as notLinked (exit 3); P2 is promoted later in the same walk and the rerun ends ok.",
 };
 /** What each case does today, pinned whole. */
@@ -677,17 +678,17 @@ const PINS: Record<string, Pinned> = {
     changed: [],
   },
   LINK_CHURN_PROMOTE_RELINK: {
-    exits: [[0, "ok"], [0, "ok"], [0, "ok"]],
-    second: {"promoted": 1, "phone": {"taken": 1}, "handle": {"taken": 1}, "civilId": {"taken": 1}, "email": {"mismatch": 1}},
-    third: {},
+    exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
+    second: {"promoted": 1, "phone": {"taken": 1}, "handle": {"taken": 1}, "civilId": {"taken": 1}, "email": {"mismatch": 1}, "sincePromoted": {"moved": 1}},
+    third: {"sincePromoted": {"moved": 1}},
     before: {"profiles": ["B|+96550000001|lch-lchurn01-1", "P|+96550000000|lch-lchurn01-0"], "civil": ["B|970000000001", "P|970000000000"], "contactPromotions": ["B|970000000001", "P|970000000000"], "docPromotions": [], "slots": []},
     after: {"profiles": ["B|+96550000001|lch-lchurn01-1", "P|+96550000000|lch-lchurn01-0"], "civil": ["B|970000000001", "P|970000000000"], "contactPromotions": ["B|970000000001", "P2|970000000000", "P|970000000000"], "docPromotions": [], "slots": []},
     changed: ["public.legacy_contact_promotions"],
   },
   LINK_CHURN_PROMOTE_UNLINK: {
-    exits: [[0, "ok"], [0, "ok"], [0, "ok"]],
-    second: {},
-    third: {},
+    exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
+    second: {"sincePromoted": {"unlinked": 1}},
+    third: {"sincePromoted": {"unlinked": 1}},
     before: {"profiles": ["B|+96550000001|lch-lchurn01-1", "P|+96550000000|lch-lchurn01-0"], "civil": ["B|970000000001", "P|970000000000"], "contactPromotions": ["B|970000000001", "P|970000000000"], "docPromotions": [], "slots": []},
     after: {"profiles": ["B|+96550000001|lch-lchurn01-1", "P|+96550000000|lch-lchurn01-0"], "civil": ["B|970000000001", "P|970000000000"], "contactPromotions": ["B|970000000001", "P|970000000000"], "docPromotions": [], "slots": []},
     changed: [],
@@ -709,9 +710,9 @@ const PINS: Record<string, Pinned> = {
     changed: [],
   },
   LINK_CHURN_DOCPROMOTE_UNLINK: {
-    exits: [[0, "ok"], [0, "ok"], [0, "ok"]],
-    second: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false},
-    third: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false},
+    exits: [[0, "ok"], [3, "incomplete"], [3, "incomplete"]],
+    second: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false, "sincePromoted": {"unlinked": 1}},
+    third: {"selected": 2, "staged": "5840ecda2d0ce1562a049022cb6e61c9da9e46d87c99e80836da9509f9c79d3e", "bounded": false, "sincePromoted": {"unlinked": 1}},
     before: {"profiles": [], "civil": [], "contactPromotions": [], "docPromotions": ["B|personal-photo|970000000001|promoted", "P|personal-photo|970000000000|promoted"], "slots": ["B|personal-photo|active", "P|personal-photo|active"]},
     after: {"profiles": [], "civil": [], "contactPromotions": [], "docPromotions": ["B|personal-photo|970000000001|promoted", "P|personal-photo|970000000000|promoted"], "slots": ["B|personal-photo|active", "P|personal-photo|active"]},
     changed: [],
