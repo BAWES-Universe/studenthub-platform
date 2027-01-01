@@ -8,8 +8,10 @@
 // - a row the tables refuse (an unknown person, organization or currency, a rule) is reported with a code and the
 //   batch goes on;
 // - before a contract is written or counted unchanged, its candidate's person is read again in this transaction,
-//   `FOR SHARE`: the live legacy link, else the held person (access lane, migration 0422). A person changed since
-//   the plan read it is `linkChanged`, and nothing of the contract is written;
+//   after the candidate-scoped lock (LEGACY_CANDIDATE_LOCK_SQL, which the link store also takes before it adds or
+//   removes a link, so a first link cannot commit between this read and the commit): the live legacy link, else the
+//   held person (access lane, migration 0422). A person changed since the plan read it is `linkChanged`, and
+//   nothing of the contract is written;
 // - one transaction, serialized with a transaction advisory lock; nothing is written to the outbox, the audit or
 //   any notice. Contracts native staff created are never read or touched: only mapped rows are.
 // Results carry legacy refs, codes and digests only.
@@ -18,6 +20,8 @@ import { randomUUID } from "node:crypto";
 
 import pg from "pg";
 import type { Pool as PgPool, PoolClient, PoolConfig } from "pg";
+
+import { LEGACY_CANDIDATE_LOCK_SQL } from "../postgres-legacy-link-store.js";
 
 /** A contract as the importer planned it (`tools/legacy-import/src/m5-paycontracts.ts`, `PlannedContract`). */
 export interface LegacyPayContractRow {
@@ -79,7 +83,7 @@ export const LEGACY_CONTRACT_ENTITY = "pay_contract";
 const REF = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,59}$/;
 const LEGACY_ID = /^[1-9][0-9]{0,17}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
-const STAMP = /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$/;
+const STAMP = /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$/;
 const errCode = (e: unknown) => (e as { code?: string }).code ?? "";
 const refusalOf = (e: unknown): LegacyPayContractRefusal | undefined => {
   const c = errCode(e);
@@ -188,6 +192,8 @@ export class PostgresLegacyPayContractStore {
   }
 
   async #personHolds(client: PoolClient, r: LegacyPayContractRow): Promise<boolean> {
+    // The lock first: a link row that does not exist yet cannot be row-locked, so a first sign-in's link waits here.
+    await client.query(LEGACY_CANDIDATE_LOCK_SQL, [r.legacyCandidateId]);
     const { rows: [link] } = await client.query<{ principal_id: string }>(LINK_SQL, [r.legacyCandidateId]);
     if (link) return link.principal_id === r.candidatePrincipalId;
     const { rows: [held] } = await client.query<{ principal_id: string }>(HELD_SQL, [r.legacyCandidateId]);
