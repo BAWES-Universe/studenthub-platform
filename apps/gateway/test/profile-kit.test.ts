@@ -149,7 +149,7 @@ test("U1_A11Y: phone recovery never echoes a submitted phone value", () => {
 
 test("U1_COPY: all dictionary keys and placeholders match, every value is nonempty and interpolated safely", () => {
   const keys = Object.keys(PROFILE_COPY.en) as ProfileCopyKey[];
-  assert.equal(keys.length, 217);
+  assert.equal(keys.length, 218);
   assert.deepEqual(keys.sort(), Object.keys(PROFILE_COPY.ar).sort());
   const parameters = (value: string) => [...new Set(Array.from(value.matchAll(/\{([A-Za-z]+)\}/g), match => match[1]!))].sort();
   for (const key of keys) {
@@ -166,6 +166,7 @@ test("U1_COPY: all dictionary keys and placeholders match, every value is nonemp
   assert.equal(profileCopyText("ar", "field.employeeIdentifier"), "رقم StudentHub");
   assert.equal(profileCopyText("en", "field.employeeIdentifier"), "StudentHub ID");
   assert.equal(profileCopyText("ar", "meta.updated", { date: "اليوم" }), "آخر تحديث منك في اليوم");
+  assert.equal(profileCopyText("en", "meta.updatedByStaff", { date: "today" }), "Updated by StudentHub staff on today");
   assert.equal(profileCopyText("ar", "help.limit", { limit: 100 }), "الحد الأقصى لعدد الأحرف: 100");
   assert.equal(profileCopyText("ar", "error.length", { limit: 5000 }), "يجب ألا يتجاوز عدد الأحرف 5000");
   assert.equal(profileCopy("en", "action.editField", { field: attack }), `Edit ${escaped}`);

@@ -16,6 +16,7 @@ import {
 import { createGatewayServer, createLoginApplication } from "../src/index.js";
 import { createRuntimeLoginFromEnv } from "../src/login-runtime.js";
 import { PostgresAuthzStore } from "@studenthub/db/access";
+import { PostgresPersonProfileStore } from "@studenthub/db/profile";
 import { type BrowserLoginApplication, wantsHtml, profileDocument, renderAssignedCompanies, renderWorkspace, writeHtml, pageDocument, WORKSPACE_HISTORY_JS } from "../src/web-ui.js";
 import type { ServerResponse } from "node:http";
 import type { CandidateDocuments } from "../../../packages/private-documents/src/candidate-lifecycle.js";
@@ -427,6 +428,9 @@ test("runtime wires the approved-data repository to the authorized principal and
   t.mock.method(PostgresAuthzStore.prototype, "getPrincipal", async (id: string) => {
     seen.push(id); return { id, displayName: "Stored Name", email: "stored@example.invalid", pbuuids: [] };
   });
+  // StudentHub's own values are read even without SAFE_WRITE_SIGNING_KEY (staff edits must show); none are held here.
+  const persisted: string[] = [];
+  t.mock.method(PostgresPersonProfileStore.prototype, "readOwnPreferences", async (id: string) => { persisted.push(id); return null; });
   const approved = new InMemoryApprovedProfileAdapter({
     links: [{ principalId: "authorized-person", candidateRef: "candidate-authorized" }],
     rows: new Map([["candidate-authorized", SYNTHETIC_PROFILE_FIXTURES.populated]]),
@@ -441,6 +445,7 @@ test("runtime wires the approved-data repository to the authorized principal and
   assert.equal(profile?.kind, "found");
   if (profile?.kind === "found") assert.equal(profile.profile.fields.displayName.state === "available" && profile.profile.fields.displayName.value, "Noor Al-Sabah");
   assert.deepEqual(seen, ["authorized-person"]);
+  assert.deepEqual(persisted, ["authorized-person"], "the person's StudentHub values are read without the signing key");
   const other = createRuntimeLoginFromEnv({ ...env, LOGIN_ALLOWED_RETURN_URLS: "https://other.test.invalid/profile" })!;
   t.after(() => other.close());
   assert.equal(other.application.web?.returnTo, undefined);
