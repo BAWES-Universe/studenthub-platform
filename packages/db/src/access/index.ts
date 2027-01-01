@@ -19,4 +19,4 @@ export { PostgresPersonMergeStore } from "./postgres-person-merge-store.js";
 export type { PersonMergeLink, PersonMergeRefusal, PersonMergeResult, PersonMerges, PersonMergeStoreOptions, PersonRestoreResult } from "./postgres-person-merge-store.js";
 export { PostgresStoreDocumentViewsStore, type StoreDocumentView } from "./postgres-store-document-views-store.js";
 export { PostgresProfileReviewStore } from "./postgres-profile-review-store.js";
-export type { ProfileReviewApproveResult, ProfileReviewPage, ProfileReviewQuery, ProfileReviewQueueResult, ProfileReviewQueueRow, ProfileReviewRow, ProfileReviewStoreOptions } from "./postgres-profile-review-store.js";
+export type { ProfileReviewApproveResult, ProfileReviewPage, ProfileReviewQuery, ProfileReviewRow, ProfileReviewSourceRow, ProfileReviewSyncInput, ProfileReviewSyncResult, ProfileReviewStoreOptions } from "./postgres-profile-review-store.js";

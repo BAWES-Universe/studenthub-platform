@@ -29,6 +29,7 @@ async function setup(t: TestContext, options: { staff?: boolean; failing?: boole
     },
     async approve(actor, id) {
       calls.push(["approve", actor, id]);
+      if (await allowed(actor) && id === "1003") return { kind: "approved_in_legacy" };
       if (!await allowed(actor) || !rows.some((r) => r.legacyCandidateId === id)) return { kind: "not_found" };
       if (approved.has(id)) return { kind: "already_approved" };
       approved.add(id);
@@ -108,13 +109,16 @@ test("PD04_APPROVE an approval redirects to the list with a notice; a second say
   const second = await post(x, `${LIST}/1001/approve`);
   assert.equal(second.headers.get("location"), `${LIST}?done=already`);
   assert.equal((await post(x, `${LIST}/9999/approve`)).status, 404);
+  const legacy = await post(x, `${LIST}/1003/approve`);
+  assert.equal(legacy.headers.get("location"), `${LIST}?done=legacy`, "PD04_APPROVE approved in legacy meanwhile");
+  assert.match(await (await x.server.get(`${LIST}?done=legacy`)).text(), /That profile was approved in the old StudentHub, so it has left the queue\./);
   const notFound = await unknownPath(x);
   for (const bad of [`${LIST}/0123/approve`, `${LIST}/abc/approve`, `${LIST}/1001/approve?x=1`, `${LIST}/1001`]) {
     const response = await post(x, bad);
     assert.equal(response.status, 404, `PD04_APPROVE ${bad}`);
     assert.equal(await response.text(), notFound);
   }
-  assert.deepEqual(x.calls.filter((c) => c[0] === "approve").map((c) => c[2]), ["1001", "1001", "9999"]);
+  assert.deepEqual(x.calls.filter((c) => c[0] === "approve").map((c) => c[2]), ["1001", "1001", "9999", "1003"]);
 });
 
 test("PD04_ORIGIN a cross-site or originless approve is refused before the store", async (t) => {

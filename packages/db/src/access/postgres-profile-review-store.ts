@@ -34,21 +34,39 @@ export interface ProfileReviewRow {
 }
 export interface ProfileReviewPage { readonly rows: readonly ProfileReviewRow[]; readonly total: number; readonly page: number; readonly pageSize: number }
 export interface ProfileReviewQuery { readonly q?: string; readonly page: number }
-export type ProfileReviewApproveResult = { kind: "approved" } | { kind: "already_approved" } | { kind: "not_found" };
-export interface ProfileReviewQueueRow { readonly legacyCandidateId: string }
-export interface ProfileReviewQueueResult { readonly queued: number; readonly alreadyQueued: number }
+export type ProfileReviewApproveResult = { kind: "approved" } | { kind: "already_approved" } | { kind: "approved_in_legacy" } | { kind: "not_found" };
+/** One legacy candidate as a sync read it: `approved` is legacy candidate.approved for that row, read, never assumed. */
+export interface ProfileReviewSourceRow { readonly legacyCandidateId: string; readonly approved: boolean }
+export interface ProfileReviewSyncInput {
+  readonly rows: readonly ProfileReviewSourceRow[];
+  /** The run read every legacy candidate. Only then are open queued candidates it did not read reported as `unread`. */
+  readonly complete: boolean;
+}
+export interface ProfileReviewSyncResult {
+  /** Newly queued (read with approved = 0). */
+  readonly queued: number;
+  /** Read with approved = 0 and already open in the queue. */
+  readonly stillOpen: number;
+  /** Open in the queue and read with approved = 1: taken off the queue as approved in legacy. */
+  readonly resolvedInLegacy: number;
+  /** Read with approved = 0 although the candidate already left the queue (approved here or in legacy): not re-queued. */
+  readonly unapprovedAgain: number;
+  /** A complete run only: open queued candidates this run did not read at all. Reported, never resolved. Null otherwise. */
+  readonly unread: number | null;
+}
 
 const LEGACY_ID = /^[1-9][0-9]{0,17}$/;
 const iso = (value: Date | string): string => (value instanceof Date ? value : new Date(value)).toISOString();
 /** Escapes LIKE wildcards so a search for "50%" means those characters. */
 const likeLiteral = (value: string) => value.replace(/[\\%_]/g, (c) => `\\${c}`);
 
-/** The open queue: queued and not approved. */
+/** The open queue: queued, not approved here and not read approved in legacy since. */
 const OPEN = `FROM profile_review_queue q
   LEFT JOIN profile_review_approvals a ON a.legacy_candidate_id = q.legacy_candidate_id
+  LEFT JOIN profile_review_source_resolutions r ON r.legacy_candidate_id = q.legacy_candidate_id
   LEFT JOIN legacy_candidate_snapshots s ON s.legacy_candidate_id = q.legacy_candidate_id
   LEFT JOIN legacy_account_links l ON l.legacy_candidate_id = q.legacy_candidate_id
-  WHERE a.legacy_candidate_id IS NULL`;
+  WHERE a.legacy_candidate_id IS NULL AND r.legacy_candidate_id IS NULL`;
 const NAME = "COALESCE(NULLIF(btrim(s.snapshot->>'candidate_name'), ''), NULLIF(btrim(s.snapshot->>'candidate_name_ar'), ''))";
 
 export class PostgresProfileReviewStore {
@@ -101,8 +119,10 @@ export class PostgresProfileReviewStore {
   async approve(actorId: string, legacyCandidateId: string): Promise<ProfileReviewApproveResult> {
     if (!LEGACY_ID.test(legacyCandidateId)) return { kind: "not_found" };
     const result = await this.#staffTransaction(actorId, async (c): Promise<ProfileReviewApproveResult> => {
-      const queued = (await c.query("SELECT 1 FROM profile_review_queue WHERE legacy_candidate_id = $1::text FOR SHARE", [legacyCandidateId])).rowCount === 1;
+      // FOR UPDATE: the same lock the sync takes before it records an approval seen in legacy, so only one of the two is written.
+      const queued = (await c.query("SELECT 1 FROM profile_review_queue WHERE legacy_candidate_id = $1::text FOR UPDATE", [legacyCandidateId])).rowCount === 1;
       if (!queued) return { kind: "not_found" };
+      if ((await c.query("SELECT 1 FROM profile_review_source_resolutions WHERE legacy_candidate_id = $1::text", [legacyCandidateId])).rowCount === 1) return { kind: "approved_in_legacy" };
       const inserted = await c.query(
         "INSERT INTO profile_review_approvals (legacy_candidate_id, approved_by) VALUES ($1::text, $2::text) ON CONFLICT (legacy_candidate_id) DO NOTHING",
         [legacyCandidateId, actorId]);
@@ -125,17 +145,70 @@ export class PostgresProfileReviewStore {
   }
 
   /**
-   * The import step: queues the legacy candidates the run read with approved = 0. Idempotent; a candidate already
-   * queued (approved or not) is left as it is, so an approval made here is never undone by a re-run.
+   * The import step, at each sync: what the run read of legacy candidate.approved. Inside the caller's transaction when
+   * given a client; its own when given the pool.
+   * - approved = 0 and never queued: queued (the run is kept as who queued it).
+   * - approved = 1 and open in the queue: taken off as approved in legacy, with this run as the evidence. It is not a
+   *   platform approval and credits no one.
+   * - approved = 0 for a candidate who already left the queue: left out (reported as `unapprovedAgain`). A platform
+   *   approval is never undone by a sync, and legacy admin had no unapprove page.
+   * A candidate the run did not read is never changed: missing or partial input is never an approval. A complete run
+   * reports open queued candidates it did not read as `unread`. Every row must say approved true or false; a
+   * non-canonical id, a missing status or one id read two ways refuses the whole sync before anything is written.
    */
-  static async queueLegacyUnapproved(client: Pick<pg.PoolClient, "query">, run: string, rows: readonly ProfileReviewQueueRow[]): Promise<ProfileReviewQueueResult> {
-    const ids = [...new Set(rows.map((r) => r.legacyCandidateId))];
-    if (ids.some((id) => !LEGACY_ID.test(id))) throw new Error("profile review queue: a legacy candidate id is not canonical");
-    if (ids.length === 0) return { queued: 0, alreadyQueued: 0 };
-    const inserted = await client.query(
-      "INSERT INTO profile_review_queue (legacy_candidate_id, queued_by_run) SELECT unnest($1::text[]), $2::text ON CONFLICT (legacy_candidate_id) DO NOTHING",
-      [ids, run]);
-    const queued = inserted.rowCount ?? 0;
-    return { queued, alreadyQueued: ids.length - queued };
+  static async syncLegacyApproval(db: pg.Pool | pg.PoolClient, run: string, input: ProfileReviewSyncInput): Promise<ProfileReviewSyncResult> {
+    if (typeof run !== "string" || run.length < 1 || run.length > 200) throw new Error("profile review queue: the run name must be 1 to 200 characters");
+    if (typeof input?.complete !== "boolean" || !Array.isArray(input.rows)) throw new Error("profile review queue: the sync input is not understood");
+    const read = new Map<string, boolean>();
+    for (const row of input.rows) {
+      if (!LEGACY_ID.test(row?.legacyCandidateId ?? "")) throw new Error("profile review queue: a legacy candidate id is not canonical");
+      if (typeof row.approved !== "boolean") throw new Error("profile review queue: a row has no approved status");
+      if (read.has(row.legacyCandidateId) && read.get(row.legacyCandidateId) !== row.approved) throw new Error("profile review queue: a candidate was read as both approved and not approved");
+      read.set(row.legacyCandidateId, row.approved);
+    }
+    const unapproved = [...read].filter(([, a]) => !a).map(([id]) => id), approved = [...read].filter(([, a]) => a).map(([id]) => id);
+    const work = async (c: Pick<pg.PoolClient, "query">): Promise<ProfileReviewSyncResult> => {
+      const inserted = unapproved.length ? (await c.query(
+        "INSERT INTO profile_review_queue (legacy_candidate_id, queued_by_run) SELECT unnest($1::text[]), $2::text ON CONFLICT (legacy_candidate_id) DO NOTHING RETURNING legacy_candidate_id",
+        [unapproved, run])).rows.map((r: { legacy_candidate_id: string }) => r.legacy_candidate_id) : [];
+      const fresh = new Set(inserted);
+      // Lock every queue row this run read, in one order, as approve does, then see which have left the queue.
+      const ids = [...read.keys()];
+      const rows = ids.length ? (await c.query<{ id: string; left: boolean }>(
+        `SELECT q.legacy_candidate_id AS id,
+                (EXISTS (SELECT 1 FROM profile_review_approvals a WHERE a.legacy_candidate_id = q.legacy_candidate_id)
+                 OR EXISTS (SELECT 1 FROM profile_review_source_resolutions r WHERE r.legacy_candidate_id = q.legacy_candidate_id)) AS left
+           FROM profile_review_queue q WHERE q.legacy_candidate_id = ANY($1::text[]) ORDER BY q.legacy_candidate_id FOR UPDATE OF q`, [ids])).rows : [];
+      const left = new Set(rows.filter((r) => r.left).map((r) => r.id)), queuedIds = new Set(rows.map((r) => r.id));
+      const resolve = approved.filter((id) => queuedIds.has(id) && !left.has(id));
+      if (resolve.length) await c.query(
+        `INSERT INTO profile_review_source_resolutions (legacy_candidate_id, resolution, resolved_by_run)
+         SELECT unnest($1::text[]), 'approved_in_legacy', $2::text`, [resolve, run]);
+      const unread = input.complete ? Number((await c.query<{ n: string }>(
+        `SELECT count(*)::bigint AS n ${OPEN} AND NOT (q.legacy_candidate_id = ANY($1::text[]))`, [ids])).rows[0]!.n) : null;
+      return {
+        queued: fresh.size,
+        stillOpen: unapproved.filter((id) => !fresh.has(id) && !left.has(id)).length,
+        resolvedInLegacy: resolve.length,
+        unapprovedAgain: unapproved.filter((id) => left.has(id)).length,
+        unread,
+      };
+    };
+    if (!("release" in db)) {
+      const c = await db.connect();
+      let broken = false;
+      try {
+        await c.query("BEGIN");
+        const result = await work(c);
+        await c.query("COMMIT");
+        return result;
+      } catch (error) {
+        try { await c.query("ROLLBACK"); } catch { broken = true; }
+        throw error;
+      } finally {
+        c.release(broken);
+      }
+    }
+    return work(db);
   }
 }
