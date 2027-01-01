@@ -42,7 +42,7 @@ and civil ID cleared, the search entry removed and every token deleted. No passw
   of the server clock waits instead.
 - With a fresh sign-in, `POST /account/delete` with `confirm=yes` deletes the session's own account (never an id from
   the request): the PD-36 deletion, made by the person. Sessions end everywhere, sign-in is refused, employers no longer
-  see the profile, and the response signs the browser out. The row records `self_auth_time`, the ID token's auth_time;
+  see the profile, and the response itself is a deletion receipt (not the sign-out page, no sign-in button) that clears the session cookie. The row records `self_auth_time`, the ID token's auth_time;
   migration 0426 requires it for a deletion by the person, refuses it for a deletion by staff, checks it is from the
   five minutes before (one minute of skew), and keeps it as written.
 - Staff see "Deleted by the person themselves" on the person's Delete page and can restore it there.

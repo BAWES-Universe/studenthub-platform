@@ -56,6 +56,12 @@ const STATE: Readonly<Record<PersonDeletionRecord["state"], string>> = { live: "
 export const OWN_DELETE_PATH = "/account/delete";
 const FRESH_SECONDS = 300, SKEW_SECONDS = 60;
 const SIGNED_OUT_COOKIE = "__Host-studenthub_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0";
+const DELETED_RECEIPT = `<main id="main" class="profile-ui"><div class="p-shell"><section class="p-main p-card p-stack" data-receipt="account-deleted">`
+  + `<h1>Your StudentHub account is deleted</h1>`
+  + `<p role="status">You are signed out of StudentHub everywhere. You can no longer sign in to StudentHub, and companies no longer see your profile.</p>`
+  + `<p>Your Universe account is not changed.</p>`
+  + `<p>Nothing is erased: your pay, work, documents and history stay in StudentHub, hidden from companies. If you change your mind, contact StudentHub and they can restore your account.</p>`
+  + `<a class="p-button" href="/">StudentHub home</a></section></div></main>`;
 const OWN_REFUSED: Readonly<Record<string, string>> = {
   has_roles: "Your account also has work access in StudentHub (staff, a company or a store). Ask StudentHub to remove that access first, then delete your account.",
   assigned: "You have a current or future work assignment. Ask StudentHub to end it first, then delete your account.",
@@ -185,7 +191,7 @@ function ownPage(ctx: GatewayRouteContext, status: number, body: string): true {
 function ownBody(origin: string | undefined, fresh: Fresh, error?: string): string {
   const alert = error ? `<p class="error" role="alert">${esc(error)}</p>` : "";
   const what = `<p>Deleting your account signs you out everywhere. You can no longer sign in to StudentHub, and companies no longer see your profile. `
-    + `Your Universe account is not changed.</p><p>Nothing is erased: your pay, work, documents and history are kept, as the law and your employers need. `
+    + `Your Universe account is not changed.</p><p>Nothing is erased: your pay, work, documents and history stay in StudentHub, hidden from companies, so your account can be restored. `
     + `If you change your mind, contact StudentHub and they can restore your account.</p>`;
   if (fresh.kind === "ahead") return `${alert}${what}<p role="status">Your sign-in is a few seconds ahead of StudentHub's clock. Wait ${fresh.wait} seconds, then reload this page.</p>`;
   if (fresh.kind === "stale") {
@@ -225,8 +231,9 @@ export const ownAccountDeletionRoute: GatewayRoute = { name: "own-account-deleti
   if (body?.confirm !== "yes") return ownPage(ctx, 400, ownBody(origin, fresh, "Tick the box to confirm."));
   const outcome = await service.store.selfDelete(fresh.personId, fresh.authTime);
   if (outcome.kind === "deleted") {
-    ctx.response.writeHead(303, { location: "/signed-out", "set-cookie": SIGNED_OUT_COOKIE, "cache-control": "no-store" });
-    ctx.response.end();
+    // The receipt is this response itself, written only after the deletion committed, with the session cookie cleared.
+    // Nothing else shows it: not a visit, not a refusal, not the ordinary sign-out page.
+    ctx.writeHtml(ctx.response, 200, ctx.pageDocument("Account deleted", DELETED_RECEIPT), { "set-cookie": SIGNED_OUT_COOKIE, "cache-control": "no-store" });
     return true;
   }
   const again: Fresh = outcome.reason === "reauth_stale" ? { kind: "stale", personId: fresh.personId } : fresh;

@@ -155,7 +155,7 @@ test("PD29_PAGE an old sign-in is sent to sign in again; a fresh one gets the fo
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.ok(html.includes(`href="/login/universe?${new URLSearchParams({ return_to: REAL_PROFILE_ORIGIN + own, fresh: "1" }).toString().replace(/&/g, "&amp;")}"`), `PD29_PAGE sign in again (${session})`);
     assert.doesNotMatch(html, /<form/, "PD29_PAGE no form without a fresh sign-in");
-    assert.match(html, /Nothing is erased: your pay, work, documents and history are kept/);
+    assert.match(html, /Nothing is erased: your pay, work, documents and history stay in StudentHub, hidden from companies, so your account can be restored\./);
   }
   const ahead = await (await x.server.get(own, AHEAD_SESSION)).text();
   assert.match(ahead, /Wait 20 seconds, then reload this page\./, "PD29_PAGE clock skew waits, never 'sign in again'");
@@ -163,15 +163,27 @@ test("PD29_PAGE an old sign-in is sent to sign in again; a fresh one gets the fo
   const fresh = await (await x.server.get(own, FRESH_SESSION)).text();
   assert.ok(fresh.includes(`<form class="p-stack" method="post" action="${own}"><label><input type="checkbox" name="confirm" value="yes" required> Delete my StudentHub account</label>`), "PD29_PAGE the form");
   assert.match(fresh, /Your Universe account is not changed\./);
+  assert.doesNotMatch(fresh, /account-deleted/, "PD29_PAGE a visit never shows the receipt");
+  assert.doesNotMatch(fresh, /as the law/);
   assert.deepEqual(writes(x), []);
 });
 
 test("PD29_FLOW a fresh sign-in deletes the session's own account and signs out", async (t) => {
   const x = await setup(t);
   const done = await post(x, own, "confirm=yes", {}, FRESH_SESSION);
-  assert.equal(done.status, 303);
-  assert.equal(done.headers.get("location"), "/signed-out");
+  assert.equal(done.status, 200, "PD29_FLOW the receipt is the response itself");
+  assert.equal(done.headers.get("location"), null);
+  assert.equal(done.headers.get("cache-control"), "no-store");
   assert.match(done.headers.get("set-cookie") ?? "", /^__Host-studenthub_session=; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=0/);
+  const receipt = await done.text();
+  assert.match(receipt, /data-receipt="account-deleted"><h1>Your StudentHub account is deleted<\/h1>/, "PD29_FLOW a deletion receipt, not the sign-out page");
+  assert.match(receipt, /Your Universe account is not changed\./);
+  assert.match(receipt, /contact StudentHub and they can restore your account\./);
+  assert.doesNotMatch(receipt, /login\/universe|Sign in again|signed-out/, "PD29_FLOW no sign-in button, not the logout page");
+  assert.doesNotMatch(receipt, new RegExp(`Noor|${REAL_PROFILE_OTHER_PERSON}|${FRESH_SESSION}`), "PD29_FLOW no private details");
+  assert.doesNotMatch(receipt, /as the law/);
+  const signedOut = await (await fetch(`${x.server.url}/signed-out`, { headers: { accept: "text/html" } })).text();
+  assert.doesNotMatch(signedOut, /account-deleted|account is deleted/, "PD29_FLOW ordinary sign-out keeps its own page");
   assert.deepEqual(writes(x), [["selfDelete", REAL_PROFILE_OTHER_PERSON, NOW - 120]], "PD29_FLOW the session's person and its auth_time, never an id from the request");
 });
 
@@ -192,5 +204,6 @@ test("PD29_REFUSE no tick, an old or early sign-in, another site, no session and
     assert.equal(response.status, 409, `PD29_REFUSE ${reason}`);
     assert.match(html, message);
     if (reason === "reauth_stale") assert.match(html, /Sign in again/, "PD29_REFUSE a stale refusal offers sign-in, not the form");
+    assert.doesNotMatch(html, /account-deleted/, "PD29_REFUSE a refusal never shows the receipt");
   }
 });
