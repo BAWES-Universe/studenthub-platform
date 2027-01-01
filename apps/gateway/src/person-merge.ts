@@ -38,7 +38,9 @@ type Done = keyof typeof DONE;
  * since, or merged again), the page says so and shows only the current state, never the old success.
  */
 function receipt(merges: PersonMerges, done: Done, mergeId: string): { kind: "done"; text: string } {
-  const record = merges.into.find((m) => m.mergeId === mergeId);
+  // Only the latest merge of this account can still be as an operation left it; an older one was followed by a later
+  // change even when it shows the same state (restored, then merged and restored again).
+  const record = merges.into[0]?.mergeId === mergeId ? merges.into[0] : undefined;
   const live = merges.into.some((m) => m.state === "live");
   if (done === "merged" && record?.state === "live") return { kind: "done", text: `Merged ${when(record.mergedAt)}. It is paused: it cannot sign in and companies do not see it.` };
   if (done === "restored" && record?.state === "undone" && !live) return { kind: "done", text: `Restored ${when(record.undoneAt!)}. It can sign in again, and its access is given back where it still can be.` };

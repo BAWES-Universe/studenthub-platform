@@ -182,4 +182,10 @@ test("A02M_RECEIPT a revisited receipt never shows stale success: after a restor
   assert.match(await (await x.server.get(mergedAt)).text(), /<section class="notice" role="status"><p>The account has changed since then\./, "A02M_RECEIPT the first merge's receipt stays superseded");
   assert.match(await (await x.server.get(`${page}?done=merged&merge=${MERGE_IDS[1]}`)).text(), /<p>Merged 1 Dec 2026/, "A02M_RECEIPT the current merge's receipt still shows");
   assert.match(await (await x.server.get(`${page}?done=restored&merge=${MERGE_IDS[1]}`)).text(), /The account has changed since then\./, "A02M_RECEIPT a restore that didn't happen shows no success");
+  // Restore the second merge too: both are restored now, but only the latest restore's receipt is current.
+  assert.equal((await post(x, `${page}/restore`, `merge=${MERGE_IDS[1]}`)).headers.get("location"), `${page}?done=restored&merge=${MERGE_IDS[1]}`);
+  assert.match(await (await x.server.get(`${page}?done=restored&merge=${MERGE_IDS[1]}`)).text(), /<p>Restored 1 Dec 2026, 13:00 Kuwait time\. It can sign in again/, "A02M_RECEIPT the latest restore's receipt shows");
+  const older = await (await x.server.get(restoredAt)).text();
+  assert.doesNotMatch(older, /It can sign in again/, "A02M_RECEIPT the first restore's receipt stays superseded after a second restore");
+  assert.match(older, /The account has changed since then\./);
 });
