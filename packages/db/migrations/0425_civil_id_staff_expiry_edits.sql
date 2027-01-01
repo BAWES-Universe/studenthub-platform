@@ -25,3 +25,19 @@ END;
 $$;
 CREATE TRIGGER civil_id_staff_expiry_edits_guard BEFORE UPDATE OR DELETE ON civil_id_staff_expiry_edits
   FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION civil_id_staff_expiry_edits_guard();
+
+-- A staff expiry edit moves the civil ID's revision on (so an open form goes stale) but changes nothing a review
+-- decided on. The revision a review decision still applies from is the current revision, less any trailing revisions
+-- that were staff expiry edits of this same recorded civil ID (made since its last write by the person). Readers match a
+-- decision whose civil_revision is between that and the current revision.
+CREATE FUNCTION civil_id_review_revision(p_principal TEXT, p_revision INTEGER, p_written_at TIMESTAMPTZ) RETURNS INTEGER
+  LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE back(r) AS (
+    SELECT p_revision
+    UNION ALL
+    SELECT back.r - 1 FROM back
+     WHERE EXISTS (SELECT 1 FROM civil_id_staff_expiry_edits e
+                    WHERE e.principal_id = p_principal AND e.revision = back.r AND e.edited_at >= p_written_at)
+  )
+  SELECT min(r) FROM back
+$$;

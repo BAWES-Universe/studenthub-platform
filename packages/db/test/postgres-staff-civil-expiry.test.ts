@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { PostgresAuthzStore, runMigrations } from "@studenthub/db";
 import { PostgresStaffCivilExpiryStore } from "@studenthub/db/access";
 import { PostgresPersonProfileStore } from "@studenthub/db/profile";
+import { PostgresCivilIdReviewStore } from "../src/postgres-civil-id-review-store.js";
+import { PostgresPeopleDirectoryStore } from "../src/postgres-people-directory-store.js";
 
 // PD-33: staff set a candidate's civil ID expiry (migration 0425) and job search status. Synthetic people only.
 const URL = process.env.DATABASE_URL ?? "";
@@ -42,7 +44,9 @@ async function setup() {
 /** A recorded civil ID, as the person's own save leaves it (number fields as stored bytes; none are read here). */
 const civil = (id: string, expiry: string | null, needsReview = true) => pool.query(
   "INSERT INTO person_civil_ids (principal_id, country, number_ciphertext, number_hash, key_version, expiry_date, needs_review, revision) VALUES ($1, 'KW', '\\x01'::bytea, $2::bytea, 1, $3::date, $4, 1)",
-  [id, Buffer.alloc(32, Math.floor(Math.random() * 255)), expiry, needsReview]);
+  [id, randomBytes(32), expiry, needsReview]);
+/** The civil ID's version as a staff form reads it now ("none" when there is no recorded civil ID). */
+const ver = async (staff: string, id: string) => { const v = await store.read(staff, id); return v?.kind === "recorded" ? v.version : "none"; };
 const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)::text AS d")).rows[0]!.d;
 const plusDays = (day: string, n: number) => { const d = new Date(`${day}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 
@@ -50,11 +54,15 @@ test("PD33_EXPIRY staff set and clear a future expiry; number, country and revie
   const s = await setup(), today = await kuwaitToday(), later = plusDays(today, 400);
   await civil(s.noor, "2026-01-01");
   const view = (await store.read(s.staff, s.noor))!;
-  assert.deepEqual(view, { kind: "recorded", expiry: "2026-01-01", revision: 1, edits: [] });
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: later, expectedRevision: 1 }), { kind: "saved", revision: 2 });
+  assert.equal(view.kind, "recorded"); if (view.kind !== "recorded") return;
+  assert.match(view.version, /^1\.\d+$/, "the version is the revision and the write time");
+  assert.deepEqual([view.expiry, view.edits], ["2026-01-01", []]);
+  const saved = await store.set(s.staff, s.noor, { expiry: later, expectedVersion: view.version });
+  assert.equal(saved.kind, "saved"); if (saved.kind !== "saved") return;
+  assert.equal(saved.version, await ver(s.staff, s.noor), "the saved version is what the page reads next");
   const row = (await pool.query("SELECT country, number_ciphertext, expiry_date::text AS expiry, needs_review, revision FROM person_civil_ids WHERE principal_id = $1", [s.noor])).rows[0];
   assert.deepEqual(row, { country: "KW", number_ciphertext: Buffer.from([1]), expiry: later, needs_review: true, revision: 2 });
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: null, expectedRevision: 2 }), { kind: "saved", revision: 3 }, "a clear");
+  assert.equal((await store.set(s.staff, s.noor, { expiry: null, expectedVersion: saved.version })).kind, "saved", "a clear");
   const after = (await store.read(s.staff, s.noor))!;
   assert.equal(after.kind, "recorded");
   if (after.kind !== "recorded") return;
@@ -64,25 +72,26 @@ test("PD33_EXPIRY staff set and clear a future expiry; number, country and revie
 
 test("PD33_EXPIRY_REFUSE today or a past date, a stale revision, no civil ID and non-staff change nothing", async () => {
   const s = await setup(), today = await kuwaitToday();
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedRevision: 0 }), { kind: "no_civil_id" });
+  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: "0.0" }), { kind: "no_civil_id" });
   assert.deepEqual(await store.read(s.staff, s.noor), { kind: "none", edits: [] });
   await civil(s.noor, null);
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: today, expectedRevision: 1 }), { kind: "not_future" }, "today is refused, as legacy");
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, -1), expectedRevision: 1 }), { kind: "not_future" });
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedRevision: 7 }), { kind: "stale" });
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: null, expectedRevision: 1 }), { kind: "unchanged" });
-  assert.deepEqual(await store.set(s.owner, s.noor, { expiry: plusDays(today, 30), expectedRevision: 1 }), { kind: "not_found" }, "a company owner");
+  const v1 = await ver(s.staff, s.noor);
+  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: today, expectedVersion: v1 }), { kind: "not_future" }, "today is refused, as legacy");
+  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, -1), expectedVersion: v1 }), { kind: "not_future" });
+  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: "7.0" }), { kind: "stale" });
+  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: null, expectedVersion: v1 }), { kind: "unchanged" });
+  assert.deepEqual(await store.set(s.owner, s.noor, { expiry: plusDays(today, 30), expectedVersion: v1 }), { kind: "not_found" }, "a company owner");
   assert.equal(await store.read(s.owner, s.noor), null);
   await pool.query("UPDATE person_civil_ids SET released_at = clock_timestamp(), revision = revision + 1 WHERE principal_id = $1", [s.noor]);
-  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedRevision: 2 }), { kind: "no_civil_id" }, "a released civil ID");
+  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: v1 }), { kind: "no_civil_id" }, "a released civil ID");
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM civil_id_staff_expiry_edits WHERE principal_id = $1", [s.noor])).rows[0]!.n, 0);
-  await assert.rejects(store.set(s.staff, s.noor, { expiry: "31/12/2027", expectedRevision: 2 }), /YYYY-MM-DD/);
+  await assert.rejects(store.set(s.staff, s.noor, { expiry: "31/12/2027", expectedVersion: v1 }), /YYYY-MM-DD/);
 });
 
 test("PD33_EXPIRY_KEPT expiry edit rows can't be changed or deleted", async () => {
   const s = await setup(), today = await kuwaitToday();
   await civil(s.noor, null);
-  await store.set(s.staff, s.noor, { expiry: plusDays(today, 60), expectedRevision: 1 });
+  await store.set(s.staff, s.noor, { expiry: plusDays(today, 60), expectedVersion: await ver(s.staff, s.noor) });
   await assert.rejects(pool.query("UPDATE civil_id_staff_expiry_edits SET after_expiry = NULL WHERE principal_id = $1", [s.noor]), /kept as written/);
   await assert.rejects(pool.query("DELETE FROM civil_id_staff_expiry_edits WHERE principal_id = $1", [s.noor]), /kept as written/);
 });
@@ -103,4 +112,46 @@ test("PD33_JOB_STATUS staff can't set not looking while a current or future assi
   await pool.query(`INSERT INTO work_assignments (id, person_principal_id, org_id, store_id, contract_resolution, start_date, end_date, source, created_by)
     VALUES ($1, $2, $3, $4, '{}', '2025-01-01', '2025-06-30', 'staff', $5)`, [randomUUID(), ended.noor, ended.company, endedStore, ended.staff]);
   assert.deepEqual(await profiles.staffEdit(ended.staff, ended.noor, { field: "jobSearchStatus", value: "not_looking", baseline: (await profiles.staffRead(ended.staff, ended.noor))!.fields.jobSearchStatus.baseline }), { kind: "saved" });
+});
+
+test("PD33_REVIEW_KEPT a staff expiry edit keeps a confirmed or rejected review decision, through the real readers; a person's own write does not", async () => {
+  const reviews = new PostgresCivilIdReviewStore({ pool }), directory = new PostgresPeopleDirectoryStore({ pool });
+  const today = await kuwaitToday(), later = plusDays(today, 400);
+  const decide = async (subject: string, reviewer: string, decision: "confirmed" | "rejected") => {
+    const revision = (await pool.query<{ revision: number }>("SELECT revision FROM person_civil_ids WHERE principal_id = $1", [subject])).rows[0]!.revision;
+    assert.deepEqual(await reviews.decide({ subjectPrincipalId: subject, reviewerPrincipalId: reviewer, decision, reason: decision === "rejected" ? "Photo unreadable" : null,
+      civilRevision: revision, frontVersion: null, backVersion: null, confirmRef: randomBytes(32).toString("hex") }), { ok: true });
+  };
+  const civilState = async (id: string) => (await directory.person(id, today))?.civilState;
+  for (const [decision, state, expected] of [["confirmed", { state: "checked" }, "checked"], ["rejected", { state: "rejected", reason: "Photo unreadable" }, "rejected"]] as const) {
+    const s = await setup();
+    await civil(s.noor, plusDays(today, 100));
+    await decide(s.noor, s.staff, decision);
+    assert.deepEqual(await reviews.stateFor(s.noor), state, `PD33_REVIEW_KEPT ${decision} before`);
+    assert.equal(await civilState(s.noor), expected);
+    // Two staff expiry edits in a row: the decision stays attached, and nothing goes back to the queue.
+    assert.equal((await store.set(s.staff, s.noor, { expiry: later, expectedVersion: await ver(s.staff, s.noor) })).kind, "saved");
+    assert.equal((await store.set(s.staff, s.noor, { expiry: plusDays(later, 1), expectedVersion: await ver(s.staff, s.noor) })).kind, "saved");
+    assert.deepEqual(await reviews.stateFor(s.noor), state, `PD33_REVIEW_KEPT ${decision} after staff expiry edits`);
+    assert.equal(await civilState(s.noor), expected, `PD33_REVIEW_KEPT ${decision} in the people directory`);
+    assert.equal((await pool.query("SELECT needs_review FROM person_civil_ids WHERE principal_id = $1", [s.noor])).rows[0]!.needs_review, false, "PD33_REVIEW_KEPT not back in the queue");
+    // A later change that isn't a staff expiry edit (here the person re-writes it) detaches the decision, as before.
+    await pool.query("UPDATE person_civil_ids SET revision = revision + 1, written_at = clock_timestamp() WHERE principal_id = $1", [s.noor]);
+    assert.equal(await reviews.stateFor(s.noor), null, `PD33_REVIEW_KEPT ${decision} a person write is not covered`);
+  }
+});
+
+test("PD33_VERSION a civil ID released and recorded again at revision 1 doesn't match a staff form read before the release", async () => {
+  const s = await setup(), today = await kuwaitToday();
+  await civil(s.noor, null);
+  const before = await ver(s.staff, s.noor);
+  assert.match(before, /^1\./);
+  await pool.query("UPDATE person_civil_ids SET released_at = clock_timestamp(), revision = revision + 1 WHERE principal_id = $1", [s.noor]);
+  // Recorded again, as the person's save does after a release: revision 1 again, a new write time.
+  await pool.query("UPDATE person_civil_ids SET released_at = NULL, revision = 1, written_at = clock_timestamp() + interval '1 millisecond' WHERE principal_id = $1", [s.noor]);
+  const again = await ver(s.staff, s.noor);
+  assert.match(again, /^1\./);
+  assert.notEqual(again, before, "PD33_VERSION the same revision, a different version");
+  assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: before }), { kind: "stale" }, "PD33_VERSION the old form is stale");
+  assert.equal((await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: again })).kind, "saved");
 });

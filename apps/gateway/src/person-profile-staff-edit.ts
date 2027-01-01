@@ -20,7 +20,7 @@ import { writeNotFound } from "./shell/error-pages.js";
  *                                                      and the staff edits kept
  * POST /workspace/people/<person>/profile/<field>      one field: value, and the baseline the form was read at
  * POST /workspace/people/<person>/profile/civilExpiry  PD-33: the civil ID expiry (a future date, or empty to clear),
- *                                                      at the civil ID revision the form was read at
+ *                                                      at the civil ID version the form was read at
  *
  * PD-33 (legacy actionJobSearchStatus, actionUpdateCandidateCivilExpiry): job search status is one of the fields, and
  * "not looking" is refused while the person has a current or future work assignment. Email is ADAPT: it is the person's
@@ -124,7 +124,7 @@ function civilSection(base: string, civil: StaffCivilExpiryView | undefined): st
   const body = civil.kind === "none"
     ? '<p class="field-value">No civil ID is recorded for this person, so there is no expiry to set.</p>'
     : `<p class="field-value">${esc(civil.expiry ?? "None recorded")}</p><details><summary>Change civil ID expiry</summary><form method="post" action="${esc(`${base}/profile/${CIVIL_EXPIRY}`)}">`
-      + `<input type="hidden" name="revision" value="${civil.revision}"><label>Civil ID expiry<input type="date" name="value" value="${esc(civil.expiry ?? "")}"></label>`
+      + `<input type="hidden" name="version" value="${esc(civil.version)}"><label>Civil ID expiry<input type="date" name="value" value="${esc(civil.expiry ?? "")}"></label>`
       + `<p class="field-meta">A date after today, or empty to clear it. The number and its review are not changed.</p><button type="submit">Save</button></form></details>`;
   return `<section aria-labelledby="civil-expiry"><h2 id="civil-expiry">Civil ID expiry</h2>${body}${edits ? `<ul class="civil-expiry-edits">${edits}</ul>` : ""}</section>`;
 }
@@ -228,15 +228,15 @@ async function refuse(ctx: GatewayRouteContext, service: PersonProfileStaffEditH
   return true;
 }
 
-/** PD-33: the civil ID expiry, at the revision the form was read at. */
+/** PD-33: the civil ID expiry, at the version (revision and write time) the form was read at. */
 async function saveCivilExpiry(ctx: GatewayRouteContext, service: PersonProfileStaffEditHttp, g: Extract<Gate, { kind: "ok" }>): Promise<true> {
   let body: Record<string, string> | undefined;
-  try { body = await readForm(ctx.request, ["value", "revision"], 1024); }
+  try { body = await readForm(ctx.request, ["value", "version"], 1024); }
   catch (error) { if (error instanceof FormTooLarge) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, REASON.length); throw error; }
-  const revision = /^(0|[1-9]\d{0,8})$/.test(body?.revision ?? "") ? Number(body!.revision) : undefined;
-  if (!body || body.value === undefined || revision === undefined) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, "Open the page again and retry.");
+  const version = /^(0|[1-9]\d{0,8})\.\d{1,20}$/.test(body?.version ?? "") ? body!.version! : undefined;
+  if (!body || body.value === undefined || version === undefined) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, "Open the page again and retry.");
   if (body.value !== "" && !validPersonBirthDate(body.value)) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, REASON.date);
-  const result = await service.civilExpiry!.set(g.actorId, g.person.principalId, { expiry: body.value === "" ? null : body.value, expectedRevision: revision });
+  const result = await service.civilExpiry!.set(g.actorId, g.person.principalId, { expiry: body.value === "" ? null : body.value, expectedVersion: version });
   if (result.kind === "saved" || result.kind === "unchanged") {
     ctx.response.writeHead(303, { location: `/workspace/people/${encodeURIComponent(g.person.principalId)}/profile?done=${result.kind}&field=${CIVIL_EXPIRY}`, "cache-control": "no-store" });
     ctx.response.end();

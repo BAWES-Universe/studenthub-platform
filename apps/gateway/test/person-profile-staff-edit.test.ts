@@ -56,16 +56,16 @@ async function setup(t: TestContext, options: { staff?: boolean; civil?: CivilSt
   };
   const civil = options.civil;
   const civilExpiry: NonNullable<PersonProfileStaffEditHttp["civilExpiry"]> = {
-    async read(actor, principal) { calls.push(["civil-read", actor, principal]); if (!await allowed(actor, principal)) return null; return civil === "none" ? { kind: "none", edits: [] } : { kind: "recorded", expiry: civil!.expiry, revision: civil!.revision, edits: [...civil!.edits] }; },
+    async read(actor, principal) { calls.push(["civil-read", actor, principal]); if (!await allowed(actor, principal)) return null; return civil === "none" ? { kind: "none", edits: [] } : { kind: "recorded", expiry: civil!.expiry, version: `${civil!.revision}.7`, edits: [...civil!.edits] }; },
     async set(actor, principal, input) {
       calls.push(["civil-set", actor, principal, input]);
       if (!await allowed(actor, principal)) return { kind: "not_found" };
       if (civil === "none") return { kind: "no_civil_id" };
-      if (civil!.revision !== input.expectedRevision) return { kind: "stale" };
+      if (`${civil!.revision}.7` !== input.expectedVersion) return { kind: "stale" };
       if (input.expiry !== null && input.expiry <= "2026-12-31") return { kind: "not_future" };
       civil!.edits.unshift({ before: civil!.expiry, after: input.expiry, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
       civil!.expiry = input.expiry; civil!.revision += 1;
-      return { kind: "saved", revision: civil!.revision };
+      return { kind: "saved", version: `${civil!.revision}.7` };
     },
   };
   const people: PeopleDirectoryStore = { async page() { return { rows: [person], total: 1 }; }, async person(id: string) { return id === person.principalId ? person : null; } };
@@ -232,20 +232,22 @@ test("PD33_EXPIRY the page shows the civil ID expiry with its revision; a future
   const x = await setup(t, { civil: { expiry: "2026-06-01", revision: 4, edits: [] } });
   const html = await (await x.server.get(page)).text();
   assert.ok(html.includes('<h2 id="civil-expiry">Civil ID expiry</h2><p class="field-value">2026-06-01</p>'), "PD33_EXPIRY the current expiry");
-  assert.ok(html.includes(`<form method="post" action="${base}/profile/civilExpiry"><input type="hidden" name="revision" value="4"><label>Civil ID expiry<input type="date" name="value" value="2026-06-01">`), "PD33_EXPIRY the form carries the revision");
-  const saved = await post(x, `${base}/profile/civilExpiry`, { value: "2027-09-30", revision: "4" });
+  assert.ok(html.includes(`<form method="post" action="${base}/profile/civilExpiry"><input type="hidden" name="version" value="4.7"><label>Civil ID expiry<input type="date" name="value" value="2026-06-01">`), "PD33_EXPIRY the form carries the revision");
+  const saved = await post(x, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "4.7" });
   assert.equal(saved.status, 303);
   assert.equal(saved.headers.get("location"), `${page}?done=saved&field=civilExpiry`);
   const after = await (await x.server.get(`${page}?done=saved&field=civilExpiry`)).text();
   assert.match(after, /Civil ID expiry: Saved\./, "PD33_EXPIRY the notice names it");
   assert.ok(after.includes("<li>2026-06-01 to 2027-09-30, by Me, 31 Dec 2026, 12:00 Kuwait time</li>"), "PD33_EXPIRY the change is listed");
-  assert.equal((await post(x, `${base}/profile/civilExpiry`, { value: "", revision: "5" })).status, 303, "PD33_EXPIRY a clear");
+  assert.equal((await post(x, `${base}/profile/civilExpiry`, { value: "", version: "5.7" })).status, 303, "PD33_EXPIRY a clear");
   for (const [body, code, message] of [
-    [{ value: "2026-12-31", revision: "6" }, 400, /The expiry must be after today\./],
-    [{ value: "2027-02-30", revision: "6" }, 400, /Enter a real date\./],
-    [{ value: "2027-09-30", revision: "1" }, 409, /The civil ID changed meanwhile\./],
+    [{ value: "2026-12-31", version: "6.7" }, 400, /The expiry must be after today\./],
+    [{ value: "2027-02-30", version: "6.7" }, 400, /Enter a real date\./],
+    [{ value: "2027-09-30", version: "1.7" }, 409, /The civil ID changed meanwhile\./],
     [{ value: "2027-09-30" }, 400, /Open the page again and retry\./],
-    [{ value: "2027-09-30", revision: "x" }, 400, /Open the page again and retry\./],
+    [{ value: "2027-09-30", version: "x" }, 400, /Open the page again and retry\./],
+    [{ value: "2027-09-30", version: "6" }, 400, /Open the page again and retry\./],
+    [{ value: "2027-09-30", revision: "6" }, 400, /Open the page again and retry\./],
   ] as const) {
     const response = await post(x, `${base}/profile/civilExpiry`, body);
     assert.equal(response.status, code, `PD33_EXPIRY ${JSON.stringify(body)}`);
@@ -259,14 +261,14 @@ test("PD33_EXPIRY_NONE no civil ID says so with no form; without the port the ex
   const html = await (await x.server.get(page)).text();
   assert.match(html, /No civil ID is recorded for this person, so there is no expiry to set\./);
   assert.doesNotMatch(html, /profile\/civilExpiry/);
-  const response = await post(x, `${base}/profile/civilExpiry`, { value: "2027-09-30", revision: "0" });
+  const response = await post(x, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "0.7" });
   assert.equal(response.status, 409);
   const off = await setup(t);
   assert.doesNotMatch(await (await off.server.get(page)).text(), /Civil ID expiry/, "PD33_EXPIRY_NONE no port, no section");
-  assert.equal((await post(off, `${base}/profile/civilExpiry`, { value: "2027-09-30", revision: "0" })).status, 404);
+  assert.equal((await post(off, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "0.7" })).status, 404);
   assert.equal((await off.server.get(`${page}?done=saved&field=civilExpiry`)).status, 404);
   const deny = await setup(t, { staff: false, civil: { expiry: null, revision: 1, edits: [] } });
-  assert.equal((await post(deny, `${base}/profile/civilExpiry`, { value: "2027-09-30", revision: "1" })).status, 404, "PD33_EXPIRY_NONE non-staff");
+  assert.equal((await post(deny, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "1.7" })).status, 404, "PD33_EXPIRY_NONE non-staff");
   assert.deepEqual(writes(deny), []);
 });
 

@@ -6,7 +6,8 @@ import type pg from "pg";
  *
  * Legacy benchmark, BAWES-Universe/studenthub@55119d3: staff/modules/v1/controllers/CandidateController.php
  * actionUpdateCandidateCivilExpiry (a date must be after now, so today is refused; empty clears it). Here only a recorded,
- * unreleased civil ID's expiry_date changes: the country, number and review state stay, and the revision moves on so a
+ * unreleased civil ID's expiry_date changes: the country, number and review state stay (a completed review decision
+ * still applies: civil_id_review_revision in 0425), and the revision moves on so a
  * review form opened before goes stale. One edit row is kept in the same transaction.
  *
  * Every read and write re-reads the caller's grants FOR SHARE inside its own transaction and goes ahead only when
@@ -18,15 +19,21 @@ export interface StaffCivilExpiryStoreOptions { readonly pool: pg.Pool; readonly
 
 /** recorded: the civil ID's expiry and revision; none: no civil ID is recorded (or it was released). */
 export type StaffCivilExpiryView =
-  | { readonly kind: "recorded"; readonly expiry: string | null; readonly revision: number; readonly edits: readonly StaffCivilExpiryEdit[] }
+  | { readonly kind: "recorded"; readonly expiry: string | null; readonly version: string; readonly edits: readonly StaffCivilExpiryEdit[] }
   | { readonly kind: "none"; readonly edits: readonly StaffCivilExpiryEdit[] };
 export interface StaffCivilExpiryEdit { readonly before: string | null; readonly after: string | null; readonly editedByName: string | null; readonly editedAt: string }
 export type StaffCivilExpiryResult =
-  | { readonly kind: "saved"; readonly revision: number } | { readonly kind: "unchanged" } | { readonly kind: "stale" }
+  | { readonly kind: "saved"; readonly version: string } | { readonly kind: "unchanged" } | { readonly kind: "stale" }
   | { readonly kind: "no_civil_id" } | { readonly kind: "not_future" } | { readonly kind: "not_found" };
 
 const NAME = (column: string) => `(SELECT COALESCE(pp.display_name, p.display_name) FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = ${column})`;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+/**
+ * The form's version: the revision and when the person last recorded this civil ID. A released civil ID recorded
+ * again starts its revisions over, so the revision alone could match a form read before the release; the write time
+ * tells the two apart.
+ */
+const VERSION = "revision::text || '.' || (extract(epoch FROM written_at) * 1000000)::bigint::text";
 
 export class PostgresStaffCivilExpiryStore {
   /** How many staff expiry edits are listed, newest first. */
@@ -59,27 +66,27 @@ export class PostgresStaffCivilExpiryStore {
 
   async read(actorId: string, principalId: string): Promise<StaffCivilExpiryView | null> {
     return this.#staffTransaction(actorId, principalId, async (c) => {
-      const row = (await c.query<{ expiry: string | null; revision: number }>("SELECT expiry_date::text AS expiry, revision FROM person_civil_ids WHERE principal_id = $1 AND released_at IS NULL", [principalId])).rows[0];
+      const row = (await c.query<{ expiry: string | null; version: string }>(`SELECT expiry_date::text AS expiry, ${VERSION} AS version FROM person_civil_ids WHERE principal_id = $1 AND released_at IS NULL`, [principalId])).rows[0];
       const edits = await this.#edits(c, principalId);
-      return row ? { kind: "recorded" as const, expiry: row.expiry, revision: row.revision, edits } : { kind: "none" as const, edits };
+      return row ? { kind: "recorded" as const, expiry: row.expiry, version: row.version, edits } : { kind: "none" as const, edits };
     });
   }
 
   /** Set the expiry to `expiry` (YYYY-MM-DD after today in Kuwait) or clear it (null), at the revision the form was read at. */
-  async set(actorId: string, principalId: string, input: { readonly expiry: string | null; readonly expectedRevision: number }): Promise<StaffCivilExpiryResult> {
+  async set(actorId: string, principalId: string, input: { readonly expiry: string | null; readonly expectedVersion: string }): Promise<StaffCivilExpiryResult> {
     if (input.expiry !== null && !DATE.test(input.expiry)) throw new TypeError("expiry must be YYYY-MM-DD or null");
     const result = await this.#staffTransaction(actorId, principalId, async (c): Promise<StaffCivilExpiryResult> => {
-      const row = (await c.query<{ expiry: string | null; revision: number }>(
-        "SELECT expiry_date::text AS expiry, revision FROM person_civil_ids WHERE principal_id = $1 AND released_at IS NULL FOR UPDATE", [principalId])).rows[0];
+      const row = (await c.query<{ expiry: string | null; version: string }>(
+        `SELECT expiry_date::text AS expiry, ${VERSION} AS version FROM person_civil_ids WHERE principal_id = $1 AND released_at IS NULL FOR UPDATE`, [principalId])).rows[0];
       if (!row) return { kind: "no_civil_id" };
-      if (row.revision !== input.expectedRevision) return { kind: "stale" };
+      if (row.version !== input.expectedVersion) return { kind: "stale" };
       if (row.expiry === input.expiry) return { kind: "unchanged" };
       if (input.expiry !== null && (await c.query<{ future: boolean }>("SELECT $1::date > (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date AS future", [input.expiry])).rows[0]!.future !== true) return { kind: "not_future" };
-      const revision = (await c.query<{ revision: number }>(
-        "UPDATE person_civil_ids SET expiry_date = $2::date, revision = revision + 1, updated_at = clock_timestamp() WHERE principal_id = $1 RETURNING revision", [principalId, input.expiry])).rows[0]!.revision;
+      const { revision, version } = (await c.query<{ revision: number; version: string }>(
+        `UPDATE person_civil_ids SET expiry_date = $2::date, revision = revision + 1, updated_at = clock_timestamp() WHERE principal_id = $1 RETURNING revision, ${VERSION} AS version`, [principalId, input.expiry])).rows[0]!;
       await c.query("INSERT INTO civil_id_staff_expiry_edits (id, principal_id, before_expiry, after_expiry, revision, edited_by) VALUES ($1, $2, $3::date, $4::date, $5, $6)",
         [randomUUID(), principalId, row.expiry, input.expiry, revision, actorId]);
-      return { kind: "saved", revision };
+      return { kind: "saved", version };
     });
     return result ?? { kind: "not_found" };
   }
