@@ -77,8 +77,14 @@ export class PostgresStaffCivilExpiryStore {
   async set(actorId: string, principalId: string, input: { readonly expiry: string | null; readonly expectedVersion: string }): Promise<StaffCivilExpiryResult> {
     if (input.expiry !== null && !DATE.test(input.expiry)) throw new TypeError("expiry must be YYYY-MM-DD or null");
     const result = await this.#staffTransaction(actorId, principalId, async (c): Promise<StaffCivilExpiryResult> => {
+      // Lock first, read second. Under READ COMMITTED a statement that waits on the row lock sees the row as it is once
+      // the lock is granted, but a function in that same statement (civil_id_person_writes) still reads the snapshot
+      // taken before the wait. So a release and re-record committed during the wait could pair the new revision with
+      // the old write count. The read below is a new statement, with a snapshot taken after the lock.
+      const locked = (await c.query("SELECT 1 FROM person_civil_ids WHERE principal_id = $1 AND released_at IS NULL FOR UPDATE", [principalId])).rowCount === 1;
+      if (!locked) return { kind: "no_civil_id" };
       const row = (await c.query<{ expiry: string | null; version: string }>(
-        `SELECT expiry_date::text AS expiry, ${VERSION} AS version FROM person_civil_ids WHERE principal_id = $1 AND released_at IS NULL FOR UPDATE`, [principalId])).rows[0];
+        `SELECT expiry_date::text AS expiry, ${VERSION} AS version FROM person_civil_ids WHERE principal_id = $1 AND released_at IS NULL`, [principalId])).rows[0];
       if (!row) return { kind: "no_civil_id" };
       if (row.version !== input.expectedVersion) return { kind: "stale" };
       if (row.expiry === input.expiry) return { kind: "unchanged" };

@@ -167,6 +167,34 @@ test("PD33_REVIEW_RECORDING a staff edit of an earlier recording never keeps a l
   assert.equal((await new PostgresPeopleDirectoryStore({ pool }).person(s.noor, today))?.civilState === "checked", false, "PD33_REVIEW_RECORDING the directory too");
 });
 
+test("PD33_VERSION_RACE a release and re-record that commit while a staff save waits on the row lock leave the old form stale", async () => {
+  const s = await setup(), today = await kuwaitToday();
+  assert.equal(await personSave(s.noor, 0, null), 1);
+  const before = await ver(s.staff, s.noor);
+  const holder = await pool.connect();
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT 1 FROM person_civil_ids WHERE principal_id = $1 FOR UPDATE", [s.noor]);
+    const pending = store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: before });
+    // Wait until the staff save is queued behind the row lock.
+    let waiting = false;
+    for (let i = 0; i < 200 && !waiting; i += 1) {
+      waiting = (await pool.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FROM person_civil_ids WHERE principal_id = $1%FOR UPDATE%' AND pid <> pg_backend_pid()")).rowCount! > 0;
+      if (!waiting) await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(waiting, true, "the staff save waits on the row lock");
+    // Released and recorded again in the holder's transaction, the way the person's store writes it (revision 1 again,
+    // one more person write event).
+    await holder.query("UPDATE person_civil_ids SET released_at = clock_timestamp(), revision = revision + 1 WHERE principal_id = $1", [s.noor]);
+    await holder.query("UPDATE person_civil_ids SET released_at = NULL, revision = 1, number_hash = $2::bytea, needs_review = true WHERE principal_id = $1", [s.noor, randomBytes(32)]);
+    await holder.query("INSERT INTO person_civil_id_events (principal_id, submission_id, kind, changed, occurred_at) VALUES ($1, $2, 'person_changed', ARRAY['number'], clock_timestamp())", [s.noor, randomUUID()]);
+    await holder.query("COMMIT");
+    assert.deepEqual(await pending, { kind: "stale" }, "PD33_VERSION_RACE the form read before the release is stale");
+  } finally { holder.release(); }
+  assert.equal((await pool.query("SELECT expiry_date FROM person_civil_ids WHERE principal_id = $1", [s.noor])).rows[0]!.expiry_date, null, "nothing was written");
+  assert.notEqual(await ver(s.staff, s.noor), before);
+});
+
 test("PD33_VERSION a civil ID released and recorded again through the person's store doesn't match a staff form read before the release", async () => {
   const s = await setup(), today = await kuwaitToday(), civilIds = new PostgresPersonCivilIdStore({ pool });
   // The same write time both times: the version must not lean on the clock.

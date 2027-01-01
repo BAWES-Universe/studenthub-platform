@@ -73,4 +73,4 @@ deleted the candidate's tokens) and `actionUpdateCandidateCivilExpiry` (`:459`).
 - `apps/gateway/test/person-profile-staff-edit.test.ts`: PD31_PAGE, PD31_DENY, PD31_ORIGIN, PD31_SAVE, PD31_REFUSE,
   PD31_SHOWN, PD33_EXPIRY, PD33_EXPIRY_NONE, PD33_JOB_STATUS.
 - `packages/db/test/postgres-staff-civil-expiry.test.ts`: PD33_EXPIRY, PD33_EXPIRY_REFUSE, PD33_EXPIRY_KEPT, PD33_JOB_STATUS,
-  PD33_REVIEW_KEPT, PD33_REVIEW_RECORDING, PD33_VERSION; `packages/work/test/placement.test.ts`: W1_END_LOCK.
+  PD33_REVIEW_KEPT, PD33_REVIEW_RECORDING, PD33_VERSION, PD33_VERSION_RACE; `packages/work/test/placement.test.ts`: W1_END_LOCK.
