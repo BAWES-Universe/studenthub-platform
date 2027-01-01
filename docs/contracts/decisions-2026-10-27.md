@@ -28,3 +28,13 @@ Khalid, 2026-10-27 09:37Z: "do whats best practice and dont break anything. use 
 | Item | Decision |
 |---|---|
 | Daily legacy refresh on staging (extends SHU-105) | Approved. The staging production copy may be refreshed from legacy once a day, read-only, to feed the December payroll shadow month and the importer rehearsals. Conditions: read-only against legacy (no legacy writes); no emails, SMS, push or webhooks from staging; real personal data never leaves staging (not in PRs, CI logs, Linear, desk comments, chat or fixtures; reports carry counts, ids and fils differences only); no production credentials in card workers; it runs off the card-run path and never holds the box. Owner: importer lane ("Build importer and release matrix"), set up on the box through a Hermes card |
+
+## Added 2026-12-31 (Khalid, project chat, 08:17Z)
+
+| Item | Decision |
+|---|---|
+| Move date (replaces the 1 Jan date and the split in SHU-209) | 1 February 2027, everything together, pay included. The old system keeps running and paying until then, bank file included |
+| Conditions | January's pay runs on both systems and matches with zero unexplained difference, and the 12-month comparison does too. If not, 1 March 2027 |
+| Salary and fixed-price contracts | Generate handles them the way the old system does before the move |
+| Order | Last bank file change through GPT; Generate and the bank file proven on staging before January's pay run; then rehearsal of the full import, the main screens, the switch and going back |
+| Private bank setting | Not due on 1 January any more. Khalid gets the steps and the day it is needed; the number stays out of chat and code |
