@@ -5,6 +5,8 @@ import pg from "pg";
 import { createOrganization, createPrincipal } from "@studenthub/contracts";
 import { PostgresAuthzStore, runMigrations } from "@studenthub/db";
 import { PostgresPersonProfileStore } from "@studenthub/db/profile";
+import { InMemoryApprovedProfileAdapter, OwnProfileRepository, SYNTHETIC_PROFILE_FIXTURES, createPersonImportedFallbackReader } from "@studenthub/profile";
+import { profileDocument, type BrowserLoginApplication } from "../../../apps/gateway/src/web-ui.js";
 
 // PD-31: staff edit a person's profile fields (migration 0423). Synthetic people only.
 const URL = process.env.DATABASE_URL ?? "";
@@ -44,18 +46,22 @@ async function setup() {
   const noor = await person([{ orgId: OPS_ORG, role: "candidate", scope: "self" }], "Noor");
   return { staff, admin, recruiter, owner, noor };
 }
+/** The field's baseline as staff read it now (a form just opened); "none" when the person is not readable. */
+const base = async (id: string, field: string) => (await store.staffRead((await staffReader()), id))?.fields[field as "objective"].baseline ?? "none";
+let reader: string | undefined;
+const staffReader = async () => reader ??= await person([{ orgId: OPS_ORG, role: "staff", scope: "subtree" }], "Reader");
 const edits = async (id: string) => (await pool.query("SELECT field, before_value, after_value, edited_by FROM person_profile_staff_edits WHERE principal_id=$1 ORDER BY edited_at, id", [id])).rows;
 const phone = () => `+9655${String(Math.floor(Math.random() * 1e7)).padStart(7, "0")}`;
 
 test("PD31_EDIT staff and admin set and clear fields; each change keeps one row with before, after and who", async () => {
   const s = await setup();
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "displayName", value: "Noor Al-Sabah", expectedBefore: null }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.admin, s.noor, { field: "displayName", value: "Noor Al Sabah", expectedBefore: "Noor Al-Sabah" }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "birthDate", value: "2001-05-04", expectedBefore: null }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "drivingLicence", value: "true", expectedBefore: null }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "open_to_offers", expectedBefore: null }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "objective", value: "Retail work", expectedBefore: null }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "objective", value: "", expectedBefore: "Retail work" }), { kind: "saved" }, "a clear");
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "displayName", value: "Noor Al-Sabah", baseline: await base(s.noor, "displayName") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.admin, s.noor, { field: "displayName", value: "Noor Al Sabah", baseline: await base(s.noor, "displayName") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "birthDate", value: "2001-05-04", baseline: await base(s.noor, "birthDate") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "drivingLicence", value: "true", baseline: await base(s.noor, "drivingLicence") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "open_to_offers", baseline: await base(s.noor, "jobSearchStatus") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "objective", value: "Retail work", baseline: await base(s.noor, "objective") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "objective", value: "", baseline: await base(s.noor, "objective") }), { kind: "saved" }, "a clear");
   const view = (await store.staffRead(s.staff, s.noor))!;
   assert.equal(view.values.displayName, "Noor Al Sabah");
   assert.equal(view.values.birthDate, "2001-05-04");
@@ -79,9 +85,9 @@ test("PD31_REFUSE nobody but operator staff or admin reads or edits; an unknown 
   const s = await setup();
   for (const actor of [s.recruiter, s.owner, s.noor]) {
     assert.equal(await store.staffRead(actor, s.noor), null);
-    assert.deepEqual(await store.staffEdit(actor, s.noor, { field: "displayName", value: "Noor Al-Sabah", expectedBefore: null }), { kind: "not_found" });
+    assert.deepEqual(await store.staffEdit(actor, s.noor, { field: "displayName", value: "Noor Al-Sabah", baseline: await base(s.noor, "displayName") }), { kind: "not_found" });
   }
-  assert.deepEqual(await store.staffEdit(s.staff, `pd31-missing-${randomUUID()}`, { field: "displayName", value: "Noor Al-Sabah", expectedBefore: null }), { kind: "not_found" });
+  assert.deepEqual(await store.staffEdit(s.staff, `pd31-missing-${randomUUID()}`, { field: "displayName", value: "Noor Al-Sabah", baseline: await base(`pd31-missing-${randomUUID()}`, "displayName") }), { kind: "not_found" });
   const unconfigured = new PostgresPersonProfileStore({ pool });
   assert.equal(await unconfigured.staffRead(s.staff, s.noor), null, "no staff decision means nobody");
   assert.deepEqual(await edits(s.noor), []);
@@ -89,9 +95,10 @@ test("PD31_REFUSE nobody but operator staff or admin reads or edits; an unknown 
 
 test("PD31_STALE a value changed since the form was read is refused; the same value is unchanged; no row either way", async () => {
   const s = await setup();
-  await store.staffEdit(s.staff, s.noor, { field: "preferredTime", value: "Evenings", expectedBefore: null });
-  assert.deepEqual(await store.staffEdit(s.admin, s.noor, { field: "preferredTime", value: "Mornings", expectedBefore: null }), { kind: "stale" });
-  assert.deepEqual(await store.staffEdit(s.admin, s.noor, { field: "preferredTime", value: "Evenings", expectedBefore: "Evenings" }), { kind: "unchanged" });
+  const old = await base(s.noor, "preferredTime");
+  await store.staffEdit(s.staff, s.noor, { field: "preferredTime", value: "Evenings", baseline: old });
+  assert.deepEqual(await store.staffEdit(s.admin, s.noor, { field: "preferredTime", value: "Mornings", baseline: old }), { kind: "stale" });
+  assert.deepEqual(await store.staffEdit(s.admin, s.noor, { field: "preferredTime", value: "Evenings", baseline: await base(s.noor, "preferredTime") }), { kind: "unchanged" });
   assert.equal((await store.staffRead(s.staff, s.noor))!.values.preferredTime, "Evenings");
   assert.equal((await edits(s.noor)).length, 1);
 });
@@ -99,26 +106,26 @@ test("PD31_STALE a value changed since the form was read is refused; the same va
 test("PD31_RULES a phone or handle another person uses is taken; a missing catalogue choice is invalid; Kuwaiti mother follows nationality", async () => {
   const s = await setup(), other = await person([{ orgId: OPS_ORG, role: "candidate", scope: "self" }], "Other");
   const shared = phone();
-  assert.deepEqual(await store.staffEdit(s.staff, other, { field: "phone", value: shared, expectedBefore: null }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "phone", value: shared, expectedBefore: null }), { kind: "taken" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "nationality", value: randomUUID(), expectedBefore: null }), { kind: "invalid" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "kuwaitiMother", value: "true", expectedBefore: null }), { kind: "saved" });
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "nationality", value: kuwait, expectedBefore: null }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, other, { field: "phone", value: shared, baseline: await base(other, "phone") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "phone", value: shared, baseline: await base(s.noor, "phone") }), { kind: "taken" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "nationality", value: randomUUID(), baseline: await base(s.noor, "nationality") }), { kind: "invalid" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "kuwaitiMother", value: "true", baseline: await base(s.noor, "kuwaitiMother") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "nationality", value: kuwait, baseline: await base(s.noor, "nationality") }), { kind: "saved" });
   const view = (await store.staffRead(s.staff, s.noor))!;
   assert.equal(view.values.nationality, kuwait);
   assert.equal(view.values.kuwaitiMother, null, "a Kuwaiti nationality clears the answer");
-  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "kuwaitiMother", value: "false", expectedBefore: null }), { kind: "invalid" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "kuwaitiMother", value: "false", baseline: await base(s.noor, "kuwaitiMother") }), { kind: "invalid" });
   assert.deepEqual((await edits(s.noor)).map((e) => [e.field, e.before_value, e.after_value]), [["kuwaitiMother", null, "true"], ["nationality", null, kuwait], ["kuwaitiMother", "true", null]], "the cleared answer is its own row");
   assert.equal((await store.staffRead(s.staff, s.noor))!.values.phone, null, "the taken phone wrote nothing");
 });
 
 test("PD31_KEPT staff edit rows can't be changed or deleted, and go only with the person", async () => {
   const s = await setup();
-  await store.staffEdit(s.staff, s.noor, { field: "intro", value: "Hello", expectedBefore: null });
+  await store.staffEdit(s.staff, s.noor, { field: "intro", value: "Hello", baseline: await base(s.noor, "intro") });
   await assert.rejects(pool.query("UPDATE person_profile_staff_edits SET after_value='x' WHERE principal_id=$1", [s.noor]), /kept as written/);
   await assert.rejects(pool.query("DELETE FROM person_profile_staff_edits WHERE principal_id=$1", [s.noor]), /kept as written/);
-  await assert.rejects(pool.query("INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, after_value, edited_by) VALUES ($1,$2,'intro','a','a',$3)", [randomUUID(), s.noor, s.staff]), /check/i, "a no-op row is refused");
-  await assert.rejects(pool.query("INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, after_value, edited_by) VALUES ($1,$2,'email',null,'a',$3)", [randomUUID(), s.noor, s.staff]), /check/i, "only profile fields");
+  await assert.rejects(pool.query("INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, before_source, after_value, edited_by) VALUES ($1,$2,'intro','a','platform','a',$3)", [randomUUID(), s.noor, s.staff]), /check/i, "a no-op row is refused");
+  await assert.rejects(pool.query("INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, before_source, after_value, edited_by) VALUES ($1,$2,'email',null,'platform','a',$3)", [randomUUID(), s.noor, s.staff]), /check/i, "only profile fields");
   assert.equal((await edits(s.noor)).length, 1);
   await pool.query("DELETE FROM grants WHERE principal_id=$1", [s.noor]);
   await pool.query("DELETE FROM principals WHERE id=$1", [s.noor]);
@@ -127,8 +134,8 @@ test("PD31_KEPT staff edit rows can't be changed or deleted, and go only with th
 
 test("PD31_SHOWN the person's own profile read marks a field whose latest write was a staff edit, until the person writes it again", async () => {
   const s = await setup();
-  await store.staffEdit(s.staff, s.noor, { field: "preferredTime", value: "Evenings", expectedBefore: null });
-  await store.staffEdit(s.staff, s.noor, { field: "birthDate", value: "2001-05-04", expectedBefore: null });
+  await store.staffEdit(s.staff, s.noor, { field: "preferredTime", value: "Evenings", baseline: await base(s.noor, "preferredTime") });
+  await store.staffEdit(s.staff, s.noor, { field: "birthDate", value: "2001-05-04", baseline: await base(s.noor, "birthDate") });
   const own = (await store.readOwnPreferences(s.noor)) as Record<string, { value: unknown; editedBy?: string }>;
   assert.equal(own.preferredTime?.value, "Evenings");
   assert.equal(own.preferredTime?.editedBy, "staff", "a staff write is marked");
@@ -139,4 +146,43 @@ test("PD31_SHOWN the person's own profile read marks a field whose latest write 
   assert.equal(again.preferredTime?.value, "Mornings");
   assert.equal(again.preferredTime?.editedBy, undefined, "a later write by the person is not marked");
   assert.equal(again.birthDate?.editedBy, "staff");
+});
+
+test("PD31_IMPORTED staff clear an imported-only objective: both pages show it cleared by staff; again is unchanged; a changed import is stale", async () => {
+  const s = await setup();
+  const candidateRef = `candidate-${s.noor}`;
+  let row: Record<string, unknown> = { ...SYNTHETIC_PROFILE_FIXTURES.populated };
+  const source = { resolveLink: async (principal: string) => principal === s.noor ? { kind: "linked" as const, candidateRef } : { kind: "unconfigured" as const }, readCandidate: async () => row };
+  const linked = new PostgresPersonProfileStore({ pool, staffDecision: (rows) => rows.some((r) => (r.role === "staff" || r.role === "admin") && r.scope === "subtree" && r.org_id === OPS_ORG),
+    staffImported: createPersonImportedFallbackReader({ source, today: () => "2026-10-30" }) });
+  const imported = String(SYNTHETIC_PROFILE_FIXTURES.populated.candidate_objective);
+  const first = (await linked.staffRead(s.staff, s.noor))!.fields.objective;
+  assert.deepEqual([first.held, first.value, first.imported?.value, first.imported?.sourceField], [false, null, imported, "candidate_objective"], "PD31_IMPORTED staff see the imported value");
+  // A concurrent change to the imported baseline is refused, not overwritten.
+  row = { ...row, candidate_objective: "Changed in legacy meanwhile" };
+  assert.deepEqual(await linked.staffEdit(s.staff, s.noor, { field: "objective", value: "", baseline: first.baseline }), { kind: "stale" }, "PD31_IMPORTED a changed import is stale");
+  assert.equal((await edits(s.noor)).length, 0);
+  row = { ...SYNTHETIC_PROFILE_FIXTURES.populated };
+  assert.deepEqual(await linked.staffEdit(s.staff, s.noor, { field: "objective", value: "", baseline: first.baseline }), { kind: "saved" }, "PD31_IMPORTED the clear is saved");
+  assert.deepEqual((await pool.query("SELECT before_value, before_source, after_value, edited_by FROM person_profile_staff_edits WHERE principal_id=$1", [s.noor])).rows,
+    [{ before_value: imported, before_source: "imported", after_value: null, edited_by: s.staff }], "PD31_IMPORTED kept as imported value -> cleared");
+  const after = (await linked.staffRead(s.staff, s.noor))!;
+  assert.deepEqual([after.fields.objective.held, after.fields.objective.value, after.fields.objective.imported], [true, null, null], "PD31_IMPORTED staff now see it cleared");
+  assert.equal(after.edits[0]!.beforeSource, "imported");
+  assert.deepEqual(await linked.staffEdit(s.admin, s.noor, { field: "objective", value: "", baseline: after.fields.objective.baseline }), { kind: "unchanged" }, "PD31_IMPORTED clearing again is unchanged");
+  assert.equal((await edits(s.noor)).length, 1);
+  // The person's own page: cleared, with staff provenance, and the imported value no longer shows.
+  const profiles = new OwnProfileRepository({ principals: authz, source: new InMemoryApprovedProfileAdapter({ links: [{ principalId: s.noor, candidateRef }], rows: new Map([[candidateRef, SYNTHETIC_PROFILE_FIXTURES.populated]]) }),
+    preferences: linked as never, today: () => "2026-10-30" });
+  const found = await profiles.readOwn({ requesterPrincipalId: s.noor, targetPersonId: s.noor });
+  assert.equal(found.kind, "found"); if (found.kind !== "found") return;
+  const objective = found.profile.fields.objective as { state: string; freshness: { kind: string; editedBy?: string } };
+  assert.deepEqual([objective.state, objective.freshness.editedBy], ["unavailable", "staff"], "PD31_IMPORTED own profile: cleared by staff");
+  const html = (await profileDocument({ status: 200, body: found.profile }, { profileEdit: {} } as BrowserLoginApplication)).html;
+  assert.doesNotMatch(html, new RegExp(imported), "PD31_IMPORTED the imported objective no longer shows");
+  assert.match(html, /class="p-provenance"[^]*?(Updated by StudentHub staff on|آخر تحديث من فريق StudentHub في)/, "PD31_IMPORTED own page names staff");
+  // Nothing imported and nothing held: clearing is unchanged, and no row is kept.
+  const plain = (await linked.staffRead(s.staff, s.noor))!.fields.intro;
+  if (plain.imported === null && !plain.held) assert.deepEqual(await linked.staffEdit(s.staff, s.noor, { field: "intro", value: "", baseline: plain.baseline }), { kind: "unchanged" });
+  await assert.rejects(pool.query("INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, before_source, after_value, edited_by) VALUES ($1,$2,'objective',NULL,'imported','x',$3)", [randomUUID(), s.noor, s.staff]), /check/i, "PD31_IMPORTED an imported before needs a value");
 });

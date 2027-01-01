@@ -23,20 +23,29 @@ async function setup(t: TestContext, options: { staff?: boolean } = {}) {
   const calls: Call[] = [];
   const values = Object.fromEntries(FIELDS.map((f) => [f, null])) as Record<PersonProfileField, string | null>;
   values.displayName = "Other <Person>"; values.nationality = COUNTRY;
-  const edits: PersonProfileStaffView["edits"][number][] = [{ field: "displayName", before: null, after: "Other <Person>", editedByName: "Staff \"One\"", editedAt: "2026-12-20T06:30:00.000Z" }];
+  const edits: PersonProfileStaffView["edits"][number][] = [{ field: "displayName", before: null, beforeSource: "platform", after: "Other <Person>", editedByName: "Staff \"One\"", editedAt: "2026-12-20T06:30:00.000Z" }];
+  // held: fields StudentHub holds (a held null is a clear); objective has only an imported value.
+  const held = new Set<PersonProfileField>(["displayName", "nationality"]);
+  let imported: string | null = "Retail <work>";
+  const baselineOf = (f: PersonProfileField) => held.has(f) ? `b:${values[f] ?? "cleared"}` : f === "objective" && imported !== null ? `i:${imported}` : "u";
+  const view = (): PersonProfileStaffView => ({ values: { ...values }, edits: [...edits],
+    fields: Object.fromEntries(FIELDS.map((f) => [f, { held: held.has(f), value: held.has(f) ? values[f] : null,
+      imported: !held.has(f) && f === "objective" && imported !== null ? { value: imported, sourceField: "candidate_objective" } : null, baseline: baselineOf(f) }])) as PersonProfileStaffView["fields"] });
   let authzRef: { listGrantsForPrincipal(id: string): Promise<readonly { role: string; scope: string; orgId: string }[]> } | undefined;
   const allowed = async (actor: string, principal: string) => principal === REAL_PROFILE_OTHER_PERSON && hasOperatorStaffGrant(await authzRef!.listGrantsForPrincipal(actor));
   const store: PersonProfileStaffEditHttp["store"] = {
-    async staffRead(actor, principal) { calls.push(["read", actor, principal]); return await allowed(actor, principal) ? { values: { ...values }, edits: [...edits] } : null; },
+    async staffRead(actor, principal) { calls.push(["read", actor, principal]); return await allowed(actor, principal) ? view() : null; },
     async staffEdit(actor, principal, input) {
       calls.push(["edit", actor, principal, input]);
       if (!await allowed(actor, principal)) return { kind: "not_found" };
-      if (values[input.field] !== input.expectedBefore) return { kind: "stale" };
+      if (baselineOf(input.field) !== input.baseline) return { kind: "stale" };
       const after = input.value === "" ? null : input.value;
-      if (after === values[input.field]) return { kind: "unchanged" };
+      const fromImport = !held.has(input.field) && input.field === "objective" && imported !== null;
+      const before = held.has(input.field) ? values[input.field] : fromImport ? imported : null;
+      if (after === before) return { kind: "unchanged" };
       if (input.field === "phone" && input.value === "+96599999999") return { kind: "taken" };
-      edits.unshift({ field: input.field, before: values[input.field], after, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
-      values[input.field] = after;
+      edits.unshift({ field: input.field, before, beforeSource: fromImport ? "imported" : "platform", after, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
+      values[input.field] = after; held.add(input.field);
       return { kind: "saved" };
     },
     async readOriginChoices() { return Object.freeze({ countries: Object.freeze([{ id: COUNTRY, name: "Bahrain", code: "BH" }]), universities: Object.freeze([]) }); },
@@ -46,7 +55,7 @@ async function setup(t: TestContext, options: { staff?: boolean } = {}) {
     extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), staffProfileEdit: { sessions: services.sessions, store, today: () => "2026-12-31" } } as never; },
   });
   if (options.staff !== false) await server.authz.grantMany(REAL_PROFILE_PERSON, [{ orgId: "root", role: "staff", scope: "subtree" }]);
-  return { server, calls, values, edits };
+  return { server, calls, values, edits, held, setImported: (v: string | null) => { imported = v; } };
 }
 type Rig = Awaited<ReturnType<typeof setup>>;
 const unknownPath = async (x: Rig) => (await x.server.get("/no-such-page")).text();
@@ -63,12 +72,14 @@ test("PD31_PAGE staff see every field, its held value and a form carrying the va
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.match(html, /<h1>Edit profile for Other &lt;Person&gt;<\/h1>/, "PD31_PAGE heading names the person, escaped");
   for (const f of FIELDS) assert.ok(html.includes(`<form method="post" action="${base}/profile/${f}">`), `PD31_PAGE a form for ${f}`);
-  assert.ok(html.includes(`<input type="hidden" name="before" value="Other &lt;Person&gt;"><input type="hidden" name="held" value="yes">`), "PD31_PAGE the form carries the value read");
-  assert.ok(html.includes(`<form method="post" action="${base}/profile/phone"><input type="hidden" name="before" value=""><input type="hidden" name="held" value="no">`), "PD31_PAGE no held value");
-  assert.ok(html.includes('<p class="field-value">Bahrain</p>'), "PD31_PAGE a catalogue choice shows its name");
+  assert.ok(html.includes(`<input type="hidden" name="baseline" value="b:Other &lt;Person&gt;">`), "PD31_PAGE the form carries the baseline read");
+  assert.ok(html.includes(`<form method="post" action="${base}/profile/phone"><input type="hidden" name="baseline" value="u">`), "PD31_PAGE no held value");
+  assert.ok(html.includes('<p class="field-value" data-source="imported">Retail &lt;work&gt;</p><p class="field-meta">Imported from the old StudentHub. Saving here replaces it; clearing hides it.</p>'), "PD31_PAGE an imported-only value is shown as imported");
+  assert.ok(html.includes(`<input type="hidden" name="baseline" value="i:Retail &lt;work&gt;"><label>Objective<input name="value" maxlength=`) || html.includes(`<input type="hidden" name="baseline" value="i:Retail &lt;work&gt;">`), "PD31_PAGE its form carries the imported baseline");
+  assert.ok(html.includes('<p class="field-value" data-source="platform">Bahrain</p>'), "PD31_PAGE a catalogue choice shows its name");
   assert.ok(html.includes(`<option value="${COUNTRY}" selected>Bahrain</option>`), "PD31_PAGE the held choice is selected");
-  assert.ok(html.includes('<p class="field-value">None held on StudentHub</p>'), "PD31_PAGE an empty field says so");
-  assert.ok(html.includes("<td>Name</td><td>None held on StudentHub</td><td>Other &lt;Person&gt;</td><td>Staff &quot;One&quot;</td><td>20 Dec 2026, 09:30 Kuwait time</td>"), "PD31_PAGE a staff change with who and when, escaped");
+  assert.ok(html.includes('<p class="field-value" data-source="none">Not recorded</p>'), "PD31_PAGE an empty field says so");
+  assert.ok(html.includes("<td>Name</td><td>None</td><td>Other &lt;Person&gt;</td><td>Staff &quot;One&quot;</td><td>20 Dec 2026, 09:30 Kuwait time</td>"), "PD31_PAGE a staff change with who and when, escaped");
   assert.match(html, /Email is the person's sign-in and isn't changed here\./, "PD31_PAGE says email is not edited here");
   assert.deepEqual(x.calls, [["read", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON]], "PD31_PAGE one store read as the session's person");
   const json = await (await fetch(x.server.url + page, { headers: { accept: "application/json", cookie: x.server.cookie() } })).json() as { person: unknown; values: Record<string, unknown>; edits: unknown[] };
@@ -86,7 +97,7 @@ test("PD31_DENY non-staff, the person, no session, a bad id, an unknown field or
     assert.equal(response.status, 404, `PD31_DENY ${path} is 404`);
     assert.equal(await response.text(), unknown, `PD31_DENY ${path} is the unknown-path page`);
   }
-  const response = await post(x, `${base}/profile/displayName`, { value: "Noor Al-Sabah", before: "", held: "no" });
+  const response = await post(x, `${base}/profile/displayName`, { value: "Noor Al-Sabah", baseline: "u" });
   assert.equal(response.status, 404, "PD31_DENY non-staff POST is 404");
   assert.deepEqual(x.calls, [], "PD31_DENY no store call for a non-staff caller");
 
@@ -95,16 +106,16 @@ test("PD31_DENY non-staff, the person, no session, a bad id, an unknown field or
   assert.equal((await fetch(staff.server.url + page, { headers: { accept: "text/html" }, redirect: "manual" })).status, 401, "PD31_DENY no session is 401");
   for (const query of ["?x=1", "?done=saved", "?done=nope&field=phone", "?done=saved&field=email", "?done=saved&field=phone&x=1"]) assert.equal((await staff.server.get(page + query)).status, 404, `PD31_DENY query ${query} is 404`);
   assert.equal((await staff.server.get(`${page}?done=saved&field=phone`)).status, 200, "PD31_DENY a known notice is allowed");
-  for (const field of ["email", "civilId", "iban", "constructor"]) assert.equal((await post(staff, `${base}/profile/${field}`, { value: "x", before: "", held: "no" })).status, 404, `PD31_DENY ${field} is not editable here`);
-  assert.equal((await post(staff, `${base}/profile/phone?x=1`, { value: "", before: "", held: "no" })).status, 404, "PD31_DENY POST query is 404");
-  assert.equal((await post(staff, `${base}/profile/phone`, { value: "+96550000000", before: "", held: "no" }, {}, REAL_PROFILE_OTHER_SESSION)).status, 404, "PD31_DENY the person cannot use the staff form");
+  for (const field of ["email", "civilId", "iban", "constructor"]) assert.equal((await post(staff, `${base}/profile/${field}`, { value: "x", baseline: "u" })).status, 404, `PD31_DENY ${field} is not editable here`);
+  assert.equal((await post(staff, `${base}/profile/phone?x=1`, { value: "", baseline: "u" })).status, 404, "PD31_DENY POST query is 404");
+  assert.equal((await post(staff, `${base}/profile/phone`, { value: "+96550000000", baseline: "u" }, {}, REAL_PROFILE_OTHER_SESSION)).status, 404, "PD31_DENY the person cannot use the staff form");
   assert.deepEqual(writes(staff), [], "PD31_DENY no write reached the store");
 });
 
 test("PD31_ORIGIN a form from another site is refused before the session or body is read", async (t) => {
   const x = await setup(t);
   for (const headers of [{ origin: "https://evil.invalid" }, { "sec-fetch-site": "cross-site" }, { origin: "" }] as Record<string, string>[]) {
-    const response = await post(x, `${base}/profile/phone`, { value: "+96550000000", before: "", held: "no" }, headers);
+    const response = await post(x, `${base}/profile/phone`, { value: "+96550000000", baseline: "u" }, headers);
     assert.equal(response.status, 403, `PD31_ORIGIN ${JSON.stringify(headers)} is 403`);
     assert.match(await response.text(), /must be sent from StudentHub itself/);
   }
@@ -113,18 +124,34 @@ test("PD31_ORIGIN a form from another site is refused before the session or body
 
 test("PD31_SAVE a valid value is normalized with the person's own rules and saved as the session's person", async (t) => {
   const x = await setup(t);
-  const response = await post(x, `${base}/profile/phone`, { value: "5000 0000", before: "", held: "no" });
+  const response = await post(x, `${base}/profile/phone`, { value: "5000 0000", baseline: "u" });
   assert.equal(response.status, 303, "PD31_SAVE 303");
   assert.equal(response.headers.get("location"), `${page}?done=saved&field=phone`);
-  assert.deepEqual(writes(x), [["edit", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, { field: "phone", value: "+96550000000", expectedBefore: null }]], "PD31_SAVE the phone in its stored form");
+  assert.deepEqual(writes(x), [["edit", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, { field: "phone", value: "+96550000000", baseline: "u" }]], "PD31_SAVE the phone in its stored form");
   const after = await (await x.server.get(`${page}?done=saved&field=phone`)).text();
   assert.match(after, /Phone: Saved\. The change is listed under Staff changes below\./, "PD31_SAVE the notice names the field");
-  assert.ok(after.includes("<td>Phone</td><td>None held on StudentHub</td><td>+96550000000</td><td>Me</td>"), "PD31_SAVE the change is listed");
-  const same = await post(x, `${base}/profile/phone`, { value: "+96550000000", before: "+96550000000", held: "yes" });
+  assert.ok(after.includes("<td>Phone</td><td>None</td><td>+96550000000</td><td>Me</td>"), "PD31_SAVE the change is listed");
+  const same = await post(x, `${base}/profile/phone`, { value: "+96550000000", baseline: "b:+96550000000" });
   assert.equal(same.headers.get("location"), `${page}?done=unchanged&field=phone`, "PD31_SAVE the same value is unchanged");
-  const cleared = await post(x, `${base}/profile/phone`, { value: "", before: "+96550000000", held: "yes" });
+  const cleared = await post(x, `${base}/profile/phone`, { value: "", baseline: "b:+96550000000" });
   assert.equal(cleared.status, 303, "PD31_SAVE a clear where the field allows it");
   assert.equal(x.values.phone, null);
+  assert.ok((await (await x.server.get(page)).text()).includes('<p class="field-value" data-source="cleared">Cleared on StudentHub</p>'), "PD31_SAVE a clear shows as cleared, not as nothing held");
+});
+
+test("PD31_IMPORTED an imported-only value is cleared by staff, listed as imported -> cleared; again is unchanged; a changed import is stale", async (t) => {
+  const x = await setup(t);
+  const cleared = await post(x, `${base}/profile/objective`, { value: "", baseline: "i:Retail <work>" });
+  assert.equal(cleared.headers.get("location"), `${page}?done=saved&field=objective`, "PD31_IMPORTED the clear is saved");
+  const html = await (await x.server.get(page)).text();
+  assert.ok(html.includes('<li class="profile-card" id="field-objective"><h3>Objective</h3><p class="field-value" data-source="cleared">Cleared on StudentHub</p>'), "PD31_IMPORTED shown cleared");
+  assert.ok(html.includes("<td>Objective</td><td>Retail &lt;work&gt; (imported)</td><td>Cleared</td><td>Me</td>"), "PD31_IMPORTED the edit names the imported value");
+  const again = await post(x, `${base}/profile/objective`, { value: "", baseline: "b:cleared" });
+  assert.equal(again.headers.get("location"), `${page}?done=unchanged&field=objective`, "PD31_IMPORTED clearing again is unchanged");
+  const y = await setup(t);
+  y.setImported("Something newer");
+  const stale = await post(y, `${base}/profile/objective`, { value: "", baseline: "i:Retail <work>" });
+  assert.equal(stale.status, 409, "PD31_IMPORTED an import that changed since the form was read is stale");
 });
 
 test("PD31_REFUSE invalid values, a stale form, a taken phone and a malformed form change nothing and say why", async (t) => {
@@ -138,18 +165,18 @@ test("PD31_REFUSE invalid values, a stale form, a taken phone and a malformed fo
     ["arabicName", "Noor Al-Sabah", 400, /Arabic name: Enter the name in Arabic letters\./],
   ];
   for (const [field, value, code, message] of cases) {
-    const response = await post(x, `${base}/profile/${field}`, { value, before: "", held: "no" });
+    const response = await post(x, `${base}/profile/${field}`, { value, baseline: "u" });
     assert.equal(response.status, code, `PD31_REFUSE ${field}=${value} is ${code}`);
     assert.match(await response.text(), message, `PD31_REFUSE ${field}=${value} says why`);
   }
   assert.deepEqual(writes(x), [], "PD31_REFUSE nothing invalid reached the store");
-  const stale = await post(x, `${base}/profile/displayName`, { value: "Noor Al-Sabah", before: "Someone Else", held: "yes" });
+  const stale = await post(x, `${base}/profile/displayName`, { value: "Noor Al-Sabah", baseline: "b:Someone Else" });
   assert.equal(stale.status, 409, "PD31_REFUSE a stale form is 409");
   assert.match(await stale.text(), /Someone changed this field meanwhile\./);
-  const taken = await post(x, `${base}/profile/phone`, { value: "+96599999999", before: "", held: "no" });
+  const taken = await post(x, `${base}/profile/phone`, { value: "+96599999999", baseline: "u" });
   assert.equal(taken.status, 409, "PD31_REFUSE a taken phone is 409");
   assert.match(await taken.text(), /Another person already uses that\./);
-  for (const body of ["value=x", "value=x&before=&held=maybe", "value=x&before=&held=no&extra=1", "value=a&value=b&before=&held=no"]) {
+  for (const body of ["value=x", "value=x&baseline=", "value=x&baseline=u&extra=1", "value=a&value=b&baseline=u", "value=x&before=&held=no"]) {
     assert.equal((await post(x, `${base}/profile/objective`, body)).status, 400, `PD31_REFUSE malformed form ${body} is 400`);
   }
   assert.equal(x.values.displayName, "Other <Person>", "PD31_REFUSE the name is unchanged");
