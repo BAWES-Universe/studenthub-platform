@@ -14,6 +14,7 @@ const store = new URL("../dist/billing/postgres-finance-transfer-actions.js", im
 const access = built("packages/billing/src/transfer-invoice-access.js");
 const http = built("apps/gateway/src/billing/finance-transfer-actions-http.js");
 const page = built("apps/gateway/src/billing/finance-transfers-http.js");
+const reads = new URL("../dist/billing/postgres-finance-transfer-reads.js", import.meta.url);
 const suite = fileURLToPath(built("packages/db/test/postgres-finance-transfer-actions-acceptance.test.js"));
 const mutations = [
   ["act on a company outside the settle rule", "TRANSFER_ACTIONS_ACCESS", store, "if (!await companyGrantDecided(client, actor.principalId, transfer.companyId, settle))\n                return false;", ""],
@@ -25,6 +26,7 @@ const mutations = [
   ["act although the transfer moved since the page", "TRANSFER_ACTIONS_JOURNEY", store, 'if (now !== version)\n                return { kind: "refused", code: "stale" };', ""],
   ["take the version the page showed as any version", "TRANSFER_ACTIONS_JOURNEY", store, "if (now !== version)", "if (now < 0)"],
   ["offer actions the viewer may not take", "TRANSFER_ACTIONS_JOURNEY", store, "if (await this.policy.authorize(client, actor, transfer, action))", "if (true)"],
+  ["show the page at a version its lines weren't read at", "TRANSFER_ACTIONS_JOURNEY", reads, "paidCount: totals.paidCount, version, lines", "paidCount: totals.paidCount, version: version + 1, lines"],
   ["offer a form without the version it showed", "TRANSFER_ACTIONS_JOURNEY", page, '<input type="hidden" name="version" value="${version}">', ""],
   ["accept a cross-site post", "TRANSFER_ACTIONS_ACCESS", http, "if (!service.origin || !sameOrigin(req, service.origin))", "if (false)"],
 ];

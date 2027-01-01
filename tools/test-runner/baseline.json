@@ -94,6 +94,7 @@
     "dist/tools/search-bakeoff/test/search-bakeoff.test.js"
   ],
   "mutationTests": [
+    "apps/gateway/test/billing-finance-transfer-actions-mutations.mjs",
     "apps/gateway/test/company-directory-mutations.mjs",
     "apps/gateway/test/context-navigation-mutations.mjs",
     "apps/gateway/test/organization-documents-mutations.mjs",

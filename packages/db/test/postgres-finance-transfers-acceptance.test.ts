@@ -30,7 +30,7 @@ const EXTRA = 97;
 const READ_TABLES = ["pay_transfers", "pay_transfer_lines", "organizations", "organization_profiles", "organization_stores", "principals",
   "person_profiles", "grants", "login_sessions"] as const;
 const ENTRY_KEYS = ["companyName", "companyTotal", "currencyCode", "lineCount", "orgId", "paymentReceivedOn", "periodEnd", "periodStart", "personCount", "status", "transferId"];
-const DETAIL_KEYS = [...ENTRY_KEYS, "candidateTotal", "lines", "paidCount", "paidTotal"].sort();
+const DETAIL_KEYS = [...ENTRY_KEYS, "candidateTotal", "lines", "paidCount", "paidTotal", "version"].sort();
 const LINE_KEYS = ["candidateTotal", "companyTotal", "lineId", "paid", "personId", "personName", "storeName"];
 
 type Persona = "finance" | "admin" | "staff" | "financeSelf" | "financeCompany" | "person" | "unknown";
@@ -189,7 +189,8 @@ test("TRANSFERS_ACCEPT_NORMAL central Finance reads every StudentHub transfer, i
   const detail = await read<Record<string, unknown> & { lines: Record<string, unknown>[] }>(call, `${PATH}/${ids.september}`);
   assert.deepEqual(Object.keys(detail).sort(), DETAIL_KEYS);
   for (const line of detail.lines) assert.deepEqual(Object.keys(line).sort(), LINE_KEYS);
-  assert.deepEqual({ ...detail, lines: undefined }, { ...september, candidateTotal: "1.700", paidTotal: "1.000", paidCount: 1, lines: undefined });
+  const { version } = (await pool.query<{ version: number }>("SELECT version FROM pay_transfers WHERE id = $1", [ids.september])).rows[0]!;
+  assert.deepEqual({ ...detail, lines: undefined }, { ...september, candidateTotal: "1.700", paidTotal: "1.000", paidCount: 1, version, lines: undefined });
   const amal = { lineId: lineIds.amal, personId: "amal", personName: "Amal Synthetic", storeName: "Avenues", candidateTotal: "1.000", companyTotal: "4.000", paid: true };
   const badr = { lineId: lineIds.badr, personId: "badr", personName: "Badr Synthetic", storeName: "Marina", candidateTotal: "0.700", companyTotal: "2.500", paid: false };
   assert.deepEqual(detail.lines, [amal, badr]);

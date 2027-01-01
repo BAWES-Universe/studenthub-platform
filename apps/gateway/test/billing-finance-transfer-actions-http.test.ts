@@ -11,7 +11,7 @@ const FIN = "f".repeat(43), OTHER = "o".repeat(43);
 const ID = "t:nov.1";
 const DETAIL: FinanceTransferDetail = { transferId: ID, orgId: "P", companyName: "Sultan <Co>", periodStart: "2026-11-01", periodEnd: "2026-11-30",
   currencyCode: "KWD", status: "draft", lineCount: 1, personCount: 1, companyTotal: "12.000", paymentReceivedOn: null,
-  candidateTotal: "10.000", paidTotal: "0.000", paidCount: 0, lines: [
+  candidateTotal: "10.000", paidTotal: "0.000", paidCount: 0, version: 3, lines: [
     { lineId: "L-1", personId: "w1", personName: "Amal <Synthetic>", storeName: "Avenues", candidateTotal: "10.000", companyTotal: "12.000", paid: false }] };
 
 async function rig(t: TestContext, outcome: FinanceTransferActionResult = { kind: "changed", from: "draft", to: "locked" }) {
@@ -70,6 +70,12 @@ test("FINANCE_TRANSFER_ACTIONS_NONE a transfer with no action for the viewer sho
 
 test("FINANCE_TRANSFER_ACTIONS_MOVED actions read at another status than the page shows offer no form, and say to reload", async (t) => {
   const html = await pageWith(t, { status: "locked", version: 4, actions: ["lock"] });
+  assert.doesNotMatch(html, /<form/);
+  assert.ok(html.includes('This transfer changed while the page was loading. <a href="/finance/transfers/t%3Anov.1">Reload it</a>'), html);
+});
+
+test("FINANCE_TRANSFER_ACTIONS_MOVED_VERSION actions read at the same status but another version (lines added to the draft) offer no form", async (t) => {
+  const html = await pageWith(t, { status: "draft", version: 4, actions: ["lock", "cancel"] });
   assert.doesNotMatch(html, /<form/);
   assert.ok(html.includes('This transfer changed while the page was loading. <a href="/finance/transfers/t%3Anov.1">Reload it</a>'), html);
 });

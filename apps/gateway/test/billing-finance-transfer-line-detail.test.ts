@@ -9,7 +9,7 @@ const FIN = "f".repeat(43), COMPANY = "c".repeat(43), UNKNOWN = "u".repeat(43);
 const DETAIL: FinanceTransferDetail = {
   transferId: "t:oct.1", orgId: "org<&", companyName: "Sultan <Co>", periodStart: "2026-10-01", periodEnd: "2026-10-31",
   currencyCode: "K<W", status: "distributing", lineCount: 2, personCount: 2, companyTotal: "30.000", paymentReceivedOn: "2026-11-22",
-  candidateTotal: "25.000", paidTotal: "10.000", paidCount: 1, lines: [
+  candidateTotal: "25.000", paidTotal: "10.000", paidCount: 1, version: 1, lines: [
     { lineId: "L-1", personId: "w1", personName: "Amal <Synthetic>", storeName: "Store & One", candidateTotal: "10.000", companyTotal: "12.000", paid: true },
     { lineId: "L-2", personId: "w2", personName: "Badr", storeName: "Second", candidateTotal: "15.000", companyTotal: "18.000", paid: false },
   ],

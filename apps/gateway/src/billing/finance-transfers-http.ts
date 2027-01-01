@@ -176,8 +176,9 @@ function detailHtml(t: FinanceTransferDetail, actions?: { readonly status: strin
     + `<p>Billed to the company: ${esc(t.currencyCode)} ${esc(t.companyTotal)}. Salaries for ${t.personCount} ${t.personCount === 1 ? "person" : "people"}: ${esc(t.currencyCode)} ${esc(t.candidateTotal)}. `
     + `Paid so far: ${esc(t.currencyCode)} ${esc(t.paidTotal)}, ${t.paidCount} of ${t.lineCount} ${t.lineCount === 1 ? "line" : "lines"}.</p>`
     + (t.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Salary</th><th>Billed</th><th>Paid</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>This transfer has no lines yet.</p>")
-    // The actions are read apart from the transfer: when the status moved in between, no form is offered for a status the page doesn't show.
-    + (!actions ? "" : actions.status === t.status ? transferActionForms(t.transferId, actions.version, actions.actions)
+    // The actions are read apart from the transfer: when it changed in between (a status, or lines added to the same draft),
+    // no form is offered for a transfer the page doesn't show.
+    + (!actions ? "" : actions.status === t.status && actions.version === t.version ? transferActionForms(t.transferId, actions.version, actions.actions)
       : `<p>This transfer changed while the page was loading. <a href="${esc(detailHref(t.transferId))}">Reload it</a> to see what you can do.</p>`)
     + `<p><a href="${esc(`${BANK_RESULTS_PATH}/transfers/${encodeURIComponent(t.transferId)}`)}">Bank payments for this transfer</a></p>`
     + `<p><a href="${FINANCE_TRANSFERS_PATH}">All transfers</a></p></main>`;

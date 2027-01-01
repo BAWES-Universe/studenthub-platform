@@ -175,8 +175,11 @@ test("TRANSFER_ACTIONS_LEFT a transfer with someone who no longer works for the 
   assert.ok(html.includes("1 person on this transfer no longer works for this company"), html);
   assert.deepEqual(await snapshot(), before, "a refused lock writes nothing");
   // Back at Sultan Co today, Omar's transfer locks.
-  await pool.query("UPDATE work_assignments SET end_date = (now() AT TIME ZONE 'Asia/Kuwait')::date - 1 WHERE person_principal_id = 'omar' AND org_id = 'X'");
-  await assign("omar", "P", stores.avenues, new Date().toISOString().slice(0, 10), null);
+  // One Kuwait date, read from PostgreSQL, for both boundaries: the lock checks assignments on Kuwait's today, and a UTC date
+  // for the new start overlapped the ended one from 21:00 to 24:00 UTC.
+  const { today } = (await pool.query<{ today: string }>("SELECT to_char((now() AT TIME ZONE 'Asia/Kuwait')::date, 'YYYY-MM-DD') AS today")).rows[0]!;
+  await pool.query("UPDATE work_assignments SET end_date = $1::date - 1 WHERE person_principal_id = 'omar' AND org_id = 'X'", [today]);
+  await assign("omar", "P", stores.avenues, today, null);
   assert.equal((await x.act("finance", id, "lock", undefined)).status, 303);
   assert.equal(await status(id), "locked");
 });

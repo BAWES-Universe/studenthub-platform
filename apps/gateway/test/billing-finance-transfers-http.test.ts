@@ -10,7 +10,7 @@ const FIN = "f".repeat(43), OTHER = "o".repeat(43);
 const OCT: CompanyTransferEntry = { transferId: "t:oct.1", orgId: "P", companyName: "Sultan <Co>", periodStart: "2026-10-01", periodEnd: "2026-10-31",
   currencyCode: "KWD", status: "distributing", lineCount: 2, personCount: 2, companyTotal: "30.000", paymentReceivedOn: "2026-11-22" };
 const NOV: CompanyTransferEntry = { ...OCT, transferId: "t-nov", periodStart: "2026-11-01", periodEnd: "2026-11-30", status: "locked", personCount: 1, paymentReceivedOn: null };
-const DETAIL: FinanceTransferDetail = { ...OCT, candidateTotal: "25.000", paidTotal: "10.000", paidCount: 1, lines: [
+const DETAIL: FinanceTransferDetail = { ...OCT, candidateTotal: "25.000", paidTotal: "10.000", paidCount: 1, version: 1, lines: [
   { lineId: "L-1", personId: "w1", personName: "Amal <Synthetic>", storeName: "Avenues", candidateTotal: "10.000", companyTotal: "12.000", paid: true },
   { lineId: "L-2", personId: "w2", personName: "Badr", storeName: "Avenues", candidateTotal: "15.000", companyTotal: "18.000", paid: false }] };
 
