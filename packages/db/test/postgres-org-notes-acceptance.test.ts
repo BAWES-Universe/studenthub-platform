@@ -114,7 +114,7 @@ async function gateway(t: TestContext, signing = true) {
   };
   return { call, shown };
 }
-const item = (type: string, at: string, text: string) => `<li><strong>${type}</strong> <time datetime="${at}">${at}</time><p>${text}</p></li>`;
+const item = (org: string, id: string, type: string, at: string, text: string) => `<li><a href="/organization/${org}/notes/${id}"><strong>${type}</strong></a> <time datetime="${at}">${at}</time><p>${text}</p></li>`;
 /** The hidden fields of a preview page's confirm form. */
 function hidden(html: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -127,12 +127,12 @@ test("ORG_NOTES_ACCEPT_NORMAL StudentHub staff read a company's notes newest fir
   const { call, shown } = await gateway(t);
   const held = await snapshot();
   // The list: Sultan Co's three notes, newest first (the later id first at the same instant), escaped; no other company's.
-  const list = `<ol>${item("Task", "2026-11-15T09:30:00.000Z", "Send the contract renewal.")}${item("Phone call", "2026-11-15T09:30:00.000Z", "Called about December hiring.\nAsked for &lt;two&gt; cashiers &amp; a lead.")}${item("Internal note", "2026-11-01T08:00:00.000Z", "Met the owner at the Avenues branch.")}</ol>`;
+  const list = `<ol>${item("P", notes.task, "Task", "2026-11-15T09:30:00.000Z", "Send the contract renewal.")}${item("P", notes.called, "Phone call", "2026-11-15T09:30:00.000Z", "Called about December hiring.\nAsked for &lt;two&gt; cashiers &amp; a lead.")}${item("P", notes.met, "Internal note", "2026-11-01T08:00:00.000Z", "Met the owner at the Avenues branch.")}</ol>`;
   for (const persona of ["staff", "admin"] as const) {
     const html = await shown(persona, page("P"));
     assert.ok(html.includes(`<nav aria-label="Breadcrumb"><a href="/organization/P">Company</a></nav><h1>Notes</h1>${list}<section><h2>Add a note</h2><form method="post" action="/organization/P/notes/preview">`), `${persona}: the three notes, newest first, whole`);
   }
-  assert.ok((await shown("staff", page("C"), 200, undefined, NEVER.filter((w) => w !== "Kids corner opening"))).includes(`<ol>${item("Meeting", "2026-11-20T10:00:00.000Z", "Kids corner opening in January.")}</ol>`), "Sultan Kids' note");
+  assert.ok((await shown("staff", page("C"), 200, undefined, NEVER.filter((w) => w !== "Kids corner opening"))).includes(`<ol>${item("C", notes.kids, "Meeting", "2026-11-20T10:00:00.000Z", "Kids corner opening in January.")}</ol>`), "Sultan Kids' note");
   assert.ok((await shown("staff", page("E"))).includes("<h1>Notes</h1><p>No notes yet.</p>"), "an empty company says so");
   // One note on its own page; another company's note, an unknown id and a path that is not an id are not found.
   assert.ok((await shown("staff", page("P", `/${notes.called}`))).includes(`<nav aria-label="Breadcrumb"><a href="/organization/P">Company</a> <a href="/organization/P/notes">Notes</a></nav><h1>Phone call</h1><time datetime="2026-11-15T09:30:00.000Z">2026-11-15T09:30:00.000Z</time><p style="white-space: pre-wrap">Called about December hiring.\nAsked for &lt;two&gt; cashiers &amp; a lead.</p>`), "the phone call's page, whole");
@@ -156,7 +156,8 @@ test("ORG_NOTES_ACCEPT_NORMAL StudentHub staff read a company's notes newest fir
     { author: "stf", body: "Agreed on two cashiers from January.", type: "phone_call" }], "one new phone call by staff");
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM authorization_mutation_audit WHERE operation='organization.note.safe_write'")).rows[0].n, 1, "one audit row for the write");
   const after = await shown("staff", page("P", "?saved=note"));
-  assert.ok(after.includes(`<h1>Notes</h1><section class="notice" role="status"><strong>Note saved.</strong></section><ol><li><strong>Phone call</strong>`), "the saved notice, the new note first");
+  const added = String((await pool.query<{ id: string }>("SELECT id FROM organization_notes WHERE org_id='P' AND body=$1", ["Agreed on two cashiers from January."])).rows[0]!.id);
+  assert.ok(after.includes(`<h1>Notes</h1><section class="notice" role="status"><strong>Note saved.</strong></section><ol><li><a href="/organization/P/notes/${added}"><strong>Phone call</strong></a> <time`), "the saved notice, the new note first, linked to its page");
   assert.ok(after.includes("<p>Agreed on two cashiers from January.</p></li>"), "the new note");
   // The same token again is refused and the seven watched tables stay unchanged.
   const before = await snapshot();
