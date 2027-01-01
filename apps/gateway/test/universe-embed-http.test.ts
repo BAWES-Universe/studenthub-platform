@@ -216,6 +216,8 @@ const goldenCases: RequestCase[] = [...ordinary, ...manifest.filter(c => c.metho
 // it can be tapped (Arabic feed browser check); every other row, and every gate state, is unchanged.
 // Re-pinned again for the shared style sheet (rows 36 and 37): the home page's groups of tool links;
 // every other row, and every gate state, is unchanged.
+// Re-pinned again for the shared style sheet (rows 36 and 37): the home page's waiting items;
+// every other row, and every gate state, is unchanged.
 const GOLDENS: string[] = [
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
@@ -253,8 +255,8 @@ const GOLDENS: string[] = [
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
-  "d702493db154df1aefb2b9260f23cc096cb63ebec5f2c11b4a40463e9531d168",
-  "d702493db154df1aefb2b9260f23cc096cb63ebec5f2c11b4a40463e9531d168",
+  "fc834a1e6b672f51d055910dacab2498b490710d020c01ddcfd266a156110e3d",
+  "fc834a1e6b672f51d055910dacab2498b490710d020c01ddcfd266a156110e3d",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
