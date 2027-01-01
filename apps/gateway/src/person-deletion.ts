@@ -15,6 +15,8 @@ import { writeNotFound } from "./shell/error-pages.js";
  * it is not here.
  *
  * GET  /workspace/people/<person>/delete            the person's deletions, and the delete or restore form
+ *      ?done=deleted|restored&deletion=<id>          the receipt of the operation that redirected here, shown only
+ *                                                    while that deletion is still as the operation left it
  * POST /workspace/people/<person>/delete            delete the account (confirm=yes)
  * POST /workspace/people/<person>/delete/restore    restore the live deletion `deletion` (the one the page showed)
  *
@@ -29,10 +31,21 @@ export interface PersonDeletionHttp { readonly sessions: Pick<SessionStore, "get
 const PAGE = /^\/workspace\/people\/([^/]+)\/delete$/, RESTORE = /^\/workspace\/people\/([^/]+)\/delete\/restore$/;
 const FORM_LIMIT = 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const DONE: Readonly<Record<string, string>> = {
-  deleted: "Account deleted. It cannot sign in and companies do not see it. Its pay, work and documents are kept.",
-  restored: "Account restored. It can sign in again, and its access is given back where it still can be.",
-};
+const DONE = { deleted: true, restored: true } as const;
+type Done = keyof typeof DONE;
+
+/**
+ * The receipt for the operation that redirected here, tied to the deletion it committed (`deletion` in the query). It
+ * is shown only while that deletion is still in the state the operation left it in; once a later change has happened
+ * (restored since, or deleted again), the page says so and shows only the current state, never the old success.
+ */
+function receipt(view: PersonDeletions, done: Done, deletionId: string): { kind: "done"; text: string } {
+  const record = view.deletions.find((d) => d.deletionId === deletionId);
+  const live = view.deletions.find((d) => d.state === "live");
+  if (done === "deleted" && record?.state === "live") return { kind: "done", text: `Deleted ${when(record.deletedAt)}. It cannot sign in and companies do not see it. Its pay, work and documents are kept.` };
+  if (done === "restored" && record?.state === "restored" && !live && !view.pausedOtherwise) return { kind: "done", text: `Restored ${when(record.restoredAt!)}. It can sign in again, and its access is given back where it still can be.` };
+  return { kind: "done", text: "The account has changed since then. Its current state is below." };
+}
 const REFUSED: Readonly<Record<string, readonly [400 | 409, string]>> = {
   self_change: [409, "You cannot delete or restore your own account."],
   not_allowed: [409, "Only an admin can delete or restore a StudentHub staff account."],
@@ -115,8 +128,8 @@ export const personDeletionRoute: GatewayRoute = { name: "person-deletion", hand
   if (!page && !post) return false;
   const service = ctx.login?.personDeletion, session = sessionCookie(ctx.request.headers.cookie);
   if (page) {
-    const done = url.searchParams.get("done");
-    const queryOk = url.search === "" || (url.searchParams.size === 1 && done !== null && Object.hasOwn(DONE, done));
+    const done = url.searchParams.get("done"), deletion = url.searchParams.get("deletion");
+    const queryOk = url.search === "" || (url.searchParams.size === 2 && done !== null && Object.hasOwn(DONE, done) && deletion !== null && UUID.test(deletion));
     const g = queryOk ? await gate(ctx.login?.people, service, session, decoded(page[1]!)) : { kind: "status" as const, status: 404 as const };
     if (g.kind !== "ok") return status(ctx, g.status);
     const view = await service!.store.read(g.actorId, g.person.principalId);
@@ -126,7 +139,7 @@ export const personDeletionRoute: GatewayRoute = { name: "person-deletion", hand
       ctx.response.end(JSON.stringify({ person: { principalId: g.person.principalId, name: g.person.name }, ...view }));
       return true;
     }
-    ctx.writeHtml(ctx.response, 200, renderPersonDeletion(ctx, g.person, view, done ? { kind: "done", text: DONE[done]! } : undefined), {}, true);
+    ctx.writeHtml(ctx.response, 200, renderPersonDeletion(ctx, g.person, view, done && deletion ? receipt(view, done as Done, deletion) : undefined), {}, true);
     return true;
   }
   // Same origin, checked before the session or the body is read.
@@ -146,7 +159,9 @@ export const personDeletionRoute: GatewayRoute = { name: "person-deletion", hand
   }
   const outcome = restore ? await service!.store.restore(g.actorId, person, body!.deletion!) : await service!.store.delete(g.actorId, person);
   if (outcome.kind === "deleted" || outcome.kind === "restored") {
-    ctx.response.writeHead(303, { location: `${href(person)}/delete?done=${outcome.kind}`, "cache-control": "no-store" });
+    // The receipt names the deletion this operation committed, so a later visit can tell whether it still holds.
+    const committed = outcome.kind === "deleted" ? outcome.deletionId : body!.deletion!;
+    ctx.response.writeHead(303, { location: `${href(person)}/delete?done=${outcome.kind}&deletion=${encodeURIComponent(committed)}`, "cache-control": "no-store" });
     ctx.response.end();
     return true;
   }
