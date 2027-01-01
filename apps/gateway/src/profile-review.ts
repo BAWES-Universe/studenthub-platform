@@ -25,7 +25,7 @@ export interface ProfileReviewHttp { readonly sessions: Pick<SessionStore, "get"
 
 const LIST = "/workspace/profile-reviews";
 const APPROVE = /^\/workspace\/profile-reviews\/([1-9][0-9]{0,17})\/approve$/;
-const DONE: Readonly<Record<string, string>> = { approved: "Profile approved. It has left the queue.", already: "That profile was already approved." };
+const DONE: Readonly<Record<string, string>> = { approved: "Profile approved. It has left the queue.", already: "That profile was already approved.", legacy: "That profile was approved in the old StudentHub, so it has left the queue." };
 
 const esc = (value: string) => value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const when = (iso: string) => `${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kuwait" }).format(new Date(iso))}`;
@@ -124,7 +124,7 @@ export const profileReviewRoute: GatewayRoute = { name: "profile-review", handle
   let result;
   try { result = await service!.store.approve(g.actorId, post![1]!); } catch { return status(ctx, 503); }
   if (result.kind === "not_found") return status(ctx, 404);
-  ctx.response.writeHead(303, { location: `${LIST}?done=${result.kind === "approved" ? "approved" : "already"}`, "cache-control": "no-store" });
+  ctx.response.writeHead(303, { location: `${LIST}?done=${result.kind === "approved" ? "approved" : result.kind === "approved_in_legacy" ? "legacy" : "already"}`, "cache-control": "no-store" });
   ctx.response.end();
   return true;
 } };

@@ -21,4 +21,4 @@ export { PostgresStoreDocumentViewsStore, type StoreDocumentView } from "./postg
 export { PostgresLegacyHeldPeople } from "./legacy-held-people.js";
 export type { HeldPersonRow, HoldResult } from "./legacy-held-people.js";
 export { PostgresProfileReviewStore } from "./postgres-profile-review-store.js";
-export type { ProfileReviewApproveResult, ProfileReviewPage, ProfileReviewQuery, ProfileReviewQueueResult, ProfileReviewQueueRow, ProfileReviewRow, ProfileReviewStoreOptions } from "./postgres-profile-review-store.js";
+export type { ProfileReviewApproveResult, ProfileReviewPage, ProfileReviewQuery, ProfileReviewRow, ProfileReviewSourceRow, ProfileReviewSyncInput, ProfileReviewSyncResult, ProfileReviewStoreOptions } from "./postgres-profile-review-store.js";
