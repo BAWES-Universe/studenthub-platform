@@ -19,7 +19,7 @@ import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { STAGING_ORIGIN } from "../../legacy-import/src/twin/staging.js";
-import { RUN, SCREEN, verifiedScreens, walk, walkReceipt, type BrowserPort, type Journey, type SeedPort } from "./harness.js";
+import { RUN, SCREEN, refusalOnlyScreens, verifiedScreens, walk, walkReceipt, type BrowserPort, type Journey, type SeedPort } from "./harness.js";
 
 interface Queryable { query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount?: number | null }> }
 
@@ -138,6 +138,7 @@ export async function main(env: NodeJS.ProcessEnv, lanesDir: string): Promise<nu
     for (const line of walkReceipt(result)) console.log(line);
     const verified = verifiedScreens(result);
     console.log(`walk verified=${verified.join(",") || "none"}`);
+    console.log(`walk refusalOnly=${refusalOnlyScreens(result).join(",") || "none"} (not verified)`);
     return result.cases.every((c) => c.status === "pass") && verified.length > 0 ? 0 : 3;
   } finally {
     await browser.close().catch(() => undefined);

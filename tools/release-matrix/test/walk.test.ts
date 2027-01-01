@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
-import { verifiedScreens, walk, walkPlan, walkReceipt, type BrowserPort, type Journey, type SeedPort } from "../walk/harness.js";
+import { refusalOnlyScreens, verifiedScreens, walk, walkPlan, walkReceipt, type BrowserPort, type Journey, type SeedPort } from "../walk/harness.js";
 import { loadJourneys, selectJourneys, walkOrigin } from "../walk/run.js";
 import { loadMatrix, repoRoot } from "../src/files.js";
 
@@ -108,6 +108,26 @@ test("WALK_RESULT: ids and codes only; a screen verifies only when all its cases
   assert.ok(receipt.every((l) => /^walk [ -~]+$/.test(l)));
   assert.ok(!receipt.some((l) => /first|second/.test(l)), "the receipt carries no case title");
   assert.deepEqual(verifiedScreens({ ...result, cleanup: { sessionsLeft: 0, grantsLeft: 1, storeAccessLeft: 0 } }), []);
+});
+
+test("WALK_REFUSAL_ONLY: refusal evidence never verifies a screen, even when every refusal check passes and nothing is left", async () => {
+  const d = fakeDb(), b = fakeBrowser();
+  const refusal = (screen: string): Journey => ({ ...J(screen, "refused-to-others", "staff", async () => undefined), evidence: "refusal" });
+  const result = await walk([refusal("A-27"), refusal("A-28"), refusal("A-29"),
+    { ...J("A-06", "refused", "staff", async () => undefined), evidence: "refusal" }, J("A-06", "works", "staff", async () => undefined),
+    { ...J("A-07", "typo", "staff", async () => undefined), evidence: "refusals" as never }], base(d.db, b.browser));
+  assert.deepEqual(result.cases.map((c) => c.status), ["pass", "pass", "pass", "pass", "pass", "walk.harness.evidence"]);
+  assert.deepEqual(result.cleanup, { sessionsLeft: 0, grantsLeft: 0, storeAccessLeft: 0 }, "cleanup is zero");
+  assert.deepEqual(verifiedScreens(result), ["A-06"], "refusal-only screens are not verified; a screen with a functional case is");
+  assert.deepEqual(refusalOnlyScreens(result), ["A-27", "A-28", "A-29"]);
+  assert.ok(walkReceipt(result).filter((l) => / A-2[789] /.test(l)).every((l) => l.includes(" evidence=refusal ")));
+});
+
+test("WALK_PLATFORM_LANE: the platform lane's A-27, A-28 and A-29 cases are all refusal evidence, so they verify nothing", async () => {
+  const { journeys } = await import(new URL("../../../../tools/release-matrix/walk/lanes/platform.mjs", import.meta.url).href) as { journeys: Journey[] };
+  const admin = journeys.filter((j) => ["A-27", "A-28", "A-29"].includes(j.screen));
+  assert.equal(admin.length, 3);
+  assert.ok(admin.every((j) => j.evidence === "refusal"));
 });
 
 test("WALK_PLAN: run-tagged synthetic names only; the store id is a uuid", () => {

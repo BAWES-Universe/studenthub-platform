@@ -10,6 +10,7 @@ export const journeys = [
 ```
 
 - `persona` is one of `candidate`, `newcomer`, `owner`, `manager`, `staff`. `candidate` holds a candidate grant (self) on root, which every candidate page requires. `newcomer` is signed in with no grant at all. There is **no `admin`**: migration 0002 allows only one admin grant on root (one_root_admin_grant), and staging's belongs to a real person. Use `staff`, which has a subtree staff grant on root. A screen that only an admin can open can't be walked this way, so list it in your README as `admin-only` and it will need another answer.
+- `evidence` (optional) is `"functional"` (the default) or `"refusal"`. Mark a case `refusal` when it only shows that the screen is kept from people who must not reach it (a 404 for staff, a candidate or a signed-out visitor). A screen whose passing cases are all refusal evidence is reported as `refusalOnly` and is **not** verified: refusal checks prove the gate, not the screen. Any other value fails the case (`walk.harness.evidence`).
 - `ctx.base` is the origin (`https://staging.studenthub.co`, or a loopback gateway for a local proof).
 - `ctx.tag` is `sw<run>`.
 - `ctx.personas.<persona>` is `{ id, name, email }`. Every persona exists for the whole run.
