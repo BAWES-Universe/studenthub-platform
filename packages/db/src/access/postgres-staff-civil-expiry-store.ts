@@ -29,11 +29,12 @@ export type StaffCivilExpiryResult =
 const NAME = (column: string) => `(SELECT COALESCE(pp.display_name, p.display_name) FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = ${column})`;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 /**
- * The form's version: the revision and when the person last recorded this civil ID. A released civil ID recorded
- * again starts its revisions over, so the revision alone could match a form read before the release; the write time
- * tells the two apart.
+ * The form's version: the revision and how many times the person has written this civil ID (0425
+ * civil_id_person_writes). A released civil ID recorded again starts its revisions over, so the revision alone could
+ * match a form read before the release; the write count only goes up, and every recording adds one.
  */
-const VERSION = "revision::text || '.' || (extract(epoch FROM written_at) * 1000000)::bigint::text";
+const WRITES = "civil_id_person_writes(principal_id)";
+const VERSION = `revision::text || '.' || ${WRITES}::text`;
 
 export class PostgresStaffCivilExpiryStore {
   /** How many staff expiry edits are listed, newest first. */
@@ -82,10 +83,10 @@ export class PostgresStaffCivilExpiryStore {
       if (row.version !== input.expectedVersion) return { kind: "stale" };
       if (row.expiry === input.expiry) return { kind: "unchanged" };
       if (input.expiry !== null && (await c.query<{ future: boolean }>("SELECT $1::date > (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date AS future", [input.expiry])).rows[0]!.future !== true) return { kind: "not_future" };
-      const { revision, version } = (await c.query<{ revision: number; version: string }>(
-        `UPDATE person_civil_ids SET expiry_date = $2::date, revision = revision + 1, updated_at = clock_timestamp() WHERE principal_id = $1 RETURNING revision, ${VERSION} AS version`, [principalId, input.expiry])).rows[0]!;
-      await c.query("INSERT INTO civil_id_staff_expiry_edits (id, principal_id, before_expiry, after_expiry, revision, edited_by) VALUES ($1, $2, $3::date, $4::date, $5, $6)",
-        [randomUUID(), principalId, row.expiry, input.expiry, revision, actorId]);
+      const { revision, generation, version } = (await c.query<{ revision: number; generation: number; version: string }>(
+        `UPDATE person_civil_ids SET expiry_date = $2::date, revision = revision + 1, updated_at = clock_timestamp() WHERE principal_id = $1 RETURNING revision, ${WRITES} AS generation, ${VERSION} AS version`, [principalId, input.expiry])).rows[0]!;
+      await c.query("INSERT INTO civil_id_staff_expiry_edits (id, principal_id, before_expiry, after_expiry, revision, generation, edited_by) VALUES ($1, $2, $3::date, $4::date, $5, $6, $7)",
+        [randomUUID(), principalId, row.expiry, input.expiry, revision, generation, actorId]);
       return { kind: "saved", version };
     });
     return result ?? { kind: "not_found" };

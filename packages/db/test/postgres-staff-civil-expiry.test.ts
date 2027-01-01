@@ -8,6 +8,7 @@ import { PostgresStaffCivilExpiryStore } from "@studenthub/db/access";
 import { PostgresPersonProfileStore } from "@studenthub/db/profile";
 import { PostgresCivilIdReviewStore } from "../src/postgres-civil-id-review-store.js";
 import { PostgresPeopleDirectoryStore } from "../src/postgres-people-directory-store.js";
+import { PostgresPersonCivilIdStore } from "../src/postgres-person-civil-id-store.js";
 
 // PD-33: staff set a candidate's civil ID expiry (migration 0425) and job search status. Synthetic people only.
 const URL = process.env.DATABASE_URL ?? "";
@@ -45,6 +46,13 @@ async function setup() {
 const civil = (id: string, expiry: string | null, needsReview = true) => pool.query(
   "INSERT INTO person_civil_ids (principal_id, country, number_ciphertext, number_hash, key_version, expiry_date, needs_review, revision) VALUES ($1, 'KW', '\\x01'::bytea, $2::bytea, 1, $3::date, $4, 1)",
   [id, randomBytes(32), expiry, needsReview]);
+/** The person's own save through the real store (revision: the one their form was read at; 0 for none or released). */
+const personSave = async (id: string, revision: number, expiry: string | null, occurredAt = new Date().toISOString()) => {
+  const saved = await new PostgresPersonCivilIdStore({ pool }).save({ principalId: id, submissionId: randomUUID(), revision, country: "KW",
+    sealed: { ciphertext: Buffer.from("0001xx"), hash: randomBytes(32), keyVersion: 1 }, expiry, changed: ["number", "expiry"], occurredAt });
+  assert.equal(saved.ok, true, "the person's save goes through");
+  return saved.ok ? saved.record.revision : 0;
+};
 /** The civil ID's version as a staff form reads it now ("none" when there is no recorded civil ID). */
 const ver = async (staff: string, id: string) => { const v = await store.read(staff, id); return v?.kind === "recorded" ? v.version : "none"; };
 const kuwaitToday = async () => (await pool.query<{ d: string }>("SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date)::text AS d")).rows[0]!.d;
@@ -136,22 +144,55 @@ test("PD33_REVIEW_KEPT a staff expiry edit keeps a confirmed or rejected review 
     assert.equal(await civilState(s.noor), expected, `PD33_REVIEW_KEPT ${decision} in the people directory`);
     assert.equal((await pool.query("SELECT needs_review FROM person_civil_ids WHERE principal_id = $1", [s.noor])).rows[0]!.needs_review, false, "PD33_REVIEW_KEPT not back in the queue");
     // A later change that isn't a staff expiry edit (here the person re-writes it) detaches the decision, as before.
-    await pool.query("UPDATE person_civil_ids SET revision = revision + 1, written_at = clock_timestamp() WHERE principal_id = $1", [s.noor]);
+    const current = (await pool.query<{ revision: number }>("SELECT revision FROM person_civil_ids WHERE principal_id = $1", [s.noor])).rows[0]!.revision;
+    await personSave(s.noor, current, plusDays(today, 200));
+    await pool.query("UPDATE person_civil_ids SET needs_review = false WHERE principal_id = $1", [s.noor]);
     assert.equal(await reviews.stateFor(s.noor), null, `PD33_REVIEW_KEPT ${decision} a person write is not covered`);
   }
 });
 
-test("PD33_VERSION a civil ID released and recorded again at revision 1 doesn't match a staff form read before the release", async () => {
-  const s = await setup(), today = await kuwaitToday();
-  await civil(s.noor, null);
+test("PD33_REVIEW_RECORDING a staff edit of an earlier recording never keeps a later recording's decision past a person write", async () => {
+  const s = await setup(), today = await kuwaitToday(), civilIds = new PostgresPersonCivilIdStore({ pool }), reviews = new PostgresCivilIdReviewStore({ pool });
+  await personSave(s.noor, 0, plusDays(today, 100));
+  assert.equal((await store.set(s.staff, s.noor, { expiry: plusDays(today, 120), expectedVersion: await ver(s.staff, s.noor) })).kind, "saved", "a staff edit at revision 2");
+  await civilIds.release(s.noor, new Date().toISOString());
+  assert.equal(await personSave(s.noor, 0, plusDays(today, 100)), 1, "recorded again at revision 1");
+  assert.deepEqual(await reviews.decide({ subjectPrincipalId: s.noor, reviewerPrincipalId: s.staff, decision: "confirmed", reason: null,
+    civilRevision: 1, frontVersion: null, backVersion: null, confirmRef: randomBytes(32).toString("hex") }), { ok: true });
+  assert.deepEqual(await reviews.stateFor(s.noor), { state: "checked" });
+  // The person writes it again (revision 2): the earlier recording's staff edit at revision 2 must not carry the decision.
+  assert.equal(await personSave(s.noor, 1, plusDays(today, 150)), 2);
+  await pool.query("UPDATE person_civil_ids SET needs_review = false WHERE principal_id = $1", [s.noor]);
+  assert.equal(await reviews.stateFor(s.noor), null, "PD33_REVIEW_RECORDING the person's write detaches the decision");
+  assert.equal((await new PostgresPeopleDirectoryStore({ pool }).person(s.noor, today))?.civilState === "checked", false, "PD33_REVIEW_RECORDING the directory too");
+});
+
+test("PD33_VERSION a civil ID released and recorded again through the person's store doesn't match a staff form read before the release", async () => {
+  const s = await setup(), today = await kuwaitToday(), civilIds = new PostgresPersonCivilIdStore({ pool });
+  // The same write time both times: the version must not lean on the clock.
+  const at = new Date().toISOString();
+  assert.equal(await personSave(s.noor, 0, null, at), 1);
   const before = await ver(s.staff, s.noor);
-  assert.match(before, /^1\./);
-  await pool.query("UPDATE person_civil_ids SET released_at = clock_timestamp(), revision = revision + 1 WHERE principal_id = $1", [s.noor]);
-  // Recorded again, as the person's save does after a release: revision 1 again, a new write time.
-  await pool.query("UPDATE person_civil_ids SET released_at = NULL, revision = 1, written_at = clock_timestamp() + interval '1 millisecond' WHERE principal_id = $1", [s.noor]);
+  assert.match(before, /^1\.\d+$/);
+  await civilIds.release(s.noor, at);
+  assert.equal(await ver(s.staff, s.noor), "none", "released");
+  assert.equal(await personSave(s.noor, 0, null, at), 1, "recorded again: revision 1 again");
   const again = await ver(s.staff, s.noor);
-  assert.match(again, /^1\./);
+  assert.match(again, /^1\.\d+$/);
   assert.notEqual(again, before, "PD33_VERSION the same revision, a different version");
   assert.deepEqual(await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: before }), { kind: "stale" }, "PD33_VERSION the old form is stale");
-  assert.equal((await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: again })).kind, "saved");
+  const saved = await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: again });
+  assert.equal(saved.kind, "saved");
+  // Released and recorded again once more, then staff-edited to the same revision: still no match with either old form.
+  await civilIds.release(s.noor, at);
+  await personSave(s.noor, 0, null, at);
+  const third = await ver(s.staff, s.noor);
+  assert.equal((await store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: third })).kind, "saved");
+  const now = await ver(s.staff, s.noor);
+  assert.match(now, /^2\./);
+  assert.notEqual(now, saved.kind === "saved" ? saved.version : "", "PD33_VERSION revision 2 of a later recording is a different version");
+  // An edit of an earlier recording never carries a review decision over: the decision at this recording's revision 1
+  // is gone with the release, and edits made before it don't count towards this one.
+  const edits = (await pool.query<{ revision: number; generation: number }>("SELECT revision, generation FROM civil_id_staff_expiry_edits WHERE principal_id = $1 ORDER BY edited_at", [s.noor])).rows;
+  assert.deepEqual(edits, [{ revision: 2, generation: 2 }, { revision: 2, generation: 3 }], "PD33_VERSION each edit keeps the recording it was made on");
 });

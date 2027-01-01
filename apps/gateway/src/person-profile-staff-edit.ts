@@ -233,7 +233,7 @@ async function saveCivilExpiry(ctx: GatewayRouteContext, service: PersonProfileS
   let body: Record<string, string> | undefined;
   try { body = await readForm(ctx.request, ["value", "version"], 1024); }
   catch (error) { if (error instanceof FormTooLarge) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, REASON.length); throw error; }
-  const version = /^(0|[1-9]\d{0,8})\.\d{1,20}$/.test(body?.version ?? "") ? body!.version! : undefined;
+  const version = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.test(body?.version ?? "") ? body!.version! : undefined;
   if (!body || body.value === undefined || version === undefined) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, "Open the page again and retry.");
   if (body.value !== "" && !validPersonBirthDate(body.value)) return refuse(ctx, service, g, 400, CIVIL_EXPIRY, REASON.date);
   const result = await service.civilExpiry!.set(g.actorId, g.person.principalId, { expiry: body.value === "" ? null : body.value, expectedVersion: version });
