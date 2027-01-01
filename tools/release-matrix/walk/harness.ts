@@ -54,13 +54,21 @@ export interface Journey {
   readonly case: string;
   readonly persona: Persona;
   readonly run: (page: any, ctx: WalkContext) => Promise<void>;
+  /**
+   * What a passing case proves. `functional` (the default): the screen does its job for the persona. `refusal`: only
+   * that the screen is kept from people who must not reach it. Refusal evidence never verifies a screen on its own.
+   */
+  readonly evidence?: Evidence;
 }
+
+export type Evidence = "functional" | "refusal";
 
 export interface CaseResult {
   readonly screen: string;
   readonly case: string;
   /** `pass`, or the fixed failure code. */
   readonly status: string;
+  readonly evidence: Evidence;
   readonly ms: number;
   readonly created: readonly { readonly kind: string; readonly id: string }[];
 }
@@ -186,7 +194,9 @@ export async function walk(journeys: readonly Journey[], options: WalkOptions): 
         return opening;
       };
       let status = "pass";
+      const evidence: Evidence = journey.evidence === "refusal" ? "refusal" : "functional";
       try {
+        if (journey.evidence !== undefined && journey.evidence !== "functional" && journey.evidence !== "refusal") throw new Error("walk.harness.evidence");
         if (!seeded) throw new Error("walk.harness.seed");
         // The deadline covers the first sign-in too.
         await bounded((async () => {
@@ -209,7 +219,7 @@ export async function walk(journeys: readonly Journey[], options: WalkOptions): 
         // Newest first: each context closes, then its session row is deleted.
         for (const close of closers.reverse()) await close();
       }
-      cases.push({ screen: journey.screen, case: journey.case, status, ms: Date.now() - started, created });
+      cases.push({ screen: journey.screen, case: journey.case, status, evidence, ms: Date.now() - started, created });
     }
   } finally {
     await db.unseed(ids, plan.company).catch(() => undefined);
@@ -238,17 +248,33 @@ const clean = (r: WalkResult) => r.cleanup.sessionsLeft === 0 && r.cleanup.grant
 
 /** One line per case and a total: ids and codes only. */
 export function walkReceipt(result: WalkResult): string[] {
-  const lines = result.cases.map((c) => `walk ${c.screen} ${c.status} ms=${c.ms} created=${c.created.length}`);
+  const lines = result.cases.map((c) => `walk ${c.screen} ${c.status} evidence=${c.evidence} ms=${c.ms} created=${c.created.length}`);
   const passed = result.cases.filter((c) => c.status === "pass").length;
   const { sessionsLeft, grantsLeft, storeAccessLeft } = result.cleanup;
   lines.push(`walk run=${result.run} revision=${result.revision} seeded=${result.seeded ? "yes" : "no"} cases=${result.cases.length} pass=${passed} sessionsLeft=${sessionsLeft} grantsLeft=${grantsLeft} storeAccessLeft=${storeAccessLeft}`);
   return lines;
 }
 
-/** A screen is verified by a run only when every case for it passed and the cleanup left nothing granted or signed in. */
+/**
+ * A screen is verified by a run only when every case for it passed, at least one of them is functional evidence, and
+ * the cleanup left nothing granted or signed in. Refusal cases still count against a screen when they fail.
+ */
 export function verifiedScreens(result: WalkResult): string[] {
+  return passedScreens(result).filter(([, functional]) => functional).map(([s]) => s);
+}
+
+/** Screens whose cases all passed but hold refusal evidence only: reported, never verified. */
+export function refusalOnlyScreens(result: WalkResult): string[] {
+  return passedScreens(result).filter(([, functional]) => !functional).map(([s]) => s);
+}
+
+/** Screens whose every case passed (after a clean, seeded run), each with whether any case was functional evidence. */
+function passedScreens(result: WalkResult): [string, boolean][] {
   if (!clean(result) || result.seeded === null) return [];
-  const by = new Map<string, boolean>();
-  for (const c of result.cases) by.set(c.screen, (by.get(c.screen) ?? true) && c.status === "pass");
-  return [...by].filter(([, ok]) => ok).map(([s]) => s).sort();
+  const by = new Map<string, { ok: boolean; functional: boolean }>();
+  for (const c of result.cases) {
+    const was = by.get(c.screen) ?? { ok: true, functional: false };
+    by.set(c.screen, { ok: was.ok && c.status === "pass", functional: was.functional || c.evidence !== "refusal" });
+  }
+  return [...by].filter(([, v]) => v.ok).map(([s, v]) => [s, v.functional] as [string, boolean]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }

@@ -20,7 +20,7 @@ import pg from "pg";
 import { chromium } from "playwright";
 import { runMigrations } from "@studenthub/db";
 import { FileDocumentStore } from "../../../dist/packages/private-documents/src/index.js";
-import { walk, walkReceipt, verifiedScreens } from "../../../dist/tools/release-matrix/walk/harness.js";
+import { walk, walkReceipt, verifiedScreens, refusalOnlyScreens } from "../../../dist/tools/release-matrix/walk/harness.js";
 import { loadJourneys, postgresSeed } from "../../../dist/tools/release-matrix/walk/run.js";
 import { createRuntimeLoginFromEnv } from "../../../dist/apps/gateway/src/login-runtime.js";
 import { createGatewayServer, UnconfiguredMcpAdapter } from "../../../dist/apps/gateway/src/index.js";
@@ -87,6 +87,7 @@ try {
   const result = await walk(journeys, { run, revision: "0".repeat(40), origin: base, db, browser: local });
   for (const line of walkReceipt(result)) console.log(line);
   console.log(`walk verified=${verifiedScreens(result).join(",") || "none"}`);
+  console.log(`walk refusalOnly=${refusalOnlyScreens(result).join(",") || "none"} (not verified)`);
   code = result.cases.every((c) => c.status === "pass") && verifiedScreens(result).length > 0 ? 0 : 3;
 } finally {
   await browser?.close().catch(() => undefined);

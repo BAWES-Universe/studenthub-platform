@@ -76,10 +76,13 @@ async function refused(ctx, routes) {
 /** A platform page's menu: opens another platform page, or the workspace home. */
 const menu = (page, name) => page.getByRole("navigation", { name: "Platform" }).getByRole("link", { name, exact: true });
 
+// Refusal evidence only: these show that operator staff, a candidate and a signed-out visitor are kept out. They never
+// verify A-27, A-28 or A-29; the admin journeys below (`adminOnly`) do, once they are proved on an authorized,
+// synthetic, isolated database. The walk has no admin persona and never uses staging's real admin.
 export const journeys = [
-  { screen: "A-27", case: "refused-to-others", persona: "staff", run: (_page, ctx) => refused(ctx, [INTEGRATIONS, `${INTEGRATIONS}/INT-17`]) },
-  { screen: "A-28", case: "refused-to-others", persona: "staff", run: (_page, ctx) => refused(ctx, [OPERATIONS, `${OPERATIONS}/jobs/heartbeat`]) },
-  { screen: "A-29", case: "refused-to-others", persona: "staff", run: (_page, ctx) => refused(ctx, [EVENTS, `${EVENTS}?preview=Candidate%20Profile%20Created`]) },
+  { screen: "A-27", case: "refused-to-others", persona: "staff", evidence: "refusal", run: (_page, ctx) => refused(ctx, [INTEGRATIONS, `${INTEGRATIONS}/INT-17`]) },
+  { screen: "A-28", case: "refused-to-others", persona: "staff", evidence: "refusal", run: (_page, ctx) => refused(ctx, [OPERATIONS, `${OPERATIONS}/jobs/heartbeat`]) },
+  { screen: "A-29", case: "refused-to-others", persona: "staff", evidence: "refusal", run: (_page, ctx) => refused(ctx, [EVENTS, `${EVENTS}?preview=Candidate%20Profile%20Created`]) },
 ];
 
 export const adminOnly = [
