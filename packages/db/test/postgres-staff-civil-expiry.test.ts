@@ -91,16 +91,16 @@ test("PD33_JOB_STATUS staff can't set not looking while a current or future assi
   const s = await setup();
   const storeId = randomUUID();
   await pool.query("INSERT INTO organization_stores (id, org_id, name, location, created_by_ref, updated_by_ref) VALUES ($1, $2, 'Avenues', 'Hall 2', $3, $3)", [storeId, s.company, REF]);
-  assert.deepEqual(await profiles.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "active", expectedBefore: null }), { kind: "saved" });
+  assert.deepEqual(await profiles.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "active", baseline: (await profiles.staffRead(s.staff, s.noor))!.fields.jobSearchStatus.baseline }), { kind: "saved" });
   const assignment = randomUUID();
   await pool.query(`INSERT INTO work_assignments (id, person_principal_id, org_id, store_id, contract_resolution, start_date, end_date, source, created_by)
     VALUES ($1, $2, $3, $4, '{}', '2026-01-01', NULL, 'staff', $5)`, [assignment, s.noor, s.company, storeId, s.staff]);
-  assert.deepEqual(await profiles.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "not_looking", expectedBefore: "active" }), { kind: "assigned" });
-  assert.deepEqual(await profiles.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "open_to_offers", expectedBefore: "active" }), { kind: "saved" }, "other statuses are fine");
+  assert.deepEqual(await profiles.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "not_looking", baseline: (await profiles.staffRead(s.staff, s.noor))!.fields.jobSearchStatus.baseline }), { kind: "assigned" });
+  assert.deepEqual(await profiles.staffEdit(s.staff, s.noor, { field: "jobSearchStatus", value: "open_to_offers", baseline: (await profiles.staffRead(s.staff, s.noor))!.fields.jobSearchStatus.baseline }), { kind: "saved" }, "other statuses are fine");
   const ended = await setup();
   const endedStore = randomUUID();
   await pool.query("INSERT INTO organization_stores (id, org_id, name, location, created_by_ref, updated_by_ref) VALUES ($1, $2, 'Avenues', 'Hall 2', $3, $3)", [endedStore, ended.company, REF]);
   await pool.query(`INSERT INTO work_assignments (id, person_principal_id, org_id, store_id, contract_resolution, start_date, end_date, source, created_by)
     VALUES ($1, $2, $3, $4, '{}', '2025-01-01', '2025-06-30', 'staff', $5)`, [randomUUID(), ended.noor, ended.company, endedStore, ended.staff]);
-  assert.deepEqual(await profiles.staffEdit(ended.staff, ended.noor, { field: "jobSearchStatus", value: "not_looking", expectedBefore: null }), { kind: "saved" });
+  assert.deepEqual(await profiles.staffEdit(ended.staff, ended.noor, { field: "jobSearchStatus", value: "not_looking", baseline: (await profiles.staffRead(ended.staff, ended.noor))!.fields.jobSearchStatus.baseline }), { kind: "saved" });
 });

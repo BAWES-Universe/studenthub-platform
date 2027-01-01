@@ -8,16 +8,22 @@ Legacy benchmark: `BAWES-Universe/studenthub@55119d3`, `staff/modules/v1/control
 
 - `GET /workspace/people/<person>/profile` lists the 14 profile fields the person edits on their own profile (name,
   Arabic name, objective, introduction, preferred time, gender, birth date, driving licence, job search status, phone,
-  profile handle, nationality, university, Kuwaiti mother), with the value StudentHub holds and one form per field.
+  profile handle, nationality, university, Kuwaiti mother), each as the person sees it, and one form per field:
+  StudentHub's value ("Cleared on StudentHub" for a held clear), else the imported legacy value, marked as imported
+  (the same imported reader the person's own profile uses), else "Not recorded".
   The person page links to it ("Edit profile").
 - `POST /workspace/people/<person>/profile/<field>` saves one field. The value goes through the same rules as the
   person's own edit (`validatePersonSelfEditValue`), and the store applies the same column rules (catalogue choices,
   Kuwaiti mother only for a non-Kuwaiti nationality, unique phone and handle) under the same per-person lock.
-- The form carries the value it was read at. If the field changed since, nothing is written and the page says so (409).
+- The form carries the baseline it was read at: whether StudentHub held the field, its value, and the imported value's
+  evidence. If any of them changed since (a staff or person write, or the imported profile), nothing is written and
+  the page says so (409).
+- Clearing an imported-only value is a real change: StudentHub holds an explicit clear, which hides the import on the
+  person's page too. Clearing a field that shows nothing, or clearing again, is "unchanged" and keeps no row.
 - Operator staff and admin only: the People gate first, then the store re-reads the caller's grants FOR SHARE inside
   its transaction. Anyone else, the person themselves, an unknown person or an unknown field gets the unknown-path 404.
-- Every change keeps one row in `person_profile_staff_edits` (migration 0423): field, value before, value after, who
-  and when. Rows can't be changed or deleted, and go only with the person. When a Kuwaiti nationality clears the
+- Every change keeps one row in `person_profile_staff_edits` (migration 0423): field, value before and where it came
+  from (`before_source`: StudentHub's, or the imported value shown), value after, who and when. Rows can't be changed or deleted, and go only with the person. When a Kuwaiti nationality clears the
   Kuwaiti-mother answer, that is its own row. The page lists the newest 50.
 - On the person's own profile, a field whose latest write was a staff edit reads "Updated by StudentHub staff on
   <date>" instead of "Updated by you on <date>", until the person writes it again.

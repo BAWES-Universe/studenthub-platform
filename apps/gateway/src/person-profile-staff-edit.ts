@@ -16,8 +16,9 @@ import { writeNotFound } from "./shell/error-pages.js";
  * person edits on their own profile, with the same rules, one field per save. Email, civil ID, bank and photos are not
  * here: email belongs to sign-in, and civil ID, bank and documents have their own pages and reviews.
  *
- * GET  /workspace/people/<person>/profile              the person's StudentHub-held values and the staff edits kept
- * POST /workspace/people/<person>/profile/<field>      one field: value, and the value the form was read at (before)
+ * GET  /workspace/people/<person>/profile              the person's fields as they see them (StudentHub's or imported)
+ *                                                      and the staff edits kept
+ * POST /workspace/people/<person>/profile/<field>      one field: value, and the baseline the form was read at
  * POST /workspace/people/<person>/profile/civilExpiry  PD-33: the civil ID expiry (a future date, or empty to clear),
  *                                                      at the civil ID revision the form was read at
  *
@@ -91,7 +92,7 @@ async function choices(store: Store): Promise<Choices> {
 }
 
 function shown(field: PersonProfileField, value: string | null, options: Choices): string {
-  if (value === null) return "None held on StudentHub";
+  if (value === null) return "None";
   const fixed = CHOICES[field]?.find(([v]) => v === value)?.[1];
   if (fixed) return fixed;
   if (field === "nationality") return options.countries.find((c) => c.id === value)?.label ?? value;
@@ -126,15 +127,22 @@ export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: P
   const base = `/workspace/people/${encodeURIComponent(person.principalId)}`;
   const banner = notice ? `<section class="notice" role="${notice.kind === "error" ? "alert" : "status"}"><p>${notice.field ? `${esc(noticeLabel(notice.field))}: ` : ""}${esc(notice.text)}</p></section>` : "";
   const rows = FIELDS.map((f) => {
-    const value = view.values[f];
-    return `<li class="profile-card" id="field-${f}"><h3>${esc(LABEL[f])}</h3><p class="field-value">${esc(shown(f, value, options))}</p>`
+    const field = view.fields[f];
+    // What the person sees: StudentHub's value (a held clear shows as cleared), else the imported legacy value.
+    const effective = field.held ? field.value : field.imported?.value ?? null;
+    const value = field.held
+      ? (field.value === null ? `<p class="field-value" data-source="cleared">Cleared on StudentHub</p>` : `<p class="field-value" data-source="platform">${esc(shown(f, field.value, options))}</p>`)
+      : field.imported
+        ? `<p class="field-value" data-source="imported">${esc(shown(f, field.imported.value, options))}</p><p class="field-meta">Imported from the old StudentHub. Saving here replaces it; clearing hides it.</p>`
+        : `<p class="field-value" data-source="none">Not recorded</p>`;
+    return `<li class="profile-card" id="field-${f}"><h3>${esc(LABEL[f])}</h3>${value}`
       + `<details><summary>Change ${esc(LABEL[f].toLowerCase())}</summary><form method="post" action="${esc(`${base}/profile/${f}`)}">`
-      + `<input type="hidden" name="before" value="${esc(value ?? "")}"><input type="hidden" name="held" value="${value === null ? "no" : "yes"}">`
-      + `<label>${esc(LABEL[f])}${input(f, value, options)}</label><button type="submit">Save</button></form></details></li>`;
+      + `<input type="hidden" name="baseline" value="${esc(field.baseline)}">`
+      + `<label>${esc(LABEL[f])}${input(f, effective, options)}</label><button type="submit">Save</button></form></details></li>`;
   }).join("");
-  const edits = view.edits.map((e) => `<tr><td>${esc(LABEL[e.field] ?? e.field)}</td><td>${esc(shown(e.field, e.before, options))}</td><td>${esc(shown(e.field, e.after, options))}</td><td>${esc(e.editedByName ?? "Unknown")}</td><td>${esc(when(e.editedAt))}</td></tr>`).join("");
+  const edits = view.edits.map((e) => `<tr><td>${esc(LABEL[e.field] ?? e.field)}</td><td>${esc(shown(e.field, e.before, options))}${e.beforeSource === "imported" ? " (imported)" : ""}</td><td>${esc(e.after === null ? "Cleared" : shown(e.field, e.after, options))}</td><td>${esc(e.editedByName ?? "Unknown")}</td><td>${esc(when(e.editedAt))}</td></tr>`).join("");
   const main = `<div class="profile-heading"><h1>Edit profile for ${esc(person.name)}</h1></div>${banner}`
-    + `<p class="field-meta">These are the values StudentHub holds. A field showing none may still show an imported value on the person's page until someone saves it here or the person does.</p>`
+    + `<p class="field-meta">These are the values the person sees: StudentHub's, or the imported one from the old StudentHub where StudentHub holds none.</p>`
     + `<ol class="person-profile-fields">${rows}</ol>`
     + civilSection(base, civil)
     + `<section aria-labelledby="staff-changes"><h2 id="staff-changes">Staff changes</h2>${edits ? `<table><thead><tr><th>Field</th><th>Before</th><th>After</th><th>By</th><th>When</th></tr></thead><tbody>${edits}</tbody></table>` : '<p class="empty-contexts">No staff changes yet.</p>'}</section>`
@@ -179,12 +187,12 @@ export const personProfileStaffEditRoute: GatewayRoute = { name: "person-profile
   if (civilPost) return saveCivilExpiry(ctx, service!, g);
   if (!isField(field)) return status(ctx, 404);
   let body: Record<string, string> | undefined;
-  try { body = await readForm(ctx.request, ["value", "before", "held"], FORM_LIMIT); }
+  try { body = await readForm(ctx.request, ["value", "baseline"], FORM_LIMIT); }
   catch (error) { if (error instanceof FormTooLarge) return refuse(ctx, service!, g, 400, field, REASON.length); throw error; }
-  if (!body || body.value === undefined || body.before === undefined || (body.held !== "yes" && body.held !== "no")) return refuse(ctx, service!, g, 400, field, "Open the page again and retry.");
+  if (!body || body.value === undefined || body.baseline === undefined || body.baseline.length === 0) return refuse(ctx, service!, g, 400, field, "Open the page again and retry.");
   const checked = validatePersonSelfEditValue(field, body.value, service!.today?.() ?? kuwaitDate(new Date()));
   if (!checked.ok) return refuse(ctx, service!, g, 400, field, REASON[checked.reason]);
-  const result: PersonProfileStaffEditResult = await service!.store.staffEdit(g.actorId, g.person.principalId, { field, value: checked.value, expectedBefore: body.held === "yes" ? body.before : null });
+  const result: PersonProfileStaffEditResult = await service!.store.staffEdit(g.actorId, g.person.principalId, { field, value: checked.value, baseline: body.baseline });
   if (result.kind === "saved" || result.kind === "unchanged") {
     ctx.response.writeHead(303, { location: `/workspace/people/${encodeURIComponent(g.person.principalId)}/profile?done=${result.kind}&field=${field}`, "cache-control": "no-store" });
     ctx.response.end();

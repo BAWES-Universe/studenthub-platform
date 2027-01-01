@@ -112,7 +112,7 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
   // A-02: staff warnings and tags on a person page; the store re-reads the caller's grants in each transaction.
   const lifecycle={sessions:access.loginStore.sessions,store:new PostgresPersonLifecycleStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
   // PD-31: staff edit a person's profile fields; the store re-reads the caller's grants in each transaction.
-  const staffProfileEdit={sessions:access.loginStore.sessions,store:new PostgresPersonProfileStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))}),
+  const staffProfileEdit={sessions:access.loginStore.sessions,store:new PostgresPersonProfileStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id}))),staffImported:importedFallback}),
     // PD-33: the civil ID expiry, on the same page.
     civilExpiry:new PostgresStaffCivilExpiryStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
   // A-02 slice 2: merge a duplicate account into another (an access pause plus a link) and restore it.
