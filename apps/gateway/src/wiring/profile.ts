@@ -118,7 +118,8 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
   // A-02 slice 2: merge a duplicate account into another (an access pause plus a link) and restore it.
   const personMerge={sessions:access.loginStore.sessions,store:new PostgresPersonMergeStore({pool:profileReadPool,pauses:new PostgresAccessPausesStore({pool:profileReadPool}),decide:(caller,request,snapshot)=>decidePause(caller,request,snapshot),staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
   const area = createArea({ store: personLocations });
-  const profiles = composeOwnProfiles({ principals: access.authzStore, source: profileSource, safeWrites, personProfiles, civilId, area });
+  // The person's own page reads StudentHub's values (their own and staff edits) whether or not self-edit writes are on.
+  const profiles = composeOwnProfiles({ principals: access.authzStore, source: profileSource, safeWrites, personProfiles: personProfiles ?? staffProfileEdit.store, civilId, area });
   // SHU-182: a candidate's own bank details, behind the same signing key.
   const bankDetailsStore = safeWriteKey ? new PostgresBankDetailsStore({ connectionString: databaseUrl }) : undefined;
   const banks = safeWriteKey ? new PostgresFinanceReferenceResolver({ connectionString: databaseUrl }) : undefined;

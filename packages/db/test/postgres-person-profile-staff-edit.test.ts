@@ -117,6 +117,26 @@ test("PD31_RULES a phone or handle another person uses is taken; a missing catal
   assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "kuwaitiMother", value: "false", baseline: await base(s.noor, "kuwaitiMother") }), { kind: "invalid" });
   assert.deepEqual((await edits(s.noor)).map((e) => [e.field, e.before_value, e.after_value]), [["kuwaitiMother", null, "true"], ["nationality", null, kuwait], ["kuwaitiMother", "true", null]], "the cleared answer is its own row");
   assert.equal((await store.staffRead(s.staff, s.noor))!.values.phone, null, "the taken phone wrote nothing");
+  // The dependent clear keeps a write time: the staff page shows it cleared, the person's own page names staff.
+  assert.deepEqual([view.fields.kuwaitiMother.held, view.fields.kuwaitiMother.value], [true, null], "PD31_RULES the cleared answer is held as a clear");
+  const own = (await store.readOwnPreferences(s.noor)) as Record<string, { value: unknown; editedBy?: string }>;
+  assert.deepEqual([own.kuwaitiMother?.value, own.kuwaitiMother?.editedBy], [null, "staff"], "PD31_RULES the person's page shows the answer cleared by staff");
+});
+
+test("PD31_LOCK_ORDER a staff edit takes the person lock before the principal row, so it can't deadlock with a registration-style writer", async () => {
+  const s = await setup();
+  const writer = await pool.connect();
+  try {
+    // A writer that, like registration, takes the person's principal lock and then writes the principal row.
+    await writer.query("BEGIN");
+    await writer.query("SET LOCAL lock_timeout = '5s'");
+    await writer.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5959))", [s.noor]);
+    const edit = store.staffEdit(s.staff, s.noor, { field: "preferredTime", value: "Mornings", baseline: await base(s.noor, "preferredTime") });
+    await new Promise((r) => setTimeout(r, 300));
+    await writer.query("UPDATE principals SET display_name = display_name WHERE id = $1", [s.noor]);
+    await writer.query("COMMIT");
+    assert.deepEqual(await edit, { kind: "saved" }, "PD31_LOCK_ORDER the edit waits for the writer, then saves");
+  } finally { try { await writer.query("ROLLBACK"); } catch {} writer.release(); }
 });
 
 test("PD31_KEPT staff edit rows can't be changed or deleted, and go only with the person", async () => {
@@ -182,7 +202,11 @@ test("PD31_IMPORTED staff clear an imported-only objective: both pages show it c
   assert.doesNotMatch(html, new RegExp(imported), "PD31_IMPORTED the imported objective no longer shows");
   assert.match(html, /class="p-provenance"[^]*?(Updated by StudentHub staff on|آخر تحديث من فريق StudentHub في)/, "PD31_IMPORTED own page names staff");
   // Nothing imported and nothing held: clearing is unchanged, and no row is kept.
-  const plain = (await linked.staffRead(s.staff, s.noor))!.fields.intro;
-  if (plain.imported === null && !plain.held) assert.deepEqual(await linked.staffEdit(s.staff, s.noor, { field: "intro", value: "", baseline: plain.baseline }), { kind: "unchanged" });
+  const plain = (await linked.staffRead(s.staff, s.noor))!.fields.handle;
+  assert.deepEqual([plain.held, plain.value, plain.imported], [false, null, null], "PD31_IMPORTED the handle has nothing imported and nothing held");
+  const rowsBefore = (await edits(s.noor)).length;
+  assert.deepEqual(await linked.staffEdit(s.staff, s.noor, { field: "handle", value: "", baseline: plain.baseline }), { kind: "unchanged" }, "PD31_IMPORTED clearing an empty field is unchanged");
+  assert.equal((await edits(s.noor)).length, rowsBefore, "PD31_IMPORTED and keeps no row");
+  assert.equal((await linked.staffRead(s.staff, s.noor))!.fields.handle.held, false, "PD31_IMPORTED and holds nothing");
   await assert.rejects(pool.query("INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, before_source, after_value, edited_by) VALUES ($1,$2,'objective',NULL,'imported','x',$3)", [randomUUID(), s.noor, s.staff]), /check/i, "PD31_IMPORTED an imported before needs a value");
 });
