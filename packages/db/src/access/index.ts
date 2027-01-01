@@ -18,3 +18,5 @@ export type { PersonLifecycle, PersonLifecycleStoreOptions, PersonTagInput, Pers
 export { PostgresPersonMergeStore } from "./postgres-person-merge-store.js";
 export type { PersonMergeLink, PersonMergeRefusal, PersonMergeResult, PersonMerges, PersonMergeStoreOptions, PersonRestoreResult } from "./postgres-person-merge-store.js";
 export { PostgresStoreDocumentViewsStore, type StoreDocumentView } from "./postgres-store-document-views-store.js";
+export { PostgresLegacyHeldPeople } from "./legacy-held-people.js";
+export type { HeldPersonRow, HoldResult } from "./legacy-held-people.js";
