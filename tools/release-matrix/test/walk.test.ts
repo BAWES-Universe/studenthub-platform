@@ -130,6 +130,15 @@ test("WALK_PLATFORM_LANE: the platform lane's A-27, A-28 and A-29 cases are all 
   assert.ok(admin.every((j) => j.evidence === "refusal"));
 });
 
+test("WALK_OPERATOR: the seed's operator root reaches every journey as ctx.operator; a seed that names none leaves it unset", async () => {
+  const d = fakeDb(), b = fakeBrowser();
+  const seen: unknown[] = [];
+  const db: SeedPort = { ...d.db, seed: async (...a) => { await d.db.seed(...a); return { operatorOrgId: "operator-root" }; } };
+  await walk([J("A-06", "sees", "staff", async (_p, ctx) => { seen.push(ctx.operator); })], base(db, b.browser));
+  await walk([J("A-06", "sees", "staff", async (_p, ctx) => { seen.push(ctx.operator); })], base(d.db, b.browser));
+  assert.deepEqual(seen, [{ orgId: "operator-root" }, undefined]);
+});
+
 test("WALK_PLAN: run-tagged synthetic names only; the store id is a uuid", () => {
   const p = walkPlan("7");
   assert.equal(p.tag, "sw7");

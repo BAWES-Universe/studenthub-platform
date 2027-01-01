@@ -76,12 +76,13 @@ export async function postgresSeed(pool: Queryable, root: string, options: { rea
         await pool.query("INSERT INTO store_manager_access (id, org_id, store_id, principal_id, granted_by) VALUES (gen_random_uuid(), $1, $2, $3, $4)",
           [company.orgId, store.storeId, personas.manager.id, personas.owner.id]);
       }
-      // The run candidate placed at the run's store from today, as staff place a person (O-07, M-02, M-05).
+      // The run candidate placed at the run's store, as staff place a person (O-07, M-02, M-05). It starts the day before
+      // Kuwait's today, so the cleanup can end it before today: an end date is inclusive, and one on today keeps it in effect.
       const { rows: [placed] } = await pool.query(
         `INSERT INTO work_assignments (id, person_principal_id, org_id, store_id, contract_resolution, start_date, source, created_by)
-         VALUES (gen_random_uuid(), $1, $2, $3, '{}'::jsonb, (now() AT TIME ZONE 'Asia/Kuwait')::date, 'staff', $4) RETURNING id::text`,
+         VALUES (gen_random_uuid(), $1, $2, $3, '{}'::jsonb, (now() AT TIME ZONE 'Asia/Kuwait')::date - 1, 'staff', $4) RETURNING id::text`,
         [personas.candidate.id, company.orgId, store.storeId, personas.staff.id]);
-      return { placement: { personId: personas.candidate.id, assignmentId: String(placed.id) } };
+      return { placement: { personId: personas.candidate.id, assignmentId: String(placed.id) }, operatorOrgId: root };
     },
     async unseed(ids) {
       const { rows } = await pool.query("SELECT principal_id, org_id, role FROM grants WHERE principal_id = ANY($1::text[])", [ids]);
@@ -91,8 +92,10 @@ export async function postgresSeed(pool: Queryable, root: string, options: { rea
       }
       await pool.query("UPDATE store_manager_access SET revoked_at = clock_timestamp(), revoked_by = 'staging-walk' WHERE principal_id = ANY($1::text[]) AND revoked_at IS NULL", [ids]);
       await pool.query("DELETE FROM login_sessions WHERE person_id = ANY($1::text[])", [ids]);
-      // The placement ends where it started, so the run leaves no one placed.
-      await pool.query("UPDATE work_assignments SET end_date = start_date, updated_at = clock_timestamp() WHERE person_principal_id = ANY($1::text[]) AND end_date IS NULL", [ids]);
+      // Every placement of the run's people still in effect ends the day before Kuwait's today (its start day), so the run
+      // leaves no one placed today.
+      await pool.query(`UPDATE work_assignments SET end_date = GREATEST(start_date, (now() AT TIME ZONE 'Asia/Kuwait')::date - 1), updated_at = clock_timestamp()
+        WHERE person_principal_id = ANY($1::text[]) AND (end_date IS NULL OR end_date >= (now() AT TIME ZONE 'Asia/Kuwait')::date)`, [ids]);
     },
     putSession: (token, id) => login.sessions.put({ id: token, personId: id }),
     deleteSession: (token) => login.sessions.delete(token),
@@ -101,7 +104,8 @@ export async function postgresSeed(pool: Queryable, root: string, options: { rea
         `SELECT (SELECT count(*) FROM login_sessions WHERE person_id = ANY($1::text[]))::int AS sessions,
                 (SELECT count(*) FROM grants WHERE principal_id = ANY($1::text[]))::int AS grants,
                 (SELECT count(*) FROM store_manager_access WHERE principal_id = ANY($1::text[]) AND revoked_at IS NULL)::int
-                  + (SELECT count(*) FROM work_assignments WHERE person_principal_id = ANY($1::text[]) AND end_date IS NULL)::int AS store_access`, [ids]);
+                  + (SELECT count(*) FROM work_assignments WHERE person_principal_id = ANY($1::text[])
+                       AND (end_date IS NULL OR end_date >= (now() AT TIME ZONE 'Asia/Kuwait')::date))::int AS store_access`, [ids]);
       const r = rows[0] ?? {};
       return { sessions: Number(r.sessions ?? -1), grants: Number(r.grants ?? -1), storeAccess: Number(r.store_access ?? -1) };
     },

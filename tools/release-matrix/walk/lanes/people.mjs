@@ -3,7 +3,7 @@
 // A failed check throws `walk.people.<code>`. Nothing here sends an email, SMS, push or webhook: no staff
 // warning or message is sent, no civil ID number or bank account is saved, and nothing is merged.
 // O-07, M-02 and M-05 need a candidate placed at the run's store: the harness seeds one as `ctx.placement`
-// (`{ personId, assignmentId }`, the candidate persona placed at ctx.store from today, ended again at unseed).
+// (`{ personId, assignmentId }`, the candidate persona placed at ctx.store from yesterday (Kuwait), ended yesterday again at unseed).
 
 const fail = (code) => { throw new Error(`walk.people.${code}`); };
 const check = (ok, code) => { if (!ok) fail(code); };
@@ -44,7 +44,7 @@ export const journeys = [
       // Back on the profile. The walker follows redirects itself, so the address bar keeps the form's path: check the page.
       check((await text(page)).includes("Your StudentHub profile"), "edit.back");
       check((await text(page)).includes(value), "edit.shown");
-      ctx.record("profile_field", "objective");
+      // An edited field is not a created row, so nothing is recorded.
     },
   },
   {
@@ -80,7 +80,7 @@ export const journeys = [
       await open(page, ctx, "/profile/documents", "documentsAfter");
       // The page shows the upload form either way: only the slot's own status says the photo is on file.
       check((await page.locator("#document-personal-photo dd > strong").innerText()).trim() === "On file", "documents.onFile");
-      ctx.record("candidate_document", "personal-photo");
+      // The page shows no document id, so nothing is recorded (the run's candidate holds the one photo).
     },
   },
   {
@@ -183,7 +183,14 @@ export const journeys = [
       await submit(page, form);
       await open(page, ctx, person(ctx.personas.candidate.id, "/lifecycle"), "lifecycleAfter");
       check((await text(page)).includes(reason), "lifecycle.tagged");
-      ctx.record("person_tag", ctx.personas.candidate.id);
+      // The created tag's id is in its remove form's action.
+      const tagsBase = person(ctx.personas.candidate.id, "/tags/");
+      const remove = page.locator("main li", { hasText: reason }).locator(`form[action^="${tagsBase}"][action$="/remove"]`);
+      check(await remove.count() === 1, "lifecycle.tagRemove");
+      const action = await remove.getAttribute("action") ?? "";
+      const tagId = action.startsWith(tagsBase) ? decodeURIComponent(action.slice(tagsBase.length, -"/remove".length)) : "";
+      check(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(tagId), "lifecycle.tagId");
+      ctx.record("person_tag", tagId);
       await open(page, ctx, person(ctx.personas.candidate.id, "/merge"), "merge");
     },
   },

@@ -18,12 +18,12 @@ const org = (ctx, rest = "") => `/organization/${encodeURIComponent(ctx.company.
 /** Staff work in their root staff workspace, chosen the way a person chooses it. */
 async function staffWorkspace(page, ctx) {
   await open(page, ctx, "/workspace", "workspace");
-  // The StudentHub staff workspace, not the run's company seen as staff.
+  // The StudentHub staff workspace: the seeded operator root itself, never a company under it (real or the run's).
   const choices = page.locator('main a[href*="role=staff"]');
   let choice;
-  for (let i = 0; i < await choices.count(); i++) {
+  for (let i = 0; ctx.operator && i < await choices.count(); i++) {
     const href = await choices.nth(i).getAttribute("href");
-    if (href && !new URLSearchParams(href.split("?")[1]).get("org_id")?.startsWith(ctx.tag)) { choice = choices.nth(i); break; }
+    if (href && new URLSearchParams(href.split("?")[1] ?? "").get("org_id") === ctx.operator.orgId) { choice = choices.nth(i); break; }
   }
   check(choice !== undefined, "workspace.staff");
   await Promise.all([page.waitForLoadState("load"), choice.click()]);

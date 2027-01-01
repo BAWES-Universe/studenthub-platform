@@ -31,6 +31,8 @@ export interface Placement { readonly personId: string; readonly assignmentId: s
 export interface WalkContext {
   /** The run candidate placed at the run's store, when the seed made one. */
   readonly placement?: Placement;
+  /** The operator root the run was seeded under (staff hold their grant there), when the seed names it. */
+  readonly operator?: { readonly orgId: string };
   /** The walk origin (staging, or a loopback gateway for a local proof). */
   readonly base: string;
   /** `sw<run>`: put it in every name a journey creates, and look only for rows that carry it. */
@@ -98,7 +100,7 @@ const WIDTHS = [320, 390, 768, 1024, 1280, 1440] as const;
 export interface SeedPort {
   /** Makes the run's people, company, store and grants, all named with the tag. */
   /** Seeds the run; may return the candidate's placement at the run's store (for O-07, M-02, M-05), ended again by unseed. */
-  seed(tag: string, personas: Readonly<Record<Persona, PersonaRef>>, company: WalkContext["company"], store: WalkContext["store"]): Promise<void | { readonly placement?: Placement }>;
+  seed(tag: string, personas: Readonly<Record<Persona, PersonaRef>>, company: WalkContext["company"], store: WalkContext["store"]): Promise<void | { readonly placement?: Placement; readonly operatorOrgId?: string }>;
   /** Revokes every grant and store access these people hold. Safe after a partial seed. */
   unseed(personaIds: readonly string[], company: WalkContext["company"]): Promise<void>;
   putSession(token: string, principalId: string): Promise<void>;
@@ -155,8 +157,11 @@ export async function walk(journeys: readonly Journey[], options: WalkOptions): 
   let seeded = false;
   let unsettled = 0;
   try {
-    let placement: Placement | undefined;
-    try { placement = (await db.seed(plan.tag, plan.personas, plan.company, plan.store))?.placement; seeded = true; } catch { /* every case then fails walk.harness.seed */ }
+    let placement: Placement | undefined, operatorOrgId: string | undefined;
+    try {
+      const made = await db.seed(plan.tag, plan.personas, plan.company, plan.store);
+      placement = made?.placement; operatorOrgId = made?.operatorOrgId; seeded = true;
+    } catch { /* every case then fails walk.harness.seed */ }
     for (const journey of journeys) {
       const started = Date.now();
       const created: { kind: string; id: string }[] = [];
@@ -202,7 +207,7 @@ export async function walk(journeys: readonly Journey[], options: WalkOptions): 
         await bounded((async () => {
           const page = await open(journey.persona);
           const ctx: WalkContext = {
-            base: origin, tag: plan.tag, personas: plan.personas, company: plan.company, store: plan.store, ...(placement ? { placement } : {}),
+            base: origin, tag: plan.tag, personas: plan.personas, company: plan.company, store: plan.store, ...(placement ? { placement } : {}), ...(operatorOrgId ? { operator: { orgId: operatorOrgId } } : {}),
             record(kind, id) { if (!KIND.test(kind) || !ID.test(id)) throw new Error("walk.harness.badRecord"); created.push({ kind, id }); },
             pageAs: (persona, width) => open(persona, width),
           };
