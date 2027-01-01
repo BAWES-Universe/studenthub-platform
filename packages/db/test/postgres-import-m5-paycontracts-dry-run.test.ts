@@ -247,10 +247,10 @@ test("PAYCONTRACT_REFUSED a target without the held-people migration refuses sch
 });
 
 /** Resolves once a session of this database waits on an advisory lock; bounded, so a run that never waits ends the race. */
-async function advisoryWaiter(pool: IsolatedImportDatabase["pool"]): Promise<void> {
+async function advisoryWaiter(pool: IsolatedImportDatabase["pool"], anyLock = false): Promise<void> {
   for (let i = 0; i < 200; i++) {
     const { rows: [w] } = await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-      WHERE l.locktype = 'advisory' AND NOT l.granted AND a.datname = current_database()`);
+      WHERE ($1::boolean OR l.locktype = 'advisory') AND NOT l.granted AND a.datname = current_database()`, [anyLock]);
     if (w!.n > 0) return;
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -312,4 +312,36 @@ test("PAYCONTRACT_FRACTIONS contracts whose MySQL datetimes carry fractional sec
       FROM pay_contracts`);
     assert.deepEqual([c!.start, c!.created, c!.updated], ["2026-01-01", "2025-12-20 10:00:00.123456", "2025-12-21 11:00:00.000000"]);
   } finally { await h.close(); }
+});
+
+test("PAYCONTRACT_UNLINK_MOVED an unlink whose link moves to another candidate before it takes the lock starts over, and never deadlocks an import", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const links = new PostgresLegacyLinkStore(pool, { readCandidate: async () => undefined });
+  const blocker = await pool.connect(), importer = await pool.connect();
+  try {
+    // Candidate 1's lock is held, so the unlink reads person 1's link (candidate 1) and waits for that lock.
+    await blocker.query("BEGIN");
+    await blocker.query(LEGACY_CANDIDATE_LOCK_SQL, ["1"]);
+    const unlinking = links.unlink({ principalId: db.person1, actor: db.operator });
+    const settled = unlinking.then(() => "ok", (e: Error) => e.message);
+    await Promise.race([advisoryWaiter(pool), unlinking.catch(() => undefined)]);
+    // Meanwhile person 1 is relinked to candidate 9, and an import takes candidate 9's lock and shares its link row.
+    await pool.query("DELETE FROM legacy_account_links WHERE principal_id = $1", [db.person1]);
+    await pool.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, '9', $2, 'staff')", [db.person1, "c".repeat(64)]);
+    await importer.query("BEGIN");
+    await importer.query("SET LOCAL statement_timeout = '10s'");
+    await importer.query(LEGACY_CANDIDATE_LOCK_SQL, ["9"]);
+    await importer.query("SELECT principal_id FROM legacy_account_links WHERE legacy_candidate_id = '9' FOR SHARE");
+    await blocker.query("COMMIT");
+    await Promise.race([advisoryWaiter(pool, true), unlinking.catch(() => undefined)]);
+    // The import now asks for candidate 1's lock, as it would for its next contract.
+    const importLock = await importer.query(LEGACY_CANDIDATE_LOCK_SQL, ["1"]).then(() => "ok", (e: Error) => e.message);
+    await importer.query(importLock === "ok" ? "COMMIT" : "ROLLBACK");
+    assert.deepEqual([importLock, await settled], ["ok", "ok"], "an unlink racing a relink never deadlocks an import");
+    const { rows: [left] } = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_account_links WHERE principal_id = $1", [db.person1]);
+    assert.equal(left!.n, 0, "the unlink removes the principal's current link");
+    const { rows: events } = await pool.query<{ legacy_candidate_id: string }>(
+      "SELECT legacy_candidate_id FROM legacy_account_link_events WHERE principal_id = $1 AND kind = 'unlinked'", [db.person1]);
+    assert.deepEqual(events.map((e) => e.legacy_candidate_id), ["9"]);
+  } finally { blocker.release(); importer.release(); }
 });

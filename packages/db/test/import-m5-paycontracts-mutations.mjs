@@ -20,7 +20,7 @@ const planner = built("tools/legacy-import/src/m5-paycontracts.js");
 const cli = built("tools/legacy-import/src/m4-cli.js");
 const suiteUrl = built("packages/db/test/postgres-import-m5-paycontracts-dry-run.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["PAYCONTRACT_DRY_RUN", "PAYCONTRACT_LINK_CHANGED", "PAYCONTRACT_REFUSED", "PAYCONTRACT_FIRST_LINK", "PAYCONTRACT_LINK_WAITS", "PAYCONTRACT_FRACTIONS"];
+const JOURNEYS = ["PAYCONTRACT_DRY_RUN", "PAYCONTRACT_LINK_CHANGED", "PAYCONTRACT_REFUSED", "PAYCONTRACT_FIRST_LINK", "PAYCONTRACT_LINK_WAITS", "PAYCONTRACT_FRACTIONS", "PAYCONTRACT_UNLINK_MOVED"];
 const BASELINE_STEP = "people resolve to the link, else the held person";
 const mutations = [
   ["a contract with no person is planned (the plan no longer accounts for it)", "x-3 has no person", "PAYCONTRACT_DRY_RUN", planner,
@@ -43,6 +43,8 @@ const mutations = [
     "    await client.query(LEGACY_CANDIDATE_LOCK_SQL, [r.legacyCandidateId]);\n", ""],
   ["the link store links without the candidate lock", "a first link waits for the import's candidate lock", "PAYCONTRACT_LINK_WAITS", links,
     "      await client.query(LEGACY_CANDIDATE_LOCK_SQL, [c]);\n", ""],
+  ["unlink deletes without checking the link is still the locked candidate's (it removes nothing)", "the unlink removes the principal's current link", "PAYCONTRACT_UNLINK_MOVED", links,
+    "if (await linked() !== seen) {", "if (false) {"],
   ["the planner refuses a fractional MySQL datetime", "fractional datetimes are planned and written", "PAYCONTRACT_FRACTIONS", planner,
     "(?:\\.[0-9]{1,6})?)?$/;", ")?$/;"],
   ["the store refuses a fractional stamp", "fractional datetimes are planned and written", "PAYCONTRACT_FRACTIONS", store,
