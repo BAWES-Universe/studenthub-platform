@@ -10,6 +10,10 @@ removed. Approve (the rest of PD-36) is PD-04's profile review queue; password r
 
 - `GET /workspace/people/<person>/delete` shows the deletions (who, when, restored by whom) and the delete or restore
   form. The person page links to it ("Delete or restore").
+- After a delete or restore, the page's receipt names the deletion that operation committed
+  (`?done=deleted|restored&deletion=<id>`) and gives its recorded time. It shows only while that deletion is still as the
+  operation left it. Revisited after a later restore or deletion, the page says the account has changed since and shows
+  only the current state.
 - `POST /workspace/people/<person>/delete` with `confirm=yes` deletes the account: the access pause (grants kept on the
   pause row, sessions ended, sign-in refused, hidden from employers) plus a `person_deletions` row (migration 0424) in one
   transaction. Nothing is erased: profile, pay, work, documents and history stay.

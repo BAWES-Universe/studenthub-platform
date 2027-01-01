@@ -83,19 +83,36 @@ test("PD36_PAGE staff see the deletions with who and when, escaped, and a delete
   assert.doesNotMatch(other, /<h2>Delete this account<\/h2>/, "PD36_PAGE and no delete form then");
 });
 
-test("PD36_FLOW delete then restore: 303s with notices, the restore form carries the live deletion", async (t) => {
+test("PD36_FLOW delete then restore: 303s with receipts tied to the committed deletion; a revisited receipt never shows stale success", async (t) => {
   const x = await setup(t);
   const done = await post(x, page, "confirm=yes");
   assert.equal(done.status, 303);
-  assert.equal(done.headers.get("location"), `${page}?done=deleted`);
-  const after = await (await x.server.get(`${page}?done=deleted`)).text();
-  assert.match(after, /Account deleted\. It cannot sign in and companies do not see it\./);
+  const deletedAt = `${page}?done=deleted&deletion=${IDS[0]}`;
+  assert.equal(done.headers.get("location"), deletedAt, "PD36_FLOW the receipt names the deletion it committed");
+  const after = await (await x.server.get(deletedAt)).text();
+  assert.match(after, /<p>Deleted 31 Dec 2026, 12:00 Kuwait time\. It cannot sign in and companies do not see it\./, "PD36_FLOW the deletion receipt, with its time");
   assert.ok(after.includes(`<form method="post" action="${base}/delete/restore"><input type="hidden" name="deletion" value="${IDS[0]}"><button type="submit">Restore this account</button></form>`), "PD36_FLOW restore form");
   const restored = await post(x, `${base}/delete/restore`, `deletion=${IDS[0]}`);
   assert.equal(restored.status, 303);
-  assert.equal(restored.headers.get("location"), `${page}?done=restored`);
-  assert.match(await (await x.server.get(`${page}?done=restored`)).text(), /Account restored\. It can sign in again/);
-  assert.deepEqual(writes(x), [["delete", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON], ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, IDS[0]]], "PD36_FLOW as the session's person");
+  const restoredAt = `${page}?done=restored&deletion=${IDS[0]}`;
+  assert.equal(restored.headers.get("location"), restoredAt);
+  assert.match(await (await x.server.get(restoredAt)).text(), /<p>Restored 31 Dec 2026, 13:00 Kuwait time\. It can sign in again/);
+  // The earlier deletion receipt, revisited after the restoration: no stale "cannot sign in", and the delete form.
+  const stale = await (await x.server.get(deletedAt)).text();
+  assert.doesNotMatch(stale, /It cannot sign in and companies do not see it\./, "PD36_FLOW no stale deletion success after a restore");
+  assert.match(stale, /<section class="notice" role="status"><p>The account has changed since then\. Its current state is below\.<\/p><\/section>/, "PD36_FLOW says it changed");
+  assert.ok(stale.includes(`<form method="post" action="${base}/delete"><h2>Delete this account</h2>`), "PD36_FLOW the current state: deletable");
+  // A later deletion: the earlier restore receipt no longer says it can sign in; the new deletion is current.
+  const again = await post(x, page, "confirm=yes");
+  assert.equal(again.headers.get("location"), `${page}?done=deleted&deletion=${IDS[1]}`, "PD36_FLOW a second deletion has its own receipt");
+  const oldRestore = await (await x.server.get(restoredAt)).text();
+  assert.doesNotMatch(oldRestore, /It can sign in again/, "PD36_FLOW no stale restore success after a later deletion");
+  assert.match(oldRestore, /The account has changed since then\./);
+  assert.ok(oldRestore.includes(`<input type="hidden" name="deletion" value="${IDS[1]}">`), "PD36_FLOW the current state: deleted by the later deletion");
+  assert.match(await (await x.server.get(deletedAt)).text(), /<section class="notice" role="status"><p>The account has changed since then\./, "PD36_FLOW the first deletion's receipt stays superseded, though the account is deleted again");
+  assert.match(await (await x.server.get(`${page}?done=deleted&deletion=${IDS[1]}`)).text(), /<p>Deleted 31 Dec 2026/, "PD36_FLOW the current deletion's receipt still shows");
+  assert.match(await (await x.server.get(`${page}?done=restored&deletion=${IDS[1]}`)).text(), /The account has changed since then\./, "PD36_FLOW a receipt for an operation that didn't happen shows no success");
+  assert.deepEqual(writes(x), [["delete", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON], ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, IDS[0]], ["delete", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON]], "PD36_FLOW as the session's person");
 });
 
 test("PD36_REFUSE no tick, a bad deletion id, a stale form and the store's refusals change nothing and say why", async (t) => {
@@ -127,7 +144,7 @@ test("PD36_DENY non-staff, the person, no session, a bad id, a stray query or an
   const staff = await setup(t);
   assert.equal((await staff.server.get(page, REAL_PROFILE_OTHER_SESSION)).status, 404, "PD36_DENY the person themselves");
   assert.equal((await fetch(staff.server.url + page, { headers: { accept: "text/html" }, redirect: "manual" })).status, 401, "PD36_DENY no session");
-  for (const query of ["?x=1", "?done=nope", "?done=deleted&x=1"]) assert.equal((await staff.server.get(page + query)).status, 404, `PD36_DENY query ${query}`);
+  for (const query of ["?x=1", "?done=nope", "?done=deleted&x=1", "?done=deleted", `?done=deleted&deletion=not-a-uuid`, `?done=nope&deletion=${IDS[0]}`, `?done=deleted&deletion=${IDS[0]}&x=1`]) assert.equal((await staff.server.get(page + query)).status, 404, `PD36_DENY query ${query}`);
   assert.equal((await post(staff, `${page}?x=1`, "confirm=yes")).status, 404, "PD36_DENY POST query");
   assert.equal((await post(staff, page, "confirm=yes", {}, REAL_PROFILE_OTHER_SESSION)).status, 404, "PD36_DENY the person cannot delete themselves here");
   for (const headers of [{ origin: "https://evil.invalid" }, { "sec-fetch-site": "cross-site" }] as Record<string, string>[]) {
