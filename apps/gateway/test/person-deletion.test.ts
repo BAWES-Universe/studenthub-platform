@@ -103,7 +103,13 @@ test("PD36_FLOW delete then restore: 303s with receipts tied to the committed de
   assert.match(await (await x.server.get(deletedAt)).text(), /<section class="notice" role="status"><p>The account has changed since then\./, "PD36_FLOW the first deletion's receipt stays superseded, though the account is deleted again");
   assert.match(await (await x.server.get(`${page}?done=deleted&deletion=${IDS[1]}`)).text(), /<p>Deleted 31 Dec 2026/, "PD36_FLOW the current deletion's receipt still shows");
   assert.match(await (await x.server.get(`${page}?done=restored&deletion=${IDS[1]}`)).text(), /The account has changed since then\./, "PD36_FLOW a receipt for an operation that didn't happen shows no success");
-  assert.deepEqual(writes(x), [["delete", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON], ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, IDS[0]], ["delete", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON]], "PD36_FLOW as the session's person");
+  // Restore the second deletion too: both are restored now, but only the latest restore's receipt is current.
+  assert.equal((await post(x, `${base}/delete/restore`, `deletion=${IDS[1]}`)).headers.get("location"), `${page}?done=restored&deletion=${IDS[1]}`);
+  assert.match(await (await x.server.get(`${page}?done=restored&deletion=${IDS[1]}`)).text(), /<p>Restored 31 Dec 2026, 13:00 Kuwait time\. It can sign in again/, "PD36_FLOW the latest restore's receipt shows");
+  const older = await (await x.server.get(restoredAt)).text();
+  assert.doesNotMatch(older, /It can sign in again/, "PD36_FLOW the first restore's receipt stays superseded after a second restore");
+  assert.match(older, /The account has changed since then\./);
+  assert.deepEqual(writes(x), [["delete", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON], ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, IDS[0]], ["delete", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON], ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, IDS[1]]], "PD36_FLOW as the session's person");
 });
 
 test("PD36_REFUSE no tick, a bad deletion id, a stale form and the store's refusals change nothing and say why", async (t) => {

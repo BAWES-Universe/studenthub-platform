@@ -40,7 +40,9 @@ type Done = keyof typeof DONE;
  * (restored since, or deleted again), the page says so and shows only the current state, never the old success.
  */
 function receipt(view: PersonDeletions, done: Done, deletionId: string): { kind: "done"; text: string } {
-  const record = view.deletions.find((d) => d.deletionId === deletionId);
+  // Only the latest deletion of this account can still be as an operation left it; an older one was followed by a later
+  // change even when it shows the same state (restored, then deleted and restored again).
+  const record = view.deletions[0]?.deletionId === deletionId ? view.deletions[0] : undefined;
   const live = view.deletions.find((d) => d.state === "live");
   if (done === "deleted" && record?.state === "live") return { kind: "done", text: `Deleted ${when(record.deletedAt)}. It cannot sign in and companies do not see it. Its pay, work and documents are kept.` };
   if (done === "restored" && record?.state === "restored" && !live && !view.pausedOtherwise) return { kind: "done", text: `Restored ${when(record.restoredAt!)}. It can sign in again, and its access is given back where it still can be.` };
