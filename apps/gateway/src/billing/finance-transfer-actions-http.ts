@@ -9,20 +9,20 @@ import { FINANCE_TRANSFER_ACTION_LABEL, FINANCE_TRANSFERS_PATH } from "./finance
 
 /**
  * A-18 transfer actions (legacy staff and admin `TransferController` lock, cancel, payment sent, payment received,
- * unlock, and back to locked). POST /finance/transfers/<id>/actions with `action` and `from`, the status the page
- * showed, as a form or JSON. A form gets a 303 back to the transfer. The store decides access again on the writing
+ * unlock, and back to locked). POST /finance/transfers/<id>/actions with `action` and `version`, the transfer's version
+ * the page showed, as a form or JSON. A form gets a 303 back to the transfer. The store decides access again on the writing
  * transaction; a transfer that isn't the viewer's, or that they may not take this step on, reads as not found.
  * A transfer that moved since the page was shown refuses and writes nothing, so a form sent twice takes one step.
  * Posts must come from the gateway origin.
  */
-const STATUSES: ReadonlySet<string> = new Set(["draft", "locked", "payment_sent", "distributing", "complete", "cancelled"]);
+const VERSION = /^(0|[1-9][0-9]{0,8})$/u;
 const ACTIONS: ReadonlySet<string> = new Set(Object.keys(FINANCE_TRANSFER_ACTION_LABEL));
 const ACTIONS_PATH = /^\/finance\/transfers\/([^/]+)\/actions$/;
 
 export interface FinanceTransferActionsHttp {
   readonly origin: string | undefined;
   viewer(sessionId: string | undefined): Promise<string | undefined>;
-  run(viewer: string, transferId: string, action: FinanceTransferAction, from: string): Promise<FinanceTransferActionResult>;
+  run(viewer: string, transferId: string, action: FinanceTransferAction, version: number): Promise<FinanceTransferActionResult>;
 }
 export function createFinanceTransferActionsHttp(ports: { sessions: Pick<SessionStore, "get">; origin: string | undefined;
   run: FinanceTransferActionsHttp["run"] }): FinanceTransferActionsHttp {
@@ -69,10 +69,10 @@ export async function handleFinanceTransferActions(req: IncomingMessage, res: Se
     const id = transferIdOf(match[1]!);
     if (id === undefined) { req.resume(); return notFound(req, res); }
     const back = `${FINANCE_TRANSFERS_PATH}/${encodeURIComponent(id)}`;
-    const form = fieldsOf(await body(req), req.headers["content-type"], ["action", "from"] as const);
-    if (!form || !ACTIONS.has(form.action) || !STATUSES.has(form.from))
+    const form = fieldsOf(await body(req), req.headers["content-type"], ["action", "version"] as const);
+    if (!form || !ACTIONS.has(form.action) || !VERSION.test(form.version))
       return reply(req, res, 400, { error: "invalid_request" }, "Open the transfer first", "Open the transfer and choose the action there.", back);
-    const result = await service.run(viewer, id, form.action as FinanceTransferAction, form.from);
+    const result = await service.run(viewer, id, form.action as FinanceTransferAction, Number(form.version));
     if (result.kind === "changed") {
       if (wantsHtml(req.headers.accept) || req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded")) {
         res.writeHead(303, { location: back, "cache-control": "no-store" }); res.end(); return true;
@@ -86,7 +86,7 @@ export async function handleFinanceTransferActions(req: IncomingMessage, res: Se
       case "unassigned_people": {
         const count = result.personIds?.length ?? 0;
         return reply(req, res, 409, { error: "unassigned_people", personIds: result.personIds ?? [] }, "Some people have left",
-          `${count} ${count === 1 ? "person on this transfer no longer works" : "people on this transfer no longer work"} for this company, so it wasn't locked. Cancel this transfer and generate a new one without them.`, back);
+          `${count} ${count === 1 ? "person on this transfer no longer works" : "people on this transfer no longer work"} for this company or its sub-companies, so it wasn't locked. Keep this draft: if they still work here, record their assignment again and lock it; if they have left, their lines need removing first, which comes with line adjustments. Don't cancel it, as a cancelled transfer keeps its lines and their hours can't be generated again.`, back);
       }
     }
   } catch {

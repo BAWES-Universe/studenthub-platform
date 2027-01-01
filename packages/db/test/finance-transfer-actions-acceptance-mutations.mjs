@@ -22,10 +22,10 @@ const mutations = [
   ["count only the company's own stores, not its sub-companies'", "TRANSFER_ACTIONS_JOURNEY", store, "\n           UNION SELECT o.id FROM organizations o JOIN tree ON o.parent_org_id = tree.id)", ")"],
   ["count an ended assignment as working there", "TRANSFER_ACTIONS_LEFT", store, " AND (a.end_date IS NULL OR a.end_date >= today.d)", ""],
   ["count an assignment at another company", "TRANSFER_ACTIONS_LEFT", store, " AND s.org_id IN (SELECT id FROM tree)", ""],
-  ["act although the transfer moved since the page", "TRANSFER_ACTIONS_JOURNEY", store, "if (result.change.from !== from)\n                        throw STALE;", ""],
-  ["call a resent form not possible rather than changed", "TRANSFER_ACTIONS_JOURNEY", store, 'shown !== undefined && shown !== from ? "stale" : "invalid_transition"', '"invalid_transition"'],
+  ["act although the transfer moved since the page", "TRANSFER_ACTIONS_JOURNEY", store, 'if (now !== version)\n                return { kind: "refused", code: "stale" };', ""],
+  ["take the version the page showed as any version", "TRANSFER_ACTIONS_JOURNEY", store, "if (now !== version)", "if (now < 0)"],
   ["offer actions the viewer may not take", "TRANSFER_ACTIONS_JOURNEY", store, "if (await this.policy.authorize(client, actor, transfer, action))", "if (true)"],
-  ["offer a form without the status it showed", "TRANSFER_ACTIONS_JOURNEY", page, '<input type="hidden" name="from" value="${esc(status)}">', ""],
+  ["offer a form without the version it showed", "TRANSFER_ACTIONS_JOURNEY", page, '<input type="hidden" name="version" value="${version}">', ""],
   ["accept a cross-site post", "TRANSFER_ACTIONS_ACCESS", http, "if (!service.origin || !sameOrigin(req, service.origin))", "if (false)"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",

@@ -36,6 +36,7 @@ async function snapshot(): Promise<Record<Table, string>> {
   }
   return out;
 }
+const currentVersion = async (id: string) => (await pool.query<{ version: number }>("SELECT version FROM pay_transfers WHERE id = $1", [id])).rows[0]?.version ?? 0;
 const status = async (id: string) => (await pool.query<{ status: string }>("SELECT status FROM pay_transfers WHERE id = $1", [id])).rows[0]!.status;
 const assign = (person: string, org: string, store: string, start: string, end: string | null) => pool.query(
   `INSERT INTO work_assignments(id,person_principal_id,org_id,store_id,contract_resolution,start_date,end_date,source,created_by)
@@ -98,54 +99,67 @@ async function gateway(t: TestContext) {
     const res = await fetch(`${base}/finance/transfers/${id}`, { headers: { accept: "text/html", cookie: `__Host-studenthub_session=${sessions[persona]}` } });
     return { status: res.status, html: await res.text() };
   };
-  const act = (persona: Persona | null, id: string, action: string, from: string, options: { origin?: string; accept?: string } = {}) => {
+  /** Posts an action with the version the page showed: the transfer's current one unless given. */
+  const act = async (persona: Persona | null, id: string, action: string, version?: number, options: { origin?: string; accept?: string } = {}) => {
+    const shown = String(version ?? await currentVersion(id));
     const { origin = ORIGIN, accept = "application/json" } = options;
-    return fetch(`${base}/finance/transfers/${id}/actions`, { method: "POST", redirect: "manual", body: new URLSearchParams({ action, from }).toString(),
+    return fetch(`${base}/finance/transfers/${id}/actions`, { method: "POST", redirect: "manual", body: new URLSearchParams({ action, version: shown }).toString(),
       headers: { accept, origin, "sec-fetch-site": origin === ORIGIN ? "same-origin" : "cross-site", "content-type": "application/x-www-form-urlencoded",
         ...(persona ? { cookie: `__Host-studenthub_session=${sessions[persona]}` } : {}) } });
   };
   return { page, act };
 }
-const offered = (html: string) => [...html.matchAll(/name="action" value="([a-z_]+)"><input type="hidden" name="from" value="([a-z_]+)"/g)].map((m) => `${m[1]}@${m[2]}`);
+/** The actions a page offers, each checked to carry the transfer's version as it stands. */
+const offered = async (page: { status: number; html: string }, id: string) => {
+  assert.equal(page.status, 200); assert.ok(page.html.includes("<h1>Transfer</h1>"), "the transfer page itself");
+  const now = await currentVersion(id);
+  return [...page.html.matchAll(/name="action" value="([a-z_]+)"><input type="hidden" name="version" value="([0-9]+)"/g)].map((m) => { assert.equal(Number(m[2]), now); return m[1]; });
+};
 
 test("TRANSFER_ACTIONS_JOURNEY Finance locks, marks sent, an administrator takes it back and unlocks, Finance locks again and marks it received", async (t) => {
   const x = await gateway(t);
   const id = ids.journey;
-  assert.deepEqual(offered((await x.page("finance", id)).html), ["lock@draft", "cancel@draft"]);
-  const locked = await x.act("finance", id, "lock", "draft", { accept: "text/html" });
+  assert.deepEqual(await offered(await x.page("finance", id), id), ["lock", "cancel"]);
+  const locked = await x.act("finance", id, "lock", undefined, { accept: "text/html" });
   assert.equal(locked.status, 303); assert.equal(locked.headers.get("location"), `/finance/transfers/${id}`);
   assert.equal(await status(id), "locked");
   const invoices = (await pool.query("SELECT org_id, total::text, status FROM transfer_invoice WHERE transfer_id = $1 AND NOT deleted ORDER BY org_id", [id])).rows;
   assert.deepEqual(invoices, [{ org_id: "P", total: "12.500", status: "unpaid" }, { org_id: "PK", total: "20.000", status: "unpaid" }], "lock issues one invoice per billed company");
-  assert.deepEqual(offered((await x.page("finance", id)).html), ["payment_sent@locked", "payment_received@locked"], "Finance without the admin role is not offered unlock");
-  assert.deepEqual(offered((await x.page("financeAdmin", id)).html), ["payment_sent@locked", "payment_received@locked", "admin_unlock@locked"]);
-  assert.equal((await x.act("finance", id, "payment_sent", "locked")).status, 303);
+  assert.deepEqual(await offered(await x.page("finance", id), id), ["payment_sent", "payment_received"], "Finance without the admin role is not offered unlock");
+  assert.deepEqual(await offered(await x.page("financeAdmin", id), id), ["payment_sent", "payment_received", "admin_unlock"]);
+  const lockedAt = await currentVersion(id);
+  assert.equal((await x.act("finance", id, "payment_sent", undefined)).status, 303);
   assert.equal(await status(id), "payment_sent");
 
   // The same form sent again, and an administrator step by Finance alone, change nothing.
   const before = await snapshot();
   // Payment received is possible from "sent" too, but the page showed "locked": it refuses as stale rather than act.
-  const moved = await x.act("finance", id, "payment_received", "locked");
+  const moved = await x.act("finance", id, "payment_received", lockedAt);
   assert.equal(moved.status, 409); assert.deepEqual(await moved.json(), { error: "stale" });
-  const again = await x.act("finance", id, "payment_sent", "locked");
+  const again = await x.act("finance", id, "payment_sent", lockedAt);
   assert.equal(again.status, 409); assert.deepEqual(await again.json(), { error: "stale" });
-  assert.equal((await x.act("finance", id, "admin_revert", "payment_sent")).status, 404);
+  assert.equal((await x.act("finance", id, "admin_revert", undefined)).status, 404);
   // Finance with the admin role on the company itself, not on StudentHub, is not an administrator here.
-  assert.deepEqual(offered((await x.page("admin", id)).html), ["payment_received@payment_sent"]);
-  assert.equal((await x.act("admin", id, "admin_unlock", "payment_sent")).status, 404);
+  assert.deepEqual(await offered(await x.page("admin", id), id), ["payment_received"]);
+  assert.equal((await x.act("admin", id, "admin_unlock", undefined)).status, 404);
   assert.deepEqual(await snapshot(), before);
 
-  assert.deepEqual(offered((await x.page("financeAdmin", id)).html), ["payment_received@payment_sent", "admin_unlock@payment_sent", "admin_revert@payment_sent"]);
-  assert.equal((await x.act("financeAdmin", id, "admin_revert", "payment_sent")).status, 303);
+  assert.deepEqual(await offered(await x.page("financeAdmin", id), id), ["payment_received", "admin_unlock", "admin_revert"]);
+  assert.equal((await x.act("financeAdmin", id, "admin_revert", undefined)).status, 303);
   assert.equal(await status(id), "locked");
-  assert.equal((await x.act("financeAdmin", id, "admin_unlock", "locked")).status, 303);
+  // Back at "locked", but not the locked the first page showed: its form is still stale and writes nothing.
+  const roundTrip = await snapshot();
+  const old = await x.act("finance", id, "payment_sent", lockedAt);
+  assert.equal(old.status, 409); assert.deepEqual(await old.json(), { error: "stale" });
+  assert.deepEqual(await snapshot(), roundTrip);
+  assert.equal((await x.act("financeAdmin", id, "admin_unlock", undefined)).status, 303);
   assert.equal(await status(id), "draft");
-  assert.equal((await x.act("finance", id, "lock", "draft")).status, 303);
+  assert.equal((await x.act("finance", id, "lock", undefined)).status, 303);
   assert.deepEqual((await pool.query("SELECT count(*)::int AS n FROM transfer_invoice WHERE transfer_id = $1 AND NOT deleted", [id])).rows, [{ n: 2 }], "a relock with unchanged lines reuses its invoices");
-  assert.equal((await x.act("finance", id, "payment_received", "locked")).status, 303);
+  assert.equal((await x.act("finance", id, "payment_received", undefined)).status, 303);
   assert.equal(await status(id), "distributing");
   assert.deepEqual((await pool.query("SELECT DISTINCT status FROM transfer_invoice WHERE transfer_id = $1 AND NOT deleted", [id])).rows, [{ status: "paid" }]);
-  assert.deepEqual(offered((await x.page("financeAdmin", id)).html), [], "nothing is offered while salaries are paid out");
+  assert.deepEqual(await offered(await x.page("financeAdmin", id), id), [], "nothing is offered while salaries are paid out");
   assert.deepEqual((await pool.query("SELECT actor_id, action, from_status, to_status FROM pay_transfer_lifecycle_history WHERE transfer_id = $1 ORDER BY id", [id])).rows.map((r) => `${r.actor_id}:${r.action}:${r.from_status}>${r.to_status}`),
     ["fin:lock:draft>locked", "fin:payment_sent:locked>payment_sent", "finadm:admin_revert:payment_sent>locked", "finadm:admin_unlock:locked>draft",
       "fin:lock:draft>locked", "fin:payment_received:locked>distributing"]);
@@ -155,26 +169,26 @@ test("TRANSFER_ACTIONS_LEFT a transfer with someone who no longer works for the 
   const x = await gateway(t);
   const id = ids.left;
   const before = await snapshot();
-  const refused = await x.act("finance", id, "lock", "draft");
+  const refused = await x.act("finance", id, "lock", undefined);
   assert.equal(refused.status, 409); assert.deepEqual(await refused.json(), { error: "unassigned_people", personIds: ["omar"] });
-  const html = await (await x.act("finance", id, "lock", "draft", { accept: "text/html" })).text();
+  const html = await (await x.act("finance", id, "lock", undefined, { accept: "text/html" })).text();
   assert.ok(html.includes("1 person on this transfer no longer works for this company"), html);
   assert.deepEqual(await snapshot(), before, "a refused lock writes nothing");
   // Back at Sultan Co today, Omar's transfer locks.
   await pool.query("UPDATE work_assignments SET end_date = (now() AT TIME ZONE 'Asia/Kuwait')::date - 1 WHERE person_principal_id = 'omar' AND org_id = 'X'");
   await assign("omar", "P", stores.avenues, new Date().toISOString().slice(0, 10), null);
-  assert.equal((await x.act("finance", id, "lock", "draft")).status, 303);
+  assert.equal((await x.act("finance", id, "lock", undefined)).status, 303);
   assert.equal(await status(id), "locked");
 });
 
 test("TRANSFER_ACTIONS_CANCEL Finance cancels a draft, and a cancelled transfer offers and takes nothing more", async (t) => {
   const x = await gateway(t);
   const id = ids.cancel;
-  assert.equal((await x.act("finance", id, "cancel", "draft")).status, 303);
+  assert.equal((await x.act("finance", id, "cancel", undefined)).status, 303);
   assert.equal(await status(id), "cancelled");
-  assert.deepEqual(offered((await x.page("financeAdmin", id)).html), []);
+  assert.deepEqual(await offered(await x.page("financeAdmin", id), id), []);
   const before = await snapshot();
-  const refused = await x.act("finance", id, "lock", "cancelled");
+  const refused = await x.act("finance", id, "lock", undefined);
   assert.equal(refused.status, 409); assert.deepEqual(await refused.json(), { error: "invalid_transition" });
   assert.deepEqual(await snapshot(), before);
 });
@@ -183,16 +197,16 @@ test("TRANSFER_ACTIONS_ACCESS a company's own finance, an outside company, a str
   const x = await gateway(t);
   const before = await snapshot();
   for (const [persona, id, expected] of [["companyFinance", ids.outside, 404], ["finance", ids.outside, 404], ["financeAdmin", ids.outside, 404]] as const)
-    assert.equal((await x.act(persona, id, "lock", "draft")).status, expected, `${persona}`);
+    assert.equal((await x.act(persona, id, "lock", undefined)).status, expected, `${persona}`);
   const draft = randomUUID();
   await pool.query("INSERT INTO pay_transfers(id,company_id,period_start,period_end,currency_code) VALUES($1,'P','2026-12-01','2026-12-31','KWD')", [draft]);
   const seeded = await snapshot();
-  assert.equal((await x.act("companyFinance", draft, "cancel", "draft")).status, 404);
-  assert.equal((await x.act("unknown", draft, "cancel", "draft")).status, 401);
-  assert.equal((await x.act(null, draft, "cancel", "draft")).status, 401);
-  assert.equal((await x.act("finance", draft, "cancel", "draft", { origin: "https://evil.example" })).status, 403);
-  assert.equal((await x.act("finance", randomUUID(), "cancel", "draft")).status, 404);
-  assert.deepEqual(offered((await x.page("finance", ids.outside)).html), []);
+  assert.equal((await x.act("companyFinance", draft, "cancel", undefined)).status, 404);
+  assert.equal((await x.act("unknown", draft, "cancel", undefined)).status, 401);
+  assert.equal((await x.act(null, draft, "cancel", undefined)).status, 401);
+  assert.equal((await x.act("finance", draft, "cancel", undefined, { origin: "https://evil.example" })).status, 403);
+  assert.equal((await x.act("finance", randomUUID(), "cancel", undefined)).status, 404);
+  assert.equal((await x.page("finance", ids.outside)).status, 404, "an outside company's transfer reads as missing, so no form");
   assert.equal((await x.page("companyFinance", draft)).status, 404);
   assert.deepEqual(await snapshot(), seeded);
   assert.notDeepEqual(before, seeded);

@@ -51,10 +51,10 @@ export interface FinanceTransfersHttp {
   /** One earlier transfer; null when missing or not the viewer's; undefined when not wired. */
   earlierTransfer(viewer: string, legacyTransferId: string): Promise<FinanceLegacyTransferDetail | null | undefined>;
   /** A-18: the actions the viewer may take on the transfer now, as its page offers them; null when none can be decided; undefined when not wired. */
-  actions(viewer: string, transferId: string): Promise<{ readonly status: string; readonly actions: readonly FinanceTransferAction[] } | null | undefined>;
+  actions(viewer: string, transferId: string): Promise<{ readonly status: string; readonly version: number; readonly actions: readonly FinanceTransferAction[] } | null | undefined>;
 }
 /** The A-18 actions store's read of what the viewer may do now; the store decides again on the writing transaction. */
-export interface FinanceTransferActionReads { available(principalId: string, transferId: string): Promise<{ readonly status: string; readonly actions: readonly FinanceTransferAction[] } | null> }
+export interface FinanceTransferActionReads { available(principalId: string, transferId: string): Promise<{ readonly status: string; readonly version: number; readonly actions: readonly FinanceTransferAction[] } | null> }
 /** The A-19 store's read the bank files page uses; the store itself decides access again. */
 export interface BankFileManifestReads { summaries(principalId: string, transferId: string, after?: string): Promise<BankFileManifestSummaryPage | null> }
 
@@ -169,23 +169,25 @@ function listHtml(result: FinanceTransferPage, status: CompanyTransferStatus | u
     : "<p>No transfers here.</p>"}${nav ? `<p>${nav}</p>` : ""}<p><a href="${FINANCE_EARLIER_TRANSFERS_PATH}">Earlier transfers (from the old system)</a> · <a href="${BANK_RESULTS_PATH}">Bank result files</a></p></main>`;
 }
 
-function detailHtml(t: FinanceTransferDetail, actions?: { readonly status: string; readonly actions: readonly FinanceTransferAction[] } | null): string {
+function detailHtml(t: FinanceTransferDetail, actions?: { readonly status: string; readonly version: number; readonly actions: readonly FinanceTransferAction[] } | null): string {
   const rows = t.lines.map((l) => `<tr id="line-${esc(l.lineId)}"><td>${esc(l.personName)}</td><td>${esc(l.storeName)}</td><td>${esc(t.currencyCode)} ${esc(l.candidateTotal)}</td>`
     + `<td>${esc(t.currencyCode)} ${esc(l.companyTotal)}</td><td>${l.paid ? "Paid" : "Not paid yet"}</td></tr>`).join("");
   return `<main><h1>Transfer</h1><p>${esc(t.companyName)}, ${esc(longDate(t.periodStart))} to ${esc(longDate(t.periodEnd))}. ${esc(transferStatus(t.status, t.paymentReceivedOn))}.</p>`
     + `<p>Billed to the company: ${esc(t.currencyCode)} ${esc(t.companyTotal)}. Salaries for ${t.personCount} ${t.personCount === 1 ? "person" : "people"}: ${esc(t.currencyCode)} ${esc(t.candidateTotal)}. `
     + `Paid so far: ${esc(t.currencyCode)} ${esc(t.paidTotal)}, ${t.paidCount} of ${t.lineCount} ${t.lineCount === 1 ? "line" : "lines"}.</p>`
     + (t.lines.length ? `<table><thead><tr><th>Person</th><th>Store</th><th>Salary</th><th>Billed</th><th>Paid</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>This transfer has no lines yet.</p>")
-    + (actions ? transferActionForms(t.transferId, actions.status, actions.actions) : "")
+    // The actions are read apart from the transfer: when the status moved in between, no form is offered for a status the page doesn't show.
+    + (!actions ? "" : actions.status === t.status ? transferActionForms(t.transferId, actions.version, actions.actions)
+      : `<p>This transfer changed while the page was loading. <a href="${esc(detailHref(t.transferId))}">Reload it</a> to see what you can do.</p>`)
     + `<p><a href="${esc(`${BANK_RESULTS_PATH}/transfers/${encodeURIComponent(t.transferId)}`)}">Bank payments for this transfer</a></p>`
     + `<p><a href="${FINANCE_TRANSFERS_PATH}">All transfers</a></p></main>`;
 }
 
 /** The forms the transfer page shows for the actions the viewer may take now; empty when none. */
-export function transferActionForms(transferId: string, status: string, actions: readonly FinanceTransferAction[]): string {
+export function transferActionForms(transferId: string, version: number, actions: readonly FinanceTransferAction[]): string {
   if (!actions.length) return "";
   return `<section><h2>Actions</h2>${actions.map((action) => `<form method="post" action="${esc(transferActionsHref(transferId))}">`
-    + `<input type="hidden" name="action" value="${esc(action)}"><input type="hidden" name="from" value="${esc(status)}">`
+    + `<input type="hidden" name="action" value="${esc(action)}"><input type="hidden" name="version" value="${version}">`
     + `<button>${esc(FINANCE_TRANSFER_ACTION_LABEL[action])}</button></form>`).join("")}</section>`;
 }
 

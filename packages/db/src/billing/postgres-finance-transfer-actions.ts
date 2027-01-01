@@ -1,5 +1,5 @@
 import type pg from "pg";
-import { PostgresTransferLifecycleStore, PostgresTransferLifecycleTransaction, type PayLifecycleAction, type PayLifecycleActor,
+import { PostgresTransferLifecycleTransaction, type PayLifecycleAction, type PayLifecycleActor,
   type PayLifecycleEffects, type PayLifecyclePolicy, type PayLifecycleStatus } from "../payroll/postgres-transfer-lifecycle-store.js";
 import { companyGrantDecided, type BankResultFileGate, type CompanyGrantDecision } from "./postgres-bank-result-store.js";
 
@@ -58,48 +58,50 @@ export interface FinanceTransferLifecycle {
   target(status: PayLifecycleStatus, action: PayLifecycleAction): PayLifecycleStatus | undefined;
 }
 
-const STALE = Symbol("finance_transfer_action_stale");
-
 export class PostgresFinanceTransferActions {
-  private readonly store: PostgresTransferLifecycleStore;
-  constructor(private readonly pool: pg.Pool, private readonly policy: PayLifecyclePolicy, effects: PayLifecycleEffects,
-    private readonly lifecycle: FinanceTransferLifecycle) {
-    this.store = new PostgresTransferLifecycleStore(pool, policy, effects);
-  }
+  constructor(private readonly pool: pg.Pool, private readonly policy: PayLifecyclePolicy, private readonly effects: PayLifecycleEffects,
+    private readonly lifecycle: FinanceTransferLifecycle) {}
 
-  /** Runs one action. `from` is the status the page showed: a transfer that has moved since refuses as stale and
-   * writes nothing, so a form sent twice, or after someone else acted, never takes a second step. */
-  async run(actorId: string, transferId: string, action: string, from: string): Promise<FinanceTransferActionResult> {
-    if (!isFinanceAction(action)) return { kind: "refused", code: "invalid_transition" };
-    try {
-      return await this.store.transaction(async (tx) => {
-        const result = await this.lifecycle.transition(tx, { principalId: actorId, actingAs: false }, transferId, action);
-        if (result.kind === "changed") {
-          if (result.change.from !== from) throw STALE;
-          return { kind: "changed", from: result.change.from, to: result.change.to } as const;
-        }
-        if (result.code === "invalid_transition") {
-          // Authorized, but not from this status: stale when the page showed another one.
-          const shown = (await tx.lockTransfer(transferId))?.status;
-          return { kind: "refused", code: shown !== undefined && shown !== from ? "stale" : "invalid_transition" } as const;
-        }
-        if (result.code === "unassigned_people") return { kind: "refused", code: "unassigned_people", personIds: result.personIds ?? [] } as const;
-        return { kind: "refused", code: "not_found" } as const;
-      });
-    } catch (error) {
-      if (error === STALE) return { kind: "refused", code: "stale" };
-      throw error;
-    }
-  }
-
-  /** The actions the viewer may take on the transfer now, decided as `run` decides them, on a rolled-back transaction;
-   * null when the viewer may take none because the transfer is not theirs or not there. */
-  async available(actorId: string, transferId: string): Promise<{ readonly status: PayLifecycleStatus; readonly actions: readonly FinanceTransferAction[] } | null> {
+  async #transaction<T>(work: (client: pg.PoolClient, tx: PostgresTransferLifecycleTransaction) => Promise<T>): Promise<T> {
     const client = await this.pool.connect(); let broken = false;
     try {
       await client.query("BEGIN");
-      const row = (await client.query<{ company_id: string; status: PayLifecycleStatus; deleted: boolean }>(
-        "SELECT company_id, status, deleted FROM pay_transfers WHERE id = $1", [transferId])).rows[0];
+      const result = await work(client, new PostgresTransferLifecycleTransaction(client, this.policy, this.effects));
+      await client.query("COMMIT"); return result;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch { broken = true; }
+      throw error;
+    } finally { client.release(broken); }
+  }
+
+  /** Runs one action. `version` is the transfer's version the page showed: every transition bumps it, so a transfer that
+   * has moved since, even round to the same status (sent, then back to locked), refuses as stale and nothing is written.
+   * A form sent twice, or after someone else acted, never takes a second step. The version is compared under the
+   * transfer's lock, after access is decided, so a stranger's transfer still reads as not found. */
+  async run(actorId: string, transferId: string, action: string, version: number): Promise<FinanceTransferActionResult> {
+    if (!isFinanceAction(action) || !Number.isSafeInteger(version) || version < 0) return { kind: "refused", code: "invalid_transition" };
+    const actor = { principalId: actorId, actingAs: false };
+    return this.#transaction(async (client, tx): Promise<FinanceTransferActionResult> => {
+      const transfer = await tx.lockTransfer(transferId);
+      if (!transfer || transfer.deleted || !await tx.authorize(actor, transfer, action)) return { kind: "refused", code: "not_found" };
+      const now = (await client.query<{ version: number }>("SELECT version FROM pay_transfers WHERE id = $1", [transferId])).rows[0]!.version;
+      if (now !== version) return { kind: "refused", code: "stale" };
+      const result = await this.lifecycle.transition(tx, actor, transferId, action);
+      if (result.kind === "changed") return { kind: "changed", from: result.change.from, to: result.change.to };
+      if (result.code === "invalid_transition") return { kind: "refused", code: "invalid_transition" };
+      if (result.code === "unassigned_people") return { kind: "refused", code: "unassigned_people", personIds: result.personIds ?? [] };
+      return { kind: "refused", code: "not_found" };
+    });
+  }
+
+  /** The actions the viewer may take on the transfer now, with the status and version they are offered at, decided as
+   * `run` decides them, on a rolled-back transaction; null when the transfer is not theirs or not there. */
+  async available(actorId: string, transferId: string): Promise<{ readonly status: PayLifecycleStatus; readonly version: number; readonly actions: readonly FinanceTransferAction[] } | null> {
+    const client = await this.pool.connect(); let broken = false;
+    try {
+      await client.query("BEGIN");
+      const row = (await client.query<{ company_id: string; status: PayLifecycleStatus; deleted: boolean; version: number }>(
+        "SELECT company_id, status, deleted, version FROM pay_transfers WHERE id = $1", [transferId])).rows[0];
       if (!row || row.deleted) return null;
       const transfer = { id: transferId, companyId: row.company_id, status: row.status, deleted: row.deleted };
       const actor = { principalId: actorId, actingAs: false };
@@ -108,7 +110,7 @@ export class PostgresFinanceTransferActions {
         if (this.lifecycle.target(row.status, action) === undefined) continue;
         if (await this.policy.authorize(client, actor, transfer, action)) actions.push(action);
       }
-      return { status: row.status, actions };
+      return { status: row.status, version: row.version, actions };
     } finally {
       try { await client.query("ROLLBACK"); } catch { broken = true; }
       client.release(broken);

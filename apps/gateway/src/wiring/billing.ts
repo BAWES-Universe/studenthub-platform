@@ -82,7 +82,7 @@ export function wireBilling(settings: WiringSettings, access: Access, env: Reado
         legacy: new PostgresFinanceLegacyTransferReads(pool, fileGate, voidDecision),
         actions: transferActions }),
       financeTransferActions: createFinanceTransferActionsHttp({ sessions: access.loginStore.sessions, origin,
-        run: (viewer, id, action, from) => transferActions.run(viewer, id, action, from) }),
+        run: (viewer, id, action, version) => transferActions.run(viewer, id, action, version) }),
       // A-19 writes through the same store, which decides access again and renders with the canonical approved formats
       // only (none yet, so every facts freeze and download holds). The debit account is the deploy's secret alone.
       financeBankFileWrites: createFinanceBankFileWritesHttp({ sessions: access.loginStore.sessions, store: bankFiles, origin,
