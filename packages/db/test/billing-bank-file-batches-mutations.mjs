@@ -117,7 +117,8 @@ const mutations = [
   // Frozen facts. The payee lock (0704) keeps a concurrent edit to bank details from turning a freeze into an error
   // instead of a result; it is a timing rule with no deterministic test, so it has no mutant.
   ["freeze facts in a format that is not approved", "BANK_FILE_FACTS", store,
-    "if (!this.#formats.some((f) => f.id === chosen.formatId && f.version === chosen.formatVersion))", "if (false)"],
+    "const format = this.#formats.find((f) => f.id === chosen.formatId && f.version === chosen.formatVersion);",
+    "const format = this.#formats.find((f) => f.id === chosen.formatId && f.version === chosen.formatVersion) ?? { id: chosen.formatId, version: chosen.formatVersion };"],
   ["replay a facts command with another date", "BANK_FILE_FACTS", store, " && replay.effective_date === chosen.effectiveDate", ""],
   ["take a freeze's command id as facts", "BANK_FILE_FACTS", store,
     "\n                || (await client.query(\"SELECT 1 FROM pay_bank_file_payee_freezes WHERE command_id = $1\", [commandId])).rowCount) {", ") {"],
