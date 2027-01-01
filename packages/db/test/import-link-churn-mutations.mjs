@@ -146,8 +146,8 @@ const mutations = [
     [["digest: digestOf({ ...l.line, settled })", "digest: digestOf({ ...l.line, personId: null, settled })"]]],
   // The link read sees an unlink.
   ["an unlinked candidate still resolves to its last principal", REFS, J("PAYHISTORY", "UNLINK"), candidates,
-    [["FROM legacy_account_links\n  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id",
-      "FROM (SELECT legacy_candidate_id, principal_id FROM legacy_account_links UNION SELECT legacy_candidate_id, principal_id FROM legacy_account_link_events WHERE kind = 'unlinked') x\n  WHERE legacy_candidate_id = ANY($1::text[]) ORDER BY legacy_candidate_id"]]],
+    [["FROM legacy_account_links l WHERE l.legacy_candidate_id = ANY($1::text[])\n  UNION ALL",
+      "FROM (SELECT legacy_candidate_id, principal_id FROM legacy_account_links UNION SELECT legacy_candidate_id, principal_id FROM legacy_account_link_events WHERE kind = 'unlinked') l WHERE l.legacy_candidate_id = ANY($1::text[])\n  UNION ALL"]]],
   // candidatework rechecks each row's person link FOR SHARE in the transaction that commits it (placements, sessions,
   // decisions), before a held row counts as unchanged, and a linkChanged refusal never completes the run.
   ["the candidatework placement write does not recheck the link", FIRST, J("CANDIDATEWORK", "MIDRUN"), workStore,

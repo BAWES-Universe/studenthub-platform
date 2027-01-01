@@ -110,6 +110,7 @@ import { createHash, createHmac } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
+import { HELD_PEOPLE_FOR_SHARE_SQL } from "@studenthub/db/import";
 import { activateLegacyAccess, importLegacyAccess, readAccessPolicy, recordAccessDecision, type DecisionRequest, type RecordOutcome } from "@studenthub/db/import";
 import { CIVIL_KEY_CHECK, civilKeyOpens, linkReportCounts, readLinkReport, type LinkReport, ownerReportCounts, readOwnerReport, type OwnerReport, PostgresCatalogueImportStore, ContactPromotionError, PostgresContactPromotion, type ContactPromotionResult, PostgresContactImportStore, PostgresOrganizationImportStore, PostgresPersonContactImportStore, PostgresPersonSnapshotImportStore, PostgresStoreImportStore, PostgresLegacyPayHistoryStore, personContactDigest } from "@studenthub/db/import";
 import { CivilIdVault, PROFILE_PARITY_REVISION } from "@studenthub/profile";
@@ -891,14 +892,15 @@ export const STAFF_WORK_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrati
   AND to_regclass('public.work_staff_hours_per_day') IS NOT NULL AND to_regprocedure('principal_email_key(text)') IS NOT NULL AS ready`;
 /** The migrations `candidatework` needs: stores, account links, the work tables with import digests, and the id maps. */
 export const M5_CANDIDATE_REQUIRED_MIGRATIONS = ["0202_organization_stores", "0215_legacy_account_links", "0500_work_assignments", "0501_work_sessions",
-  "0502_work_decisions", "0504_work_legacy_import", "0650_legacy_id_maps"] as const;
+  "0502_work_decisions", "0504_work_legacy_import", "0650_legacy_id_maps", "0422_legacy_held_people"] as const;
 export const CANDIDATE_WORK_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${M5_CANDIDATE_REQUIRED_MIGRATIONS.length}
-  AND to_regclass('public.legacy_id_maps') IS NOT NULL AND to_regclass('public.legacy_account_links') IS NOT NULL AS ready`;
-export const M5_PAY_REQUIRED_MIGRATIONS = ["0202_organization_stores", "0215_legacy_account_links", "0650_legacy_id_maps", "0664_legacy_pay_history"] as const;
+  AND to_regclass('public.legacy_id_maps') IS NOT NULL AND to_regclass('public.legacy_account_links') IS NOT NULL
+  AND to_regclass('public.legacy_held_people') IS NOT NULL AS ready`;
+export const M5_PAY_REQUIRED_MIGRATIONS = ["0202_organization_stores", "0215_legacy_account_links", "0650_legacy_id_maps", "0664_legacy_pay_history", "0422_legacy_held_people"] as const;
 export const PAY_HISTORY_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${M5_PAY_REQUIRED_MIGRATIONS.length}
   AND to_regclass('public.legacy_pay_history_transfers') IS NOT NULL AND to_regclass('public.legacy_pay_history_lines') IS NOT NULL
   AND to_regclass('public.legacy_pay_history_children') IS NOT NULL AND to_regclass('public.legacy_id_maps') IS NOT NULL
-  AND to_regclass('public.legacy_account_links') IS NOT NULL AS ready`;
+  AND to_regclass('public.legacy_account_links') IS NOT NULL AND to_regclass('public.legacy_held_people') IS NOT NULL AS ready`;
 /**
  * The migrations `recruit` needs: the recruit tables and their import keys (0450 to 0468), checklist
  * ticks (0710) and stories (0711), the id maps (0650) and the address key the staff rule uses (0658).
@@ -907,10 +909,11 @@ export const RECRUIT_REQUIRED_MIGRATIONS = ["0450_recruit_requests", "0451_recru
   "0454_recruit_employer_document_views", "0455_recruit_interviews", "0456_recruit_jobs", "0457_recruit_fulltimers", "0458_recruit_request_applications",
   "0459_recruit_import_fulltimers", "0460_recruit_import_keys", "0461_recruit_import_requests", "0462_recruit_imported_history", "0463_recruit_import_suggestions",
   "0464_recruit_import_invitations", "0465_recruit_import_applications", "0466_recruit_import_interviews", "0467_recruit_import_jobs", "0468_recruit_import_checklist",
-  "0650_legacy_id_maps", "0658_principal_email_ascii_key", "0710_recruit_import_checklist_ticks", "0711_recruit_import_stories"] as const;
+  "0650_legacy_id_maps", "0658_principal_email_ascii_key", "0710_recruit_import_checklist_ticks", "0711_recruit_import_stories", "0215_legacy_account_links", "0422_legacy_held_people"] as const;
 export const RECRUIT_READY_SQL = `SELECT (SELECT count(*) FROM schema_migrations WHERE version = ANY($1::text[])) = ${RECRUIT_REQUIRED_MIGRATIONS.length}
   AND to_regclass('public.legacy_id_maps') IS NOT NULL AND to_regclass('public.recruit_legacy_stories') IS NOT NULL
-  AND to_regclass('public.recruit_legacy_checklist_ticks') IS NOT NULL AND to_regprocedure('principal_email_key(text)') IS NOT NULL AS ready`;
+  AND to_regclass('public.recruit_legacy_checklist_ticks') IS NOT NULL AND to_regprocedure('principal_email_key(text)') IS NOT NULL
+  AND to_regclass('public.legacy_held_people') IS NOT NULL AS ready`;
 /** The lookups `recruit` makes, each through one id map; ids in, ids out. */
 export interface RecruitMaps {
   companies(ids: readonly string[]): Promise<ReadonlyMap<string, string>>;
@@ -1292,6 +1295,12 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
           await client.query(sessionLimits);
           await client.query("BEGIN");
           const { rows } = await client.query<{ legacy_id: string; principal_id: string }>(APPLICATION_PERSON_MAP_SQL_FOR_SHARE, [[...ids]]);
+          // Candidates no link names may be held people (never signed in), locked in the same transaction.
+          const found = new Set(rows.map((r) => r.legacy_id));
+          const unlinked = [...ids].filter((id) => !found.has(id));
+          if (unlinked.length) {
+            for (const r of (await client.query<{ legacy_candidate_id: string; principal_id: string }>(HELD_PEOPLE_FOR_SHARE_SQL, [unlinked])).rows) rows.push({ legacy_id: r.legacy_candidate_id, principal_id: r.principal_id });
+          }
           // Locking a row gives the transaction its id; the same id later proves the same transaction.
           linkHoldXact = (await client.query<{ xact: string | null }>(LINK_HOLD_XACT_SQL)).rows[0]?.xact ?? null;
           linkHold = client;

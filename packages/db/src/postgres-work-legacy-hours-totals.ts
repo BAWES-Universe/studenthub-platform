@@ -8,15 +8,20 @@ import { databaseUrl } from "./connection.js";
  *
  * Only imported sessions count (`source = 'import'`), and not deleted ones. The seconds are the stored whole seconds
  * from start to end (`duration_seconds`); the month is the Kuwait month of the work date. The person reads back to the
- * legacy candidate only through `legacy_account_links`, and the store only through the M-4 store map
+ * legacy candidate only through `legacy_account_links`, else the held person no link names (`legacy_held_people`), and the store only through the M-4 store map
  * (`legacy_id_maps`, legacy table `store`). A store mapped from several legacy stores, or a person or store with no
  * mapping, reads as a null id, so it can never match a legacy key by chance.
  *
  * Read only, in one read-only snapshot; it writes nothing.
  */
 const TOTALS_SQL = `
-  WITH person AS (
-    SELECT principal_id, CASE WHEN count(*) = 1 THEN min(legacy_candidate_id) END AS legacy_id FROM legacy_account_links GROUP BY principal_id
+  WITH people AS (
+    SELECT principal_id, legacy_candidate_id FROM legacy_account_links
+    UNION
+    SELECT h.principal_id, h.legacy_candidate_id FROM legacy_held_people h
+    WHERE NOT EXISTS (SELECT 1 FROM legacy_account_links l WHERE l.legacy_candidate_id = h.legacy_candidate_id)
+  ), person AS (
+    SELECT principal_id, CASE WHEN count(*) = 1 THEN min(legacy_candidate_id) END AS legacy_id FROM people GROUP BY principal_id
   ), store AS (
     SELECT platform_id, CASE WHEN count(*) = 1 THEN min(legacy_id) END AS legacy_id FROM legacy_id_maps WHERE legacy_table = 'store' GROUP BY platform_id
   )
