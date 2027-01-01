@@ -79,6 +79,11 @@ test("PAYCONTRACT_HELD every rule holds the row with its code, and nothing is al
   const cases: [Record<string, unknown>, string, Record<string, unknown>[]?][] = [
     [contract("bad ref!", "HOURLY"), "bad_ref"],
     [contract("x", "OTHER"), "unknown_type"],
+    // Names every object inherits are not legacy types either.
+    [contract("x", "constructor"), "unknown_type"],
+    [contract("x", "toString"), "unknown_type"],
+    [contract("x", "__proto__"), "unknown_type"],
+    [contract("x", "HOURLY", { start_date: "2026-01-01 00:00:00.0000000" }), "bad_dates"],
     [contract("x", "HOURLY", { candidate_id: 99 }), "no_person"],
     [contract("x", "HOURLY", { company_id: 99 }), "no_company"],
     [contract("x", "HOURLY", { store_id: null }), "no_store"],
@@ -155,4 +160,17 @@ test("PAYCONTRACT_RECONCILE names missing, changed, vanished and held-but-stored
   const r = reconcileContracts(p, stored, new Set(["a", "b", "c", "h"]));
   assert.deepEqual(r, { missing: ["c"], changed: ["b"], vanished: ["gone"], heldButStored: ["h"], storeMatchesPlan: false });
   assert.equal(reconcileContracts(p, p.contracts.map(asStored), new Set(["a", "b", "c", "h"])).storeMatchesPlan, true);
+});
+
+test("PAYCONTRACT_FRACTIONS a MySQL datetime with up to 6 fractional digits plans: calendar dates for the window, stamps kept whole", () => {
+  const p = plan(sources({
+    contract: [contract("m", "HOURLY", { start_date: "2026-01-01 00:00:00.000000", end_date: "2027-03-31 23:59:59.5",
+      created_at: "2025-12-20 10:00:00.123456", updated_at: "2025-12-21T11:00:00.000000" })],
+    hourly_contract: [hourly("m")],
+  }));
+  assert.deepEqual(p.held, []);
+  const [c] = p.contracts;
+  assert.deepEqual([c!.startDate, c!.endDate, c!.createdAt, c!.updatedAt],
+    ["2026-01-01", "2027-03-31", "2025-12-20 10:00:00.123456", "2025-12-21 11:00:00.000000"]);
+  assert.equal(p.byType.hourly.activeToday, 1);
 });

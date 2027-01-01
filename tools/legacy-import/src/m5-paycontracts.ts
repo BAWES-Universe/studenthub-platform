@@ -164,8 +164,9 @@ export interface ContractPlan {
   readonly unexplained: number;
 }
 
-const DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]([0-9]{2}):([0-9]{2}):([0-9]{2}))?$/;
-/** The calendar date legacy recorded (MySQL datetime, Kuwait wall clock), or undefined when unreadable. */
+// MySQL JSON_OBJECT renders a DATETIME with up to 6 fractional digits (".000000"), so those are accepted.
+const DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,6})?)?$/;
+/** The calendar date legacy recorded (MySQL datetime, Kuwait wall clock, any fraction dropped), or undefined when unreadable. */
 function legacyDate(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const m = DATE.exec(value);
@@ -236,7 +237,7 @@ export function planPayContracts(sources: M5ContractSources, people: ContractPeo
   let autoGenerateIgnored = 0;
 
   for (const row of sources.contract) {
-    const model: PayModel | undefined = typeof row.type === "string" ? TYPE_TO_MODEL[row.type] : undefined;
+    const model: PayModel | undefined = typeof row.type === "string" && Object.hasOwn(TYPE_TO_MODEL, row.type) ? TYPE_TO_MODEL[row.type] : undefined;
     const bucket = byType[model ?? "unknown"];
     bucket.legacy++;
     if (flag(row.deleted) === false) bucket.notDeleted++;

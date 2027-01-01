@@ -15,11 +15,12 @@ if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required for the
 const built = (path) => new URL(`../../../dist/${path}`, import.meta.url);
 // @studenthub/db/import resolves to the db package's own build.
 const store = new URL("../dist/import/legacy-pay-contracts.js", import.meta.url);
+const links = new URL("../dist/postgres-legacy-link-store.js", import.meta.url);
 const planner = built("tools/legacy-import/src/m5-paycontracts.js");
 const cli = built("tools/legacy-import/src/m4-cli.js");
 const suiteUrl = built("packages/db/test/postgres-import-m5-paycontracts-dry-run.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["PAYCONTRACT_DRY_RUN", "PAYCONTRACT_LINK_CHANGED", "PAYCONTRACT_REFUSED"];
+const JOURNEYS = ["PAYCONTRACT_DRY_RUN", "PAYCONTRACT_LINK_CHANGED", "PAYCONTRACT_REFUSED", "PAYCONTRACT_FIRST_LINK", "PAYCONTRACT_LINK_WAITS", "PAYCONTRACT_FRACTIONS"];
 const BASELINE_STEP = "people resolve to the link, else the held person";
 const mutations = [
   ["a contract with no person is planned (the plan no longer accounts for it)", "x-3 has no person", "PAYCONTRACT_DRY_RUN", planner,
@@ -38,6 +39,14 @@ const mutations = [
     "return held?.principal_id === r.candidatePrincipalId;", "return false;"],
   ["a deleted contract has no deletion time (the database refuses it, the run ends incomplete)", "x-3 has no person", "PAYCONTRACT_DRY_RUN", store,
     "CASE WHEN $11 = 'deleted' THEN ($19::timestamp AT TIME ZONE 'Asia/Kuwait') END)", "CASE WHEN $11 = 'x' THEN ($19::timestamp AT TIME ZONE 'Asia/Kuwait') END)"],
+  ["the import reads the person without the candidate lock", "a first link committed during the import is refused linkChanged", "PAYCONTRACT_FIRST_LINK", store,
+    "    await client.query(LEGACY_CANDIDATE_LOCK_SQL, [r.legacyCandidateId]);\n", ""],
+  ["the link store links without the candidate lock", "a first link waits for the import's candidate lock", "PAYCONTRACT_LINK_WAITS", links,
+    "      await client.query(LEGACY_CANDIDATE_LOCK_SQL, [c]);\n", ""],
+  ["the planner refuses a fractional MySQL datetime", "fractional datetimes are planned and written", "PAYCONTRACT_FRACTIONS", planner,
+    "(?:\\.[0-9]{1,6})?)?$/;", ")?$/;"],
+  ["the store refuses a fractional stamp", "fractional datetimes are planned and written", "PAYCONTRACT_FRACTIONS", store,
+    "[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,6})?$/;", "[0-9]{2}:[0-9]{2}:[0-9]{2}$/;"],
   ["the run proceeds without the held-people schema", "a target without held people is refused schema", "PAYCONTRACT_REFUSED", cli,
     "if (!await target.payContractsReady())\n        return refuse(\"schema\");", "if (false)\n        return refuse(\"schema\");"],
 ];

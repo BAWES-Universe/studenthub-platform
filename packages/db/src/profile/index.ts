@@ -10,7 +10,7 @@ export type { PersonProfileField, PersonProfileBrowserOptions, PersonProfileBrow
 export { PostgresProfileRecordStore, PostgresReferenceResolver } from "../postgres-profile-records-store.js";
 export { PostgresBankDetailsStore, BANK_DETAILS_OPERATION } from "../postgres-bank-details-store.js";
 export type { PostgresBankDetailsStoreOptions } from "../postgres-bank-details-store.js";
-export { PostgresLegacyLinkStore, LegacyCandidateAlreadyLinkedError, PrincipalAlreadyLinkedError } from "../postgres-legacy-link-store.js";
+export { LEGACY_CANDIDATE_LOCK_SQL, PostgresLegacyLinkStore, LegacyCandidateAlreadyLinkedError, PrincipalAlreadyLinkedError } from "../postgres-legacy-link-store.js";
 export type { LegacyLinkMethod, LegacyLinkStatus, LegacySnapshotPort } from "../postgres-legacy-link-store.js";
 Object.defineProperty(PostgresPersonProfileStore, "CivilIdStore", { value: PostgresPersonCivilIdStore });
 Object.defineProperty(PostgresPersonProfileStore, "CivilIdOcrStore", { value: PostgresCivilIdOcrStore });

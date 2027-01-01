@@ -10,6 +10,13 @@ export interface LegacyLinkStatus { readonly linked: boolean; readonly candidate
 export class LegacyCandidateAlreadyLinkedError extends Error { constructor() { super("legacy candidate is already linked"); this.name = "LegacyCandidateAlreadyLinkedError"; } }
 export class PrincipalAlreadyLinkedError extends Error { constructor() { super("principal is already linked"); this.name = "PrincipalAlreadyLinkedError"; } }
 
+/**
+ * The candidate-scoped lock: every transaction that reads a legacy candidate's person to write by it (imports), or
+ * that adds or removes the candidate's link, takes it first. A row lock on the link cannot cover a first link, since
+ * there is no row yet; this lock can.
+ */
+export const LEGACY_CANDIDATE_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('legacy-candidate:' || $1::text, 5961))";
+
 function candidateId(value: string): string {
   if (!/^[1-9][0-9]*$/.test(value)) throw new TypeError("legacyCandidateId must be positive digits");
   return value;
@@ -48,6 +55,7 @@ export class PostgresLegacyLinkStore {
   async link(input: {principalId:string;legacyCandidateId:string;actor:string;method:LegacyLinkMethod}): Promise<void> {
     const p = principal(input.principalId), c = candidateId(input.legacyCandidateId), actor = principalAuditRef(input.actor);
     await this.#transaction(async client => {
+      await client.query(LEGACY_CANDIDATE_LOCK_SQL, [c]);
       try {
         await client.query(`INSERT INTO legacy_account_links
           (principal_id, legacy_candidate_id, linked_by_ref, method)
@@ -63,6 +71,9 @@ export class PostgresLegacyLinkStore {
   async unlink(input: {principalId:string;actor:string}): Promise<void> {
     const p = principal(input.principalId), actor = principalAuditRef(input.actor);
     await this.#transaction(async client => {
+      const { rows: [current] } = await client.query<{legacy_candidate_id:string}>(
+        "SELECT legacy_candidate_id::text FROM legacy_account_links WHERE principal_id = $1::text", [p]);
+      if (current) await client.query(LEGACY_CANDIDATE_LOCK_SQL, [current.legacy_candidate_id]);
       const { rows } = await client.query<{legacy_candidate_id:string}>(
         "DELETE FROM legacy_account_links WHERE principal_id = $1::text RETURNING legacy_candidate_id::text", [p]);
       if (rows[0]) await client.query(`INSERT INTO legacy_account_link_events

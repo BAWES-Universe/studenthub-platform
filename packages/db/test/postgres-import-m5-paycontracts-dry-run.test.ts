@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { before, test, type TestContext } from "node:test";
 import { main, MIRROR_IDENTITY_SQL, postgresTarget, WRITER_SESSION_LIMITS_SQL, type CliDeps, type M4Receipt, type WriteTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { PostgresLegacyHeldPeople } from "@studenthub/db/access";
+import { LEGACY_CANDIDATE_LOCK_SQL, PostgresLegacyLinkStore } from "@studenthub/db/profile";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
 
 // M-5 pay contracts through the operator CLI (`paycontracts`): legacy contracts of all three types, on synthetic rows
@@ -13,7 +14,9 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // into `pay_contracts` (migration 0182) of a migrated test database, mapped in `legacy_id_maps` ('contract').
 // A candidate resolves to the live legacy link, else the held person (migration 0422); stores and companies through
 // the M-4 id map; the currency through the catalogue. A replay changes nothing, a changed contract is a conflict and
-// overwrites nothing, and a person relinked after the plan read it is refused `linkChanged` with nothing written.
+// overwrites nothing, and a person relinked after the plan read it is refused `linkChanged` with nothing written, a
+// first link included: the import and the link store share the candidate-scoped lock, so a first sign-in cannot link
+// between the import's read and its commit.
 // Receipts carry counts and codes only. Synthetic data only: no legacy copy is read and nothing here is a run on staging.
 // It runs in a database of its own (helpers/isolated-import-database), so the tables it compares whole are its own.
 
@@ -94,7 +97,7 @@ async function isolated(t: TestContext) {
 
 async function harness(db: IsolatedImportDatabase & { operator: string }, sourcesOf: () => Record<string, Row[]>, wrap?: (t: WriteTarget) => WriteTarget) {
   const { pool, operator } = db;
-  const dir = mkdtempSync(path.join(tmpdir(), "m5contract-dry-run-"));
+  const dir = mkdtempSync(path.join(tmpdir(), `pcdr-${RUN}-`));
   const generation = randomUUID(), lock = path.join(dir, "lock");
   const { rows: [marker] } = await pool.query<{ target_id: string }>("INSERT INTO legacy_import_target (environment) VALUES ('staging') RETURNING target_id::text");
   writeFileSync(path.join(dir, "refresh.json"), JSON.stringify({ ok: true, startedAt: "2026-12-31T01:00:00.000Z", finishedAt: "2026-12-31T01:05:00.000Z", totalRows: 1,
@@ -240,5 +243,73 @@ test("PAYCONTRACT_REFUSED a target without the held-people migration refuses sch
     const run = await h.run();
     assert.deepEqual([run.exit, run.receipt.status, run.receipt.code], [2, "refused", "schema"], "a target without held people is refused schema");
     assert.equal(h.reads.length, 0);
+  } finally { await h.close(); }
+});
+
+/** Resolves once a session of this database waits on an advisory lock; bounded, so a run that never waits ends the race. */
+async function advisoryWaiter(pool: IsolatedImportDatabase["pool"]): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    const { rows: [w] } = await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+      WHERE l.locktype = 'advisory' AND NOT l.granted AND a.datname = current_database()`);
+    if (w!.n > 0) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test("PAYCONTRACT_FIRST_LINK a first link for a held person, committing while the import writes, is refused linkChanged, and nothing of its contract is written", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const only = () => ({ ...legacy(), contract: legacy().contract!.filter((c) => c.contract_uuid === "f-2") });
+  const h = await harness(db, only);
+  // A first sign-in for held candidate 2, as the link store makes it: the candidate lock, then the link, not yet committed.
+  const signIn = await pool.connect();
+  try {
+    await signIn.query("BEGIN");
+    await signIn.query(LEGACY_CANDIDATE_LOCK_SQL, ["2"]);
+    await signIn.query("INSERT INTO legacy_account_links (principal_id, legacy_candidate_id, linked_by_ref, method) VALUES ($1, '2', $2, 'staff')", [db.other, "c".repeat(64)]);
+    const running = h.run();
+    await Promise.race([advisoryWaiter(pool), running]);
+    await signIn.query("COMMIT");
+    const run = await running;
+    assert.deepEqual([run.exit, run.receipt.status, run.receipt.payContracts!.write], [3, "incomplete", { inserted: 0, unchanged: 0, conflicts: 0, refused: { linkChanged: 1 } }],
+      "a first link committed during the import is refused linkChanged");
+    const { rows } = await pool.query("SELECT count(*)::int AS n FROM pay_contracts");
+    assert.equal(rows[0]!.n, 0);
+  } finally { signIn.release(); await h.close(); }
+});
+
+test("PAYCONTRACT_LINK_WAITS the link store takes the candidate lock first, so a first link waits for an import holding it", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const links = new PostgresLegacyLinkStore(pool, { readCandidate: async () => undefined });
+  const importer = await pool.connect();
+  try {
+    await importer.query("BEGIN");
+    await importer.query(LEGACY_CANDIDATE_LOCK_SQL, ["2"]);
+    const linking = links.link({ principalId: db.other, legacyCandidateId: "2", actor: db.operator, method: "staff" });
+    await Promise.race([advisoryWaiter(pool), linking]);
+    const { rows: [during] } = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_account_links WHERE legacy_candidate_id = '2'");
+    assert.equal(during!.n, 0, "a first link waits for the import's candidate lock");
+    await importer.query("COMMIT");
+    await linking;
+    const { rows: [after] } = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM legacy_account_links WHERE legacy_candidate_id = '2'");
+    assert.equal(after!.n, 1);
+  } finally { importer.release(); }
+});
+
+test("PAYCONTRACT_FRACTIONS contracts whose MySQL datetimes carry fractional seconds are planned and persisted: calendar dates, whole stamps", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  const fractions = () => {
+    const l = legacy();
+    return { ...l, contract: l.contract!.filter((c) => c.contract_uuid === "h-1").map((c) => ({ ...c,
+      start_date: "2026-01-01 00:00:00.000000", created_at: "2025-12-20 10:00:00.123456", updated_at: "2025-12-21 11:00:00.000000" })) };
+  };
+  const h = await harness(db, fractions);
+  try {
+    const run = await h.run();
+    assert.deepEqual([run.exit, run.receipt.status, run.receipt.payContracts!.write], [0, "ok", { inserted: 1, unchanged: 0, conflicts: 0, refused: {} }],
+      "fractional datetimes are planned and written");
+    const { rows: [c] } = await pool.query<{ start: string; created: string; updated: string }>(`SELECT start_date::text AS start,
+      to_char(created_at AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD HH24:MI:SS.US') AS created, to_char(updated_at AT TIME ZONE 'Asia/Kuwait', 'YYYY-MM-DD HH24:MI:SS.US') AS updated
+      FROM pay_contracts`);
+    assert.deepEqual([c!.start, c!.created, c!.updated], ["2026-01-01", "2025-12-20 10:00:00.123456", "2025-12-21 11:00:00.000000"]);
   } finally { await h.close(); }
 });
