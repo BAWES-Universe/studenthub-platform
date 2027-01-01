@@ -8,7 +8,17 @@ export type LegacyApprovedProfileLink = {readonly kind:"linked";readonly candida
 export interface LegacySnapshotPort { readCandidate(candidateRef: string): Promise<unknown | undefined>; resolveLink?(principalId: string): Promise<LegacyApprovedProfileLink> }
 export interface LegacyLinkStatus { readonly linked: boolean; readonly candidateId?: string }
 export class LegacyCandidateAlreadyLinkedError extends Error { constructor() { super("legacy candidate is already linked"); this.name = "LegacyCandidateAlreadyLinkedError"; } }
+/** The principal's link kept moving to another candidate while an unlink was taking its lock. Nothing was removed. */
+export class LegacyLinkMovingError extends Error { constructor() { super("legacy link kept moving during unlink"); this.name = "LegacyLinkMovingError"; } }
+const UNLINK_ATTEMPTS = 3;
 export class PrincipalAlreadyLinkedError extends Error { constructor() { super("principal is already linked"); this.name = "PrincipalAlreadyLinkedError"; } }
+
+/**
+ * The candidate-scoped lock: every transaction that reads a legacy candidate's person to write by it (imports), or
+ * that adds or removes the candidate's link, takes it first. A row lock on the link cannot cover a first link, since
+ * there is no row yet; this lock can.
+ */
+export const LEGACY_CANDIDATE_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('legacy-candidate:' || $1::text, 5961))";
 
 function candidateId(value: string): string {
   if (!/^[1-9][0-9]*$/.test(value)) throw new TypeError("legacyCandidateId must be positive digits");
@@ -48,6 +58,7 @@ export class PostgresLegacyLinkStore {
   async link(input: {principalId:string;legacyCandidateId:string;actor:string;method:LegacyLinkMethod}): Promise<void> {
     const p = principal(input.principalId), c = candidateId(input.legacyCandidateId), actor = principalAuditRef(input.actor);
     await this.#transaction(async client => {
+      await client.query(LEGACY_CANDIDATE_LOCK_SQL, [c]);
       try {
         await client.query(`INSERT INTO legacy_account_links
           (principal_id, legacy_candidate_id, linked_by_ref, method)
@@ -62,13 +73,27 @@ export class PostgresLegacyLinkStore {
   }
   async unlink(input: {principalId:string;actor:string}): Promise<void> {
     const p = principal(input.principalId), actor = principalAuditRef(input.actor);
-    await this.#transaction(async client => {
-      const { rows } = await client.query<{legacy_candidate_id:string}>(
-        "DELETE FROM legacy_account_links WHERE principal_id = $1::text RETURNING legacy_candidate_id::text", [p]);
-      if (rows[0]) await client.query(`INSERT INTO legacy_account_link_events
-        (principal_id, legacy_candidate_id, kind, actor_ref, method)
-        VALUES ($1::text, $2::text, 'unlinked', $3::text, 'staff')`, [p, rows[0].legacy_candidate_id, actor]);
-    });
+    // The lock is for the candidate the DELETE removes: read, lock, read again. A link that moved in between ends this
+    // transaction, releasing the stale lock, and the unlink starts over: a transaction never holds one candidate's lock
+    // while it waits on another candidate's link row, which an import holding that candidate's lock may share-lock.
+    for (let attempt = 0; attempt < UNLINK_ATTEMPTS; attempt++) {
+      let moved = false;
+      await this.#transaction(async client => {
+        const linked = async () => (await client.query<{legacy_candidate_id:string}>(
+          "SELECT legacy_candidate_id::text FROM legacy_account_links WHERE principal_id = $1::text", [p])).rows[0]?.legacy_candidate_id;
+        const seen = await linked();
+        if (seen === undefined) return;
+        await client.query(LEGACY_CANDIDATE_LOCK_SQL, [seen]);
+        if (await linked() !== seen) { moved = true; return; }
+        const { rows } = await client.query<{legacy_candidate_id:string}>(
+          "DELETE FROM legacy_account_links WHERE principal_id = $1::text AND legacy_candidate_id = $2::text RETURNING legacy_candidate_id::text", [p, seen]);
+        if (rows[0]) await client.query(`INSERT INTO legacy_account_link_events
+          (principal_id, legacy_candidate_id, kind, actor_ref, method)
+          VALUES ($1::text, $2::text, 'unlinked', $3::text, 'staff')`, [p, rows[0].legacy_candidate_id, actor]);
+      });
+      if (!moved) return;
+    }
+    throw new LegacyLinkMovingError();
   }
   async checkWait(principalId: string, now = new Date()): Promise<boolean> {
     const { rows } = await this.#pool.query<{waiting:boolean}>(
