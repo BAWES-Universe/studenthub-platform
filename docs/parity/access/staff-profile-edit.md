@@ -20,6 +20,12 @@ Legacy benchmark: `BAWES-Universe/studenthub@55119d3`, `staff/modules/v1/control
   the page says so (409).
 - Clearing an imported-only value is a real change: StudentHub holds an explicit clear, which hides the import on the
   person's page too. Clearing a field that shows nothing, or clearing again, is "unchanged" and keeps no row.
+- An imported nationality or university that matches no catalogue choice shows as a disabled placeholder: staff pick a
+  choice or None, so an untouched Save can't submit the first choice. A refused save keeps what staff typed.
+- The write takes the person's principal lock (5959) before reading the principal row, the order registration and
+  grant changes use. A Kuwaiti nationality's dependent Kuwaiti-mother clear keeps a write time, so it shows as cleared
+  by staff. The person's own page reads StudentHub's values even when self-edit writes are off (no
+  `SAFE_WRITE_SIGNING_KEY`), so staff edits always show there.
 - Operator staff and admin only: the People gate first, then the store re-reads the caller's grants FOR SHARE inside
   its transaction. Anyone else, the person themselves, an unknown person or an unknown field gets the unknown-path 404.
 - Every change keeps one row in `person_profile_staff_edits` (migration 0423): field, value before and where it came

@@ -243,9 +243,14 @@ function applyPreferences(profile: OwnProfileProjection, preferences: ProfilePre
   }
   for (const name of ["phone", "handle"] as const) {
     const preference = preferences[name];
-    if (!preference || preference.value === null) continue;
+    if (!preference) continue;
     try {
       if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(preference.updatedAt) || !Number.isFinite(Date.parse(preference.updatedAt))) throw new TypeError("malformed preference timestamp");
+      // A recorded clear is kept as not recorded with its write time, so a staff clear still says who cleared it.
+      if (preference.value === null) {
+        fields[name] = Object.freeze({ state: "unavailable", reason: "not_recorded", provenance: provenance(name), freshness: Object.freeze({ kind: "written_by_person", observedAt: preference.updatedAt }) }) as never;
+        continue;
+      }
       const valid = name === "phone" ? /^\+[0-9]{8,15}$/.test(String(preference.value)) : /^[a-z][a-z0-9._-]{2,29}$/.test(String(preference.value));
       if (!valid) continue;
       const spec = fieldSpec(name, name === "phone" ? "Phone number" : "Profile link", "Platform-owned contact value.", text(name === "phone" ? 16 : 30));

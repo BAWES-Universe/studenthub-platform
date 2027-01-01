@@ -366,11 +366,14 @@ export class PostgresPersonProfileStore {
    * deletion that commits first is seen and one that starts later waits. Anyone but operator staff or admin (the
    * `staffDecision` given at construction; none given means nobody), and a person who does not exist, get null.
    */
-  async #staffTransaction<T>(actorId: string, principalId: string, work: (c: pg.PoolClient) => Promise<T>): Promise<T | null> {
+  async #staffTransaction<T>(actorId: string, principalId: string, work: (c: pg.PoolClient) => Promise<T>, lockPerson = false): Promise<T | null> {
     const c = await this.#pool.connect();
     let broken = false;
     try {
       await c.query("BEGIN");
+      // A write takes the person's principal lock first, as registration and grant changes do, so the two never wait on
+      // each other in opposite orders.
+      if (lockPerson) await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5959))", [principalId]);
       const grants = (await c.query<StaffGrant>("SELECT org_id, role, scope FROM grants WHERE principal_id = $1::text ORDER BY id FOR SHARE", [actorId])).rows;
       const exists = (await c.query("SELECT 1 FROM principals WHERE id = $1::text FOR SHARE", [principalId])).rowCount === 1;
       const result = this.#staffDecision?.(grants) === true && exists ? await work(c) : null;
@@ -422,7 +425,6 @@ export class PostgresPersonProfileStore {
     const column = COLUMNS[input.field];
     if (!column) throw new TypeError("unknown profile field");
     const result = await this.#staffTransaction(actorId, principalId, async (c): Promise<PersonProfileStaffEditResult> => {
-      await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5959))", [principalId]);
       const seen = await this.#staffField(c, principalId, input.field, true);
       if (seen.baseline !== input.baseline) return { kind: "stale" };
       const current: string | null = seen.held ? seen.value : seen.imported?.value ?? null;
@@ -448,11 +450,16 @@ export class PostgresPersonProfileStore {
         [randomUUID(), principalId, input.field, current, beforeSource, written, actorId]);
       if (motherBefore !== undefined) {
         const motherAfter: string | null = (await c.query(`SELECT kuwaiti_mother::text AS value FROM person_profiles WHERE principal_id=$1`, [principalId])).rows[0]?.value ?? null;
-        if (motherAfter !== motherBefore) await c.query(`INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, before_source, after_value, edited_by) VALUES ($1,$2,'kuwaitiMother',$3,'platform',$4,$5)`,
+        if (motherAfter !== motherBefore) {
+          // The dependent clear is a staff write too: it keeps a write time, so the person's page and the staff page show
+          // it as cleared by staff rather than not recorded.
+          await c.query(`UPDATE person_profiles SET kuwaiti_mother_written_at=clock_timestamp() WHERE principal_id=$1`, [principalId]);
+          await c.query(`INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, before_source, after_value, edited_by) VALUES ($1,$2,'kuwaitiMother',$3,'platform',$4,$5)`,
           [randomUUID(), principalId, motherBefore, motherAfter, actorId]);
+        }
       }
       return { kind: "saved" };
-    });
+    }, true);
     return result ?? { kind: "not_found" };
   }
 

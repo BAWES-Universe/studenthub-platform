@@ -27,10 +27,12 @@ async function setup(t: TestContext, options: { staff?: boolean } = {}) {
   // held: fields StudentHub holds (a held null is a clear); objective has only an imported value.
   const held = new Set<PersonProfileField>(["displayName", "nationality"]);
   let imported: string | null = "Retail <work>";
-  const baselineOf = (f: PersonProfileField) => held.has(f) ? `b:${values[f] ?? "cleared"}` : f === "objective" && imported !== null ? `i:${imported}` : "u";
+  const extra = new Map<PersonProfileField, string>();
+  const importOf = (f: PersonProfileField) => f === "objective" ? imported : extra.get(f) ?? null;
+  const baselineOf = (f: PersonProfileField) => held.has(f) ? `b:${values[f] ?? "cleared"}` : importOf(f) !== null ? `i:${importOf(f)}` : "u";
   const view = (): PersonProfileStaffView => ({ values: { ...values }, edits: [...edits],
     fields: Object.fromEntries(FIELDS.map((f) => [f, { held: held.has(f), value: held.has(f) ? values[f] : null,
-      imported: !held.has(f) && f === "objective" && imported !== null ? { value: imported, sourceField: "candidate_objective" } : null, baseline: baselineOf(f) }])) as PersonProfileStaffView["fields"] });
+      imported: !held.has(f) && importOf(f) !== null ? { value: importOf(f)!, sourceField: f === "objective" ? "candidate_objective" : `legacy_${f}` } : null, baseline: baselineOf(f) }])) as PersonProfileStaffView["fields"] });
   let authzRef: { listGrantsForPrincipal(id: string): Promise<readonly { role: string; scope: string; orgId: string }[]> } | undefined;
   const allowed = async (actor: string, principal: string) => principal === REAL_PROFILE_OTHER_PERSON && hasOperatorStaffGrant(await authzRef!.listGrantsForPrincipal(actor));
   const store: PersonProfileStaffEditHttp["store"] = {
@@ -40,8 +42,8 @@ async function setup(t: TestContext, options: { staff?: boolean } = {}) {
       if (!await allowed(actor, principal)) return { kind: "not_found" };
       if (baselineOf(input.field) !== input.baseline) return { kind: "stale" };
       const after = input.value === "" ? null : input.value;
-      const fromImport = !held.has(input.field) && input.field === "objective" && imported !== null;
-      const before = held.has(input.field) ? values[input.field] : fromImport ? imported : null;
+      const fromImport = !held.has(input.field) && importOf(input.field) !== null;
+      const before = held.has(input.field) ? values[input.field] : fromImport ? importOf(input.field) : null;
       if (after === before) return { kind: "unchanged" };
       if (input.field === "phone" && input.value === "+96599999999") return { kind: "taken" };
       edits.unshift({ field: input.field, before, beforeSource: fromImport ? "imported" : "platform", after, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
@@ -55,7 +57,7 @@ async function setup(t: TestContext, options: { staff?: boolean } = {}) {
     extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), staffProfileEdit: { sessions: services.sessions, store, today: () => "2026-12-31" } } as never; },
   });
   if (options.staff !== false) await server.authz.grantMany(REAL_PROFILE_PERSON, [{ orgId: "root", role: "staff", scope: "subtree" }]);
-  return { server, calls, values, edits, held, setImported: (v: string | null) => { imported = v; } };
+  return { server, calls, values, edits, held, setImported: (v: string | null) => { imported = v; }, setImportedField: (f: PersonProfileField, v: string) => { extra.set(f, v); } };
 }
 type Rig = Awaited<ReturnType<typeof setup>>;
 const unknownPath = async (x: Rig) => (await x.server.get("/no-such-page")).text();
@@ -170,6 +172,12 @@ test("PD31_REFUSE invalid values, a stale form, a taken phone and a malformed fo
     assert.match(await response.text(), message, `PD31_REFUSE ${field}=${value} says why`);
   }
   assert.deepEqual(writes(x), [], "PD31_REFUSE nothing invalid reached the store");
+  const kept = await (await post(x, `${base}/profile/intro`, { value: "Two  spaces <here>", baseline: "u" })).text();
+  const introCard = /<li class="profile-card" id="field-intro">[\s\S]*?<\/li>/.exec(kept)?.[0] ?? "";
+  assert.match(introCard, /<details open>/, "PD31_REFUSE the refused field's form stays open");
+  assert.match(introCard, /<textarea name="value" maxlength="\d+">Two  spaces &lt;here&gt;<\/textarea>/, "PD31_REFUSE the typed draft is kept");
+  assert.match(introCard, /data-source="none">Not recorded<\/p>/, "PD31_REFUSE the current value shows separately");
+  assert.doesNotMatch(kept.replace(introCard, ""), /<details open>/, "PD31_REFUSE other forms stay closed");
   const stale = await post(x, `${base}/profile/displayName`, { value: "Noor Al-Sabah", baseline: "b:Someone Else" });
   assert.equal(stale.status, 409, "PD31_REFUSE a stale form is 409");
   assert.match(await stale.text(), /Someone changed this field meanwhile\./);
@@ -188,6 +196,7 @@ test("PD31_SHOWN the person's own profile says a staff-edited field was updated 
   const preferences = { async readOwnPreferences() { return Object.freeze({
     preferredTime: Object.freeze({ value: "Evenings", updatedAt: "2026-12-30T08:00:00.000Z", editedBy: "staff" as const }),
     objective: Object.freeze({ value: "Retail work", updatedAt: "2026-12-30T08:00:00.000Z" }),
+    phone: Object.freeze({ value: null, updatedAt: "2026-12-30T08:00:00.000Z", editedBy: "staff" as const }),
   }); } };
   const profiles = new OwnProfileRepository({ principals: new InMemoryAuthzStore({ principals: [createPrincipal({ id: P, pbuuids: [] })] }), source: { resolveLink: async () => ({ kind: "unconfigured" as const }), readCandidate: async () => undefined }, preferences: preferences as never, today: () => "2026-12-31" });
   const found = await profiles.readOwn({ requesterPrincipalId: P, targetPersonId: P });
@@ -195,8 +204,24 @@ test("PD31_SHOWN the person's own profile says a staff-edited field was updated 
   if (found.kind !== "found") return;
   assert.equal((found.profile.fields.preferredTime.freshness as { editedBy?: string }).editedBy, "staff");
   assert.equal((found.profile.fields.objective.freshness as { editedBy?: string }).editedBy, undefined);
+  const phone = (found.profile.fields as Record<string, { state: string; freshness: { editedBy?: string } } | undefined>).phone;
+  assert.deepEqual([phone?.state, phone?.freshness.editedBy], ["unavailable", "staff"], "PD31_SHOWN a staff clear of the phone is kept as cleared by staff");
   const html = (await profileDocument({ status: 200, body: found.profile }, {} as BrowserLoginApplication)).html;
   const sources = /<details class="p-provenance">[\s\S]*?<\/details>/.exec(html)?.[0] ?? "";
   assert.match(sources, /<dt>[^<]*<\/dt><dd>Updated by StudentHub staff on [^<]+<\/dd>/, "PD31_SHOWN the staff-edited field");
   assert.match(sources, /<dd>Updated by you on [^<]+<\/dd>/, "PD31_SHOWN the person's own write");
+});
+
+test("PD31_IMPORTED_CHOICE an imported university that matches no choice is a disabled placeholder; an untouched save changes nothing", async (t) => {
+  const x = await setup(t);
+  x.setImportedField("university", "Old Gulf College");
+  const html = await (await x.server.get(page)).text();
+  const card = /<li class="profile-card" id="field-university">[\s\S]*?<\/li>/.exec(html)?.[0] ?? "";
+  assert.match(card, /<select name="value" required><option value="" disabled selected>Old Gulf College \(imported\): choose<\/option><option value="">None<\/option><\/select>/, "PD31_IMPORTED_CHOICE placeholder, then None");
+  // A browser sends nothing for a disabled selected option, so an untouched save is a malformed form.
+  assert.equal((await post(x, `${base}/profile/university`, { baseline: "i:Old Gulf College" })).status, 400, "PD31_IMPORTED_CHOICE untouched save is refused");
+  assert.deepEqual(writes(x), [], "PD31_IMPORTED_CHOICE nothing written");
+  const cleared = await post(x, `${base}/profile/university`, { value: "", baseline: "i:Old Gulf College" });
+  assert.equal(cleared.status, 303, "PD31_IMPORTED_CHOICE an explicit None clears it");
+  assert.deepEqual(x.edits[0], { field: "university", before: "Old Gulf College", beforeSource: "imported", after: null, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
 });

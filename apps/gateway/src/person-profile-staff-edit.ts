@@ -86,8 +86,14 @@ function shown(field: PersonProfileField, value: string | null, options: Choices
 
 function input(field: PersonProfileField, value: string | null, options: Choices): string {
   const v = value ?? "", rule = SHU372_RULES[field];
-  const select = (list: readonly (readonly [string, string])[]) => `<select name="value">${rule.allowClear || value === null ? `<option value=""${v === "" ? " selected" : ""}>${rule.allowClear ? "None" : "Choose"}</option>` : ""}`
-    + list.map(([id, label]) => `<option value="${esc(id)}"${id === v ? " selected" : ""}>${esc(label)}</option>`).join("") + "</select>";
+  const select = (list: readonly (readonly [string, string])[]) => {
+    // A value matching no choice (an imported label) is a disabled, selected placeholder: an untouched Save can't submit
+    // the first choice or a clear; staff pick a choice or None.
+    const unmatched = value !== null && !list.some(([id]) => id === v);
+    return `<select name="value"${unmatched ? " required" : ""}>${unmatched ? `<option value="" disabled selected>${esc(v)} (imported): choose</option>` : ""}`
+      + `${rule.allowClear || value === null ? `<option value=""${v === "" ? " selected" : ""}>${rule.allowClear ? "None" : "Choose"}</option>` : ""}`
+      + list.map(([id, label]) => `<option value="${esc(id)}"${id === v ? " selected" : ""}>${esc(label)}</option>`).join("") + "</select>";
+  };
   if (CHOICES[field]) return select(CHOICES[field]!);
   if (field === "nationality") return select(options.countries.map((c) => [c.id, c.label] as const));
   if (field === "university") return select(options.universities.map((u) => [u.id, u.label] as const));
@@ -96,7 +102,7 @@ function input(field: PersonProfileField, value: string | null, options: Choices
   return `<input name="value" maxlength="${rule.maxLength}" value="${esc(v)}"${rule.allowClear ? "" : " required"}${field === "phone" ? ' type="tel"' : ""}>`;
 }
 
-export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: Person, view: PersonProfileStaffView, options: Choices, notice?: { kind: "done" | "error"; text: string; field?: PersonProfileField }): string {
+export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: Person, view: PersonProfileStaffView, options: Choices, notice?: { kind: "done" | "error"; text: string; field?: PersonProfileField; draft?: string }): string {
   const base = `/workspace/people/${encodeURIComponent(person.principalId)}`;
   const banner = notice ? `<section class="notice" role="${notice.kind === "error" ? "alert" : "status"}"><p>${notice.field ? `${esc(LABEL[notice.field])}: ` : ""}${esc(notice.text)}</p></section>` : "";
   const rows = FIELDS.map((f) => {
@@ -108,10 +114,12 @@ export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: P
       : field.imported
         ? `<p class="field-value" data-source="imported">${esc(shown(f, field.imported.value, options))}</p><p class="field-meta">Imported from the old StudentHub. Saving here replaces it; clearing hides it.</p>`
         : `<p class="field-value" data-source="none">Not recorded</p>`;
+    // A refused save keeps what staff typed in the form; the value above stays what the person sees now.
+    const draft = notice?.kind === "error" && notice.field === f ? notice.draft : undefined;
     return `<li class="profile-card" id="field-${f}"><h3>${esc(LABEL[f])}</h3>${value}`
-      + `<details><summary>Change ${esc(LABEL[f].toLowerCase())}</summary><form method="post" action="${esc(`${base}/profile/${f}`)}">`
+      + `<details${draft !== undefined ? " open" : ""}><summary>Change ${esc(LABEL[f].toLowerCase())}</summary><form method="post" action="${esc(`${base}/profile/${f}`)}">`
       + `<input type="hidden" name="baseline" value="${esc(field.baseline)}">`
-      + `<label>${esc(LABEL[f])}${input(f, effective, options)}</label><button type="submit">Save</button></form></details></li>`;
+      + `<label>${esc(LABEL[f])}${input(f, draft ?? effective, options)}</label>${draft !== undefined ? '<p class="field-meta">Your entry is kept below; the value above is the current one.</p>' : ""}<button type="submit">Save</button></form></details></li>`;
   }).join("");
   const edits = view.edits.map((e) => `<tr><td>${esc(LABEL[e.field] ?? e.field)}</td><td>${esc(shown(e.field, e.before, options))}${e.beforeSource === "imported" ? " (imported)" : ""}</td><td>${esc(e.after === null ? "Cleared" : shown(e.field, e.after, options))}</td><td>${esc(e.editedByName ?? "Unknown")}</td><td>${esc(when(e.editedAt))}</td></tr>`).join("");
   const main = `<div class="profile-heading"><h1>Edit profile for ${esc(person.name)}</h1></div>${banner}`
@@ -159,16 +167,16 @@ export const personProfileStaffEditRoute: GatewayRoute = { name: "person-profile
   catch (error) { if (error instanceof FormTooLarge) return refuse(ctx, service!, g, 400, field, REASON.length); throw error; }
   if (!body || body.value === undefined || body.baseline === undefined || body.baseline.length === 0) return refuse(ctx, service!, g, 400, field, "Open the page again and retry.");
   const checked = validatePersonSelfEditValue(field, body.value, service!.today?.() ?? kuwaitDate(new Date()));
-  if (!checked.ok) return refuse(ctx, service!, g, 400, field, REASON[checked.reason]);
+  if (!checked.ok) return refuse(ctx, service!, g, 400, field, REASON[checked.reason], body.value);
   const result: PersonProfileStaffEditResult = await service!.store.staffEdit(g.actorId, g.person.principalId, { field, value: checked.value, baseline: body.baseline });
   if (result.kind === "saved" || result.kind === "unchanged") {
     ctx.response.writeHead(303, { location: `/workspace/people/${encodeURIComponent(g.person.principalId)}/profile?done=${result.kind}&field=${field}`, "cache-control": "no-store" });
     ctx.response.end();
     return true;
   }
-  if (result.kind === "stale") return refuse(ctx, service!, g, 409, field, "Someone changed this field meanwhile. Check the value below and try again.");
-  if (result.kind === "taken") return refuse(ctx, service!, g, 409, field, REASON.contact_unavailable);
-  if (result.kind === "invalid") return refuse(ctx, service!, g, 400, field, field === "kuwaitiMother" ? "Kuwaiti mother applies only when the nationality isn't Kuwaiti." : REASON.choice);
+  if (result.kind === "stale") return refuse(ctx, service!, g, 409, field, "Someone changed this field meanwhile. Check the value below and try again.", body.value);
+  if (result.kind === "taken") return refuse(ctx, service!, g, 409, field, REASON.contact_unavailable, body.value);
+  if (result.kind === "invalid") return refuse(ctx, service!, g, 400, field, field === "kuwaitiMother" ? "Kuwaiti mother applies only when the nationality isn't Kuwaiti." : REASON.choice, body.value);
   return status(ctx, 404);
 } };
 
@@ -179,10 +187,10 @@ function status(ctx: GatewayRouteContext, code: 401 | 404 | 503): true {
 }
 
 /** The page again with a refusal: the value was invalid (400), or the field changed or the value is taken (409). */
-async function refuse(ctx: GatewayRouteContext, service: PersonProfileStaffEditHttp, g: Extract<Gate, { kind: "ok" }>, code: 400 | 409, field: PersonProfileField, message: string): Promise<true> {
+async function refuse(ctx: GatewayRouteContext, service: PersonProfileStaffEditHttp, g: Extract<Gate, { kind: "ok" }>, code: 400 | 409, field: PersonProfileField, message: string, draft?: string): Promise<true> {
   const view = await service.store.staffRead(g.actorId, g.person.principalId);
   if (!view) return status(ctx, 404);
-  ctx.writeHtml(ctx.response, code, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service.store), { kind: "error", text: message, field }), {}, true);
+  ctx.writeHtml(ctx.response, code, renderPersonProfileStaffEdit(ctx, g.person, view, await choices(service.store), { kind: "error", text: message, field, ...(draft !== undefined ? { draft } : {}) }), {}, true);
   return true;
 }
 
