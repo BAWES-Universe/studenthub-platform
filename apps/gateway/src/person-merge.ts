@@ -14,6 +14,8 @@ import { writeNotFound } from "./shell/error-pages.js";
  * (source and destination) and actionMarkNotDeleted; common/models/Candidate.php merge, softDelete and undoDelete.
  *
  * GET  /workspace/people/<person>/merge            the person's merges both ways, and the merge or restore form
+ *      ?done=merged|restored&merge=<id>          the receipt of the operation that redirected here, shown only while
+ *                                                that merge is still as the operation left it
  * POST /workspace/people/<person>/merge            merge this person into `destination` (a person id)
  * POST /workspace/people/<person>/merge/restore    undo this person's live merge `merge` (the one the page showed)
  *
@@ -27,10 +29,21 @@ export interface PersonMergeHttp { readonly sessions: Pick<SessionStore, "get">;
 const PAGE = /^\/workspace\/people\/([^/]+)\/merge$/, RESTORE = /^\/workspace\/people\/([^/]+)\/merge\/restore$/;
 const FORM_LIMIT = 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const DONE: Readonly<Record<string, string>> = {
-  merged: "Account merged. It is paused: it cannot sign in and companies do not see it.",
-  restored: "Account restored. It can sign in again, and its access is given back where it still can be.",
-};
+const DONE = { merged: true, restored: true } as const;
+type Done = keyof typeof DONE;
+
+/**
+ * The receipt for the operation that redirected here, tied to the merge it committed (`merge` in the query). It shows
+ * only while that merge is still in the state the operation left it in. Once a later change has happened (restored
+ * since, or merged again), the page says so and shows only the current state, never the old success.
+ */
+function receipt(merges: PersonMerges, done: Done, mergeId: string): { kind: "done"; text: string } {
+  const record = merges.into.find((m) => m.mergeId === mergeId);
+  const live = merges.into.some((m) => m.state === "live");
+  if (done === "merged" && record?.state === "live") return { kind: "done", text: `Merged ${when(record.mergedAt)}. It is paused: it cannot sign in and companies do not see it.` };
+  if (done === "restored" && record?.state === "undone" && !live) return { kind: "done", text: `Restored ${when(record.undoneAt!)}. It can sign in again, and its access is given back where it still can be.` };
+  return { kind: "done", text: "The account has changed since then. Its current state is below." };
+}
 const REFUSED: Readonly<Record<string, readonly [400 | 409, string]>> = {
   same_person: [400, "An account cannot be merged into itself."],
   self_change: [409, "You cannot merge or restore your own account."],
@@ -117,8 +130,8 @@ export const personMergeRoute: GatewayRoute = { name: "person-merge", handle: as
   if (!page && !post) return false;
   const service = ctx.login?.personMerge, session = sessionCookie(ctx.request.headers.cookie);
   if (page) {
-    const done = url.searchParams.get("done");
-    const queryOk = url.search === "" || (url.searchParams.size === 1 && done !== null && Object.hasOwn(DONE, done));
+    const done = url.searchParams.get("done"), merge = url.searchParams.get("merge");
+    const queryOk = url.search === "" || (url.searchParams.size === 2 && done !== null && Object.hasOwn(DONE, done) && merge !== null && UUID.test(merge));
     const g = queryOk ? await gate(ctx.login?.people, service, session, decoded(page[1]!)) : { kind: "status" as const, status: 404 as const };
     if (g.kind !== "ok") return status(ctx, g.status);
     const merges = await service!.store.read(g.actorId, g.person.principalId);
@@ -128,7 +141,7 @@ export const personMergeRoute: GatewayRoute = { name: "person-merge", handle: as
       ctx.response.end(JSON.stringify({ person: { principalId: g.person.principalId, name: g.person.name }, ...merges }));
       return true;
     }
-    ctx.writeHtml(ctx.response, 200, renderPersonMerge(ctx, g.person, merges, done ? { kind: "done", text: DONE[done]! } : undefined), {}, true);
+    ctx.writeHtml(ctx.response, 200, renderPersonMerge(ctx, g.person, merges, done && merge ? receipt(merges, done as Done, merge) : undefined), {}, true);
     return true;
   }
   // Same origin, checked before the session or the body is read.
@@ -151,7 +164,9 @@ export const personMergeRoute: GatewayRoute = { name: "person-merge", handle: as
   const outcome = await result;
   if (!outcome) return refuse(ctx, service!, g, 400, "Enter the other person's ID.");
   if (outcome.kind === "merged" || outcome.kind === "restored") {
-    ctx.response.writeHead(303, { location: `${href(source)}/merge?done=${outcome.kind}`, "cache-control": "no-store" });
+    // The receipt names the merge this operation committed, so a later visit can tell whether it still holds.
+    const committed = outcome.kind === "merged" ? outcome.mergeId : body.merge!;
+    ctx.response.writeHead(303, { location: `${href(source)}/merge?done=${outcome.kind}&merge=${encodeURIComponent(committed)}`, "cache-control": "no-store" });
     ctx.response.end();
     return true;
   }
