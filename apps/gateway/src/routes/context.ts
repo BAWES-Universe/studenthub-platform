@@ -86,6 +86,7 @@ export type GatewayRouteLogin = BrowserLoginApplication & {
   readonly financeGenerate?: import("../billing/finance-generate-http.js").FinanceGenerateHttp;
   readonly financeBankFileWrites?: import("../billing/finance-bank-file-writes-http.js").FinanceBankFileWritesHttp;
   readonly financeLateHours?: import("../billing/finance-late-hours-http.js").FinanceLateHoursHttp;
+  readonly financeTransferActions?: import("../billing/finance-transfer-actions-http.js").FinanceTransferActionsHttp;
   readonly platformOperations?: import("../platform/operations-page.js").PlatformOperations;
   readonly storeDocumentViews?: import("../../../../packages/private-documents/src/store-delivery.js").StoreDocumentAuditPort;
   readonly referenceData?: import("../reference-data-page.js").ReferenceDataWrites;

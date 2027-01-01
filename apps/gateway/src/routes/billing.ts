@@ -7,6 +7,7 @@ import { handleFinanceContracts } from "../billing/finance-contracts-http.js";
 import { handleFinanceGenerate } from "../billing/finance-generate-http.js";
 import { handleFinanceLateHours } from "../billing/finance-late-hours-http.js";
 import { handleFinanceSettled } from "../billing/finance-settled-http.js";
+import { handleFinanceTransferActions } from "../billing/finance-transfer-actions-http.js";
 import { handleFinanceTransfers } from "../billing/finance-transfers-http.js";
 import { handleFinanceWrongHourly } from "../billing/finance-wrong-hourly-http.js";
 import type { GatewayRoute } from "./context.js";
@@ -19,6 +20,7 @@ export const invoicesRoute: GatewayRoute = {
     || await handleBankResults(ctx.request, ctx.response, ctx.login?.bankResults)
     || await handleFinanceLateHours(ctx.request, ctx.response, ctx.login?.financeLateHours)
     || await handleFinanceGenerate(ctx.request, ctx.response, ctx.login?.financeGenerate)
+    || await handleFinanceTransferActions(ctx.request, ctx.response, ctx.login?.financeTransferActions)
     || await handleFinanceTransfers(ctx.request, ctx.response, ctx.login?.financeTransfers)
     || await handleFinanceBankFileWrites(ctx.request, ctx.response, ctx.login?.financeBankFileWrites)
     || await handleFinanceBankFiles(ctx.request, ctx.response, ctx.login?.financeTransfers)

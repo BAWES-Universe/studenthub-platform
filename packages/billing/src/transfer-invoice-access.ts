@@ -40,3 +40,17 @@ export function transferInvoiceVoidDecision(rows: readonly TransferInvoiceGrantR
 
 /** `SH-2026-11-000001` as issued by the transfer series; anything else is not an invoice number of this page. */
 export const TRANSFER_INVOICE_NUMBER = /^SH-[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{6,12}$/;
+
+/**
+ * Who may take a transfer back a step (legacy admin `TransferController::actionUnlock` and `actionLock`, the
+ * platform's `admin_unlock` and `admin_revert`): StudentHub's own administrators, the admin role on an operator
+ * organization that covers the company, with the same coverage rule as voiding. They reach the transfer page
+ * through the central finance gate, so they hold a finance grant as well.
+ */
+export const TRANSFER_ADMIN_ROLE = "admin";
+
+export function transferAdminDecision(rows: readonly TransferInvoiceGrantRow[], orgId: string, ancestors: readonly string[], operators: readonly string[]): boolean {
+  // The void rule's coverage, over the person's admin grants alone.
+  const admin = rows.filter((row) => row.role === TRANSFER_ADMIN_ROLE).map((row) => ({ ...row, role: TRANSFER_INVOICE_VOID_ROLE }));
+  return transferInvoiceVoidDecision(admin, orgId, ancestors, operators);
+}

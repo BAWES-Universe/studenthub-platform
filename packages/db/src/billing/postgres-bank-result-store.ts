@@ -324,21 +324,29 @@ export class PostgresBankResultStore {
  * inside the apply transaction on the transfer's company. The actor's grants and the company's
  * ancestor rows are locked FOR SHARE, as a void is, so a grant revoked while the apply waits is seen.
  * `decision` is the billing rule (StudentHub finance on an operator organization above the company). */
-export function bankResultLifecyclePolicy(decision: (grants: readonly { org_id: string; role: string; scope: string }[], orgId: string, ancestors: readonly string[]) => boolean): PayLifecyclePolicy {
+export type CompanyGrantDecision = (grants: readonly { org_id: string; role: string; scope: string }[], orgId: string, ancestors: readonly string[]) => boolean;
+
+/** Decides a company-scoped grant rule on the transaction client: the company's parent chain and the actor's grants are
+ * held FOR SHARE, and a chain that moved between the two reads refuses. */
+export async function companyGrantDecided(client: pg.PoolClient, actorId: string, companyId: string, decision: CompanyGrantDecision): Promise<boolean> {
+  const chain = async () => (await client.query<{ id: string }>(`WITH RECURSIVE chain(id, parent_org_id, depth) AS (
+      SELECT id, parent_org_id, 0 FROM organizations WHERE id = $1
+      UNION ALL SELECT o.id, o.parent_org_id, c.depth + 1 FROM organizations o JOIN chain c ON o.id = c.parent_org_id WHERE c.depth < 64)
+    SELECT id FROM chain ORDER BY depth`, [companyId])).rows.map((row) => row.id);
+  const before = await chain();
+  await client.query("SELECT id FROM organizations WHERE id = ANY($1::text[]) ORDER BY id FOR SHARE", [before]);
+  const grants = (await client.query<{ org_id: string; role: string; scope: string }>(
+    "SELECT org_id, role, scope FROM grants WHERE principal_id = $1 ORDER BY org_id, role, scope FOR SHARE", [actorId])).rows;
+  const after = await chain();
+  if (after[0] !== companyId || after.some((id) => !before.includes(id))) return false;
+  return decision(grants, companyId, after.slice(1));
+}
+
+export function bankResultLifecyclePolicy(decision: CompanyGrantDecision): PayLifecyclePolicy {
   return {
     async authorize(client, actor, transfer, action) {
       if (action !== "complete" || actor.actingAs !== false) return false;
-      const chain = async () => (await client.query<{ id: string }>(`WITH RECURSIVE chain(id, parent_org_id, depth) AS (
-          SELECT id, parent_org_id, 0 FROM organizations WHERE id = $1
-          UNION ALL SELECT o.id, o.parent_org_id, c.depth + 1 FROM organizations o JOIN chain c ON o.id = c.parent_org_id WHERE c.depth < 64)
-        SELECT id FROM chain ORDER BY depth`, [transfer.companyId])).rows.map((row) => row.id);
-      const before = await chain();
-      await client.query("SELECT id FROM organizations WHERE id = ANY($1::text[]) ORDER BY id FOR SHARE", [before]);
-      const grants = (await client.query<{ org_id: string; role: string; scope: string }>(
-        "SELECT org_id, role, scope FROM grants WHERE principal_id = $1 ORDER BY org_id, role, scope FOR SHARE", [actor.principalId])).rows;
-      const after = await chain();
-      if (after[0] !== transfer.companyId || after.some((id) => !before.includes(id))) return false;
-      return decision(grants, transfer.companyId, after.slice(1));
+      return companyGrantDecided(client, actor.principalId, transfer.companyId, decision);
     },
     async unassignedPersonIds() { throw new Error("bank_result_policy_lock_unsupported"); },
   };

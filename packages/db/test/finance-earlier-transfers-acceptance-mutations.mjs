@@ -34,7 +34,7 @@ const mutations = [
     "result.more ? `<a href=\"${esc(earlierHref({ page: result.page + 1 }))}\">Older</a>`"],
   ["lose the status on the previous page", N, http, "result.page > 1 ? `<a href=\"${esc(earlierHref({ ...(status ? { status } : {}), page: result.page - 1 }))}\">Newer</a>`",
     "result.page > 1 ? `<a href=\"${esc(earlierHref({ page: result.page - 1 }))}\">Newer</a>`"],
-  ["leave the earlier transfers unwired", N, wiring, "legacy: new PostgresFinanceLegacyTransferReads(pool, fileGate, voidDecision) }", "legacy: undefined }"],
+  ["leave the earlier transfers unwired", N, wiring, "legacy: new PostgresFinanceLegacyTransferReads(pool, fileGate, voidDecision),", "legacy: undefined,"],
   ["answer a POST like a GET", D, http, "if (req.method !== \"GET\") {", "if (false) {"],
 ];
 const run = (pattern) => spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",

@@ -94,6 +94,7 @@
     "dist/tools/search-bakeoff/test/search-bakeoff.test.js"
   ],
   "mutationTests": [
+    "apps/gateway/test/billing-finance-transfer-actions-mutations.mjs",
     "apps/gateway/test/company-directory-mutations.mjs",
     "apps/gateway/test/context-navigation-mutations.mjs",
     "apps/gateway/test/organization-documents-mutations.mjs",
@@ -198,6 +199,7 @@
     "dist/packages/db/test/postgres-finance-earlier-transfers-acceptance.test.js",
     "dist/packages/db/test/postgres-finance-generate-acceptance.test.js",
     "dist/packages/db/test/postgres-finance-settled-acceptance.test.js",
+    "dist/packages/db/test/postgres-finance-transfer-actions-acceptance.test.js",
     "dist/packages/db/test/postgres-finance-transfers-acceptance.test.js",
     "dist/packages/db/test/postgres-import-contact-delta.test.js",
     "dist/packages/db/test/postgres-import-delta-deletion-recruit.test.js",
@@ -367,6 +369,7 @@
     "packages/db/test/finance-earlier-transfers-acceptance-mutations.mjs",
     "packages/db/test/finance-generate-acceptance-mutations.mjs",
     "packages/db/test/finance-settled-acceptance-mutations.mjs",
+    "packages/db/test/finance-transfer-actions-acceptance-mutations.mjs",
     "packages/db/test/finance-transfers-acceptance-mutations.mjs",
     "packages/db/test/import-delta-deletion-mutations.mjs",
     "packages/db/test/import-delta-deletion-recruit-mutations.mjs",

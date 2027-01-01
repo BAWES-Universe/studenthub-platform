@@ -21,9 +21,10 @@ export interface FinanceTransferLine {
   readonly lineId: string; readonly personId: string; readonly personName: string; readonly storeName: string;
   readonly candidateTotal: string; readonly companyTotal: string; readonly paid: boolean;
 }
-/** `candidateTotal` is what every line pays its person; `paidTotal` and `paidCount` are only the lines already marked paid. */
+/** `candidateTotal` is what every line pays its person; `paidTotal` and `paidCount` are only the lines already marked paid.
+ * `version` is the transfer's version in the same snapshot as its lines: every transition and line change raises it. */
 export interface FinanceTransferDetail extends CompanyTransferEntry {
-  readonly candidateTotal: string; readonly paidTotal: string; readonly paidCount: number; readonly lines: readonly FinanceTransferLine[];
+  readonly candidateTotal: string; readonly paidTotal: string; readonly paidCount: number; readonly version: number; readonly lines: readonly FinanceTransferLine[];
 }
 
 /** A line whose recorded hourly rate is not the person's current rate at that store (legacy "wrong hourly"). No person is named. */
@@ -141,7 +142,8 @@ export class PostgresFinanceTransferReads {
            COALESCE(sum(candidate_total) FILTER (WHERE paid), 0)::numeric(40,3)::text AS "paidTotal",
            count(*) FILTER (WHERE paid)::int AS "paidCount"
          FROM pay_transfer_lines WHERE transfer_id = $1`, [t.transferId])).rows[0]!;
-      return { ...t, candidateTotal: totals.candidateTotal, paidTotal: totals.paidTotal, paidCount: totals.paidCount, lines };
+      const { version } = (await client.query<{ version: number }>("SELECT version FROM pay_transfers WHERE id = $1", [t.transferId])).rows[0]!;
+      return { ...t, candidateTotal: totals.candidateTotal, paidTotal: totals.paidTotal, paidCount: totals.paidCount, version, lines };
     });
   }
 
