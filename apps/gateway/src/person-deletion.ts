@@ -23,10 +23,18 @@ import { writeNotFound } from "./shell/error-pages.js";
  * Operator staff and admin only, through the People gate and again in the store (the access lane's pause decision: a
  * StudentHub staff account only by an admin, never oneself). Anyone else, a bad id or no such person gets the
  * unknown-path 404.
+ *
+ * PD-29, the person's own account (legacy candidate AccountController actionDeleteProfile):
+ * GET  /account/delete    sign in again, then the delete form
+ * POST /account/delete    delete your own account (confirm=yes), only within five minutes of signing in again
  */
 
-type Store = Pick<PostgresPersonDeletionStore, "read" | "delete" | "restore">;
-export interface PersonDeletionHttp { readonly sessions: Pick<SessionStore, "get">; readonly store: Store }
+type Store = Pick<PostgresPersonDeletionStore, "read" | "delete" | "restore" | "selfDelete">;
+export interface PersonDeletionHttp {
+  readonly sessions: Pick<SessionStore, "get">; readonly store: Store;
+  /** Seconds since the epoch, for the fresh sign-in check (tests). */
+  readonly now?: () => number;
+}
 
 const PAGE = /^\/workspace\/people\/([^/]+)\/delete$/, RESTORE = /^\/workspace\/people\/([^/]+)\/delete\/restore$/;
 const FORM_LIMIT = 1024;
@@ -60,6 +68,23 @@ const REFUSED: Readonly<Record<string, readonly [400 | 409, string]>> = {
 };
 const STATE: Readonly<Record<PersonDeletionRecord["state"], string>> = { live: "Deleted", restored: "Restored", resumed: "Ended when access was resumed" };
 
+export const OWN_DELETE_PATH = "/account/delete";
+const FRESH_SECONDS = 300, SKEW_SECONDS = 60;
+const SIGNED_OUT_COOKIE = "__Host-studenthub_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0";
+const DELETED_RECEIPT = `<main id="main" class="profile-ui"><div class="p-shell"><section class="p-main p-card p-stack" data-receipt="account-deleted">`
+  + `<h1>Your StudentHub account is deleted</h1>`
+  + `<p role="status">You are signed out of StudentHub everywhere. You can no longer sign in to StudentHub, and companies no longer see your profile.</p>`
+  + `<p>Your Universe account is not changed.</p>`
+  + `<p>Nothing is erased: your pay, work, documents and history stay in StudentHub, hidden from companies. If you change your mind, contact StudentHub and they can restore your account.</p>`
+  + `<a class="p-button" href="/">StudentHub home</a></section></div></main>`;
+const OWN_REFUSED: Readonly<Record<string, string>> = {
+  has_roles: "Your account also has work access in StudentHub (staff, a company or a store). Ask StudentHub to remove that access first, then delete your account.",
+  assigned: "You have a current or future work assignment. Ask StudentHub to end it first, then delete your account.",
+  already_paused: "Your account is paused or already deleted. Contact StudentHub.",
+  reauth_stale: "Your sign-in is more than five minutes old. Sign in again, then delete your account.",
+  unknown_person: "Your account no longer exists.",
+};
+
 const decoded = (segment: string) => { try { return decodeURIComponent(segment); } catch { return undefined; } };
 const esc = (value: string) => value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const when = (iso: string) => `${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kuwait" }).format(new Date(iso))} Kuwait time`;
@@ -81,7 +106,8 @@ async function gate(people: PeopleDirectoryPage | undefined, service: PersonDele
 
 const line = (d: PersonDeletionRecord) => {
   const ended = d.state === "restored" ? `. Restored by ${esc(d.restoredByName ?? "Unknown")}, ${esc(when(d.restoredAt!))}` : "";
-  return `<li data-state="${d.state}"><strong>${esc(STATE[d.state])}</strong> by ${esc(d.deletedByName ?? "Unknown")}, ${esc(when(d.deletedAt))}${ended}</li>`;
+  const who = d.bySelf ? "the person themselves" : esc(d.deletedByName ?? "Unknown");
+  return `<li data-state="${d.state}"><strong>${esc(STATE[d.state])}</strong> by ${who}, ${esc(when(d.deletedAt))}${ended}</li>`;
 };
 
 export function renderPersonDeletion(ctx: GatewayRouteContext, person: Person, view: PersonDeletions, notice?: { kind: "done" | "error"; text: string }): string {
@@ -169,4 +195,64 @@ export const personDeletionRoute: GatewayRoute = { name: "person-deletion", hand
   }
   const [code, message] = REFUSED[outcome.reason] ?? [409, "This change could not be made."];
   return refuse(ctx, service!, g, code, message);
+} };
+
+type Fresh = { kind: "fresh"; personId: string; authTime: number } | { kind: "stale"; personId: string } | { kind: "ahead"; personId: string; wait: number };
+
+function ownPage(ctx: GatewayRouteContext, status: number, body: string): true {
+  ctx.writeHtml(ctx.response, status, ctx.pageDocument("Delete your account", `<main id="main" class="profile-ui"><div class="p-shell"><section class="p-main p-card p-stack">`
+    + `<a href="/account">Back to Account</a><h1>Delete your account</h1>${body}</section></div></main>`), {}, true);
+  return true;
+}
+
+function ownBody(origin: string | undefined, fresh: Fresh, error?: string): string {
+  const alert = error ? `<p class="error" role="alert">${esc(error)}</p>` : "";
+  const what = `<p>Deleting your account signs you out everywhere. You can no longer sign in to StudentHub, and companies no longer see your profile. `
+    + `Your Universe account is not changed.</p><p>Nothing is erased: your pay, work, documents and history stay in StudentHub, hidden from companies, so your account can be restored. `
+    + `If you change your mind, contact StudentHub and they can restore your account.</p>`;
+  if (fresh.kind === "ahead") return `${alert}${what}<p role="status">Your sign-in is a few seconds ahead of StudentHub's clock. Wait ${fresh.wait} seconds, then reload this page.</p>`;
+  if (fresh.kind === "stale") {
+    const again = origin ? `<a class="p-button p-primary" href="${esc(`/login/universe?${new URLSearchParams({ return_to: origin + OWN_DELETE_PATH, fresh: "1" })}`)}">Sign in again</a>` : "";
+    return `${alert}${what}<p>To make sure it is you, deleting your account needs a sign-in from the last five minutes.</p>${again}`;
+  }
+  return `${alert}${what}<form class="p-stack" method="post" action="${OWN_DELETE_PATH}"><label><input type="checkbox" name="confirm" value="yes" required> Delete my StudentHub account</label>`
+    + `<div class="p-actions"><button class="p-button p-primary" type="submit">Delete my account</button><a class="p-button" href="/account">Cancel</a></div></form>`;
+}
+
+async function freshness(service: PersonDeletionHttp, session: string | undefined, now: number): Promise<Fresh | undefined> {
+  const record = session ? await service.sessions.get(session) : undefined;
+  if (!record) return undefined;
+  const at = (record as { authTime?: unknown }).authTime;
+  if (typeof at !== "number" || !Number.isFinite(at) || now - at > FRESH_SECONDS || at > now + SKEW_SECONDS) return { kind: "stale", personId: record.personId };
+  if (at > now) return { kind: "ahead", personId: record.personId, wait: Math.ceil(at - now) };
+  return { kind: "fresh", personId: record.personId, authTime: at };
+}
+
+/** PD-29: GET and POST /account/delete, for the signed-in person only, never by an id in the request. */
+export const ownAccountDeletionRoute: GatewayRoute = { name: "own-account-deletion", handle: async (ctx) => {
+  const method = ctx.request.method, url = new URL(ctx.request.url ?? "/", "http://gateway.invalid");
+  if (url.pathname !== OWN_DELETE_PATH || (method !== "GET" && method !== "HEAD" && method !== "POST")) return false;
+  const service = ctx.login?.personDeletion;
+  if (!service || url.search !== "") { ctx.request.resume(); return status(ctx, 404); }
+  const origin = ctx.login?.web?.origin;
+  if (method === "POST" && (!origin || ctx.request.headers.origin !== origin || ctx.request.headers["sec-fetch-site"] === "cross-site")) {
+    ctx.request.resume();
+    return ownPage(ctx, 403, "<p>This form must be sent from StudentHub itself. Nothing changed.</p>");
+  }
+  const session = sessionCookie(ctx.request.headers.cookie);
+  const fresh = await freshness(service, session, service.now?.() ?? Date.now() / 1000);
+  if (!fresh) { ctx.request.resume(); return status(ctx, 401); }
+  if (method !== "POST") return ownPage(ctx, 200, ownBody(origin, fresh));
+  if (fresh.kind !== "fresh") { ctx.request.resume(); return ownPage(ctx, fresh.kind === "ahead" ? 409 : 403, ownBody(origin, fresh)); }
+  const body = await form(ctx.request, ["confirm"]);
+  if (body?.confirm !== "yes") return ownPage(ctx, 400, ownBody(origin, fresh, "Tick the box to confirm."));
+  const outcome = await service.store.selfDelete(fresh.personId, fresh.authTime);
+  if (outcome.kind === "deleted") {
+    // The receipt is this response itself, written only after the deletion committed, with the session cookie cleared.
+    // Nothing else shows it: not a visit, not a refusal, not the ordinary sign-out page.
+    ctx.writeHtml(ctx.response, 200, ctx.pageDocument("Account deleted", DELETED_RECEIPT), { "set-cookie": SIGNED_OUT_COOKIE, "cache-control": "no-store" });
+    return true;
+  }
+  const again: Fresh = outcome.reason === "reauth_stale" ? { kind: "stale", personId: fresh.personId } : fresh;
+  return ownPage(ctx, 409, ownBody(origin, again, OWN_REFUSED[outcome.reason] ?? "Your account could not be deleted. Contact StudentHub."));
 } };

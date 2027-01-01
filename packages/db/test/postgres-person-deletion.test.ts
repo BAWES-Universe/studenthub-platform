@@ -130,3 +130,51 @@ test("PD36_KEPT deletion rows are restored once, never deleted, and need the per
   await store.restore(s.staff, s.noor, id);
   await assert.rejects(pool.query("UPDATE person_deletions SET restored_at = clock_timestamp() WHERE id = $1", [id]), /only be restored, once/);
 });
+
+// PD-29 (migration 0426): the person deletes their own account, after signing in again.
+const nowSeconds = async () => Number((await pool.query<{ s: string }>("SELECT extract(epoch FROM clock_timestamp())::text AS s")).rows[0]!.s);
+
+test("PD29_SELF a person deletes their own account with a fresh sign-in; staff see it as theirs and can restore it", async () => {
+  const s = await setup();
+  await pool.query("INSERT INTO login_sessions (id, person_id, expires_at) VALUES ($1, $2, now() + interval '1 hour')", [`pd29-session-${randomUUID()}`, s.noor]);
+  const at = Math.floor(await nowSeconds()) - 60;
+  const id = await deleted(store.selfDelete(s.noor, at));
+  assert.equal(await live(s.noor), true, "PD29_SELF paused");
+  assert.equal((await pool.query("SELECT 1 FROM login_sessions WHERE person_id = $1", [s.noor])).rowCount, 0, "PD29_SELF signed out everywhere");
+  const row = (await pool.query<{ deleted_by: string; at: string }>("SELECT deleted_by, extract(epoch FROM self_auth_time)::bigint::text AS at FROM person_deletions WHERE id = $1", [id])).rows[0]!;
+  assert.deepEqual(row, { deleted_by: s.noor, at: String(at) }, "PD29_SELF the person and their sign-in time are recorded");
+  assert.equal((await pool.query("SELECT reason FROM account_pauses WHERE principal_id = $1 AND resumed_at IS NULL", [s.noor])).rows[0]!.reason, "Account deleted by the person");
+  const view = await store.read(s.staff, s.noor);
+  assert.equal(view!.deletions[0]!.bySelf, true, "PD29_SELF staff see who deleted it");
+  assert.deepEqual(await store.selfDelete(s.noor, at), { kind: "refused", reason: "already_paused" }, "PD29_SELF once");
+  assert.equal((await store.restore(s.staff, s.noor, id)).kind, "restored", "PD29_SELF staff can restore it");
+  await assert.rejects(pool.query("UPDATE person_deletions SET self_auth_time = now() WHERE id = $1", [id]), /only be restored, once/, "PD29_SELF the sign-in time is kept as written");
+  const other = await setup();
+  assert.equal(((await store.read(other.staff, other.noor))!.deletions.length), 0);
+  await deleted(store.delete(other.staff, other.noor));
+  assert.equal((await store.read(other.staff, other.noor))!.deletions[0]!.bySelf, false, "PD29_SELF a staff deletion is not the person's");
+});
+
+test("PD29_REFUSE an old sign-in, work access beyond the candidate role, a store grant, or an assignment change nothing", async () => {
+  const s = await setup();
+  const now = await nowSeconds();
+  assert.deepEqual(await store.selfDelete(s.noor, Math.floor(now) - 400), { kind: "refused", reason: "reauth_stale" }, "PD29_REFUSE older than five minutes (and skew)");
+  assert.deepEqual(await store.selfDelete(s.noor, Math.floor(now) + 120), { kind: "refused", reason: "reauth_stale" }, "PD29_REFUSE in the future");
+  assert.deepEqual(await store.selfDelete(s.staff, Math.floor(now)), { kind: "refused", reason: "has_roles" }, "PD29_REFUSE a staff account");
+  assert.deepEqual(await store.selfDelete(s.owner, Math.floor(now)), { kind: "refused", reason: "has_roles" }, "PD29_REFUSE a company owner");
+  assert.deepEqual(await store.selfDelete(`pd29-missing-${randomUUID()}`, Math.floor(now)), { kind: "refused", reason: "unknown_person" });
+  const manager = await person([], "Manager");
+  const storeId = randomUUID();
+  await pool.query("INSERT INTO organization_stores (id, org_id, name, location, created_by_ref, updated_by_ref) VALUES ($1, $2, 'Avenues', 'Hall 2', $3, $3)", [storeId, s.company, REF]);
+  await pool.query("INSERT INTO store_manager_access (id, org_id, store_id, principal_id, granted_by) VALUES ($1, $2, $3, $4, $5)", [randomUUID(), s.company, storeId, manager, s.admin]);
+  assert.deepEqual(await store.selfDelete(manager, Math.floor(now)), { kind: "refused", reason: "has_roles" }, "PD29_REFUSE a store manager");
+  assert.equal((await pool.query("SELECT 1 FROM store_manager_access WHERE principal_id = $1 AND revoked_at IS NULL", [manager])).rowCount, 1, "PD29_REFUSE the store access is kept");
+  await pool.query(`INSERT INTO work_assignments (id, person_principal_id, org_id, store_id, contract_resolution, start_date, end_date, source, created_by)
+    VALUES ($1, $2, $3, $4, '{}', '2026-01-01', NULL, 'staff', $5)`, [randomUUID(), s.noor, s.company, storeId, s.staff]);
+  assert.deepEqual(await store.selfDelete(s.noor, Math.floor(now)), { kind: "refused", reason: "assigned" }, "PD29_REFUSE a current assignment");
+  for (const who of [s.noor, s.staff, s.owner, manager]) assert.equal(await live(who), false, "PD29_REFUSE nobody is paused");
+  const pause = randomUUID();
+  await pool.query("INSERT INTO account_pauses (id, principal_id, paused_by, reason, suspended_grants, suspended_stores) VALUES ($1, $2, $3, 'test pause', '[]', '[]')", [pause, s.owner, s.staff]);
+  await assert.rejects(pool.query("INSERT INTO person_deletions (id, principal_id, pause_id, deleted_by) VALUES ($1, $2, $3, $2)", [randomUUID(), s.owner, pause]), /person_deletions_self_auth/, "PD29_REFUSE a self deletion without a sign-in time");
+  await assert.rejects(pool.query("INSERT INTO person_deletions (id, principal_id, pause_id, deleted_by, self_auth_time) VALUES ($1, $2, $3, $4, now())", [randomUUID(), s.owner, pause, s.staff]), /person_deletions_self_auth/, "PD29_REFUSE a staff deletion with one");
+});
