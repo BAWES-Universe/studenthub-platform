@@ -55,7 +55,7 @@ Each lane closes its own gates in the PR that earns them, in the same diff as th
 
 ## Checkpoints
 
-`release candidate` (the default, 17 Dec) checks every row except the steps that can only happen later: K-6, K-7, PAY-SHADOW and SWITCHES belong to `cutover` (31 Dec to 1 Jan), and K-8 to `retired`. K-1 is a candidate gate: building the maintenance mode and rehearsing its rollback; switching it on in production is part of K-7. Each checkpoint also checks everything before it.
+`release candidate` (the default, 24 Jan 2027) checks every row except the steps that can only happen later: K-6, K-7, PAY-SHADOW and SWITCHES belong to `cutover` (31 Jan to 1 Feb 2027), and K-8 to `retired`. K-1 is a candidate gate: building the maintenance mode and rehearsing its rollback; switching it on in production is part of K-7. Each checkpoint also checks everything before it.
 
 ## Evidence follows its subject
 

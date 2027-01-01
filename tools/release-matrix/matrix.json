@@ -3,8 +3,8 @@
   "dates": {
     "goldenPath": "2026-12-01",
     "remainingParity": "2026-12-10",
-    "releaseCandidate": "2026-12-17",
-    "fullMigrationLive": "2027-01-01"
+    "releaseCandidate": "2027-01-24",
+    "fullMigrationLive": "2027-02-01"
   },
   "lanes": {
     "shell": {
@@ -2167,9 +2167,9 @@
       }
     },
     "PAY-SHADOW": {
-      "title": "December shadow month with zero unexplained difference",
+      "title": "January shadow month with zero unexplained difference",
       "lane": "pay",
-      "subject": "requirement r1",
+      "subject": "requirement r2",
       "gates": {
         "done": {
           "state": "open"
