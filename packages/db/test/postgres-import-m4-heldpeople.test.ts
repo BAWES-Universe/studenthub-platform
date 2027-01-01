@@ -118,8 +118,8 @@ test("HELDPEOPLE_RUN heldpeople holds each payable unlinked candidate once, gran
     assert.deepEqual([first.exit, first.receipt.status], [0, "ok"], "the run ends ok");
     assert.deepEqual(first.receipt.heldPeople, {
       payable: 3, reasons: { contract: 1, store: 1, pay: 1 }, unapproved: 1,
-      unreadable: { candidate: 0, contract: 0, transfer: 0, transfer_candidate: 0 },
-      write: { held: 2, alreadyHeld: 0, linked: 1, queued: 1, alreadyQueued: 0 }, granted: 2,
+      unreadable: { candidate: 0, approval: 0, contract: 0, transfer: 0, transfer_candidate: 0 }, approvalComplete: true,
+      write: { held: 2, alreadyHeld: 0, linked: 1, queued: 1, stillOpen: 0, resolvedInLegacy: 0, unapprovedAgain: 0, unread: 0 }, granted: 2,
     }, "payable, held, queued and granted counts");
     const { rows: held } = await pool.query("SELECT h.principal_id, h.legacy_candidate_id, p.email FROM legacy_held_people h JOIN principals p ON p.id = h.principal_id ORDER BY 2");
     assert.deepEqual(held, [{ principal_id: "legacy-candidate-2", legacy_candidate_id: "2", email: null }, { principal_id: "legacy-candidate-3", legacy_candidate_id: "3", email: null }],
@@ -134,11 +134,36 @@ test("HELDPEOPLE_RUN heldpeople holds each payable unlinked candidate once, gran
     assert.deepEqual(changed.filter((n) => !/audit/.test(n)), WRITTEN, "only the held people, their grants and the queue change, besides the grant audit");
 
     const replay = await h.run();
-    assert.deepEqual(replay.receipt.heldPeople!.write, { held: 0, alreadyHeld: 2, linked: 1, queued: 0, alreadyQueued: 1 }, "a replay holds and queues nothing new");
+    assert.deepEqual(replay.receipt.heldPeople!.write, { held: 0, alreadyHeld: 2, linked: 1, queued: 0, stillOpen: 1, resolvedInLegacy: 0, unapprovedAgain: 0, unread: 0 },
+      "a replay holds and queues nothing new");
     assert.equal(replay.receipt.heldPeople!.granted, 0, "a replay grants nothing new");
     assert.deepEqual(await digests(), after, "a replay changes nothing");
 
     for (const f of h.files()) for (const v of ["legacy-candidate-", db.person1]) assert.ok(!f.text.includes(v), `${f.name} carries no ${v}`);
+  } finally { await h.close(); }
+});
+
+test("HELDPEOPLE_APPROVAL legacy approving a queued candidate resolves the item; a read with an unreadable flag is incomplete and drops nothing", async (t) => {
+  const db = await isolated(t), { pool } = db;
+  let sources = legacy();
+  const h = await harness(db, () => sources);
+  const open = async () => (await pool.query(`SELECT q.legacy_candidate_id FROM profile_review_queue q
+    WHERE NOT EXISTS (SELECT 1 FROM profile_review_source_resolutions r WHERE r.legacy_candidate_id = q.legacy_candidate_id) ORDER BY 1`)).rows.map((r) => r.legacy_candidate_id);
+  try {
+    assert.equal((await h.run()).exit, 0);
+    assert.deepEqual(await open(), ["4"]);
+    // Candidate 1's flag cannot be read: the sync is told the read was incomplete, reports no unread, and drops nothing.
+    sources = { ...legacy(), candidate: legacy().candidate!.map((c) => c.candidate_id === 1 ? { ...c, approved: null } : c) };
+    const partial = await h.run();
+    assert.deepEqual([partial.exit, partial.receipt.heldPeople!.approvalComplete, partial.receipt.heldPeople!.unreadable.approval, partial.receipt.heldPeople!.write.unread],
+      [0, false, 1, null], "an unreadable approved flag makes the sync incomplete");
+    assert.deepEqual(await open(), ["4"]);
+    // Legacy approves candidate 4: the open item is resolved as approved in legacy.
+    sources = { ...legacy(), candidate: legacy().candidate!.map((c) => c.candidate_id === 4 ? { ...c, approved: 1 } : c) };
+    const approved = await h.run();
+    assert.deepEqual([approved.exit, approved.receipt.heldPeople!.write.resolvedInLegacy, approved.receipt.heldPeople!.write.stillOpen],
+      [0, 1, 0], "a candidate approved in legacy leaves the queue");
+    assert.deepEqual(await open(), []);
   } finally { await h.close(); }
 });
 

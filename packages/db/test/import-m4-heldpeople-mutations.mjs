@@ -19,7 +19,7 @@ const planner = built("tools/legacy-import/src/m4-heldpeople.js");
 const cli = built("tools/legacy-import/src/m4-cli.js");
 const suiteUrl = built("packages/db/test/postgres-import-m4-heldpeople.test.js");
 const suite = fileURLToPath(suiteUrl);
-const JOURNEYS = ["HELDPEOPLE_RUN", "HELDPEOPLE_REFUSED"];
+const JOURNEYS = ["HELDPEOPLE_RUN", "HELDPEOPLE_APPROVAL", "HELDPEOPLE_REFUSED"];
 const BASELINE_STEP = "payable, held, queued and granted counts";
 const mutations = [
   ["a deleted candidate is payable", BASELINE_STEP, "HELDPEOPLE_RUN", planner,
@@ -30,6 +30,10 @@ const mutations = [
     "byContract.has(id) || byStore.has(id) || byPay.has(id)", "byContract.has(id) || byPay.has(id)"],
   ["the review queue is filtered by the payable rule", BASELINE_STEP, "HELDPEOPLE_RUN", planner,
     "unapproved: [...unapproved].sort(numeric)", "unapproved: [...unapproved].filter((id) => live.has(id) && (byContract.has(id) || byStore.has(id) || byPay.has(id))).sort(numeric)"],
+  ["only unapproved candidates are synced (legacy approvals never resolve the queue)", "a candidate approved in legacy leaves the queue", "HELDPEOPLE_APPROVAL", planner,
+    "    else\n            approval.set(id, approved);", "    else if (!approved)\n            approval.set(id, approved);"],
+  ["the sync is always told the read was complete", "an unreadable approved flag makes the sync incomplete", "HELDPEOPLE_APPROVAL", planner,
+    "approvalComplete: unreadable.candidate === 0 && unreadable.approval === 0,", "approvalComplete: true,"],
   ["the candidate grant is skipped", BASELINE_STEP, "HELDPEOPLE_RUN", cli,
     "granted = await target.grantHeld(operator);", "granted = 0;"],
   ["a linked candidate is held as well", BASELINE_STEP, "HELDPEOPLE_RUN", store,

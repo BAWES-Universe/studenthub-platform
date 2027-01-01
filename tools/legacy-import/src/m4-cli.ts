@@ -353,12 +353,20 @@ export interface RecruitCounts {
  * Refs, digests and sums are in the private report.
  */
 /** The `heldpeople` receipt: counts only. */
+/** What `holdPeople` wrote: the held rows, then the review queue's sync counts (`ProfileReviewSyncResult`). */
+export interface HeldPeopleWrite {
+  readonly held: number; readonly alreadyHeld: number; readonly linked: number;
+  readonly queued: number; readonly stillOpen: number; readonly resolvedInLegacy: number; readonly unapprovedAgain: number;
+  readonly unread: number | null;
+}
 export interface HeldPeopleCounts {
   readonly payable: number;
   readonly reasons: { readonly contract: number; readonly store: number; readonly pay: number };
   readonly unapproved: number;
   readonly unreadable: Readonly<Record<string, number>>;
-  readonly write: { readonly held: number; readonly alreadyHeld: number; readonly linked: number; readonly queued: number; readonly alreadyQueued: number };
+  /** The sync read every candidate whole (no unreadable id or approved flag), so the queue reported `unread`. */
+  readonly approvalComplete: boolean;
+  readonly write: HeldPeopleWrite;
   readonly granted: number;
 }
 
@@ -754,9 +762,9 @@ export interface WriteTarget {
   heldPeopleReady(): Promise<boolean>;
   /**
    * In one transaction on the lock-holding session: a held person for each payable candidate without one (or a link),
-   * and the review queue rows for the unapproved candidates. Only after claimWriter.
+   * and the review queue's sync with every candidate's legacy approved flag. Only after claimWriter.
    */
-  holdPeople(run: string, payable: readonly string[], unapproved: readonly string[]): Promise<{ held: number; alreadyHeld: number; linked: number; queued: number; alreadyQueued: number }>;
+  holdPeople(run: string, payable: readonly string[], approval: { readonly rows: readonly { readonly legacyCandidateId: string; readonly approved: boolean }[]; readonly complete: boolean }): Promise<HeldPeopleWrite>;
   /** After holdPeople commits: the audited candidate grant on the operator root for each held person still without it. */
   grantHeld(rootOrgId: string): Promise<number>;
   /** The read model's totals per legacy company, period and status (PostgresLegacyPayTotalsReads), on the lock-holding session; only after claimWriter. */
@@ -1295,16 +1303,17 @@ export function postgresTarget(url: string, actorRef: string, operatorOrgId: str
     heldPeopleReady: async () => {
       try { return (await pool.query<{ ready: boolean }>(HELD_PEOPLE_READY_SQL, [M4_HELD_REQUIRED_MIGRATIONS])).rows[0]?.ready === true; } catch { return false; }
     },
-    holdPeople: async (run, payable, unapproved) => {
+    holdPeople: async (run, payable, approval) => {
       if (!writer) throw new Error("m4.writerNotClaimed");
       const client = await writer.connect();
       let broken = false;
       try {
         await client.query("BEGIN");
         const held = await PostgresLegacyHeldPeople.hold(client, run, payable.map((legacyCandidateId) => ({ legacyCandidateId, displayName: null })));
-        const queue = await PostgresProfileReviewStore.queueLegacyUnapproved(client, run, unapproved.map((legacyCandidateId) => ({ legacyCandidateId })));
+        const queue = await PostgresProfileReviewStore.syncLegacyApproval(client, run, { rows: approval.rows, complete: approval.complete });
         await client.query("COMMIT");
-        return { ...held, queued: queue.queued, alreadyQueued: queue.alreadyQueued };
+        return { ...held, queued: queue.queued, stillOpen: queue.stillOpen, resolvedInLegacy: queue.resolvedInLegacy,
+          unapprovedAgain: queue.unapprovedAgain, unread: queue.unread };
       } catch (error) {
         try { await client.query("ROLLBACK"); } catch { broken = true; }
         throw error;
@@ -2834,7 +2843,8 @@ async function payHistoryRun(deps: CliDeps, revision: string, targetId: string,
  * synthetic tests only until a staging run is authorized by the plan.
  *
  * It has the gates of `payhistory` with migrations 0215, 0421 and 0422 (`schema`). Payable is the agreed rule
- * (`planHeldPeople`); the queue takes every `approved = 0` candidate, payable or not. No name, contact or free text is
+ * (`planHeldPeople`); the review queue is synced with every candidate's approved flag, payable or not, and told the read
+ * was complete only when no candidate row was unreadable. No name, contact or free text is
  * read. Both writes are one transaction on the lock-holding session, idempotent, and never undo a takeover. The
  * candidate grant then goes through the audited authz store, once per held person still without it, so a run stopped
  * between the two is repaired by the next. The receipt holds counts only. Exit 0 ok, 2 refused, 1 failed.
@@ -2895,17 +2905,17 @@ async function heldPeopleRun(deps: CliDeps, revision: string, targetId: string,
   // The run name ties every held row to this invocation and the build that made it.
   const run = `m4:${env.M4_INVOCATION}:${M4_HELD_REVISION}`;
   let write: Awaited<ReturnType<WriteTarget["holdPeople"]>>;
-  try { write = await target.holdPeople(run, plan.payable, plan.unapproved); } catch { return fail(await target.stillHeld() ? "m4held.write" : "m4.writerLost"); }
+  try { write = await target.holdPeople(run, plan.payable, { rows: plan.approval, complete: plan.approvalComplete }); } catch { return fail(await target.stillHeld() ? "m4held.write" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");
   let granted: number;
   try { granted = await target.grantHeld(operator); } catch { return fail(await target.stillHeld() ? "m4held.grant" : "m4.writerLost"); }
   if (!await target.stillHeld()) return fail("m4.writerLost");
   const counts: HeldPeopleCounts = { payable: plan.payable.length, reasons: plan.reasons, unapproved: plan.unapproved.length,
-    unreadable: plan.unreadable, write, granted };
+    unreadable: plan.unreadable, approvalComplete: plan.approvalComplete, write, granted };
   bind(bound, counts);
   publish("ok");
   deps.log(`heldpeople payable=${counts.payable} contract=${plan.reasons.contract} store=${plan.reasons.store} pay=${plan.reasons.pay} unapproved=${counts.unapproved}`);
-  deps.log(`heldpeople write held=${write.held} alreadyHeld=${write.alreadyHeld} linked=${write.linked} queued=${write.queued} alreadyQueued=${write.alreadyQueued} granted=${granted}`);
+  deps.log(`heldpeople write held=${write.held} alreadyHeld=${write.alreadyHeld} linked=${write.linked} queued=${write.queued} stillOpen=${write.stillOpen} resolvedInLegacy=${write.resolvedInLegacy} unapprovedAgain=${write.unapprovedAgain} unread=${write.unread ?? "-"} granted=${granted}`);
   deps.log(`m4 heldpeople ok invocation=${env.M4_INVOCATION} generation=${provenance.generation} revision=${revision} artifact=${artifact}`);
   return 0;
 }

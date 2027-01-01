@@ -27,9 +27,15 @@ test("HELD_PAYABLE by a live contract, a current store or a line in the last 12 
   assert.deepEqual(p.reasons, { contract: 1, store: 1, pay: 1 });
 });
 
-test("HELD_QUEUE takes every approved = 0 candidate, payable or not", () => {
+test("HELD_QUEUE syncs every candidate's approved flag, payable or not, complete only when every row was read whole", () => {
   const p = planHeldPeople(s({ candidate: [cand(1, { approved: 0 }), cand(2, { approved: 0, deleted: 1 }), cand(3)] }), "2026-12-31");
   assert.deepEqual([p.payable, p.unapproved], [[], ["1", "2"]]);
+  assert.deepEqual(p.approval, [{ legacyCandidateId: "1", approved: false }, { legacyCandidateId: "2", approved: false }, { legacyCandidateId: "3", approved: true }]);
+  assert.equal(p.approvalComplete, true);
+  const partial = planHeldPeople(s({ candidate: [cand(1, { approved: null }), cand(3)] }), "2026-12-31");
+  assert.deepEqual([partial.approval, partial.unreadable.approval, partial.approvalComplete], [[{ legacyCandidateId: "3", approved: true }], 1, false]);
+  const badId = planHeldPeople(s({ candidate: [{ candidate_id: "x", deleted: 0, approved: 1 }, cand(3)] }), "2026-12-31");
+  assert.equal(badId.approvalComplete, false);
 });
 
 test("HELD_UNREADABLE rows are counted and make no one payable", () => {

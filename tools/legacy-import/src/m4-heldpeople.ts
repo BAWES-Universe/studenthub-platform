@@ -8,7 +8,8 @@
 // - a current store (`candidate.store_id` set);
 // - a line (`transfer_candidate`, not deleted) on a transfer (not deleted) that ends within the 12 months before the
 //   run date.
-// The review queue takes every candidate with `approved = 0`, payable or not.
+// The review queue is synced with every candidate's legacy approved flag, payable or not: `approved = 0` queues,
+// `approved = 1` resolves an open item as approved in legacy (access lane, PD-04 syncLegacyApproval).
 //
 // No name, contact or free text is read: a held person starts with no display name, and the profile snapshot (M-1)
 // stays the place a name is read from. It writes nothing. Results carry legacy ids and counts only.
@@ -85,20 +86,30 @@ export interface HeldPlan {
   readonly reasons: { readonly contract: number; readonly store: number; readonly pay: number };
   /** Candidates waiting for legacy's profile approval (`approved = 0`), sorted. */
   readonly unapproved: readonly string[];
-  /** Rows whose id or flags could not be read; they make no one payable and are counted. */
-  readonly unreadable: { readonly candidate: number; readonly contract: number; readonly transfer: number; readonly transfer_candidate: number };
+  /**
+   * Every candidate read with its legacy approved flag, sorted, for the review queue's sync: approved = 0 queues,
+   * approved = 1 resolves an open item as approved in legacy.
+   */
+  readonly approval: readonly { readonly legacyCandidateId: string; readonly approved: boolean }[];
+  /** Every candidate row was read whole, approved flag included, so the sync may report open items it did not read. */
+  readonly approvalComplete: boolean;
+  /** Rows whose id or flags could not be read; they make no one payable and are counted. `approval`: readable id, unreadable approved flag. */
+  readonly unreadable: { readonly candidate: number; readonly approval: number; readonly contract: number; readonly transfer: number; readonly transfer_candidate: number };
 }
 
 export function planHeldPeople(sources: M4HeldSources, runDate: string): HeldPlan {
   if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(runDate)) throw new Error("m4held.badRunDate");
   const since = twelveMonthsBefore(runDate);
-  const unreadable = { candidate: 0, contract: 0, transfer: 0, transfer_candidate: 0 };
+  const unreadable = { candidate: 0, approval: 0, contract: 0, transfer: 0, transfer_candidate: 0 };
   const live = new Set<string>();
   const unapproved = new Set<string>();
+  const approval = new Map<string, boolean>();
   const byStore = new Set<string>();
   for (const row of sources.candidate) {
     const id = legacyId(row.candidate_id), deleted = flag(row.deleted), approved = flag(row.approved);
     if (!id || deleted === undefined) { unreadable.candidate++; continue; }
+    if (approved === undefined) unreadable.approval++;
+    else approval.set(id, approved);
     if (approved === false) unapproved.add(id);
     if (deleted) continue;
     live.add(id);
@@ -127,7 +138,9 @@ export function planHeldPeople(sources: M4HeldSources, runDate: string): HeldPla
   const payable = [...live].filter((id) => byContract.has(id) || byStore.has(id) || byPay.has(id)).sort(numeric);
   const reasons = { contract: payable.filter((id) => byContract.has(id)).length, store: payable.filter((id) => byStore.has(id)).length,
     pay: payable.filter((id) => byPay.has(id)).length };
-  return { payable, reasons, unapproved: [...unapproved].sort(numeric), unreadable };
+  const approvalRows = [...approval.keys()].sort(numeric).map((legacyCandidateId) => ({ legacyCandidateId, approved: approval.get(legacyCandidateId)! }));
+  return { payable, reasons, unapproved: [...unapproved].sort(numeric), approval: approvalRows,
+    approvalComplete: unreadable.candidate === 0 && unreadable.approval === 0, unreadable };
 }
 
 const numeric = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
