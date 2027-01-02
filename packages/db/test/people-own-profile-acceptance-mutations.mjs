@@ -21,7 +21,7 @@ const mutations = [
   ["the saved name does not head the page", "saved profile: the name heads the page", "C01_ACCEPT_OWN", pages,
     'name = displayName.state === "available" ? displayName.value : text("title.fallback")', 'name = text("title.fallback")'],
   ["the history hides the person's own updates", "saved profile: both show as updated by the candidate", "C01_ACCEPT_OWN", pages,
-    'field.freshness.kind === "written_by_person" ? "meta.updated"', 'field.freshness.kind === "never" ? "meta.updated"'],
+    'field.freshness.kind === "written_by_person" ? (field.freshness.editedBy === "staff" ? "meta.updatedByStaff" : "meta.updated")', 'field.freshness.kind === "never" ? (field.freshness.editedBy === "staff" ? "meta.updatedByStaff" : "meta.updated")'],
   ["an unknown session reaches the profile", "unknown session: /profile status as signed out", "C01_ACCEPT_DENIED", login,
     "const session = await sessions.get(request.sessionId);\n                if (!session)\n                    return rejected(401);\n                if (request.personId",
     "const session = await sessions.get(request.sessionId);\n                if (request.personId"],

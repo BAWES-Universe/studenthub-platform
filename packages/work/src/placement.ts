@@ -399,6 +399,9 @@ export class PlacementService {
     const ancestors = await this.#store.organizationAncestors(existing.orgId) ?? [];
     if (!isStaffFor(await this.#grants.listGrantsForPrincipal(actorId), existing.orgId, ancestors)) return { kind: "refused", code: "forbidden" };
     return this.#store.transaction(async (tx): Promise<EndOutcome> => {
+      // The person's access lock first (PD-33): staff setting job status to "not looking" check for a current or
+      // future placement under the same lock, so an extension can't slip past that check. A pause doesn't block this.
+      await tx.lockPersonPaused(existing.personId);
       const current = await tx.lockAssignment(existing.id);
       if (!current) return { kind: "refused", code: "assignment_not_found" };
       if (endDate !== null && endDate < current.startDate) return { kind: "refused", code: "end_before_start" };

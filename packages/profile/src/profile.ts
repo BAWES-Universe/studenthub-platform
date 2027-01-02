@@ -184,7 +184,8 @@ function written<T>(spec: FieldSpec, value: T, observedAt: string): AvailablePro
   });
 }
 
-type WrittenPreference = Readonly<{ value: unknown; updatedAt: string; editValue?: string }>;
+/** editedBy "staff": the latest write of this field was a staff edit (PD-31), not the person. */
+type WrittenPreference = Readonly<{ value: unknown; updatedAt: string; editValue?: string; editedBy?: "staff" }>;
 type ProfilePreferences = Readonly<{ language?: unknown; updatedAt?: string; civilId?: Readonly<{ country:"KW"|"BH"|null; maskedNumber:string|null; expiry:string|null; needsReview:boolean; updatedAt:string }>; area?: Readonly<{areaId:string|null;areaNameEn:string|null;areaNameAr:string|null;latitude:number|null;longitude:number|null;updatedAt:string}> } & Partial<Record<"displayName" | "arabicName" | "objective" | "intro" | "preferredTime" | "gender" | "birthDate" | "drivingLicence" | "jobSearchStatus" | "phone" | "handle" | "nationality" | "university" | "kuwaitiMother", WrittenPreference>>>;
 
 function applyPreferences(profile: OwnProfileProjection, preferences: ProfilePreferences | null): OwnProfileProjection {
@@ -242,9 +243,14 @@ function applyPreferences(profile: OwnProfileProjection, preferences: ProfilePre
   }
   for (const name of ["phone", "handle"] as const) {
     const preference = preferences[name];
-    if (!preference || preference.value === null) continue;
+    if (!preference) continue;
     try {
       if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(preference.updatedAt) || !Number.isFinite(Date.parse(preference.updatedAt))) throw new TypeError("malformed preference timestamp");
+      // A recorded clear is kept as not recorded with its write time, so a staff clear still says who cleared it.
+      if (preference.value === null) {
+        fields[name] = Object.freeze({ state: "unavailable", reason: "not_recorded", provenance: provenance(name), freshness: Object.freeze({ kind: "written_by_person", observedAt: preference.updatedAt }) }) as never;
+        continue;
+      }
       const valid = name === "phone" ? /^\+[0-9]{8,15}$/.test(String(preference.value)) : /^[a-z][a-z0-9._-]{2,29}$/.test(String(preference.value));
       if (!valid) continue;
       const spec = fieldSpec(name, name === "phone" ? "Phone number" : "Profile link", "Platform-owned contact value.", text(name === "phone" ? 16 : 30));
@@ -272,6 +278,14 @@ function applyPreferences(profile: OwnProfileProjection, preferences: ProfilePre
   // field has been written. Nobody wrote these derived fields themselves.
   for (const name of ["isProfileCompleted", "pendingFields"] as const) {
     fields[name] = unavailable(PROFILE_FIELD_SPECS[name], "", "not_recorded") as never;
+  }
+  // PD-31: a field whose latest write was a staff edit says so, rather than "updated by you".
+  for (const name of ["displayName", "arabicName", "objective", "intro", "preferredTime", "gender", "birthDate", "drivingLicence", "jobSearchStatus", "nationality", "university", "kuwaitiMother", "phone", "handle"] as const) {
+    if ((preferences as Record<string, WrittenPreference | undefined>)[name]?.editedBy !== "staff") continue;
+    for (const key of name === "birthDate" ? ["birthDate", "age"] as const : [name] as const) {
+      const field = (fields as Record<string, { freshness: FieldFreshness } | undefined>)[key];
+      if (field?.freshness.kind === "written_by_person") (fields as Record<string, unknown>)[key] = Object.freeze({ ...field, freshness: Object.freeze({ ...field.freshness, editedBy: "staff" as const }) });
+    }
   }
   return Object.freeze({ ...profile, fields: Object.freeze(fields) });
 }

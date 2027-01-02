@@ -5,7 +5,7 @@
  *
  * `checkMatrix` is structural (does the matrix cover exactly what the contract says
  * exists). `blockers` is the release question (what is still open).
- * The 17 Dec candidate needs zero blockers; the check must pass on every PR.
+ * The 24 Jan candidate needs zero blockers; the check must pass on every PR.
  */
 import type { ContractIssue, ParsedContract } from "./contract.js";
 
@@ -72,7 +72,7 @@ export interface Matrix {
 
 /**
  * Which checkpoint a release step belongs to. `release` checks one checkpoint and every
- * one before it: `candidate` (17 Dec), `cutover` (31 Dec to 1 Jan), `retired` (legacy
+ * one before it: `candidate` (24 Jan 2027), `cutover` (31 Jan to 1 Feb 2027), `retired` (legacy
  * switched off after retention sign-off). Every other row is a candidate gate.
  */
 export const PHASES = ["candidate", "cutover", "retired"] as const;
@@ -128,7 +128,7 @@ export const RELEASE_STEPS: Readonly<Record<string, string>> = {
   "X-4": "Backup restore proven, timed, with row counts",
   "X-5": "Main pages measured at legacy volume",
   "PAY-REPLAY": "Twelve-month payroll replay with zero unexplained difference",
-  "PAY-SHADOW": "December shadow month with zero unexplained difference",
+  "PAY-SHADOW": "January shadow month with zero unexplained difference",
   "REFRESH": "Daily read-only legacy refresh on staging",
   "STAFF-HOURS-FALLBACK": "Staff time export: a session left without an end shows the staff record's hours per day, as legacy did; the work lane's hoursPerDay port is wired to the staff record, not left blank",
   "SWITCHES": "Lane switches turned on at cutover as legacy stops writing each domain: WORK_LANE_ENABLED=true (with SAFE_WRITE_SIGNING_KEY) when legacy stops writing hours, after the work ports are wired in login-runtime (access managedStores and comms notices)",
@@ -148,6 +148,9 @@ export const REQUIREMENT_REVISION: Readonly<Record<string, number>> = {
   // when `clean` (no ref held for an unknown digest or a conflict), and runs stay dry runs
   // until the legacy writer's time_zone is read from the mirror and recorded.
   "import M-5": 3,
+  // r2: the shadow month is January 2027, run on both systems before the 1 Feb 2027 switch
+  // (Khalid, 31 Dec 2026); the December 2026 shadow month no longer counts.
+  "release PAY-SHADOW": 2,
 };
 
 export const requirementSubject = (section: "import" | "release", id: string): string =>
@@ -263,7 +266,7 @@ export function checkMatrix(matrix: Matrix, contract: ParsedContract): ContractI
 
 /**
  * Everything still open up to and including `phase` (default: every checkpoint). The
- * 17 Dec candidate is `blockers(matrix, "candidate")`.
+ * 24 Jan candidate is `blockers(matrix, "candidate")`.
  */
 export function blockers(matrix: Matrix, phase: Phase = "retired"): Blocker[] {
   const upTo = PHASES.indexOf(phase);
@@ -361,10 +364,10 @@ export function checkServed(matrix: Matrix, read: (file: string) => string | und
 /** When each gate is due: built gates by remaining parity, the rest by their checkpoint. */
 export function dueDate(matrix: Matrix, section: string, id: string, gate: string): string {
   const phase = phaseOf(section, id);
-  if (phase === "cutover") return matrix.dates.fullMigrationLive ?? "2027-01-01";
+  if (phase === "cutover") return matrix.dates.fullMigrationLive ?? "2027-02-01";
   if (phase === "retired") return "after cutover";
   if (gate === "built" && section === "screen") return matrix.dates.remainingParity ?? "2026-12-10";
-  return matrix.dates.releaseCandidate ?? "2026-12-17";
+  return matrix.dates.releaseCandidate ?? "2027-01-24";
 }
 
 export interface Burndown {

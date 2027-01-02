@@ -35,6 +35,8 @@ export interface FieldProvenance {
 export interface FieldFreshness {
   readonly kind: "imported_snapshot" | "written_by_person" | "derived";
   readonly observedAt: string;
+  /** PD-31: present when the latest write was a staff edit rather than the person's own. */
+  readonly editedBy?: "staff";
 }
 
 export interface AvailableProfileField<T> {

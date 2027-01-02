@@ -61,7 +61,7 @@ function campaignsHtml(page: CampaignsPage, alert?: string): string {
       + `<form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="${esc(c.id)}"><button type="submit">Retire</button></form></details>`;
     return `<tr${c.retired ? ` class="retired"` : ""}>${cells}<td>${esc(c.investment)}</td><td>${c.clicks.recent}</td><td>${c.clicks.total}</td><td>${edit}</td></tr>`;
   }).join("");
-  return `<main><h1>Marketing campaigns</h1><p>UTM campaigns staff tag links with, as of ${esc(page.day)} (Kuwait time). `
+  return `<main class="profile-main"><h1>Marketing campaigns</h1><p>UTM campaigns staff tag links with, as of ${esc(page.day)} (Kuwait time). `
     + `Recent clicks are the last ${page.clickDays} days.</p>`
     + (alert ? `<p role="alert">${esc(alert)}</p>` : "")
     + `<p>Also tracked in legacy, waiting on other lanes:</p><ul>${missing}</ul>`
