@@ -66,7 +66,7 @@ function formPage(path: string): string {
 }
 
 export const CLASS_LABELS: Record<string, string> = { "account.notice": "Account notice", "civil_id.result": "Civil ID result", "staff.morning_summary": "Morning summary", "staff.firing_spike": "Firing spike", "recruit.invitation": "Job invitation", "person.birthday": "Birthday", "person.civil_id_expired": "Civil ID expired", "person.civil_id_expiring": "Civil ID expiring", "person.bank_details_missing": "Bank details missing", "person.warning": "Warning notice" };
-export const STATE_LABELS: Record<string, string> = { pending: "Waiting to send", sending: "Sending", sent: "Sent", failed: "Not delivered", not_sent: "Not sent", suppressed: "Switched off by the person" };
+export const STATE_LABELS: Record<string, string> = { pending: "Waiting to send", sending: "Sending", sent: "Sent", failed: "Not delivered", not_sent: "Not sent", suppressed: "Stopped before sending" };
 const iso = (d: Date | null) => d ? d.toISOString() : null;
 
 async function deliveryLog(req: IncomingMessage, res: ServerResponse, service: StaffMessagesHttpService, recipient: string, rawPage: string | null): Promise<true> {
