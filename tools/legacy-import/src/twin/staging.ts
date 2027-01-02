@@ -80,9 +80,9 @@ export interface BrowserLike {
 
 /** The part of a Playwright `Route` the staging guard uses. */
 export interface RouteLike {
-  request(): { url(): string };
+  request(): { url(): string; method?(): string; headers?(): Record<string, string> };
   abort(): Promise<void>;
-  fetch(options: { url: string; maxRedirects: 0 }): Promise<FetchedLike>;
+  fetch(options: { url: string; maxRedirects: 0; method?: "GET"; postData?: string; headers?: Record<string, string> }): Promise<FetchedLike>;
   fulfill(options: { response: FetchedLike }): Promise<void>;
 }
 export interface FetchedLike {
@@ -100,21 +100,31 @@ export const MAX_REDIRECT_HOPS = 5;
  * another port) aborts the request before it is sent, and only the final response is handed
  * to the browser. `landed` records where each request really ended, for the caller to check.
  */
+/** A request's headers without the ones that describe a body, for a redirect that becomes a GET. */
+function withoutBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !/^(content-type|content-length|origin)$/i.test(name)));
+}
+
 export function stagingOnly(origin: string, landed: Map<string, string>, blocked: Set<string>): (route: RouteLike) => Promise<void> {
   return async (route) => {
     const requested = route.request().url();
     let at: URL;
     try { at = new URL(requested); } catch { blocked.add(requested); return route.abort(); }
     if (at.origin !== origin) { blocked.add(requested); return route.abort(); }
+    // A redirect after a form POST is followed the way a browser does: 303 (and 301/302 after a POST) turns into a
+    // GET without the body, so the POST is never sent a second time to the Location. 307/308 keep the method and body.
+    let asGet = false;
     try {
       for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-        const response = await route.fetch({ url: at.href, maxRedirects: 0 });
+        const response = await route.fetch(asGet ? { url: at.href, method: "GET", postData: "", headers: withoutBodyHeaders(route.request().headers?.() ?? {}), maxRedirects: 0 } : { url: at.href, maxRedirects: 0 });
         const status = response.status();
         const location = response.headers()["location"];
         if (status < 300 || status >= 400 || !location) {
           landed.set(requested, at.href);
           return route.fulfill({ response });
         }
+        const method = asGet ? "GET" : (route.request().method?.() ?? "GET");
+        if (status === 303 || ((status === 301 || status === 302) && method === "POST")) asGet = true;
         const next = new URL(location, at);
         if (next.origin !== origin) break;
         at = next;
