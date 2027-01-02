@@ -66,6 +66,15 @@ future capability panels, revisioned manifest, localization or iframe contracts.
 Local browser preview was blocked by the browser environment. Automated HTTP
 checks are not a claim of visual, live OIDC or staging deployment acceptance.
 
+## Waiting for you
+
+On the list of workspaces and on their own candidate workspace, a person sees what
+is waiting for them (`shell/candidate-tasks.ts`): the next interview, invitations to
+answer, and for a candidate what is missing from their Civil ID and, once they have
+been placed, their bank details. Each item is read from the part that owns it. A part
+that is not served or cannot be read leaves out its own item, never the page. The
+JSON answer is unchanged.
+
 ### Remaining browser acceptance (Hermes's eligible verifier)
 
 Run `npm run build` then

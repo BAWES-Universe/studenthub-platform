@@ -42,6 +42,7 @@ import { ROUTES, runRoutes } from "./routes/index.js";
 import type { GatewayRouteLogin } from "./routes/context.js";
 import { createUniverseEmbedConfigFromEnv, type UniverseEmbedConfig } from "./universe/embed-policy.js";
 import { gateUniverseEmbedRequest } from "./universe/embed-host-gate.js";
+import { candidateTasks, type CandidateTask } from "./shell/candidate-tasks.js";
 import { currentProfileAvatar } from "./profile-avatar.js";
 import { gatherProfileCompleteness } from "./profile-completeness.js";
 import type { ProfileCompletenessResult } from "@studenthub/profile";
@@ -320,8 +321,15 @@ export function createGatewayServer(
         const personId=session?(await login.storeManager.sessions.get(session))?.personId:undefined;
         managesStores=personId?managedStores(personId,await login.storeManager.stores.rows(personId)).length>0:false;
       }catch{managesStores=false;}
+      // U-01: what is waiting for a person, on the list of workspaces and on their own candidate one.
+      let tasks: readonly CandidateTask[] = [];
+      if (html && login && result.status === 200 && (!result.body.active || result.body.active.role === "candidate")) try {
+        const session = cookieValue(request.headers.cookie, "__Host-studenthub_session"), identity = await login.profile({ sessionId: session });
+        if (session && identity.status === 200 && typeof identity.body?.personId === "string") tasks = await candidateTasks({ login: login as GatewayRouteLogin & typeof login, session,
+          personId: identity.body.personId, candidate: result.body.contexts.some(context => context.role === "candidate"), ...(documents ? { documents } : {}), now: new Date() });
+      } catch { tasks = []; }
       if (html) {
-        writeHtml(response, result.status, await signedInHtml(login,cookieValue(request.headers.cookie,"__Host-studenthub_session"),login ? renderWorkspace(result, login, documents !== undefined, civilIdReviewCount, managesStores, catalogue !== undefined) : renderError(503)), {}, true);
+        writeHtml(response, result.status, await signedInHtml(login,cookieValue(request.headers.cookie,"__Host-studenthub_session"),login ? renderWorkspace(result, login, documents !== undefined, civilIdReviewCount, managesStores, catalogue !== undefined, tasks) : renderError(503)), {}, true);
       } else {
         writeBrowserResponseSafely(response, { ...result, headers: { "cache-control": "no-store", vary: "Accept" } });
       }

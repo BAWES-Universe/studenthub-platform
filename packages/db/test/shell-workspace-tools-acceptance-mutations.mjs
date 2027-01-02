@@ -17,7 +17,7 @@ const suite = fileURLToPath(suiteFile);
 const mutations = [
   ["list a tool the gateway does not serve", "TOOLS_ACCEPT_SERVED", tools, [["Boolean(tool.served(login, input.catalogueServed === true))", "true"]]],
   ["list hours tools while work is off", "TOOLS_ACCEPT_OFF", tools, [["const work = login => login.work;", "const work = () => true;"]]],
-  ["list reference data without a catalogue", "TOOLS_ACCEPT_OFF", gateway, [["managesStores, catalogue !== undefined)", "managesStores, true)"]]],
+  ["list reference data without a catalogue", "TOOLS_ACCEPT_OFF", gateway, [["managesStores, catalogue !== undefined, tasks)", "managesStores, true, tasks)"]]],
   ["list every operator tool to every operator role", "TOOLS_ACCEPT_ROLES", tools, [["tool.roles.includes(active.role) && (grant.scope", "(grant.scope"]]],
   ["list operator tools for a grant on StudentHub alone", "TOOLS_ACCEPT_ROLES", tools, [["(grant.scope === \"subtree\" || tool.here === true)", "true"]]],
   ["treat a StudentHub grant as one inside the company", "TOOLS_ACCEPT_ROLES", tools, [["viaOperator && tool.inherited ? tool.inherited : tool.roles", "tool.roles"]]],

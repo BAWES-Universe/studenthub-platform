@@ -218,6 +218,8 @@ const goldenCases: RequestCase[] = [...ordinary, ...manifest.filter(c => c.metho
 // every other row, and every gate state, is unchanged.
 // Re-pinned again for the shared style sheet (rows 36 and 37): the job details and email list tables and phone layout;
 // every other row, and every gate state, is unchanged.
+// Re-pinned again for the shared style sheet (rows 36 and 37): the home page's waiting items;
+// every other row, and every gate state, is unchanged.
 const GOLDENS: string[] = [
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
   "76b077c710b8efcd67edfe4aefa1aa9e57071cc6d356a94a0df106897f391d17",
@@ -255,8 +257,8 @@ const GOLDENS: string[] = [
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
-  "f051d29d9b73e854968a8f8cb96ebdfe78d5349b5420f60a5ba26590c35727e0",
-  "f051d29d9b73e854968a8f8cb96ebdfe78d5349b5420f60a5ba26590c35727e0",
+  "bde9a40de3f8e7239b29f0b88540c3571c1598388a19d820ad169a2936d35a0d",
+  "bde9a40de3f8e7239b29f0b88540c3571c1598388a19d820ad169a2936d35a0d",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
