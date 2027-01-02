@@ -79,7 +79,9 @@ export interface PersonProfileStaffView {
 }
 export type PersonProfileStaffEditResult =
   | { readonly kind: "saved" } | { readonly kind: "unchanged" } | { readonly kind: "stale" }
-  | { readonly kind: "taken" } | { readonly kind: "invalid" } | { readonly kind: "not_found" };
+  | { readonly kind: "taken" } | { readonly kind: "invalid" } | { readonly kind: "not_found" }
+  /** PD-33: "not looking" is refused while the person has a current or future work assignment (legacy actionJobSearchStatus). */
+  | { readonly kind: "assigned" };
 
 export class PostgresPersonProfileStore {
   /** PD-31: how many staff edits the staff page lists, newest first. */
@@ -431,6 +433,8 @@ export class PostgresPersonProfileStore {
       const beforeSource = seen.held || seen.imported === null ? "platform" : "imported";
       const after = input.value === "" ? null : input.value;
       if (current === after) return { kind: "unchanged" };
+      if (input.field === "jobSearchStatus" && after === "not_looking" && (await c.query(`SELECT 1 FROM work_assignments WHERE person_principal_id = $1::text
+          AND (end_date IS NULL OR end_date >= (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date) LIMIT 1`, [principalId])).rowCount) return { kind: "assigned" };
       // A Kuwaiti nationality clears the Kuwaiti-mother answer; that change is kept as its own edit row.
       const motherBefore: string | null | undefined = input.field === "nationality"
         ? (await c.query(`SELECT kuwaiti_mother::text AS value FROM person_profiles WHERE principal_id=$1`, [principalId])).rows[0]?.value ?? null : undefined;

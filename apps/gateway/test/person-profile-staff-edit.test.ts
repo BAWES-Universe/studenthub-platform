@@ -19,7 +19,8 @@ const FIELDS: readonly PersonProfileField[] = ["displayName", "arabicName", "obj
 
 type Call = readonly [string, ...unknown[]];
 
-async function setup(t: TestContext, options: { staff?: boolean } = {}) {
+type CivilState = { expiry: string | null; revision: number; edits: { before: string | null; after: string | null; editedByName: string | null; editedAt: string }[] } | "none";
+async function setup(t: TestContext, options: { staff?: boolean; civil?: CivilState } = {}) {
   const calls: Call[] = [];
   const values = Object.fromEntries(FIELDS.map((f) => [f, null])) as Record<PersonProfileField, string | null>;
   values.displayName = "Other <Person>"; values.nationality = COUNTRY;
@@ -46,15 +47,30 @@ async function setup(t: TestContext, options: { staff?: boolean } = {}) {
       const before = held.has(input.field) ? values[input.field] : fromImport ? importOf(input.field) : null;
       if (after === before) return { kind: "unchanged" };
       if (input.field === "phone" && input.value === "+96599999999") return { kind: "taken" };
+      if (input.field === "jobSearchStatus" && input.value === "not_looking") return { kind: "assigned" };
       edits.unshift({ field: input.field, before, beforeSource: fromImport ? "imported" : "platform", after, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
       values[input.field] = after; held.add(input.field);
       return { kind: "saved" };
     },
     async readOriginChoices() { return Object.freeze({ countries: Object.freeze([{ id: COUNTRY, name: "Bahrain", code: "BH" }]), universities: Object.freeze([]) }); },
   };
+  const civil = options.civil;
+  const civilExpiry: NonNullable<PersonProfileStaffEditHttp["civilExpiry"]> = {
+    async read(actor, principal) { calls.push(["civil-read", actor, principal]); if (!await allowed(actor, principal)) return null; return civil === "none" ? { kind: "none", edits: [] } : { kind: "recorded", expiry: civil!.expiry, version: `${civil!.revision}.7`, edits: [...civil!.edits] }; },
+    async set(actor, principal, input) {
+      calls.push(["civil-set", actor, principal, input]);
+      if (!await allowed(actor, principal)) return { kind: "not_found" };
+      if (civil === "none") return { kind: "no_civil_id" };
+      if (`${civil!.revision}.7` !== input.expectedVersion) return { kind: "stale" };
+      if (input.expiry !== null && input.expiry <= "2026-12-31") return { kind: "not_future" };
+      civil!.edits.unshift({ before: civil!.expiry, after: input.expiry, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
+      civil!.expiry = input.expiry; civil!.revision += 1;
+      return { kind: "saved", version: `${civil!.revision}.7` };
+    },
+  };
   const people: PeopleDirectoryStore = { async page() { return { rows: [person], total: 1 }; }, async person(id: string) { return id === person.principalId ? person : null; } };
   const server = await startRealProfileServer(t, {
-    extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), staffProfileEdit: { sessions: services.sessions, store, today: () => "2026-12-31" } } as never; },
+    extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), staffProfileEdit: { sessions: services.sessions, store, today: () => "2026-12-31", ...(civil ? { civilExpiry } : {}) } } as never; },
   });
   if (options.staff !== false) await server.authz.grantMany(REAL_PROFILE_PERSON, [{ orgId: "root", role: "staff", scope: "subtree" }]);
   return { server, calls, values, edits, held, setImported: (v: string | null) => { imported = v; }, setImportedField: (f: PersonProfileField, v: string) => { extra.set(f, v); } };
@@ -64,7 +80,7 @@ const unknownPath = async (x: Rig) => (await x.server.get("/no-such-page")).text
 const post = (x: Rig, path: string, body: Record<string, string> | string, headers: Record<string, string> = {}, session?: string) => fetch(`${x.server.url}${path}`, { method: "POST", redirect: "manual",
   body: typeof body === "string" ? body : new URLSearchParams(body).toString(),
   headers: { accept: "text/html", cookie: x.server.cookie(session), origin: REAL_PROFILE_ORIGIN, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded", ...headers } });
-const writes = (x: Rig) => x.calls.filter((c) => c[0] !== "read");
+const writes = (x: Rig) => x.calls.filter((c) => c[0] !== "read" && c[0] !== "civil-read");
 
 test("PD31_PAGE staff see every field, its held value and a form carrying the value read, and the staff changes", async (t) => {
   const x = await setup(t);
@@ -210,6 +226,58 @@ test("PD31_SHOWN the person's own profile says a staff-edited field was updated 
   const sources = /<details class="p-provenance">[\s\S]*?<\/details>/.exec(html)?.[0] ?? "";
   assert.match(sources, /<dt>[^<]*<\/dt><dd>Updated by StudentHub staff on [^<]+<\/dd>/, "PD31_SHOWN the staff-edited field");
   assert.match(sources, /<dd>Updated by you on [^<]+<\/dd>/, "PD31_SHOWN the person's own write");
+});
+
+test("PD33_EXPIRY the page shows the civil ID expiry with its revision; a future date saves, today and bad dates are refused", async (t) => {
+  const x = await setup(t, { civil: { expiry: "2026-06-01", revision: 4, edits: [] } });
+  const html = await (await x.server.get(page)).text();
+  assert.ok(html.includes('<h2 id="civil-expiry">Civil ID expiry</h2><p class="field-value">2026-06-01</p>'), "PD33_EXPIRY the current expiry");
+  assert.ok(html.includes(`<form method="post" action="${base}/profile/civilExpiry"><input type="hidden" name="version" value="4.7"><label>Civil ID expiry<input type="date" name="value" value="2026-06-01">`), "PD33_EXPIRY the form carries the revision");
+  const saved = await post(x, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "4.7" });
+  assert.equal(saved.status, 303);
+  assert.equal(saved.headers.get("location"), `${page}?done=saved&field=civilExpiry`);
+  const after = await (await x.server.get(`${page}?done=saved&field=civilExpiry`)).text();
+  assert.match(after, /Civil ID expiry: Saved\./, "PD33_EXPIRY the notice names it");
+  assert.ok(after.includes("<li>2026-06-01 to 2027-09-30, by Me, 31 Dec 2026, 12:00 Kuwait time</li>"), "PD33_EXPIRY the change is listed");
+  assert.equal((await post(x, `${base}/profile/civilExpiry`, { value: "", version: "5.7" })).status, 303, "PD33_EXPIRY a clear");
+  for (const [body, code, message] of [
+    [{ value: "2026-12-31", version: "6.7" }, 400, /The expiry must be after today\./],
+    [{ value: "2027-02-30", version: "6.7" }, 400, /Enter a real date\./],
+    [{ value: "2027-09-30", version: "1.7" }, 409, /The civil ID changed meanwhile\./],
+    [{ value: "2027-09-30" }, 400, /Open the page again and retry\./],
+    [{ value: "2027-09-30", version: "x" }, 400, /Open the page again and retry\./],
+    [{ value: "2027-09-30", version: "6" }, 400, /Open the page again and retry\./],
+    [{ value: "2027-09-30", revision: "6" }, 400, /Open the page again and retry\./],
+  ] as const) {
+    const response = await post(x, `${base}/profile/civilExpiry`, body);
+    assert.equal(response.status, code, `PD33_EXPIRY ${JSON.stringify(body)}`);
+    assert.match(await response.text(), message);
+  }
+  assert.deepEqual(writes(x).map((c) => [c[0], (c[3] as { expiry: unknown }).expiry]), [["civil-set", "2027-09-30"], ["civil-set", null], ["civil-set", "2026-12-31"], ["civil-set", "2027-09-30"]], "PD33_EXPIRY invalid forms never reach the store");
+});
+
+test("PD33_EXPIRY_NONE no civil ID says so with no form; without the port the expiry form is a 404", async (t) => {
+  const x = await setup(t, { civil: "none" });
+  const html = await (await x.server.get(page)).text();
+  assert.match(html, /No civil ID is recorded for this person, so there is no expiry to set\./);
+  assert.doesNotMatch(html, /profile\/civilExpiry/);
+  const response = await post(x, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "0.7" });
+  assert.equal(response.status, 409);
+  const off = await setup(t);
+  assert.doesNotMatch(await (await off.server.get(page)).text(), /Civil ID expiry/, "PD33_EXPIRY_NONE no port, no section");
+  assert.equal((await post(off, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "0.7" })).status, 404);
+  assert.equal((await off.server.get(`${page}?done=saved&field=civilExpiry`)).status, 404);
+  const deny = await setup(t, { staff: false, civil: { expiry: null, revision: 1, edits: [] } });
+  assert.equal((await post(deny, `${base}/profile/civilExpiry`, { value: "2027-09-30", version: "1.7" })).status, 404, "PD33_EXPIRY_NONE non-staff");
+  assert.deepEqual(writes(deny), []);
+});
+
+test("PD33_JOB_STATUS not looking is refused while assigned, and the page says why; email is not a field", async (t) => {
+  const x = await setup(t);
+  const response = await post(x, `${base}/profile/jobSearchStatus`, { value: "not_looking", baseline: "u" });
+  assert.equal(response.status, 409);
+  assert.match(await response.text(), /Job search status: This person has a current or future work assignment, so they can&#39;t be set to not looking\./);
+  assert.equal((await post(x, `${base}/profile/email`, { value: "a@example.invalid", baseline: "u" })).status, 404, "PD33_JOB_STATUS email is ADAPT");
 });
 
 test("PD31_IMPORTED_CHOICE an imported university that matches no choice is a disabled placeholder; an untouched save changes nothing", async (t) => {

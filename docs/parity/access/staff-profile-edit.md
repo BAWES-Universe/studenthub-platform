@@ -34,12 +34,33 @@ Legacy benchmark: `BAWES-Universe/studenthub@55119d3`, `staff/modules/v1/control
 - On the person's own profile, a field whose latest write was a staff edit reads "Updated by StudentHub staff on
   <date>" instead of "Updated by you on <date>", until the person writes it again.
 
+## PD-33: job search status, civil ID expiry, email
+
+Legacy: staff `CandidateController` `actionJobSearchStatus` (`:395`), `actionUpdateCandidateEmail` (`:431`, also
+deleted the candidate's tokens) and `actionUpdateCandidateCivilExpiry` (`:459`).
+
+- Job search status is one of the fields above. As in legacy, "not looking" is refused (409) while the person has a
+  current or future work assignment; the other statuses are not.
+- Civil ID expiry has its own section on the same page (`POST .../profile/civilExpiry`). The form carries a version:
+  the civil ID revision plus how many times the person has written the civil ID (`civil_id_person_writes`, 0425). A
+  civil ID released and recorded again starts at revision 1, so the revision alone could match an old form; the write
+  count only goes up. A date must be after today in Kuwait (today is refused, as
+  legacy's `strtotime($date) < time()`), or empty to clear it. Only a recorded,
+  unreleased civil ID: the country and number stay, the revision moves on, so an open form goes stale. A confirmed or
+  rejected review decision stays (`civil_id_review_revision` steps back over staff expiry edits of the same recording),
+  and nothing goes back to the review queue; a later write by the person still detaches it. Each change keeps a row in
+  `civil_id_staff_expiry_edits` (migration 0425, append-only, with the write count it was made at). A person with no
+  civil ID recorded gets no form. Ending or extending a placement takes the person's access lock first, the lock the
+  staff "not looking" check runs under.
+- Email is an ADAPT: it is the person's sign-in identity, owned by Universe sign-in, so staff don't change it on
+  StudentHub. Legacy's token deletion maps to the sign-in session, which Universe owns too.
+
 ## Legacy fields not on this page
 
 | Legacy attribute | Where it is on the platform |
 | --- | --- |
 | `candidate_email` | Sign-in identity. Not editable by staff here (PD-33 records this as an ADAPT). |
-| `candidate_civil_id`, civil photos, `candidate_civil_expiry_date` | Civil ID page and review (PD-33 for the expiry). |
+| `candidate_civil_id`, civil photos | Civil ID page and review. `candidate_civil_expiry_date` is on this page (PD-33). |
 | `bank_account_name`, `candidate_iban` | Bank details page (C-15). |
 | `candidate_personal_photo`, `candidate_resume` | Documents and avatar pages. |
 | `store_id`, `currency_code`, `candidate_latitude`/`longitude`, `candidate_area_uuid` | Work placements and the area page. |
@@ -50,4 +71,6 @@ Legacy benchmark: `BAWES-Universe/studenthub@55119d3`, `staff/modules/v1/control
 - `packages/db/test/postgres-person-profile-staff-edit.test.ts`: PD31_EDIT, PD31_REFUSE, PD31_STALE, PD31_RULES,
   PD31_KEPT, PD31_SHOWN.
 - `apps/gateway/test/person-profile-staff-edit.test.ts`: PD31_PAGE, PD31_DENY, PD31_ORIGIN, PD31_SAVE, PD31_REFUSE,
-  PD31_SHOWN.
+  PD31_SHOWN, PD33_EXPIRY, PD33_EXPIRY_NONE, PD33_JOB_STATUS.
+- `packages/db/test/postgres-staff-civil-expiry.test.ts`: PD33_EXPIRY, PD33_EXPIRY_REFUSE, PD33_EXPIRY_KEPT, PD33_JOB_STATUS,
+  PD33_REVIEW_KEPT, PD33_REVIEW_RECORDING, PD33_VERSION, PD33_VERSION_RACE; `packages/work/test/placement.test.ts`: W1_END_LOCK.
