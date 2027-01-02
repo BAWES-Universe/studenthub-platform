@@ -6,7 +6,7 @@ import { PostgresCivilIdOcrStore } from "../postgres-civil-id-ocr-store.js";
 import { PostgresCivilIdReviewStore } from "../postgres-civil-id-review-store.js";
 import { PostgresPeopleDirectoryStore } from "../postgres-people-directory-store.js";
 export { PostgresPersonProfileStore, PersonProfileBrowserRetryableError, PERSON_PROFILE_FIELDS } from "../person-profile-store.js";
-export type { PersonProfileField, PersonProfileBrowserOptions, PersonProfileBrowserPrepared, PersonProfileShownFallback, PersonProfileSessionLiveness, PersonProfileImportedFallback } from "../person-profile-store.js";
+export type { PersonProfileField, PersonProfileBrowserOptions, PersonProfileBrowserPrepared, PersonProfileShownFallback, PersonProfileSessionLiveness, PersonProfileImportedFallback, PersonProfileStaffView, PersonProfileStaffEditResult } from "../person-profile-store.js";
 export { PostgresProfileRecordStore, PostgresReferenceResolver } from "../postgres-profile-records-store.js";
 export { PostgresBankDetailsStore, BANK_DETAILS_OPERATION } from "../postgres-bank-details-store.js";
 export type { PostgresBankDetailsStoreOptions } from "../postgres-bank-details-store.js";
