@@ -515,6 +515,14 @@ function readLedger(runName) {
  * Drops exactly the databases one run's ledger records as created, and nothing else. Anything ambiguous is left
  * untouched and named in the error: a rejected ledger line, and an uncommitted intent whose database exists anyway.
  */
+/**
+ * The sweep's words for an uncommitted intent whose database exists anyway, and the test the failed-quiesce control
+ * uses to recognise them: one definition, so the control can't drift from what the sweep says (it did: the sweep's
+ * words ended at "untouched" while the control required more after it, so a kill in a record window failed the run).
+ */
+const UNCOMMITTED_LEFT = "has no record that its CREATE committed, so it is left untouched";
+const uncommittedHandoff = (name) => `${name} ${UNCOMMITTED_LEFT} (operator: keep the run's ledger, and once no run can still be creating it, drop it by this exact name)`;
+const handedOffName = (part, runName) => new RegExp(`^(lchn_${runName}_[a-z0-9_]+) ${UNCOMMITTED_LEFT} \\(operator: `).exec(part)?.[1];
 async function dropRunDatabases(runName) {
   if (!/^r[0-9a-f]{10}$/.test(runName)) throw new Error(`not a harness run name: ${runName}`);
   const { created, uncommitted, rejected } = readLedger(runName);
@@ -542,7 +550,7 @@ async function dropRunDatabases(runName) {
       .map((r) => r.datname).filter((n) => !known.has(n)));
   });
   const problems = [...rejected.map((line) => `ledger line ${JSON.stringify(line)} rejected, nothing done for it`),
-    ...ambiguous.map((name) => `${name} has no record that its CREATE committed, so it is left untouched`),
+    ...ambiguous.map(uncommittedHandoff),
     ...stray.map((name) => `${name} is under the run's prefix with no ledger record, so it is left untouched`)];
   if (problems.length) throw new Error(problems.join("; "));
   return created;
@@ -1380,6 +1388,8 @@ async function exactNameControlOnce() {
       assert.deepEqual(made, [...first].sort(), "every fixture exists before the sweep");
       await assert.rejects(dropRunDatabases(runName), (error) => {
         assert.match(error.message, new RegExp(`${uncommitted} has no record that its CREATE committed, so it is left untouched`), "the uncommitted intent is reported");
+        // ...in the words the failed-quiesce control recognises as a handoff, and only that part.
+        assert.deepEqual(error.message.split("; ").map((part) => handedOffName(part, runName)).filter(Boolean), [uncommitted], "the failed-quiesce control reads the sweep's handoff, and nothing else, by name");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(bad)} rejected`), "the malformed line is reported");
         assert.ok(error.message.includes(`ledger line ${JSON.stringify(`CREATED ${orphan}`)} rejected`), "a record with no intent before it is reported");
         assert.ok(error.message.includes(`${unowned} is under the run's prefix with no ledger record, so it is left untouched`), "the unrecorded database under the run's prefix is reported");
@@ -1482,9 +1492,9 @@ async function childQuiesceFailureControl() {
   // The kill may have landed in a record window (a quiesce that failed guarantees nothing): such a database is named in
   // the sweep's failure and left untouched; this control is the operator for its own run and drops it by that name.
   const sweep = `sweep of run ${error.runName}: `, extra = error.failures.slice(1);
-  const handedOff = extra.every((f) => f.startsWith(sweep) && f.slice(sweep.length).split("; ").every((part) => / has no record that its CREATE committed, so it is left untouched /.test(part)));
-  assert.ok(handedOff, `a failed suite-child quiesce: nothing else failed (${extra.join("; ")})`);
-  const named = [...extra.join("; ").matchAll(new RegExp(`(lchn_${error.runName}_[a-z0-9_]+) has no record that its CREATE committed`, "g"))].map((m) => m[1]);
+  const parts = extra.flatMap((f) => f.startsWith(sweep) ? f.slice(sweep.length).split("; ") : [f]);
+  const named = parts.map((part) => handedOffName(part, error.runName));
+  assert.ok(extra.every((f) => f.startsWith(sweep)) && named.every((n) => n !== undefined), `a failed suite-child quiesce: nothing else failed (${extra.join("; ")})`);
   if (named.length) await withClient("the operator's drop", async (client) => { for (const name of named) await client.query(`DROP DATABASE IF EXISTS ${client.escapeIdentifier(name)} WITH (FORCE)`); });
   // Those handoffs reached the stop handler's record (only the quiesce failure is the control's own); once the operator
   // has dropped them, they are taken off it again.

@@ -50,6 +50,8 @@ class MemoryPlacements implements PlacementStore {
     return out;
   }
   requestFilters: { storeIds?: readonly string[] }[] = [];
+  /** The order the transaction takes its locks in. */
+  txLog: string[] = [];
   async listRequests(filter: { orgIds?: readonly string[]; includeSubtree?: boolean; storeIds?: readonly string[]; status?: string } = {}) {
     this.requestFilters.push(filter);
     const out = [];
@@ -66,7 +68,7 @@ class MemoryPlacements implements PlacementStore {
       this.assignments.some((b) => b.personId === a.personId && b.id !== a.id && b.startDate <= (end ?? "9999-12-31") && (b.endDate ?? "9999-12-31") >= start);
     const tx: PlacementTransaction = {
       insertAssignment: async (a) => { if (overlaps(a, a.startDate, a.endDate)) throw new PlacementConflict(); this.assignments.push(a); },
-      lockAssignment: async (id) => this.assignments.find((a) => a.id === id),
+      lockAssignment: async (id) => { this.txLog.push("assignment"); return this.assignments.find((a) => a.id === id); },
       setEndDate: async (id, endDate) => {
         const i = this.assignments.findIndex((a) => a.id === id);
         const current = this.assignments[i]!;
@@ -78,7 +80,7 @@ class MemoryPlacements implements PlacementStore {
       decideRequest: async (id, status, actorId, reason) => { const i = this.requests.findIndex((r) => r.id === id); this.requests[i] = { ...this.requests[i]!, status, decidedBy: actorId, decidedAt: NOW.toISOString(), decisionReason: reason }; },
       openSessionCount: async () => this.openSessions,
       sessionsAfter: async (_id, date) => this.sessionDates.filter((d) => d > date).length,
-      lockPersonPaused: async (id) => PAUSED.has(id),
+      lockPersonPaused: async (id) => { this.txLog.push(`person:${id}`); return PAUSED.has(id); },
       event: async (e) => { this.events.push(e); },
     };
     try { return await work(tx); } catch (error) { this.assignments = snapshot.a; this.requests = snapshot.r; this.events = snapshot.e; throw error; }
@@ -274,6 +276,18 @@ test("W1_END staff end or extend; an open session blocks ending", async () => {
   store.sessionDates = [];
   assert.deepEqual(await svc.setEndDate("staff", id, null), { kind: "extended", endDate: null });
   assert.deepEqual(store.events.slice(1).map((e) => [e.kind, e.detail.from, e.detail.to]), [["assignment.ended", null, "2026-12-31"], ["assignment.ended", "2026-12-31", "2026-11-18"], ["assignment.ended", "2026-11-18", "2026-11-10"], ["assignment.extended", "2026-11-10", null]]);
+});
+
+test("W1_END_LOCK ending or extending takes the person's access lock before the placement row (PD-33 job status check)", async () => {
+  const { store, svc } = service();
+  const placed = await svc.place("staff", { personId: "person", storeId: STORE, startDate: "2026-11-01" });
+  const id = placed.kind === "placed" ? placed.assignment.id : "";
+  store.txLog = [];
+  assert.deepEqual(await svc.setEndDate("staff", id, "2026-12-31"), { kind: "ended", endDate: "2026-12-31" });
+  assert.deepEqual(store.txLog, ["person:person", "assignment"], "W1_END_LOCK the person lock comes first");
+  store.txLog = [];
+  assert.deepEqual(await svc.setEndDate("staff", id, null), { kind: "extended", endDate: null });
+  assert.deepEqual(store.txLog, ["person:person", "assignment"], "W1_END_LOCK an extension too");
 });
 
 test("W1_READ the person sees their places; a company sees its own; another company sees nothing", async () => {

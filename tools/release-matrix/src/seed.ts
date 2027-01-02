@@ -101,8 +101,8 @@ export function seedMatrix(contract: ParsedContract, previous?: Matrix): Matrix 
     dates: previous?.dates ?? {
       goldenPath: "2026-12-01",
       remainingParity: "2026-12-10",
-      releaseCandidate: "2026-12-17",
-      fullMigrationLive: "2027-01-01",
+      releaseCandidate: "2027-01-24",
+      fullMigrationLive: "2027-02-01",
     },
     lanes: previous?.lanes ?? LANES,
     gates: GATES,

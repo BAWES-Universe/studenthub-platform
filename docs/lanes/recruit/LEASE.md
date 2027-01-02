@@ -1,7 +1,7 @@
 # Recruit lane: lease
 
 **Owner:** Claude (contributor lane, hand-built). **Reviewer:** Codex on the box (cross-family). **Since:** 2026-11-17, base main `016ccd2`.
-**Plan of record:** full migration, 17 Dec verified release candidate, 1 Jan live. Recruit code done by 8 to 15 Dec.
+**Plan of record:** full migration, everything together and pay included, live on 1 Feb 2027 (moved by Khalid on 31 Dec 2026, fallback 1 Mar 2027); verified release candidate on 24 Jan 2027. Recruit code done by 8 to 15 Dec.
 **Supersedes:** the box queue rows of PR #412 (never merged; those card ids are not queued and will not be).
 **Spec:** recruit inventory `docs/parity/discover-apply-and-recruit.md` (PR #58), decisions of 2026-10-27 (legacy production is the benchmark, nothing a user can do today is removed).
 
