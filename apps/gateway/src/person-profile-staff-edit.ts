@@ -76,6 +76,8 @@ type Person = { principalId: string; name: string; active: { orgId: string; role
 type Gate = { kind: "ok"; person: Person; actorId: string } | { kind: "status"; status: 401 | 404 | 503 };
 /** Selectable choices (active only), plus the names of any saved ids shown (whatever their catalogue status). */
 type Choices = { countries: readonly { id: string; label: string }[]; universities: readonly { id: string; label: string }[]; labels?: Readonly<Record<string, string>> };
+/** A retired choice's name from the labels map, own keys only (a value such as "constructor" is not a label); else the value. */
+const ownLabel = (options: Choices, value: string): string => options.labels && Object.hasOwn(options.labels, value) ? options.labels[value]! : value;
 
 async function gate(people: PeopleDirectoryPage | undefined, service: PersonProfileStaffEditHttp | undefined, session: string | undefined, principalId: string | undefined): Promise<Gate> {
   if (!service || !people?.person || principalId === undefined) return { kind: "status", status: 404 };
@@ -96,8 +98,8 @@ function shown(field: PersonProfileField, value: string | null, options: Choices
   if (value === null) return "None";
   const fixed = CHOICES[field]?.find(([v]) => v === value)?.[1];
   if (fixed) return fixed;
-  if (field === "nationality") return options.countries.find((c) => c.id === value)?.label ?? options.labels?.[value] ?? value;
-  if (field === "university") return options.universities.find((u) => u.id === value)?.label ?? options.labels?.[value] ?? value;
+  if (field === "nationality") return options.countries.find((c) => c.id === value)?.label ?? ownLabel(options, value);
+  if (field === "university") return options.universities.find((u) => u.id === value)?.label ?? ownLabel(options, value);
   return value;
 }
 

@@ -29,7 +29,8 @@ Legacy benchmark: `BAWES-Universe/studenthub@55119d3`, `staff/modules/v1/control
 - A saved nationality or university whose catalogue entry was deleted since still shows by its name, in the value, the
   form ("no longer offered") and the history. Only active entries are offered as choices.
 - A Kuwaiti-mother answer that was already a held clear keeps its write time when the nationality becomes Kuwaiti, and
-  no extra row is kept, so it still shows as cleared by staff.
+  no extra row is kept, so the clear keeps whoever made it: cleared by staff if staff cleared it, or "Updated by you"
+  on the person's own page if the person cleared it themselves.
 - Operator staff and admin only: the People gate first, then the store re-reads the caller's grants FOR SHARE inside
   its transaction. Anyone else, the person themselves, an unknown person or an unknown field gets the unknown-path 404.
 - Every change keeps one row in `person_profile_staff_edits` (migration 0423): field, value before and where it came

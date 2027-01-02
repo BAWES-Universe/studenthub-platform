@@ -308,3 +308,15 @@ test("PD31_RETIRED a saved choice retired from the catalogue shows its name, in 
   assert.doesNotMatch(html, new RegExp(RETIRED.replace(/-/g, "\\-") + "(?!\"|&quot;)"), "PD31_RETIRED the id is never shown as text");
   assert.ok(html.includes("<td>University</td><td>None</td><td>Old &lt;Gulf&gt; College</td>"), "PD31_RETIRED the history shows the name");
 });
+
+test("PD31_RETIRED_OWN_KEYS a held value named like an inherited object key shows as itself", async (t) => {
+  const x = await setup(t);
+  x.values.university = "constructor"; x.held.add("university");
+  x.values.nationality = "__proto__"; x.held.add("nationality");
+  x.setLabels({});
+  const res = await x.server.get(page);
+  assert.equal(res.status, 200, "PD31_RETIRED_OWN_KEYS the page renders");
+  const html = await res.text();
+  assert.match(html, /id="field-university">[\s\S]*?data-source="platform">constructor<\/p>/, "PD31_RETIRED_OWN_KEYS the university shows as stored");
+  assert.match(html, /id="field-nationality">[\s\S]*?data-source="platform">__proto__<\/p>/, "PD31_RETIRED_OWN_KEYS the nationality shows as stored");
+});
