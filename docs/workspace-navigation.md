@@ -32,7 +32,10 @@ changes; every subsequent request and restored workspace revalidates.
 This is navigation and a selected-workspace landing page. It grants no business
 operations. Future resource handlers must independently authorize their actual
 resource organization and operation; opening a workspace is never an authority
-token. Applications, scheduling and other business tools remain future slices.
+token. The page links to the tools the selected role can open, and only to those
+this deployment serves (`apps/gateway/src/shell/workspace-tools.ts`); with no
+workspace selected it links to the person's own pages. The links are a menu, not
+a permission: each tool still checks the caller itself.
 Identity-provider configuration and the existing `/profile` JSON contract are
 unchanged.
 
