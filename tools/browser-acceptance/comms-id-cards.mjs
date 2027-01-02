@@ -29,10 +29,10 @@ const TAG = `ic${randomUUID().slice(0, 8)}`;
 const WORD = `w${TAG.slice(2).replace(/[0-9]/g, (d) => "ghijklmnop"[Number(d)])}`;
 const ID_CARDS = "/workspace/id-cards", OWN_CARD = "/profile/id-card", OWN_CERTS = "/profile/certificates", STAFF_CERTS = "/workspace/certificates";
 const COMPANY = "Al Sultan General Trading Company", STORE = "The Avenues, Phase Four", OLD_STORE = "Marina Mall, Salmiya";
-const LAYOUTS = ["id-cards-needs", "id-cards-issued", "own-card", "own-certificates", "own-certificate", "staff-certificates", "staff-certificate", "arabic-own-card", "arabic-own-certificates", "arabic-own-certificate", "arabic-own-statistics"];
+const LAYOUTS = ["id-cards-needs", "id-cards-issued", "own-card", "own-certificates", "own-certificate", "staff-certificates", "staff-certificate", "arabic-own-card", "arabic-own-certificates", "arabic-own-certificate", "arabic-own-statistics", "arabic-own-interviews"];
 const names = [
   ...[390, 1280].flatMap((width) => LAYOUTS.map((label) => `${label}-layout-${width}`)),
-  "issue-batch", "issue-keyboard", "own-card", "own-certificates-to-detail", "staff-certificates-to-detail", "refused-not-found", "arabic-own-certificates-to-detail", "arabic-own-statistics",
+  "issue-batch", "issue-keyboard", "own-card", "own-certificates-to-detail", "staff-certificates-to-detail", "refused-not-found", "arabic-own-certificates-to-detail", "arabic-own-statistics", "arabic-own-interviews",
 ];
 const evidence = {
   schemaVersion: 1, syntheticOnly: true, candidateSha: null, playwrightVersion: null, chromiumVersion: null, expectedChromiumVersion: null,
@@ -407,6 +407,35 @@ try {
       assert.equal(await page.getByRole("link", { name, exact: true }).getAttribute("href"), href, `the ${href} link`);
     }
     return { screenshot: await shot(page, "arabic-own-statistics") };
+  });
+
+  // After the statistics case (which counts no interviews): one finished interview for Alia at the Avenues, on a fixed
+  // past date, seeded as the recruit store keeps it (request, pipeline card, interview).
+  const interviewRequest = randomUUID(), interviewCard = randomUUID(), interview = randomUUID();
+  await pool.query(`INSERT INTO recruit_requests(id,org_id,store_id,created_by_principal_id,position_title,description,compensation_text,position_type,headcount,status)
+    VALUES($1,$2,$3,$4,'Cashier','Front till','3 KWD an hour','part_time',1,'open')`, [interviewRequest, org, store, staff.id]);
+  await pool.query("INSERT INTO recruit_pipeline_cards(id,request_id,person_principal_id,stage) VALUES($1,$2,$3,'interviewing')", [interviewCard, interviewRequest, alia.id]);
+  await pool.query("INSERT INTO recruit_interviews(id,card_id,scheduled_at,duration_minutes,mode,location,status,closed_at) VALUES($1,$2,'2025-06-10T07:30:00Z',45,'in_person','Gate 3','completed','2025-06-10T08:30:00Z')", [interview, interviewCard]);
+  await layouts("arabic-own-interviews", alia, "/recruit/my-interviews", "المقابلات");
+
+  await run("arabic-own-interviews", async () => {
+    // Alia's own interviews in Arabic: the list, the interview's own page and back. Typed names keep their own direction
+    // (first-strong isolates); the time and the minutes are left-to-right isolates.
+    const fsi = (v) => `\u2068${v}\u2069`;
+    const { page } = await visit(await open(alia, 390), "/recruit/my-interviews");
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.lang, document.documentElement.dir]), ["ar", "rtl"], "an Arabic, right-to-left page");
+    const item = page.locator("main ol li").first();
+    assert.equal(await item.locator("p").first().innerText(), `${fsi("Sultan Legal Name")} · ${fsi(STORE)} · مكتملة`, "company (the recruit store's organization name), store and status");
+    assert.equal(await item.locator("p").nth(1).innerText(), `${ltr("2025-06-10 10:30")} (بتوقيت الكويت) · المدة بالدقائق: ${ltr(45)} · حضوريًا · ${fsi("Gate 3")}`, "time, minutes, how and where");
+    assert.equal(await follow(page, () => item.getByRole("link").click()), 200, "the interview opens");
+    assert.equal(where(page), `/recruit/interviews/${interview}`, "on the interview");
+    assert.equal(await page.locator("h1").innerText(), fsi("Cashier"), "the position is the heading");
+    const back = page.getByRole("link", { name: "العودة إلى مقابلاتي" });
+    assert.ok((await back.boundingBox()).height >= 24, "the back link is a full-size control");
+    const shotName = await shot(page, "arabic-own-interviews");
+    assert.equal(await follow(page, () => back.click()), 200, "back to the list");
+    assert.equal(where(page), "/recruit/my-interviews", "on the list");
+    return { screenshot: shotName };
   });
 } catch (error) {
   evidence.blocker = String(error?.message ?? error).split("\n")[0].slice(0, 300);

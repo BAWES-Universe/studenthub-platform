@@ -29,14 +29,14 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
      - The dates are fixed, so nothing depends on the day of the run.
      - The names carry the run's own word, which the staff search uses.
    - **Browser:** Chromium from the Playwright pin. The runner refuses any other build, unless `COMMS_BROWSER_EXECUTABLE` names one for a local run. The evidence then records `pinnedChromium: false`.
-5. **Cases** (`tools/browser-acceptance/comms-id-cards.mjs`, 30):
+5. **Cases** (`tools/browser-acceptance/comms-id-cards.mjs`, 33):
    - **Layout,** at 390 and 1280 pixels for these pages:
      - `id-cards-needs`, before any card;
      - `id-cards-issued`, after the issue;
      - `own-card` (Alia);
      - `own-certificates` and `own-certificate` (Alia's Marina Mall certificate);
      - `staff-certificates` and `staff-certificate`;
-     - `arabic-own-card`, `arabic-own-certificates`, `arabic-own-certificate` and `arabic-own-statistics` (`/profile/statistics`): the own pages after Alia chooses Arabic (a `person_preferences` row, as the profile's language form writes). Their headings are the Arabic ones.
+     - `arabic-own-card`, `arabic-own-certificates`, `arabic-own-certificate`, `arabic-own-statistics` (`/profile/statistics`) and `arabic-own-interviews` (`/recruit/my-interviews`): the own pages after Alia chooses Arabic (a `person_preferences` row, as the profile's language form writes). Their headings are the Arabic ones.
      - The Saved page that answers the issue form is checked the same way inside `issue-batch` (390) and `issue-keyboard` (1280).
      - Each page answers 200 with its own heading, and does not overflow sideways.
      - The heading keeps the shared page margin. On a right-to-left page it keeps the right margin too.
@@ -71,6 +71,7 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
      - Her card reads "هذه البطاقة صالحة." and still downloads as a PDF.
      - The staff view of her certificates stays English (`lang="en"`).
    - **`arabic-own-statistics`** (390 px): `/profile/statistics` is `lang="ar" dir="rtl"`, with the sections "وقت العمل", "الأجر" and "المقابلات". Counts read "label: number" (for example "الساعات: 0، الدقائق: 0، الثواني: 0"), which is correct Arabic for any number, with the numbers isolated left to right. Nothing is paid yet, so it says "لم يُدفع لك أي مبلغ بعد.", and the pay, work history and interviews links keep their addresses.
+   - **`arabic-own-interviews`** (390 px), after the statistics case: one finished interview for Alia on a fixed past date (10 June 2025, 45 minutes, in person, "Gate 3"), seeded as the recruit store keeps it (request, pipeline card, interview). Her list is right to left. The company (the recruit store reads the organization's own name) and the store are first-strong isolates, then "مكتملة". The time line reads "2025-06-10 10:30 (بتوقيت الكويت) · المدة بالدقائق: 45 · حضوريًا · Gate 3", with the time and minutes isolated left to right. The position opens `/recruit/interviews/<id>`, whose heading is the position, and "العودة إلى مقابلاتي" (a full-size button) returns.
    - The runner sets a random `SAFE_WRITE_SIGNING_KEY` for the run, as `comms-arabic-profile.mjs` does. That wires the profile reader the own pages use for the language choice. Without it the gateway has no profile reader, and the pages stay English.
 6. **Findings fixed by this check:** the first run failed all 14 page layout cases and one journey.
    - **No margin.** Every page's text started at the window's edge. Each `<main>` on these pages now carries the shared `profile-main` class.
@@ -97,7 +98,7 @@ This is synthetic evidence that the staff ID cards page, a person's own card, an
 
 - **Runner:** `tools/browser-acceptance/comms-id-cards.mjs`, with the same setup shape as `comms-platform.mjs`.
 - **CI:** one more step in `.github/workflows/comms-browser-acceptance.yml`. It runs after the platform checks, and also when earlier checks fail, as long as the TLS step passed. Its evidence goes to `comms-browser-acceptance-artifacts/id-cards/`.
-- **Local run (author):** 30/30 against PostgreSQL 17 (20/20 before the Arabic cases were added, 27/27 before the statistics cases), with the preinstalled Chromium 158 (`pinnedChromium: false`; CI runs the pinned build). No `comms_id_cards_browser_` database was left.
+- **Local run (author):** 30/30 against PostgreSQL 17 (20/20 before the Arabic cases were added, 27/27 before the statistics cases, 30/30 before the interviews cases), with the preinstalled Chromium 158 (`pinnedChromium: false`; CI runs the pinned build). No `comms_id_cards_browser_` database was left.
 - **Other suites run after the fix (author):**
   - the whole gateway test folder: 1211/1211;
   - `postgres-people-id-cards-acceptance`, `postgres-people-certificates-acceptance` and `postgres-reports-id-cards`;

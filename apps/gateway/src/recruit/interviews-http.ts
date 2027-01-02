@@ -247,10 +247,35 @@ function renderInterviewDetail(v: PersonInterviewView): string {
   return `<main id="main" class="profile-main"><h1>${html(v.positionTitle)}</h1><p>${html(v.company)} · ${html(storeText(v.store))} · <span class="badge">${STATUS[v.status]}</span></p><p>${facts}</p>${v.outcome ? `<p>${OUTCOME[v.outcome]}</p>` : ""}<p><a class="text-link" href="/recruit/my-interviews">Back to my interviews</a></p></main>`;
 }
 
+/** The person's own interviews in Arabic. Names typed by people (position, company, store, place) are first-strong
+ * isolates; times and numbers are left-to-right isolates. The minutes are written "label: number", which reads correctly
+ * for any number. */
+const FSI = (v: string) => `\u2068${v}\u2069`, LRI = (v: string) => `\u2066${v}\u2069`;
+const MODE_AR: Readonly<Record<InterviewMode, string>> = { in_person: "حضوريًا", phone: "عبر الهاتف", video: "عبر الفيديو" };
+const STATUS_AR: Readonly<Record<InterviewStatus, string>> = { scheduled: "مجدولة", completed: "مكتملة", cancelled: "ملغاة" };
+const OUTCOME_AR: Readonly<Record<InterviewOutcome, string>> = { passed: "اجتزت المقابلة", not_passed: "لم تجتز المقابلة", no_show: "لم تحضر" };
+export const MY_INTERVIEWS_TITLE_AR = "المقابلات", MY_INTERVIEW_TITLE_AR = "المقابلة";
+const storeTextAr = (store: string | null) => store === null ? "على مستوى الشركة" : FSI(html(store));
+const factsAr = (v: PersonInterviewView) => [`${LRI(html(v.kuwaitTime))} (بتوقيت الكويت)`, `المدة بالدقائق: ${LRI(String(v.durationMinutes))}`, MODE_AR[v.mode], v.location ? FSI(html(v.location)) : ""]
+  .filter(Boolean).join(" · ");
+export function renderMyInterviewsAr(list: readonly PersonInterviewView[]): string {
+  const item = (v: PersonInterviewView) => `<li><h2><a class="text-link" href="/recruit/interviews/${html(encodeURIComponent(v.interviewId))}">${FSI(html(v.positionTitle))}</a></h2><p>${FSI(html(v.company))} · ${storeTextAr(v.store)} · <span class="badge">${STATUS_AR[v.status]}</span></p><p>${factsAr(v)}</p>${v.outcome ? `<p>${OUTCOME_AR[v.outcome]}</p>` : ""}</li>`;
+  return `<main id="main" class="profile-main"><h1>${MY_INTERVIEWS_TITLE_AR}</h1>${list.length ? `<ol class="plain">${list.map(item).join("")}</ol>` : "<p>ليست لديك مقابلات بعد.</p>"}</main>`;
+}
+function renderInterviewDetailAr(v: PersonInterviewView): string {
+  return `<main id="main" class="profile-main"><h1>${FSI(html(v.positionTitle))}</h1><p>${FSI(html(v.company))} · ${storeTextAr(v.store)} · <span class="badge">${STATUS_AR[v.status]}</span></p><p>${factsAr(v)}</p>${v.outcome ? `<p>${OUTCOME_AR[v.outcome]}</p>` : ""}<p><a class="button" href="/recruit/my-interviews">العودة إلى مقابلاتي</a></p></main>`;
+}
+/** The person's own pages in Arabic: `languageOf` reads the signed-in person's choice from the session, and `write` renders an Arabic document. */
+export interface OwnInterviewsArabic { languageOf(session: string | undefined): Promise<"en" | "ar">; write(status: number, title: string, body: string): void }
+const arabicFor = async (arabic: OwnInterviewsArabic | undefined, session: string | undefined): Promise<boolean> => {
+  if (!arabic) return false;
+  try { return await arabic.languageOf(session) === "ar"; } catch { return false; }
+};
+
 const REQUEST = /^\/recruit\/requests\/([^/]+)\/interviews$/, REQUEST_DETAIL = /^\/recruit\/requests\/([^/]+)\/interviews\/([^/]+)$/, ACTION = /^\/recruit\/interviews\/([^/]+)\/(cancel|evaluate)$/, DETAIL = /^\/recruit\/interviews\/([^/]+)$/, MINE = "/recruit/my-interviews", STAFF = "/recruit/staff/interviews";
 const PAGE_NUMBER = /^[1-9][0-9]{0,5}$/;
 
-export async function handleRecruitInterviews(req: IncomingMessage, res: ServerResponse, s: RecruitInterviews | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean): Promise<boolean> {
+export async function handleRecruitInterviews(req: IncomingMessage, res: ServerResponse, s: RecruitInterviews | undefined, origin: string | undefined, write: RecruitPageWriter, wantsHtml: boolean, arabic?: OwnInterviewsArabic): Promise<boolean> {
   const url = new URL(req.url ?? "/", "http://x"), path = url.pathname;
   if (path === STAFF) return handleStaffInterviews(req, res, s, write, wantsHtml, url.searchParams);
   const request = REQUEST.exec(path), requestDetail = REQUEST_DETAIL.exec(path), action = ACTION.exec(path), detail = DETAIL.exec(path);
@@ -275,13 +300,14 @@ export async function handleRecruitInterviews(req: IncomingMessage, res: ServerR
     }
     if ((req.method === "GET" || req.method === "HEAD") && detail) {
       const r = await s.one(session, decodeSegment(detail));
-      if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Interview", renderInterviewDetail(r.body.interview)); else errorPage(write, r.status, back);
+      // The language is read only for a page the person may see, once the store has found it for them.
+      if (!wantsHtml) sendJson(res, r); else if (r.status === 200) { if (await arabicFor(arabic, session)) arabic!.write(200, MY_INTERVIEW_TITLE_AR, renderInterviewDetailAr(r.body.interview)); else write(200, "Interview", renderInterviewDetail(r.body.interview)); } else errorPage(write, r.status, back);
       return true;
     }
     if (req.method === "GET" && (path === MINE || request)) {
       if (path === MINE) {
         const r = await s.mine(session);
-        if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Interviews", renderMyInterviews(r.body.interviews)); else errorPage(write, r.status, back);
+        if (!wantsHtml) sendJson(res, r); else if (r.status === 200) { if (await arabicFor(arabic, session)) arabic!.write(200, MY_INTERVIEWS_TITLE_AR, renderMyInterviewsAr(r.body.interviews)); else write(200, "Interviews", renderMyInterviews(r.body.interviews)); } else errorPage(write, r.status, back);
       } else {
         const r = await s.forRequest(session, decodeSegment(request!));
         if (!wantsHtml) sendJson(res, r); else if (r.status === 200) write(200, "Interviews", renderRequestInterviews(r.body)); else errorPage(write, r.status, back);
