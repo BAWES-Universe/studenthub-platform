@@ -3,6 +3,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
 import { CampaignsService, type CampaignsStore, type CampaignRecord } from "../../../packages/reports/src/index.js";
+import type { CampaignLink } from "../../../packages/reports/src/index.js";
+import { handleCampaignClick } from "../src/reports/campaigns-http.js";
 import { handleIdCards, type IdCardsHttpService } from "../src/reports/id-cards-http.js";
 
 // A tiny in-memory store so the whole route, service and store line up as production wires them.
@@ -12,6 +14,7 @@ function memory() {
   const key = (r: Pick<CampaignRecord, "utmSource" | "utmMedium" | "utmCampaign" | "utmContent" | "utmTerm">) => JSON.stringify([r.utmSource, r.utmMedium, r.utmCampaign, r.utmContent, r.utmTerm]);
   const live = () => [...rows.values()].filter(r => !r.retired);
   const store: CampaignsStore = {
+    async click() { return false; },
     async list() { return [...rows.values()].sort((a, b) => Number(a.retired) - Number(b.retired)); },
     async create(v) {
       if (live().some(r => key(r) === key(v))) return { refused: "duplicate" };
@@ -122,4 +125,94 @@ test("CAMPAIGNS_HTTP a full multilingual form of 100-character fields round-trip
   assert.equal(created.status, 201);
   const row = [...x.rows.values()].find(r => r.utmCampaign === ar)!;
   assert.deepEqual({ utmSource: row.utmSource, utmMedium: row.utmMedium, utmCampaign: row.utmCampaign, utmContent: row.utmContent, utmTerm: row.utmTerm, investment: row.investment }, { ...fields, investment: "123456789.999" });
+});
+
+test("REPORTS_CAMPAIGNS a page opened from a campaign link counts once and goes to the same address without the tags", async (t) => {
+  const seen: CampaignLink[] = []; let broken = false;
+  const service = { async campaignClick(link: CampaignLink) { if (broken) throw Error("database down"); seen.push(link); return true; } };
+  const server = createServer(async (req, res) => { if (!await handleCampaignClick(req, res, service)) { res.writeHead(418); res.end(); } });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const open = async (path: string, init: RequestInit = {}) => {
+    const res = await fetch(base + path, { redirect: "manual", ...init, headers: { accept: "text/html", ...(init.headers as Record<string, string>) } });
+    return { status: res.status, to: res.headers.get("location"), cache: res.headers.get("cache-control") };
+  };
+  const on = (to: string) => ({ status: 302, to, cache: "no-store" });
+  assert.deepEqual(await open("/?utm_id=utm_legacy-1"), on("/"));
+  assert.deepEqual(await open("/login/universe?returnTo=%2Fwork&utm_id=a&utm_source=x"), on("/login/universe?returnTo=%2Fwork"));
+  assert.deepEqual(await open("/jobs?utm_source=insta&utm_medium=story&utm_campaign=ramadan"), on("/jobs"));
+  assert.deepEqual(seen.splice(0), [{ id: "utm_legacy-1" }, { id: "a" },
+    { values: { utmSource: "insta", utmMedium: "story", utmCampaign: "ramadan", utmContent: null, utmTerm: null } }]);
+  // Tags that name no campaign, and a browser loading ahead of a visit, still get the page but count nothing.
+  assert.deepEqual(await open("/?utm_source=insta"), on("/"));
+  assert.deepEqual(await open(`/?utm_id=${"x".repeat(101)}`), on("/"));
+  assert.deepEqual(await open("/?utm_id=a", { headers: { "sec-purpose": "prefetch;prerender" } }), on("/"));
+  assert.deepEqual(seen, []);
+  // Not a page view, or not tagged: left to the other routes. An address that would leave this site is never redirected to.
+  for (const [path, init] of [["/", {}], ["/?note=utm_id", {}], ["/?utm_id=a", { method: "POST" }], ["/?utm_id=a", { headers: { accept: "application/json" } }]] as [string, RequestInit][]) {
+    assert.equal((await open(path, init)).status, 418, `${path} ${init.method ?? "GET"} is left to the other routes`);
+  }
+  assert.deepEqual(seen, [], "and counts nothing");
+  for (const path of ["//elsewhere.example/?utm_id=a", "/%5C/../\\elsewhere.example?utm_id=a"]) {
+    const got = await open(path);
+    assert.ok(got.status === 418 || (got.status === 302 && /^\/(?![/\\])/.test(got.to ?? "")), `${path}: ${JSON.stringify(got)}`);
+  }
+  broken = true;
+  assert.deepEqual(await open("/work?utm_id=a"), on("/work"), "a failed count never costs the visitor the page");
+});
+
+test("REPORTS_CAMPAIGNS a slow count never holds up the visitor: one try, the page at the deadline, nothing left behind", { timeout: 10_000 }, async (t) => {
+  const tries: CampaignLink[] = []; let settle!: { resolve(v: boolean): void; reject(e: Error): void };
+  let started: () => void = () => undefined;
+  const service = { campaignClick(link: CampaignLink) {
+    tries.push(link);
+    return new Promise<boolean>((resolve, reject) => { settle = { resolve, reject }; started(); });
+  } };
+  // Resolves when the next count starts.
+  const nextCall = () => new Promise<void>(r => { started = r; });
+  const unhandled: unknown[] = []; const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  const server = createServer(async (req, res) => { if (!await handleCampaignClick(req, res, service, 100)) { res.writeHead(418); res.end(); } });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>(r => { process.off("unhandledRejection", onUnhandled); server.closeAllConnections(); server.close(() => r()); }));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const timers = () => process.getActiveResourcesInfo().filter(k => k === "Timeout").length;
+  const visit = async (path: string) => {
+    const started = Date.now();
+    const res = await fetch(base + path, { redirect: "manual", headers: { accept: "text/html" }, signal: AbortSignal.timeout(3_000) });
+    return { status: res.status, to: res.headers.get("location"), took: Date.now() - started };
+  };
+  const quiet = timers();
+  let call = nextCall();
+  // The count never answers: the visitor still gets the page at the deadline, and the count was tried once.
+  const slow = await visit("/jobs?utm_id=a");
+  assert.deepEqual([slow.status, slow.to, tries.length], [302, "/jobs", 1]);
+  assert.ok(slow.took >= 90 && slow.took < 1_000, `sent at the deadline (${slow.took} ms)`);
+  assert.equal(timers(), quiet, "the deadline timer is cleared");
+  // The late outcome, even a failure, is ignored: no retry, no second count, no unhandled rejection.
+  settle.reject(Error("database down"));
+  await new Promise(r => setTimeout(r, 50));
+  assert.deepEqual([tries.length, unhandled], [1, []]);
+  // A count that answers quickly sends the page at once.
+  await call;
+  call = nextCall();
+  const fast = visit("/work?utm_id=b");
+  await call; // the second count has started, so `settle` is its deferred
+  settle.resolve(true);
+  const got = await fast;
+  assert.deepEqual([got.status, got.to, tries.length], [302, "/work", 2]);
+  assert.ok(got.took < 90, `sent when the count answered (${got.took} ms)`);
+  assert.equal(timers(), quiet, "and its timer is cleared too");
+  // A count that throws before it starts costs nothing either.
+  const broken = { campaignClick(): Promise<boolean> { throw Error("no pool"); } };
+  const res = await new Promise<number>(resolve => {
+    const s2 = createServer(async (req, res2) => { await handleCampaignClick(req, res2, broken, 100); });
+    s2.listen(0, "127.0.0.1", async () => {
+      const r = await fetch(`http://127.0.0.1:${(s2.address() as AddressInfo).port}/?utm_id=c`, { redirect: "manual", headers: { accept: "text/html" }, signal: AbortSignal.timeout(3_000) }).catch(() => undefined);
+      s2.closeAllConnections(); s2.close(); resolve(r?.status ?? 0);
+    });
+  });
+  assert.equal(res, 302);
+  assert.deepEqual(unhandled, []);
 });

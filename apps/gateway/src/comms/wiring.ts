@@ -133,7 +133,7 @@ export function wireStaffMessages(options: { readonly connectionString: string; 
       webhooks: { mayManage: viewer => webhooks.mayManage(viewer), page: viewer => webhooks.page(viewer), create: (viewer, input) => webhooks.create(viewer, input),
         update: (viewer, id, version, input) => webhooks.update(viewer, id, version, input), remove: (viewer, id, version) => webhooks.remove(viewer, id, version),
         test: (viewer, id) => webhooks.test(viewer, id) },
-      campaigns: { campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
+      campaigns: { campaignClick: link => campaigns.click(link), campaignsPage: viewer => campaigns.page(viewer), campaignCreate: (viewer, input) => campaigns.create(viewer, input),
         campaignUpdate: (viewer, id, input) => campaigns.update(viewer, id, input), campaignRetire: (viewer, id) => campaigns.retire(viewer, id) },
       revenue: { mayViewRevenue: viewer => finance.mayViewRevenue(viewer), page: viewer => revenue.page(viewer) }, candidateStatistics: { own: person => candidateStatistics.own(person) }, candidateEvaluations: { bank: viewer => evaluationBank.page(viewer), mayManage: viewer => evaluationBank.mayManage(viewer),
         create: (viewer, input) => evaluationBank.create(viewer, input), update: (viewer, id, version, input) => evaluationBank.update(viewer, id, version, input), retire: (viewer, id, version) => evaluationBank.retire(viewer, id, version),

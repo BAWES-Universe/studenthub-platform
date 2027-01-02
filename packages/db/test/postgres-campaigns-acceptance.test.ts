@@ -114,9 +114,9 @@ async function gateway(t: TestContext) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  return async (who: Persona | null, { method, accept = "text/html", body, headers = {} }: { method?: string; accept?: string; body?: URLSearchParams | string; headers?: Record<string, string> } = {}) => {
+  return async (who: Persona | null, { path = PATH, method, accept = "text/html", body, headers = {} }: { path?: string; method?: string; accept?: string; body?: URLSearchParams | string; headers?: Record<string, string> } = {}) => {
     const cookie = who === UNKNOWN ? token() : who?.session;
-    const res = await fetch(base + PATH, {
+    const res = await fetch(base + path, {
       method: method ?? (body === undefined ? "GET" : "POST"), redirect: "manual",
       headers: { accept, ...(cookie ? { cookie: `__Host-studenthub_session=${cookie}` } : {}),
         ...(body === undefined ? {} : { origin: ORIGIN, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded" }), ...headers },
@@ -385,4 +385,22 @@ test("CAMPAIGN_ACCEPT_ORIGIN operator staff writes from another site, a cross-si
   assert.deepEqual(await snapshot(), before, "cross-site: the compared tables are unchanged");
   assert.equal((await call(operator, { body: fill(form(page, "create"), attempt) })).status, 303, "the same create from the page's own origin is taken");
   assert.equal((await stored(attempt.utmCampaign)).length, 1, "and stored once");
+});
+
+test("CAMPAIGN_ACCEPT_CLICK a visitor who opens the link the page gives reaches the page without the tags, and staff see one more click", async (t) => {
+  const call = await gateway(t);
+  const operator = await staff("click");
+  const live = fresh("click");
+  assert.equal((await create(call, operator, live)).status, 303, "fixture: a campaign");
+  const id = (await stored(live.utmCampaign))[0]!.id as string;
+  const link = `${ORIGIN}/?utm_id=${id}`;
+  assert.ok((await call(operator)).text.includes(`<code>${link}</code>`), "the page gives the campaign's link");
+  const visit = await call(null, { path: link.slice(ORIGIN.length) });
+  assert.deepEqual([visit.status, visit.location], [302, "/"], "a signed-out visitor is sent on without the tags");
+  assert.equal((await call(null, { path: visit.location! })).status, 200, "and reaches the page");
+  const clicks = async () => (JSON.parse((await call(operator, { accept: "application/json" })).text) as { campaigns: { id: string; clicks: unknown }[] }).campaigns.find(c => c.id === id)!.clicks;
+  assert.deepEqual(await clicks(), { recent: 1, total: 1 }, "one visit is one click");
+  const before = await snapshot();
+  assert.equal((await call(null, { path: "/?utm_id=utm_no-such-campaign" })).status, 302, "an unknown campaign still gives the page");
+  assert.deepEqual([await clicks(), await snapshot()], [{ recent: 1, total: 1 }, before], "and counts nothing");
 });

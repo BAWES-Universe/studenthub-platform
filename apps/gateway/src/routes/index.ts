@@ -28,6 +28,7 @@ import { handleCivilId } from "../civil-id-http.js";
 import { handleCivilIdSuggestion } from "../civil-id-suggestion-http.js";
 import { handleArea } from "../area-http.js";
 import { handleStaffMessages } from "../comms/staff-messages-http.js";
+import { handleCampaignClick } from "../reports/campaigns-http.js";
 import { handleListExports } from "../reports/list-exports-http.js";
 import { handleIdCards } from "../reports/id-cards-http.js";
 
@@ -68,8 +69,12 @@ import { handlePlatformIntegrations } from "../platform/integrations-page.js";
 import { handlePlatformEvents } from "../platform/events-page.js";
 const platformOperationsRoute: GatewayRoute = { name: "platform-operations", handle: async (ctx) => await handlePlatformOperations(ctx) || await handlePlatformIntegrations(ctx) || handlePlatformEvents(ctx) };
 
+const campaignClickRoute: GatewayRoute = { name: "campaign-click", handle: (ctx) =>
+  handleCampaignClick(ctx.request, ctx.response, ctx.login?.staffMessages?.idCards?.campaigns) };
+
 export const ROUTES: readonly GatewayRoute[] = [
   abuseGateRoute,
+  campaignClickRoute,
   catalogueRoute,
   referenceDataPageRoute,
   candidateDocumentsRoute,

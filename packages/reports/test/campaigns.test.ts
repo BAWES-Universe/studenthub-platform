@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CampaignsService, campaignValues, CAMPAIGN_CLICK_DAYS, CAMPAIGN_MISSING, type CampaignInput, type CampaignRecord, type CampaignsStore, type CampaignValues } from "../src/index.js";
+import { CampaignsService, campaignLink, campaignValues, CAMPAIGN_CLICK_DAYS, CAMPAIGN_MISSING, type CampaignInput, type CampaignRecord, type CampaignsStore, type CampaignValues } from "../src/index.js";
 
 const REC: CampaignRecord = { id: "c1", utmSource: "newsletter", utmMedium: "email", utmCampaign: "launch", utmContent: null, utmTerm: null, investment: "0", retired: false, clicks: { recent: 2, total: 5 } };
 
 function rig(over: Partial<CampaignsStore> = {}, staff: readonly string[] = ["staff"]) {
   const calls: unknown[] = [];
   const store: CampaignsStore = {
+    async click(link, day) { calls.push(["click", link, day]); return true; },
     async list(day, clickDays) { calls.push(["list", day, clickDays]); return [REC]; },
     async create(values, by, at) { calls.push(["create", values, by, at.toISOString()]); return { id: "new" }; },
     async update(id, values, at) { calls.push(["update", id, values, at.toISOString()]); return true; },
@@ -65,4 +66,17 @@ test("CAMPAIGNS_UPDATE and RETIRE pass the store's refusal straight through, and
   assert.equal(await notStaff.service.update("alia", "c1", { utmSource: "s", utmMedium: "m", utmCampaign: "c" }), undefined);
   assert.equal(await notStaff.service.retire("alia", "c1"), undefined);
   assert.deepEqual(notStaff.calls, []);
+});
+
+test("CAMPAIGN_CLICK anyone's click is counted on the Kuwait day, not the UTC one", async () => {
+  const { store, calls } = (() => { const calls: unknown[] = []; return { calls, store: { click: async (link: unknown, day: string) => { calls.push([link, day]); return true; } } as unknown as CampaignsStore }; })();
+  const service = new CampaignsService(store, { isStaff: async () => { throw Error("a click must not ask who it is"); } }, () => new Date("2026-11-23T21:30:00Z"));
+  assert.equal(await service.click({ id: "c1" }), true);
+  assert.deepEqual(calls, [[{ id: "c1" }, "2026-11-24"]]);
+});
+test("CAMPAIGN_LINK an id wins over UTM values; the three required values are needed without one", () => {
+  const link = (query: string) => campaignLink(new URLSearchParams(query));
+  assert.deepEqual(link("utm_id=%20a%20&utm_source=s"), { id: "a" });
+  assert.deepEqual(link("utm_source=s&utm_medium=m&utm_campaign=c&utm_term="), { values: { utmSource: "s", utmMedium: "m", utmCampaign: "c", utmContent: null, utmTerm: null } });
+  for (const none of ["", "utm_id=", "utm_id=a%00b", "utm_source=s&utm_medium=m"]) assert.equal(link(none), undefined, none);
 });

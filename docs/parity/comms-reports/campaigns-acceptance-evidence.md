@@ -45,6 +45,16 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
    - **Empty content and term:** two campaigns without content or term but otherwise equal count as the same, and only one is stored.
    - **Racing creates:** two simultaneous creates of new values give one 303 and one 400 duplicate, and one campaign is stored.
    - **Reuse after retiring:** after the first campaign is retired, its values can be created again. Two campaigns with those values are then stored, the old one retired and the new one live.
+   - **Following a link** (`CAMPAIGN_ACCEPT_CLICK`, added with click counting):
+     - The campaign's row gives its link, `/?utm_id=<campaign id>`. A signed-out visitor who opens it gets a 302 to `/`, and that page answers 200.
+     - Staff then see exactly one more click. An unknown campaign's link also gives the page, and the compared tables hash the same.
+     - The other ways a link names its campaign (the legacy id, the UTM values), clicks arriving together, prefetches and a failing count are covered in `postgres-reports-campaigns.test.ts` and `campaigns-http.test.ts`.
+     - **A slow count never holds up the visitor.** The click is counted best effort and tried once. The visitor waits at most `CLICK_WAIT_MS` (500 ms) for it and then gets the page anyway; a late outcome, even a failure, is ignored and never retried. In the database each click runs under its own `statement_timeout` (`CLICK_STATEMENT_TIMEOUT_MS`, 2 s), so a click held up there is cancelled (57014), writes nothing and returns its session clean.
+       - `campaigns-http.test.ts` ("a slow count never holds up the visitor") holds the count open with a deferred: the redirect comes at the deadline, with one try, the deadline timer cleared, and no unhandled rejection when the count later fails; a count that answers quickly sends the page at once; a count that throws before starting costs nothing.
+       - `postgres-reports-campaigns.test.ts` ("a click held up in the database") holds the day's row lock from another session: the click is cancelled near its 200 ms deadline, the count is unchanged, and the one pooled session comes back with no open transaction and no timeout left set.
+       - **Clicks never crowd out staff pages.** The store's pool is shared with the staff pages, so at most `CLICKS_IN_FLIGHT_MAX` (2) clicks hold or wait for a session at once; a click past that is dropped, uncounted, before it asks the pool. `postgres-reports-campaigns.test.ts` ("clicks past the cap are dropped") holds a one-session pool: five extra clicks come back `false` at once, only the two capped clicks wait, and they count once the session is free.
+       - Mutants, each killed: waiting on the count without a bound; the timer not cleared; a second try; a synchronous throw not caught; no statement timeout in the store; no rollback before the session goes back; no in-flight cap; the cap never released.
+       - **An unknown `utm_id` is not matched by its UTM values** (kept on purpose): an id that names no campaign is a stale or mistyped link, and crediting it by values would give the click to whichever campaign holds those values now, possibly a later one reusing a retired campaign's tags. This is the same reason an id still finds a retired campaign.
 8. **Invalid forms** (`CAMPAIGN_ACCEPT_INVALID`):
    - **Field messages:** each of these answers 400 with the field's own message:
      - no source;
@@ -86,7 +96,6 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
 11. **Compared tables:** `marketing_campaigns`, `marketing_campaign_clicks`, `grants` and `login_sessions`. Each is compared whole and unfiltered: the row count and an order-independent hash of every row's text. The claims above about unchanged storage cover these tables only.
 12. **Still needed:**
     - a real browser check of the page and its forms, now in `comms-admin-browser-evidence.md` (synthetic);
-    - the click endpoint that writes `marketing_campaign_clicks` (clicks here are fixture rows);
     - signups and revenue per campaign (access and pay lanes);
     - imported legacy campaigns (`legacy_utm_uuid`);
     - the operator's sign-off for the release row.
@@ -102,7 +111,7 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
     - its error line is the assertion the mutant targets.
   - **Not a kill:** a setup or hook failure, a timeout, a signal, a spawn error or another test's failure. A control run with a failing setup checks this.
   - **Alone gate:** before scoring, each journey runs alone, unmutated and filtered by name, and must exit 0 with exactly one passing test.
-  - **Results:** twenty mutants, all killed (author-run, locally):
+  - **Results:** 24 mutants, all killed (author-run, locally, 31 Dec at the click-count amend). The list below names the original twenty; the four click mutants are in `campaigns-acceptance-mutations.mjs` (a visit not counted, a visit counted twice, the tags kept on the address, the page link naming no campaign):
     - recent clicks include the 30th day back;
     - all-time clicks include future days;
     - UTM values are shown unescaped;
@@ -122,9 +131,13 @@ This is synthetic acceptance evidence for one built journey, against fixtures. I
     - a company's admin counts as staff;
     - staff without the subtree count as staff;
     - another origin is taken;
-    - a cross-site fetch is taken.
+    - a cross-site fetch is taken;
+    - a visit is not counted;
+    - a visit counts twice;
+    - the campaign's tags stay on the address;
+    - the page's link names no campaign.
 - **Commands,** with a disposable local PostgreSQL 16 (the `pg_c_utf8` collation shim in `template1`):
   - `npm run build`
-  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-campaigns-acceptance.test.js`: 6/6
-  - `DATABASE_URL=… node packages/db/test/campaigns-acceptance-mutations.mjs`: 20/20 killed
-- No product source, routes, wiring, packages or matrix rows changed. No production data, credentials or hosts are used.
+  - `DATABASE_URL=… node --test --test-concurrency=1 dist/packages/db/test/postgres-campaigns-acceptance.test.js`: 7/7
+  - `DATABASE_URL=… node packages/db/test/campaigns-acceptance-mutations.mjs`: 24/24 killed
+- The original suite changed no product source. Click counting later added the route, the store method and the link on the page. No production data, credentials or hosts are used.

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { CAMPAIGN_FIELDS, type CampaignField, type CampaignInput, type CampaignRefusal, type CampaignsPage } from "../../../../packages/reports/src/campaigns.js";
+import { CAMPAIGN_FIELDS, campaignLink, type CampaignField, type CampaignInput, type CampaignLink, type CampaignRefusal, type CampaignsPage } from "../../../../packages/reports/src/campaigns.js";
 import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
 
 /**
@@ -9,6 +9,8 @@ import { pageDocument, wantsHtml, writeHtml } from "../web-ui.js";
  * revenue show as not available, never 0, until the access and pay lanes land.
  */
 export interface CampaignsHttpService {
+  /** One followed campaign link; false when it names no campaign. */
+  campaignClick(link: CampaignLink): Promise<boolean>;
   campaignsPage(viewer: string): Promise<CampaignsPage | undefined>;
   campaignCreate(viewer: string, input: CampaignInput): Promise<{ id: string } | { refused: CampaignRefusal } | undefined>;
   campaignUpdate(viewer: string, id: string, input: CampaignInput): Promise<true | { refused: CampaignRefusal } | undefined>;
@@ -51,14 +53,14 @@ function fields(values: Partial<Record<CampaignField, string | null>>, investmen
     + ` <label>Investment (KWD) <input name="investment" inputmode="decimal" value="${esc(investment)}"></label>`;
 }
 
-function campaignsHtml(page: CampaignsPage, alert?: string): string {
+function campaignsHtml(page: CampaignsPage, origin: string | undefined, alert?: string): string {
   const missing = page.missing.map(m => `<li>${esc(m.label)}: Not available <small>(waits on ${esc(m.waitsOn)})</small></li>`).join("");
   const rows = page.campaigns.map(c => {
     const cells = CAMPAIGN_FIELDS.map(f => `<td>${c[f] === null ? "<small>—</small>" : esc(c[f]!)}</td>`).join("");
     const edit = c.retired ? "<small>Retired</small>" : `<details><summary>Edit</summary><form method="post" action="${CAMPAIGNS_PATH}">`
       + `<input type="hidden" name="action" value="update"><input type="hidden" name="id" value="${esc(c.id)}">`
       + fields(c, c.investment) + ` <button type="submit">Save</button></form>`
-      + `<form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="${esc(c.id)}"><button type="submit">Retire</button></form></details>`;
+      + `<form method="post" action="${CAMPAIGNS_PATH}"><input type="hidden" name="action" value="retire"><input type="hidden" name="id" value="${esc(c.id)}"><button type="submit">Retire</button></form></details>${origin ? `<details><summary>Link</summary><p><code>${esc(`${origin}/?utm_id=${c.id}`)}</code></p><p>Add <code>?utm_id=${esc(c.id)}</code> to any StudentHub address to count its clicks here, or <code>&amp;utm_id=${esc(c.id)}</code> when the address already has a <code>?</code>.</p></details>` : ""}`;
     return `<tr${c.retired ? ` class="retired"` : ""}>${cells}<td>${esc(c.investment)}</td><td>${c.clicks.recent}</td><td>${c.clicks.total}</td><td>${edit}</td></tr>`;
   }).join("");
   return `<main class="profile-main"><h1>Marketing campaigns</h1><p>UTM campaigns staff tag links with, as of ${esc(page.day)} (Kuwait time). `
@@ -93,6 +95,44 @@ async function body(req: IncomingMessage): Promise<Body | null> {
   return { action, id: params.get("id"), input };
 }
 
+/** How long a visitor from a campaign link waits for the click to be counted before getting their page anyway. */
+export const CLICK_WAIT_MS = 500;
+
+/** Starts `work` once and waits for it to settle, at most `ms`. Never rejects; the timer is cleared either way, and a
+ * late rejection is handled, so nothing is left behind. */
+async function settledWithin(work: () => Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running: Promise<unknown>;
+  try { running = work(); } catch { return; }
+  const settled = running.then(() => undefined, () => undefined);
+  try { await Promise.race([settled, new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]); }
+  finally { clearTimeout(timer); }
+}
+
+/**
+ * A page opened from a campaign link (`?utm_id=` or `utm_source=` and so on, legacy's `PATCH /campaigns/click`): counts the
+ * click, then sends the browser to the same address without the campaign's own parameters, so a reload is not a second
+ * click and no page has to know them. Whatever happens to the count, the visitor gets their page, at most `waitMs` late.
+ * False when there is nothing to do.
+ */
+export async function handleCampaignClick(req: IncomingMessage, res: ServerResponse, service: Pick<CampaignsHttpService, "campaignClick"> | undefined,
+  waitMs: number = CLICK_WAIT_MS): Promise<boolean> {
+  if (req.method !== "GET" || !req.url?.includes("utm_") || !wantsHtml(req.headers.accept)) return false;
+  let url: URL; try { url = new URL(`http://gateway.invalid${req.url}`); } catch { return false; }
+  const tags = [...url.searchParams.keys()].filter(key => key.startsWith("utm_"));
+  // Only a path on this site may be a redirect target: "//elsewhere" would leave it.
+  if (!tags.length || url.host !== "gateway.invalid" || url.pathname.startsWith("//")) return false;
+  const link = campaignLink(url.searchParams);
+  const prefetch = /prefetch|prerender/i.test(`${String(req.headers["sec-purpose"] ?? "")} ${String(req.headers.purpose ?? "")}`);
+  // Best effort and bounded: the visitor waits at most `waitMs` for the count, which is tried once and never retried.
+  // A count still running at the deadline is left to the store's own statement deadline; its outcome is ignored.
+  if (link && service && !prefetch) await settledWithin(() => service.campaignClick(link), waitMs);
+  for (const key of new Set(tags)) url.searchParams.delete(key);
+  req.resume();
+  res.writeHead(302, { location: `${url.pathname}${url.search}`, "cache-control": "no-store", "referrer-policy": "no-referrer" }); res.end();
+  return true;
+}
+
 /** Handles the campaigns path; false for any other path. `viewer` is the signed-in person, `origin` this gateway's for the POST same-origin check. */
 export async function handleCampaigns(req: IncomingMessage, res: ServerResponse, service: CampaignsHttpService | undefined, path: string,
   viewer: () => Promise<string | undefined>, isStaff: (viewer: string) => Promise<boolean>, origin?: string): Promise<boolean> {
@@ -115,7 +155,7 @@ export async function handleCampaigns(req: IncomingMessage, res: ServerResponse,
       if (!wantsHtml(req.headers.accept)) return json(res, 400, { status: "invalid", field: result.refused });
       const page = await service.campaignsPage(person);
       if (!page) return notFound(req, res);
-      writeHtml(res, 400, pageDocument("Marketing campaigns", campaignsHtml(page, REFUSAL[result.refused])), { "cache-control": "no-store" });
+      writeHtml(res, 400, pageDocument("Marketing campaigns", campaignsHtml(page, origin, REFUSAL[result.refused])), { "cache-control": "no-store" });
       return true;
     }
     if (wantsHtml(req.headers.accept)) { res.writeHead(303, { location: CAMPAIGNS_PATH, "cache-control": "no-store" }); res.end(); return true; }
@@ -125,6 +165,6 @@ export async function handleCampaigns(req: IncomingMessage, res: ServerResponse,
   const page = await service.campaignsPage(person);
   if (!page) return notFound(req, res);
   if (!wantsHtml(req.headers.accept)) return json(res, 200, { status: "ok", ...page });
-  writeHtml(res, 200, pageDocument("Marketing campaigns", campaignsHtml(page)), { "cache-control": "no-store" });
+  writeHtml(res, 200, pageDocument("Marketing campaigns", campaignsHtml(page, origin)), { "cache-control": "no-store" });
   return true;
 }

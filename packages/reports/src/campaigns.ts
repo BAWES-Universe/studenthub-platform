@@ -62,7 +62,24 @@ export function campaignValues(input: CampaignInput): CampaignValues | { readonl
   return { ...(out as Record<CampaignField, string | null>), investment: money === "" ? "0" : money };
 }
 
+/** What a followed link says about its campaign: the campaign's id (its own, or the one legacy links carry), else its UTM values. */
+export type CampaignLink = { readonly id: string } | { readonly values: Record<CampaignField, string | null> };
+const QUERY_FIELD: { readonly [K in CampaignField]: string } = {
+  utmSource: "utm_source", utmMedium: "utm_medium", utmCampaign: "utm_campaign", utmContent: "utm_content", utmTerm: "utm_term",
+};
+/** The campaign a link's query names, or undefined when it names none that could exist. */
+export function campaignLink(query: URLSearchParams): CampaignLink | undefined {
+  const id = query.get("utm_id")?.trim();
+  if (id) return id.length <= 100 && !CONTROL.test(id) ? { id } : undefined;
+  const values = campaignValues(Object.fromEntries(CAMPAIGN_FIELDS.map(field => [field, query.get(QUERY_FIELD[field])])));
+  if ("refused" in values) return undefined;
+  const { investment: _none, ...tags } = values;
+  return { values: tags };
+}
+
 export interface CampaignsStore {
+  /** Adds one click to the campaign's count for `day`; false when no campaign is named. */
+  click(link: CampaignLink, day: string): Promise<boolean>;
   /** Every campaign with its clicks, as of one Kuwait day; retired ones last. */
   list(day: string, clickDays: number): Promise<readonly CampaignRecord[]>;
   /** The new campaign's id, or `duplicate` when those UTM values are already a live campaign. */
@@ -77,6 +94,8 @@ export class CampaignsService {
   constructor(store: CampaignsStore, authority: { isStaff(principalId: string): Promise<boolean> }, now: () => Date = () => new Date()) {
     this.#store = store; this.#authority = authority; this.#now = now;
   }
+  /** Counts one followed link, for anyone, signed in or not. Nothing about the visitor is read or kept. */
+  async click(link: CampaignLink): Promise<boolean> { return this.#store.click(link, kuwaitDay(this.#now())); }
   /** Every campaign for a staff member; undefined for anyone else, before anything is read. */
   async page(viewer: string): Promise<CampaignsPage | undefined> {
     if (!(await this.#authority.isStaff(viewer))) return undefined;

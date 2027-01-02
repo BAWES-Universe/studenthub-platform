@@ -13,7 +13,7 @@ const contextModule = process.env.SHU497_CONTEXT_MODULE ?? new URL("../src/route
 test("PREP_ORDER routes retain the exact gateway handler order", async () => {
   const { ROUTES } = await import(routesModule) as typeof import("../src/routes/index.js");
   assert.deepEqual(ROUTES.map((route) => route.name), [
-    "abuse-gate", "catalogue", "reference-data-page", "candidate-documents", "documents-upload", "documents-actions", "organization-documents", "profile-edit-page", "profile-edit",
+    "abuse-gate", "campaign-click", "catalogue", "reference-data-page", "candidate-documents", "documents-upload", "documents-actions", "organization-documents", "profile-edit-page", "profile-edit",
     "profile-browser-edit", "language-preference-page", "language-preference", "bank-details", "profile-avatar",
     "organization-profile", "organization-status", "organization-commercial-terms",
     "organization-approved-to-hire", "organization-notes", "pay-contracts", "organization-brands",
