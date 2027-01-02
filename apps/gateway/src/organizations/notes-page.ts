@@ -78,7 +78,7 @@ async function listPage(ctx: GatewayRouteContext, orgId: string, query: URLSearc
   if (result.status !== 200) return failed(ctx, result.status);
   const notes = (result.body as { notes?: OrganizationNoteView[] }).notes;
   if (!Array.isArray(notes)) return unavailable(ctx);
-  const listing = notes.length ? `<ol>${notes.map((note) => `<li><strong>${escapeHtml(TYPE_LABEL[note.noteType])}</strong> <time datetime="${escapeHtml(note.createdAt)}">${escapeHtml(note.createdAt)}</time><p>${escapeHtml(note.text)}</p></li>`).join("")}</ol>` : "<p>No notes yet.</p>";
+  const listing = notes.length ? `<ol>${notes.map((note) => `<li><a href="/organization/${escapeHtml(encodeURIComponent(orgId))}/notes/${escapeHtml(encodeURIComponent(note.noteId))}"><strong>${escapeHtml(TYPE_LABEL[note.noteType])}</strong></a> <time datetime="${escapeHtml(note.createdAt)}">${escapeHtml(note.createdAt)}</time><p>${escapeHtml(note.text)}</p></li>`).join("")}</ol>` : "<p>No notes yet.</p>";
   const options = ORGANIZATION_NOTE_FIELDS.map((field) => `<option value="${escapeHtml(field)}">${escapeHtml(TYPE_LABEL[FIELD_TYPE[field]!])}</option>`).join("");
   const base = notePath(orgId);
   const notice = saved.length ? '<section class="notice" role="status"><strong>Note saved.</strong></section>' : "";
