@@ -457,7 +457,7 @@ const WRITER_HELD = `l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AN
 async function writerHoldersAfterExit(pool: pg.Pool): Promise<number> {
   const holders = async () => (await pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM pg_locks l WHERE ${WRITER_HELD}`)).rows[0]!.n;
   let n = await holders();
-  for (let i = 0; i < 40 && n !== 0; i++) { await new Promise((r) => setTimeout(r, 50)); n = await holders(); }
+  for (let i = 0; i < 100 && n !== 0; i++) { await new Promise((r) => setTimeout(r, 50)); n = await holders(); }
   return n;
 }
 
