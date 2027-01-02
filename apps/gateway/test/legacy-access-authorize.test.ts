@@ -40,7 +40,7 @@ test("LEGACY_AUTHORIZE_OPERATOR_ORG the request and the importer settings name t
   assert.deepEqual(second.issued, [{ operatorOrgId: "ops" }], "the authorization is bound to the organization the caller administers");
   assert.ok(page!.body.includes("M4_OPERATOR_ORG_ID=ops\n"), "and the settings name it for the importer");
   // An admin of a company that is no operator organization: no authorization at all.
-  const none = ports([{ orgId: "acme", role: "admin", scope: "subtree" }, { orgId: "root", role: "staff", scope: "subtree" }]);
+  const none = ports([{ orgId: "acme", role: "admin", scope: "subtree" }, { orgId: "root", role: "staff", scope: "self" }]);
   const refused = await handleLegacyAuthorize(post(form), none.access, none.decisions, origin, "caller", () => now);
   assert.equal(refused?.status, 403);
   assert.match(refused!.body, /Only an operator administrator/);
@@ -53,6 +53,16 @@ test("LEGACY_AUTHORIZE_OPERATOR_ORG the request and the importer settings name t
   assert.ok(!refusal!.body.includes(`action="${AUTHORIZE_PATH}"`), "no form posts to the authorize page");
   assert.ok(!/Authorize( sign-off)?<\/button>|name="decision"|name="deskUrl"/.test(refusal!.body), "and no Authorize button or decision field is offered");
   assert.deepEqual(none.issued, [], "the page issues nothing");
+  // Operator staff at subtree scope is an operator member (0420): bound to that organization, the D1 and D2 forms only.
+  const staff = ports([{ orgId: "acme", role: "admin", scope: "subtree" }, { orgId: "ops", role: "staff", scope: "subtree" }]);
+  const staffPost = await handleLegacyAuthorize(post(form), staff.access, staff.decisions, origin, "caller", () => now);
+  assert.equal(staffPost?.status, 200);
+  assert.deepEqual(staff.issued, [{ operatorOrgId: "ops" }], "operator staff's request is bound to its operator organization");
+  assert.ok(staffPost!.body.includes("M4_OPERATOR_ORG_ID=ops\n"));
+  // An admin grant wins over a staff grant when the caller holds both.
+  const both = ports([{ orgId: "ops", role: "staff", scope: "subtree" }, { orgId: "root", role: "admin", scope: "self" }]);
+  await handleLegacyAuthorize(post(form), both.access, both.decisions, origin, "caller", () => now);
+  assert.deepEqual(both.issued, [{ operatorOrgId: "root" }], "the admin's organization is preferred");
   // The operator admin still gets the forms.
   const ops = await handleLegacyAuthorize(get, second.access, second.decisions, origin, "caller", () => now);
   assert.equal(ops?.status, 200);
@@ -78,4 +88,27 @@ test("LEGACY_AUTHORIZE_SKEW a sign-in stamped ahead of this server's clock shows
   const far = ports(admin, now + 61);
   const refused = await handleLegacyAuthorize(get, far.access, far.decisions, origin, "caller", () => now);
   assert.ok(refused!.body.includes("Sign in again"), "a sign-in over a minute ahead is not accepted");
+});
+
+test("LEGACY_AUTHORIZE_SIGNOFF_ADMIN only an operator admin is offered the sign-off form, and only once a claim policy is recorded", async () => {
+  const get = Object.assign(Readable.from([]), { url: AUTHORIZE_PATH, method: "GET", headers: { cookie: "__Host-studenthub_session=s" } }) as unknown as IncomingMessage;
+  const recorded = (decisions: string[]) => async () => decisions.map((decision, i) => ({ decision: decision as "D1" | "D2" | "D3", revision: String(i + 1),
+    value: decision === "D1" ? "recruiter/self" : "offer", recordedBy: "someone", recordedAt: "2026-12-30 08:00" }));
+  const page = async (grants: { orgId: string; role: string; scope: string }[], decisions: string[]) => {
+    const p = ports(grants);
+    // A page that throws fails here as an assertion, never as a crash.
+    return (await handleLegacyAuthorize(get, p.access, { ...p.decisions, current: recorded(decisions) }, origin, "caller", () => now)
+      .catch((error: Error) => ({ status: 500, body: `thrown: ${error.message}` })))!;
+  };
+  const admin = [{ orgId: "root", role: "admin", scope: "self" }], staff = [{ orgId: "root", role: "staff", scope: "subtree" }];
+  const signed = await page(admin, ["D1", "D2"]);
+  assert.ok(signed.body.includes("Authorize sign-off"), "the admin is offered the sign-off");
+  assert.ok(signed.body.includes('name="claimRevision" value="2"'), "naming the claim policy's revision");
+  const forStaff = await page(staff, ["D1", "D2"]);
+  assert.ok(!forStaff.body.includes("Authorize sign-off") && !forStaff.body.includes('name="claimRevision"'), "operator staff is not offered the sign-off");
+  assert.match(forStaff.body, /Only an operator administrator can sign off the access level/);
+  assert.ok(forStaff.body.includes(`action="${AUTHORIZE_PATH}"`), "but is offered the D1 and D2 forms");
+  const noClaim = await page(admin, ["D1"]);
+  assert.ok(!noClaim.body.includes("Authorize sign-off"), "no sign-off before a claim policy");
+  assert.match(noClaim.body, /Record how imported access is claimed \(D2\) before the sign-off/);
 });

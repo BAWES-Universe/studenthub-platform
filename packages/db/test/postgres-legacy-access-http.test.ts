@@ -8,7 +8,7 @@ import { fields } from "../../../apps/gateway/test/legacy-access-http.js";
 import { postgresTarget } from "../../../tools/legacy-import/src/m4-cli.js";
 import { planM4, runM4, type M4Sources } from "../../../tools/legacy-import/src/m4-run.js";
 import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/isolated-import-database.js";
-import { authorizeDecision, decisionOperators, DESK_URL, LINEAR_ID } from "./helpers/legacy-decision-operators.js";
+import { ROOT, authorizeDecision, decisionOperators, DESK_URL, LINEAR_ID } from "./helpers/legacy-decision-operators.js";
 
 const origin = "https://access.test.invalid";
 const own = "/profile/access";
@@ -37,13 +37,12 @@ async function seed(db: IsolatedImportDatabase, digest: Buffer) {
   const target = postgresTarget(db.own(db.url), "a".repeat(64), "root", { digest, civilId: randomBytes(32) });
   try {
     assert.ok(await target.claimWriter());
-    // Decisions come from one-time authorizations (0416), by two operator admins of their own organization.
-    await db.pool.query("INSERT INTO organizations (id,name) VALUES ('ops','Decision operators')");
+    // Decisions come from one-time authorizations (0416): operator staff records D1 and D2, the root admin signs D3 (0420).
     if (!(await db.pool.query("SELECT 1 FROM legacy_import_target")).rowCount) await db.pool.query("INSERT INTO legacy_import_target (environment) VALUES ('staging')");
-    const recorders = await decisionOperators(db.pool, "ops");
+    const recorders = await decisionOperators(db.pool, "admin");
     for (const [decision, value] of [["D1", "recruiter/self"], ["D2", "offer"], ["D3", "recruiter/self"]] as const) {
-      const token = await authorizeDecision(db.pool, recorders[decision === "D3" ? 1 : 0], "ops", decision, value);
-      assert.equal((await target.recordDecision(token, { decision, value, deskUrl: DESK_URL, linearId: LINEAR_ID }, "ops")).kind, "recorded", decision);
+      const token = await authorizeDecision(db.pool, recorders[decision === "D3" ? 1 : 0], decision, value);
+      assert.equal((await target.recordDecision(token, { decision, value, deskUrl: DESK_URL, linearId: LINEAR_ID }, ROOT)).kind, "recorded", decision);
     }
     const invocation = randomUUID(), now = "2026-12-22T06:00:00.000Z";
     await target.recordWrite(invocation, "started");
