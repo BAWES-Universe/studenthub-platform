@@ -67,6 +67,12 @@ export class PostgresLegacyHeldPeople {
          SELECT p.id, substr(p.id, 18), $3::text FROM p
          ON CONFLICT DO NOTHING RETURNING principal_id`, [principals, names, run]);
       held = inserted.rowCount ?? 0;
+      // A principal with the held id but no held row is not ours (it may have an email or a sign-in): never adopt it.
+      // A concurrent run that held the candidate first left its held row, which this statement sees once it commits.
+      const stray = (await client.query<{ id: string }>(
+        `SELECT id FROM unnest($1::text[]) AS id
+         WHERE NOT EXISTS (SELECT 1 FROM legacy_held_people h WHERE h.principal_id = id) ORDER BY id LIMIT 1`, [principals])).rows[0];
+      if (stray) throw new Error(`held people: principal ${stray.id} exists without a held row; it is never adopted`);
     }
     return { held, alreadyHeld: ids.length - held - linkedIds.size, linked: linkedIds.size };
   }
@@ -82,7 +88,8 @@ export class PostgresLegacyHeldPeople {
 
   /**
    * Gives each held person still without it the candidate grant (candidate/self on the operator root), through the
-   * audited authz store. Run after `hold` commits. Returns how many were granted.
+   * audited authz store. Run after `hold` commits. Returns how many held people lacked the grant when read; each has it
+   * afterwards (a grant made meanwhile by another run is not made twice, since grantMany skips an existing grant).
    */
   static async grantCandidate(db: Pick<pg.Pool, "query">, authz: Grants, rootOrgId: string): Promise<number> {
     const pending = await PostgresLegacyHeldPeople.ungranted(db, rootOrgId);
