@@ -88,7 +88,7 @@ test("A02M_DENY non-staff, the person, no session, a bad id or a stray query get
   const staff = await setup(t);
   assert.equal((await staff.server.get(page, REAL_PROFILE_OTHER_SESSION)).status, 404, "A02M_DENY the person themselves");
   assert.equal((await fetch(staff.server.url + page, { headers: { accept: "text/html" }, redirect: "manual" })).status, 401, "A02M_DENY no session");
-  for (const query of ["?x=1", "?done=nope", "?done=merged&x=1"]) assert.equal((await staff.server.get(page + query)).status, 404, `A02M_DENY ${query}`);
+  for (const query of ["?x=1", "?done=nope", "?done=merged&x=1", "?done=merged", "?done=merged&merge=not-a-uuid", `?done=nope&merge=${MERGE_IDS[0]}`, `?done=merged&merge=${MERGE_IDS[0]}&x=1`]) assert.equal((await staff.server.get(page + query)).status, 404, `A02M_DENY ${query}`);
   assert.equal((await post(staff, `${page}?x=1`, `destination=${KEEPER}`)).status, 404, "A02M_DENY POST query");
   assert.equal((await post(staff, page, `destination=${KEEPER}`, {}, REAL_PROFILE_OTHER_SESSION)).status, 404, "A02M_DENY the person cannot merge themselves away");
   for (const headers of [{ origin: "https://evil.invalid" }, { "sec-fetch-site": "cross-site" }] as Record<string, string>[]) {
@@ -108,10 +108,10 @@ test("A02M_MERGE a merge needs a valid person id; it is made as the session's pe
   assert.deepEqual(writes(x), [], "A02M_MERGE invalid forms never reach the store");
   const response = await post(x, page, `destination=+${KEEPER}+`);
   assert.equal(response.status, 303, "A02M_MERGE 303");
-  assert.equal(response.headers.get("location"), `${page}?done=merged`);
+  assert.equal(response.headers.get("location"), `${page}?done=merged&merge=${MERGE_IDS[0]}`, "A02M_MERGE the receipt names the merge it committed");
   assert.deepEqual(writes(x), [["merge", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, KEEPER]], "A02M_MERGE trimmed, as the session's person");
-  const html = await (await x.server.get(`${page}?done=merged`)).text();
-  assert.match(html, /Account merged\. It is paused: it cannot sign in and companies do not see it\./, "A02M_MERGE notice");
+  const html = await (await x.server.get(`${page}?done=merged&merge=${MERGE_IDS[0]}`)).text();
+  assert.match(html, /<p>Merged 1 Dec 2026, 12:00 Kuwait time\. It is paused: it cannot sign in and companies do not see it\./, "A02M_MERGE receipt with its time");
   assert.ok(html.includes(`<h2 id="restore">Merged into <a href="/workspace/people/${KEEPER}">Noor</a></h2>`), "A02M_MERGE where it went");
   assert.ok(html.includes(`<form method="post" action="${page}/restore"><input type="hidden" name="merge" value="${MERGE_IDS[0]}"><button type="submit">Restore this account</button></form>`), "A02M_MERGE restore offered");
   assert.doesNotMatch(html, /Merge this account into another/, "A02M_MERGE no second merge form");
@@ -142,10 +142,10 @@ test("A02M_RESTORE restore needs the merge the page showed and undoes it once", 
   assert.equal(writes(x).filter((c) => c[0] === "restore").length, 0, "A02M_RESTORE invalid forms never reach the store");
   const response = await post(x, `${page}/restore`, `merge=${MERGE_IDS[0]}`);
   assert.equal(response.status, 303, "A02M_RESTORE 303");
-  assert.equal(response.headers.get("location"), `${page}?done=restored`);
+  assert.equal(response.headers.get("location"), `${page}?done=restored&merge=${MERGE_IDS[0]}`);
   assert.deepEqual(writes(x).at(-1), ["restore", REAL_PROFILE_PERSON, REAL_PROFILE_OTHER_PERSON, MERGE_IDS[0]], "A02M_RESTORE as the session's person, for the merge shown");
-  const html = await (await x.server.get(`${page}?done=restored`)).text();
-  assert.match(html, /Account restored\. It can sign in again/, "A02M_RESTORE notice");
+  const html = await (await x.server.get(`${page}?done=restored&merge=${MERGE_IDS[0]}`)).text();
+  assert.match(html, /<p>Restored 1 Dec 2026, 13:00 Kuwait time\. It can sign in again/, "A02M_RESTORE receipt with its time");
   assert.ok(html.includes(`<li data-state="undone"><strong>Restored</strong>: this account into <a href="/workspace/people/${KEEPER}">Noor</a>`), "A02M_RESTORE history shows it restored");
   const again = await post(x, `${page}/restore`, `merge=${MERGE_IDS[0]}`);
   assert.equal(again.status, 409, "A02M_RESTORE twice is 409");
@@ -163,4 +163,29 @@ test("A02M_STALE a restore form from an earlier merge is refused and the page sh
   assert.match(html, /This account was merged again since you opened this page\./, "A02M_STALE says why");
   assert.ok(html.includes(`<input type="hidden" name="merge" value="${MERGE_IDS[1]}">`), "A02M_STALE shows the current merge to restore");
   assert.equal(x.into.find((m) => m.state === "live")?.mergeId, MERGE_IDS[1], "A02M_STALE the newer merge stays live");
+});
+
+test("A02M_RECEIPT a revisited receipt never shows stale success: after a restore, and after a later merge", async (t) => {
+  const x = await setup(t);
+  assert.equal((await post(x, page, `destination=${KEEPER}`)).status, 303);
+  assert.equal((await post(x, `${page}/restore`, `merge=${MERGE_IDS[0]}`)).status, 303);
+  const mergedAt = `${page}?done=merged&merge=${MERGE_IDS[0]}`, restoredAt = `${page}?done=restored&merge=${MERGE_IDS[0]}`;
+  const stale = await (await x.server.get(mergedAt)).text();
+  assert.doesNotMatch(stale, /It is paused: it cannot sign in/, "A02M_RECEIPT no stale merge success after a restore");
+  assert.match(stale, /<section class="notice" role="status"><p>The account has changed since then\. Its current state is below\.<\/p><\/section>/, "A02M_RECEIPT says it changed");
+  assert.match(stale, /Merge this account into another/, "A02M_RECEIPT the current state: mergeable");
+  assert.equal((await post(x, page, `destination=${KEEPER}`)).headers.get("location"), `${page}?done=merged&merge=${MERGE_IDS[1]}`, "A02M_RECEIPT a second merge has its own receipt");
+  const oldRestore = await (await x.server.get(restoredAt)).text();
+  assert.doesNotMatch(oldRestore, /It can sign in again/, "A02M_RECEIPT no stale restore success after a later merge");
+  assert.match(oldRestore, /The account has changed since then\./);
+  assert.ok(oldRestore.includes(`<input type="hidden" name="merge" value="${MERGE_IDS[1]}">`), "A02M_RECEIPT the current state: merged by the later merge");
+  assert.match(await (await x.server.get(mergedAt)).text(), /<section class="notice" role="status"><p>The account has changed since then\./, "A02M_RECEIPT the first merge's receipt stays superseded");
+  assert.match(await (await x.server.get(`${page}?done=merged&merge=${MERGE_IDS[1]}`)).text(), /<p>Merged 1 Dec 2026/, "A02M_RECEIPT the current merge's receipt still shows");
+  assert.match(await (await x.server.get(`${page}?done=restored&merge=${MERGE_IDS[1]}`)).text(), /The account has changed since then\./, "A02M_RECEIPT a restore that didn't happen shows no success");
+  // Restore the second merge too: both are restored now, but only the latest restore's receipt is current.
+  assert.equal((await post(x, `${page}/restore`, `merge=${MERGE_IDS[1]}`)).headers.get("location"), `${page}?done=restored&merge=${MERGE_IDS[1]}`);
+  assert.match(await (await x.server.get(`${page}?done=restored&merge=${MERGE_IDS[1]}`)).text(), /<p>Restored 1 Dec 2026, 13:00 Kuwait time\. It can sign in again/, "A02M_RECEIPT the latest restore's receipt shows");
+  const older = await (await x.server.get(restoredAt)).text();
+  assert.doesNotMatch(older, /It can sign in again/, "A02M_RECEIPT the first restore's receipt stays superseded after a second restore");
+  assert.match(older, /The account has changed since then\./);
 });
