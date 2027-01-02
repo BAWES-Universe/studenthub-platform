@@ -118,7 +118,7 @@ const writerHolders = async (pool: pg.Pool) => (await pool.query<{ n: number }>(
 /** Holders once the run's own session has had time to end: the CLI destroys it without waiting for the socket to close. */
 async function writerHoldersAfterExit(pool: pg.Pool): Promise<number> {
   let n = await writerHolders(pool);
-  for (let i = 0; i < 40 && n !== 0; i++) { await new Promise((r) => setTimeout(r, 50)); n = await writerHolders(pool); }
+  for (let i = 0; i < 100 && n !== 0; i++) { await new Promise((r) => setTimeout(r, 50)); n = await writerHolders(pool); }
   return n;
 }
 /** Terminates the one session holding the writer lock and waits until it is gone. */

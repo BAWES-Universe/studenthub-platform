@@ -227,6 +227,16 @@ async function terminateWriterWhenBlocked(pool: pg.Pool, pattern: RegExp, before
 }
 
 const writerHolders = async (pool: pg.Pool) => (await pool.query<{ n: number }>(WRITER_HOLDERS_SQL)).rows[0]!.n;
+/**
+ * A CLI child that just exited may still hold its session lock while its backend leaves, so one pg_locks read can race
+ * the teardown: poll until no holder is left, within a short deadline (5 s), and return the last count.
+ */
+async function writerHoldersAfterExit(pool: pg.Pool, deadlineMs = 5_000): Promise<number> {
+  const until = Date.now() + deadlineMs;
+  let n = await writerHolders(pool);
+  while (n !== 0 && Date.now() < until) { await new Promise((r) => setTimeout(r, 50)); n = await writerHolders(pool); }
+  return n;
+}
 const PAY_MODEL = ["public.legacy_pay_history_children", "public.legacy_pay_history_lines", "public.legacy_pay_history_transfers"];
 const payUnits = async (pool: pg.Pool) => {
   const { rows } = await pool.query<{ ref: string; children: number; lines: number }>(`SELECT t.legacy_ref AS ref,
@@ -257,7 +267,7 @@ async function payConverges(db: Db, c: ReturnType<typeof cli>, twin: Record<stri
   assert.deepEqual(second.receipt.payHistory!.write, rerunWrite);
   assert.equal(second.receipt.payHistory!.reconciliation.storeMatchesPlan, true);
   assert.equal(second.receipt.payHistory!.complete, true);
-  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "run 2 released the writer lock in the fixture database");
   await convergedAndStill(db, twin, async () => {
     const third = await c.run();
     assert.deepEqual([third.exit, third.receipt.status, third.receipt.payHistory!.write], [0, "ok", { inserted: 0, unchanged: 2, conflicts: 0, refused: {} }]);
@@ -300,7 +310,7 @@ test("M-7 synthetic partial-commit recovery, payhistory: a writer session termin
   assert.equal(first.receipt.payHistory, undefined, "a failed run reports no counts");
   assert.deepEqual(await payUnits(db.pool), { units: [], orphans: 0 }, "the whole transaction died with the session: no transfer, child or line");
   assert.deepEqual(await exact(db.pool), before, "no table changed");
-  assert.equal(await writerHolders(db.pool), 0, "no session in the fixture database holds the writer lock");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "no session in the fixture database holds the writer lock");
 
   await payConverges(db, c, twin, { inserted: 2, unchanged: 0, conflicts: 0, refused: {} });
 });
@@ -330,7 +340,7 @@ test("M-7 synthetic partial-commit recovery, payhistory: a store call that fails
   const after = await exact(db.pool);
   assert.deepEqual(Object.keys(after).filter((n) => JSON.stringify(after[n]) !== JSON.stringify(before[n])).sort(),
     PAY_MODEL.filter((n) => committed[0] === "lht:300" || n !== "public.legacy_pay_history_children"), "only the read model changed");
-  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "the failed run released the writer lock in the fixture database");
 
   await payConverges(db, c, twin, { inserted: 1, unchanged: 1, conflicts: 0, refused: {} });
 });
@@ -371,7 +381,7 @@ async function candConverges(db: Db, c: ReturnType<typeof cli>, twin: Record<str
   assert.deepEqual([second.exit, second.receipt.status, second.receipt.code], [0, "ok", undefined], "the plain re-run completes");
   assert.deepEqual(candWrite(second.receipt), rerun);
   assert.deepEqual([second.receipt.candidateWork!.complete, second.receipt.candidateWork!.days.clean], [true, true]);
-  assert.equal(await writerHolders(db.pool), 0, "run 2 released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "run 2 released the writer lock in the fixture database");
   assert.deepEqual(await candUnits(db.pool), CAND_DONE);
   await convergedAndStill(db, twin, async () => {
     const third = await c.run();
@@ -420,7 +430,7 @@ test("M-7 synthetic partial-commit recovery, candidatework: a writer session ter
   assert.deepEqual(await candUnits(db.pool), { placements: [PLACE], sessions: [], decisions: [] }, "the committed placement whole; no session or decision");
   const after = await exact(db.pool);
   assert.deepEqual(Object.keys(after).filter((n) => JSON.stringify(after[n]) !== JSON.stringify(before[n])), ["public.work_assignments"], "only the placement table changed");
-  assert.equal(await writerHolders(db.pool), 0, "no session in the fixture database holds the writer lock");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "no session in the fixture database holds the writer lock");
 
   await candConverges(db, c, twin, { work_assignments: [0, 1], work_sessions: [2, 0], work_decisions: [2, 0] });
   assert.deepEqual(leftOut, [["created_at", "updated_at"], [], ["created_at", "status_changed_at", "updated_at"]], "named for the evidence");
@@ -457,7 +467,7 @@ test("M-7 synthetic partial-commit recovery, candidatework: a decisions call tha
     "the committed decision whole, its session linked to it, the other session undecided");
   const after = await exact(db.pool);
   assert.deepEqual(Object.keys(after).filter((n) => JSON.stringify(after[n]) !== JSON.stringify(before[n])), WORK, "only the work tables changed");
-  assert.equal(await writerHolders(db.pool), 0, "the failed run released the writer lock in the fixture database");
+  assert.equal(await writerHoldersAfterExit(db.pool), 0, "the failed run released the writer lock in the fixture database");
 
   await candConverges(db, c, twin, { work_assignments: [0, 1], work_sessions: [0, 2], work_decisions: [1, 1] });
 });
