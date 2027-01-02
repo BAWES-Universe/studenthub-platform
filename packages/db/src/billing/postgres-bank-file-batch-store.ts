@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, scrypt } from "node:crypto";
 import type pg from "pg";
 import { APPROVED_BANK_FILE_FORMATS, renderBankFile, type BankFileFormat, type BankFileRender, type BankFileRenderFacts, type BankFileRenderInput,
   type BankFileRenderPayee } from "@studenthub/pay-contracts";
@@ -22,8 +22,8 @@ import { centralFinanceCompanies, type FinanceTransferDecision } from "./postgre
  * unique across all bank files, and the effective date Finance chose. `render` renders from the manifest, payees and
  * facts only, with the canonical approved formats, so it reads no clock, counter or configuration.
  *
- * Not here: an approved bank format (none is, contract section 7, so every facts freeze and render holds), the debit
- * account context (also held by section 7), stored file bytes, the transfer's status (preparing does not mark it
+ * Not here: which formats are approved (the deploy passes its list; with none, every facts freeze and render holds),
+ * the debit account (the caller hands it to render from the deploy's secret), stored file bytes, the transfer's status (preparing does not mark it
  * sent), approval, delivery or any provider effect.
  *
  * Access is exactly A-18's: the central finance gate, then the per-company rule. Anyone else, and a transfer or
@@ -61,7 +61,7 @@ export interface BankFileFacts extends BankFileRenderFacts { readonly batchId: s
 export type BankFileFactsFreeze =
   | { readonly kind: "frozen"; readonly facts: BankFileFacts }
   | { readonly kind: "refused"; readonly code: "not_found" | "invalid_input" | "voided" | "transfer_changed" | "not_frozen" | "format_not_approved"
-    | "date_passed" | "already_frozen" | "command_conflict" };
+    | "date_passed" | "already_frozen" | "command_conflict" | "debit_account_unset" };
 export type BankFileRenderReady =
   | { readonly kind: "ready"; readonly input: BankFileRenderInput }
   | { readonly kind: "refused"; readonly code: "not_found" | "voided" | "transfer_changed" | "not_frozen" | "facts_missing" };
@@ -131,6 +131,15 @@ const PAYEE_BANKS = "SELECT bank_id FROM pay_bank_file_payee_source($1) WHERE ba
 const PAYEE = `position, bank_id::text AS "bankId", bank_name AS "bankName", swift_code AS "swiftCode", iban_bank_code AS "ibanBankCode",
   abk_code AS "abkCode", transfer_type AS "transferType", iban, beneficiary_name AS "beneficiaryName"`;
 
+/**
+ * A secret-safe fingerprint of the debit account a file's facts were frozen with: scrypt, salted with the batch id, so
+ * the stored value neither gives the account back nor matches across files. Compared, never shown.
+ */
+async function debitAccountFingerprint(batchId: string, account: string): Promise<string> {
+  const key = await new Promise<Buffer>((resolve, reject) => scrypt(account, `studenthub.bank-file.debit-account.v1:${batchId}`, 32,
+    { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (error, derived) => error ? reject(error) : resolve(derived)));
+  return `dav1:${key.toString("hex")}`;
+}
 const facts = (r: FactsRow): BankFileFacts => ({ batchId: r.batch_id, formatId: r.format_id, formatVersion: r.format_version, serial: r.serial,
   effectiveDate: r.effective_date, frozenBy: r.frozen_by, frozenAt: r.frozen_at.toISOString() });
 
@@ -298,7 +307,7 @@ export class PostgresBankFileBatchStore {
    * the same facts; the same id for other facts, another manifest or another reader is a conflict.
    */
   async freezeFacts(principalId: string, batchId: string, chosen: { readonly formatId: string; readonly formatVersion: string; readonly effectiveDate: string },
-    commandId: string): Promise<BankFileFactsFreeze> {
+    commandId: string, debitAccount: string | null = null): Promise<BankFileFactsFreeze> {
     if (!principalId?.trim() || !UUID.test(batchId) || !UUID.test(commandId) || typeof chosen?.formatId !== "string" || typeof chosen.formatVersion !== "string"
       || !DATE.test(chosen.effectiveDate ?? "") || Number.isNaN(Date.parse(`${chosen.effectiveDate}T00:00:00Z`))
       || new Date(`${chosen.effectiveDate}T00:00:00Z`).toISOString().slice(0, 10) !== chosen.effectiveDate) {
@@ -323,16 +332,20 @@ export class PostgresBankFileBatchStore {
       if (batch.voided_at) return { kind: "refused", code: "voided" };
       if (!this.#current(batch, transfer)) return { kind: "refused", code: "transfer_changed" };
       if (!(await client.query("SELECT 1 FROM pay_bank_file_payee_freezes WHERE batch_id = $1", [batchId])).rowCount) return { kind: "refused", code: "not_frozen" };
-      if (!this.#formats.some((f) => f.id === chosen.formatId && f.version === chosen.formatVersion)) return { kind: "refused", code: "format_not_approved" };
+      const format = this.#formats.find((f) => f.id === chosen.formatId && f.version === chosen.formatVersion);
+      if (!format) return { kind: "refused", code: "format_not_approved" };
+      // A format that writes the debit account into the file is frozen with the deploy's account, and bound to it.
+      if (format.acceptsDebitAccount && (debitAccount === null || !format.acceptsDebitAccount(debitAccount))) return { kind: "refused", code: "debit_account_unset" };
+      const fingerprint = format.acceptsDebitAccount ? await debitAccountFingerprint(batchId, debitAccount!) : null;
       // One serial at a time across all bank files: the next is allocated under the mutex the database also takes. The
       // date is checked after the wait, so a wait that crosses midnight in Kuwait is refused here, not by the guard.
       await client.query("SELECT pay_bank_file_serial_mutex()");
       if ((await client.query("SELECT $1::date < (clock_timestamp() AT TIME ZONE 'Asia/Kuwait')::date AS passed", [chosen.effectiveDate])).rows[0].passed) {
         return { kind: "refused", code: "date_passed" };
       }
-      const row = (await client.query<FactsRow>(`INSERT INTO pay_bank_file_batch_facts(batch_id, command_id, format_id, format_version, serial, effective_date, frozen_by)
-        SELECT $1, $2, $3, $4, COALESCE(max(serial), 0) + 1, $5, $6 FROM pay_bank_file_batch_facts RETURNING ${FACTS}`,
-      [batchId, commandId, chosen.formatId, chosen.formatVersion, chosen.effectiveDate, principalId])).rows[0]!;
+      const row = (await client.query<FactsRow>(`INSERT INTO pay_bank_file_batch_facts(batch_id, command_id, format_id, format_version, serial, effective_date, frozen_by, debit_account_fingerprint)
+        SELECT $1, $2, $3, $4, COALESCE(max(serial), 0) + 1, $5, $6, $7 FROM pay_bank_file_batch_facts RETURNING ${FACTS}`,
+      [batchId, commandId, chosen.formatId, chosen.formatVersion, chosen.effectiveDate, principalId, fingerprint])).rows[0]!;
       return { kind: "frozen", facts: facts(row) };
     });
   }
@@ -350,11 +363,24 @@ export class PostgresBankFileBatchStore {
   /**
    * Renders a file in its frozen format with the canonical approved formats, or holds. Reads the manifest, payees and
    * facts only, and only while the manifest is live and its transfer still locked at the manifest's version. Nothing is
-   * stored: the bytes are returned to the caller, and while no format is approved there are none.
+   * stored: the bytes are returned to the caller, and with no format approved there are none.
    */
-  async render(principalId: string, batchId: string): Promise<BankFileRender | Extract<BankFileRenderReady, { kind: "refused" }>> {
-    const ready = await this.renderInput(principalId, batchId);
-    return ready.kind === "ready" ? renderBankFile(this.#formats, ready.input) : ready;
+  async render(principalId: string, batchId: string, debitAccount: string | null = null): Promise<BankFileRender | Extract<BankFileRenderReady, { kind: "refused" }>> {
+    const ready = await this.#renderInput(principalId, batchId);
+    if (ready.kind !== "ready") return ready;
+    // The debit account is the caller's (the deploy's secret), handed to the format only when it is the account the facts
+    // were frozen with. With another, the file holds: its bytes never change under its serial. Never stored or returned.
+    const bound = ready.fingerprint;
+    // A value the frozen format would not take is no account at all (unset), checked before the fingerprint, so only a
+    // different valid account reads as changed.
+    const frozen = this.#formats.find((f) => f.id === ready.input.facts.formatId && f.version === ready.input.facts.formatVersion);
+    if (bound !== null && frozen?.acceptsDebitAccount && (debitAccount === null || !frozen.acceptsDebitAccount(debitAccount))) {
+      return { kind: "hold", code: "format_hold", reason: "debit_account_unset" };
+    }
+    if (bound !== null && debitAccount !== null && await debitAccountFingerprint(batchId, debitAccount) !== bound) {
+      return { kind: "hold", code: "format_hold", reason: "debit_account_changed" };
+    }
+    return renderBankFile(this.#formats, { ...ready.input, debitAccount: bound === null ? null : debitAccount });
   }
 
   /**
@@ -362,8 +388,13 @@ export class PostgresBankFileBatchStore {
    * still locked at the manifest's version. Reads no profile, clock or configuration.
    */
   async renderInput(principalId: string, batchId: string): Promise<BankFileRenderReady> {
+    const ready = await this.#renderInput(principalId, batchId);
+    return ready.kind === "ready" ? { kind: "ready", input: ready.input } : ready;
+  }
+
+  async #renderInput(principalId: string, batchId: string): Promise<Extract<BankFileRenderReady, { kind: "refused" }> | { kind: "ready"; input: BankFileRenderInput; fingerprint: string | null }> {
     if (!principalId?.trim() || !UUID.test(batchId)) return { kind: "refused", code: "not_found" };
-    return this.#transaction(async (client): Promise<BankFileRenderReady> => {
+    return this.#transaction(async (client) => {
       const found = await this.#visible(client, principalId, batchId, true);
       if (!found) return { kind: "refused", code: "not_found" };
       const { batch, transfer } = found;
@@ -371,7 +402,7 @@ export class PostgresBankFileBatchStore {
       if (!this.#current(batch, transfer)) return { kind: "refused", code: "transfer_changed" };
       const freeze = (await client.query<FreezeRow>("SELECT * FROM pay_bank_file_payee_freezes WHERE batch_id = $1", [batchId])).rows[0];
       if (!freeze) return { kind: "refused", code: "not_frozen" };
-      const f = (await client.query<FactsRow>(`SELECT ${FACTS} FROM pay_bank_file_batch_facts WHERE batch_id = $1`, [batchId])).rows[0];
+      const f = (await client.query<FactsRow & { debit_account_fingerprint: string | null }>(`SELECT ${FACTS}, debit_account_fingerprint FROM pay_bank_file_batch_facts WHERE batch_id = $1`, [batchId])).rows[0];
       if (!f) return { kind: "refused", code: "facts_missing" };
       const m = await this.#manifest(client, batch);
       const p = await this.#payees(client, batch, freeze);
@@ -379,8 +410,8 @@ export class PostgresBankFileBatchStore {
         batchId: m.batchId, transferId: m.transferId, transferVersion: m.transferVersion, currencyCode: m.currencyCode, lineCount: m.lineCount,
         candidateTotal: m.candidateTotal, manifestSha256: m.manifestSha256, preparedAt: m.preparedAt, lines: m.lines,
         payeesSha256: p.payeesSha256, frozenAt: p.frozenAt, payees: p.payees,
-        facts: { formatId: f.format_id, formatVersion: f.format_version, serial: f.serial, effectiveDate: f.effective_date },
-      } };
+        facts: { formatId: f.format_id, formatVersion: f.format_version, serial: f.serial, effectiveDate: f.effective_date }, debitAccount: null,
+      }, fingerprint: f.debit_account_fingerprint };
     });
   }
 

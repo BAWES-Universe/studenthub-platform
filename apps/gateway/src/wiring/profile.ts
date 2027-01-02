@@ -1,7 +1,7 @@
 import pg from "pg";
 import { createBrowserWriteTokens } from "@studenthub/safe-write-contract";
 import { PostgresBankDetailsStore, PostgresLegacyLinkStore, PostgresPersonLocationStore, PostgresPersonProfileStore, PostgresSafeWriteStore, safeWritePrincipalRef } from "@studenthub/db/profile";
-import { PostgresAccessGrantsStore, PostgresAccessPausesStore, PostgresPersonLifecycleStore, PostgresPersonMergeStore, readLiveLoginSessionPerson } from "@studenthub/db/access";
+import { PostgresAccessGrantsStore, PostgresAccessPausesStore, PostgresPersonLifecycleStore, PostgresPersonMergeStore, PostgresStaffCivilExpiryStore, readLiveLoginSessionPerson } from "@studenthub/db/access";
 import { decidePause, operatorReaderAuthority, parseOperatorReaderPages } from "../../../../packages/access/src/index.js";
 import type { SessionStore } from "@studenthub/login-contract";
 import { PostgresFinanceReferenceResolver } from "@studenthub/db/pay-contracts";
@@ -111,10 +111,15 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
   const people=createPeopleDirectory({sessions:access.loginStore.sessions,authz:access.authzStore,store:new PeopleDirectoryStore({pool:profileReadPool}),choices:()=>profileChoices.readOriginChoices(),...(peopleReader?{reader:{isReaderOnly:(principalId:string)=>peopleReader.isReaderOnly(principalId)}}:{})});
   // A-02: staff warnings and tags on a person page; the store re-reads the caller's grants in each transaction.
   const lifecycle={sessions:access.loginStore.sessions,store:new PostgresPersonLifecycleStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
+  // PD-31: staff edit a person's profile fields; the store re-reads the caller's grants in each transaction.
+  const staffProfileEdit={sessions:access.loginStore.sessions,store:new PostgresPersonProfileStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id}))),staffImported:importedFallback}),
+    // PD-33: the civil ID expiry, on the same page.
+    civilExpiry:new PostgresStaffCivilExpiryStore({pool:profileReadPool,staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
   // A-02 slice 2: merge a duplicate account into another (an access pause plus a link) and restore it.
   const personMerge={sessions:access.loginStore.sessions,store:new PostgresPersonMergeStore({pool:profileReadPool,pauses:new PostgresAccessPausesStore({pool:profileReadPool}),decide:(caller,request,snapshot)=>decidePause(caller,request,snapshot),staffDecision:grants=>hasOperatorStaffGrant(grants.map(g=>({role:g.role,scope:g.scope,orgId:g.org_id})))})};
   const area = createArea({ store: personLocations });
-  const profiles = composeOwnProfiles({ principals: access.authzStore, source: profileSource, safeWrites, personProfiles, civilId, area });
+  // The person's own page reads StudentHub's values (their own and staff edits) whether or not self-edit writes are on.
+  const profiles = composeOwnProfiles({ principals: access.authzStore, source: profileSource, safeWrites, personProfiles: personProfiles ?? staffProfileEdit.store, civilId, area });
   // SHU-182: a candidate's own bank details, behind the same signing key.
   const bankDetailsStore = safeWriteKey ? new PostgresBankDetailsStore({ connectionString: databaseUrl }) : undefined;
   const banks = safeWriteKey ? new PostgresFinanceReferenceResolver({ connectionString: databaseUrl }) : undefined;
@@ -197,6 +202,7 @@ export function wireProfile(settings: WiringSettings, access: ReturnTypeAccess, 
         languageOf: async (personId: string) => (await safeWrites?.readOwnPreferences(personId))?.language === "ar" ? "ar" as const : "en" as const },
       people,
       lifecycle,
+      staffProfileEdit,
       personMerge,
       }, web: { profiles: webProfiles, ...(personProfiles && civilId ? { profileCompleteness: { choices: () => personProfiles.readOriginChoices(), civilId } } : {}) }, browserSessionPool, sessions,
     },
