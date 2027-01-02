@@ -9,7 +9,7 @@ const interview = (interviewId: string, scheduledAt: string, status = "scheduled
 const PENDING = { state: "unavailable", freshness: { kind: "not_imported" } };
 
 /** Everything in order and nothing waiting, except what `over` says. */
-function person(over: { invitations?: unknown[]; interviews?: unknown[]; civil?: unknown; files?: string[] | Error; placed?: number; bank?: unknown; imported?: string[] } = {}, input: Partial<Input> = {}): Input {
+function person(over: { invitations?: unknown[]; interviews?: unknown[]; civil?: unknown; files?: string[] | Error; placed?: number; bank?: unknown; imported?: string[]; importedExpired?: boolean } = {}, input: Partial<Input> = {}): Input {
   const pendingFields = over.imported ? { state: "available", value: over.imported, freshness: { kind: "imported_snapshot" } } : PENDING;
   return { session: "s", personId: "p", candidate: true, now: NOW,
     documents: { list: async () => { const files = over.files ?? ["civil-id-front", "civil-id-back"]; if (files instanceof Error) throw files; return files.map(type => ({ type })); } },
@@ -17,7 +17,8 @@ function person(over: { invitations?: unknown[]; interviews?: unknown[]; civil?:
       recruitInvitations: { mine: async () => ({ status: 200, body: { invitations: over.invitations ?? [] } }) },
       recruitInterviews: { mine: async () => ({ status: 200, body: { interviews: over.interviews ?? [] } }) },
       civilId: { readOwn: async () => over.civil === undefined ? { maskedNumber: "2900•••••000", expiry: "2027-12-31" } : over.civil },
-      web: { profiles: { readOwn: async () => ({ kind: "found", profile: { asOfDate: null, fields: { pendingFields, nationality: PENDING } } }) } },
+      web: { profiles: { readOwn: async () => ({ kind: "found", profile: { asOfDate: null, fields: { pendingFields, nationality: PENDING,
+        civilExpired: over.importedExpired === undefined ? PENDING : { state: "available", value: over.importedExpired, freshness: { kind: "imported_snapshot" } } } } }) } },
       work: { placements: { mine: async () => Array(over.placed ?? 1).fill({}) } },
       bankDetails: { current: async () => ({ status: 200, body: { details: over.bank === undefined ? { bankId: "b" } : over.bank } }) },
     }, ...input } as unknown as Input;
@@ -49,6 +50,9 @@ test("CANDIDATE_TASKS the Civil ID item says exactly what is missing, or that it
   assert.deepEqual(await of({ civil: { maskedNumber: "2", expiry: "2026-12-30" } }), ["Your Civil ID has expired", "It expired on 30 December 2026", "/profile/civil-id"]);
   assert.equal(await of({ civil: { maskedNumber: "2", expiry: "2026-12-31" } }), undefined, "it is still valid on its last day");
   assert.equal(await of({ civil: null, imported: [] }), undefined, "the previous system already held the number and expiry");
+  assert.deepEqual(await of({ civil: null, imported: [], importedExpired: true }), ["Your Civil ID has expired", "You can’t be paid until we have your valid Civil ID.", "/profile/civil-id"], "expired in the previous system");
+  assert.equal(await of({ civil: null, imported: [], importedExpired: false }), undefined, "valid in the previous system");
+  assert.equal(await of({ importedExpired: true }), undefined, "a date saved here replaces the previous system's");
   assert.equal(await of({ files: Error("storage down") }), undefined, "photos that could not be read are not called missing");
   assert.equal(await of({ files: [] }, { documents: undefined }), undefined, "nor are photos this deployment cannot take");
 });
@@ -69,4 +73,10 @@ test("CANDIDATE_TASKS a part that fails or is not served leaves out its own item
     (broken.login as unknown as Record<string, unknown>)[part] = new Proxy({}, { get: () => async () => { throw Error(`${part} down`); } });
     assert.deepEqual([await titles(gone), await titles(broken)], [left, left], part);
   }
+});
+
+test("CANDIDATE_TASKS a part that never answers is left out after the wait, and the rest still shows", async () => {
+  const input = person({ invitations: [invitation("Cashier")], bank: null });
+  (input.login as unknown as Record<string, unknown>).recruitInterviews = { mine: () => new Promise(() => undefined) };
+  assert.deepEqual((await candidateTasks(input, 20)).map(task => task.title), ["You have an invitation to answer", "Add your bank details"]);
 });

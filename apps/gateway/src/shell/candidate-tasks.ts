@@ -6,7 +6,7 @@ import type { BrowserLoginApplication } from "../web-ui.js";
 /**
  * U-01: what is waiting for a person on their own home page, as the previous system's home did: invitations to answer,
  * the next interview, and the Civil ID and bank details pay depends on. Each is read from the part that owns it, for the
- * signed-in person only. A part that is not served or cannot be read leaves its own item out and never the page.
+ * signed-in person only. A part that is not served, cannot be read or is slow leaves its own item out and never the page.
  */
 export interface CandidateTask { readonly title: string; readonly text: string; readonly href: string; readonly action: string }
 type Input = {
@@ -59,8 +59,12 @@ async function civilId({ login, session, personId, candidate, documents, now }: 
   const words = { civil_id: "the number", civil_expiry: "the expiry date", civil_front: "a photo of the front", civil_back: "a photo of the back" } as const;
   const missing = (Object.keys(words) as (keyof typeof words)[]).filter(key => result.pendingFields.includes(key));
   const why = "You can’t be paid until we have your valid Civil ID.";
+  const update = { href: "/profile/civil-id", action: "Update your Civil ID" };
   if (saved?.expiry && saved.expiry < kuwaitDate(now))
-    return { title: "Your Civil ID has expired", text: `It expired on ${DAY.format(new Date(`${saved.expiry}T00:00:00Z`))}. ${why}`, href: "/profile/civil-id", action: "Update your Civil ID" };
+    return { title: "Your Civil ID has expired", text: `It expired on ${DAY.format(new Date(`${saved.expiry}T00:00:00Z`))}. ${why}`, ...update };
+  // Nothing saved here yet: the previous system's date is not shown, only whether it has passed.
+  const imported = profile.profile.fields.civilExpired;
+  if (!saved && imported?.state === "available" && imported.value) return { title: "Your Civil ID has expired", text: why, ...update };
   if (!missing.length) return undefined;
   const details = missing.some(key => key === "civil_id" || key === "civil_expiry");
   return { title: "Finish your Civil ID", text: `Still missing: ${missing.map(key => words[key]).join(", ")}. ${why}`,
@@ -75,8 +79,18 @@ async function bank({ login, session, personId, candidate }: Input): Promise<Can
   return { title: "Add your bank details", text: "You can’t be paid until we have your bank details.", href: "/profile/bank", action: "Add your bank details" };
 }
 
+/** How long the page waits for any one item. */
+export const TASK_WAIT_MS = 2000;
+/** What `read` finds, or nothing when it fails or is not back in time. Only the wait ends: a slow query still runs to its own end. */
+function within(read: Promise<CandidateTask | undefined>, waitMs: number): Promise<CandidateTask | undefined> {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(undefined), waitMs);
+    read.catch(() => undefined).then(task => { clearTimeout(timer); resolve(task); });
+  });
+}
+
 /** In the order they should be dealt with; empty when nothing is waiting. */
-export async function candidateTasks(input: Input): Promise<readonly CandidateTask[]> {
-  const found = await Promise.all([interview, invitations, civilId, bank].map(read => read(input).catch(() => undefined)));
+export async function candidateTasks(input: Input, waitMs = TASK_WAIT_MS): Promise<readonly CandidateTask[]> {
+  const found = await Promise.all([interview, invitations, civilId, bank].map(read => within(read(input), waitMs)));
   return found.filter((task): task is CandidateTask => task !== undefined);
 }
