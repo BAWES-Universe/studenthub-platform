@@ -344,6 +344,8 @@ try {
         assert.equal(status, 200, "the page loads");
         await page.getByRole("heading", { level: 1, name: heading }).waitFor();
         await noOverflow(page);
+        // The shared page margin: the heading does not touch the screen's left edge.
+        assert.ok(await page.getByRole("heading", { level: 1 }).evaluate((h) => h.getBoundingClientRect().left >= 16), "the page keeps its margin");
         // No word is broken mid-word: each column heading and each event or method cell stays on one line.
         const broken = await page.evaluate(() => [...document.querySelectorAll("main table thead th, main table td")]
           .filter((cell) => cell.children.length === 0 && cell.textContent.trim() && !cell.textContent.trim().includes(" ") && cell.getClientRects().length)
