@@ -76,12 +76,20 @@ export interface PersonProfileStaffView {
   readonly values: Readonly<Record<PersonProfileField, string | null>>;
   readonly fields: Readonly<Record<PersonProfileField, PersonProfileStaffField>>;
   readonly edits: readonly { readonly field: PersonProfileField; readonly before: string | null; readonly beforeSource: "platform" | "imported"; readonly after: string | null; readonly editedByName: string | null; readonly editedAt: string }[];
+  /**
+   * Catalogue names for the nationality and university ids this view shows (held values and edit history), whatever
+   * their catalogue status, so a saved choice that was later retired still reads as its name. Selectable choices stay
+   * active-only (readOriginChoices).
+   */
+  readonly labels?: Readonly<Record<string, string>>;
 }
 export type PersonProfileStaffEditResult =
   | { readonly kind: "saved" } | { readonly kind: "unchanged" } | { readonly kind: "stale" }
   | { readonly kind: "taken" } | { readonly kind: "invalid" } | { readonly kind: "not_found" }
   /** PD-33: "not looking" is refused while the person has a current or future work assignment (legacy actionJobSearchStatus). */
   | { readonly kind: "assigned" };
+
+const CATALOGUE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class PostgresPersonProfileStore {
   /** PD-31: how many staff edits the staff page lists, newest first. */
@@ -352,7 +360,7 @@ export class PostgresPersonProfileStore {
         const type = field === "nationality" ? "country" : "university";
         const selected = (await client.query(`SELECT code FROM catalogue_items WHERE id=$1 AND catalogue_type=$2 AND status='active'`, [value, type])).rows[0];
         if (!selected) throw new Refusal("invalid_value");
-        if (field === "nationality" && selected.code === "KW") await client.query(`UPDATE person_profiles SET kuwaiti_mother=NULL, kuwaiti_mother_written_at=NULL WHERE principal_id=$1`, [id]);
+        if (field === "nationality" && selected.code === "KW") await client.query(`UPDATE person_profiles SET kuwaiti_mother=NULL, kuwaiti_mother_written_at=CASE WHEN kuwaiti_mother IS NULL THEN kuwaiti_mother_written_at ELSE NULL END WHERE principal_id=$1`, [id]);
       }
     }
     if (field === "kuwaitiMother") {
@@ -410,7 +418,10 @@ export class PostgresPersonProfileStore {
       const edits = (await c.query(`SELECT e.field, e.before_value, e.before_source, e.after_value, e.edited_at,
           (SELECT COALESCE(pp.display_name, p.display_name) FROM principals p LEFT JOIN person_profiles pp ON pp.principal_id = p.id WHERE p.id = e.edited_by) AS edited_by_name
         FROM person_profile_staff_edits e WHERE e.principal_id = $1 ORDER BY e.edited_at DESC, e.id LIMIT $2`, [principalId, PostgresPersonProfileStore.STAFF_EDITS_SHOWN])).rows;
-      return { values, fields, edits: edits.map((e) => ({ field: e.field as PersonProfileField, before: e.before_value, beforeSource: e.before_source, after: e.after_value, editedByName: e.edited_by_name, editedAt: (e.edited_at as Date).toISOString() })) };
+      const ids = [...new Set([values.nationality, values.university, ...edits.filter((e) => e.field === "nationality" || e.field === "university").flatMap((e) => [e.before_value, e.after_value])]
+        .filter((v): v is string => typeof v === "string" && CATALOGUE_ID.test(v)))];
+      const labels = ids.length === 0 ? {} : Object.fromEntries((await c.query(`SELECT id::text AS id, name FROM catalogue_items WHERE catalogue_type IN ('country','university') AND id::text = ANY($1::text[])`, [ids])).rows.map((r) => [r.id as string, r.name as string]));
+      return { values, fields, labels: Object.freeze(labels), edits: edits.map((e) => ({ field: e.field as PersonProfileField, before: e.before_value, beforeSource: e.before_source, after: e.after_value, editedByName: e.edited_by_name, editedAt: (e.edited_at as Date).toISOString() })) };
     });
   }
 

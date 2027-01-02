@@ -210,3 +210,31 @@ test("PD31_IMPORTED staff clear an imported-only objective: both pages show it c
   assert.equal((await linked.staffRead(s.staff, s.noor))!.fields.handle.held, false, "PD31_IMPORTED and holds nothing");
   await assert.rejects(pool.query("INSERT INTO person_profile_staff_edits (id, principal_id, field, before_value, before_source, after_value, edited_by) VALUES ($1,$2,'objective',NULL,'imported','x',$3)", [randomUUID(), s.noor, s.staff]), /check/i, "PD31_IMPORTED an imported before needs a value");
 });
+
+test("PD31_RETIRED a saved university retired from the catalogue still reads by name; it is no longer offered as a choice", async () => {
+  const s = await setup(), uni = randomUUID(), name = `Retired College ${uni.slice(0, 8)}`;
+  await pool.query(`INSERT INTO catalogue_items(id,catalogue_type,name,normalized_name,code,status,created_by_ref,updated_by_ref,created_at,updated_at)
+    VALUES($1,'university',$2,$3,NULL,'active',$4,$4,$5,$5)`, [uni, name, name.toLowerCase(), ACTOR, NOW]);
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "university", value: uni, baseline: await base(s.noor, "university") }), { kind: "saved" });
+  await pool.query("UPDATE catalogue_items SET status='deleted', deleted_at=now() WHERE id=$1", [uni]);
+  const view = (await store.staffRead(s.staff, s.noor))!;
+  assert.equal(view.values.university, uni);
+  assert.equal(view.labels?.[uni], name, "PD31_RETIRED the held value and its history resolve to the name");
+  assert.ok(!(await store.readOriginChoices()).universities.some((u) => u.id === uni), "PD31_RETIRED choices stay active-only");
+});
+
+test("PD31_MOTHER_KEPT a staff clear of Kuwaiti mother keeps its write time when nationality then becomes Kuwaiti; no null-to-null row", async () => {
+  const s = await setup();
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "kuwaitiMother", value: "true", baseline: await base(s.noor, "kuwaitiMother") }), { kind: "saved" });
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "kuwaitiMother", value: "", baseline: await base(s.noor, "kuwaitiMother") }), { kind: "saved" });
+  const at = (await pool.query("SELECT kuwaiti_mother_written_at AS at FROM person_profiles WHERE principal_id=$1", [s.noor])).rows[0].at as Date;
+  assert.ok(at instanceof Date, "the clear is held");
+  assert.deepEqual(await store.staffEdit(s.staff, s.noor, { field: "nationality", value: kuwait, baseline: await base(s.noor, "nationality") }), { kind: "saved" });
+  const after = (await pool.query("SELECT kuwaiti_mother, kuwaiti_mother_written_at AS at FROM person_profiles WHERE principal_id=$1", [s.noor])).rows[0];
+  assert.deepEqual([after.kuwaiti_mother, (after.at as Date | null)?.toISOString()], [null, at.toISOString()], "PD31_MOTHER_KEPT the held clear keeps its time");
+  assert.deepEqual((await edits(s.noor)).map((e) => [e.field, e.before_value, e.after_value]), [["kuwaitiMother", null, "true"], ["kuwaitiMother", "true", null], ["nationality", null, kuwait]], "PD31_MOTHER_KEPT no null-to-null row");
+  const own = (await store.readOwnPreferences(s.noor)) as Record<string, { value: unknown; editedBy?: string }>;
+  assert.deepEqual([own.kuwaitiMother?.value, own.kuwaitiMother?.editedBy], [null, "staff"], "PD31_MOTHER_KEPT still cleared by staff on the person's page");
+  const view = (await store.staffRead(s.staff, s.noor))!;
+  assert.deepEqual([view.fields.kuwaitiMother.held, view.fields.kuwaitiMother.value], [true, null], "PD31_MOTHER_KEPT the staff page still shows it cleared");
+});

@@ -31,7 +31,8 @@ async function setup(t: TestContext, options: { staff?: boolean; civil?: CivilSt
   const extra = new Map<PersonProfileField, string>();
   const importOf = (f: PersonProfileField) => f === "objective" ? imported : extra.get(f) ?? null;
   const baselineOf = (f: PersonProfileField) => held.has(f) ? `b:${values[f] ?? "cleared"}` : importOf(f) !== null ? `i:${importOf(f)}` : "u";
-  const view = (): PersonProfileStaffView => ({ values: { ...values }, edits: [...edits],
+  let labels: Record<string, string> = {};
+  const view = (): PersonProfileStaffView => ({ values: { ...values }, edits: [...edits], labels,
     fields: Object.fromEntries(FIELDS.map((f) => [f, { held: held.has(f), value: held.has(f) ? values[f] : null,
       imported: !held.has(f) && importOf(f) !== null ? { value: importOf(f)!, sourceField: f === "objective" ? "candidate_objective" : `legacy_${f}` } : null, baseline: baselineOf(f) }])) as PersonProfileStaffView["fields"] });
   let authzRef: { listGrantsForPrincipal(id: string): Promise<readonly { role: string; scope: string; orgId: string }[]> } | undefined;
@@ -73,7 +74,7 @@ async function setup(t: TestContext, options: { staff?: boolean; civil?: CivilSt
     extend: (services) => { authzRef = services.authz; return { people: createPeopleDirectory({ sessions: services.sessions, authz: services.authz, store: people, choices: async () => ({ countries: [] }), now: services.now }), staffProfileEdit: { sessions: services.sessions, store, today: () => "2026-12-31", ...(civil ? { civilExpiry } : {}) } } as never; },
   });
   if (options.staff !== false) await server.authz.grantMany(REAL_PROFILE_PERSON, [{ orgId: "root", role: "staff", scope: "subtree" }]);
-  return { server, calls, values, edits, held, setImported: (v: string | null) => { imported = v; }, setImportedField: (f: PersonProfileField, v: string) => { extra.set(f, v); } };
+  return { server, calls, values, edits, held, setImported: (v: string | null) => { imported = v; }, setImportedField: (f: PersonProfileField, v: string) => { extra.set(f, v); }, setLabels: (l: Record<string, string>) => { labels = l; } };
 }
 type Rig = Awaited<ReturnType<typeof setup>>;
 const unknownPath = async (x: Rig) => (await x.server.get("/no-such-page")).text();
@@ -292,4 +293,30 @@ test("PD31_IMPORTED_CHOICE an imported university that matches no choice is a di
   const cleared = await post(x, `${base}/profile/university`, { value: "", baseline: "i:Old Gulf College" });
   assert.equal(cleared.status, 303, "PD31_IMPORTED_CHOICE an explicit None clears it");
   assert.deepEqual(x.edits[0], { field: "university", before: "Old Gulf College", beforeSource: "imported", after: null, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
+});
+
+test("PD31_RETIRED a saved choice retired from the catalogue shows its name, in the value, the form and the history", async (t) => {
+  const x = await setup(t);
+  const RETIRED = "46666666-6666-4666-8666-666666666666";
+  x.values.university = RETIRED; x.held.add("university");
+  x.edits.unshift({ field: "university", before: null, beforeSource: "platform", after: RETIRED, editedByName: "Me", editedAt: "2026-12-31T09:00:00.000Z" });
+  x.setLabels({ [RETIRED]: "Old <Gulf> College" });
+  const html = await (await x.server.get(page)).text();
+  const card = /<li class="profile-card" id="field-university">[\s\S]*?<\/li>/.exec(html)?.[0] ?? "";
+  assert.match(card, /data-source="platform">Old &lt;Gulf&gt; College<\/p>/, "PD31_RETIRED the value shows by name");
+  assert.match(card, /<option value="" disabled selected>Old &lt;Gulf&gt; College \(no longer offered\): choose<\/option>/, "PD31_RETIRED the form says it is no longer offered");
+  assert.doesNotMatch(html, new RegExp(RETIRED.replace(/-/g, "\\-") + "(?!\"|&quot;)"), "PD31_RETIRED the id is never shown as text");
+  assert.ok(html.includes("<td>University</td><td>None</td><td>Old &lt;Gulf&gt; College</td>"), "PD31_RETIRED the history shows the name");
+});
+
+test("PD31_RETIRED_OWN_KEYS a held value named like an inherited object key shows as itself", async (t) => {
+  const x = await setup(t);
+  x.values.university = "constructor"; x.held.add("university");
+  x.values.nationality = "__proto__"; x.held.add("nationality");
+  x.setLabels({});
+  const res = await x.server.get(page);
+  assert.equal(res.status, 200, "PD31_RETIRED_OWN_KEYS the page renders");
+  const html = await res.text();
+  assert.match(html, /id="field-university">[\s\S]*?data-source="platform">constructor<\/p>/, "PD31_RETIRED_OWN_KEYS the university shows as stored");
+  assert.match(html, /id="field-nationality">[\s\S]*?data-source="platform">__proto__<\/p>/, "PD31_RETIRED_OWN_KEYS the nationality shows as stored");
 });

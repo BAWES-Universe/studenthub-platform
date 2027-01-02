@@ -172,10 +172,15 @@ test("PD33_VERSION_RACE a release and re-record that commit while a staff save w
   assert.equal(await personSave(s.noor, 0, null), 1);
   const before = await ver(s.staff, s.noor);
   const holder = await pool.connect();
+  // Cleanup on any failure: roll the holder back (which lets a waiting save go on), settle the save, then release the
+  // holder (dropped if its rollback failed). The save's own client is released by the store.
+  let open = false, broken = false;
+  let pending: Promise<unknown> | undefined;
   try {
     await holder.query("BEGIN");
+    open = true;
     await holder.query("SELECT 1 FROM person_civil_ids WHERE principal_id = $1 FOR UPDATE", [s.noor]);
-    const pending = store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: before });
+    pending = store.set(s.staff, s.noor, { expiry: plusDays(today, 30), expectedVersion: before });
     // Wait until the staff save is queued behind the row lock.
     let waiting = false;
     for (let i = 0; i < 200 && !waiting; i += 1) {
@@ -189,8 +194,13 @@ test("PD33_VERSION_RACE a release and re-record that commit while a staff save w
     await holder.query("UPDATE person_civil_ids SET released_at = NULL, revision = 1, number_hash = $2::bytea, needs_review = true WHERE principal_id = $1", [s.noor, randomBytes(32)]);
     await holder.query("INSERT INTO person_civil_id_events (principal_id, submission_id, kind, changed, occurred_at) VALUES ($1, $2, 'person_changed', ARRAY['number'], clock_timestamp())", [s.noor, randomUUID()]);
     await holder.query("COMMIT");
+    open = false;
     assert.deepEqual(await pending, { kind: "stale" }, "PD33_VERSION_RACE the form read before the release is stale");
-  } finally { holder.release(); }
+  } finally {
+    if (open) { try { await holder.query("ROLLBACK"); } catch { broken = true; } }
+    if (pending) await Promise.allSettled([pending]);
+    holder.release(broken);
+  }
   assert.equal((await pool.query("SELECT expiry_date FROM person_civil_ids WHERE principal_id = $1", [s.noor])).rows[0]!.expiry_date, null, "nothing was written");
   assert.notEqual(await ver(s.staff, s.noor), before);
 });
