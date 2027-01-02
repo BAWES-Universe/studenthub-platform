@@ -78,6 +78,7 @@ The plan was proposed on #393 (comment 7609320075), in the same shape as the C-0
 
 - **Test:** `packages/db/test/postgres-shell-context-home-acceptance.test.ts` (tokens `CONTEXT_ACCEPT_*`). Its `postgres-` name puts it in the serial `npm run test:db` group. Both files are listed in `tools/test-runner/baseline.json`.
 - **Mutations:** `packages/db/test/shell-context-home-acceptance-mutations.mjs`.
+- **Tools on the home page (added 31 Dec 2026):** `packages/db/test/postgres-shell-workspace-tools-acceptance.test.ts` (tokens `TOOLS_ACCEPT_*`) reads the home of 14 people in 21 workspaces, opens every tool listed and expects 200, checks that a tool left out is refused, and repeats it with work and the catalogue off and with each served part of the gateway missing in turn. Mutations: `packages/db/test/shell-workspace-tools-acceptance-mutations.mjs`.
   - It uses the #934 classifier. A mutant counts only when exactly one test fails, and that failure is the named test's own `AssertionError` (`testCodeFailure`).
   - Before any mutant, each journey is run alone, unmutated, with the same name filter the mutants use. It must pass as exactly one test, so a mutant is never scored against a journey that already fails on its own.
   - A control run then breaks the fixture in setup. It must be reported as a hook failure and never counted as a kill.

@@ -1,5 +1,5 @@
 import {
-  listEffectiveContexts, resolveActiveContext, type AuthzStore, type Role,
+  listEffectiveContexts, resolveActiveContext, type AuthzStore, type EffectiveGrant, type Role,
 } from "@studenthub/contracts";
 import type { SessionStore } from "@studenthub/login-contract";
 import type { OrganizationAccountManagerEventRow, OrganizationCounts, OrganizationDeletionRecords, OrganizationEligibleAccountManager, OrganizationReader, OrganizationStatusEventRow, OrganizationView, SubOrganizationSummary } from "@studenthub/organizations";
@@ -43,7 +43,9 @@ export type NavigationResult =
     readonly accountManagerHistory?: OrganizationAccountManagerHistoryPanel;
     readonly accountManagerOptions?: OrganizationAccountManagerOptionsPanel;
     readonly statusHistory?: OrganizationStatusHistoryPanel;
-  } }
+  };
+  /** The grant behind the selected context, for the home page's menu. Beside the body, so the JSON answer is unchanged. */
+  readonly grant?: Pick<EffectiveGrant, "scope" | "grantedByOrgId"> }
   | { readonly status: 400 | 401 | 403 | 503; readonly body: { readonly error: string } };
 
 export interface ContextNavigation {
@@ -108,9 +110,11 @@ export function createContextNavigation(
         if (active && !contexts.some((c) => c.orgId === active.orgId && c.role === active.role)) {
           return { status: 403, body: { error: "context_forbidden" } };
         }
+        const held = active ? effective.find((c) => c.orgId === active.orgId && c.role === active.role) : undefined;
+        const grant = held ? { grant: { scope: held.scope, grantedByOrgId: held.grantedByOrgId } } : {};
         contexts.sort((a, b) => a.organizationName.localeCompare(b.organizationName)
           || a.orgId.localeCompare(b.orgId) || a.role.localeCompare(b.role));
-        if (!organizationReader || !active) return { status: 200, body: { contexts, active } };
+        if (!organizationReader || !active) return { status: 200, body: { contexts, active }, ...grant };
         // The read model re-resolves the grant itself; the selection is never its authority.
         const read = await organizationReader.read({ principalId: session.personId, orgId: active.orgId, role: active.role });
         const organization: ActiveOrganization = read.kind === "found"
@@ -148,7 +152,7 @@ export function createContextNavigation(
           catch { statusHistory={kind:"unavailable"}; }
         }
         const shownOrganization=accountManager!==undefined||accountManagerHistory!==undefined||statusHistory!==undefined?{...organization,...(accountManager!==undefined?{accountManager}:{}),...(accountManagerHistory!==undefined?{accountManagerHistory}:{}),...(statusHistory!==undefined?{statusHistory}:{})}:organization;
-        return { status: 200, body: { contexts, active, organization:shownOrganization, ...(counts ? { counts } : {}), ...(panel ? { subOrganizations: panel } : {}),...(accountManager!==undefined?{accountManager}:{}),...(accountManagerHistory!==undefined?{accountManagerHistory}:{}),...(accountManagerOptions!==undefined?{accountManagerOptions}:{}),...(statusHistory!==undefined?{statusHistory}:{}) } };
+        return { status: 200, body: { contexts, active, organization:shownOrganization, ...(counts ? { counts } : {}), ...(panel ? { subOrganizations: panel } : {}),...(accountManager!==undefined?{accountManager}:{}),...(accountManagerHistory!==undefined?{accountManagerHistory}:{}),...(accountManagerOptions!==undefined?{accountManagerOptions}:{}),...(statusHistory!==undefined?{statusHistory}:{}) }, ...grant };
       } catch {
         return { status: 503, body: { error: "context_unavailable" } };
       }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { inflateRawSync } from "node:zlib";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test, type TestContext } from "node:test";
@@ -19,14 +20,14 @@ import { isolatedImportDatabase, type IsolatedImportDatabase } from "./helpers/i
 // Synthetic acceptance evidence for release row A-19's write half: preparing a locked transfer's bank file manifest
 // (/finance/bank-files/transfers/:id/prepare), freezing its payees (/finance/bank-files/batches/:id/payees) and its
 // file facts (/finance/bank-files/batches/:id/facts), and downloading it (/finance/bank-files/batches/:id/download). It
-// is not release verification. No bank format is approved (bank file contract section 7), so on the real gateway
-// every facts freeze and every download holds; the row stays "open" in the release matrix.
+// is not release verification. The real gateway approves one format, the legacy ABK workbook exactly as the legacy
+// export makes it (BANK_FILE_WRITES_ACCEPT_ABK); any other format's facts freeze and download hold.
 //
 // The real gateway (createGatewayServer over createRuntimeLoginFromEnv, cookie sessions in login_sessions) runs over a
 // database of its own (helpers/isolated-import-database), made new and empty, migrated, and dropped afterwards. Who
 // may write is decided only by the real wiring (the central finance gate and per-company settle rule). A format that
 // exists in this test only (not a bank format) shows the download path past the hold, on the same handler over a store
-// given that format, and that the gateway itself, on the canonical list, still holds the same file.
+// given that format, and that the gateway itself, which doesn't approve it, still holds the same file.
 
 const BASE_URL = process.env.DATABASE_URL ?? "";
 const ORIGIN = "https://studenthub.test.invalid";
@@ -158,7 +159,7 @@ async function answer(res: Response): Promise<[number, Record<string, unknown>]>
   return [res.status, JSON.parse(text) as Record<string, unknown>];
 }
 const prepare = (id: string) => `/finance/bank-files/transfers/${id}/prepare`;
-const batchPath = (batch: string, what: "payees" | "facts" | "download") => `/finance/bank-files/batches/${batch}/${what}`;
+const batchPath = (batch: string, what: "payees" | "facts" | "void" | "download") => `/finance/bank-files/batches/${batch}/${what}`;
 
 test("BANK_FILE_WRITES_ACCEPT_NORMAL central Finance prepares October at the version it saw and freezes its payees; the facts freeze and the download hold while no format is approved", async (t) => {
   const call = await gateway(t);
@@ -260,10 +261,105 @@ test("BANK_FILE_WRITES_ACCEPT_RENDER a file in a test-only format downloads thro
   for (const [name, value] of res.headers) assert.equal(value.includes(DEBIT), false, `header ${name} never carries the debit account`);
   assert.deepEqual(await answer(await call("financeCompany", batchPath(batchId, "download"))), [404, { error: "not_found" }], "a company's own finance can't download it");
 
-  // The real gateway renders with the canonical approved formats, and there are none: the same file holds there.
+  // The real gateway renders only in the formats it approves, and the test-only one is not among them: the same file holds there.
   const gatewayCall = await gateway(t);
   assert.deepEqual(await answer(await gatewayCall("finance", batchPath(batchId, "download"))), [409, { error: "format_not_approved", hold: true }]);
   // And without the deploy secret, the gateway holds it the same way: the format hold comes first.
-  const unset = await gateway(t, undefined);
+  const unset = await gateway(t, "");
   assert.deepEqual(await answer(await unset("finance", batchPath(batchId, "download"))), [409, { error: "format_not_approved", hold: true }]);
+});
+
+/** The cells of the one sheet of a small XLSX, row by row, as text or number. */
+function xlsxRows(bytes: Uint8Array): { sheet: string; rows: (string | number)[][] } {
+  const data = Buffer.from(bytes), files = new Map<string, string>();
+  const end = data.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  let pos = data.readUInt32LE(end + 16);
+  for (let i = 0; i < data.readUInt16LE(end + 10); i++) {
+    const method = data.readUInt16LE(pos + 10), comp = data.readUInt32LE(pos + 20), nameLen = data.readUInt16LE(pos + 28);
+    const local = data.readUInt32LE(pos + 42), name = data.toString("utf8", pos + 46, pos + 46 + nameLen);
+    const start = local + 30 + data.readUInt16LE(local + 26) + data.readUInt16LE(local + 28);
+    const raw = data.subarray(start, start + comp);
+    files.set(name, (method === 8 ? inflateRawSync(raw) : raw).toString("utf8"));
+    pos += 46 + nameLen + data.readUInt16LE(pos + 30) + data.readUInt16LE(pos + 32);
+  }
+  const unxml = (v: string) => v.replace(/&lt;/gu, "<").replace(/&gt;/gu, ">").replace(/&quot;/gu, '"').replace(/&apos;/gu, "'").replace(/&amp;/gu, "&");
+  const strings = [...(files.get("xl/sharedStrings.xml") ?? "").matchAll(/<si><t(?:\s[^>]*)?>([\s\S]*?)<\/t><\/si>/gu)].map((m) => unxml(m[1]!));
+  const rows = [...files.get("xl/worksheets/sheet1.xml")!.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gu)].map((r) =>
+    [...r[1]!.matchAll(/<c\b([^>]*)><v>([^<]*)<\/v><\/c>/gu)].map(([, attrs, v]) => /\bt="s"/u.test(attrs!) ? strings[Number(v)]! : Number(v)));
+  return { sheet: /<sheet\b[^>]*\bname="([^"]+)"/u.exec(files.get("xl/workbook.xml")!)![1]!, rows };
+}
+
+test("BANK_FILE_WRITES_ACCEPT_ABK the real gateway makes the legacy ABK workbook from a locked transfer, cell for cell, with the deploy's debit account, and holds without it", async (t) => {
+  // Synthetic, the same shape as an ABK account (13 digits); the deploy's real account is a secret and never in the repo.
+  const ACCOUNT = "0999999999001";
+  const february = await transfer("P", "2027-02", [["amal", "P", "1.250", "3.000"], ["badr", "C", "0.750", "1.500"]], "lock");
+  const call = await gateway(t, ACCOUNT);
+  const [, made] = await answer(await call("finance", prepare(february), { version: String(await version(february)), command: randomUUID() }));
+  const batchId = made.batchId as string;
+  assert.equal((await answer(await call("finance", batchPath(batchId, "payees"), { command: randomUUID() })))[0], 201);
+  const today = await kuwaitToday();
+  const abkFacts = () => ({ format: "abk-legacy-xlsx", formatVersion: "legacy-55119d36", effectiveDate: today, command: randomUUID() });
+  // The facts are frozen with the deploy's account and bound to it, so they can't be frozen without one.
+  // (An empty value is no account; an undefined one would take the helper's default.)
+  for (const debit of ["", DEBIT])
+    assert.deepEqual(await answer(await (await gateway(t, debit))("finance", batchPath(batchId, "facts"), abkFacts())), [409, { error: "debit_account_unset", hold: true }], String(debit));
+  const [factsStatus, facts] = await answer(await call("finance", batchPath(batchId, "facts"), abkFacts()));
+  assert.equal(factsStatus, 201, JSON.stringify(facts));
+  // Only a fingerprint of the account is kept, never the account.
+  const bound = (await pool.query<{ f: string }>("SELECT debit_account_fingerprint AS f FROM pay_bank_file_batch_facts WHERE batch_id=$1", [batchId])).rows[0]!.f;
+  assert.match(bound, /^dav1:[0-9a-f]{64}$/u);
+  for (const table of WATCHED) assert.equal(Number((await pool.query(`SELECT count(*) FROM ${table} t WHERE t::text LIKE $1`, [`%${ACCOUNT}%`])).rows[0].count), 0, `${table} never holds the account`);
+  // Without the secret, or with a value the format would not take (not an account at all), the file holds as unset.
+  for (const [debit, reason] of [["", "debit_account_unset"], [DEBIT, "debit_account_unset"]] as const) {
+    const g = await gateway(t, debit);
+    const held = await g("finance", batchPath(batchId, "download"));
+    assert.deepEqual([held.status, held.headers.get("content-type")], [409, "application/json"], `no file without an ABK account (${String(debit)})`);
+    assert.deepEqual(await held.json(), { error: "format_hold", hold: true, reason });
+  }
+  assert.deepEqual(await answer(await (await gateway(t, ACCOUNT))("financeCompany", batchPath(batchId, "download"))), [404, { error: "not_found" }], "a company's own finance can't download it");
+  const res = await call("finance", batchPath(batchId, "download"));
+  assert.equal(res.status, 200);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  assert.deepEqual([res.headers.get("content-type"), res.headers.get("content-disposition"), res.headers.get("x-content-sha256")],
+    ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", `attachment; filename="T${facts.serial}V1.xlsx"`, createHash("sha256").update(bytes).digest("hex")]);
+  for (const [name, value] of res.headers) assert.equal(value.includes(ACCOUNT), false, `header ${name} never carries the debit account`);
+  // The legacy layout: one sheet "Worksheet", its 17 headers, then a row per line in the manifest's order.
+  const order = (await pool.query<{ line_id: string; person_id: string }>("SELECT l.line_id, t.person_id FROM pay_bank_file_batch_lines l JOIN pay_transfer_lines t ON t.id = l.line_id WHERE l.batch_id=$1 ORDER BY l.position", [batchId])).rows;
+  const row: Record<string, (line: string) => (string | number)[]> = {
+    amal: (line) => [ACCOUNT, "Synthetic Payee One", IBAN_1, "KW", "007", "KW", "KW", "Kuwait", "KW", "KW", "KWD", 1.25, "Local Transfers", "SYNTKWKWXXX", "Bill Settlement", `S ${line}`, "OUR"],
+    badr: (line) => [ACCOUNT, "Synthetic Payee Two", IBAN_2, "KW", "007", "KW", "KW", "Kuwait", "KW", "KW", "KWD", 0.75, "Local Transfers", "SYNTKWKWXXX", "Bill Settlement", `S ${line}`, "OUR"],
+  };
+  assert.deepEqual(xlsxRows(bytes), { sheet: "Worksheet", rows: [
+    ["Debit Account", "Name", "IBAN", "Beneficiary Bank Address", "Beneficiary Bank Name", "Beneficiary Bank Branch Id", "Beneficiary City", "Beneficiary Country",
+      "Beneficiary Address 1", "Beneficiary Address 2", "Txn Currency", "Amount", "Type", "Beneficiary Bank Identifier", "Purpose Of Transfer", "Payment Details", "Charge"],
+    ...order.map((o) => row[o.person_id]!(o.line_id))] });
+  // The same file every time: the bytes depend on the frozen manifest, payees, facts and account only.
+  assert.deepEqual(new Uint8Array(await (await call("finance", batchPath(batchId, "download"))).arrayBuffer()), bytes);
+  // The deploy's account changes: the frozen file is never made with it. It holds, and the same serial never names
+  // other bytes; with the account it was frozen with, the same bytes come back.
+  const changed = await (await gateway(t, "0888888888002"))("finance", batchPath(batchId, "download"));
+  assert.deepEqual([changed.status, changed.headers.get("content-type")], [409, "application/json"]);
+  assert.deepEqual(await changed.json(), { error: "format_hold", hold: true, reason: "debit_account_changed" });
+  const restored = await (await gateway(t, ACCOUNT))("finance", batchPath(batchId, "download"));
+  assert.deepEqual([restored.status, createHash("sha256").update(new Uint8Array(await restored.arrayBuffer())).digest("hex")], [200, res.headers.get("x-content-sha256")]);
+  // Finance's recovery when the account really changed: void the file, which is not at the bank yet, and prepare a new
+  // one for the same version of the transfer, frozen with the new account.
+  const NEW = "0888888888002";
+  const after = await gateway(t, NEW);
+  const voidCommand = randomUUID();
+  const [voidStatus, voided] = await answer(await after("finance", batchPath(batchId, "void"), { command: voidCommand }));
+  assert.equal(voidStatus, 200, JSON.stringify(voided));
+  assert.equal((voided as { voided: { reason: string } }).voided.reason, "prepared_in_error");
+  assert.deepEqual(await answer(await after("financeCompany", batchPath(batchId, "void"), { command: randomUUID() })), [404, { error: "not_found" }], "a company's own finance can't void it");
+  assert.deepEqual(await answer(await after("finance", batchPath(batchId, "void"), { command: randomUUID() })), [409, { error: "already_voided" }]);
+  assert.deepEqual(await answer(await after("finance", batchPath(batchId, "download"))), [409, { error: "voided" }]);
+  const [again, remade] = await answer(await after("finance", prepare(february), { version: String(await version(february)), command: randomUUID() }));
+  assert.equal(again, 201, JSON.stringify(remade));
+  const second = remade.batchId as string;
+  assert.notEqual(second, batchId);
+  assert.equal((await answer(await after("finance", batchPath(second, "payees"), { command: randomUUID() })))[0], 201);
+  assert.equal((await answer(await after("finance", batchPath(second, "facts"), abkFacts())))[0], 201);
+  const fresh = await after("finance", batchPath(second, "download"));
+  assert.equal(fresh.status, 200);
+  assert.equal(xlsxRows(new Uint8Array(await fresh.arrayBuffer())).rows[1]![0], NEW, "the new file carries the new account");
 });

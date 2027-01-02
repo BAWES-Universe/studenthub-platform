@@ -3,7 +3,7 @@
  * node dist/tools/release-matrix/src/cli.js report    markdown summary of open gates
  * node dist/tools/release-matrix/src/cli.js release [candidate|cutover|retired]
  *                                                   fails while a gate due by that checkpoint
- *                                                   is open (default candidate, the 17 Dec test)
+ *                                                   is open (default candidate, the 24 Jan test)
  * node dist/tools/release-matrix/src/cli.js seed      rewrite matrix.json from sources
  * node dist/tools/release-matrix/src/cli.js burndown [YYYY-MM-DD]
  *                                                   closed gates by section and the daily

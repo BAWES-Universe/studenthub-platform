@@ -214,6 +214,8 @@ const goldenCases: RequestCase[] = [...ordinary, ...manifest.filter(c => c.metho
 // the reason's first line on a phone (self-edit choices browser check); every other row, and every gate state, is unchanged.
 // Re-pinned again for the shared style sheet (rows 36 and 37): each notifications feed line's link is at least 24 px tall, so
 // it can be tapped (Arabic feed browser check); every other row, and every gate state, is unchanged.
+// Re-pinned again for the shared style sheet (rows 36 and 37): the home page's groups of tool links;
+// every other row, and every gate state, is unchanged.
 // Re-pinned again for the shared style sheet (rows 36 and 37): the job details and email list tables and phone layout;
 // every other row, and every gate state, is unchanged.
 const GOLDENS: string[] = [
@@ -253,8 +255,8 @@ const GOLDENS: string[] = [
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
-  "76e00bfeeb3ab87a18e0ea540785ef86f22fb69c2fdd537971b0bb671cbc3eb3",
-  "76e00bfeeb3ab87a18e0ea540785ef86f22fb69c2fdd537971b0bb671cbc3eb3",
+  "f051d29d9b73e854968a8f8cb96ebdfe78d5349b5420f60a5ba26590c35727e0",
+  "f051d29d9b73e854968a8f8cb96ebdfe78d5349b5420f60a5ba26590c35727e0",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
   "afffcf0dab1a8d729b6647051f56a5c132370cd36a133a7234773d66129bd2de",
   "b00c7c6cce9e3a276cd912c96eac55ff59b513d3474d13315654859ecd4979b1",
