@@ -242,7 +242,7 @@ try {
     const shotName = await shot(page, "integrations-to-entry");
     assert.equal(await follow(page, () => page.getByRole("link", { name: "Back to integrations" }).click()), 200, "back to the register");
     assert.equal(where(page), INTEGRATIONS, "on the register");
-    assert.equal(await follow(page, () => page.getByRole("link", { name: "Operations", exact: true }).click()), 200, "on to Operations");
+    assert.equal(await follow(page, () => page.locator("main").getByRole("link", { name: "Operations", exact: true }).click()), 200, "on to Operations");
     assert.equal(where(page), OPERATIONS, "on Operations");
     return { screenshot: shotName };
   });
@@ -256,7 +256,7 @@ try {
     await page.getByRole("heading", { level: 1, name: "Worker heartbeat" }).waitFor();
     const shotName = await shot(page, "operations-to-job");
     assert.equal(await follow(page, () => page.getByRole("link", { name: "Back to operations" }).click()), 200, "back to Operations");
-    assert.equal(await follow(page, () => page.getByRole("link", { name: "Integrations", exact: true }).click()), 200, "on to Integrations");
+    assert.equal(await follow(page, () => page.locator("main").getByRole("link", { name: "Integrations", exact: true }).click()), 200, "on to Integrations");
     assert.equal(where(page), INTEGRATIONS, "on Integrations");
     return { screenshot: shotName };
   });

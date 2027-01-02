@@ -3,6 +3,7 @@ import type { SessionStore } from "@studenthub/login-contract";
 import { DEFAULT_OPERATOR_ORG_IDS } from "@studenthub/organizations";
 import type { GatewayRouteContext } from "../routes/context.js";
 import { wantsHtml } from "../web-ui.js";
+import { platformShell } from "./shell.js";
 import { INTEGRATION_REGISTER, type Disposition, type RegisteredIntegration, type RotationState } from "./integration-register.js";
 
 /**
@@ -115,12 +116,12 @@ export async function handlePlatformIntegrations(ctx: GatewayRouteContext): Prom
   const integration = detailId === undefined ? undefined : view.integrations.find(entry => entry.id === detailId);
   if (detailId !== undefined && !integration) return false;
   if (integration) {
-    if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(integration.name, renderDetail(integration)), { "cache-control": "no-store", vary: "Accept" }); return true; }
+    if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(integration.name, platformShell("integrations", renderDetail(integration), false)), { "cache-control": "no-store", vary: "Accept" }); return true; }
     response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
     response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", integration }));
     return true;
   }
-  if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument("Integrations", render(view)), { "cache-control": "no-store", vary: "Accept" }); return true; }
+  if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument("Integrations", platformShell("integrations", render(view))), { "cache-control": "no-store", vary: "Accept" }); return true; }
   response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
   response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", ...view }));
   return true;

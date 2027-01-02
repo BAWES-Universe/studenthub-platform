@@ -7,6 +7,7 @@ import {
 } from "../../../../packages/comms/src/event-bus.js";
 import type { GatewayRouteContext } from "../routes/context.js";
 import { wantsHtml } from "../web-ui.js";
+import { platformShell } from "./shell.js";
 
 /**
  * Platform events (release matrix A-29): the analytics event bus as an operator admin sees it, read-only and dormant.
@@ -125,7 +126,7 @@ export async function handlePlatformEvents(ctx: GatewayRouteContext): Promise<bo
   if (!service) return false;
   const view = await service.open(sessionCookie(request.headers.cookie), previewEvent);
   if (!view) return false;
-  if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(view.preview ? `Preview: ${view.preview.event}` : "Events", render(view)), { "cache-control": "no-store", vary: "Accept" }); return true; }
+  if (wantsHtml(request.headers.accept)) { ctx.writeHtml(response, 200, ctx.pageDocument(view.preview ? `Preview: ${view.preview.event}` : "Events", platformShell("events", render(view), !view.preview)), { "cache-control": "no-store", vary: "Accept" }); return true; }
   response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", vary: "Accept" });
   response.end(request.method === "HEAD" ? undefined : JSON.stringify({ status: "ok", ...view }));
   return true;
