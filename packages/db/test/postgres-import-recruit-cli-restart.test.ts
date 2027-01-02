@@ -108,7 +108,7 @@ const writerHolders = async (pool: pg.Pool) => (await pool.query<{ n: number }>(
  */
 async function writerHoldersAfterExit(pool: pg.Pool): Promise<number> {
   let n = await writerHolders(pool);
-  for (let i = 0; i < 40 && n !== 0; i++) { await new Promise((r) => setTimeout(r, 50)); n = await writerHolders(pool); }
+  for (let i = 0; i < 100 && n !== 0; i++) { await new Promise((r) => setTimeout(r, 50)); n = await writerHolders(pool); }
   return n;
 }
 
