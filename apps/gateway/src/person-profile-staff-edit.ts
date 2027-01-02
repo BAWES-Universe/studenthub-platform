@@ -74,7 +74,10 @@ const isField = (value: string): value is PersonProfileField => (FIELDS as reado
 
 type Person = { principalId: string; name: string; active: { orgId: string; role: "staff" | "admin" } };
 type Gate = { kind: "ok"; person: Person; actorId: string } | { kind: "status"; status: 401 | 404 | 503 };
-type Choices = { countries: readonly { id: string; label: string }[]; universities: readonly { id: string; label: string }[] };
+/** Selectable choices (active only), plus the names of any saved ids shown (whatever their catalogue status). */
+type Choices = { countries: readonly { id: string; label: string }[]; universities: readonly { id: string; label: string }[]; labels?: Readonly<Record<string, string>> };
+/** A retired choice's name from the labels map, own keys only (a value such as "constructor" is not a label); else the value. */
+const ownLabel = (options: Choices, value: string): string => options.labels && Object.hasOwn(options.labels, value) ? options.labels[value]! : value;
 
 async function gate(people: PeopleDirectoryPage | undefined, service: PersonProfileStaffEditHttp | undefined, session: string | undefined, principalId: string | undefined): Promise<Gate> {
   if (!service || !people?.person || principalId === undefined) return { kind: "status", status: 404 };
@@ -95,18 +98,20 @@ function shown(field: PersonProfileField, value: string | null, options: Choices
   if (value === null) return "None";
   const fixed = CHOICES[field]?.find(([v]) => v === value)?.[1];
   if (fixed) return fixed;
-  if (field === "nationality") return options.countries.find((c) => c.id === value)?.label ?? value;
-  if (field === "university") return options.universities.find((u) => u.id === value)?.label ?? value;
+  if (field === "nationality") return options.countries.find((c) => c.id === value)?.label ?? ownLabel(options, value);
+  if (field === "university") return options.universities.find((u) => u.id === value)?.label ?? ownLabel(options, value);
   return value;
 }
 
-function input(field: PersonProfileField, value: string | null, options: Choices): string {
+function input(field: PersonProfileField, value: string | null, options: Choices, held = false): string {
   const v = value ?? "", rule = SHU372_RULES[field];
   const select = (list: readonly (readonly [string, string])[]) => {
     // A value matching no choice (an imported label) is a disabled, selected placeholder: an untouched Save can't submit
     // the first choice or a clear; staff pick a choice or None.
+    // A held value that matches no choice is a catalogue entry retired since it was saved: it shows by its name.
     const unmatched = value !== null && !list.some(([id]) => id === v);
-    return `<select name="value"${unmatched ? " required" : ""}>${unmatched ? `<option value="" disabled selected>${esc(v)} (imported): choose</option>` : ""}`
+    const placeholder = held ? `${shown(field, v, options)} (no longer offered): choose` : `${v} (imported): choose`;
+    return `<select name="value"${unmatched ? " required" : ""}>${unmatched ? `<option value="" disabled selected>${esc(placeholder)}</option>` : ""}`
       + `${rule.allowClear || value === null ? `<option value=""${v === "" ? " selected" : ""}>${rule.allowClear ? "None" : "Choose"}</option>` : ""}`
       + list.map(([id, label]) => `<option value="${esc(id)}"${id === v ? " selected" : ""}>${esc(label)}</option>`).join("") + "</select>";
   };
@@ -131,6 +136,7 @@ function civilSection(base: string, civil: StaffCivilExpiryView | undefined): st
 
 export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: Person, view: PersonProfileStaffView, options: Choices, notice?: { kind: "done" | "error"; text: string; field?: NoticeField; draft?: string }, civil?: StaffCivilExpiryView): string {
   const base = `/workspace/people/${encodeURIComponent(person.principalId)}`;
+  options = { ...options, labels: view.labels ?? {} };
   const banner = notice ? `<section class="notice" role="${notice.kind === "error" ? "alert" : "status"}"><p>${notice.field ? `${esc(noticeLabel(notice.field))}: ` : ""}${esc(notice.text)}</p></section>` : "";
   const rows = FIELDS.map((f) => {
     const field = view.fields[f];
@@ -146,7 +152,7 @@ export function renderPersonProfileStaffEdit(ctx: GatewayRouteContext, person: P
     return `<li class="profile-card" id="field-${f}"><h3>${esc(LABEL[f])}</h3>${value}`
       + `<details${draft !== undefined ? " open" : ""}><summary>Change ${esc(LABEL[f].toLowerCase())}</summary><form method="post" action="${esc(`${base}/profile/${f}`)}">`
       + `<input type="hidden" name="baseline" value="${esc(field.baseline)}">`
-      + `<label>${esc(LABEL[f])}${input(f, draft ?? effective, options)}</label>${draft !== undefined ? '<p class="field-meta">Your entry is kept below; the value above is the current one.</p>' : ""}<button type="submit">Save</button></form></details></li>`;
+      + `<label>${esc(LABEL[f])}${input(f, draft ?? effective, options, draft === undefined && field.held)}</label>${draft !== undefined ? '<p class="field-meta">Your entry is kept below; the value above is the current one.</p>' : ""}<button type="submit">Save</button></form></details></li>`;
   }).join("");
   const edits = view.edits.map((e) => `<tr><td>${esc(LABEL[e.field] ?? e.field)}</td><td>${esc(shown(e.field, e.before, options))}${e.beforeSource === "imported" ? " (imported)" : ""}</td><td>${esc(e.after === null ? "Cleared" : shown(e.field, e.after, options))}</td><td>${esc(e.editedByName ?? "Unknown")}</td><td>${esc(when(e.editedAt))}</td></tr>`).join("");
   const main = `<div class="profile-heading"><h1>Edit profile for ${esc(person.name)}</h1></div>${banner}`
